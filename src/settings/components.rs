@@ -1,10 +1,7 @@
 use windows::core::HSTRING;
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
-};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext5, ID2D1LinearGradientBrush, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    ID2D1DeviceContext5, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL};
@@ -15,6 +12,7 @@ use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::island::renderer::Rect;
 use crate::physics::clamp01;
 
+/// Modern neutral graphite / alabaster theme (zero AI cyan-purple gradients).
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
@@ -31,8 +29,9 @@ pub struct Theme {
     pub icon_primary: u32,
     pub icon_muted: u32,
     pub accent: D2D1_COLOR_F,
-    pub accent_2: D2D1_COLOR_F,
+    pub accent_fg: D2D1_COLOR_F,
     pub accent_hex: u32,
+    pub accent_fg_hex: u32,
     pub pill_bg: D2D1_COLOR_F,
 }
 
@@ -41,42 +40,44 @@ impl Theme {
         if dark {
             Self {
                 dark: true,
-                window_tint: rgba(0.055, 0.068, 0.105, 0.72),
-                rail_bg: rgba(0.035, 0.045, 0.075, 0.45),
-                card_bg: rgba(1.0, 1.0, 1.0, 0.055),
-                card_border: rgba(1.0, 1.0, 1.0, 0.105),
-                divider: rgba(1.0, 1.0, 1.0, 0.07),
-                hover_bg: rgba(1.0, 1.0, 1.0, 0.08),
-                active_bg: rgba(0.22, 0.74, 0.97, 0.17),
-                text_primary: rgba(0.97, 0.98, 1.0, 0.96),
-                text_secondary: rgba(0.76, 0.82, 0.92, 0.74),
-                text_muted: rgba(0.62, 0.69, 0.82, 0.56),
-                icon_primary: 0xF1F5F9,
-                icon_muted: 0x94A3B8,
-                accent: rgba(0.22, 0.74, 0.97, 1.0),
-                accent_2: rgba(0.49, 0.52, 0.98, 1.0),
-                accent_hex: 0x38BDF8,
-                pill_bg: rgba(1.0, 1.0, 1.0, 0.09),
+                window_tint: rgba(0.082, 0.082, 0.090, 0.86),
+                rail_bg: rgba(0.055, 0.055, 0.062, 0.72),
+                card_bg: rgba(1.0, 1.0, 1.0, 0.036),
+                card_border: rgba(1.0, 1.0, 1.0, 0.085),
+                divider: rgba(1.0, 1.0, 1.0, 0.065),
+                hover_bg: rgba(1.0, 1.0, 1.0, 0.065),
+                active_bg: rgba(1.0, 1.0, 1.0, 0.095),
+                text_primary: rgba(0.955, 0.955, 0.965, 0.98),
+                text_secondary: rgba(0.68, 0.68, 0.71, 0.92),
+                text_muted: rgba(0.50, 0.50, 0.54, 0.88),
+                icon_primary: 0xF4F4F5,
+                icon_muted: 0x8E8E98,
+                accent: rgba(0.955, 0.955, 0.965, 1.0),
+                accent_fg: rgba(0.082, 0.082, 0.090, 1.0),
+                accent_hex: 0xF4F4F5,
+                accent_fg_hex: 0x141417,
+                pill_bg: rgba(1.0, 1.0, 1.0, 0.075),
             }
         } else {
             Self {
                 dark: false,
-                window_tint: rgba(0.95, 0.97, 1.0, 0.78),
-                rail_bg: rgba(0.91, 0.94, 0.99, 0.58),
-                card_bg: rgba(1.0, 1.0, 1.0, 0.74),
-                card_border: rgba(0.06, 0.10, 0.20, 0.10),
-                divider: rgba(0.06, 0.10, 0.20, 0.07),
-                hover_bg: rgba(0.06, 0.10, 0.20, 0.055),
-                active_bg: rgba(0.15, 0.39, 0.92, 0.12),
-                text_primary: rgba(0.07, 0.10, 0.17, 0.96),
-                text_secondary: rgba(0.24, 0.30, 0.42, 0.80),
-                text_muted: rgba(0.38, 0.45, 0.56, 0.72),
-                icon_primary: 0x0F172A,
-                icon_muted: 0x475569,
-                accent: rgba(0.15, 0.44, 0.94, 1.0),
-                accent_2: rgba(0.39, 0.40, 0.95, 1.0),
-                accent_hex: 0x2563EB,
-                pill_bg: rgba(0.06, 0.10, 0.20, 0.065),
+                window_tint: rgba(0.965, 0.965, 0.970, 0.90),
+                rail_bg: rgba(0.935, 0.935, 0.942, 0.78),
+                card_bg: rgba(1.0, 1.0, 1.0, 0.88),
+                card_border: rgba(0.0, 0.0, 0.0, 0.085),
+                divider: rgba(0.0, 0.0, 0.0, 0.065),
+                hover_bg: rgba(0.0, 0.0, 0.0, 0.045),
+                active_bg: rgba(0.0, 0.0, 0.0, 0.075),
+                text_primary: rgba(0.095, 0.095, 0.105, 0.98),
+                text_secondary: rgba(0.36, 0.36, 0.40, 0.92),
+                text_muted: rgba(0.48, 0.48, 0.52, 0.88),
+                icon_primary: 0x18181B,
+                icon_muted: 0x71717A,
+                accent: rgba(0.095, 0.095, 0.105, 1.0),
+                accent_fg: rgba(1.0, 1.0, 1.0, 0.98),
+                accent_hex: 0x18181B,
+                accent_fg_hex: 0xFFFFFF,
+                pill_bg: rgba(0.0, 0.0, 0.0, 0.055),
             }
         }
     }
@@ -137,43 +138,13 @@ pub fn draw_text_s(
     }
 }
 
-pub fn make_grad_brush(
-    dc: &ID2D1DeviceContext5,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    c0: D2D1_COLOR_F,
-    c1: D2D1_COLOR_F,
-) -> windows::core::Result<ID2D1LinearGradientBrush> {
-    let stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: c0,
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: c1,
-        },
-    ];
-    unsafe {
-        let rt: &ID2D1RenderTarget = dc;
-        let coll = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: D2D_POINT_2F { x: x0, y: y0 },
-            endPoint: D2D_POINT_2F { x: x1, y: y1 },
-        };
-        dc.CreateLinearGradientBrush(&props, None, &coll)
-    }
-}
-
-/// Draws a sleek Fluent 2 / Apple glass container card.
+/// Crisp, tight desktop card (6dp radius, hairline 1px border).
 pub fn draw_card(dc: &ID2D1DeviceContext5, rect: Rect, theme: &Theme) {
-    fill_rr(dc, rect, 12.0, theme.card_bg);
-    stroke_rr(dc, rect, 12.0, 1.0, theme.card_border);
+    fill_rr(dc, rect, 6.0, theme.card_bg);
+    stroke_rr(dc, rect, 6.0, 1.0, theme.card_border);
 }
 
-/// Draws a rounded 30x30 icon badge + title + subtitle row inside a settings card.
+/// Clean row header: understated 15dp monochrome icon (no heavy background box) + tight title/subtitle.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_setting_row_header(
     dc: &ID2D1DeviceContext5,
@@ -187,26 +158,19 @@ pub fn draw_setting_row_header(
     fmt_sub: &IDWriteTextFormat,
     right_reserve: f32,
 ) {
-    let icon_box = Rect {
-        x: row.x + 14.0,
-        y: row.y + (row.h - 32.0) * 0.5,
-        w: 32.0,
-        h: 32.0,
-    };
-    fill_rr(dc, icon_box, 8.5, theme.active_bg);
     svg.draw(
         dc,
         icon,
-        icon_box.x + 16.0,
-        icon_box.y + 16.0,
-        16.5,
-        theme.accent_hex,
-        0.95,
+        row.x + 20.0,
+        row.y + row.h * 0.5,
+        15.0,
+        theme.icon_muted,
+        0.92,
     );
 
-    let tx = icon_box.x + 44.0;
-    let tw = (row.w - 66.0 - right_reserve).max(80.0);
-    let title_y = row.y + (row.h - 38.0).max(12.0) * 0.5;
+    let tx = row.x + 38.0;
+    let tw = (row.w - 46.0 - right_reserve).max(80.0);
+    let title_y = row.y + (row.h - 34.0).max(8.0) * 0.5;
     draw_text_s(
         dc,
         title,
@@ -215,7 +179,7 @@ pub fn draw_setting_row_header(
             x: tx,
             y: title_y,
             w: tw,
-            h: 20.0,
+            h: 18.0,
         },
         theme.text_primary,
     );
@@ -225,15 +189,15 @@ pub fn draw_setting_row_header(
         fmt_sub,
         Rect {
             x: tx,
-            y: title_y + 19.0,
+            y: title_y + 17.5,
             w: tw,
-            h: 18.0,
+            h: 16.0,
         },
-        theme.text_secondary,
+        theme.text_muted,
     );
 }
 
-/// Draws a sleek Fluent 2 dropdown selector button.
+/// Minimalist flat dropdown selector button (5dp radius).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dropdown(
     dc: &ID2D1DeviceContext5,
@@ -252,22 +216,26 @@ pub fn draw_dropdown(
     } else {
         theme.pill_bg
     };
-    fill_rr(dc, rect, 8.0, bg);
+    fill_rr(dc, rect, 5.0, bg);
     stroke_rr(
         dc,
         rect,
-        8.0,
-        if open { 1.4 } else { 1.0 },
-        if open { theme.accent } else { theme.card_border },
+        5.0,
+        1.0,
+        if open {
+            theme.text_secondary
+        } else {
+            theme.card_border
+        },
     );
     draw_text_s(
         dc,
         selected_label,
         fmt,
         Rect {
-            x: rect.x + 12.0,
+            x: rect.x + 10.0,
             y: rect.y,
-            w: (rect.w - 34.0).max(20.0),
+            w: (rect.w - 28.0).max(20.0),
             h: rect.h,
         },
         theme.text_primary,
@@ -275,19 +243,19 @@ pub fn draw_dropdown(
     svg.draw(
         dc,
         IconKind::ChevronDown,
-        rect.x + rect.w - 15.0,
+        rect.x + rect.w - 13.0,
         rect.y + rect.h * 0.5,
-        13.0,
+        12.0,
         if open {
-            theme.accent_hex
+            theme.icon_primary
         } else {
             theme.icon_muted
         },
-        0.92,
+        0.9,
     );
 }
 
-/// Draws a floating Fluent 2 dropdown popup menu (call LAST in render so it overlays all cards).
+/// Floating crisp dropdown popup menu (6dp radius, 28dp compact items).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dropdown_popup(
     dc: &ID2D1DeviceContext5,
@@ -299,17 +267,16 @@ pub fn draw_dropdown_popup(
     theme: &Theme,
     fmt: &IDWriteTextFormat,
 ) {
-    // Opaque-tinted glass backdrop so underlying text never bleeds through
     let bg = if theme.dark {
-        rgba(0.08, 0.10, 0.15, 0.97)
+        rgba(0.11, 0.11, 0.12, 0.98)
     } else {
-        rgba(0.98, 0.99, 1.0, 0.98)
+        rgba(0.99, 0.99, 0.995, 0.99)
     };
-    fill_rr(dc, popup_rect, 10.0, bg);
-    stroke_rr(dc, popup_rect, 10.0, 1.1, theme.card_border);
+    fill_rr(dc, popup_rect, 6.0, bg);
+    stroke_rr(dc, popup_rect, 6.0, 1.0, theme.card_border);
 
-    let pad = 4.0;
-    let item_h = 32.0;
+    let pad = 3.0;
+    let item_h = 28.0;
     for (i, label) in options.iter().enumerate() {
         let ir = Rect {
             x: popup_rect.x + pad,
@@ -320,18 +287,18 @@ pub fn draw_dropdown_popup(
         let is_sel = i == selected_idx;
         let is_hov = hovered_idx == Some(i);
         if is_sel {
-            fill_rr(dc, ir, 7.0, theme.active_bg);
+            fill_rr(dc, ir, 4.0, theme.active_bg);
         } else if is_hov {
-            fill_rr(dc, ir, 7.0, theme.hover_bg);
+            fill_rr(dc, ir, 4.0, theme.hover_bg);
         }
         draw_text_s(
             dc,
             label,
             fmt,
             Rect {
-                x: ir.x + 10.0,
+                x: ir.x + 8.0,
                 y: ir.y,
-                w: ir.w - 30.0,
+                w: ir.w - 26.0,
                 h: ir.h,
             },
             if is_sel {
@@ -344,17 +311,17 @@ pub fn draw_dropdown_popup(
             svg.draw(
                 dc,
                 IconKind::Check,
-                ir.x + ir.w - 14.0,
+                ir.x + ir.w - 12.0,
                 ir.y + ir.h * 0.5,
-                13.0,
-                theme.accent_hex,
+                12.0,
+                theme.icon_primary,
                 1.0,
             );
         }
     }
 }
 
-/// Draws a modern Fluent 2 / macOS pill toggle switch.
+/// Slim, crisp flat toggle switch (38x20dp, solid monochrome accent).
 pub fn draw_toggle(
     dc: &ID2D1DeviceContext5,
     rect: Rect,
@@ -365,24 +332,7 @@ pub fn draw_toggle(
     let r = rect.h * 0.5;
     unsafe {
         if checked {
-            if let Ok(br) = make_grad_brush(
-                dc,
-                rect.x,
-                rect.y,
-                rect.x + rect.w,
-                rect.y + rect.h,
-                theme.accent,
-                theme.accent_2,
-            ) {
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect.d2d(),
-                        radiusX: r,
-                        radiusY: r,
-                    },
-                    &br,
-                );
-            }
+            fill_rr(dc, rect, r, theme.accent);
         } else {
             let bg = if hovered {
                 theme.hover_bg
@@ -390,11 +340,11 @@ pub fn draw_toggle(
                 theme.pill_bg
             };
             fill_rr(dc, rect, r, bg);
-            stroke_rr(dc, rect, r, 1.1, theme.card_border);
+            stroke_rr(dc, rect, r, 1.0, theme.card_border);
         }
 
-        let pad = 3.0;
-        let knob_r = (rect.h - pad * 2.0) * 0.5 + if hovered { 0.6 } else { 0.0 };
+        let pad = 2.5;
+        let knob_r = (rect.h - pad * 2.0) * 0.5;
         let kx = if checked {
             rect.x + rect.w - pad - knob_r
         } else {
@@ -402,21 +352,12 @@ pub fn draw_toggle(
         };
         let ky = rect.y + rect.h * 0.5;
 
-        // Subtle knob shadow
-        if let Ok(sh) = dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.24), None) {
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: kx, y: ky + 1.0 },
-                    radiusX: knob_r,
-                    radiusY: knob_r,
-                },
-                &sh,
-            );
-        }
-        let knob_color = if checked || theme.dark {
-            rgba(1.0, 1.0, 1.0, 0.98)
+        let knob_color = if checked {
+            theme.accent_fg
+        } else if theme.dark {
+            rgba(0.85, 0.85, 0.88, 0.92)
         } else {
-            rgba(0.35, 0.42, 0.54, 0.90)
+            rgba(0.36, 0.36, 0.40, 0.90)
         };
         if let Ok(kb) = dc.CreateSolidColorBrush(&knob_color, None) {
             dc.FillEllipse(
@@ -431,7 +372,7 @@ pub fn draw_toggle(
     }
 }
 
-/// Draws a precision slider + glowing thumb + numeric value badge.
+/// Crisp flat slider + compact 4dp numeric badge.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_slider(
     dc: &ID2D1DeviceContext5,
@@ -445,7 +386,7 @@ pub fn draw_slider(
 ) {
     let ratio = clamp01(ratio);
     let cy = track_rect.y + track_rect.h * 0.5;
-    let bar_h = 5.0;
+    let bar_h = 3.5;
     let bar_rect = Rect {
         x: track_rect.x,
         y: cy - bar_h * 0.5,
@@ -453,50 +394,31 @@ pub fn draw_slider(
         h: bar_h,
     };
 
-    fill_rr(dc, bar_rect, 2.5, theme.pill_bg);
+    fill_rr(dc, bar_rect, 1.75, theme.pill_bg);
 
-    let fill_w = (bar_rect.w * ratio).max(4.0);
+    let fill_w = (bar_rect.w * ratio).max(3.5);
+    fill_rr(
+        dc,
+        Rect {
+            x: bar_rect.x,
+            y: bar_rect.y,
+            w: fill_w,
+            h: bar_h,
+        },
+        1.75,
+        theme.accent,
+    );
+
+    let kx = bar_rect.x + bar_rect.w * ratio;
+    let thumb_r = if dragging {
+        6.5
+    } else if hovered {
+        6.0
+    } else {
+        5.2
+    };
     unsafe {
-        if let Ok(br) = make_grad_brush(
-            dc,
-            bar_rect.x,
-            bar_rect.y,
-            bar_rect.x + fill_w,
-            bar_rect.y,
-            theme.accent,
-            theme.accent_2,
-        ) {
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: bar_rect.x,
-                        top: bar_rect.y,
-                        right: bar_rect.x + fill_w,
-                        bottom: bar_rect.y + bar_h,
-                    },
-                    radiusX: 2.5,
-                    radiusY: 2.5,
-                },
-                &br,
-            );
-        }
-
-        let kx = bar_rect.x + bar_rect.w * ratio;
-        if hovered || dragging {
-            let halo_c = rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.30);
-            if let Ok(hb) = dc.CreateSolidColorBrush(&halo_c, None) {
-                dc.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: kx, y: cy },
-                        radiusX: 11.5,
-                        radiusY: 11.5,
-                    },
-                    &hb,
-                );
-            }
-        }
-        let thumb_r = if dragging { 8.0 } else if hovered { 7.5 } else { 6.5 };
-        if let Ok(outer) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.98), None) {
+        if let Ok(outer) = dc.CreateSolidColorBrush(&theme.accent, None) {
             dc.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: kx, y: cy },
@@ -506,30 +428,29 @@ pub fn draw_slider(
                 &outer,
             );
         }
-        if let Ok(inner) = dc.CreateSolidColorBrush(&theme.accent, None) {
+        if let Ok(inner) = dc.CreateSolidColorBrush(&theme.accent_fg, None) {
             dc.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: kx, y: cy },
-                    radiusX: thumb_r * 0.52,
-                    radiusY: thumb_r * 0.52,
+                    radiusX: thumb_r * 0.38,
+                    radiusY: thumb_r * 0.38,
                 },
                 &inner,
             );
         }
     }
 
-    // Tabular value badge right of slider
     let badge = Rect {
-        x: track_rect.x + track_rect.w + 12.0,
-        y: cy - 11.0,
-        w: 52.0,
-        h: 22.0,
+        x: track_rect.x + track_rect.w + 10.0,
+        y: cy - 10.0,
+        w: 48.0,
+        h: 20.0,
     };
-    fill_rr(dc, badge, 6.0, theme.pill_bg);
+    fill_rr(dc, badge, 4.0, theme.pill_bg);
     draw_text_s(dc, value_label, fmt_badge, badge, theme.text_primary);
 }
 
-/// Draws a 2-option Segmented Control pill.
+/// Crisp flat 2-option segmented control (5dp outer radius, 3.5dp active pill).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_segmented(
     dc: &ID2D1DeviceContext5,
@@ -540,10 +461,10 @@ pub fn draw_segmented(
     theme: &Theme,
     fmt: &IDWriteTextFormat,
 ) {
-    fill_rr(dc, rect, 9.0, theme.pill_bg);
-    stroke_rr(dc, rect, 9.0, 1.0, theme.card_border);
+    fill_rr(dc, rect, 5.0, theme.pill_bg);
+    stroke_rr(dc, rect, 5.0, 1.0, theme.card_border);
 
-    let pad = 3.0;
+    let pad = 2.0;
     let seg_w = (rect.w - pad * 2.0) * 0.5;
     for (i, label) in labels.iter().enumerate() {
         let sr = Rect {
@@ -553,37 +474,18 @@ pub fn draw_segmented(
             h: rect.h - pad * 2.0,
         };
         if i == active_idx {
-            unsafe {
-                if let Ok(br) = make_grad_brush(
-                    dc,
-                    sr.x,
-                    sr.y,
-                    sr.x + sr.w,
-                    sr.y + sr.h,
-                    theme.accent,
-                    theme.accent_2,
-                ) {
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: sr.d2d(),
-                            radiusX: 6.5,
-                            radiusY: 6.5,
-                        },
-                        &br,
-                    );
-                }
-            }
-            draw_text_s(dc, label, fmt, sr, rgba(1.0, 1.0, 1.0, 0.98));
+            fill_rr(dc, sr, 3.5, theme.accent);
+            draw_text_s(dc, label, fmt, sr, theme.accent_fg);
         } else {
             if hovered_idx == Some(i) {
-                fill_rr(dc, sr, 6.5, theme.hover_bg);
+                fill_rr(dc, sr, 3.5, theme.hover_bg);
             }
             draw_text_s(dc, label, fmt, sr, theme.text_secondary);
         }
     }
 }
 
-/// Draws a visual Material Preview Card (Solid / Acrylic) with borderless pill preview.
+/// Compact architectural Material Preview Card (6dp radius, neutral tonal surface, zero neon orbs).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_material_card(
     dc: &ID2D1DeviceContext5,
@@ -603,12 +505,12 @@ pub fn draw_material_card(
     } else {
         theme.card_bg
     };
-    fill_rr(dc, rect, 12.0, bg);
+    fill_rr(dc, rect, 6.0, bg);
     stroke_rr(
         dc,
         rect,
-        12.0,
-        if selected { 1.8 } else { 1.0 },
+        6.0,
+        if selected { 1.4 } else { 1.0 },
         if selected {
             theme.accent
         } else {
@@ -616,116 +518,113 @@ pub fn draw_material_card(
         },
     );
 
-    // Mini wallpaper preview viewport inside card
+    // Compact neutral desktop preview strip
     let pv = Rect {
-        x: rect.x + 12.0,
-        y: rect.y + 10.0,
-        w: rect.w - 24.0,
-        h: 64.0,
+        x: rect.x + 8.0,
+        y: rect.y + 8.0,
+        w: rect.w - 16.0,
+        h: 48.0,
     };
-    unsafe {
-        let (c0, c1) = match material {
-            GlassMaterial::Acrylic => (rgba(0.10, 0.36, 0.70, 0.92), rgba(0.32, 0.24, 0.72, 0.92)),
-            GlassMaterial::Solid => (rgba(0.18, 0.24, 0.36, 0.92), rgba(0.10, 0.13, 0.22, 0.95)),
-        };
-        if let Ok(bg_br) = make_grad_brush(dc, pv.x, pv.y, pv.x + pv.w, pv.y + pv.h, c0, c1) {
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: pv.d2d(),
-                    radiusX: 8.5,
-                    radiusY: 8.5,
-                },
-                &bg_br,
-            );
-        }
-
-        // Colorful background orbs inside preview to showcase Acrylic translucency vs Solid fill
-        if let Ok(orb1) = dc.CreateSolidColorBrush(&rgba(0.96, 0.48, 0.70, 0.55), None) {
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: pv.x + pv.w * 0.30,
-                        y: pv.y + pv.h * 0.44,
-                    },
-                    radiusX: 26.0,
-                    radiusY: 18.0,
-                },
-                &orb1,
-            );
-        }
-        if let Ok(orb2) = dc.CreateSolidColorBrush(&rgba(0.22, 0.84, 0.96, 0.52), None) {
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: pv.x + pv.w * 0.72,
-                        y: pv.y + pv.h * 0.54,
-                    },
-                    radiusX: 24.0,
-                    radiusY: 16.0,
-                },
-                &orb2,
-            );
-        }
-
-        // Mini Dynamic Island Pill centered inside preview (borderless & shadowless!)
-        let mp = Rect {
-            x: pv.x + (pv.w - 118.0) * 0.5,
-            y: pv.y + 18.0,
-            w: 118.0,
-            h: 28.0,
-        };
-        match material {
-            GlassMaterial::Acrylic => {
-                fill_rr(dc, mp, 14.0, rgba(0.06, 0.08, 0.12, 0.62));
-            }
-            GlassMaterial::Solid => {
-                fill_rr(dc, mp, 14.0, rgba(0.03, 0.035, 0.05, 0.99));
+    let pv_bg = match material {
+        GlassMaterial::Solid => {
+            if theme.dark {
+                rgba(0.16, 0.16, 0.18, 0.95)
+            } else {
+                rgba(0.86, 0.86, 0.89, 0.95)
             }
         }
-        // Mini orb & bars inside preview pill
+        GlassMaterial::Acrylic => {
+            if theme.dark {
+                rgba(0.22, 0.23, 0.25, 0.95)
+            } else {
+                rgba(0.82, 0.84, 0.87, 0.95)
+            }
+        }
+    };
+    fill_rr(dc, pv, 4.0, pv_bg);
+
+    // Subtle geometric desktop blocks behind the pill to showcase Acrylic translucency vs Solid opacity
+    let block_col = if theme.dark {
+        rgba(1.0, 1.0, 1.0, 0.14)
+    } else {
+        rgba(0.0, 0.0, 0.0, 0.10)
+    };
+    fill_rr(
+        dc,
+        Rect {
+            x: pv.x + pv.w * 0.22,
+            y: pv.y + 8.0,
+            w: 44.0,
+            h: 32.0,
+        },
+        3.0,
+        block_col,
+    );
+    fill_rr(
+        dc,
+        Rect {
+            x: pv.x + pv.w * 0.56,
+            y: pv.y + 12.0,
+            w: 52.0,
+            h: 26.0,
+        },
+        3.0,
+        block_col,
+    );
+
+    // Mini Dynamic Island pill (authentic 3.5:1 ratio)
+    let mp = Rect {
+        x: pv.x + (pv.w - 92.0) * 0.5,
+        y: pv.y + 13.0,
+        w: 92.0,
+        h: 22.0,
+    };
+    match material {
+        GlassMaterial::Solid => fill_rr(dc, mp, 11.0, rgba(0.05, 0.05, 0.06, 0.99)),
+        GlassMaterial::Acrylic => fill_rr(dc, mp, 11.0, rgba(0.08, 0.09, 0.11, 0.68)),
+    }
+    // Minimal monochrome dot + 3 bars inside preview pill
+    fill_rr(
+        dc,
+        Rect {
+            x: mp.x + 8.0,
+            y: mp.y + 7.0,
+            w: 8.0,
+            h: 8.0,
+        },
+        4.0,
+        rgba(0.95, 0.95, 0.96, 0.92),
+    );
+    for (i, h) in [6.0f32, 11.0, 5.0].iter().enumerate() {
         fill_rr(
             dc,
             Rect {
-                x: mp.x + 6.0,
-                y: mp.y + 6.0,
-                w: 16.0,
-                h: 16.0,
+                x: mp.x + mp.w - 20.0 + (i as f32) * 4.2,
+                y: mp.y + (mp.h - h) * 0.5,
+                w: 2.2,
+                h: *h,
             },
-            5.0,
-            rgba(0.38, 0.78, 1.0, 0.95),
+            1.1,
+            rgba(0.95, 0.95, 0.96, 0.88),
         );
-        for (i, h) in [7.0f32, 14.0, 10.0, 6.0].iter().enumerate() {
-            fill_rr(
-                dc,
-                Rect {
-                    x: mp.x + mp.w - 26.0 + (i as f32) * 4.8,
-                    y: mp.y + (mp.h - h) * 0.5,
-                    w: 2.6,
-                    h: *h,
-                },
-                1.3,
-                rgba(0.95, 0.98, 1.0, 0.92),
-            );
-        }
     }
 
-    // Selected checkmark badge
     if selected {
-        let cx = rect.x + rect.w - 22.0;
-        let cy = rect.y + 22.0;
+        let cx = rect.x + rect.w - 16.0;
+        let cy = rect.y + 16.0;
         unsafe {
             if let Ok(br) = dc.CreateSolidColorBrush(&theme.accent, None) {
                 dc.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: cx, y: cy },
-                        radiusX: 9.0,
-                        radiusY: 9.0,
+                        radiusX: 7.5,
+                        radiusY: 7.5,
                     },
                     &br,
                 );
             }
         }
-        svg.draw(dc, IconKind::Check, cx, cy, 12.0, 0xFFFFFF, 1.0);
+        svg.draw(dc, IconKind::Check, cx, cy, 10.0, theme.accent_fg_hex, 1.0);
     }
 
     draw_text_s(
@@ -733,10 +632,10 @@ pub fn draw_material_card(
         material.label_zh(),
         fmt_title,
         Rect {
-            x: rect.x + 12.0,
-            y: pv.y + pv.h + 10.0,
-            w: rect.w - 24.0,
-            h: 20.0,
+            x: rect.x + 10.0,
+            y: pv.y + pv.h + 7.0,
+            w: rect.w - 20.0,
+            h: 18.0,
         },
         theme.text_primary,
     );
@@ -745,15 +644,16 @@ pub fn draw_material_card(
         material.subtitle_zh(),
         fmt_sub,
         Rect {
-            x: rect.x + 12.0,
-            y: pv.y + pv.h + 30.0,
-            w: rect.w - 24.0,
-            h: 18.0,
+            x: rect.x + 10.0,
+            y: pv.y + pv.h + 25.0,
+            w: rect.w - 20.0,
+            h: 16.0,
         },
-        theme.text_secondary,
+        theme.text_muted,
     );
 }
 
+/// Crisp flat action button (5dp radius, solid monochrome primary / bordered secondary).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_action_button(
     dc: &ID2D1DeviceContext5,
@@ -767,36 +667,26 @@ pub fn draw_action_button(
     fmt: &IDWriteTextFormat,
 ) {
     if primary {
-        unsafe {
-            if let Ok(br) = make_grad_brush(
-                dc,
-                rect.x,
-                rect.y,
-                rect.x + rect.w,
-                rect.y + rect.h,
-                theme.accent,
-                theme.accent_2,
-            ) {
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect.d2d(),
-                        radiusX: 9.0,
-                        radiusY: 9.0,
-                    },
-                    &br,
-                );
-            }
-        }
+        fill_rr(dc, rect, 5.0, theme.accent);
         if hovered {
-            fill_rr(dc, rect, 9.0, rgba(1.0, 1.0, 1.0, 0.12));
+            fill_rr(
+                dc,
+                rect,
+                5.0,
+                if theme.dark {
+                    rgba(0.0, 0.0, 0.0, 0.12)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.14)
+                },
+            );
         }
         svg.draw(
             dc,
             icon,
-            rect.x + 20.0,
+            rect.x + 16.0,
             rect.y + rect.h * 0.5,
-            15.0,
-            0xFFFFFF,
+            14.0,
+            theme.accent_fg_hex,
             0.96,
         );
         draw_text_s(
@@ -804,31 +694,31 @@ pub fn draw_action_button(
             label,
             fmt,
             Rect {
-                x: rect.x + 26.0,
+                x: rect.x + 22.0,
                 y: rect.y,
-                w: rect.w - 30.0,
+                w: rect.w - 26.0,
                 h: rect.h,
             },
-            rgba(1.0, 1.0, 1.0, 0.98),
+            theme.accent_fg,
         );
     } else {
         fill_rr(
             dc,
             rect,
-            9.0,
+            5.0,
             if hovered {
                 theme.hover_bg
             } else {
                 theme.card_bg
             },
         );
-        stroke_rr(dc, rect, 9.0, 1.0, theme.card_border);
+        stroke_rr(dc, rect, 5.0, 1.0, theme.card_border);
         svg.draw(
             dc,
             icon,
-            rect.x + 20.0,
+            rect.x + 16.0,
             rect.y + rect.h * 0.5,
-            15.0,
+            14.0,
             theme.icon_primary,
             0.88,
         );
@@ -837,9 +727,9 @@ pub fn draw_action_button(
             label,
             fmt,
             Rect {
-                x: rect.x + 26.0,
+                x: rect.x + 22.0,
                 y: rect.y,
-                w: rect.w - 30.0,
+                w: rect.w - 26.0,
                 h: rect.h,
             },
             theme.text_primary,

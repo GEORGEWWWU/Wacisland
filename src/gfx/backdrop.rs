@@ -570,11 +570,11 @@ impl WindowSwapChainComposition {
         let root = compositor.CreateContainerVisual()?;
         root.SetSize(Vector2::new(width_px, height_px))?;
 
-        // On Windows 10 (no DWMWA_WINDOW_CORNER_PREFERENCE), clip root visual to 12dp rounded corners!
+        // On Windows 10 (no DWMWA_WINDOW_CORNER_PREFERENCE), clip root visual to crisp 8dp rounded corners!
         let mut root_clip = None;
         if !os.is_win11() {
             if let Ok(geom) = compositor.CreateRoundedRectangleGeometry() {
-                let r = 12.0 * (dpi / 96.0);
+                let r = 8.0 * (dpi / 96.0);
                 let _ = geom.SetOffset(Vector2::new(0.0, 0.0));
                 let _ = geom.SetSize(Vector2::new(width_px, height_px));
                 let _ = geom.SetCornerRadius(Vector2::new(r, r));

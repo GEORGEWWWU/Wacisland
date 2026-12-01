@@ -37,7 +37,6 @@ fn generate_ico(path: &Path) -> std::io::Result<()> {
     }
 
     let mut file = File::create(path)?;
-    // ICONDIR header: reserved(2), type=1(2), count(2)
     file.write_all(&0u16.to_le_bytes())?;
     file.write_all(&1u16.to_le_bytes())?;
     file.write_all(&(png_blobs.len() as u16).to_le_bytes())?;
@@ -45,9 +44,9 @@ fn generate_ico(path: &Path) -> std::io::Result<()> {
     let mut offset: u32 = 6 + (png_blobs.len() as u32) * 16;
     for &(size, ref blob) in &png_blobs {
         let dim: u8 = if size >= 256 { 0 } else { size as u8 };
-        file.write_all(&[dim, dim, 0, 0])?; // w, h, color_count, reserved
-        file.write_all(&1u16.to_le_bytes())?; // planes
-        file.write_all(&32u16.to_le_bytes())?; // bpp
+        file.write_all(&[dim, dim, 0, 0])?;
+        file.write_all(&1u16.to_le_bytes())?;
+        file.write_all(&32u16.to_le_bytes())?;
         file.write_all(&(blob.len() as u32).to_le_bytes())?;
         file.write_all(&offset.to_le_bytes())?;
         offset += blob.len() as u32;
@@ -96,112 +95,50 @@ fn blend(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Minimalist modern obsidian-and-white Dynamic Island icon (zero neon/blue-purple gradients).
 fn sample_icon(u: f32, v: f32, px_size: f32) -> [f32; 4] {
     let x = u * 256.0;
     let y = v * 256.0;
     let aa = (256.0 / px_size).max(1.0);
 
-    // Outer squircle background
-    let d_bg = sd_rounded_box(x, y, 128.0, 128.0, 114.0, 114.0, 54.0);
+    // 1. Matte Obsidian Squircle (#141417 with subtle neutral vertical depth)
+    let d_bg = sd_rounded_box(x, y, 128.0, 128.0, 112.0, 112.0, 52.0);
     let bg_mask = 1.0 - smoothstep(-aa * 0.7, aa * 0.7, d_bg);
     if bg_mask <= 0.001 {
         return [0.0; 4];
     }
 
-    let diag = clamp01((u + v) * 0.5);
-    let mut r = 0.043 + 0.032 * (1.0 - (diag - 0.5).abs() * 2.0);
-    let mut g = 0.063 + 0.048 * (1.0 - (diag - 0.5).abs() * 2.0);
-    let mut b = 0.125 + 0.085 * (1.0 - (diag - 0.5).abs() * 2.0);
+    let shade = 0.078 + (1.0 - v) * 0.018;
+    let mut col = [shade, shade, shade + 0.008, bg_mask];
 
-    // Soft cyan-indigo top-left ambient nebula
-    let d1 = ((u - 0.28).powi(2) + (v - 0.24).powi(2)).sqrt();
-    let n1 = (1.0 - smoothstep(0.0, 0.68, d1)).powf(1.6) * 0.52;
-    r += 0.22 * n1;
-    g += 0.74 * n1;
-    b += 0.97 * n1;
-
-    // Soft violet bottom-right nebula
-    let d2 = ((u - 0.76).powi(2) + (v - 0.74).powi(2)).sqrt();
-    let n2 = (1.0 - smoothstep(0.0, 0.62, d2)).powf(1.6) * 0.45;
-    r += 0.66 * n2;
-    g += 0.33 * n2;
-    b += 0.97 * n2;
-
-    let mut col = [clamp01(r), clamp01(g), clamp01(b), bg_mask];
-
-    // Outer glass rim highlight
-    let rim_w = 3.2;
-    let d_rim = (d_bg + 2.0).abs() - rim_w * 0.5;
+    // Subtle 1px neutral top-to-bottom hairline border
+    let d_rim = (d_bg + 1.8).abs() - 1.5;
     let rim_mask = (1.0 - smoothstep(-aa * 0.6, aa * 0.6, d_rim)) * bg_mask;
     if rim_mask > 0.001 {
-        let top_left = clamp01(1.15 - (u + v) * 0.72);
-        let bot_right = clamp01((u + v) * 0.72 - 0.55);
-        let rim_a = (0.14 + 0.46 * top_left + 0.28 * bot_right) * rim_mask;
-        let rr = 0.78 + 0.22 * top_left;
-        let rg = 0.85 + 0.15 * top_left - 0.25 * bot_right;
-        let rb = 1.0;
-        col = blend(col, [rr, rg, rb, rim_a]);
+        col = blend(col, [1.0, 1.0, 1.0, 0.11 * rim_mask]);
     }
 
-    // Center Floating Liquid Glass Island Pill
-    let d_pill = sd_rounded_box(x, y, 128.0, 128.0, 90.0, 40.0, 40.0);
-
-    // Subtle dark outer drop shadow beneath pill
-    let d_shadow = sd_rounded_box(x, y - 5.0, 128.0, 128.0, 92.0, 42.0, 42.0);
-    let shadow_a = (1.0 - smoothstep(-4.0, 16.0, d_shadow)) * 0.48 * bg_mask;
-    col = blend(col, [0.0, 0.0, 0.02, shadow_a]);
-
+    // 2. Crisp Pure White Dynamic Island Capsule (#F4F4F5)
+    let d_pill = sd_rounded_box(x, y, 128.0, 128.0, 84.0, 30.0, 30.0);
     let pill_mask = 1.0 - smoothstep(-aa * 0.7, aa * 0.7, d_pill);
     if pill_mask > 0.001 {
-        let pv = clamp01((y - 88.0) / 80.0);
-        let pr = 0.03 + 0.08 * (1.0 - pv);
-        let pg = 0.045 + 0.10 * (1.0 - pv);
-        let pb = 0.09 + 0.14 * (1.0 - pv);
-        col = blend(col, [pr, pg, pb, 0.94 * pill_mask]);
-
-        // Top inner specular meniscus
-        let d_sheen = sd_rounded_box(x, y, 128.0, 96.0, 52.0, 1.5, 1.5);
-        let sheen_a = (1.0 - smoothstep(-aa, aa * 1.4, d_sheen)) * 0.34 * pill_mask;
-        col = blend(col, [1.0, 1.0, 1.0, sheen_a]);
+        col = blend(col, [0.957, 0.957, 0.961, pill_mask]);
     }
 
-    // Pill liquid glass rim
-    let d_pill_rim = (d_pill + 1.4).abs() - 1.7;
-    let pill_rim_mask = 1.0 - smoothstep(-aa * 0.6, aa * 0.6, d_pill_rim);
-    if pill_rim_mask > 0.001 {
-        let tl = clamp01(1.1 - ((x - 38.0) / 180.0 + (y - 88.0) / 80.0) * 0.55);
-        let alpha = (0.28 + 0.56 * tl) * pill_rim_mask;
-        col = blend(col, [0.82 + 0.18 * tl, 0.91 + 0.09 * tl, 1.0, alpha]);
+    // 3. Minimalist Left Sensor Dot (#141417)
+    let d_dot = ((x - 76.0).powi(2) + (y - 128.0).powi(2)).sqrt() - 11.0;
+    let dot_mask = (1.0 - smoothstep(-aa * 0.7, aa * 0.7, d_dot)) * pill_mask;
+    if dot_mask > 0.001 {
+        col = blend(col, [0.078, 0.078, 0.090, dot_mask]);
     }
 
-    // Left vibrant album orb
-    let d_orb = ((x - 80.0).powi(2) + (y - 128.0).powi(2)).sqrt() - 22.0;
-    let orb_mask = 1.0 - smoothstep(-aa * 0.7, aa * 0.7, d_orb);
-    if orb_mask > 0.001 {
-        let t = clamp01(((x - 58.0) + (y - 106.0)) / 88.0);
-        let or = 0.22 + 0.71 * t;
-        let og = 0.74 - 0.44 * t;
-        let ob = 0.97 - 0.37 * t;
-        col = blend(col, [or, og, ob, orb_mask]);
-
-        // Specular highlight dot inside orb
-        let d_hi = ((x - 73.0).powi(2) + (y - 121.0).powi(2)).sqrt() - 7.5;
-        let hi_a = (1.0 - smoothstep(-2.0, 4.0, d_hi)) * 0.40 * orb_mask;
-        col = blend(col, [1.0, 1.0, 1.0, hi_a]);
-    }
-
-    // 4 Audio Spectrum Bars on the right
-    let bars: &[(f32, f32, [f32; 3])] = &[
-        (134.5, 11.0, [0.22, 0.74, 0.97]),
-        (149.5, 22.0, [0.51, 0.55, 0.97]),
-        (164.5, 16.5, [0.75, 0.52, 0.99]),
-        (179.5, 9.0, [0.96, 0.45, 0.71]),
-    ];
-    for &(bx, half_h, rgb) in bars {
-        let d_bar = sd_rounded_box(x, y, bx, 128.0, 4.8, half_h, 4.8);
-        let bar_mask = 1.0 - smoothstep(-aa * 0.7, aa * 0.7, d_bar);
+    // 4. Minimalist 3-Bar Sound Cutout on Right (#141417)
+    let bars: &[(f32, f32)] = &[(152.0, 8.0), (168.0, 16.0), (184.0, 6.0)];
+    for &(bx, half_h) in bars {
+        let d_bar = sd_rounded_box(x, y, bx, 128.0, 4.0, half_h, 4.0);
+        let bar_mask = (1.0 - smoothstep(-aa * 0.7, aa * 0.7, d_bar)) * pill_mask;
         if bar_mask > 0.001 {
-            col = blend(col, [rgb[0], rgb[1], rgb[2], bar_mask]);
+            col = blend(col, [0.078, 0.078, 0.090, bar_mask]);
         }
     }
 
@@ -222,7 +159,6 @@ fn render_icon_rgba(size: u32) -> Vec<u8> {
                     let u = (px as f32 + (sx as f32 + 0.5) * inv_s) / (size as f32);
                     let v = (py as f32 + (sy as f32 + 0.5) * inv_s) / (size as f32);
                     let c = sample_icon(u, v, size as f32);
-                    // Premultiplied accumulation for clean alpha AA
                     acc[0] += c[0] * c[3];
                     acc[1] += c[1] * c[3];
                     acc[2] += c[2] * c[3];

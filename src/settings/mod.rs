@@ -45,8 +45,8 @@ use crate::settings::components::{
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
 
-pub const SETTINGS_W_DIP: f32 = 820.0;
-pub const SETTINGS_H_DIP: f32 = 556.0;
+pub const SETTINGS_W_DIP: f32 = 760.0;
+pub const SETTINGS_H_DIP: f32 = 520.0;
 pub const SETTINGS_TELEMETRY_TIMER_ID: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +277,7 @@ impl SettingsWindow {
             let text_font = windows_version().ui_text_font();
             let fmt_brand = gpu.create_text_format(
                 display_font,
-                16.5,
+                14.5,
                 DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -285,7 +285,7 @@ impl SettingsWindow {
             )?;
             let fmt_page_title = gpu.create_text_format(
                 font,
-                21.0,
+                18.0,
                 DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -293,7 +293,7 @@ impl SettingsWindow {
             )?;
             let fmt_section = gpu.create_text_format(
                 font,
-                12.5,
+                12.0,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -301,7 +301,7 @@ impl SettingsWindow {
             )?;
             let fmt_row_title = gpu.create_text_format(
                 font,
-                13.5,
+                12.8,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -309,7 +309,7 @@ impl SettingsWindow {
             )?;
             let fmt_row_sub = gpu.create_text_format(
                 font,
-                11.8,
+                11.2,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -317,7 +317,7 @@ impl SettingsWindow {
             )?;
             let fmt_nav = gpu.create_text_format(
                 font,
-                13.2,
+                12.5,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -325,7 +325,7 @@ impl SettingsWindow {
             )?;
             let fmt_badge = gpu.create_text_format(
                 text_font,
-                11.2,
+                10.8,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -333,7 +333,7 @@ impl SettingsWindow {
             )?;
             let fmt_stat_val = gpu.create_text_format(
                 display_font,
-                20.0,
+                18.0,
                 DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -341,7 +341,7 @@ impl SettingsWindow {
             )?;
             let fmt_btn = gpu.create_text_format(
                 font,
-                12.6,
+                12.0,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -631,8 +631,8 @@ impl SettingsWindow {
             self.dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-            // Translucent Acrylic glass overlay tint (rounded on Win10)
-            let win_r = if windows_version().is_win11() { 0.0 } else { 12.0 };
+            // Translucent Acrylic glass overlay tint (crisp 8dp rounded on Win10)
+            let win_r = if windows_version().is_win11() { 0.0 } else { 8.0 };
             fill_rr(
                 &self.dc,
                 Rect {
@@ -645,8 +645,8 @@ impl SettingsWindow {
                 theme.window_tint,
             );
 
-            // --- Left Navigation Rail (208 dp) ---
-            let rail_w = 208.0;
+            // --- Compact Left Navigation Rail (172 dp) ---
+            let rail_w = 172.0;
             fill_rr(
                 &self.dc,
                 Rect {
@@ -677,26 +677,26 @@ impl SettingsWindow {
                 rect: Rect {
                     x: 0.0,
                     y: 0.0,
-                    w: SETTINGS_W_DIP - 92.0,
-                    h: 46.0,
+                    w: SETTINGS_W_DIP - 80.0,
+                    h: 40.0,
                 },
             });
 
-            // Brand header inside rail
+            // Compact Brand Header inside rail
             let brand_box = Rect {
-                x: 18.0,
-                y: 22.0,
-                w: 36.0,
-                h: 36.0,
+                x: 14.0,
+                y: 16.0,
+                w: 28.0,
+                h: 28.0,
             };
-            fill_rr(&self.dc, brand_box, 10.0, theme.active_bg);
-            stroke_rr(&self.dc, brand_box, 10.0, 1.0, theme.card_border);
+            fill_rr(&self.dc, brand_box, 6.0, theme.active_bg);
+            stroke_rr(&self.dc, brand_box, 6.0, 1.0, theme.card_border);
             self.svg.draw(
                 &self.dc,
                 IconKind::Brand,
-                brand_box.x + 18.0,
-                brand_box.y + 18.0,
-                21.0,
+                brand_box.x + 14.0,
+                brand_box.y + 14.0,
+                18.0,
                 theme.accent_hex,
                 1.0,
             );
@@ -705,27 +705,27 @@ impl SettingsWindow {
                 "Wacisland",
                 &self.fmt_brand,
                 Rect {
-                    x: 64.0,
-                    y: 20.0,
-                    w: 130.0,
-                    h: 22.0,
+                    x: 50.0,
+                    y: 14.0,
+                    w: 112.0,
+                    h: 18.0,
                 },
                 theme.text_primary,
             );
             draw_text_s(
                 &self.dc,
-                "v0.1.0 · GPU Native",
+                "v0.1.0 · Native",
                 &self.fmt_row_sub,
                 Rect {
-                    x: 64.0,
-                    y: 41.0,
-                    w: 130.0,
-                    h: 16.0,
+                    x: 50.0,
+                    y: 31.0,
+                    w: 112.0,
+                    h: 14.0,
                 },
                 theme.text_muted,
             );
 
-            // Nav items
+            // Nav items (tight 32dp rows, 5dp radius)
             let nav_items = [
                 (SettingsTab::Appearance, IconKind::Sparkles, "外观与材质"),
                 (SettingsTab::Media, IconKind::Music, "媒体与待机"),
@@ -734,10 +734,10 @@ impl SettingsWindow {
             ];
             for (i, (tab, icon, label)) in nav_items.iter().enumerate() {
                 let nr = Rect {
-                    x: 12.0,
-                    y: 84.0 + (i as f32) * 44.0,
-                    w: rail_w - 24.0,
-                    h: 38.0,
+                    x: 8.0,
+                    y: 62.0 + (i as f32) * 36.0,
+                    w: rail_w - 16.0,
+                    h: 32.0,
                 };
                 self.zones.push(HitZone {
                     id: ControlId::Nav(*tab),
@@ -746,30 +746,29 @@ impl SettingsWindow {
                 let active = self.active_tab == *tab;
                 let hovered = self.hovered == Some(ControlId::Nav(*tab));
                 if active {
-                    fill_rr(&self.dc, nr, 9.0, theme.active_bg);
-                    // Left Fluent accent indicator pill
+                    fill_rr(&self.dc, nr, 5.0, theme.active_bg);
                     fill_rr(
                         &self.dc,
                         Rect {
-                            x: nr.x + 2.0,
-                            y: nr.y + 9.0,
-                            w: 3.5,
-                            h: 20.0,
+                            x: nr.x + 1.5,
+                            y: nr.y + 8.0,
+                            w: 2.5,
+                            h: 16.0,
                         },
-                        1.75,
+                        1.25,
                         theme.accent,
                     );
                 } else if hovered {
-                    fill_rr(&self.dc, nr, 9.0, theme.hover_bg);
+                    fill_rr(&self.dc, nr, 5.0, theme.hover_bg);
                 }
                 self.svg.draw(
                     &self.dc,
                     *icon,
-                    nr.x + 22.0,
+                    nr.x + 18.0,
                     nr.y + nr.h * 0.5,
-                    16.5,
+                    14.5,
                     if active {
-                        theme.accent_hex
+                        theme.icon_primary
                     } else {
                         theme.icon_muted
                     },
@@ -780,9 +779,9 @@ impl SettingsWindow {
                     label,
                     &self.fmt_nav,
                     Rect {
-                        x: nr.x + 40.0,
+                        x: nr.x + 34.0,
                         y: nr.y,
-                        w: nr.w - 46.0,
+                        w: nr.w - 40.0,
                         h: nr.h,
                     },
                     if active {
@@ -793,67 +792,66 @@ impl SettingsWindow {
                 );
             }
 
-            // Bottom Mini Telemetry Pill on Rail
+            // Compact Bottom Telemetry Card on Rail
             let tele = Rect {
-                x: 14.0,
-                y: SETTINGS_H_DIP - 68.0,
-                w: rail_w - 28.0,
-                h: 52.0,
+                x: 8.0,
+                y: SETTINGS_H_DIP - 54.0,
+                w: rail_w - 16.0,
+                h: 44.0,
             };
             draw_card(&self.dc, tele, &theme);
-            // Green live GPU dot
             fill_rr(
                 &self.dc,
                 Rect {
-                    x: tele.x + 12.0,
-                    y: tele.y + 13.0,
-                    w: 7.0,
-                    h: 7.0,
+                    x: tele.x + 10.0,
+                    y: tele.y + 11.0,
+                    w: 6.0,
+                    h: 6.0,
                 },
-                3.5,
-                rgba(0.20, 0.85, 0.54, 0.96),
+                3.0,
+                rgba(0.18, 0.80, 0.48, 0.95),
             );
             draw_text_s(
                 &self.dc,
                 &format!("内存 {:.1} MB", ws_mb),
                 &self.fmt_section,
                 Rect {
-                    x: tele.x + 25.0,
-                    y: tele.y + 8.0,
-                    w: tele.w - 32.0,
-                    h: 17.0,
+                    x: tele.x + 21.0,
+                    y: tele.y + 6.0,
+                    w: tele.w - 26.0,
+                    h: 16.0,
                 },
                 theme.text_primary,
             );
             draw_text_s(
                 &self.dc,
                 if gpu.is_hardware {
-                    "GPU 硬件加速运行中"
+                    "GPU 硬件加速"
                 } else {
-                    "WARP 回退渲染"
+                    "WARP 回退"
                 },
                 &self.fmt_row_sub,
                 Rect {
-                    x: tele.x + 12.0,
-                    y: tele.y + 28.0,
-                    w: tele.w - 20.0,
-                    h: 16.0,
+                    x: tele.x + 10.0,
+                    y: tele.y + 23.0,
+                    w: tele.w - 16.0,
+                    h: 15.0,
                 },
                 theme.text_muted,
             );
 
-            // --- Window Caption Buttons (Top-Right) ---
+            // --- Window Caption Buttons (Top-Right, crisp 5dp) ---
             let min_r = Rect {
-                x: SETTINGS_W_DIP - 84.0,
+                x: SETTINGS_W_DIP - 74.0,
                 y: 8.0,
-                w: 36.0,
-                h: 30.0,
+                w: 32.0,
+                h: 26.0,
             };
             let close_r = Rect {
-                x: SETTINGS_W_DIP - 44.0,
+                x: SETTINGS_W_DIP - 38.0,
                 y: 8.0,
-                w: 36.0,
-                h: 30.0,
+                w: 32.0,
+                h: 26.0,
             };
             self.zones.push(HitZone {
                 id: ControlId::BtnMinimize,
@@ -865,35 +863,35 @@ impl SettingsWindow {
             });
 
             if self.hovered == Some(ControlId::BtnMinimize) {
-                fill_rr(&self.dc, min_r, 7.0, theme.hover_bg);
+                fill_rr(&self.dc, min_r, 5.0, theme.hover_bg);
             }
             self.svg.draw(
                 &self.dc,
                 IconKind::Minimize,
-                min_r.x + 18.0,
-                min_r.y + 15.0,
-                14.0,
+                min_r.x + 16.0,
+                min_r.y + 13.0,
+                13.0,
                 theme.icon_primary,
                 0.85,
             );
 
             let close_hov = self.hovered == Some(ControlId::BtnClose);
             if close_hov {
-                fill_rr(&self.dc, close_r, 7.0, rgba(0.90, 0.22, 0.28, 0.90));
+                fill_rr(&self.dc, close_r, 5.0, rgba(0.86, 0.22, 0.26, 0.92));
             }
             self.svg.draw(
                 &self.dc,
                 IconKind::Close,
-                close_r.x + 18.0,
-                close_r.y + 15.0,
-                14.0,
+                close_r.x + 16.0,
+                close_r.y + 13.0,
+                13.0,
                 if close_hov { 0xFFFFFF } else { theme.icon_primary },
                 0.92,
             );
 
-            // --- Right Content Area ---
-            let content_x = rail_w + 26.0;
-            let content_w = SETTINGS_W_DIP - content_x - 26.0;
+            // --- Right Content Area (tight 18dp horizontal inset) ---
+            let content_x = rail_w + 18.0;
+            let content_w = SETTINGS_W_DIP - content_x - 18.0;
 
             match self.active_tab {
                 SettingsTab::Appearance => {
@@ -922,12 +920,12 @@ impl SettingsWindow {
             // Render active floating dropdown popup LAST so it layers above all cards & intercepts clicks
             if let Some((kind, anchor)) = self.open_dropdown {
                 let options = kind.options();
-                let item_h = 32.0;
-                let popup_h = options.len() as f32 * item_h + 8.0;
-                let py = if anchor.y + anchor.h + 4.0 + popup_h <= SETTINGS_H_DIP - 10.0 {
+                let item_h = 28.0;
+                let popup_h = options.len() as f32 * item_h + 6.0;
+                let py = if anchor.y + anchor.h + 4.0 + popup_h <= SETTINGS_H_DIP - 8.0 {
                     anchor.y + anchor.h + 4.0
                 } else {
-                    (anchor.y - popup_h - 4.0).max(10.0)
+                    (anchor.y - popup_h - 4.0).max(8.0)
                 };
                 let popup_rect = Rect {
                     x: anchor.x,
@@ -953,9 +951,9 @@ impl SettingsWindow {
                     self.zones.push(HitZone {
                         id: ControlId::DropdownOption(kind, i),
                         rect: Rect {
-                            x: popup_rect.x + 4.0,
-                            y: popup_rect.y + 4.0 + (i as f32) * item_h,
-                            w: popup_rect.w - 8.0,
+                            x: popup_rect.x + 3.0,
+                            y: popup_rect.y + 3.0 + (i as f32) * item_h,
+                            w: popup_rect.w - 6.0,
                             h: item_h,
                         },
                     });
@@ -974,35 +972,35 @@ impl SettingsWindow {
             &self.fmt_page_title,
             Rect {
                 x: cx,
-                y: 26.0,
+                y: 16.0,
                 w: cw,
-                h: 30.0,
+                h: 24.0,
             },
             theme.text_primary,
         );
         draw_text_s(
             &self.dc,
-            "基于 Windows.UI.Composition 与 Direct2D 1.3 的实时 GPU 玻璃合成管线",
+            "Direct2D 1.3 + Windows.UI.Composition 原生 GPU 合成管线（Win10 / Win11）",
             &self.fmt_row_sub,
             Rect {
                 x: cx,
-                y: 57.0,
+                y: 42.0,
                 w: cw,
-                h: 18.0,
+                h: 16.0,
             },
-            theme.text_secondary,
+            theme.text_muted,
         );
 
-        // 2 Material Preview Cards (Solid & Acrylic)
-        let gap = 14.0;
+        // 2 Compact Material Preview Cards
+        let gap = 10.0;
         let card_w = (cw - gap) / 2.0;
         let mats = [GlassMaterial::Solid, GlassMaterial::Acrylic];
         for (i, mat) in mats.iter().enumerate() {
             let r = Rect {
                 x: cx + (i as f32) * (card_w + gap),
-                y: 88.0,
+                y: 66.0,
                 w: card_w,
-                h: 130.0,
+                h: 102.0,
             };
             self.zones.push(HitZone {
                 id: ControlId::MaterialCard(*mat),
@@ -1021,273 +1019,123 @@ impl SettingsWindow {
             );
         }
 
-        // Optical Sliders, Performance Mode & Toggles Card
+        // Optical Sliders, Performance Mode & Toggles Card (6 rows x 48dp = 288dp)
+        let row_h = 48.0;
         let card = Rect {
             x: cx,
-            y: 230.0,
+            y: 178.0,
             w: cw,
-            h: 306.0,
+            h: row_h * 6.0,
         };
         draw_card(&self.dc, card, theme);
 
-        let row_h = 51.0;
-
-        // Row 1: Performance Mode (Uncapped native refresh vs low-power)
-        let r0 = Rect {
-            x: card.x,
-            y: card.y,
-            w: card.w,
-            h: row_h,
-        };
+        // Row 1: Performance Mode
+        let r0 = Rect { x: card.x, y: card.y, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r0,
-            IconKind::Cpu,
+            &self.dc, &mut self.svg, r0, IconKind::Cpu,
             "性能模式（节能降帧）",
-            "关闭时跟随显示器原生刷新率无上限；开启后节能降帧并跳过离屏模糊",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            74.0,
+            "关闭时跟随显示器原生刷新率；开启后节能降帧并跳过离屏模糊",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
         );
-        let t0 = Rect {
-            x: r0.x + r0.w - 60.0,
-            y: r0.y + 13.5,
-            w: 44.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::TogglePerformanceMode,
-            rect: t0,
-        });
-        draw_toggle(
-            &self.dc,
-            t0,
-            cfg.performance_mode,
-            self.hovered == Some(ControlId::TogglePerformanceMode),
-            theme,
-        );
+        let t0 = Rect { x: r0.x + r0.w - 50.0, y: r0.y + 14.0, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::TogglePerformanceMode, rect: t0 });
+        draw_toggle(&self.dc, t0, cfg.performance_mode, self.hovered == Some(ControlId::TogglePerformanceMode), theme);
 
-        self.draw_divider(card.x + 14.0, card.y + row_h, card.w - 28.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h, card.w - 24.0, theme);
 
         // Row 2: Blur Strength
-        let r1 = Rect {
-            x: card.x,
-            y: card.y + row_h,
-            w: card.w,
-            h: row_h,
-        };
+        let r1 = Rect { x: card.x, y: card.y + row_h, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r1,
-            IconKind::Layers,
+            &self.dc, &mut self.svg, r1, IconKind::Layers,
             "亚克力模糊强度",
             "调节桌面实时高斯模糊半径（仅亚克力材质生效）",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            230.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
         );
-        let s1 = Rect {
-            x: r1.x + r1.w - 220.0,
-            y: r1.y + 13.5,
-            w: 140.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::SliderBlur,
-            rect: s1,
-        });
+        let s1 = Rect { x: r1.x + r1.w - 198.0, y: r1.y + 12.0, w: 128.0, h: 24.0 };
+        self.zones.push(HitZone { id: ControlId::SliderBlur, rect: s1 });
         draw_slider(
-            &self.dc,
-            s1,
-            (cfg.blur_strength - 4.0) / 32.0,
+            &self.dc, s1, (cfg.blur_strength - 4.0) / 32.0,
             &format!("{:.0} px", cfg.blur_strength),
             self.hovered == Some(ControlId::SliderBlur),
             self.dragging_slider == Some(ControlId::SliderBlur),
-            theme,
-            &self.fmt_badge,
+            theme, &self.fmt_badge,
         );
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 2.0, card.w - 28.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 2.0, card.w - 24.0, theme);
 
         // Row 3: Glass Opacity
-        let r2 = Rect {
-            x: card.x,
-            y: card.y + row_h * 2.0,
-            w: card.w,
-            h: row_h,
-        };
+        let r2 = Rect { x: card.x, y: card.y + row_h * 2.0, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r2,
-            IconKind::Eye,
+            &self.dc, &mut self.svg, r2, IconKind::Eye,
             "亚克力着墨浓度",
             "平衡背景通透度与前景文字的清晰对比度",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            230.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
         );
-        let s2 = Rect {
-            x: r2.x + r2.w - 220.0,
-            y: r2.y + 13.5,
-            w: 140.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::SliderOpacity,
-            rect: s2,
-        });
+        let s2 = Rect { x: r2.x + r2.w - 198.0, y: r2.y + 12.0, w: 128.0, h: 24.0 };
+        self.zones.push(HitZone { id: ControlId::SliderOpacity, rect: s2 });
         draw_slider(
-            &self.dc,
-            s2,
-            (cfg.glass_opacity - 0.35) / 0.61,
+            &self.dc, s2, (cfg.glass_opacity - 0.35) / 0.61,
             &format!("{:.0}%", cfg.glass_opacity * 100.0),
             self.hovered == Some(ControlId::SliderOpacity),
             self.dragging_slider == Some(ControlId::SliderOpacity),
-            theme,
-            &self.fmt_badge,
+            theme, &self.fmt_badge,
         );
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 3.0, card.w - 28.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
 
         // Row 4: Transition Gaussian Blur
-        let r3 = Rect {
-            x: card.x,
-            y: card.y + row_h * 3.0,
-            w: card.w,
-            h: row_h,
-        };
+        let r3 = Rect { x: card.x, y: card.y + row_h * 3.0, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r3,
-            IconKind::Sparkles,
+            &self.dc, &mut self.svg, r3, IconKind::Sparkles,
             "展开与切歌模糊过渡",
-            "形态切换时启用 GPU Direct2D 高斯模糊淡入淡出效果",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            74.0,
+            "形态切换时启用 GPU 高斯模糊淡入淡出效果",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
         );
-        let t3 = Rect {
-            x: r3.x + r3.w - 60.0,
-            y: r3.y + 13.5,
-            w: 44.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::ToggleTransitionBlur,
-            rect: t3,
-        });
-        draw_toggle(
-            &self.dc,
-            t3,
-            cfg.transition_blur,
-            self.hovered == Some(ControlId::ToggleTransitionBlur),
-            theme,
-        );
+        let t3 = Rect { x: r3.x + r3.w - 50.0, y: r3.y + 14.0, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::ToggleTransitionBlur, rect: t3 });
+        draw_toggle(&self.dc, t3, cfg.transition_blur, self.hovered == Some(ControlId::ToggleTransitionBlur), theme);
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 4.0, card.w - 28.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
 
         // Row 5: Album Cover Accent Glow
-        let r4 = Rect {
-            x: card.x,
-            y: card.y + row_h * 4.0,
-            w: card.w,
-            h: row_h,
-        };
+        let r4 = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r4,
-            IconKind::Music,
+            &self.dc, &mut self.svg, r4, IconKind::Music,
             "封面流光取色",
-            "自动提取专辑封面主色，同步渲染频谱、进度条与内部氛围光",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            74.0,
+            "自动提取专辑封面主色，同步渲染频谱与进度条",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
         );
-        let t4 = Rect {
-            x: r4.x + r4.w - 60.0,
-            y: r4.y + 13.5,
-            w: 44.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::ToggleCoverAccent,
-            rect: t4,
-        });
-        draw_toggle(
-            &self.dc,
-            t4,
-            cfg.accent_from_cover,
-            self.hovered == Some(ControlId::ToggleCoverAccent),
-            theme,
-        );
+        let t4 = Rect { x: r4.x + r4.w - 50.0, y: r4.y + 14.0, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::ToggleCoverAccent, rect: t4 });
+        draw_toggle(&self.dc, t4, cfg.accent_from_cover, self.hovered == Some(ControlId::ToggleCoverAccent), theme);
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 5.0, card.w - 28.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 5.0, card.w - 24.0, theme);
 
         // Row 6: Settings Window Theme
-        let r5 = Rect {
-            x: card.x,
-            y: card.y + row_h * 5.0,
-            w: card.w,
-            h: row_h,
-        };
+        let r5 = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r5,
-            IconKind::Settings,
+            &self.dc, &mut self.svg, r5, IconKind::Settings,
             "设置窗口主题",
-            "切换设置界面的深色 / 浅色 Win11 亚克力主题",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            174.0,
+            "切换设置界面的深色 / 浅色中性亚克力外观",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 146.0,
         );
-        let seg = Rect {
-            x: r5.x + r5.w - 166.0,
-            y: r5.y + 9.5,
-            w: 150.0,
-            h: 32.0,
-        };
+        let seg = Rect { x: r5.x + r5.w - 138.0, y: r5.y + 10.0, w: 126.0, h: 28.0 };
         self.zones.push(HitZone {
             id: ControlId::SegmentedTheme(0),
-            rect: Rect {
-                x: seg.x,
-                y: seg.y,
-                w: seg.w * 0.5,
-                h: seg.h,
-            },
+            rect: Rect { x: seg.x, y: seg.y, w: seg.w * 0.5, h: seg.h },
         });
         self.zones.push(HitZone {
             id: ControlId::SegmentedTheme(1),
-            rect: Rect {
-                x: seg.x + seg.w * 0.5,
-                y: seg.y,
-                w: seg.w * 0.5,
-                h: seg.h,
-            },
+            rect: Rect { x: seg.x + seg.w * 0.5, y: seg.y, w: seg.w * 0.5, h: seg.h },
         });
         let hov_seg = match self.hovered {
             Some(ControlId::SegmentedTheme(i)) => Some(i),
             _ => None,
         };
         draw_segmented(
-            &self.dc,
-            seg,
-            ["深色", "浅色"],
+            &self.dc, seg, ["深色", "浅色"],
             if cfg.dark_settings_theme { 0 } else { 1 },
-            hov_seg,
-            theme,
-            &self.fmt_badge,
+            hov_seg, theme, &self.fmt_badge,
         );
     }
 
@@ -1300,760 +1148,300 @@ impl SettingsWindow {
         theme: &Theme,
     ) {
         draw_text_s(
-            &self.dc,
-            "媒体控制 (SMTC)",
-            &self.fmt_page_title,
-            Rect {
-                x: cx,
-                y: 26.0,
-                w: cw,
-                h: 30.0,
-            },
-            theme.text_primary,
+            &self.dc, "媒体与待机", &self.fmt_page_title,
+            Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         draw_text_s(
-            &self.dc,
-            "零依赖原生 WinRT SMTC 监听，兼容网易云音乐、Spotify、QQ 音乐及浏览器媒体",
-            &self.fmt_row_sub,
-            Rect {
-                x: cx,
-                y: 57.0,
-                w: cw,
-                h: 18.0,
-            },
-            theme.text_secondary,
+            &self.dc, "原生 WinRT SMTC 媒体监听与待机胶囊显示配置", &self.fmt_row_sub,
+            Rect { x: cx, y: 42.0, w: cw, h: 16.0 }, theme.text_muted,
         );
 
-        // Live SMTC Connection Card
-        let live = Rect {
-            x: cx,
-            y: 88.0,
-            w: cw,
-            h: 112.0,
-        };
+        // Compact Live SMTC Card
+        let live = Rect { x: cx, y: 66.0, w: cw, h: 86.0 };
         draw_card(&self.dc, live, theme);
-        let icon_box = Rect {
-            x: live.x + 18.0,
-            y: live.y + 24.0,
-            w: 62.0,
-            h: 62.0,
-        };
-        fill_rr(&self.dc, icon_box, 14.0, theme.active_bg);
-        stroke_rr(&self.dc, icon_box, 14.0, 1.0, theme.card_border);
-        self.svg.draw(
-            &self.dc,
-            IconKind::Music,
-            icon_box.x + 31.0,
-            icon_box.y + 31.0,
-            28.0,
-            theme.accent_hex,
-            1.0,
-        );
+        let icon_box = Rect { x: live.x + 14.0, y: live.y + 19.0, w: 48.0, h: 48.0 };
+        fill_rr(&self.dc, icon_box, 6.0, theme.active_bg);
+        stroke_rr(&self.dc, icon_box, 6.0, 1.0, theme.card_border);
+        self.svg.draw(&self.dc, IconKind::Music, icon_box.x + 24.0, icon_box.y + 24.0, 22.0, theme.icon_primary, 0.9);
 
         let status_dot = if media.has_session && media.is_playing {
-            rgba(0.20, 0.85, 0.54, 0.96)
+            rgba(0.18, 0.80, 0.48, 0.96)
         } else if media.has_session {
-            rgba(0.96, 0.72, 0.22, 0.96)
+            rgba(0.92, 0.70, 0.20, 0.96)
         } else {
-            rgba(0.55, 0.62, 0.74, 0.70)
+            rgba(0.55, 0.56, 0.60, 0.70)
         };
-        fill_rr(
-            &self.dc,
-            Rect {
-                x: live.x + 96.0,
-                y: live.y + 24.0,
-                w: 8.0,
-                h: 8.0,
-            },
-            4.0,
-            status_dot,
-        );
+        fill_rr(&self.dc, Rect { x: live.x + 74.0, y: live.y + 20.0, w: 6.0, h: 6.0 }, 3.0, status_dot);
 
         let status_label = if media.has_session {
-            format!(
-                "{} · {}",
-                media.source_app,
-                if media.is_playing { "正在播放" } else { "已暂停" }
-            )
+            format!("{} · {}", media.source_app, if media.is_playing { "正在播放" } else { "已暂停" })
         } else {
-            "未检测到活跃媒体会话（播放网易云音乐等应用即可自动接入）".to_string()
+            "未检测到活跃媒体会话".to_string()
         };
-        draw_text_s(
-            &self.dc,
-            &status_label,
-            &self.fmt_section,
-            Rect {
-                x: live.x + 110.0,
-                y: live.y + 19.0,
-                w: live.w - 280.0,
-                h: 18.0,
-            },
-            theme.text_secondary,
-        );
-        draw_text_s(
-            &self.dc,
-            if media.has_session {
-                &media.title
-            } else {
-                "等待媒体播放..."
-            },
-            &self.fmt_brand,
-            Rect {
-                x: live.x + 96.0,
-                y: live.y + 42.0,
-                w: live.w - 270.0,
-                h: 24.0,
-            },
-            theme.text_primary,
-        );
-        draw_text_s(
-            &self.dc,
-            if media.has_session {
-                &media.artist
-            } else {
-                "SMTC 实时监听线程运行中（0% 空载 CPU）"
-            },
-            &self.fmt_row_sub,
-            Rect {
-                x: live.x + 96.0,
-                y: live.y + 68.0,
-                w: live.w - 270.0,
-                h: 18.0,
-            },
-            theme.text_muted,
-        );
+        draw_text_s(&self.dc, &status_label, &self.fmt_section, Rect { x: live.x + 85.0, y: live.y + 15.0, w: live.w - 230.0, h: 16.0 }, theme.text_secondary);
+        draw_text_s(&self.dc, if media.has_session { &media.title } else { "等待媒体播放..." }, &self.fmt_brand, Rect { x: live.x + 74.0, y: live.y + 34.0, w: live.w - 220.0, h: 20.0 }, theme.text_primary);
+        draw_text_s(&self.dc, if media.has_session { &media.artist } else { "SMTC 实时监听中（0% 空载 CPU）" }, &self.fmt_row_sub, Rect { x: live.x + 74.0, y: live.y + 56.0, w: live.w - 220.0, h: 16.0 }, theme.text_muted);
 
-        // Quick Test Controls on right of live card
-        let btn_pp = Rect {
-            x: live.x + live.w - 156.0,
-            y: live.y + 20.0,
-            w: 138.0,
-            h: 34.0,
-        };
-        let btn_next = Rect {
-            x: live.x + live.w - 156.0,
-            y: live.y + 60.0,
-            w: 138.0,
-            h: 34.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::BtnTestPlayPause,
-            rect: btn_pp,
-        });
-        self.zones.push(HitZone {
-            id: ControlId::BtnTestNext,
-            rect: btn_next,
-        });
+        let btn_pp = Rect { x: live.x + live.w - 132.0, y: live.y + 12.0, w: 118.0, h: 28.0 };
+        let btn_next = Rect { x: live.x + live.w - 132.0, y: live.y + 46.0, w: 118.0, h: 28.0 };
+        self.zones.push(HitZone { id: ControlId::BtnTestPlayPause, rect: btn_pp });
+        self.zones.push(HitZone { id: ControlId::BtnTestNext, rect: btn_next });
         draw_action_button(
-            &self.dc,
-            &mut self.svg,
-            btn_pp,
-            if media.is_playing {
-                IconKind::Pause
-            } else {
-                IconKind::Play
-            },
+            &self.dc, &mut self.svg, btn_pp,
+            if media.is_playing { IconKind::Pause } else { IconKind::Play },
             if media.is_playing { "暂停播放" } else { "继续播放" },
-            true,
-            self.hovered == Some(ControlId::BtnTestPlayPause),
-            theme,
-            &self.fmt_btn,
+            true, self.hovered == Some(ControlId::BtnTestPlayPause), theme, &self.fmt_btn,
         );
         draw_action_button(
-            &self.dc,
-            &mut self.svg,
-            btn_next,
-            IconKind::SkipNext,
-            "切换下一首",
-            false,
-            self.hovered == Some(ControlId::BtnTestNext),
-            theme,
-            &self.fmt_btn,
+            &self.dc, &mut self.svg, btn_next, IconKind::SkipNext, "切换下一首",
+            false, self.hovered == Some(ControlId::BtnTestNext), theme, &self.fmt_btn,
         );
 
-        // Media & Idle Preferences Card (5 rows x 56dp = 280dp)
-        let card = Rect {
-            x: cx,
-            y: 212.0,
-            w: cw,
-            h: 280.0,
-        };
+        // Media & Idle Preferences Card (5 rows x 48dp = 240dp)
+        let row_h = 48.0;
+        let card = Rect { x: cx, y: 162.0, w: cw, h: row_h * 5.0 };
         draw_card(&self.dc, card, theme);
-        let row_h = 56.0;
 
-        let r1 = Rect {
-            x: card.x,
-            y: card.y,
-            w: card.w,
-            h: row_h,
-        };
+        let r1 = Rect { x: card.x, y: card.y, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r1,
-            IconKind::Music,
+            &self.dc, &mut self.svg, r1, IconKind::Music,
             "胶囊态显示歌曲标题",
-            "关闭后将呈现更紧凑的 iOS 风格纯封面 + 律动频谱胶囊",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            74.0,
+            "关闭后呈现紧凑的纯封面 + 律动频谱胶囊",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
         );
-        let t1 = Rect {
-            x: r1.x + r1.w - 60.0,
-            y: r1.y + 16.0,
-            w: 44.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::ToggleCompactTitle,
-            rect: t1,
-        });
-        draw_toggle(
-            &self.dc,
-            t1,
-            cfg.show_compact_title,
-            self.hovered == Some(ControlId::ToggleCompactTitle),
-            theme,
-        );
+        let t1 = Rect { x: r1.x + r1.w - 50.0, y: r1.y + 14.0, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::ToggleCompactTitle, rect: t1 });
+        draw_toggle(&self.dc, t1, cfg.show_compact_title, self.hovered == Some(ControlId::ToggleCompactTitle), theme);
 
-        self.draw_divider(card.x + 14.0, card.y + row_h, card.w - 28.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h, card.w - 24.0, theme);
 
-        let r2 = Rect {
-            x: card.x,
-            y: card.y + row_h,
-            w: card.w,
-            h: row_h,
-        };
+        let r2 = Rect { x: card.x, y: card.y + row_h, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r2,
-            IconKind::Sparkles,
+            &self.dc, &mut self.svg, r2, IconKind::Sparkles,
             "WASAPI 实时音频频谱",
-            "通过系统音频回环零分配 FFT 实时采样 4 频段律动（暂停自动休眠）",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            74.0,
+            "系统音频回环零分配 FFT 实时采样 4 频段律动",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
         );
-        let t2 = Rect {
-            x: r2.x + r2.w - 60.0,
-            y: r2.y + 16.0,
-            w: 44.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::ToggleVisualizer,
-            rect: t2,
-        });
-        draw_toggle(
-            &self.dc,
-            t2,
-            cfg.show_visualizer,
-            self.hovered == Some(ControlId::ToggleVisualizer),
-            theme,
-        );
+        let t2 = Rect { x: r2.x + r2.w - 50.0, y: r2.y + 14.0, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::ToggleVisualizer, rect: t2 });
+        draw_toggle(&self.dc, t2, cfg.show_visualizer, self.hovered == Some(ControlId::ToggleVisualizer), theme);
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 2.0, card.w - 28.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 2.0, card.w - 24.0, theme);
 
-        let r3 = Rect {
-            x: card.x,
-            y: card.y + row_h * 2.0,
-            w: card.w,
-            h: row_h,
-        };
+        let r3 = Rect { x: card.x, y: card.y + row_h * 2.0, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r3,
-            IconKind::Eye,
+            &self.dc, &mut self.svg, r3, IconKind::Eye,
             "无媒体时保留待机胶囊",
             "关闭后在无音频播放时自动完全隐藏灵动岛",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            74.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
         );
-        let t3 = Rect {
-            x: r3.x + r3.w - 60.0,
-            y: r3.y + 16.0,
-            w: 44.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::ToggleShowIdle,
-            rect: t3,
-        });
-        draw_toggle(
-            &self.dc,
-            t3,
-            cfg.show_when_idle,
-            self.hovered == Some(ControlId::ToggleShowIdle),
-            theme,
-        );
+        let t3 = Rect { x: r3.x + r3.w - 50.0, y: r3.y + 14.0, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::ToggleShowIdle, rect: t3 });
+        draw_toggle(&self.dc, t3, cfg.show_when_idle, self.hovered == Some(ControlId::ToggleShowIdle), theme);
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 3.0, card.w - 28.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
 
-        // Row 4: Idle Content Dropdown (日期与时间 / 纯空白胶囊)
-        let r4 = Rect {
-            x: card.x,
-            y: card.y + row_h * 3.0,
-            w: card.w,
-            h: row_h,
-        };
+        let r4 = Rect { x: card.x, y: card.y + row_h * 3.0, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r4,
-            IconKind::Clock,
+            &self.dc, &mut self.svg, r4, IconKind::Clock,
             "待机显示内容",
-            "选择无媒体时显示日期时间（X月X日 00:00）或纯空白 iOS 胶囊",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            162.0,
+            "选择无媒体时显示日期时间（X月X日 00:00）或纯空白胶囊",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
         );
-        let dd_idle = Rect {
-            x: r4.x + r4.w - 152.0,
-            y: r4.y + 13.0,
-            w: 138.0,
-            h: 30.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::Dropdown(DropdownKind::IdleContent),
-            rect: dd_idle,
-        });
+        let dd_idle = Rect { x: r4.x + r4.w - 144.0, y: r4.y + 10.0, w: 132.0, h: 28.0 };
+        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::IdleContent), rect: dd_idle });
         draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_idle,
+            &self.dc, &mut self.svg, dd_idle,
             DropdownKind::IdleContent.options()[DropdownKind::IdleContent.selected_index(cfg)],
             matches!(self.open_dropdown, Some((DropdownKind::IdleContent, _))),
             self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleContent)),
-            theme,
-            &self.fmt_nav,
+            theme, &self.fmt_nav,
         );
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 4.0, card.w - 28.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
 
-        // Row 5: Time Format Dropdown (24 小时制 / 12 小时制)
-        let r5 = Rect {
-            x: card.x,
-            y: card.y + row_h * 4.0,
-            w: card.w,
-            h: row_h,
-        };
+        let r5 = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r5,
-            IconKind::Clock,
+            &self.dc, &mut self.svg, r5, IconKind::Clock,
             "待机时间制式",
             "切换待机胶囊日期时间的 24 小时制或 12 小时制（AM/PM）",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            162.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
         );
-        let dd_time = Rect {
-            x: r5.x + r5.w - 152.0,
-            y: r5.y + 13.0,
-            w: 138.0,
-            h: 30.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::Dropdown(DropdownKind::TimeFormat),
-            rect: dd_time,
-        });
+        let dd_time = Rect { x: r5.x + r5.w - 144.0, y: r5.y + 10.0, w: 132.0, h: 28.0 };
+        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::TimeFormat), rect: dd_time });
         draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_time,
+            &self.dc, &mut self.svg, dd_time,
             DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
             matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
             self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
-            theme,
-            &self.fmt_nav,
+            theme, &self.fmt_nav,
         );
     }
 
     fn render_layout_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
         draw_text_s(
-            &self.dc,
-            "布局与交互",
-            &self.fmt_page_title,
-            Rect {
-                x: cx,
-                y: 22.0,
-                w: cw,
-                h: 28.0,
-            },
-            theme.text_primary,
+            &self.dc, "布局与交互", &self.fmt_page_title,
+            Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         draw_text_s(
-            &self.dc,
-            "自由组合展开/收缩方式与延迟时间，精细调节尺寸与弹簧动效",
-            &self.fmt_row_sub,
-            Rect {
-                x: cx,
-                y: 52.0,
-                w: cw,
-                h: 18.0,
-            },
-            theme.text_secondary,
+            &self.dc, "自由组合展开/收缩方式与延迟，精细调节尺寸与弹簧动效", &self.fmt_row_sub,
+            Rect { x: cx, y: 42.0, w: cw, h: 16.0 }, theme.text_muted,
         );
 
-        // --- Card 1: Interaction (Expand / Collapse / Delays) ---
-        let row_h = 54.0;
-        let card1 = Rect {
-            x: cx,
-            y: 80.0,
-            w: cw,
-            h: row_h * 4.0,
-        };
+        let row_h = 48.0;
+        let card1 = Rect { x: cx, y: 66.0, w: cw, h: row_h * 4.0 };
         draw_card(&self.dc, card1, theme);
 
-        // Row 1: Expand Trigger Dropdown
-        let r1 = Rect {
-            x: card1.x,
-            y: card1.y,
-            w: card1.w,
-            h: row_h,
-        };
+        let r1 = Rect { x: card1.x, y: card1.y, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r1,
-            IconKind::Sparkles,
+            &self.dc, &mut self.svg, r1, IconKind::Sparkles,
             "展开方式",
             "选择鼠标悬停自动展开，或点击灵动岛胶囊展开",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            166.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
         );
-        let dd_exp = Rect {
-            x: r1.x + r1.w - 156.0,
-            y: r1.y + 12.0,
-            w: 142.0,
-            h: 30.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::Dropdown(DropdownKind::ExpandTrigger),
-            rect: dd_exp,
-        });
+        let dd_exp = Rect { x: r1.x + r1.w - 144.0, y: r1.y + 10.0, w: 132.0, h: 28.0 };
+        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ExpandTrigger), rect: dd_exp });
         draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_exp,
+            &self.dc, &mut self.svg, dd_exp,
             DropdownKind::ExpandTrigger.options()[DropdownKind::ExpandTrigger.selected_index(cfg)],
             matches!(self.open_dropdown, Some((DropdownKind::ExpandTrigger, _))),
             self.hovered == Some(ControlId::Dropdown(DropdownKind::ExpandTrigger)),
-            theme,
-            &self.fmt_nav,
+            theme, &self.fmt_nav,
         );
 
-        self.draw_divider(card1.x + 14.0, card1.y + row_h, card1.w - 28.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h, card1.w - 24.0, theme);
 
-        // Row 2: Collapse Trigger Dropdown
-        let r2 = Rect {
-            x: card1.x,
-            y: card1.y + row_h,
-            w: card1.w,
-            h: row_h,
-        };
+        let r2 = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r2,
-            IconKind::Sliders,
+            &self.dc, &mut self.svg, r2, IconKind::Sliders,
             "收缩方式",
             "选择鼠标离开灵动岛自动收缩，或点击岛外任意区域收缩",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            166.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
         );
-        let dd_col = Rect {
-            x: r2.x + r2.w - 156.0,
-            y: r2.y + 12.0,
-            w: 142.0,
-            h: 30.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::Dropdown(DropdownKind::CollapseTrigger),
-            rect: dd_col,
-        });
+        let dd_col = Rect { x: r2.x + r2.w - 144.0, y: r2.y + 10.0, w: 132.0, h: 28.0 };
+        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::CollapseTrigger), rect: dd_col });
         draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_col,
-            DropdownKind::CollapseTrigger.options()
-                [DropdownKind::CollapseTrigger.selected_index(cfg)],
+            &self.dc, &mut self.svg, dd_col,
+            DropdownKind::CollapseTrigger.options()[DropdownKind::CollapseTrigger.selected_index(cfg)],
             matches!(self.open_dropdown, Some((DropdownKind::CollapseTrigger, _))),
             self.hovered == Some(ControlId::Dropdown(DropdownKind::CollapseTrigger)),
-            theme,
-            &self.fmt_nav,
+            theme, &self.fmt_nav,
         );
 
-        self.draw_divider(card1.x + 14.0, card1.y + row_h * 2.0, card1.w - 28.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
 
-        // Row 3: Expand Delay Slider (0..800 ms)
-        let r3 = Rect {
-            x: card1.x,
-            y: card1.y + row_h * 2.0,
-            w: card1.w,
-            h: row_h,
-        };
+        let r3 = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r3,
-            IconKind::Clock,
+            &self.dc, &mut self.svg, r3, IconKind::Clock,
             "悬停展开延迟",
             "鼠标移入胶囊后等待多久触发展开（0 ms 即刻响应）",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            230.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
         );
-        let sd1 = Rect {
-            x: r3.x + r3.w - 220.0,
-            y: r3.y + 15.0,
-            w: 140.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::SliderExpandDelay,
-            rect: sd1,
-        });
+        let sd1 = Rect { x: r3.x + r3.w - 198.0, y: r3.y + 12.0, w: 128.0, h: 24.0 };
+        self.zones.push(HitZone { id: ControlId::SliderExpandDelay, rect: sd1 });
         draw_slider(
-            &self.dc,
-            sd1,
-            (cfg.expand_delay_ms as f32) / 800.0,
+            &self.dc, sd1, (cfg.expand_delay_ms as f32) / 800.0,
             &format!("{} ms", cfg.expand_delay_ms),
             self.hovered == Some(ControlId::SliderExpandDelay),
             self.dragging_slider == Some(ControlId::SliderExpandDelay),
-            theme,
-            &self.fmt_badge,
+            theme, &self.fmt_badge,
         );
 
-        self.draw_divider(card1.x + 14.0, card1.y + row_h * 3.0, card1.w - 28.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
 
-        // Row 4: Collapse Delay Slider (0..1500 ms)
-        let r4 = Rect {
-            x: card1.x,
-            y: card1.y + row_h * 3.0,
-            w: card1.w,
-            h: row_h,
-        };
+        let r4 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r4,
-            IconKind::Clock,
+            &self.dc, &mut self.svg, r4, IconKind::Clock,
             "离开收缩延迟",
-            "鼠标离开灵动岛后等待多久自动收缩（仅离开收缩模式生效）",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            230.0,
+            "鼠标离开灵动岛后等待多久自动收缩（离开收缩模式生效）",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
         );
-        let sd2 = Rect {
-            x: r4.x + r4.w - 220.0,
-            y: r4.y + 15.0,
-            w: 140.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::SliderCollapseDelay,
-            rect: sd2,
-        });
+        let sd2 = Rect { x: r4.x + r4.w - 198.0, y: r4.y + 12.0, w: 128.0, h: 24.0 };
+        self.zones.push(HitZone { id: ControlId::SliderCollapseDelay, rect: sd2 });
         draw_slider(
-            &self.dc,
-            sd2,
-            (cfg.collapse_delay_ms as f32) / 1500.0,
+            &self.dc, sd2, (cfg.collapse_delay_ms as f32) / 1500.0,
             &format!("{} ms", cfg.collapse_delay_ms),
             self.hovered == Some(ControlId::SliderCollapseDelay),
             self.dragging_slider == Some(ControlId::SliderCollapseDelay),
-            theme,
-            &self.fmt_badge,
+            theme, &self.fmt_badge,
         );
 
-        // --- Card 2: Geometry & Spring Physics ---
-        let card2 = Rect {
-            x: cx,
-            y: card1.y + card1.h + 12.0,
-            w: cw,
-            h: row_h * 4.0,
-        };
+        // Card 2: Geometry & Spring Physics
+        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: row_h * 4.0 };
         draw_card(&self.dc, card2, theme);
 
-        // Row 1: Top Offset
-        let g1 = Rect {
-            x: card2.x,
-            y: card2.y,
-            w: card2.w,
-            h: row_h,
-        };
+        let g1 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            g1,
-            IconKind::Sliders,
+            &self.dc, &mut self.svg, g1, IconKind::Sliders,
             "屏幕顶部距离",
             "控制灵动岛胶囊与屏幕最上边缘的悬浮间距",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            230.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
         );
-        let s2 = Rect {
-            x: g1.x + g1.w - 220.0,
-            y: g1.y + 15.0,
-            w: 140.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::SliderTopOffset,
-            rect: s2,
-        });
+        let s2 = Rect { x: g1.x + g1.w - 198.0, y: g1.y + 12.0, w: 128.0, h: 24.0 };
+        self.zones.push(HitZone { id: ControlId::SliderTopOffset, rect: s2 });
         draw_slider(
-            &self.dc,
-            s2,
-            cfg.top_offset / 48.0,
+            &self.dc, s2, cfg.top_offset / 48.0,
             &format!("{:.0} px", cfg.top_offset),
             self.hovered == Some(ControlId::SliderTopOffset),
             self.dragging_slider == Some(ControlId::SliderTopOffset),
-            theme,
-            &self.fmt_badge,
+            theme, &self.fmt_badge,
         );
 
-        self.draw_divider(card2.x + 14.0, card2.y + row_h, card2.w - 28.0, theme);
+        self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
 
-        // Row 2: Compact Width
-        let g2 = Rect {
-            x: card2.x,
-            y: card2.y + row_h,
-            w: card2.w,
-            h: row_h,
-        };
+        let g2 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            g2,
-            IconKind::Layers,
+            &self.dc, &mut self.svg, g2, IconKind::Layers,
             "媒体胶囊宽度",
             "调整媒体播放时收起态胶囊的横向宽度",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            230.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
         );
-        let s3 = Rect {
-            x: g2.x + g2.w - 220.0,
-            y: g2.y + 15.0,
-            w: 140.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::SliderCompactWidth,
-            rect: s3,
-        });
+        let s3 = Rect { x: g2.x + g2.w - 198.0, y: g2.y + 12.0, w: 128.0, h: 24.0 };
+        self.zones.push(HitZone { id: ControlId::SliderCompactWidth, rect: s3 });
         draw_slider(
-            &self.dc,
-            s3,
-            (cfg.compact_width - 200.0) / 140.0,
+            &self.dc, s3, (cfg.compact_width - 200.0) / 140.0,
             &format!("{:.0} px", cfg.compact_width),
             self.hovered == Some(ControlId::SliderCompactWidth),
             self.dragging_slider == Some(ControlId::SliderCompactWidth),
-            theme,
-            &self.fmt_badge,
+            theme, &self.fmt_badge,
         );
 
-        self.draw_divider(card2.x + 14.0, card2.y + row_h * 2.0, card2.w - 28.0, theme);
+        self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
 
-        // Row 3: Expanded Width
-        let g3 = Rect {
-            x: card2.x,
-            y: card2.y + row_h * 2.0,
-            w: card2.w,
-            h: row_h,
-        };
+        let g3 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            g3,
-            IconKind::Layers,
+            &self.dc, &mut self.svg, g3, IconKind::Layers,
             "展开面板宽度",
             "调整完整媒体控制卡片的展开宽度",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            230.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
         );
-        let s4 = Rect {
-            x: g3.x + g3.w - 220.0,
-            y: g3.y + 15.0,
-            w: 140.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::SliderExpandedWidth,
-            rect: s4,
-        });
+        let s4 = Rect { x: g3.x + g3.w - 198.0, y: g3.y + 12.0, w: 128.0, h: 24.0 };
+        self.zones.push(HitZone { id: ControlId::SliderExpandedWidth, rect: s4 });
         draw_slider(
-            &self.dc,
-            s4,
-            (cfg.expanded_width - 368.0) / 132.0,
+            &self.dc, s4, (cfg.expanded_width - 368.0) / 132.0,
             &format!("{:.0} px", cfg.expanded_width),
             self.hovered == Some(ControlId::SliderExpandedWidth),
             self.dragging_slider == Some(ControlId::SliderExpandedWidth),
-            theme,
-            &self.fmt_badge,
+            theme, &self.fmt_badge,
         );
 
-        self.draw_divider(card2.x + 14.0, card2.y + row_h * 3.0, card2.w - 28.0, theme);
+        self.draw_divider(card2.x + 12.0, card2.y + row_h * 3.0, card2.w - 24.0, theme);
 
-        // Row 4: Spring Stiffness
-        let g4 = Rect {
-            x: card2.x,
-            y: card2.y + row_h * 3.0,
-            w: card2.w,
-            h: row_h,
-        };
+        let g4 = Rect { x: card2.x, y: card2.y + row_h * 3.0, w: card2.w, h: row_h };
         draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            g4,
-            IconKind::Sparkles,
+            &self.dc, &mut self.svg, g4, IconKind::Sparkles,
             "弹簧动画劲度",
-            "数值越高展开回弹越干脆敏捷，数值越低越柔和优雅",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            230.0,
+            "数值越高展开回弹越干脆敏捷，数值越低越柔和",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
         );
-        let s5 = Rect {
-            x: g4.x + g4.w - 220.0,
-            y: g4.y + 15.0,
-            w: 140.0,
-            h: 24.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::SliderStiffness,
-            rect: s5,
-        });
+        let s5 = Rect { x: g4.x + g4.w - 198.0, y: g4.y + 12.0, w: 128.0, h: 24.0 };
+        self.zones.push(HitZone { id: ControlId::SliderStiffness, rect: s5 });
         draw_slider(
-            &self.dc,
-            s5,
-            (cfg.spring_stiffness - 160.0) / 300.0,
+            &self.dc, s5, (cfg.spring_stiffness - 160.0) / 300.0,
             &format!("{:.0}", cfg.spring_stiffness),
             self.hovered == Some(ControlId::SliderStiffness),
             self.dragging_slider == Some(ControlId::SliderStiffness),
-            theme,
-            &self.fmt_badge,
+            theme, &self.fmt_badge,
         );
     }
 
@@ -2070,32 +1458,15 @@ impl SettingsWindow {
         theme: &Theme,
     ) {
         draw_text_s(
-            &self.dc,
-            "性能监控与关于",
-            &self.fmt_page_title,
-            Rect {
-                x: cx,
-                y: 26.0,
-                w: cw,
-                h: 30.0,
-            },
-            theme.text_primary,
+            &self.dc, "性能与关于", &self.fmt_page_title,
+            Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         draw_text_s(
-            &self.dc,
-            "极致性能 · 极低内存占用 · 关闭本设置窗口后将彻底释放设置页 GPU 与内存资源",
-            &self.fmt_row_sub,
-            Rect {
-                x: cx,
-                y: 57.0,
-                w: cw,
-                h: 18.0,
-            },
-            theme.text_secondary,
+            &self.dc, "关闭本设置窗口后将彻底释放设置页 GPU 与内存资源", &self.fmt_row_sub,
+            Rect { x: cx, y: 42.0, w: cw, h: 16.0 }, theme.text_muted,
         );
 
-        // 3 Live Telemetry Stat Cards
-        let gap = 12.0;
+        let gap = 10.0;
         let sw = (cw - gap * 2.0) / 3.0;
         let fps_val = if current_fps > 0.5 {
             format!("{:.0} FPS", current_fps)
@@ -2103,180 +1474,48 @@ impl SettingsWindow {
             "0 FPS (休眠)".to_string()
         };
         let fps_sub = if cfg.performance_mode {
-            "性能模式已开启（节能）".to_string()
+            "性能模式（节能）".to_string()
         } else {
-            "原生 VSync 无帧率上限".to_string()
+            "原生 VSync 无上限".to_string()
         };
         let stats = [
-            (
-                "工作集内存 (含设置页)",
-                format!("{:.1} MB", ws_mb),
-                format!("私有提交 {:.1} MB", priv_mb),
-            ),
-            (
-                "硬件加速渲染器",
-                if gpu.is_hardware {
-                    "D3D11 + D2D 1.3".to_string()
-                } else {
-                    "WARP 软件回退".to_string()
-                },
-                gpu.gpu_name.clone(),
-            ),
+            ("工作集内存 (含设置页)", format!("{:.1} MB", ws_mb), format!("私有提交 {:.1} MB", priv_mb)),
+            ("硬件加速渲染器", if gpu.is_hardware { "D3D11 + D2D 1.3".to_string() } else { "WARP 回退".to_string() }, gpu.gpu_name.clone()),
             ("实时刷新率 / 帧控", fps_val, fps_sub),
         ];
 
         for (i, (label, val, sub)) in stats.iter().enumerate() {
-            let sr = Rect {
-                x: cx + (i as f32) * (sw + gap),
-                y: 88.0,
-                w: sw,
-                h: 102.0,
-            };
+            let sr = Rect { x: cx + (i as f32) * (sw + gap), y: 66.0, w: sw, h: 84.0 };
             draw_card(&self.dc, sr, theme);
-            draw_text_s(
-                &self.dc,
-                label,
-                &self.fmt_row_sub,
-                Rect {
-                    x: sr.x + 14.0,
-                    y: sr.y + 14.0,
-                    w: sr.w - 28.0,
-                    h: 16.0,
-                },
-                theme.text_muted,
-            );
-            draw_text_s(
-                &self.dc,
-                val,
-                &self.fmt_stat_val,
-                Rect {
-                    x: sr.x + 14.0,
-                    y: sr.y + 36.0,
-                    w: sr.w - 28.0,
-                    h: 28.0,
-                },
-                theme.text_primary,
-            );
-            draw_text_s(
-                &self.dc,
-                sub,
-                &self.fmt_row_sub,
-                Rect {
-                    x: sr.x + 14.0,
-                    y: sr.y + 70.0,
-                    w: sr.w - 28.0,
-                    h: 18.0,
-                },
-                theme.text_secondary,
-            );
+            draw_text_s(&self.dc, label, &self.fmt_row_sub, Rect { x: sr.x + 12.0, y: sr.y + 10.0, w: sr.w - 24.0, h: 15.0 }, theme.text_muted);
+            draw_text_s(&self.dc, val, &self.fmt_stat_val, Rect { x: sr.x + 12.0, y: sr.y + 30.0, w: sr.w - 24.0, h: 24.0 }, theme.text_primary);
+            draw_text_s(&self.dc, sub, &self.fmt_row_sub, Rect { x: sr.x + 12.0, y: sr.y + 58.0, w: sr.w - 24.0, h: 15.0 }, theme.text_secondary);
         }
 
-        // Architecture Overview Card
-        let info = Rect {
-            x: cx,
-            y: 206.0,
-            w: cw,
-            h: 210.0,
-        };
+        let info = Rect { x: cx, y: 160.0, w: cw, h: 186.0 };
         draw_card(&self.dc, info, theme);
-        draw_text_s(
-            &self.dc,
-            "Wacisland 原生 Rust GPU 架构说明",
-            &self.fmt_row_title,
-            Rect {
-                x: info.x + 18.0,
-                y: info.y + 16.0,
-                w: info.w - 36.0,
-                h: 22.0,
-            },
-            theme.text_primary,
-        );
+        draw_text_s(&self.dc, "Wacisland 原生 Rust GPU 架构", &self.fmt_row_title, Rect { x: info.x + 14.0, y: info.y + 12.0, w: info.w - 28.0, h: 18.0 }, theme.text_primary);
         let bullets = [
-            "• 零 WebView / 零 .NET / 零 Skia CPU 软件渲染，直接调用 Direct3D 11 + Direct2D 1.3 硬件渲染。",
-            "• 默认不限制帧率上限，通过 DXGI 硬件 VSync 贴合显示器原生刷新率；另提供「性能模式」一键节能。",
-            "• 律动频谱基于 WASAPI 系统音频回环 + 零分配 256 点 FFT 实时采样，暂停时自动停采 0% CPU。",
-            "• 内置实体纯色与 Win11 实时亚克力两种无阴影无边框纯净材质，配合 GPU 高斯模糊展开过渡。",
-            "• 全链路日志与崩溃捕获（Rust Panic + Win32 SEH）实时写入同目录 logs/wacisland.log。",
+            "• 零 WebView / 零 .NET，直接调用 Direct3D 11 + Direct2D 1.3 硬件渲染。",
+            "• 默认贴合显示器原生刷新率无上限；提供「性能模式」一键节能降帧。",
+            "• 频谱基于 WASAPI 系统音频回环 + 零分配 256 点 FFT 实时采样。",
+            "• 原生适配 Win10 / Win11 实体纯色与实时亚克力磨砂两种无边框材质。",
+            "• 全链路日志与崩溃捕获实时写入同目录 logs/wacisland.log。",
         ];
         for (i, line) in bullets.iter().enumerate() {
-            draw_text_s(
-                &self.dc,
-                line,
-                &self.fmt_row_sub,
-                Rect {
-                    x: info.x + 18.0,
-                    y: info.y + 48.0 + (i as f32) * 30.0,
-                    w: info.w - 36.0,
-                    h: 24.0,
-                },
-                theme.text_secondary,
-            );
+            draw_text_s(&self.dc, line, &self.fmt_row_sub, Rect { x: info.x + 14.0, y: info.y + 38.0 + (i as f32) * 27.0, w: info.w - 28.0, h: 22.0 }, theme.text_secondary);
         }
 
-        // Action Buttons Row
-        let btn_dir = Rect {
-            x: cx,
-            y: 436.0,
-            w: 152.0,
-            h: 38.0,
-        };
-        let btn_log = Rect {
-            x: cx + 164.0,
-            y: 436.0,
-            w: 152.0,
-            h: 38.0,
-        };
-        let btn_reset = Rect {
-            x: cx + 328.0,
-            y: 436.0,
-            w: 152.0,
-            h: 38.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::BtnOpenConfigDir,
-            rect: btn_dir,
-        });
-        self.zones.push(HitZone {
-            id: ControlId::BtnOpenLogFile,
-            rect: btn_log,
-        });
-        self.zones.push(HitZone {
-            id: ControlId::BtnResetDefaults,
-            rect: btn_reset,
-        });
-        draw_action_button(
-            &self.dc,
-            &mut self.svg,
-            btn_dir,
-            IconKind::Folder,
-            "打开配置目录",
-            true,
-            self.hovered == Some(ControlId::BtnOpenConfigDir),
-            theme,
-            &self.fmt_btn,
-        );
-        draw_action_button(
-            &self.dc,
-            &mut self.svg,
-            btn_log,
-            IconKind::Info,
-            "打开运行日志",
-            false,
-            self.hovered == Some(ControlId::BtnOpenLogFile),
-            theme,
-            &self.fmt_btn,
-        );
-        draw_action_button(
-            &self.dc,
-            &mut self.svg,
-            btn_reset,
-            IconKind::Reset,
-            "恢复默认设置",
-            false,
-            self.hovered == Some(ControlId::BtnResetDefaults),
-            theme,
-            &self.fmt_btn,
-        );
+        let btn_w = (cw - 20.0) / 3.0;
+        let btn_dir = Rect { x: cx, y: 358.0, w: btn_w, h: 32.0 };
+        let btn_log = Rect { x: cx + btn_w + 10.0, y: 358.0, w: btn_w, h: 32.0 };
+        let btn_reset = Rect { x: cx + (btn_w + 10.0) * 2.0, y: 358.0, w: btn_w, h: 32.0 };
+        self.zones.push(HitZone { id: ControlId::BtnOpenConfigDir, rect: btn_dir });
+        self.zones.push(HitZone { id: ControlId::BtnOpenLogFile, rect: btn_log });
+        self.zones.push(HitZone { id: ControlId::BtnResetDefaults, rect: btn_reset });
+        draw_action_button(&self.dc, &mut self.svg, btn_dir, IconKind::Folder, "打开配置目录", true, self.hovered == Some(ControlId::BtnOpenConfigDir), theme, &self.fmt_btn);
+        draw_action_button(&self.dc, &mut self.svg, btn_log, IconKind::Info, "打开运行日志", false, self.hovered == Some(ControlId::BtnOpenLogFile), theme, &self.fmt_btn);
+        draw_action_button(&self.dc, &mut self.svg, btn_reset, IconKind::Reset, "恢复默认设置", false, self.hovered == Some(ControlId::BtnResetDefaults), theme, &self.fmt_btn);
     }
 
     fn draw_divider(&self, x: f32, y: f32, w: f32, theme: &Theme) {
