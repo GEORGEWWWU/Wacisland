@@ -41,14 +41,14 @@ use crate::island::renderer::Rect;
 use crate::logger;
 use crate::physics::clamp01;
 use crate::settings::components::{
-    draw_action_button, draw_card, draw_dropdown, draw_dropdown_popup, draw_material_card,
-    draw_reset_icon_btn, draw_setting_row_header, draw_slider, draw_text_s, draw_toggle, fill_rr,
-    stroke_rr, Theme,
+    draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_popup,
+    draw_material_card, draw_reset_icon_btn, draw_setting_row_header, draw_slider, draw_text_s,
+    draw_toggle, fill_rr, stroke_rr, Theme,
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
 
 pub const SETTINGS_W_DIP: f32 = 760.0;
-pub const SETTINGS_H_DIP: f32 = 520.0;
+pub const SETTINGS_H_DIP: f32 = 564.0;
 pub const SETTINGS_TELEMETRY_TIMER_ID: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +62,7 @@ pub enum SettingsTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropdownKind {
     ThemeMode,
+    ManualScale,
     ExpandTrigger,
     CollapseTrigger,
     IdleContent,
@@ -72,6 +73,7 @@ impl DropdownKind {
     fn options(self) -> &'static [&'static str] {
         match self {
             Self::ThemeMode => &["自动跟随系统", "深色", "浅色"],
+            Self::ManualScale => &["100%", "125%", "150%", "175%", "200%", "225%", "250%"],
             Self::ExpandTrigger => &["悬停展开", "点击展开"],
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
             Self::IdleContent => &["日期与时间", "纯空白胶囊"],
@@ -85,6 +87,15 @@ impl DropdownKind {
                 ThemeMode::Auto => 0,
                 ThemeMode::Dark => 1,
                 ThemeMode::Light => 2,
+            },
+            Self::ManualScale => match cfg.manual_scale_percent {
+                125 => 1,
+                150 => 2,
+                175 => 3,
+                200 => 4,
+                225 => 5,
+                250 => 6,
+                _ => 0,
             },
             Self::ExpandTrigger => {
                 if cfg.expand_trigger == ExpandTrigger::Hover { 0 } else { 1 }
@@ -111,6 +122,14 @@ impl DropdownKind {
                 };
                 if cfg.theme_mode != v {
                     cfg.theme_mode = v;
+                    return true;
+                }
+            }
+            Self::ManualScale => {
+                let pcts = [100u32, 125, 150, 175, 200, 225, 250];
+                let v = pcts.get(idx).copied().unwrap_or(100);
+                if cfg.manual_scale_percent != v {
+                    cfg.manual_scale_percent = v;
                     return true;
                 }
             }
@@ -155,6 +174,8 @@ pub enum ResetField {
     TransitionBlur,
     CoverAccent,
     ThemeMode,
+    AutoScale,
+    ManualScale,
     CompactTitle,
     Visualizer,
     ShowIdle,
@@ -180,6 +201,8 @@ impl ResetField {
             Self::TransitionBlur => cfg.transition_blur != def.transition_blur,
             Self::CoverAccent => cfg.accent_from_cover != def.accent_from_cover,
             Self::ThemeMode => cfg.theme_mode != def.theme_mode,
+            Self::AutoScale => cfg.auto_scale != def.auto_scale,
+            Self::ManualScale => cfg.manual_scale_percent != def.manual_scale_percent,
             Self::CompactTitle => cfg.show_compact_title != def.show_compact_title,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
             Self::ShowIdle => cfg.show_when_idle != def.show_when_idle,
@@ -208,6 +231,8 @@ impl ResetField {
             Self::TransitionBlur => cfg.transition_blur = def.transition_blur,
             Self::CoverAccent => cfg.accent_from_cover = def.accent_from_cover,
             Self::ThemeMode => cfg.theme_mode = def.theme_mode,
+            Self::AutoScale => cfg.auto_scale = def.auto_scale,
+            Self::ManualScale => cfg.manual_scale_percent = def.manual_scale_percent,
             Self::CompactTitle => cfg.show_compact_title = def.show_compact_title,
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
             Self::ShowIdle => cfg.show_when_idle = def.show_when_idle,
@@ -238,6 +263,7 @@ pub enum ControlId {
     SliderOpacity,
     ToggleTransitionBlur,
     ToggleCoverAccent,
+    ToggleAutoScale,
     ToggleCompactTitle,
     ToggleVisualizer,
     ToggleShowIdle,
@@ -252,6 +278,9 @@ pub enum ControlId {
     SliderCompactWidth,
     SliderExpandedWidth,
     SliderStiffness,
+    BtnOpenRepo,
+    BtnOpenHomepage,
+    BtnOpenBlog,
     BtnOpenConfigDir,
     BtnOpenLogFile,
     BtnResetDefaults,
@@ -300,6 +329,7 @@ pub struct SettingsWindow {
     hovered: Option<ControlId>,
     dragging_slider: Option<ControlId>,
     open_dropdown: Option<(DropdownKind, Rect)>,
+    reset_confirm_pending: bool,
     last_dark_applied: bool,
 }
 
@@ -482,6 +512,7 @@ impl SettingsWindow {
                 hovered: None,
                 dragging_slider: None,
                 open_dropdown: None,
+                reset_confirm_pending: false,
                 last_dark_applied: is_dark,
             })
         }
@@ -507,6 +538,7 @@ impl SettingsWindow {
                     | ControlId::TogglePerformanceMode
                     | ControlId::ToggleTransitionBlur
                     | ControlId::ToggleCoverAccent
+                    | ControlId::ToggleAutoScale
                     | ControlId::ToggleCompactTitle
                     | ControlId::ToggleVisualizer
                     | ControlId::ToggleShowIdle
@@ -523,6 +555,9 @@ impl SettingsWindow {
                     | ControlId::SliderCompactWidth
                     | ControlId::SliderExpandedWidth
                     | ControlId::SliderStiffness
+                    | ControlId::BtnOpenRepo
+                    | ControlId::BtnOpenHomepage
+                    | ControlId::BtnOpenBlog
                     | ControlId::BtnOpenConfigDir
                     | ControlId::BtnOpenLogFile
                     | ControlId::BtnResetDefaults
@@ -589,8 +624,13 @@ impl SettingsWindow {
         let ly = y_px as f32 / scale;
         let Some(hit) = self.hit_test(lx, ly) else {
             self.open_dropdown = None;
+            self.reset_confirm_pending = false;
             return SettingsAction::None;
         };
+
+        if hit != ControlId::BtnResetDefaults {
+            self.reset_confirm_pending = false;
+        }
 
         // If a dropdown popup is open, handle option selection or dismiss first
         if let ControlId::DropdownOption(kind, idx) = hit {
@@ -680,6 +720,15 @@ impl SettingsWindow {
                 cfg.save();
                 SettingsAction::ConfigChanged
             }
+            ControlId::ToggleAutoScale => {
+                cfg.auto_scale = !cfg.auto_scale;
+                cfg.save();
+                logger::info(
+                    "SETTINGS",
+                    &format!("Auto scale -> {} (manual={}%)", cfg.auto_scale, cfg.manual_scale_percent),
+                );
+                SettingsAction::ConfigChanged
+            }
             ControlId::ResetParam(field) => {
                 if field.reset(cfg) {
                     cfg.save();
@@ -706,6 +755,18 @@ impl SettingsWindow {
             ControlId::BtnTestPlayPause => SettingsAction::MediaCmd(MediaCommand::TogglePlayPause),
             ControlId::BtnTestNext => SettingsAction::MediaCmd(MediaCommand::Next),
             ControlId::Dropdown(_) | ControlId::DropdownOption(_, _) => SettingsAction::None,
+            ControlId::BtnOpenRepo => {
+                open_url("https://github.com/GEORGEWWWU/Wacisland");
+                SettingsAction::None
+            }
+            ControlId::BtnOpenHomepage => {
+                open_url("https://georgewu.top");
+                SettingsAction::None
+            }
+            ControlId::BtnOpenBlog => {
+                open_url("https://blog.georgewu.top");
+                SettingsAction::None
+            }
             ControlId::BtnOpenConfigDir => {
                 if let Some(dir) = AppConfig::config_path().parent() {
                     let wide = windows::core::HSTRING::from(dir.as_os_str());
@@ -724,9 +785,14 @@ impl SettingsWindow {
                 SettingsAction::None
             }
             ControlId::BtnResetDefaults => {
+                if !self.reset_confirm_pending {
+                    self.reset_confirm_pending = true;
+                    return SettingsAction::None;
+                }
+                self.reset_confirm_pending = false;
                 *cfg = AppConfig::default();
                 cfg.save();
-                logger::info("SETTINGS", "Reset all settings to defaults");
+                logger::info("SETTINGS", "Reset all settings to defaults (double-confirmed)");
                 SettingsAction::ConfigChanged
             }
         }
@@ -1155,13 +1221,14 @@ impl SettingsWindow {
             );
         }
 
-        // Optical Sliders, Performance Mode & Toggles Card (6 rows x 48dp = 288dp)
-        let row_h = 48.0;
+        // Optical Sliders, Performance Mode, Theme & Island Scale Card (7 rows auto / 8 rows manual)
+        let row_h = 44.0;
+        let row_count = if cfg.auto_scale { 7.0 } else { 8.0 };
         let card = Rect {
             x: cx,
-            y: 178.0,
+            y: 176.0,
             w: cw,
-            h: row_h * 6.0,
+            h: row_h * row_count,
         };
         draw_card(&self.dc, card, theme);
 
@@ -1173,7 +1240,7 @@ impl SettingsWindow {
             "关闭时跟随显示器原生刷新率；开启后节能降帧并跳过离屏模糊",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-        let t0 = Rect { x: r0.x + r0.w - 78.0, y: r0.y + 14.0, w: 38.0, h: 20.0 };
+        let t0 = Rect { x: r0.x + r0.w - 78.0, y: r0.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
         self.zones.push(HitZone { id: ControlId::TogglePerformanceMode, rect: t0 });
         draw_toggle(&self.dc, t0, cfg.performance_mode, self.hovered == Some(ControlId::TogglePerformanceMode), theme);
         self.push_reset_btn(r0, ResetField::PerformanceMode, cfg, theme);
@@ -1188,7 +1255,7 @@ impl SettingsWindow {
             "调节桌面实时高斯模糊半径（仅亚克力材质生效）",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let s1 = Rect { x: r1.x + r1.w - 226.0, y: r1.y + 12.0, w: 128.0, h: 24.0 };
+        let s1 = Rect { x: r1.x + r1.w - 226.0, y: r1.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderBlur, rect: s1 });
         draw_slider(
             &self.dc, s1, (cfg.blur_strength - 4.0) / 32.0,
@@ -1209,7 +1276,7 @@ impl SettingsWindow {
             "平衡背景通透度与前景文字的清晰对比度",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let s2 = Rect { x: r2.x + r2.w - 226.0, y: r2.y + 12.0, w: 128.0, h: 24.0 };
+        let s2 = Rect { x: r2.x + r2.w - 226.0, y: r2.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderOpacity, rect: s2 });
         draw_slider(
             &self.dc, s2, (cfg.glass_opacity - 0.35) / 0.61,
@@ -1230,7 +1297,7 @@ impl SettingsWindow {
             "形态切换时启用 GPU 高斯模糊淡入淡出效果",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-        let t3 = Rect { x: r3.x + r3.w - 78.0, y: r3.y + 14.0, w: 38.0, h: 20.0 };
+        let t3 = Rect { x: r3.x + r3.w - 78.0, y: r3.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
         self.zones.push(HitZone { id: ControlId::ToggleTransitionBlur, rect: t3 });
         draw_toggle(&self.dc, t3, cfg.transition_blur, self.hovered == Some(ControlId::ToggleTransitionBlur), theme);
         self.push_reset_btn(r3, ResetField::TransitionBlur, cfg, theme);
@@ -1245,7 +1312,7 @@ impl SettingsWindow {
             "自动提取专辑封面主色，同步渲染频谱与进度条",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-        let t4 = Rect { x: r4.x + r4.w - 78.0, y: r4.y + 14.0, w: 38.0, h: 20.0 };
+        let t4 = Rect { x: r4.x + r4.w - 78.0, y: r4.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
         self.zones.push(HitZone { id: ControlId::ToggleCoverAccent, rect: t4 });
         draw_toggle(&self.dc, t4, cfg.accent_from_cover, self.hovered == Some(ControlId::ToggleCoverAccent), theme);
         self.push_reset_btn(r4, ResetField::CoverAccent, cfg, theme);
@@ -1260,7 +1327,7 @@ impl SettingsWindow {
             "支持自动实时跟随 Windows 系统主题，或固定深色 / 浅色",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
-        let dd_theme = Rect { x: r5.x + r5.w - 172.0, y: r5.y + 10.0, w: 132.0, h: 28.0 };
+        let dd_theme = Rect { x: r5.x + r5.w - 172.0, y: r5.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
         self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ThemeMode), rect: dd_theme });
         draw_dropdown(
             &self.dc, &mut self.svg, dd_theme,
@@ -1270,6 +1337,43 @@ impl SettingsWindow {
             theme, &self.fmt_nav,
         );
         self.push_reset_btn(r5, ResetField::ThemeMode, cfg, theme);
+
+        self.draw_divider(card.x + 12.0, card.y + row_h * 6.0, card.w - 24.0, theme);
+
+        // Row 7: Island Auto Scale toggle (Auto vs Manual)
+        let r6 = Rect { x: card.x, y: card.y + row_h * 6.0, w: card.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r6, IconKind::Sliders,
+            "灵动岛自动缩放",
+            "开启时自动适配当前屏幕 DPI；关闭后可手动指定 Windows DPI 缩放比例",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let t6 = Rect { x: r6.x + r6.w - 78.0, y: r6.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::ToggleAutoScale, rect: t6 });
+        draw_toggle(&self.dc, t6, cfg.auto_scale, self.hovered == Some(ControlId::ToggleAutoScale), theme);
+        self.push_reset_btn(r6, ResetField::AutoScale, cfg, theme);
+
+        // Row 8 (only shown when Auto Scale is OFF): Manual DPI Scale dropdown
+        if !cfg.auto_scale {
+            self.draw_divider(card.x + 12.0, card.y + row_h * 7.0, card.w - 24.0, theme);
+            let r7 = Rect { x: card.x, y: card.y + row_h * 7.0, w: card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, r7, IconKind::Layers,
+                "灵动岛手动缩放",
+                "对应 Windows 显示设置中的 DPI 缩放百分比（100% – 250%）",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+            );
+            let dd_scale = Rect { x: r7.x + r7.w - 172.0, y: r7.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
+            self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ManualScale), rect: dd_scale });
+            draw_dropdown(
+                &self.dc, &mut self.svg, dd_scale,
+                DropdownKind::ManualScale.options()[DropdownKind::ManualScale.selected_index(cfg)],
+                matches!(self.open_dropdown, Some((DropdownKind::ManualScale, _))),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::ManualScale)),
+                theme, &self.fmt_nav,
+            );
+            self.push_reset_btn(r7, ResetField::ManualScale, cfg, theme);
+        }
     }
 
     fn render_media_tab(
@@ -1535,14 +1639,14 @@ impl SettingsWindow {
         let g2 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g2, IconKind::Layers,
-            "媒体胶囊宽度",
-            "调整媒体播放时收起态胶囊的横向宽度（默认 196 px）",
+            "媒体常态最大宽度",
+            "收起态长度随歌名自动伸缩，此项限制最长上限（默认 240 px）",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s3 = Rect { x: g2.x + g2.w - 226.0, y: g2.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderCompactWidth, rect: s3 });
         draw_slider(
-            &self.dc, s3, (cfg.compact_width - 160.0) / 120.0,
+            &self.dc, s3, (cfg.compact_width - 160.0) / 180.0,
             &format!("{:.0} px", cfg.compact_width),
             self.hovered == Some(ControlId::SliderCompactWidth),
             self.dragging_slider == Some(ControlId::SliderCompactWidth),
@@ -1638,30 +1742,169 @@ impl SettingsWindow {
             draw_text_s(&self.dc, sub, &self.fmt_row_sub, Rect { x: sr.x + 12.0, y: sr.y + 58.0, w: sr.w - 24.0, h: 15.0 }, theme.text_secondary);
         }
 
-        let info = Rect { x: cx, y: 160.0, w: cw, h: 186.0 };
-        draw_card(&self.dc, info, theme);
-        draw_text_s(&self.dc, "Wacisland 原生 Rust GPU 架构", &self.fmt_row_title, Rect { x: info.x + 14.0, y: info.y + 12.0, w: info.w - 28.0, h: 18.0 }, theme.text_primary);
-        let bullets = [
-            "• 零 WebView / 零 .NET，直接调用 Direct3D 11 + Direct2D 1.3 硬件渲染。",
-            "• 默认贴合显示器原生刷新率无上限；提供「性能模式」一键节能降帧。",
-            "• 频谱基于 WASAPI 系统音频回环 + 零分配 256 点 FFT 实时采样。",
-            "• 原生适配 Win10 / Win11 实体纯色与实时亚克力磨砂两种无边框材质。",
-            "• 全链路日志与崩溃捕获实时写入同目录 logs/wacisland.log。",
-        ];
-        for (i, line) in bullets.iter().enumerate() {
-            draw_text_s(&self.dc, line, &self.fmt_row_sub, Rect { x: info.x + 14.0, y: info.y + 38.0 + (i as f32) * 27.0, w: info.w - 28.0, h: 22.0 }, theme.text_secondary);
-        }
+        // Two About Cards side-by-side: Wacisland & Developer Ryenryen
+        let card_w = (cw - gap) / 2.0;
+        let card_y = 162.0;
+        let card_h = 152.0;
 
+        // Card 1: Wacisland + Source Repository button
+        let c_app = Rect { x: cx, y: card_y, w: card_w, h: card_h };
+        draw_card(&self.dc, c_app, theme);
+        self.svg.draw(
+            &self.dc,
+            IconKind::Brand,
+            c_app.x + 26.0,
+            c_app.y + 30.0,
+            24.0,
+            theme.icon_primary,
+            0.96,
+        );
+        draw_text_s(
+            &self.dc,
+            "Wacisland",
+            &self.fmt_stat_val,
+            Rect { x: c_app.x + 48.0, y: c_app.y + 16.0, w: c_app.w - 60.0, h: 22.0 },
+            theme.text_primary,
+        );
+        draw_text_s(
+            &self.dc,
+            "v0.1.0 · Windows 原生 GPU 灵动岛",
+            &self.fmt_row_sub,
+            Rect { x: c_app.x + 48.0, y: c_app.y + 38.0, w: c_app.w - 60.0, h: 16.0 },
+            theme.text_muted,
+        );
+        draw_text_s(
+            &self.dc,
+            "Pure Rust + Direct3D 11 + Direct2D 1.3 开源项目",
+            &self.fmt_row_sub,
+            Rect { x: c_app.x + 14.0, y: c_app.y + 68.0, w: c_app.w - 28.0, h: 20.0 },
+            theme.text_secondary,
+        );
+        let btn_repo = Rect {
+            x: c_app.x + 14.0,
+            y: c_app.y + c_app.h - 46.0,
+            w: c_app.w - 28.0,
+            h: 32.0,
+        };
+        self.zones.push(HitZone { id: ControlId::BtnOpenRepo, rect: btn_repo });
+        draw_action_button(
+            &self.dc,
+            &mut self.svg,
+            btn_repo,
+            IconKind::Layers,
+            "源码仓库 (GitHub)",
+            true,
+            self.hovered == Some(ControlId::BtnOpenRepo),
+            theme,
+            &self.fmt_btn,
+        );
+
+        // Card 2: Developer Ryenryen + Homepage & Blog buttons
+        let c_dev = Rect { x: cx + card_w + gap, y: card_y, w: card_w, h: card_h };
+        draw_card(&self.dc, c_dev, theme);
+        self.svg.draw(
+            &self.dc,
+            IconKind::Sparkles,
+            c_dev.x + 26.0,
+            c_dev.y + 30.0,
+            22.0,
+            theme.icon_primary,
+            0.94,
+        );
+        draw_text_s(
+            &self.dc,
+            "Ryenryen",
+            &self.fmt_stat_val,
+            Rect { x: c_dev.x + 48.0, y: c_dev.y + 16.0, w: c_dev.w - 60.0, h: 22.0 },
+            theme.text_primary,
+        );
+        draw_text_s(
+            &self.dc,
+            "开发者 · 独立设计与开发",
+            &self.fmt_row_sub,
+            Rect { x: c_dev.x + 48.0, y: c_dev.y + 38.0, w: c_dev.w - 60.0, h: 16.0 },
+            theme.text_muted,
+        );
+        draw_text_s(
+            &self.dc,
+            "georgewu.top · blog.georgewu.top",
+            &self.fmt_row_sub,
+            Rect { x: c_dev.x + 14.0, y: c_dev.y + 68.0, w: c_dev.w - 28.0, h: 20.0 },
+            theme.text_secondary,
+        );
+        let link_gap = 8.0;
+        let link_w = (c_dev.w - 28.0 - link_gap) / 2.0;
+        let btn_home = Rect {
+            x: c_dev.x + 14.0,
+            y: c_dev.y + c_dev.h - 46.0,
+            w: link_w,
+            h: 32.0,
+        };
+        let btn_blog = Rect {
+            x: c_dev.x + 14.0 + link_w + link_gap,
+            y: c_dev.y + c_dev.h - 46.0,
+            w: link_w,
+            h: 32.0,
+        };
+        self.zones.push(HitZone { id: ControlId::BtnOpenHomepage, rect: btn_home });
+        self.zones.push(HitZone { id: ControlId::BtnOpenBlog, rect: btn_blog });
+        draw_action_button(
+            &self.dc,
+            &mut self.svg,
+            btn_home,
+            IconKind::Eye,
+            "个人主页",
+            false,
+            self.hovered == Some(ControlId::BtnOpenHomepage),
+            theme,
+            &self.fmt_btn,
+        );
+        draw_action_button(
+            &self.dc,
+            &mut self.svg,
+            btn_blog,
+            IconKind::Info,
+            "个人博客",
+            false,
+            self.hovered == Some(ControlId::BtnOpenBlog),
+            theme,
+            &self.fmt_btn,
+        );
+
+        let btn_y = card_y + card_h + 14.0;
         let btn_w = (cw - 20.0) / 3.0;
-        let btn_dir = Rect { x: cx, y: 358.0, w: btn_w, h: 32.0 };
-        let btn_log = Rect { x: cx + btn_w + 10.0, y: 358.0, w: btn_w, h: 32.0 };
-        let btn_reset = Rect { x: cx + (btn_w + 10.0) * 2.0, y: 358.0, w: btn_w, h: 32.0 };
+        let btn_dir = Rect { x: cx, y: btn_y, w: btn_w, h: 34.0 };
+        let btn_log = Rect { x: cx + btn_w + 10.0, y: btn_y, w: btn_w, h: 34.0 };
+        let btn_reset = Rect { x: cx + (btn_w + 10.0) * 2.0, y: btn_y, w: btn_w, h: 34.0 };
         self.zones.push(HitZone { id: ControlId::BtnOpenConfigDir, rect: btn_dir });
         self.zones.push(HitZone { id: ControlId::BtnOpenLogFile, rect: btn_log });
         self.zones.push(HitZone { id: ControlId::BtnResetDefaults, rect: btn_reset });
-        draw_action_button(&self.dc, &mut self.svg, btn_dir, IconKind::Folder, "打开配置目录", true, self.hovered == Some(ControlId::BtnOpenConfigDir), theme, &self.fmt_btn);
+        draw_action_button(&self.dc, &mut self.svg, btn_dir, IconKind::Folder, "打开配置目录", false, self.hovered == Some(ControlId::BtnOpenConfigDir), theme, &self.fmt_btn);
         draw_action_button(&self.dc, &mut self.svg, btn_log, IconKind::Info, "打开运行日志", false, self.hovered == Some(ControlId::BtnOpenLogFile), theme, &self.fmt_btn);
-        draw_action_button(&self.dc, &mut self.svg, btn_reset, IconKind::Reset, "恢复默认设置", false, self.hovered == Some(ControlId::BtnResetDefaults), theme, &self.fmt_btn);
+        if self.reset_confirm_pending {
+            draw_danger_button(
+                &self.dc,
+                &mut self.svg,
+                btn_reset,
+                IconKind::Reset,
+                "确定恢复默认设置吗？",
+                self.hovered == Some(ControlId::BtnResetDefaults),
+                theme,
+                &self.fmt_btn,
+            );
+        } else {
+            draw_action_button(
+                &self.dc,
+                &mut self.svg,
+                btn_reset,
+                IconKind::Reset,
+                "恢复默认设置",
+                false,
+                self.hovered == Some(ControlId::BtnResetDefaults),
+                theme,
+                &self.fmt_btn,
+            );
+        }
     }
 
     fn push_reset_btn(&mut self, row: Rect, field: ResetField, cfg: &AppConfig, theme: &Theme) {
@@ -1741,7 +1984,7 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             }
         }
         ControlId::SliderCompactWidth => {
-            let v = (160.0 + r * 120.0).round();
+            let v = (160.0 + r * 180.0).round();
             if (cfg.compact_width - v).abs() > 0.1 {
                 cfg.compact_width = v;
                 return true;
@@ -1764,6 +2007,13 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
         _ => {}
     }
     false
+}
+
+fn open_url(url: &str) {
+    let wide = windows::core::HSTRING::from(url);
+    unsafe {
+        ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOW);
+    }
 }
 
 fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {

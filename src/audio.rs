@@ -18,7 +18,8 @@ use windows::Win32::System::Com::{
 
 use crate::logger;
 
-const FFT_SIZE: usize = 256;
+pub const SPECTRUM_BANDS: usize = 5;
+const FFT_SIZE: usize = 2048;
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -27,10 +28,10 @@ const SUBTYPE_IEEE_FLOAT_DATA1: u32 = 0x0000_0003;
 
 /// Real-time WASAPI system audio loopback spectrum analyzer.
 /// - Zero heap allocations in the audio/FFT hot loop
-/// - Lock-free atomic 4-band output (no mutex on render thread)
+/// - Lock-free atomic 5-band output (lowest bass on left -> highest treble on right)
 /// - Auto-suspends audio capture when paused/idle or visualizer disabled (0% idle CPU)
 pub struct AudioSpectrum {
-    bands: Arc<[AtomicU32; 4]>,
+    bands: Arc<[AtomicU32; SPECTRUM_BANDS]>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
@@ -39,6 +40,7 @@ pub struct AudioSpectrum {
 impl AudioSpectrum {
     pub fn start() -> Self {
         let bands = Arc::new([
+            AtomicU32::new(0.0f32.to_bits()),
             AtomicU32::new(0.0f32.to_bits()),
             AtomicU32::new(0.0f32.to_bits()),
             AtomicU32::new(0.0f32.to_bits()),
@@ -83,14 +85,15 @@ impl AudioSpectrum {
         }
     }
 
-    /// Lock-free read of the 4 normalized real-time frequency bands (0.0..=1.0).
+    /// Lock-free read of the 5 normalized real-time frequency bands (0.0..=1.0, low -> high).
     #[inline]
-    pub fn levels(&self) -> [f32; 4] {
+    pub fn levels(&self) -> [f32; SPECTRUM_BANDS] {
         [
             f32::from_bits(self.bands[0].load(Ordering::Relaxed)),
             f32::from_bits(self.bands[1].load(Ordering::Relaxed)),
             f32::from_bits(self.bands[2].load(Ordering::Relaxed)),
             f32::from_bits(self.bands[3].load(Ordering::Relaxed)),
+            f32::from_bits(self.bands[4].load(Ordering::Relaxed)),
         ]
     }
 }
@@ -210,7 +213,7 @@ unsafe fn detect_sample_fmt(ptr: *const WAVEFORMATEX, wf: &WAVEFORMATEX) -> Samp
 }
 
 fn wasapi_worker(
-    bands_out: Arc<[AtomicU32; 4]>,
+    bands_out: Arc<[AtomicU32; SPECTRUM_BANDS]>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
@@ -219,17 +222,18 @@ fn wasapi_worker(
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
-    // Precomputed Hann window + zero-allocation FFT ring/work buffers
-    let mut hann = [0.0f32; FFT_SIZE];
+    // Precomputed Hann window + zero-allocation 2048-pt FFT ring/work buffers
+    // (~23.4 Hz/bin at 48 kHz -> accurate sub-bass & bass resolution!)
+    let mut hann = vec![0.0f32; FFT_SIZE];
     for (i, w) in hann.iter_mut().enumerate() {
         *w = 0.5 * (1.0 - (2.0 * PI * (i as f32) / (FFT_SIZE as f32 - 1.0)).cos());
     }
-    let mut ring = [0.0f32; FFT_SIZE];
+    let mut ring = vec![0.0f32; FFT_SIZE];
     let mut ring_pos = 0usize;
-    let mut re = [0.0f32; FFT_SIZE];
-    let mut im = [0.0f32; FFT_SIZE];
-    let mut smooth = [0.0f32; 4];
-    let mut peak_agc = 0.25f32;
+    let mut re = vec![0.0f32; FFT_SIZE];
+    let mut im = vec![0.0f32; FFT_SIZE];
+    let mut smooth = [0.0f32; SPECTRUM_BANDS];
+    let mut peak_agc = 0.18f32;
 
     let mut session: Option<CaptureSession> = None;
 
@@ -237,7 +241,7 @@ fn wasapi_worker(
         if !active.load(Ordering::Relaxed) {
             if session.is_some() {
                 session = None;
-                smooth = [0.0; 4];
+                smooth = [0.0; SPECTRUM_BANDS];
                 logger::info("AUDIO", "WASAPI loopback suspended (idle/paused)");
             }
             if let Ok(mut guard) = wake.0.lock() {
@@ -340,35 +344,52 @@ fn wasapi_worker(
 
             if !device_lost {
                 if got_audio {
+                    // Remove DC offset before Hann windowing so low-frequency bin 1 stays clean
+                    let mut dc_sum = 0.0f32;
+                    for &s in ring.iter() {
+                        dc_sum += s;
+                    }
+                    let dc_mean = dc_sum / (FFT_SIZE as f32);
+
                     // Copy circular ring into windowed FFT input (oldest -> newest)
                     for i in 0..FFT_SIZE {
                         let idx = (ring_pos + i) & (FFT_SIZE - 1);
-                        re[i] = ring[idx] * hann[i];
+                        re[i] = (ring[idx] - dc_mean) * hann[i];
                         im[i] = 0.0;
                     }
                     fft_radix2(&mut re, &mut im);
 
                     let bin_hz = (cap.sample_rate as f32) / (FFT_SIZE as f32);
-                    let ranges: [(f32, f32, f32); 4] = [
-                        (55.0, 220.0, 0.85),   // Sub-bass & Bass
-                        (220.0, 720.0, 1.05),  // Low-mid
-                        (720.0, 2400.0, 1.35), // Vocals / Mid
-                        (2400.0, 8200.0, 1.80), // Treble / Sparkle
+                    // 5 true logarithmic bands: leftmost = deepest sub-bass, rightmost = highest treble.
+                    // Pink-noise perceptual gains compensate natural -3dB/octave music roll-off so
+                    // mid-range energy does not peg the bass bar and treble remains lively.
+                    let ranges: [(f32, f32, f32); SPECTRUM_BANDS] = [
+                        (20.0, 90.0, 0.52),     // 0: Sub-bass & Kick (leftmost)
+                        (90.0, 260.0, 0.88),    // 1: Bass & Low-mid
+                        (260.0, 850.0, 1.38),   // 2: Mid & Vocals
+                        (850.0, 2800.0, 2.05),  // 3: High-mid & Presence
+                        (2800.0, 11000.0, 3.10), // 4: Treble & Air (rightmost)
                     ];
 
-                    let mut raw_bands = [0.0f32; 4];
+                    let mut raw_bands = [0.0f32; SPECTRUM_BANDS];
                     let mut frame_max = 0.0f32;
+                    let inv_norm = 1.0 / (FFT_SIZE as f32 * 0.25);
                     for (bi, &(f0, f1, gain)) in ranges.iter().enumerate() {
                         let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
                         let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
-                        let mut energy = 0.0f32;
+                        let count = (b1 - b0) as f32;
+                        let mut sum_sq = 0.0f32;
+                        let mut peak = 0.0f32;
                         for k in b0..b1 {
-                            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_SIZE as f32 * 0.5);
-                            if mag > energy {
-                                energy = mag;
+                            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * inv_norm;
+                            sum_sq += mag * mag;
+                            if mag > peak {
+                                peak = mag;
                             }
                         }
-                        let val = (energy * gain).powf(0.68);
+                        let rms = (sum_sq / count).sqrt();
+                        let energy = rms * 0.65 + peak * 0.35;
+                        let val = (energy * gain).powf(0.62);
                         raw_bands[bi] = val;
                         if val > frame_max {
                             frame_max = val;
@@ -377,16 +398,16 @@ fn wasapi_worker(
 
                     // Adaptive AGC peak tracker (fast rise, gentle fall)
                     if frame_max > peak_agc {
-                        peak_agc = peak_agc * 0.65 + frame_max * 0.35;
+                        peak_agc = peak_agc * 0.62 + frame_max * 0.38;
                     } else {
-                        peak_agc = (peak_agc * 0.992).max(0.08);
+                        peak_agc = (peak_agc * 0.992).max(0.06);
                     }
 
-                    for i in 0..4 {
+                    for i in 0..SPECTRUM_BANDS {
                         let norm = (raw_bands[i] / peak_agc).clamp(0.0, 1.0);
                         // Fast attack, silky decay
                         if norm > smooth[i] {
-                            smooth[i] = smooth[i] * 0.38 + norm * 0.62;
+                            smooth[i] = smooth[i] * 0.36 + norm * 0.64;
                         } else {
                             smooth[i] = smooth[i] * 0.78 + norm * 0.22;
                         }
@@ -394,7 +415,7 @@ fn wasapi_worker(
                     }
                 } else {
                     // Silence decay
-                    for i in 0..4 {
+                    for i in 0..SPECTRUM_BANDS {
                         smooth[i] *= 0.80;
                         if smooth[i] < 0.01 {
                             smooth[i] = 0.0;
@@ -421,12 +442,13 @@ fn wasapi_worker(
     }
 }
 
-/// Zero-allocation in-place Radix-2 Cooley-Tukey FFT (`FFT_SIZE` must be power of 2).
-fn fft_radix2(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
+/// Zero-allocation in-place Radix-2 Cooley-Tukey FFT (`re.len()` must be power of 2).
+fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
     // Bit-reversal permutation
     let mut j = 0usize;
-    for i in 1..FFT_SIZE {
-        let mut bit = FFT_SIZE >> 1;
+    for i in 1..n {
+        let mut bit = n >> 1;
         while j & bit != 0 {
             j ^= bit;
             bit >>= 1;
@@ -439,14 +461,14 @@ fn fft_radix2(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
     }
 
     let mut len = 2usize;
-    while len <= FFT_SIZE {
+    while len <= n {
         let half = len >> 1;
         let ang = -2.0 * PI / (len as f32);
         let wlen_r = ang.cos();
         let wlen_i = ang.sin();
 
         let mut i = 0usize;
-        while i < FFT_SIZE {
+        while i < n {
             let mut wr = 1.0f32;
             let mut wi = 0.0f32;
             for k in 0..half {

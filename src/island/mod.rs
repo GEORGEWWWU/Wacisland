@@ -4,24 +4,28 @@ use std::time::Instant;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext5};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    CreateRoundRectRgn, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadCursorW,
-    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWL_EXSTYLE, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW, RegisterClassExW,
+    SetCursor, SetTimer, SetWindowPos, ShowWindow, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::audio::SPECTRUM_BANDS;
 use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, IdleContent};
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
@@ -43,6 +47,7 @@ pub enum IslandEvent {
 
 pub struct IslandWindow {
     pub hwnd: HWND,
+    system_dpi: f32,
     dpi: f32,
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
@@ -72,7 +77,7 @@ pub struct IslandWindow {
     last_idle_minute: u16,
     dragging_seek: bool,
     seek_preview: Option<f32>,
-    click_through: bool,
+    last_rgn_px: (i32, i32, i32, i32, i32),
 
     // Frame timing & live FPS telemetry
     last_frame_at: Instant,
@@ -111,11 +116,8 @@ impl IslandWindow {
             RegisterClassExW(&wc);
 
             let (mon_x, mon_y, mon_w) = primary_monitor_origin_width();
-            let ex_style = WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_TOPMOST
-                | WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE
-                | WS_EX_TRANSPARENT;
+            let ex_style =
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
             let hwnd = CreateWindowExW(
                 ex_style,
@@ -132,7 +134,8 @@ impl IslandWindow {
                 None,
             )?;
 
-            let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+            let system_dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+            let dpi = effective_dpi(system_dpi, cfg);
             let scale = dpi / 96.0;
             let w_px = (CANVAS_W_DIP * scale).round() as i32;
             let h_px = (CANVAS_H_DIP * scale).round() as i32;
@@ -148,6 +151,22 @@ impl IslandWindow {
                 h_px,
                 SWP_NOACTIVATE,
             )?;
+
+            let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
+            let init_x_px = ((CANVAS_W_DIP - init_w) * 0.5 * scale).floor() as i32 - 1;
+            let init_y_px = (cfg.top_offset.max(4.0) * scale).floor() as i32 - 1;
+            let init_r_px = (init_r * scale).ceil() as i32;
+            let init_rgn = CreateRoundRectRgn(
+                init_x_px.max(0),
+                init_y_px.max(0),
+                init_x_px + (init_w * scale).ceil() as i32 + 3,
+                init_y_px + (init_h * scale).ceil() as i32 + 3,
+                init_r_px * 2,
+                init_r_px * 2,
+            );
+            if !init_rgn.is_invalid() {
+                let _ = SetWindowRgn(hwnd, init_rgn, false);
+            }
 
             let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
             let dc = gpu.create_device_context(dpi)?;
@@ -165,23 +184,23 @@ impl IslandWindow {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
 
-            // Ultra-light cursor hit-test timer (20ms -> ~0% CPU, instant click-through toggle)
+            // Ultra-light cursor hit-test timer (20ms -> ~0% CPU, hover/leave/outside-click handling)
             SetTimer(hwnd, TIMER_CURSOR_POLL_ID, 20, None);
 
             logger::info(
                 "ISLAND",
                 &format!(
-                    "Main island window created: {}x{}px @ {:.0} DPI (mon_w={}px)",
-                    w_px, h_px, dpi, mon_w
+                    "Main island window created: {}x{}px @ {:.0} DPI (sys={:.0}, auto_scale={}, mon_w={}px)",
+                    w_px, h_px, dpi, system_dpi, cfg.auto_scale, mon_w
                 ),
             );
 
-            let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
             let k = cfg.spring_stiffness;
             let now = Instant::now();
 
             Ok(Self {
                 hwnd,
+                system_dpi,
                 dpi,
                 cursor_arrow,
                 cursor_hand,
@@ -207,7 +226,7 @@ impl IslandWindow {
                 last_idle_minute: current_minute_stamp(),
                 dragging_seek: false,
                 seek_preview: None,
-                click_through: true,
+                last_rgn_px: (-1, -1, -1, -1, -1),
                 last_frame_at: now,
                 last_trim_at: now,
                 perf_timer_active: false,
@@ -346,19 +365,100 @@ impl IslandWindow {
             || self.track_blur_pulse > 0.005
     }
 
-    fn set_click_through(&mut self, enable: bool) {
-        if self.click_through == enable {
+    /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
+    pub fn apply_scale(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
+        let sys = unsafe { (GetDpiForWindow(self.hwnd) as f32).max(96.0) };
+        self.system_dpi = sys;
+        let target_dpi = effective_dpi(self.system_dpi, cfg);
+        if (target_dpi - self.dpi).abs() < 0.5 {
             return;
         }
-        self.click_through = enable;
+        let scale = target_dpi / 96.0;
+        let w_px = (CANVAS_W_DIP * scale).round().max(1.0) as i32;
+        let h_px = (CANVAS_H_DIP * scale).round().max(1.0) as i32;
+        let (mon_x, mon_y, mon_w) = primary_monitor_origin_width();
+        let win_x = mon_x + (mon_w - w_px) / 2;
+
         unsafe {
-            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            let new_ex = if enable {
-                ex | (WS_EX_TRANSPARENT.0 as isize)
+            self.dc.SetTarget(None);
+        }
+        // Temporarily release old swap-chain backbuffer bitmap before ResizeBuffers
+        // by creating a tiny dummy? Better: resize only if we drop target_bitmap first.
+        // We hold target_bitmap by value, so we swap in a 1x1 offscreen or recreate cleanly:
+        let resized = unsafe {
+            // Create a 1x1 dummy target so we can drop the old swap chain backbuffer reference
+            if let Ok(dummy) = gpu.create_offscreen_bitmap(&self.dc, 1, 1, target_dpi) {
+                self.target_bitmap = dummy;
+                self.swap_chain
+                    .ResizeBuffers(
+                        0,
+                        w_px as u32,
+                        h_px as u32,
+                        DXGI_FORMAT_UNKNOWN,
+                        windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                    .is_ok()
             } else {
-                ex & !(WS_EX_TRANSPARENT.0 as isize)
-            };
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex);
+                false
+            }
+        };
+
+        if resized {
+            unsafe {
+                self.dc.SetDpi(target_dpi, target_dpi);
+                if let Ok(new_bmp) = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, target_dpi) {
+                    self.target_bitmap = new_bmp;
+                    self.dpi = target_dpi;
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        win_x,
+                        mon_y,
+                        w_px,
+                        h_px,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                    self.composition.resize(w_px as f32, h_px as f32);
+                    self.renderer.set_dpi(target_dpi);
+                    self.last_rgn_px = (-1, -1, -1, -1, -1);
+                    self.dirty = true;
+                    logger::info(
+                        "ISLAND",
+                        &format!(
+                            "Applied scale: {}x{}px @ {:.0} DPI (auto_scale={}, manual={}%)",
+                            w_px, h_px, target_dpi, cfg.auto_scale, cfg.manual_scale_percent
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Tightly constrains the HWND hit-test region to the exact rendered pill outline.
+    /// Everything outside the pill is 100% pass-through to underlying windows (zero ghost window!).
+    fn sync_window_rgn(
+        &mut self,
+        pill_x_px: f32,
+        pill_y_px: f32,
+        pill_w_px: f32,
+        pill_h_px: f32,
+        corner_r_px: f32,
+    ) {
+        let left = (pill_x_px.floor() as i32 - 1).max(0);
+        let top = (pill_y_px.floor() as i32 - 1).max(0);
+        let right = (pill_x_px + pill_w_px).ceil() as i32 + 2;
+        let bottom = (pill_y_px + pill_h_px).ceil() as i32 + 2;
+        let dia = ((corner_r_px.min(pill_w_px * 0.5).min(pill_h_px * 0.5)) * 2.0).round() as i32;
+        let key = (left, top, right, bottom, dia);
+        if key == self.last_rgn_px {
+            return;
+        }
+        self.last_rgn_px = key;
+        unsafe {
+            let rgn = CreateRoundRectRgn(left, top, right, bottom, dia, dia);
+            if !rgn.is_invalid() {
+                let _ = SetWindowRgn(self.hwnd, rgn, false);
+            }
         }
     }
 
@@ -396,7 +496,6 @@ impl IslandWindow {
             && ly <= pill.y + pill.h + pad;
 
         if inside || self.dragging_seek {
-            self.set_click_through(false);
             self.outside_mouse_down = false;
             if !self.pointer_inside_pill {
                 self.pointer_inside_pill = true;
@@ -418,7 +517,6 @@ impl IslandWindow {
                 self.dirty = true;
             }
         } else {
-            self.set_click_through(true);
             if self.pointer_inside_pill {
                 self.pointer_inside_pill = false;
                 self.hover_target = HitTarget::None;
@@ -505,6 +603,9 @@ impl IslandWindow {
 
         if hit == HitTarget::ProgressBar {
             self.dragging_seek = true;
+            unsafe {
+                SetCapture(self.hwnd);
+            }
             let pb = self.renderer.layout.progress_bar;
             if pb.w > 1.0 {
                 self.seek_preview = Some(clamp01((lx - pb.x) / pb.w));
@@ -528,6 +629,9 @@ impl IslandWindow {
 
         if self.dragging_seek {
             self.dragging_seek = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
             let ratio = self.seek_preview.take();
             self.dirty = true;
             if let Some(r) = ratio {
@@ -592,8 +696,9 @@ impl IslandWindow {
         gpu: &GpuContext,
         cfg: &AppConfig,
         media: &MediaSnapshot,
-        spectrum_levels: [f32; 4],
+        spectrum_levels: [f32; SPECTRUM_BANDS],
     ) {
+        self.apply_scale(gpu, cfg);
         self.apply_config_visibility(cfg, media.has_session);
         if !self.is_visible {
             self.set_perf_timer(false);
@@ -654,11 +759,18 @@ impl IslandWindow {
                 (264.0, 66.0, 22.0, 1.0)
             }
         } else if media.has_session {
-            // iOS Compact Media Pill: refined 28dp height (14dp radius)
-            let w = if cfg.show_compact_title {
-                cfg.compact_width
+            // Dynamic compact media pill width: auto-fits measured song title (and future lyrics)
+            // without wasting empty space on the right, up to cfg.compact_width max ceiling.
+            let w = if cfg.show_compact_title && !media.title.trim().is_empty() {
+                let title_w = self.renderer.measure_compact_title_width(gpu, &media.title);
+                let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
+                let natural_w = 6.0 + 18.0 + 7.0 + title_w + 6.0 + right_block;
+                let max_w = cfg.compact_width.clamp(160.0, 340.0);
+                natural_w.clamp(100.0, max_w)
+            } else if cfg.show_visualizer {
+                96.0
             } else {
-                104.0
+                72.0
             };
             (w, 28.0, 14.0, 0.0)
         } else {
@@ -692,10 +804,17 @@ impl IslandWindow {
         let corner_r = self.radius_spring.value.clamp(10.0, pill_h * 0.5);
         let morph_t = clamp01(self.morph_spring.value);
 
-        // 1. Update live Windows.UI.Composition Desktop Backdrop Blur clip to exact spring pill
+        // 1. Update HWND hit-test region & live Windows.UI.Composition Desktop Backdrop Blur clip
         let scale = self.dpi / 96.0;
         let pill_x = (CANVAS_W_DIP - pill_w) * 0.5;
         let pill_y = cfg.top_offset.max(4.0);
+        self.sync_window_rgn(
+            pill_x * scale,
+            pill_y * scale,
+            pill_w * scale,
+            pill_h * scale,
+            corner_r * scale,
+        );
         self.composition.update_pill_backdrop(
             cfg.material,
             cfg.blur_strength,
@@ -755,13 +874,14 @@ impl IslandWindow {
                 logger::info(
                     "PERF",
                     &format!(
-                        "Live render={:.1} FPS (perf_mode={}) | WASAPI bands=[{:.2}, {:.2}, {:.2}, {:.2}]",
+                        "Live render={:.1} FPS (perf_mode={}) | WASAPI 5-bands=[{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]",
                         self.current_fps,
                         cfg.performance_mode,
                         spectrum_levels[0],
                         spectrum_levels[1],
                         spectrum_levels[2],
-                        spectrum_levels[3]
+                        spectrum_levels[3],
+                        spectrum_levels[4]
                     ),
                 );
             }
@@ -777,6 +897,14 @@ impl Drop for IslandWindow {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+fn effective_dpi(system_dpi: f32, cfg: &AppConfig) -> f32 {
+    if cfg.auto_scale {
+        system_dpi.max(96.0)
+    } else {
+        96.0 * (cfg.manual_scale_percent as f32 / 100.0)
     }
 }
 

@@ -65,6 +65,8 @@ pub struct AppConfig {
     pub top_offset: f32,
     pub compact_width: f32,
     pub expanded_width: f32,
+    pub auto_scale: bool,
+    pub manual_scale_percent: u32,
     pub expand_trigger: ExpandTrigger,
     pub collapse_trigger: CollapseTrigger,
     pub expand_delay_ms: u32,
@@ -90,8 +92,11 @@ impl Default for AppConfig {
             transition_blur: true,
             top_offset: 10.0,
             // Apple iOS Dynamic Island media proportions scaled for desktop
-            compact_width: 196.0,
+            // compact_width acts as the max width ceiling for auto-sizing media title pills
+            compact_width: 240.0,
             expanded_width: 326.0,
+            auto_scale: true,
+            manual_scale_percent: 100,
             expand_trigger: ExpandTrigger::Hover,
             collapse_trigger: CollapseTrigger::Leave,
             expand_delay_ms: 100,
@@ -165,8 +170,19 @@ impl AppConfig {
         self.blur_strength = self.blur_strength.clamp(4.0, 36.0);
         self.glass_opacity = self.glass_opacity.clamp(0.35, 0.96);
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
-        self.compact_width = self.compact_width.clamp(160.0, 280.0);
+        self.compact_width = self.compact_width.clamp(160.0, 340.0);
         self.expanded_width = self.expanded_width.clamp(280.0, 420.0);
+        self.manual_scale_percent = match self.manual_scale_percent {
+            100 | 125 | 150 | 175 | 200 | 225 | 250 => self.manual_scale_percent,
+            v => {
+                // Snap to nearest valid Windows DPI scale percentage
+                let steps = [100u32, 125, 150, 175, 200, 225, 250];
+                *steps
+                    .iter()
+                    .min_by_key(|&&s| s.abs_diff(v))
+                    .unwrap_or(&100)
+            }
+        };
         self.expand_delay_ms = self.expand_delay_ms.min(800);
         self.collapse_delay_ms = self.collapse_delay_ms.min(1500);
         self.spring_stiffness = self.spring_stiffness.clamp(160.0, 460.0);

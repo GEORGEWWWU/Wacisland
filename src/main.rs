@@ -34,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
     RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION, MSG,
     MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL,
-    SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_TIMER,
+    SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::audio::AudioSpectrum;
@@ -47,8 +47,8 @@ use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_
 use crate::settings::{SettingsAction, SettingsWindow, SETTINGS_TELEMETRY_TIMER_ID};
 use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::tray::{
-    TrayIcon, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_SOLID, MENU_OPEN_LOG, MENU_OPEN_SETTINGS,
-    MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PERF, WM_APP_TRAY,
+    TrayIcon, TrayMenuWindow, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_SOLID, MENU_OPEN_LOG,
+    MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PERF, WM_APP_TRAY,
 };
 
 struct AppState {
@@ -59,6 +59,7 @@ struct AppState {
     audio: AudioSpectrum,
     island: IslandWindow,
     settings: Option<SettingsWindow>,
+    tray_menu: Option<TrayMenuWindow>,
     _tray: TrayIcon,
     activate_msg: u32,
 }
@@ -193,6 +194,7 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
         audio,
         island,
         settings: None,
+        tray_menu: None,
         _tray: tray,
         activate_msg,
     };
@@ -306,6 +308,7 @@ fn sync_audio_capture(audio: &AudioSpectrum, cfg: &AppConfig, snap: &crate::smtc
 
 fn recover_gpu_pipeline(app: &mut AppState) {
     logger::warn("GFX", "Attempting automatic GPU / SwapChain recovery after device loss...");
+    app.tray_menu = None;
     app.settings = None;
     match GpuContext::new() {
         Ok(new_gpu) => {
@@ -377,19 +380,13 @@ fn open_log_file() {
 fn handle_island_event(
     app: &mut AppState,
     ev: IslandEvent,
-    pending_menu: &mut Option<(HWND, AppConfig, bool, Option<i32>, Option<i32>)>,
+    pending_menu: &mut Option<Option<(i32, i32)>>,
 ) {
     match ev {
         IslandEvent::None => {}
         IslandEvent::OpenSettings => open_or_focus_settings(app),
         IslandEvent::ShowContextMenu(x, y) => {
-            *pending_menu = Some((
-                app.island.hwnd,
-                app.cfg.clone(),
-                app.island.expanded,
-                Some(x),
-                Some(y),
-            ));
+            *pending_menu = Some(Some((x, y)));
         }
         IslandEvent::MediaCmd(cmd) => {
             app.smtc.send(cmd);
@@ -412,7 +409,7 @@ unsafe extern "system" fn island_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     let mut handled = false;
-    let mut pending_menu: Option<(HWND, AppConfig, bool, Option<i32>, Option<i32>)> = None;
+    let mut pending_menu: Option<Option<(i32, i32)>> = None;
 
     APP.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
@@ -519,18 +516,18 @@ unsafe extern "system" fn island_wndproc(
                 app.island.mark_dirty();
                 handled = true;
             }
+            WM_DPICHANGED => {
+                app.island.apply_scale(&app.gpu, &app.cfg);
+                app.island.mark_dirty();
+                handled = true;
+            }
             WM_APP_TRAY => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    app.tray_menu = None;
                     open_or_focus_settings(app);
                 } else if ev == WM_RBUTTONUP {
-                    pending_menu = Some((
-                        app.island.hwnd,
-                        app.cfg.clone(),
-                        app.island.expanded,
-                        None,
-                        None,
-                    ));
+                    pending_menu = Some(None);
                 }
                 handled = true;
             }
@@ -595,9 +592,113 @@ unsafe extern "system" fn island_wndproc(
         }
     });
 
-    // Run modal context menu OUTSIDE APP RefCell borrow so timers & island keep animating!
-    if let Some((menu_hwnd, cfg_snap, exp, mx, my)) = pending_menu {
-        TrayIcon::show_menu(menu_hwnd, &cfg_snap, exp, mx, my);
+    // Open custom GPU-drawn themed tray popup menu OUTSIDE the first APP borrow
+    if let Some(anchor) = pending_menu {
+        APP.with(|cell| {
+            if let Ok(mut opt) = cell.try_borrow_mut() {
+                if let Some(app) = opt.as_mut() {
+                    app.tray_menu = None;
+                    match TrayMenuWindow::create(
+                        &app.gpu,
+                        &app.comp_host,
+                        app.island.hwnd,
+                        &app.cfg,
+                        app.island.expanded,
+                        anchor,
+                        tray_menu_wndproc,
+                    ) {
+                        Ok(menu) => {
+                            app.tray_menu = Some(menu);
+                        }
+                        Err(err) => {
+                            logger::error("TRAY", &format!("Failed to open custom tray menu: {:?}", err));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    if handled {
+        LRESULT(0)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn tray_menu_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let mut handled = false;
+    let mut should_close = false;
+
+    APP.with(|cell| {
+        let Ok(mut opt) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = opt.as_mut() else {
+            return;
+        };
+        let Some(ref mut menu) = app.tray_menu else {
+            return;
+        };
+        if menu.hwnd != hwnd {
+            return;
+        }
+
+        match msg {
+            WM_MOUSEMOVE => {
+                menu.on_mouse_move(loword_i32(lparam), hiword_i32(lparam));
+                menu.apply_cursor();
+                handled = true;
+            }
+            WM_SETCURSOR => {
+                menu.apply_cursor();
+                handled = true;
+            }
+            WM_LBUTTONUP => {
+                let _ = menu.on_lbutton_up(loword_i32(lparam), hiword_i32(lparam));
+                should_close = true;
+                handled = true;
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) == 0 {
+                    should_close = true;
+                }
+                handled = true;
+            }
+            WM_KILLFOCUS => {
+                should_close = true;
+                handled = true;
+            }
+            WM_KEYDOWN => {
+                if wparam.0 == 0x1B {
+                    should_close = true;
+                    handled = true;
+                }
+            }
+            WM_CLOSE => {
+                should_close = true;
+                handled = true;
+            }
+            _ => {}
+        }
+    });
+
+    if should_close {
+        APP.with(|cell| {
+            if let Ok(mut opt) = cell.try_borrow_mut() {
+                if let Some(app) = opt.as_mut() {
+                    if app.tray_menu.as_ref().is_some_and(|m| m.hwnd == hwnd) {
+                        app.tray_menu = None;
+                    }
+                }
+            }
+        });
+        return LRESULT(0);
     }
 
     if handled {

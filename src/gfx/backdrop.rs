@@ -22,7 +22,6 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
@@ -415,6 +414,15 @@ impl IslandCompositionSurface {
         })
     }
 
+    /// Resizes the composition visual tree when the island DPI scale changes.
+    pub fn resize(&mut self, width_px: f32, height_px: f32) {
+        let sz = Vector2::new(width_px.max(1.0), height_px.max(1.0));
+        let _ = self._root.SetSize(sz);
+        let _ = self.backdrop_visual.SetSize(sz);
+        let _ = self._content_visual.SetSize(sz);
+        self.last_rect = (-1.0, -1.0, -1.0, -1.0, -1.0);
+    }
+
     /// Synchronizes the GPU-clipped desktop backdrop shape & optical blur/saturation with the current pill frame.
     pub fn update_pill_backdrop(
         &mut self,
@@ -439,9 +447,6 @@ impl IslandCompositionSurface {
             if !visible {
                 if self.last_visible != Some(false) {
                     set_win10_swca_acrylic(self.hwnd, false, 0);
-                    unsafe {
-                        let _ = SetWindowRgn(self.hwnd, None, true);
-                    }
                     self.last_visible = Some(false);
                 }
                 return;
@@ -450,29 +455,6 @@ impl IslandCompositionSurface {
                 // Subtle translucent dark tint (AABBGGRR) for Win10 SWCA Acrylic
                 set_win10_swca_acrylic(self.hwnd, true, 0x5518_110E);
                 self.last_visible = Some(true);
-            }
-            let r = corner_r_px.min(pill_w_px * 0.5).min(pill_h_px * 0.5);
-            let (lx, ly, lw, lh, lr) = self.last_rect;
-            if (pill_x_px - lx).abs() > 0.5
-                || (pill_y_px - ly).abs() > 0.5
-                || (pill_w_px - lw).abs() > 0.5
-                || (pill_h_px - lh).abs() > 0.5
-                || (r - lr).abs() > 0.5
-            {
-                unsafe {
-                    let rgn = CreateRoundRectRgn(
-                        pill_x_px.round() as i32,
-                        pill_y_px.round() as i32,
-                        (pill_x_px + pill_w_px).round() as i32 + 1,
-                        (pill_y_px + pill_h_px).round() as i32 + 1,
-                        (r * 2.0).round() as i32,
-                        (r * 2.0).round() as i32,
-                    );
-                    if !rgn.is_invalid() {
-                        let _ = SetWindowRgn(self.hwnd, rgn, true);
-                    }
-                }
-                self.last_rect = (pill_x_px, pill_y_px, pill_w_px, pill_h_px, r);
             }
             return;
         }

@@ -775,3 +775,63 @@ pub fn draw_action_button(
         );
     }
 }
+
+/// Red danger confirmation button (e.g., double-confirm reset defaults).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_danger_button(
+    dc: &ID2D1DeviceContext5,
+    svg: &mut SvgIconCache,
+    rect: Rect,
+    icon: IconKind,
+    label: &str,
+    hovered: bool,
+    theme: &Theme,
+    fmt: &IDWriteTextFormat,
+) {
+    let (bg, border, text_col, icon_hex) = if theme.dark {
+        (
+            if hovered {
+                rgba(0.92, 0.22, 0.22, 0.24)
+            } else {
+                rgba(0.92, 0.22, 0.22, 0.14)
+            },
+            rgba(0.96, 0.30, 0.30, 0.65),
+            rgba(0.98, 0.38, 0.38, 1.0),
+            0xFA6161u32,
+        )
+    } else {
+        (
+            if hovered {
+                rgba(0.86, 0.16, 0.16, 0.16)
+            } else {
+                rgba(0.86, 0.16, 0.16, 0.09)
+            },
+            rgba(0.84, 0.16, 0.16, 0.55),
+            rgba(0.80, 0.12, 0.12, 1.0),
+            0xCC1F1Fu32,
+        )
+    };
+    fill_rr(dc, rect, 5.0, bg);
+    stroke_rr(dc, rect, 5.0, 1.0, border);
+    svg.draw(
+        dc,
+        icon,
+        rect.x + 14.0,
+        rect.y + rect.h * 0.5,
+        13.5,
+        icon_hex,
+        0.96,
+    );
+    draw_text_s(
+        dc,
+        label,
+        fmt,
+        Rect {
+            x: rect.x + 20.0,
+            y: rect.y,
+            w: rect.w - 24.0,
+            h: rect.h,
+        },
+        text_col,
+    );
+}

@@ -23,6 +23,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
+use crate::audio::SPECTRUM_BANDS;
 use crate::config::{AppConfig, GlassMaterial, IdleContent};
 use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::gfx::{rgba, GpuContext};
@@ -104,6 +105,8 @@ pub struct IslandRenderer {
     album_art_rev: u64,
     accent_rgb: [f32; 3],
     target_accent_rgb: [f32; 3],
+    cached_title_text: String,
+    cached_title_width: f32,
 
     started_at: Instant,
     pub layout: IslandLayout,
@@ -205,9 +208,52 @@ impl IslandRenderer {
             album_art_rev: 0,
             accent_rgb: [0.32, 0.72, 1.0],
             target_accent_rgb: [0.32, 0.72, 1.0],
+            cached_title_text: String::new(),
+            cached_title_width: 0.0,
             started_at: Instant::now(),
             layout: IslandLayout::default(),
         })
+    }
+
+    pub fn set_dpi(&mut self, dpi: f32) {
+        self.dpi = dpi;
+        self.offscreen_compact = None;
+        self.offscreen_expanded = None;
+    }
+
+    /// Measures the exact horizontal width (in DIPs) of a compact media title using DirectWrite,
+    /// cached by string content so there is zero per-frame layout allocation.
+    pub fn measure_compact_title_width(&mut self, gpu: &GpuContext, title: &str) -> f32 {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return 0.0;
+        }
+        if self.cached_title_text == trimmed {
+            return self.cached_title_width;
+        }
+        let w = unsafe {
+            let wide: Vec<u16> = trimmed.encode_utf16().collect();
+            if let Ok(layout) = gpu.dwrite_factory.CreateTextLayout(
+                &wide,
+                &self.fmt_compact_title,
+                1000.0,
+                28.0,
+            ) {
+                let mut metrics =
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    metrics.widthIncludingTrailingWhitespace.ceil()
+                } else {
+                    (trimmed.chars().count() as f32) * 11.0
+                }
+            } else {
+                (trimmed.chars().count() as f32) * 11.0
+            }
+        };
+        self.cached_title_text.clear();
+        self.cached_title_text.push_str(trimmed);
+        self.cached_title_width = w;
+        w
     }
 
     pub fn sync_album_art(
@@ -279,7 +325,7 @@ impl IslandRenderer {
         main_target: &ID2D1Bitmap1,
         cfg: &AppConfig,
         media: &MediaSnapshot,
-        spectrum_levels: [f32; 4],
+        spectrum_levels: [f32; SPECTRUM_BANDS],
         pill_w: f32,
         pill_h: f32,
         corner_r: f32,
@@ -663,7 +709,7 @@ impl IslandRenderer {
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
         media: &MediaSnapshot,
-        spectrum_levels: [f32; 4],
+        spectrum_levels: [f32; SPECTRUM_BANDS],
         pill: Rect,
         elapsed: f32,
         alpha: f32,
@@ -706,13 +752,13 @@ impl IslandRenderer {
         };
         self.draw_album_art(dc, art_rect, 5.0, alpha, !media.is_playing, is_dark);
 
-        let right_reserved = if cfg.show_visualizer { 32.0 } else { 10.0 };
+        let right_reserved = if cfg.show_visualizer { 32.0 } else { 8.0 };
         if cfg.show_visualizer {
             self.draw_visualizer(
                 dc,
-                pill.x + pill.w - 25.0,
+                pill.x + pill.w - 27.0,
                 cy,
-                16.0,
+                19.0,
                 12.0,
                 media.is_playing,
                 spectrum_levels,
@@ -721,9 +767,9 @@ impl IslandRenderer {
             );
         }
 
-        if cfg.show_compact_title && pill.w > 120.0 {
+        if cfg.show_compact_title && pill.w > 76.0 {
             let text_left = art_rect.x + art_rect.w + 7.0;
-            let text_right = (pill.x + pill.w - right_reserved).max(text_left + 14.0);
+            let text_right = (pill.x + pill.w - right_reserved).max(text_left + 12.0);
             unsafe {
                 self.solid_brush.SetColor(&fg_primary);
                 let rect = D2D_RECT_F {
@@ -743,7 +789,7 @@ impl IslandRenderer {
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
         media: &MediaSnapshot,
-        spectrum_levels: [f32; 4],
+        spectrum_levels: [f32; SPECTRUM_BANDS],
         pill: Rect,
         alpha: f32,
         hover: HitTarget,
@@ -959,9 +1005,9 @@ impl IslandRenderer {
         if cfg.show_visualizer {
             self.draw_visualizer(
                 dc,
-                pill.x + pill.w - 34.0,
+                pill.x + pill.w - 36.0,
                 pill.y + 56.0,
-                20.0,
+                22.0,
                 14.0,
                 media.is_playing,
                 spectrum_levels,
@@ -1301,7 +1347,7 @@ impl IslandRenderer {
         }
     }
 
-    /// Draws 4 real-time WASAPI FFT sampled frequency bars (zero fake sine animation).
+    /// Draws 5 real-time WASAPI FFT sampled frequency bars (left = lowest bass, right = highest treble).
     #[allow(clippy::too_many_arguments)]
     fn draw_visualizer(
         &self,
@@ -1311,24 +1357,24 @@ impl IslandRenderer {
         width: f32,
         max_h: f32,
         is_playing: bool,
-        levels: [f32; 4],
+        levels: [f32; SPECTRUM_BANDS],
         alpha: f32,
         is_dark: bool,
     ) {
         let [ar, ag, ab] = self.accent_rgb;
-        let bar_count = 4;
-        let bar_w = 2.4;
+        let bar_count = SPECTRUM_BANDS;
+        let bar_w = 2.2;
         let gap = (width - bar_w * (bar_count as f32)) / ((bar_count - 1) as f32);
 
         unsafe {
             for (i, &lvl) in levels.iter().enumerate() {
                 let h = if is_playing {
-                    (2.6 + lvl.clamp(0.0, 1.0) * (max_h - 2.6)).clamp(2.6, max_h)
+                    (2.4 + lvl.clamp(0.0, 1.0) * (max_h - 2.4)).clamp(2.4, max_h)
                 } else {
-                    2.6
+                    2.4
                 };
                 let bx = x + (i as f32) * (bar_w + gap);
-                let mix = (i as f32) / 3.0;
+                let mix = (i as f32) / ((bar_count - 1) as f32);
                 let (r, g, b) = if is_dark {
                     (
                         lerp(ar, (ar + 0.25).min(1.0), mix),
