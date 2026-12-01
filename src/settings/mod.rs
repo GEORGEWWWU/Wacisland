@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_VISIBLE,
 };
 
-use crate::config::{AppConfig, ExpandTrigger, GlassMaterial};
+use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent};
 use crate::gfx::backdrop::{
     set_win10_swca_acrylic, CompositionHost, WindowSwapChainComposition,
 };
@@ -39,8 +39,9 @@ use crate::island::renderer::Rect;
 use crate::logger;
 use crate::physics::clamp01;
 use crate::settings::components::{
-    draw_action_button, draw_card, draw_material_card, draw_segmented, draw_setting_row_header,
-    draw_slider, draw_text_s, draw_toggle, fill_rr, stroke_rr, Theme,
+    draw_action_button, draw_card, draw_dropdown, draw_dropdown_popup, draw_material_card,
+    draw_segmented, draw_setting_row_header, draw_slider, draw_text_s, draw_toggle, fill_rr,
+    stroke_rr, Theme,
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
 
@@ -54,6 +55,76 @@ pub enum SettingsTab {
     Media = 1,
     Layout = 2,
     About = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropdownKind {
+    ExpandTrigger,
+    CollapseTrigger,
+    IdleContent,
+    TimeFormat,
+}
+
+impl DropdownKind {
+    fn options(self) -> &'static [&'static str] {
+        match self {
+            Self::ExpandTrigger => &["悬停展开", "点击展开"],
+            Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
+            Self::IdleContent => &["日期与时间", "纯空白胶囊"],
+            Self::TimeFormat => &["24 小时制", "12 小时制"],
+        }
+    }
+
+    fn selected_index(self, cfg: &AppConfig) -> usize {
+        match self {
+            Self::ExpandTrigger => {
+                if cfg.expand_trigger == ExpandTrigger::Hover { 0 } else { 1 }
+            }
+            Self::CollapseTrigger => {
+                if cfg.collapse_trigger == CollapseTrigger::Leave { 0 } else { 1 }
+            }
+            Self::IdleContent => {
+                if cfg.idle_content == IdleContent::Time { 0 } else { 1 }
+            }
+            Self::TimeFormat => {
+                if cfg.use_24h_time { 0 } else { 1 }
+            }
+        }
+    }
+
+    fn apply_index(self, idx: usize, cfg: &mut AppConfig) -> bool {
+        match self {
+            Self::ExpandTrigger => {
+                let v = if idx == 0 { ExpandTrigger::Hover } else { ExpandTrigger::Click };
+                if cfg.expand_trigger != v {
+                    cfg.expand_trigger = v;
+                    return true;
+                }
+            }
+            Self::CollapseTrigger => {
+                let v = if idx == 0 { CollapseTrigger::Leave } else { CollapseTrigger::ClickOutside };
+                if cfg.collapse_trigger != v {
+                    cfg.collapse_trigger = v;
+                    return true;
+                }
+            }
+            Self::IdleContent => {
+                let v = if idx == 0 { IdleContent::Time } else { IdleContent::Blank };
+                if cfg.idle_content != v {
+                    cfg.idle_content = v;
+                    return true;
+                }
+            }
+            Self::TimeFormat => {
+                let v = idx == 0;
+                if cfg.use_24h_time != v {
+                    cfg.use_24h_time = v;
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +145,10 @@ pub enum ControlId {
     ToggleShowIdle,
     BtnTestPlayPause,
     BtnTestNext,
-    SegmentedTrigger(usize),
+    Dropdown(DropdownKind),
+    DropdownOption(DropdownKind, usize),
+    SliderExpandDelay,
+    SliderCollapseDelay,
     SliderTopOffset,
     SliderCompactWidth,
     SliderExpandedWidth,
@@ -123,6 +197,7 @@ pub struct SettingsWindow {
     zones: Vec<HitZone>,
     hovered: Option<ControlId>,
     dragging_slider: Option<ControlId>,
+    open_dropdown: Option<(DropdownKind, Rect)>,
     last_dark_applied: bool,
 }
 
@@ -296,9 +371,10 @@ impl SettingsWindow {
                 fmt_stat_val,
                 fmt_btn,
                 active_tab: SettingsTab::Appearance,
-                zones: Vec::with_capacity(32),
+                zones: Vec::with_capacity(40),
                 hovered: None,
                 dragging_slider: None,
+                open_dropdown: None,
                 last_dark_applied: cfg.dark_settings_theme,
             })
         }
@@ -358,8 +434,35 @@ impl SettingsWindow {
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
         let Some(hit) = self.hit_test(lx, ly) else {
+            self.open_dropdown = None;
             return SettingsAction::None;
         };
+
+        // If a dropdown popup is open, handle option selection or dismiss first
+        if let ControlId::DropdownOption(kind, idx) = hit {
+            self.open_dropdown = None;
+            if kind.apply_index(idx, cfg) {
+                cfg.save();
+                logger::info(
+                    "SETTINGS",
+                    &format!("Dropdown {:?} -> {}", kind, kind.options()[idx]),
+                );
+                return SettingsAction::ConfigChanged;
+            }
+            return SettingsAction::None;
+        }
+        if let ControlId::Dropdown(kind) = hit {
+            if matches!(self.open_dropdown, Some((k, _)) if k == kind) {
+                self.open_dropdown = None;
+            } else if let Some(anchor) = self.slider_rect(hit) {
+                self.open_dropdown = Some((kind, anchor));
+            }
+            return SettingsAction::None;
+        }
+        if self.open_dropdown.is_some() {
+            self.open_dropdown = None;
+            return SettingsAction::None;
+        }
 
         match hit {
             ControlId::TitleBar => {
@@ -382,6 +485,7 @@ impl SettingsWindow {
             }
             ControlId::BtnClose => SettingsAction::CloseRequested,
             ControlId::Nav(tab) => {
+                self.open_dropdown = None;
                 self.active_tab = tab;
                 SettingsAction::None
             }
@@ -405,6 +509,8 @@ impl SettingsWindow {
             }
             ControlId::SliderBlur
             | ControlId::SliderOpacity
+            | ControlId::SliderExpandDelay
+            | ControlId::SliderCollapseDelay
             | ControlId::SliderTopOffset
             | ControlId::SliderCompactWidth
             | ControlId::SliderExpandedWidth
@@ -459,19 +565,7 @@ impl SettingsWindow {
             }
             ControlId::BtnTestPlayPause => SettingsAction::MediaCmd(MediaCommand::TogglePlayPause),
             ControlId::BtnTestNext => SettingsAction::MediaCmd(MediaCommand::Next),
-            ControlId::SegmentedTrigger(idx) => {
-                let trig = if idx == 0 {
-                    ExpandTrigger::Hover
-                } else {
-                    ExpandTrigger::Click
-                };
-                if cfg.expand_trigger != trig {
-                    cfg.expand_trigger = trig;
-                    cfg.save();
-                    return SettingsAction::ConfigChanged;
-                }
-                SettingsAction::None
-            }
+            ControlId::Dropdown(_) | ControlId::DropdownOption(_, _) => SettingsAction::None,
             ControlId::BtnOpenConfigDir => {
                 if let Some(dir) = AppConfig::config_path().parent() {
                     let wide = windows::core::HSTRING::from(dir.as_os_str());
@@ -634,7 +728,7 @@ impl SettingsWindow {
             // Nav items
             let nav_items = [
                 (SettingsTab::Appearance, IconKind::Sparkles, "外观与材质"),
-                (SettingsTab::Media, IconKind::Music, "媒体控制"),
+                (SettingsTab::Media, IconKind::Music, "媒体与待机"),
                 (SettingsTab::Layout, IconKind::Sliders, "布局与交互"),
                 (SettingsTab::About, IconKind::Cpu, "性能与关于"),
             ];
@@ -822,6 +916,49 @@ impl SettingsWindow {
                         current_fps,
                         &theme,
                     );
+                }
+            }
+
+            // Render active floating dropdown popup LAST so it layers above all cards & intercepts clicks
+            if let Some((kind, anchor)) = self.open_dropdown {
+                let options = kind.options();
+                let item_h = 32.0;
+                let popup_h = options.len() as f32 * item_h + 8.0;
+                let py = if anchor.y + anchor.h + 4.0 + popup_h <= SETTINGS_H_DIP - 10.0 {
+                    anchor.y + anchor.h + 4.0
+                } else {
+                    (anchor.y - popup_h - 4.0).max(10.0)
+                };
+                let popup_rect = Rect {
+                    x: anchor.x,
+                    y: py,
+                    w: anchor.w,
+                    h: popup_h,
+                };
+                let hov_idx = match self.hovered {
+                    Some(ControlId::DropdownOption(k, idx)) if k == kind => Some(idx),
+                    _ => None,
+                };
+                draw_dropdown_popup(
+                    &self.dc,
+                    &mut self.svg,
+                    popup_rect,
+                    options,
+                    kind.selected_index(cfg),
+                    hov_idx,
+                    &theme,
+                    &self.fmt_nav,
+                );
+                for i in 0..options.len() {
+                    self.zones.push(HitZone {
+                        id: ControlId::DropdownOption(kind, i),
+                        rect: Rect {
+                            x: popup_rect.x + 4.0,
+                            y: popup_rect.y + 4.0 + (i as f32) * item_h,
+                            w: popup_rect.w - 8.0,
+                            h: item_h,
+                        },
+                    });
                 }
             }
 
@@ -1334,15 +1471,15 @@ impl SettingsWindow {
             &self.fmt_btn,
         );
 
-        // Media Preferences Card
+        // Media & Idle Preferences Card (5 rows x 56dp = 280dp)
         let card = Rect {
             x: cx,
-            y: 216.0,
+            y: 212.0,
             w: cw,
-            h: 186.0,
+            h: 280.0,
         };
         draw_card(&self.dc, card, theme);
-        let row_h = 62.0;
+        let row_h = 56.0;
 
         let r1 = Rect {
             x: card.x,
@@ -1364,7 +1501,7 @@ impl SettingsWindow {
         );
         let t1 = Rect {
             x: r1.x + r1.w - 60.0,
-            y: r1.y + 19.0,
+            y: r1.y + 16.0,
             w: 44.0,
             h: 24.0,
         };
@@ -1402,7 +1539,7 @@ impl SettingsWindow {
         );
         let t2 = Rect {
             x: r2.x + r2.w - 60.0,
-            y: r2.y + 19.0,
+            y: r2.y + 16.0,
             w: 44.0,
             h: 24.0,
         };
@@ -1430,8 +1567,8 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             r3,
-            IconKind::Clock,
-            "无媒体时保留极简时钟胶囊",
+            IconKind::Eye,
+            "无媒体时保留待机胶囊",
             "关闭后在无音频播放时自动完全隐藏灵动岛",
             theme,
             &self.fmt_row_title,
@@ -1440,7 +1577,7 @@ impl SettingsWindow {
         );
         let t3 = Rect {
             x: r3.x + r3.w - 60.0,
-            y: r3.y + 19.0,
+            y: r3.y + 16.0,
             w: 44.0,
             h: 24.0,
         };
@@ -1455,6 +1592,90 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::ToggleShowIdle),
             theme,
         );
+
+        self.draw_divider(card.x + 14.0, card.y + row_h * 3.0, card.w - 28.0, theme);
+
+        // Row 4: Idle Content Dropdown (日期与时间 / 纯空白胶囊)
+        let r4 = Rect {
+            x: card.x,
+            y: card.y + row_h * 3.0,
+            w: card.w,
+            h: row_h,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r4,
+            IconKind::Clock,
+            "待机显示内容",
+            "选择无媒体时显示日期时间（X月X日 00:00）或纯空白 iOS 胶囊",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            162.0,
+        );
+        let dd_idle = Rect {
+            x: r4.x + r4.w - 152.0,
+            y: r4.y + 13.0,
+            w: 138.0,
+            h: 30.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::Dropdown(DropdownKind::IdleContent),
+            rect: dd_idle,
+        });
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_idle,
+            DropdownKind::IdleContent.options()[DropdownKind::IdleContent.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::IdleContent, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleContent)),
+            theme,
+            &self.fmt_nav,
+        );
+
+        self.draw_divider(card.x + 14.0, card.y + row_h * 4.0, card.w - 28.0, theme);
+
+        // Row 5: Time Format Dropdown (24 小时制 / 12 小时制)
+        let r5 = Rect {
+            x: card.x,
+            y: card.y + row_h * 4.0,
+            w: card.w,
+            h: row_h,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r5,
+            IconKind::Clock,
+            "待机时间制式",
+            "切换待机胶囊日期时间的 24 小时制或 12 小时制（AM/PM）",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            162.0,
+        );
+        let dd_time = Rect {
+            x: r5.x + r5.w - 152.0,
+            y: r5.y + 13.0,
+            w: 138.0,
+            h: 30.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::Dropdown(DropdownKind::TimeFormat),
+            rect: dd_time,
+        });
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_time,
+            DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
+            theme,
+            &self.fmt_nav,
+        );
     }
 
     fn render_layout_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
@@ -1464,39 +1685,40 @@ impl SettingsWindow {
             &self.fmt_page_title,
             Rect {
                 x: cx,
-                y: 26.0,
+                y: 22.0,
                 w: cw,
-                h: 30.0,
+                h: 28.0,
             },
             theme.text_primary,
         );
         draw_text_s(
             &self.dc,
-            "精细调节灵动岛尺寸、顶部边距与弹簧物理动效",
+            "自由组合展开/收缩方式与延迟时间，精细调节尺寸与弹簧动效",
             &self.fmt_row_sub,
             Rect {
                 x: cx,
-                y: 57.0,
+                y: 52.0,
                 w: cw,
                 h: 18.0,
             },
             theme.text_secondary,
         );
 
-        let card = Rect {
+        // --- Card 1: Interaction (Expand / Collapse / Delays) ---
+        let row_h = 54.0;
+        let card1 = Rect {
             x: cx,
-            y: 88.0,
+            y: 80.0,
             w: cw,
-            h: 320.0,
+            h: row_h * 4.0,
         };
-        draw_card(&self.dc, card, theme);
-        let row_h = 64.0;
+        draw_card(&self.dc, card1, theme);
 
-        // Row 1: Expand Trigger
+        // Row 1: Expand Trigger Dropdown
         let r1 = Rect {
-            x: card.x,
-            y: card.y,
-            w: card.w,
+            x: card1.x,
+            y: card1.y,
+            w: card1.w,
             h: row_h,
         };
         draw_setting_row_header(
@@ -1504,68 +1726,181 @@ impl SettingsWindow {
             &mut self.svg,
             r1,
             IconKind::Sparkles,
-            "展开触发方式",
-            "选择鼠标悬停自动展开，或仅在点击胶囊时展开",
+            "展开方式",
+            "选择鼠标悬停自动展开，或点击灵动岛胶囊展开",
             theme,
             &self.fmt_row_title,
             &self.fmt_row_sub,
-            188.0,
+            166.0,
         );
-        let seg = Rect {
-            x: r1.x + r1.w - 178.0,
-            y: r1.y + 16.0,
-            w: 162.0,
-            h: 32.0,
+        let dd_exp = Rect {
+            x: r1.x + r1.w - 156.0,
+            y: r1.y + 12.0,
+            w: 142.0,
+            h: 30.0,
         };
         self.zones.push(HitZone {
-            id: ControlId::SegmentedTrigger(0),
-            rect: Rect {
-                x: seg.x,
-                y: seg.y,
-                w: seg.w * 0.5,
-                h: seg.h,
-            },
+            id: ControlId::Dropdown(DropdownKind::ExpandTrigger),
+            rect: dd_exp,
         });
-        self.zones.push(HitZone {
-            id: ControlId::SegmentedTrigger(1),
-            rect: Rect {
-                x: seg.x + seg.w * 0.5,
-                y: seg.y,
-                w: seg.w * 0.5,
-                h: seg.h,
-            },
-        });
-        let hov_t = match self.hovered {
-            Some(ControlId::SegmentedTrigger(i)) => Some(i),
-            _ => None,
-        };
-        draw_segmented(
+        draw_dropdown(
             &self.dc,
-            seg,
-            ["悬停展开", "点击展开"],
-            if cfg.expand_trigger == ExpandTrigger::Hover {
-                0
-            } else {
-                1
-            },
-            hov_t,
+            &mut self.svg,
+            dd_exp,
+            DropdownKind::ExpandTrigger.options()[DropdownKind::ExpandTrigger.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::ExpandTrigger, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::ExpandTrigger)),
             theme,
-            &self.fmt_badge,
+            &self.fmt_nav,
         );
 
-        self.draw_divider(card.x + 14.0, card.y + row_h, card.w - 28.0, theme);
+        self.draw_divider(card1.x + 14.0, card1.y + row_h, card1.w - 28.0, theme);
 
-        // Row 2: Top Offset
+        // Row 2: Collapse Trigger Dropdown
         let r2 = Rect {
-            x: card.x,
-            y: card.y + row_h,
-            w: card.w,
+            x: card1.x,
+            y: card1.y + row_h,
+            w: card1.w,
             h: row_h,
         };
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
             r2,
+            IconKind::Sliders,
+            "收缩方式",
+            "选择鼠标离开灵动岛自动收缩，或点击岛外任意区域收缩",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            166.0,
+        );
+        let dd_col = Rect {
+            x: r2.x + r2.w - 156.0,
+            y: r2.y + 12.0,
+            w: 142.0,
+            h: 30.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::Dropdown(DropdownKind::CollapseTrigger),
+            rect: dd_col,
+        });
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_col,
+            DropdownKind::CollapseTrigger.options()
+                [DropdownKind::CollapseTrigger.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::CollapseTrigger, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::CollapseTrigger)),
+            theme,
+            &self.fmt_nav,
+        );
+
+        self.draw_divider(card1.x + 14.0, card1.y + row_h * 2.0, card1.w - 28.0, theme);
+
+        // Row 3: Expand Delay Slider (0..800 ms)
+        let r3 = Rect {
+            x: card1.x,
+            y: card1.y + row_h * 2.0,
+            w: card1.w,
+            h: row_h,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r3,
+            IconKind::Clock,
+            "悬停展开延迟",
+            "鼠标移入胶囊后等待多久触发展开（0 ms 即刻响应）",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            230.0,
+        );
+        let sd1 = Rect {
+            x: r3.x + r3.w - 220.0,
+            y: r3.y + 15.0,
+            w: 140.0,
+            h: 24.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::SliderExpandDelay,
+            rect: sd1,
+        });
+        draw_slider(
+            &self.dc,
+            sd1,
+            (cfg.expand_delay_ms as f32) / 800.0,
+            &format!("{} ms", cfg.expand_delay_ms),
+            self.hovered == Some(ControlId::SliderExpandDelay),
+            self.dragging_slider == Some(ControlId::SliderExpandDelay),
+            theme,
+            &self.fmt_badge,
+        );
+
+        self.draw_divider(card1.x + 14.0, card1.y + row_h * 3.0, card1.w - 28.0, theme);
+
+        // Row 4: Collapse Delay Slider (0..1500 ms)
+        let r4 = Rect {
+            x: card1.x,
+            y: card1.y + row_h * 3.0,
+            w: card1.w,
+            h: row_h,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r4,
+            IconKind::Clock,
+            "离开收缩延迟",
+            "鼠标离开灵动岛后等待多久自动收缩（仅离开收缩模式生效）",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            230.0,
+        );
+        let sd2 = Rect {
+            x: r4.x + r4.w - 220.0,
+            y: r4.y + 15.0,
+            w: 140.0,
+            h: 24.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::SliderCollapseDelay,
+            rect: sd2,
+        });
+        draw_slider(
+            &self.dc,
+            sd2,
+            (cfg.collapse_delay_ms as f32) / 1500.0,
+            &format!("{} ms", cfg.collapse_delay_ms),
+            self.hovered == Some(ControlId::SliderCollapseDelay),
+            self.dragging_slider == Some(ControlId::SliderCollapseDelay),
+            theme,
+            &self.fmt_badge,
+        );
+
+        // --- Card 2: Geometry & Spring Physics ---
+        let card2 = Rect {
+            x: cx,
+            y: card1.y + card1.h + 12.0,
+            w: cw,
+            h: row_h * 4.0,
+        };
+        draw_card(&self.dc, card2, theme);
+
+        // Row 1: Top Offset
+        let g1 = Rect {
+            x: card2.x,
+            y: card2.y,
+            w: card2.w,
+            h: row_h,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            g1,
             IconKind::Sliders,
             "屏幕顶部距离",
             "控制灵动岛胶囊与屏幕最上边缘的悬浮间距",
@@ -1575,8 +1910,8 @@ impl SettingsWindow {
             230.0,
         );
         let s2 = Rect {
-            x: r2.x + r2.w - 220.0,
-            y: r2.y + 20.0,
+            x: g1.x + g1.w - 220.0,
+            y: g1.y + 15.0,
             w: 140.0,
             h: 24.0,
         };
@@ -1595,21 +1930,21 @@ impl SettingsWindow {
             &self.fmt_badge,
         );
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 2.0, card.w - 28.0, theme);
+        self.draw_divider(card2.x + 14.0, card2.y + row_h, card2.w - 28.0, theme);
 
-        // Row 3: Compact Width
-        let r3 = Rect {
-            x: card.x,
-            y: card.y + row_h * 2.0,
-            w: card.w,
+        // Row 2: Compact Width
+        let g2 = Rect {
+            x: card2.x,
+            y: card2.y + row_h,
+            w: card2.w,
             h: row_h,
         };
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
-            r3,
+            g2,
             IconKind::Layers,
-            "胶囊常规宽度",
+            "媒体胶囊宽度",
             "调整媒体播放时收起态胶囊的横向宽度",
             theme,
             &self.fmt_row_title,
@@ -1617,8 +1952,8 @@ impl SettingsWindow {
             230.0,
         );
         let s3 = Rect {
-            x: r3.x + r3.w - 220.0,
-            y: r3.y + 20.0,
+            x: g2.x + g2.w - 220.0,
+            y: g2.y + 15.0,
             w: 140.0,
             h: 24.0,
         };
@@ -1637,19 +1972,19 @@ impl SettingsWindow {
             &self.fmt_badge,
         );
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 3.0, card.w - 28.0, theme);
+        self.draw_divider(card2.x + 14.0, card2.y + row_h * 2.0, card2.w - 28.0, theme);
 
-        // Row 4: Expanded Width
-        let r4 = Rect {
-            x: card.x,
-            y: card.y + row_h * 3.0,
-            w: card.w,
+        // Row 3: Expanded Width
+        let g3 = Rect {
+            x: card2.x,
+            y: card2.y + row_h * 2.0,
+            w: card2.w,
             h: row_h,
         };
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
-            r4,
+            g3,
             IconKind::Layers,
             "展开面板宽度",
             "调整完整媒体控制卡片的展开宽度",
@@ -1659,8 +1994,8 @@ impl SettingsWindow {
             230.0,
         );
         let s4 = Rect {
-            x: r4.x + r4.w - 220.0,
-            y: r4.y + 20.0,
+            x: g3.x + g3.w - 220.0,
+            y: g3.y + 15.0,
             w: 140.0,
             h: 24.0,
         };
@@ -1679,19 +2014,19 @@ impl SettingsWindow {
             &self.fmt_badge,
         );
 
-        self.draw_divider(card.x + 14.0, card.y + row_h * 4.0, card.w - 28.0, theme);
+        self.draw_divider(card2.x + 14.0, card2.y + row_h * 3.0, card2.w - 28.0, theme);
 
-        // Row 5: Spring Stiffness
-        let r5 = Rect {
-            x: card.x,
-            y: card.y + row_h * 4.0,
-            w: card.w,
+        // Row 4: Spring Stiffness
+        let g4 = Rect {
+            x: card2.x,
+            y: card2.y + row_h * 3.0,
+            w: card2.w,
             h: row_h,
         };
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
-            r5,
+            g4,
             IconKind::Sparkles,
             "弹簧动画劲度",
             "数值越高展开回弹越干脆敏捷，数值越低越柔和优雅",
@@ -1701,8 +2036,8 @@ impl SettingsWindow {
             230.0,
         );
         let s5 = Rect {
-            x: r5.x + r5.w - 220.0,
-            y: r5.y + 20.0,
+            x: g4.x + g4.w - 220.0,
+            y: g4.y + 15.0,
             w: 140.0,
             h: 24.0,
         };
@@ -1977,6 +2312,20 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             let v = ((0.35 + r * 0.61) * 100.0).round() / 100.0;
             if (cfg.glass_opacity - v).abs() > 0.005 {
                 cfg.glass_opacity = v;
+                return true;
+            }
+        }
+        ControlId::SliderExpandDelay => {
+            let v = ((r * 800.0) / 10.0).round() as u32 * 10;
+            if cfg.expand_delay_ms != v {
+                cfg.expand_delay_ms = v;
+                return true;
+            }
+        }
+        ControlId::SliderCollapseDelay => {
+            let v = ((r * 1500.0) / 25.0).round() as u32 * 25;
+            if cfg.collapse_delay_ms != v {
+                cfg.collapse_delay_ms = v;
                 return true;
             }
         }

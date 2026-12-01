@@ -13,7 +13,9 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadCursorW,
     RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
@@ -22,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{AppConfig, ExpandTrigger};
+use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, IdleContent};
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{HitTarget, IslandRenderer, CANVAS_H_DIP, CANVAS_W_DIP};
@@ -66,6 +68,8 @@ pub struct IslandWindow {
     pointer_inside_pill: bool,
     hover_enter_at: Option<Instant>,
     hover_leave_at: Option<Instant>,
+    outside_mouse_down: bool,
+    last_idle_minute: u16,
     dragging_seek: bool,
     seek_preview: Option<f32>,
     click_through: bool,
@@ -173,9 +177,7 @@ impl IslandWindow {
                 ),
             );
 
-            let init_w = 152.0;
-            let init_h = 36.0;
-            let init_r = 18.0;
+            let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
             let k = cfg.spring_stiffness;
             let now = Instant::now();
 
@@ -200,6 +202,8 @@ impl IslandWindow {
                 pointer_inside_pill: false,
                 hover_enter_at: None,
                 hover_leave_at: None,
+                outside_mouse_down: false,
+                last_idle_minute: current_minute_stamp(),
                 dragging_seek: false,
                 seek_preview: None,
                 click_through: true,
@@ -360,11 +364,21 @@ impl IslandWindow {
         }
     }
 
-    /// Polled every 20ms to seamlessly toggle click-through and handle hover expand/collapse.
+    /// Polled every 20ms to seamlessly toggle click-through, handle hover/leave delays,
+    /// detect outside clicks for ClickOutside collapse, and refresh the idle clock on minute change.
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
         if !self.is_visible {
             return;
         }
+        // Keep idle clock accurate on minute boundaries without burning CPU
+        let min_now = current_minute_stamp();
+        if min_now != self.last_idle_minute {
+            self.last_idle_minute = min_now;
+            if cfg.idle_content == IdleContent::Time {
+                self.dirty = true;
+            }
+        }
+
         let mut pt = POINT::default();
         let mut wr = RECT::default();
         unsafe {
@@ -385,6 +399,7 @@ impl IslandWindow {
 
         if inside || self.dragging_seek {
             self.set_click_through(false);
+            self.outside_mouse_down = false;
             if !self.pointer_inside_pill {
                 self.pointer_inside_pill = true;
                 self.hover_leave_at = None;
@@ -394,7 +409,7 @@ impl IslandWindow {
             }
             if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
                 if let Some(t0) = self.hover_enter_at {
-                    if t0.elapsed().as_millis() >= 100 {
+                    if t0.elapsed().as_millis() >= cfg.expand_delay_ms as u128 {
                         self.set_expanded(true);
                     }
                 }
@@ -414,12 +429,28 @@ impl IslandWindow {
                 self.hover_leave_at = Some(Instant::now());
                 self.dirty = true;
             }
-            if self.expanded && cfg.expand_trigger == ExpandTrigger::Hover {
-                if let Some(t_leave) = self.hover_leave_at {
-                    if t_leave.elapsed().as_millis() >= 300 {
-                        self.set_expanded(false);
+            if self.expanded {
+                match cfg.collapse_trigger {
+                    CollapseTrigger::Leave => {
+                        if let Some(t_leave) = self.hover_leave_at {
+                            if t_leave.elapsed().as_millis() >= cfg.collapse_delay_ms as u128 {
+                                self.set_expanded(false);
+                            }
+                        }
+                    }
+                    CollapseTrigger::ClickOutside => {
+                        let btn_down = unsafe {
+                            ((GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000) != 0
+                                || ((GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16) & 0x8000) != 0
+                        };
+                        if btn_down && !self.outside_mouse_down {
+                            self.set_expanded(false);
+                        }
+                        self.outside_mouse_down = btn_down;
                     }
                 }
+            } else {
+                self.outside_mouse_down = false;
             }
         }
     }
@@ -613,7 +644,8 @@ impl IslandWindow {
             };
             (w, 38.0, 19.0, 0.0)
         } else {
-            (154.0, 36.0, 18.0, 0.0)
+            let (iw, ih, ir) = idle_pill_dimensions(cfg);
+            (iw, ih, ir, 0.0)
         };
 
         self.width_spring.set_target(target_w);
@@ -637,9 +669,9 @@ impl IslandWindow {
         }
         self.dirty = false;
 
-        let pill_w = self.width_spring.value.clamp(96.0, CANVAS_W_DIP - 16.0);
-        let pill_h = self.height_spring.value.clamp(28.0, CANVAS_H_DIP - 16.0);
-        let corner_r = self.radius_spring.value.clamp(12.0, pill_h * 0.5);
+        let pill_w = self.width_spring.value.clamp(80.0, CANVAS_W_DIP - 16.0);
+        let pill_h = self.height_spring.value.clamp(22.0, CANVAS_H_DIP - 16.0);
+        let corner_r = self.radius_spring.value.clamp(10.0, pill_h * 0.5);
         let morph_t = clamp01(self.morph_spring.value);
 
         // 1. Update live Windows.UI.Composition Desktop Backdrop Blur clip to exact spring pill
@@ -755,6 +787,28 @@ impl Drop for IslandWindow {
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+fn idle_pill_dimensions(cfg: &AppConfig) -> (f32, f32, f32) {
+    // Apple iOS Dynamic Island resting pill ratio is 126:37 (~3.41:1), scaled sleekly for desktop (26dp height)
+    let h = 26.0;
+    let r = h * 0.5;
+    let w = match cfg.idle_content {
+        IdleContent::Blank => 90.0, // ~3.46:1 authentic iOS cutout proportion
+        IdleContent::Time => {
+            if cfg.use_24h_time {
+                120.0 // e.g. "12月2日 00:42" (-34px vs old 154px)
+            } else {
+                134.0 // e.g. "12月2日 12:42 AM" (-20px vs old 154px)
+            }
+        }
+    };
+    (w, h, r)
+}
+
+fn current_minute_stamp() -> u16 {
+    let st = unsafe { GetLocalTime() };
+    st.wHour * 60 + st.wMinute
 }
 
 fn primary_monitor_origin_width() -> (i32, i32, i32) {

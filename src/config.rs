@@ -34,6 +34,18 @@ pub enum ExpandTrigger {
     Click,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CollapseTrigger {
+    Leave,
+    ClickOutside,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdleContent {
+    Time,
+    Blank,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -47,6 +59,11 @@ pub struct AppConfig {
     pub compact_width: f32,
     pub expanded_width: f32,
     pub expand_trigger: ExpandTrigger,
+    pub collapse_trigger: CollapseTrigger,
+    pub expand_delay_ms: u32,
+    pub collapse_delay_ms: u32,
+    pub idle_content: IdleContent,
+    pub use_24h_time: bool,
     pub show_compact_title: bool,
     pub show_when_idle: bool,
     pub show_visualizer: bool,
@@ -68,6 +85,11 @@ impl Default for AppConfig {
             compact_width: 260.0,
             expanded_width: 428.0,
             expand_trigger: ExpandTrigger::Hover,
+            collapse_trigger: CollapseTrigger::Leave,
+            expand_delay_ms: 100,
+            collapse_delay_ms: 300,
+            idle_content: IdleContent::Time,
+            use_24h_time: true,
             show_compact_title: true,
             show_when_idle: true,
             show_visualizer: true,
@@ -129,6 +151,8 @@ impl AppConfig {
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
         self.compact_width = self.compact_width.clamp(200.0, 340.0);
         self.expanded_width = self.expanded_width.clamp(368.0, 500.0);
+        self.expand_delay_ms = self.expand_delay_ms.min(800);
+        self.collapse_delay_ms = self.collapse_delay_ms.min(1500);
         self.spring_stiffness = self.spring_stiffness.clamp(160.0, 460.0);
     }
 }

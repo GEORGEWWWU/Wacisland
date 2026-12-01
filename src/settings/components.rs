@@ -206,13 +206,14 @@ pub fn draw_setting_row_header(
 
     let tx = icon_box.x + 44.0;
     let tw = (row.w - 66.0 - right_reserve).max(80.0);
+    let title_y = row.y + (row.h - 38.0).max(12.0) * 0.5;
     draw_text_s(
         dc,
         title,
         fmt_title,
         Rect {
             x: tx,
-            y: row.y + 10.0,
+            y: title_y,
             w: tw,
             h: 20.0,
         },
@@ -224,12 +225,133 @@ pub fn draw_setting_row_header(
         fmt_sub,
         Rect {
             x: tx,
-            y: row.y + 30.0,
+            y: title_y + 19.0,
             w: tw,
             h: 18.0,
         },
         theme.text_secondary,
     );
+}
+
+/// Draws a sleek Fluent 2 dropdown selector button.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_dropdown(
+    dc: &ID2D1DeviceContext5,
+    svg: &mut SvgIconCache,
+    rect: Rect,
+    selected_label: &str,
+    open: bool,
+    hovered: bool,
+    theme: &Theme,
+    fmt: &IDWriteTextFormat,
+) {
+    let bg = if open {
+        theme.active_bg
+    } else if hovered {
+        theme.hover_bg
+    } else {
+        theme.pill_bg
+    };
+    fill_rr(dc, rect, 8.0, bg);
+    stroke_rr(
+        dc,
+        rect,
+        8.0,
+        if open { 1.4 } else { 1.0 },
+        if open { theme.accent } else { theme.card_border },
+    );
+    draw_text_s(
+        dc,
+        selected_label,
+        fmt,
+        Rect {
+            x: rect.x + 12.0,
+            y: rect.y,
+            w: (rect.w - 34.0).max(20.0),
+            h: rect.h,
+        },
+        theme.text_primary,
+    );
+    svg.draw(
+        dc,
+        IconKind::ChevronDown,
+        rect.x + rect.w - 15.0,
+        rect.y + rect.h * 0.5,
+        13.0,
+        if open {
+            theme.accent_hex
+        } else {
+            theme.icon_muted
+        },
+        0.92,
+    );
+}
+
+/// Draws a floating Fluent 2 dropdown popup menu (call LAST in render so it overlays all cards).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_dropdown_popup(
+    dc: &ID2D1DeviceContext5,
+    svg: &mut SvgIconCache,
+    popup_rect: Rect,
+    options: &[&str],
+    selected_idx: usize,
+    hovered_idx: Option<usize>,
+    theme: &Theme,
+    fmt: &IDWriteTextFormat,
+) {
+    // Opaque-tinted glass backdrop so underlying text never bleeds through
+    let bg = if theme.dark {
+        rgba(0.08, 0.10, 0.15, 0.97)
+    } else {
+        rgba(0.98, 0.99, 1.0, 0.98)
+    };
+    fill_rr(dc, popup_rect, 10.0, bg);
+    stroke_rr(dc, popup_rect, 10.0, 1.1, theme.card_border);
+
+    let pad = 4.0;
+    let item_h = 32.0;
+    for (i, label) in options.iter().enumerate() {
+        let ir = Rect {
+            x: popup_rect.x + pad,
+            y: popup_rect.y + pad + (i as f32) * item_h,
+            w: popup_rect.w - pad * 2.0,
+            h: item_h,
+        };
+        let is_sel = i == selected_idx;
+        let is_hov = hovered_idx == Some(i);
+        if is_sel {
+            fill_rr(dc, ir, 7.0, theme.active_bg);
+        } else if is_hov {
+            fill_rr(dc, ir, 7.0, theme.hover_bg);
+        }
+        draw_text_s(
+            dc,
+            label,
+            fmt,
+            Rect {
+                x: ir.x + 10.0,
+                y: ir.y,
+                w: ir.w - 30.0,
+                h: ir.h,
+            },
+            if is_sel {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            },
+        );
+        if is_sel {
+            svg.draw(
+                dc,
+                IconKind::Check,
+                ir.x + ir.w - 14.0,
+                ir.y + ir.h * 0.5,
+                13.0,
+                theme.accent_hex,
+                1.0,
+            );
+        }
+    }
 }
 
 /// Draws a modern Fluent 2 / macOS pill toggle switch.

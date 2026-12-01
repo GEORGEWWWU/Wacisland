@@ -26,6 +26,7 @@ pub enum IconKind {
     Folder,
     Eye,
     Brand,
+    ChevronDown,
 }
 
 /// GPU-native SVG icon cache backed by Direct2D 1.3 `ID2D1SvgDocument`.
@@ -173,6 +174,10 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32, opacity: f32) -> String {
         ),
         IconKind::Brand => format!(
             r#"<rect x="2" y="6.5" width="20" height="11" rx="5.5" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9"/><circle cx="7.4" cy="12" r="2.5" fill="{c}" fill-opacity="{o:.2}"/><rect x="12.4" y="10.2" width="1.6" height="3.6" rx="0.8" fill="{c}" fill-opacity="{o:.2}"/><rect x="14.9" y="8.8" width="1.6" height="6.4" rx="0.8" fill="{c}" fill-opacity="{o:.2}"/><rect x="17.4" y="10.6" width="1.6" height="2.8" rx="0.8" fill="{c}" fill-opacity="{o:.2}"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::ChevronDown => format!(
+            r#"<polyline points="6,9 12,15 18,9" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
             c = color, o = opacity
         ),
     };

@@ -23,7 +23,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use crate::config::{AppConfig, GlassMaterial};
+use crate::config::{AppConfig, GlassMaterial, IdleContent};
 use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::gfx::{rgba, GpuContext};
 use crate::physics::{clamp01, lerp, smoothstep};
@@ -112,7 +112,6 @@ pub struct IslandRenderer {
 impl IslandRenderer {
     pub fn new(gpu: &GpuContext, dc: &ID2D1DeviceContext5, dpi: f32) -> windows::core::Result<Self> {
         let font = "Microsoft YaHei UI";
-        let display_font = crate::gfx::windows_version().ui_display_font();
         let text_font = crate::gfx::windows_version().ui_text_font();
         let fmt_compact_title = gpu.create_text_format(
             font,
@@ -123,8 +122,8 @@ impl IslandRenderer {
             true,
         )?;
         let fmt_idle_time = gpu.create_text_format(
-            display_font,
-            14.0,
+            font,
+            11.8,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -664,52 +663,22 @@ impl IslandRenderer {
         let cy = pill.y + pill.h * 0.5;
 
         if !media.has_session {
-            // Sleek Idle Pill: breathing status orb + live clock
-            let pulse = 0.72 + 0.28 * (elapsed * 2.2).sin();
-            let [ar, ag, ab] = self.accent_rgb;
+            // Idle Pill: either pure minimalist blank iOS pill, or compact "X月X日 00:00" clock
+            if cfg.idle_content == IdleContent::Blank {
+                return;
+            }
+            let _ = elapsed;
+            let (compact_dt, _) = current_local_time_strings(cfg.use_24h_time);
             unsafe {
-                // Soft orb glow
-                let orb_x = pill.x + 22.0;
-                self.solid_brush
-                    .SetColor(&rgba(ar, ag, ab, 0.28 * pulse * alpha));
-                dc.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: orb_x, y: cy },
-                        radiusX: 7.0,
-                        radiusY: 7.0,
-                    },
-                    &self.solid_brush,
-                );
-                self.solid_brush.SetColor(&rgba(ar, ag, ab, 0.95 * alpha));
-                dc.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: orb_x, y: cy },
-                        radiusX: 3.4,
-                        radiusY: 3.4,
-                    },
-                    &self.solid_brush,
-                );
-
-                let (time_str, _) = current_local_time_strings();
                 self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.94 * alpha));
                 let tr = D2D_RECT_F {
-                    left: pill.x + 32.0,
+                    left: pill.x + 8.0,
                     top: pill.y,
-                    right: pill.x + pill.w - 30.0,
+                    right: pill.x + pill.w - 8.0,
                     bottom: pill.y + pill.h,
                 };
-                draw_text(dc, &time_str, &self.fmt_idle_time, tr, &self.solid_brush);
+                draw_text(dc, &compact_dt, &self.fmt_idle_time, tr, &self.solid_brush);
             }
-            // Subtle brand micro icon on the right
-            self.svg.draw(
-                dc,
-                IconKind::Music,
-                pill.x + pill.w - 22.0,
-                cy,
-                14.0,
-                0xC8DCFF,
-                0.55 * alpha,
-            );
             return;
         }
 
@@ -769,7 +738,7 @@ impl IslandRenderer {
     ) {
         if !media.has_session {
             // --- Expanded Idle Quick Card ---
-            let (time_str, date_str) = current_local_time_strings();
+            let (time_str, date_str) = current_local_time_strings(cfg.use_24h_time);
             unsafe {
                 if let Ok(br) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.96 * alpha), None) {
                     let r1 = D2D_RECT_F {
@@ -1401,9 +1370,21 @@ fn format_mmss(secs: f64) -> String {
     format!("{:02}:{:02}", m, s)
 }
 
-fn current_local_time_strings() -> (String, String) {
+fn current_local_time_strings(use_24h: bool) -> (String, String) {
     let st = unsafe { GetLocalTime() };
-    let time = format!("{:02}:{:02}", st.wHour, st.wMinute);
+    let compact = if use_24h {
+        format!("{}月{}日 {:02}:{:02}", st.wMonth, st.wDay, st.wHour, st.wMinute)
+    } else {
+        let h12 = match st.wHour % 12 {
+            0 => 12,
+            h => h,
+        };
+        let meridiem = if st.wHour < 12 { "AM" } else { "PM" };
+        format!(
+            "{}月{}日 {:02}:{:02} {}",
+            st.wMonth, st.wDay, h12, st.wMinute, meridiem
+        )
+    };
     let week = match st.wDayOfWeek {
         0 => "周日",
         1 => "周一",
@@ -1414,7 +1395,7 @@ fn current_local_time_strings() -> (String, String) {
         _ => "周六",
     };
     let date = format!("{}月{}日 {}", st.wMonth, st.wDay, week);
-    (time, date)
+    (compact, date)
 }
 
 fn draw_text(
