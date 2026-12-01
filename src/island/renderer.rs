@@ -30,7 +30,7 @@ use crate::gfx::{rgba, GpuContext};
 use crate::physics::{clamp01, lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
 
-pub const CANVAS_W_DIP: f32 = 500.0;
+pub const MIN_CANVAS_W_DIP: f32 = 500.0;
 pub const CANVAS_H_DIP: f32 = 224.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +90,7 @@ pub struct IslandRenderer {
     fmt_time_right: IDWriteTextFormat,
 
     dpi: f32,
+    canvas_w_dip: f32,
     blur_effect: ID2D1Effect,
     offscreen_compact: Option<ID2D1Bitmap1>,
     offscreen_expanded: Option<ID2D1Bitmap1>,
@@ -194,6 +195,7 @@ impl IslandRenderer {
             fmt_time_left,
             fmt_time_right,
             dpi,
+            canvas_w_dip: MIN_CANVAS_W_DIP,
             blur_effect,
             offscreen_compact: None,
             offscreen_expanded: None,
@@ -215,8 +217,9 @@ impl IslandRenderer {
         })
     }
 
-    pub fn set_dpi(&mut self, dpi: f32) {
+    pub fn set_canvas_size(&mut self, dpi: f32, canvas_w_dip: f32) {
         self.dpi = dpi;
+        self.canvas_w_dip = canvas_w_dip;
         self.offscreen_compact = None;
         self.offscreen_expanded = None;
     }
@@ -236,7 +239,7 @@ impl IslandRenderer {
             if let Ok(layout) = gpu.dwrite_factory.CreateTextLayout(
                 &wide,
                 &self.fmt_compact_title,
-                1000.0,
+                10000.0,
                 28.0,
             ) {
                 let mut metrics =
@@ -347,7 +350,7 @@ impl IslandRenderer {
             self.accent_rgb[i] = lerp(self.accent_rgb[i], target_acc[i], blend_k);
         }
 
-        let pill_x = (CANVAS_W_DIP - pill_w) * 0.5;
+        let pill_x = (self.canvas_w_dip - pill_w) * 0.5;
         let pill_y = cfg.top_offset.max(4.0);
         let pill = Rect {
             x: pill_x,
@@ -431,7 +434,7 @@ impl IslandRenderer {
 
         unsafe {
             let scale = self.dpi / 96.0;
-            let ow = (CANVAS_W_DIP * scale).ceil() as u32;
+            let ow = (self.canvas_w_dip * scale).ceil() as u32;
             let oh = (CANVAS_H_DIP * scale).ceil() as u32;
 
             // Pre-render blurred layers lazily ONLY during active morph / track-switch transitions

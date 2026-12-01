@@ -63,7 +63,6 @@ pub struct AppConfig {
     pub accent_from_cover: bool,
     pub transition_blur: bool,
     pub top_offset: f32,
-    pub compact_width: f32,
     pub expanded_width: f32,
     pub auto_scale: bool,
     pub manual_scale_percent: u32,
@@ -92,8 +91,6 @@ impl Default for AppConfig {
             transition_blur: true,
             top_offset: 10.0,
             // Apple iOS Dynamic Island media proportions scaled for desktop
-            // compact_width acts as the max width ceiling for auto-sizing media title pills
-            compact_width: 240.0,
             expanded_width: 326.0,
             auto_scale: true,
             manual_scale_percent: 100,
@@ -170,7 +167,6 @@ impl AppConfig {
         self.blur_strength = self.blur_strength.clamp(4.0, 36.0);
         self.glass_opacity = self.glass_opacity.clamp(0.35, 0.96);
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
-        self.compact_width = self.compact_width.clamp(160.0, 340.0);
         self.expanded_width = self.expanded_width.clamp(280.0, 420.0);
         self.manual_scale_percent = match self.manual_scale_percent {
             100 | 125 | 150 | 175 | 200 | 225 | 250 => self.manual_scale_percent,

@@ -186,7 +186,6 @@ pub enum ResetField {
     ExpandDelay,
     CollapseDelay,
     TopOffset,
-    CompactWidth,
     ExpandedWidth,
     SpringStiffness,
 }
@@ -213,7 +212,6 @@ impl ResetField {
             Self::ExpandDelay => cfg.expand_delay_ms != def.expand_delay_ms,
             Self::CollapseDelay => cfg.collapse_delay_ms != def.collapse_delay_ms,
             Self::TopOffset => (cfg.top_offset - def.top_offset).abs() > 0.1,
-            Self::CompactWidth => (cfg.compact_width - def.compact_width).abs() > 0.1,
             Self::ExpandedWidth => (cfg.expanded_width - def.expanded_width).abs() > 0.1,
             Self::SpringStiffness => (cfg.spring_stiffness - def.spring_stiffness).abs() > 0.1,
         }
@@ -243,7 +241,6 @@ impl ResetField {
             Self::ExpandDelay => cfg.expand_delay_ms = def.expand_delay_ms,
             Self::CollapseDelay => cfg.collapse_delay_ms = def.collapse_delay_ms,
             Self::TopOffset => cfg.top_offset = def.top_offset,
-            Self::CompactWidth => cfg.compact_width = def.compact_width,
             Self::ExpandedWidth => cfg.expanded_width = def.expanded_width,
             Self::SpringStiffness => cfg.spring_stiffness = def.spring_stiffness,
         }
@@ -275,7 +272,6 @@ pub enum ControlId {
     SliderExpandDelay,
     SliderCollapseDelay,
     SliderTopOffset,
-    SliderCompactWidth,
     SliderExpandedWidth,
     SliderStiffness,
     BtnOpenRepo,
@@ -552,7 +548,6 @@ impl SettingsWindow {
                     | ControlId::SliderExpandDelay
                     | ControlId::SliderCollapseDelay
                     | ControlId::SliderTopOffset
-                    | ControlId::SliderCompactWidth
                     | ControlId::SliderExpandedWidth
                     | ControlId::SliderStiffness
                     | ControlId::BtnOpenRepo
@@ -695,7 +690,6 @@ impl SettingsWindow {
             | ControlId::SliderExpandDelay
             | ControlId::SliderCollapseDelay
             | ControlId::SliderTopOffset
-            | ControlId::SliderCompactWidth
             | ControlId::SliderExpandedWidth
             | ControlId::SliderStiffness => {
                 self.dragging_slider = Some(hit);
@@ -1613,7 +1607,7 @@ impl SettingsWindow {
         self.push_reset_btn(r4, ResetField::CollapseDelay, cfg, theme);
 
         // Card 2: Geometry & Spring Physics
-        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: row_h * 4.0 };
+        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: row_h * 3.0 };
         draw_card(&self.dc, card2, theme);
 
         let g1 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
@@ -1636,27 +1630,7 @@ impl SettingsWindow {
 
         self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
 
-        let g2 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, g2, IconKind::Layers,
-            "媒体常态最大宽度",
-            "收起态长度随歌名自动伸缩，此项限制最长上限（默认 240 px）",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
-        );
-        let s3 = Rect { x: g2.x + g2.w - 226.0, y: g2.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderCompactWidth, rect: s3 });
-        draw_slider(
-            &self.dc, s3, (cfg.compact_width - 160.0) / 180.0,
-            &format!("{:.0} px", cfg.compact_width),
-            self.hovered == Some(ControlId::SliderCompactWidth),
-            self.dragging_slider == Some(ControlId::SliderCompactWidth),
-            theme, &self.fmt_badge,
-        );
-        self.push_reset_btn(g2, ResetField::CompactWidth, cfg, theme);
-
-        self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
-
-        let g3 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
+        let g3 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g3, IconKind::Layers,
             "展开面板宽度",
@@ -1674,9 +1648,9 @@ impl SettingsWindow {
         );
         self.push_reset_btn(g3, ResetField::ExpandedWidth, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h * 3.0, card2.w - 24.0, theme);
+        self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
 
-        let g4 = Rect { x: card2.x, y: card2.y + row_h * 3.0, w: card2.w, h: row_h };
+        let g4 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g4, IconKind::Sparkles,
             "弹簧动画劲度",
@@ -1980,13 +1954,6 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             let v = (r * 48.0).round();
             if (cfg.top_offset - v).abs() > 0.1 {
                 cfg.top_offset = v;
-                return true;
-            }
-        }
-        ControlId::SliderCompactWidth => {
-            let v = (160.0 + r * 180.0).round();
-            if (cfg.compact_width - v).abs() > 0.1 {
-                cfg.compact_width = v;
                 return true;
             }
         }

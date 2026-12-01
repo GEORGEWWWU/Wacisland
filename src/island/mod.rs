@@ -29,7 +29,7 @@ use crate::audio::SPECTRUM_BANDS;
 use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, IdleContent};
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
-use crate::island::renderer::{HitTarget, IslandRenderer, CANVAS_H_DIP, CANVAS_W_DIP};
+use crate::island::renderer::{HitTarget, IslandRenderer, CANVAS_H_DIP, MIN_CANVAS_W_DIP};
 use crate::logger;
 use crate::physics::{clamp01, Spring};
 use crate::smtc::{MediaCommand, MediaSnapshot};
@@ -49,6 +49,7 @@ pub struct IslandWindow {
     pub hwnd: HWND,
     system_dpi: f32,
     dpi: f32,
+    canvas_w_dip: f32,
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
     swap_chain: IDXGISwapChain1,
@@ -126,7 +127,7 @@ impl IslandWindow {
                 WS_POPUP,
                 mon_x,
                 mon_y,
-                CANVAS_W_DIP as i32,
+                MIN_CANVAS_W_DIP as i32,
                 CANVAS_H_DIP as i32,
                 None,
                 None,
@@ -137,7 +138,8 @@ impl IslandWindow {
             let system_dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
             let dpi = effective_dpi(system_dpi, cfg);
             let scale = dpi / 96.0;
-            let w_px = (CANVAS_W_DIP * scale).round() as i32;
+            let canvas_w_dip = MIN_CANVAS_W_DIP;
+            let w_px = (canvas_w_dip * scale).round() as i32;
             let h_px = (CANVAS_H_DIP * scale).round() as i32;
             let win_x = mon_x + (mon_w - w_px) / 2;
             let win_y = mon_y;
@@ -153,7 +155,7 @@ impl IslandWindow {
             )?;
 
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
-            let init_x_px = ((CANVAS_W_DIP - init_w) * 0.5 * scale).floor() as i32 - 1;
+            let init_x_px = ((canvas_w_dip - init_w) * 0.5 * scale).floor() as i32 - 1;
             let init_y_px = (cfg.top_offset.max(4.0) * scale).floor() as i32 - 1;
             let init_r_px = (init_r * scale).ceil() as i32;
             let init_rgn = CreateRoundRectRgn(
@@ -202,6 +204,7 @@ impl IslandWindow {
                 hwnd,
                 system_dpi,
                 dpi,
+                canvas_w_dip,
                 cursor_arrow,
                 cursor_hand,
                 swap_chain,
@@ -290,7 +293,7 @@ impl IslandWindow {
     pub fn recenter_on_primary(&self) {
         let (mon_x, mon_y, mon_w) = primary_monitor_origin_width();
         let scale = self.dpi / 96.0;
-        let w_px = (CANVAS_W_DIP * scale).round() as i32;
+        let w_px = (self.canvas_w_dip * scale).round() as i32;
         let win_x = mon_x + (mon_w - w_px) / 2;
         unsafe {
             let _ = SetWindowPos(
@@ -370,11 +373,16 @@ impl IslandWindow {
         let sys = unsafe { (GetDpiForWindow(self.hwnd) as f32).max(96.0) };
         self.system_dpi = sys;
         let target_dpi = effective_dpi(self.system_dpi, cfg);
-        if (target_dpi - self.dpi).abs() < 0.5 {
-            return;
+        if (target_dpi - self.dpi).abs() >= 0.5 {
+            self.resize_surface(gpu, target_dpi, self.canvas_w_dip);
         }
+    }
+
+    /// Dynamically resizes the HWND, SwapChain, D2D target, and Composition visuals
+    /// whenever DPI scale or required canvas width (for long titles/lyrics) changes.
+    fn resize_surface(&mut self, gpu: &GpuContext, target_dpi: f32, target_canvas_w_dip: f32) {
         let scale = target_dpi / 96.0;
-        let w_px = (CANVAS_W_DIP * scale).round().max(1.0) as i32;
+        let w_px = (target_canvas_w_dip * scale).round().max(1.0) as i32;
         let h_px = (CANVAS_H_DIP * scale).round().max(1.0) as i32;
         let (mon_x, mon_y, mon_w) = primary_monitor_origin_width();
         let win_x = mon_x + (mon_w - w_px) / 2;
@@ -382,11 +390,7 @@ impl IslandWindow {
         unsafe {
             self.dc.SetTarget(None);
         }
-        // Temporarily release old swap-chain backbuffer bitmap before ResizeBuffers
-        // by creating a tiny dummy? Better: resize only if we drop target_bitmap first.
-        // We hold target_bitmap by value, so we swap in a 1x1 offscreen or recreate cleanly:
         let resized = unsafe {
-            // Create a 1x1 dummy target so we can drop the old swap chain backbuffer reference
             if let Ok(dummy) = gpu.create_offscreen_bitmap(&self.dc, 1, 1, target_dpi) {
                 self.target_bitmap = dummy;
                 self.swap_chain
@@ -409,6 +413,7 @@ impl IslandWindow {
                 if let Ok(new_bmp) = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, target_dpi) {
                     self.target_bitmap = new_bmp;
                     self.dpi = target_dpi;
+                    self.canvas_w_dip = target_canvas_w_dip;
                     let _ = SetWindowPos(
                         self.hwnd,
                         HWND_TOPMOST,
@@ -419,14 +424,14 @@ impl IslandWindow {
                         SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                     self.composition.resize(w_px as f32, h_px as f32);
-                    self.renderer.set_dpi(target_dpi);
+                    self.renderer.set_canvas_size(target_dpi, target_canvas_w_dip);
                     self.last_rgn_px = (-1, -1, -1, -1, -1);
                     self.dirty = true;
                     logger::info(
                         "ISLAND",
                         &format!(
-                            "Applied scale: {}x{}px @ {:.0} DPI (auto_scale={}, manual={}%)",
-                            w_px, h_px, target_dpi, cfg.auto_scale, cfg.manual_scale_percent
+                            "Surface resized: {}x{}px (canvas_w={:.0}dp @ {:.0} DPI)",
+                            w_px, h_px, target_canvas_w_dip, target_dpi
                         ),
                     );
                 }
@@ -759,14 +764,15 @@ impl IslandWindow {
                 (264.0, 66.0, 22.0, 1.0)
             }
         } else if media.has_session {
-            // Dynamic compact media pill width: auto-fits measured song title (and future lyrics)
-            // without wasting empty space on the right, up to cfg.compact_width max ceiling.
+            // Unlimited dynamic compact media pill width: auto-fits exact measured song title
+            // (and future lyrics) with no artificial length cap (only bounded by physical screen width).
             let w = if cfg.show_compact_title && !media.title.trim().is_empty() {
                 let title_w = self.renderer.measure_compact_title_width(gpu, &media.title);
                 let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
                 let natural_w = 6.0 + 18.0 + 7.0 + title_w + 6.0 + right_block;
-                let max_w = cfg.compact_width.clamp(160.0, 340.0);
-                natural_w.clamp(100.0, max_w)
+                let (_, _, mon_w_px) = primary_monitor_origin_width();
+                let mon_w_dip = (mon_w_px as f32 / (self.dpi / 96.0)).max(MIN_CANVAS_W_DIP);
+                natural_w.clamp(100.0, (mon_w_dip - 24.0).max(200.0))
             } else if cfg.show_visualizer {
                 96.0
             } else {
@@ -799,14 +805,28 @@ impl IslandWindow {
         }
         self.dirty = false;
 
-        let pill_w = self.width_spring.value.clamp(80.0, CANVAS_W_DIP - 16.0);
+        // Grow or shrink dynamic canvas width smoothly so arbitrarily long titles/lyrics never clip
+        let (_, _, mon_w_px) = primary_monitor_origin_width();
+        let mon_w_dip = (mon_w_px as f32 / (self.dpi / 96.0)).max(MIN_CANVAS_W_DIP);
+        let needed_w = target_w.max(self.width_spring.value) + 24.0;
+        if needed_w > self.canvas_w_dip && self.canvas_w_dip < mon_w_dip {
+            let next_cw = (needed_w + 48.0).min(mon_w_dip);
+            self.resize_surface(gpu, self.dpi, next_cw);
+        } else if self.canvas_w_dip > MIN_CANVAS_W_DIP
+            && target_w <= MIN_CANVAS_W_DIP - 40.0
+            && self.width_spring.value <= MIN_CANVAS_W_DIP - 40.0
+        {
+            self.resize_surface(gpu, self.dpi, MIN_CANVAS_W_DIP);
+        }
+
+        let pill_w = self.width_spring.value.clamp(72.0, self.canvas_w_dip - 8.0);
         let pill_h = self.height_spring.value.clamp(22.0, CANVAS_H_DIP - 16.0);
         let corner_r = self.radius_spring.value.clamp(10.0, pill_h * 0.5);
         let morph_t = clamp01(self.morph_spring.value);
 
         // 1. Update HWND hit-test region & live Windows.UI.Composition Desktop Backdrop Blur clip
         let scale = self.dpi / 96.0;
-        let pill_x = (CANVAS_W_DIP - pill_w) * 0.5;
+        let pill_x = (self.canvas_w_dip - pill_w) * 0.5;
         let pill_y = cfg.top_offset.max(4.0);
         self.sync_window_rgn(
             pill_x * scale,
