@@ -46,6 +46,13 @@ pub enum IdleContent {
     Blank,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    Auto,
+    Dark,
+    Light,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -68,7 +75,7 @@ pub struct AppConfig {
     pub show_when_idle: bool,
     pub show_visualizer: bool,
     pub spring_stiffness: f32,
-    pub dark_settings_theme: bool,
+    pub theme_mode: ThemeMode,
     pub hidden: bool,
 }
 
@@ -82,8 +89,9 @@ impl Default for AppConfig {
             accent_from_cover: true,
             transition_blur: true,
             top_offset: 10.0,
-            compact_width: 260.0,
-            expanded_width: 428.0,
+            // Apple iOS Dynamic Island media proportions scaled for desktop
+            compact_width: 196.0,
+            expanded_width: 326.0,
             expand_trigger: ExpandTrigger::Hover,
             collapse_trigger: CollapseTrigger::Leave,
             expand_delay_ms: 100,
@@ -94,13 +102,21 @@ impl Default for AppConfig {
             show_when_idle: true,
             show_visualizer: true,
             spring_stiffness: 290.0,
-            dark_settings_theme: true,
+            theme_mode: ThemeMode::Auto,
             hidden: false,
         }
     }
 }
 
 impl AppConfig {
+    /// Resolves whether Dark theme is currently active (following Windows system theme when Auto).
+    pub fn is_dark_effective(&self) -> bool {
+        match self.theme_mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::Auto => crate::gfx::system_uses_dark_theme(),
+        }
+    }
     /// Portable config path next to Wacisland.exe (never touches C: when portable).
     pub fn config_path() -> PathBuf {
         if let Ok(mut exe) = std::env::current_exe() {
@@ -149,8 +165,8 @@ impl AppConfig {
         self.blur_strength = self.blur_strength.clamp(4.0, 36.0);
         self.glass_opacity = self.glass_opacity.clamp(0.35, 0.96);
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
-        self.compact_width = self.compact_width.clamp(200.0, 340.0);
-        self.expanded_width = self.expanded_width.clamp(368.0, 500.0);
+        self.compact_width = self.compact_width.clamp(160.0, 280.0);
+        self.expanded_width = self.expanded_width.clamp(280.0, 420.0);
         self.expand_delay_ms = self.expand_delay_ms.min(800);
         self.collapse_delay_ms = self.collapse_delay_ms.min(1500);
         self.spring_stiffness = self.spring_stiffness.clamp(160.0, 460.0);

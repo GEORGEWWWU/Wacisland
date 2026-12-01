@@ -451,7 +451,7 @@ pub fn draw_slider(
 }
 
 /// Crisp flat 2-option segmented control (5dp outer radius, 3.5dp active pill).
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn draw_segmented(
     dc: &ID2D1DeviceContext5,
     rect: Rect,
@@ -650,6 +650,45 @@ pub fn draw_material_card(
             h: 16.0,
         },
         theme.text_muted,
+    );
+}
+
+/// Compact square per-parameter reset icon button (22x22dp, 4dp radius).
+pub fn draw_reset_icon_btn(
+    dc: &ID2D1DeviceContext5,
+    svg: &mut SvgIconCache,
+    rect: Rect,
+    modified: bool,
+    hovered: bool,
+    theme: &Theme,
+) {
+    if hovered {
+        fill_rr(dc, rect, 4.0, theme.hover_bg);
+        stroke_rr(dc, rect, 4.0, 1.0, theme.card_border);
+    } else if modified {
+        fill_rr(dc, rect, 4.0, theme.pill_bg);
+        stroke_rr(dc, rect, 4.0, 1.0, theme.card_border);
+    } else {
+        stroke_rr(dc, rect, 4.0, 0.8, theme.divider);
+    }
+    svg.draw(
+        dc,
+        IconKind::Reset,
+        rect.x + rect.w * 0.5,
+        rect.y + rect.h * 0.5,
+        11.5,
+        if hovered || modified {
+            theme.icon_primary
+        } else {
+            theme.icon_muted
+        },
+        if hovered {
+            0.96
+        } else if modified {
+            0.85
+        } else {
+            0.35
+        },
     );
 }
 

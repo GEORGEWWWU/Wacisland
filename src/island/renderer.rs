@@ -87,7 +87,6 @@ pub struct IslandRenderer {
     fmt_badge: IDWriteTextFormat,
     fmt_time_left: IDWriteTextFormat,
     fmt_time_right: IDWriteTextFormat,
-    fmt_btn_label: IDWriteTextFormat,
 
     dpi: f32,
     blur_effect: ID2D1Effect,
@@ -116,7 +115,7 @@ impl IslandRenderer {
         let text_font = crate::gfx::windows_version().ui_text_font();
         let fmt_compact_title = gpu.create_text_format(
             font,
-            12.5,
+            11.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -124,7 +123,7 @@ impl IslandRenderer {
         )?;
         let fmt_idle_time = gpu.create_text_format(
             font,
-            11.8,
+            11.6,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -132,7 +131,7 @@ impl IslandRenderer {
         )?;
         let fmt_idle_sub = gpu.create_text_format(
             font,
-            12.0,
+            11.2,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -140,7 +139,7 @@ impl IslandRenderer {
         )?;
         let fmt_exp_title = gpu.create_text_format(
             font,
-            15.5,
+            13.8,
             DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -148,7 +147,7 @@ impl IslandRenderer {
         )?;
         let fmt_exp_artist = gpu.create_text_format(
             font,
-            12.2,
+            11.4,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -156,7 +155,7 @@ impl IslandRenderer {
         )?;
         let fmt_badge = gpu.create_text_format(
             font,
-            10.5,
+            10.0,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -164,7 +163,7 @@ impl IslandRenderer {
         )?;
         let fmt_time_left = gpu.create_text_format(
             text_font,
-            10.8,
+            10.2,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -172,17 +171,9 @@ impl IslandRenderer {
         )?;
         let fmt_time_right = gpu.create_text_format(
             text_font,
-            10.8,
+            10.2,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_btn_label = gpu.create_text_format(
-            font,
-            12.0,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
@@ -199,7 +190,6 @@ impl IslandRenderer {
             fmt_badge,
             fmt_time_left,
             fmt_time_right,
-            fmt_btn_label,
             dpi,
             blur_effect,
             offscreen_compact: None,
@@ -322,52 +312,53 @@ impl IslandRenderer {
         self.layout.pill = pill;
         self.layout.corner_radius = corner_r;
 
-        // Compute interactive hit rects for expanded state
+        // Compute interactive hit rects for expanded state (iOS compact-proportioned card)
         if media.has_session {
             self.layout.btn_settings = Rect {
-                x: pill.x + pill.w - 40.0,
-                y: pill.y + 14.0,
-                w: 28.0,
-                h: 28.0,
+                x: pill.x + pill.w - 36.0,
+                y: pill.y + 12.0,
+                w: 24.0,
+                h: 24.0,
             };
             self.layout.progress_bar = Rect {
-                x: pill.x + 22.0,
-                y: pill.y + 101.0,
-                w: (pill.w - 44.0).max(40.0),
-                h: 5.0,
+                x: pill.x + 16.0,
+                y: pill.y + 79.0,
+                w: (pill.w - 32.0).max(40.0),
+                h: 4.0,
             };
             self.layout.progress_hit = Rect {
-                x: pill.x + 18.0,
-                y: pill.y + 90.0,
-                w: (pill.w - 36.0).max(40.0),
-                h: 26.0,
+                x: pill.x + 12.0,
+                y: pill.y + 70.0,
+                w: (pill.w - 24.0).max(40.0),
+                h: 22.0,
             };
             let cx = pill.x + pill.w * 0.5;
-            let cy = pill.y + pill.h - 34.0;
+            let cy = pill.y + pill.h - 26.0;
             self.layout.btn_play = Rect {
-                x: cx - 23.0,
-                y: cy - 23.0,
-                w: 46.0,
-                h: 46.0,
+                x: cx - 19.0,
+                y: cy - 19.0,
+                w: 38.0,
+                h: 38.0,
             };
             self.layout.btn_prev = Rect {
-                x: cx - 78.0,
-                y: cy - 19.0,
-                w: 38.0,
-                h: 38.0,
+                x: cx - 64.0,
+                y: cy - 16.0,
+                w: 32.0,
+                h: 32.0,
             };
             self.layout.btn_next = Rect {
-                x: cx + 40.0,
-                y: cy - 19.0,
-                w: 38.0,
-                h: 38.0,
+                x: cx + 32.0,
+                y: cy - 16.0,
+                w: 32.0,
+                h: 32.0,
             };
         } else {
+            // Compact icon-only settings button on right of idle expanded card
             self.layout.btn_settings = Rect {
-                x: pill.x + pill.w - 104.0,
-                y: pill.y + pill.h * 0.5 - 16.0,
-                w: 86.0,
-                h: 32.0,
+                x: pill.x + pill.w - 40.0,
+                y: pill.y + pill.h * 0.5 - 14.0,
+                w: 28.0,
+                h: 28.0,
             };
             self.layout.btn_play = Rect::default();
             self.layout.btn_prev = Rect::default();
@@ -592,7 +583,7 @@ impl IslandRenderer {
         }
     }
 
-    /// Clean borderless, shadowless pill surface: Solid fill or Win11 Acrylic tint.
+    /// Clean borderless, shadowless pill surface matching shared Dark/Light theme.
     fn draw_pill_shell(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -601,6 +592,7 @@ impl IslandRenderer {
         r: f32,
         has_media: bool,
     ) {
+        let is_dark = cfg.is_dark_effective();
         unsafe {
             let rr = D2D1_ROUNDED_RECT {
                 rect: pill.d2d(),
@@ -610,15 +602,22 @@ impl IslandRenderer {
 
             match cfg.material {
                 GlassMaterial::Solid => {
-                    // Pure clean solid fill — zero shadows, zero borders
-                    self.solid_brush.SetColor(&rgba(0.035, 0.038, 0.050, 0.99));
+                    if is_dark {
+                        self.solid_brush.SetColor(&rgba(0.055, 0.055, 0.065, 0.99));
+                    } else {
+                        self.solid_brush.SetColor(&rgba(0.955, 0.955, 0.965, 0.99));
+                    }
                     dc.FillRoundedRectangle(&rr, &self.solid_brush);
                 }
                 GlassMaterial::Acrylic => {
-                    // Clean translucent dark acrylic tint over live Windows.UI.Composition HostBackdropBrush
-                    let base_a = (cfg.glass_opacity * 0.78).clamp(0.28, 0.88);
-                    self.solid_brush
-                        .SetColor(&rgba(0.055, 0.068, 0.098, base_a));
+                    let base_a = (cfg.glass_opacity * 0.80).clamp(0.30, 0.90);
+                    if is_dark {
+                        self.solid_brush
+                            .SetColor(&rgba(0.065, 0.065, 0.078, base_a));
+                    } else {
+                        self.solid_brush
+                            .SetColor(&rgba(0.955, 0.960, 0.970, base_a));
+                    }
                     dc.FillRoundedRectangle(&rr, &self.solid_brush);
                 }
             }
@@ -626,9 +625,13 @@ impl IslandRenderer {
             // Optional subtle album cover ambient glow inside the pill
             if has_media && cfg.accent_from_cover && !cfg.performance_mode {
                 let [ar, ag, ab] = self.accent_rgb;
-                let glow_alpha = match cfg.material {
-                    GlassMaterial::Acrylic => 0.16,
-                    GlassMaterial::Solid => 0.13,
+                let glow_alpha = if is_dark {
+                    match cfg.material {
+                        GlassMaterial::Acrylic => 0.16,
+                        GlassMaterial::Solid => 0.13,
+                    }
+                } else {
+                    0.12
                 };
                 let stops = [
                     D2D1_GRADIENT_STOP {
@@ -642,10 +645,10 @@ impl IslandRenderer {
                 ];
                 if let Ok(rad) = make_radial_brush(
                     dc,
-                    pill.x + 56.0,
+                    pill.x + 48.0,
                     pill.y + pill.h * 0.45,
-                    pill.w * 0.52,
-                    pill.h * 0.92,
+                    pill.w * 0.50,
+                    pill.h * 0.90,
                     &stops,
                 ) {
                     dc.FillRoundedRectangle(&rr, &rad);
@@ -666,6 +669,12 @@ impl IslandRenderer {
         alpha: f32,
     ) {
         let cy = pill.y + pill.h * 0.5;
+        let is_dark = cfg.is_dark_effective();
+        let fg_primary = if is_dark {
+            rgba(0.96, 0.96, 0.97, 0.95 * alpha)
+        } else {
+            rgba(0.09, 0.09, 0.11, 0.95 * alpha)
+        };
 
         if !media.has_session {
             // Idle Pill: either pure minimalist blank iOS pill, or compact "X月X日 00:00" clock
@@ -675,7 +684,7 @@ impl IslandRenderer {
             let _ = elapsed;
             let (compact_dt, _) = current_local_time_strings(cfg.use_24h_time);
             unsafe {
-                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.94 * alpha));
+                self.solid_brush.SetColor(&fg_primary);
                 let tr = D2D_RECT_F {
                     left: pill.x + 8.0,
                     top: pill.y,
@@ -687,41 +696,41 @@ impl IslandRenderer {
             return;
         }
 
-        // --- Active Media Compact Pill ---
-        let art_size = 24.0;
+        // --- Active Media Compact Pill (refined 28dp iOS proportion) ---
+        let art_size = 18.0;
         let art_rect = Rect {
-            x: pill.x + 8.0,
+            x: pill.x + 6.0,
             y: cy - art_size * 0.5,
             w: art_size,
             h: art_size,
         };
-        self.draw_album_art(dc, art_rect, 7.0, alpha, !media.is_playing);
+        self.draw_album_art(dc, art_rect, 5.0, alpha, !media.is_playing, is_dark);
 
-        // Animated 4-bar equalizer on right
-        let right_reserved = if cfg.show_visualizer { 44.0 } else { 14.0 };
+        let right_reserved = if cfg.show_visualizer { 32.0 } else { 10.0 };
         if cfg.show_visualizer {
             self.draw_visualizer(
                 dc,
-                pill.x + pill.w - 34.0,
+                pill.x + pill.w - 25.0,
                 cy,
-                22.0,
                 16.0,
+                12.0,
                 media.is_playing,
                 spectrum_levels,
                 alpha,
+                is_dark,
             );
         }
 
-        if cfg.show_compact_title && pill.w > 150.0 {
-            let text_left = art_rect.x + art_rect.w + 9.0;
-            let text_right = (pill.x + pill.w - right_reserved).max(text_left + 16.0);
+        if cfg.show_compact_title && pill.w > 120.0 {
+            let text_left = art_rect.x + art_rect.w + 7.0;
+            let text_right = (pill.x + pill.w - right_reserved).max(text_left + 14.0);
             unsafe {
-                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.95 * alpha));
+                self.solid_brush.SetColor(&fg_primary);
                 let rect = D2D_RECT_F {
                     left: text_left,
-                    top: pill.y + 1.0,
+                    top: pill.y,
                     right: text_right,
-                    bottom: pill.y + pill.h - 1.0,
+                    bottom: pill.y + pill.h,
                 };
                 draw_text(dc, &media.title, &self.fmt_compact_title, rect, &self.solid_brush);
             }
@@ -741,191 +750,63 @@ impl IslandRenderer {
         pressed: HitTarget,
         seek_preview: Option<f32>,
     ) {
+        let is_dark = cfg.is_dark_effective();
+        let fg_primary = if is_dark {
+            rgba(0.97, 0.97, 0.98, 0.97 * alpha)
+        } else {
+            rgba(0.09, 0.09, 0.11, 0.97 * alpha)
+        };
+        let fg_secondary = if is_dark {
+            rgba(0.76, 0.78, 0.84, 0.76 * alpha)
+        } else {
+            rgba(0.34, 0.36, 0.42, 0.82 * alpha)
+        };
+        let icon_hex = if is_dark { 0xF4F4F5 } else { 0x18181B };
+
         if !media.has_session {
-            // --- Expanded Idle Quick Card ---
+            // --- Expanded Idle Quick Card (compact 264x66 with icon-only settings button) ---
             let (time_str, date_str) = current_local_time_strings(cfg.use_24h_time);
             unsafe {
-                if let Ok(br) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.96 * alpha), None) {
-                    let r1 = D2D_RECT_F {
-                        left: pill.x + 24.0,
-                        top: pill.y + 18.0,
-                        right: pill.x + pill.w - 116.0,
-                        bottom: pill.y + 44.0,
-                    };
-                    draw_text(
-                        dc,
-                        &format!("Wacisland · {}", time_str),
-                        &self.fmt_exp_title,
-                        r1,
-                        &br,
-                    );
-                }
-                if let Ok(br) = dc.CreateSolidColorBrush(&rgba(0.84, 0.90, 1.0, 0.68 * alpha), None)
-                {
-                    let r2 = D2D_RECT_F {
-                        left: pill.x + 24.0,
-                        top: pill.y + 46.0,
-                        right: pill.x + pill.w - 116.0,
-                        bottom: pill.y + 68.0,
-                    };
-                    draw_text(
-                        dc,
-                        &format!("{}  ·  等待媒体播放 (SMTC)", date_str),
-                        &self.fmt_idle_sub,
-                        r2,
-                        &br,
-                    );
-                }
+                self.solid_brush.SetColor(&fg_primary);
+                let r1 = D2D_RECT_F {
+                    left: pill.x + 18.0,
+                    top: pill.y + 13.0,
+                    right: pill.x + pill.w - 48.0,
+                    bottom: pill.y + 34.0,
+                };
+                draw_text(dc, &time_str, &self.fmt_exp_title, r1, &self.solid_brush);
 
-                // Quick "设置" pill button on the right
+                self.solid_brush.SetColor(&fg_secondary);
+                let r2 = D2D_RECT_F {
+                    left: pill.x + 18.0,
+                    top: pill.y + 35.0,
+                    right: pill.x + pill.w - 48.0,
+                    bottom: pill.y + 53.0,
+                };
+                draw_text(
+                    dc,
+                    &format!("{} · 等待媒体播放", date_str),
+                    &self.fmt_idle_sub,
+                    r2,
+                    &self.solid_brush,
+                );
+
+                // Icon-only circular settings button on right
                 let sb = self.layout.btn_settings;
-                let bg_a = match (hover == HitTarget::BtnSettings, pressed == HitTarget::BtnSettings)
-                {
-                    (_, true) => 0.30,
-                    (true, false) => 0.22,
-                    _ => 0.13,
+                let bg_a = match (
+                    hover == HitTarget::BtnSettings,
+                    pressed == HitTarget::BtnSettings,
+                ) {
+                    (_, true) => 0.22,
+                    (true, false) => 0.14,
+                    _ => 0.07,
                 };
-                if let Ok(b) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, bg_a * alpha), None) {
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: sb.d2d(),
-                            radiusX: 16.0,
-                            radiusY: 16.0,
-                        },
-                        &b,
-                    );
-                }
-                if let Ok(tb) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.95 * alpha), None) {
-                    let tr = D2D_RECT_F {
-                        left: sb.x + 18.0,
-                        top: sb.y,
-                        right: sb.x + sb.w - 6.0,
-                        bottom: sb.y + sb.h,
-                    };
-                    draw_text(dc, "设置", &self.fmt_btn_label, tr, &tb);
-                }
-            }
-            let sb = self.layout.btn_settings;
-            self.svg.draw(
-                dc,
-                IconKind::Settings,
-                sb.x + 20.0,
-                sb.y + sb.h * 0.5,
-                14.5,
-                0xFFFFFF,
-                0.92 * alpha,
-            );
-            return;
-        }
-
-        // --- Active Media Expanded Card ---
-        let [ar, ag, ab] = self.accent_rgb;
-
-        // 1. Large 62x62 Album Cover with luminous ambient halo
-        let art_rect = Rect {
-            x: pill.x + 20.0,
-            y: pill.y + 18.0,
-            w: 62.0,
-            h: 62.0,
-        };
-        unsafe {
-            if let Ok(halo) = dc.CreateSolidColorBrush(&rgba(ar, ag, ab, 0.26 * alpha), None) {
-                let hrect = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: art_rect.x - 3.0,
-                        top: art_rect.y + 3.0,
-                        right: art_rect.x + art_rect.w + 3.0,
-                        bottom: art_rect.y + art_rect.h + 7.0,
-                    },
-                    radiusX: 17.0,
-                    radiusY: 17.0,
+                let btn_bg = if is_dark {
+                    rgba(1.0, 1.0, 1.0, bg_a * alpha)
+                } else {
+                    rgba(0.0, 0.0, 0.0, bg_a * alpha)
                 };
-                dc.FillRoundedRectangle(&hrect, &halo);
-            }
-        }
-        self.draw_album_art(dc, art_rect, 14.0, alpha, false);
-
-        // 2. Track Title + Artist + Source App Badge
-        let text_x = art_rect.x + art_rect.w + 15.0;
-        let text_right = pill.x + pill.w - 58.0;
-        unsafe {
-            if let Ok(tb) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.97 * alpha), None) {
-                draw_text(
-                    dc,
-                    &media.title,
-                    &self.fmt_exp_title,
-                    D2D_RECT_F {
-                        left: text_x,
-                        top: pill.y + 18.0,
-                        right: text_right,
-                        bottom: pill.y + 42.0,
-                    },
-                    &tb,
-                );
-            }
-            if let Ok(ab_br) = dc.CreateSolidColorBrush(&rgba(0.86, 0.90, 0.98, 0.72 * alpha), None)
-            {
-                draw_text(
-                    dc,
-                    &media.artist,
-                    &self.fmt_exp_artist,
-                    D2D_RECT_F {
-                        left: text_x,
-                        top: pill.y + 42.0,
-                        right: text_right,
-                        bottom: pill.y + 60.0,
-                    },
-                    &ab_br,
-                );
-            }
-
-            // Source App pill badge (e.g. "网易云音乐")
-            let badge_w = ((media.source_app.chars().count() as f32) * 10.5 + 24.0).clamp(58.0, 128.0);
-            let badge_r = Rect {
-                x: text_x,
-                y: pill.y + 64.0,
-                w: badge_w,
-                h: 18.0,
-            };
-            if let Ok(bg) = dc.CreateSolidColorBrush(&rgba(ar, ag, ab, 0.20 * alpha), None) {
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: badge_r.d2d(),
-                        radiusX: 9.0,
-                        radiusY: 9.0,
-                    },
-                    &bg,
-                );
-            }
-            if let Ok(bd) = dc.CreateSolidColorBrush(&rgba(ar, ag, ab, 0.45 * alpha), None) {
-                dc.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: badge_r.d2d(),
-                        radiusX: 9.0,
-                        radiusY: 9.0,
-                    },
-                    &bd,
-                    0.8,
-                    None,
-                );
-            }
-            if let Ok(bt) = dc.CreateSolidColorBrush(&rgba(0.95, 0.97, 1.0, 0.90 * alpha), None) {
-                draw_text(dc, &media.source_app, &self.fmt_badge, badge_r.d2d(), &bt);
-            }
-        }
-
-        // 3. Top-Right: Settings Gear Button & Mini Visualizer
-        let sb = self.layout.btn_settings;
-        unsafe {
-            let gear_bg = match (
-                hover == HitTarget::BtnSettings,
-                pressed == HitTarget::BtnSettings,
-            ) {
-                (_, true) => 0.24,
-                (true, false) => 0.16,
-                _ => 0.07,
-            };
-            if let Ok(b) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, gear_bg * alpha), None) {
+                self.solid_brush.SetColor(&btn_bg);
                 dc.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F {
@@ -935,17 +816,139 @@ impl IslandRenderer {
                         radiusX: 14.0,
                         radiusY: 14.0,
                     },
-                    &b,
+                    &self.solid_brush,
                 );
             }
+            let sb = self.layout.btn_settings;
+            self.svg.draw(
+                dc,
+                IconKind::Settings,
+                sb.x + sb.w * 0.5,
+                sb.y + sb.h * 0.5,
+                14.5,
+                icon_hex,
+                if hover == HitTarget::BtnSettings {
+                    0.98 * alpha
+                } else {
+                    0.76 * alpha
+                },
+            );
+            return;
+        }
+
+        // --- Active Media Expanded Card (iOS 2.3:1 proportion: 326 x 142) ---
+        let [ar, ag, ab] = self.accent_rgb;
+
+        // 1. 50x50 Album Cover with subtle halo
+        let art_rect = Rect {
+            x: pill.x + 16.0,
+            y: pill.y + 15.0,
+            w: 50.0,
+            h: 50.0,
+        };
+        unsafe {
+            self.solid_brush.SetColor(&rgba(ar, ag, ab, 0.20 * alpha));
+            let hrect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: art_rect.x - 2.0,
+                    top: art_rect.y + 2.0,
+                    right: art_rect.x + art_rect.w + 2.0,
+                    bottom: art_rect.y + art_rect.h + 4.0,
+                },
+                radiusX: 12.0,
+                radiusY: 12.0,
+            };
+            dc.FillRoundedRectangle(&hrect, &self.solid_brush);
+        }
+        self.draw_album_art(dc, art_rect, 10.0, alpha, false, is_dark);
+
+        // 2. Track Title + Artist + Compact Source App Badge
+        let text_x = art_rect.x + art_rect.w + 12.0;
+        let text_right = pill.x + pill.w - 44.0;
+        unsafe {
+            self.solid_brush.SetColor(&fg_primary);
+            draw_text(
+                dc,
+                &media.title,
+                &self.fmt_exp_title,
+                D2D_RECT_F {
+                    left: text_x,
+                    top: pill.y + 14.0,
+                    right: text_right,
+                    bottom: pill.y + 34.0,
+                },
+                &self.solid_brush,
+            );
+            self.solid_brush.SetColor(&fg_secondary);
+            draw_text(
+                dc,
+                &media.artist,
+                &self.fmt_exp_artist,
+                D2D_RECT_F {
+                    left: text_x,
+                    top: pill.y + 34.0,
+                    right: text_right,
+                    bottom: pill.y + 50.0,
+                },
+                &self.solid_brush,
+            );
+
+            let badge_w = ((media.source_app.chars().count() as f32) * 9.5 + 18.0).clamp(48.0, 108.0);
+            let badge_r = Rect {
+                x: text_x,
+                y: pill.y + 51.0,
+                w: badge_w,
+                h: 15.0,
+            };
+            self.solid_brush.SetColor(&rgba(ar, ag, ab, if is_dark { 0.20 * alpha } else { 0.16 * alpha }));
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: badge_r.d2d(),
+                    radiusX: 7.5,
+                    radiusY: 7.5,
+                },
+                &self.solid_brush,
+            );
+            self.solid_brush.SetColor(&fg_primary);
+            draw_text(dc, &media.source_app, &self.fmt_badge, badge_r.d2d(), &self.solid_brush);
+        }
+
+        // 3. Top-Right: Settings Gear Button & Mini Visualizer
+        let sb = self.layout.btn_settings;
+        unsafe {
+            let gear_bg = match (
+                hover == HitTarget::BtnSettings,
+                pressed == HitTarget::BtnSettings,
+            ) {
+                (_, true) => 0.22,
+                (true, false) => 0.14,
+                _ => 0.06,
+            };
+            let bg_c = if is_dark {
+                rgba(1.0, 1.0, 1.0, gear_bg * alpha)
+            } else {
+                rgba(0.0, 0.0, 0.0, gear_bg * alpha)
+            };
+            self.solid_brush.SetColor(&bg_c);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: sb.x + sb.w * 0.5,
+                        y: sb.y + sb.h * 0.5,
+                    },
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                },
+                &self.solid_brush,
+            );
         }
         self.svg.draw(
             dc,
             IconKind::Settings,
             sb.x + sb.w * 0.5,
             sb.y + sb.h * 0.5,
-            15.0,
-            0xE8F0FF,
+            13.5,
+            icon_hex,
             if hover == HitTarget::BtnSettings {
                 0.98 * alpha
             } else {
@@ -956,104 +959,82 @@ impl IslandRenderer {
         if cfg.show_visualizer {
             self.draw_visualizer(
                 dc,
-                pill.x + pill.w - 42.0,
-                pill.y + 64.0,
-                26.0,
-                18.0,
+                pill.x + pill.w - 34.0,
+                pill.y + 56.0,
+                20.0,
+                14.0,
                 media.is_playing,
                 spectrum_levels,
                 alpha,
+                is_dark,
             );
         }
 
         // 4. Interactive Timeline Progress Bar + Timestamps
         let pb = self.layout.progress_bar;
         let is_prog_hover = hover == HitTarget::ProgressBar || seek_preview.is_some();
-        let bar_h = if is_prog_hover { 6.5 } else { 4.5 };
+        let bar_h = if is_prog_hover { 5.5 } else { 3.8 };
         let bar_y = pb.y + (pb.h - bar_h) * 0.5;
         let ratio = seek_preview.unwrap_or_else(|| media.progress_ratio());
         let fill_w = (pb.w * ratio).clamp(0.0, pb.w);
 
         unsafe {
-            // Track background
-            if let Ok(bg) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.17 * alpha), None) {
+            let track_c = if is_dark {
+                rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.12 * alpha)
+            };
+            self.solid_brush.SetColor(&track_c);
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pb.x,
+                        top: bar_y,
+                        right: pb.x + pb.w,
+                        bottom: bar_y + bar_h,
+                    },
+                    radiusX: bar_h * 0.5,
+                    radiusY: bar_h * 0.5,
+                },
+                &self.solid_brush,
+            );
+
+            if fill_w > 1.0 {
+                let fill_c = if cfg.accent_from_cover {
+                    rgba(ar, ag, ab, 0.95 * alpha)
+                } else {
+                    fg_primary
+                };
+                self.solid_brush.SetColor(&fill_c);
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: pb.x,
                             top: bar_y,
-                            right: pb.x + pb.w,
+                            right: pb.x + fill_w,
                             bottom: bar_y + bar_h,
                         },
                         radiusX: bar_h * 0.5,
                         radiusY: bar_h * 0.5,
                     },
-                    &bg,
+                    &self.solid_brush,
                 );
             }
 
-            // Filled progress gradient
-            if fill_w > 1.0 {
-                let stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: rgba(ar, ag, ab, 0.95 * alpha),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: rgba(
-                            (ar + 0.35).min(1.0),
-                            (ag + 0.35).min(1.0),
-                            (ab + 0.35).min(1.0),
-                            0.98 * alpha,
-                        ),
-                    },
-                ];
-                if let Ok(fg) = make_linear_brush(dc, pb.x, bar_y, pb.x + fill_w, bar_y, &stops) {
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: pb.x,
-                                top: bar_y,
-                                right: pb.x + fill_w,
-                                bottom: bar_y + bar_h,
-                            },
-                            radiusX: bar_h * 0.5,
-                            radiusY: bar_h * 0.5,
-                        },
-                        &fg,
-                    );
-                }
-            }
-
-            // Luminous scrubber thumb on hover / drag
             if is_prog_hover && media.duration_secs > 0.5 {
                 let kx = pb.x + fill_w;
                 let ky = bar_y + bar_h * 0.5;
-                if let Ok(halo) = dc.CreateSolidColorBrush(&rgba(ar, ag, ab, 0.42 * alpha), None) {
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: kx, y: ky },
-                            radiusX: 8.5,
-                            radiusY: 8.5,
-                        },
-                        &halo,
-                    );
-                }
-                if let Ok(knob) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.98 * alpha), None)
-                {
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: kx, y: ky },
-                            radiusX: 5.2,
-                            radiusY: 5.2,
-                        },
-                        &knob,
-                    );
-                }
+                self.solid_brush.SetColor(&fg_primary);
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: kx, y: ky },
+                        radiusX: 4.8,
+                        radiusY: 4.8,
+                    },
+                    &self.solid_brush,
+                );
             }
 
-            // Elapsed & Total Time
             let cur_secs = if let Some(sr) = seek_preview {
                 (sr as f64) * media.duration_secs
             } else {
@@ -1065,32 +1046,31 @@ impl IslandRenderer {
             } else {
                 "--:--".to_string()
             };
-            if let Ok(tb) = dc.CreateSolidColorBrush(&rgba(0.86, 0.90, 0.98, 0.62 * alpha), None) {
-                draw_text(
-                    dc,
-                    &left_s,
-                    &self.fmt_time_left,
-                    D2D_RECT_F {
-                        left: pb.x,
-                        top: pb.y + 8.0,
-                        right: pb.x + 64.0,
-                        bottom: pb.y + 24.0,
-                    },
-                    &tb,
-                );
-                draw_text(
-                    dc,
-                    &right_s,
-                    &self.fmt_time_right,
-                    D2D_RECT_F {
-                        left: pb.x + pb.w - 64.0,
-                        top: pb.y + 8.0,
-                        right: pb.x + pb.w,
-                        bottom: pb.y + 24.0,
-                    },
-                    &tb,
-                );
-            }
+            self.solid_brush.SetColor(&fg_secondary);
+            draw_text(
+                dc,
+                &left_s,
+                &self.fmt_time_left,
+                D2D_RECT_F {
+                    left: pb.x,
+                    top: pb.y + 6.0,
+                    right: pb.x + 56.0,
+                    bottom: pb.y + 20.0,
+                },
+                &self.solid_brush,
+            );
+            draw_text(
+                dc,
+                &right_s,
+                &self.fmt_time_right,
+                D2D_RECT_F {
+                    left: pb.x + pb.w - 56.0,
+                    top: pb.y + 6.0,
+                    right: pb.x + pb.w,
+                    bottom: pb.y + 20.0,
+                },
+                &self.solid_brush,
+            );
         }
 
         // 5. Transport Buttons: Previous | Play/Pause | Next
@@ -1098,11 +1078,12 @@ impl IslandRenderer {
             dc,
             self.layout.btn_prev,
             IconKind::SkipPrev,
-            20.0,
+            17.0,
             false,
             hover == HitTarget::BtnPrev,
             pressed == HitTarget::BtnPrev,
             alpha,
+            is_dark,
         );
         self.draw_transport_button(
             dc,
@@ -1112,21 +1093,23 @@ impl IslandRenderer {
             } else {
                 IconKind::Play
             },
-            22.0,
+            18.5,
             true,
             hover == HitTarget::BtnPlayPause,
             pressed == HitTarget::BtnPlayPause,
             alpha,
+            is_dark,
         );
         self.draw_transport_button(
             dc,
             self.layout.btn_next,
             IconKind::SkipNext,
-            20.0,
+            17.0,
             false,
             hover == HitTarget::BtnNext,
             pressed == HitTarget::BtnNext,
             alpha,
+            is_dark,
         );
     }
 
@@ -1141,6 +1124,7 @@ impl IslandRenderer {
         hovered: bool,
         pressed: bool,
         alpha: f32,
+        is_dark: bool,
     ) {
         let cx = rect.x + rect.w * 0.5;
         let cy = rect.y + rect.h * 0.5;
@@ -1152,65 +1136,62 @@ impl IslandRenderer {
             1.0
         };
         let rad = rect.w * 0.5 * scale;
-        let [ar, ag, ab] = self.accent_rgb;
 
         unsafe {
             if primary {
-                // Soft accent halo behind primary Play/Pause glass circle
-                if let Ok(halo) = dc.CreateSolidColorBrush(
-                    &rgba(ar, ag, ab, if hovered { 0.34 * alpha } else { 0.22 * alpha }),
-                    None,
-                ) {
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: rad + 3.0,
-                            radiusY: rad + 3.0,
-                        },
-                        &halo,
-                    );
-                }
                 let bg_a = if pressed {
-                    0.92
+                    0.88
                 } else if hovered {
                     1.0
                 } else {
                     0.94
                 };
-                if let Ok(fill) = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, bg_a * alpha), None)
-                {
+                let fill_c = if is_dark {
+                    rgba(0.96, 0.96, 0.97, bg_a * alpha)
+                } else {
+                    rgba(0.095, 0.095, 0.105, bg_a * alpha)
+                };
+                self.solid_brush.SetColor(&fill_c);
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: rad,
+                        radiusY: rad,
+                    },
+                    &self.solid_brush,
+                );
+                self.svg.draw(
+                    dc,
+                    icon,
+                    cx,
+                    cy,
+                    icon_size * scale,
+                    if is_dark { 0x141417 } else { 0xFFFFFF },
+                    0.96 * alpha,
+                );
+            } else {
+                let bg_a = if pressed {
+                    0.20
+                } else if hovered {
+                    0.12
+                } else {
+                    0.0
+                };
+                if bg_a > 0.01 {
+                    let fill_c = if is_dark {
+                        rgba(1.0, 1.0, 1.0, bg_a * alpha)
+                    } else {
+                        rgba(0.0, 0.0, 0.0, bg_a * alpha)
+                    };
+                    self.solid_brush.SetColor(&fill_c);
                     dc.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: D2D_POINT_2F { x: cx, y: cy },
                             radiusX: rad,
                             radiusY: rad,
                         },
-                        &fill,
+                        &self.solid_brush,
                     );
-                }
-                self.svg
-                    .draw(dc, icon, cx, cy, icon_size * scale, 0x0B101E, 0.96 * alpha);
-            } else {
-                let bg_a = if pressed {
-                    0.24
-                } else if hovered {
-                    0.15
-                } else {
-                    0.0
-                };
-                if bg_a > 0.01 {
-                    if let Ok(fill) =
-                        dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, bg_a * alpha), None)
-                    {
-                        dc.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: D2D_POINT_2F { x: cx, y: cy },
-                                radiusX: rad,
-                                radiusY: rad,
-                            },
-                            &fill,
-                        );
-                    }
                 }
                 self.svg.draw(
                     dc,
@@ -1218,13 +1199,14 @@ impl IslandRenderer {
                     cx,
                     cy,
                     icon_size * scale,
-                    0xFFFFFF,
-                    if hovered { 1.0 * alpha } else { 0.88 * alpha },
+                    if is_dark { 0xF4F4F5 } else { 0x18181B },
+                    if hovered { 1.0 * alpha } else { 0.86 * alpha },
                 );
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_album_art(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -1232,6 +1214,7 @@ impl IslandRenderer {
         radius: f32,
         alpha: f32,
         dimmed: bool,
+        is_dark: bool,
     ) {
         let [ar, ag, ab] = self.accent_rgb;
         unsafe {
@@ -1308,9 +1291,13 @@ impl IslandRenderer {
                 );
             }
 
-            // Subtle glass inner border around album art
-            self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.26 * alpha));
-            dc.DrawRoundedRectangle(&rr, &self.solid_brush, 0.9, None);
+            // Subtle border around album art
+            self.solid_brush.SetColor(&if is_dark {
+                rgba(1.0, 1.0, 1.0, 0.22 * alpha)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.14 * alpha)
+            });
+            dc.DrawRoundedRectangle(&rr, &self.solid_brush, 0.8, None);
         }
     }
 
@@ -1326,29 +1313,36 @@ impl IslandRenderer {
         is_playing: bool,
         levels: [f32; 4],
         alpha: f32,
+        is_dark: bool,
     ) {
         let [ar, ag, ab] = self.accent_rgb;
         let bar_count = 4;
-        let bar_w = 3.2;
+        let bar_w = 2.4;
         let gap = (width - bar_w * (bar_count as f32)) / ((bar_count - 1) as f32);
 
         unsafe {
             for (i, &lvl) in levels.iter().enumerate() {
                 let h = if is_playing {
-                    (3.2 + lvl.clamp(0.0, 1.0) * (max_h - 3.2)).clamp(3.2, max_h)
+                    (2.6 + lvl.clamp(0.0, 1.0) * (max_h - 2.6)).clamp(2.6, max_h)
                 } else {
-                    3.2
+                    2.6
                 };
                 let bx = x + (i as f32) * (bar_w + gap);
                 let mix = (i as f32) / 3.0;
-                let r = lerp(ar, (ar + 0.25).min(1.0), mix);
-                let g = lerp(ag, (ag + 0.10).min(1.0), mix);
-                let b = lerp(ab, 1.0, mix * 0.5);
+                let (r, g, b) = if is_dark {
+                    (
+                        lerp(ar, (ar + 0.25).min(1.0), mix),
+                        lerp(ag, (ag + 0.10).min(1.0), mix),
+                        lerp(ab, 1.0, mix * 0.5),
+                    )
+                } else {
+                    (ar * 0.78, ag * 0.78, ab * 0.78)
+                };
                 self.solid_brush.SetColor(&rgba(
                     r,
                     g,
                     b,
-                    if is_playing { 0.96 * alpha } else { 0.48 * alpha },
+                    if is_playing { 0.96 * alpha } else { 0.45 * alpha },
                 ));
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {

@@ -16,10 +16,10 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadCursorW,
-    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, IdleContent};
@@ -44,6 +44,8 @@ pub enum IslandEvent {
 pub struct IslandWindow {
     pub hwnd: HWND,
     dpi: f32,
+    cursor_arrow: HCURSOR,
+    cursor_hand: HCURSOR,
     swap_chain: IDXGISwapChain1,
     dc: ID2D1DeviceContext5,
     target_bitmap: ID2D1Bitmap1,
@@ -96,11 +98,13 @@ impl IslandWindow {
         unsafe {
             let hinst = GetModuleHandleW(None)?;
             let class_name = w!("Wacisland_MainPill_Class");
+            let cursor_arrow = LoadCursorW(None, IDC_ARROW)?;
+            let cursor_hand = LoadCursorW(None, IDC_HAND)?;
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(wndproc),
                 hInstance: hinst.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hCursor: cursor_arrow,
                 lpszClassName: class_name,
                 ..Default::default()
             };
@@ -179,6 +183,8 @@ impl IslandWindow {
             Ok(Self {
                 hwnd,
                 dpi,
+                cursor_arrow,
+                cursor_hand,
                 swap_chain,
                 dc,
                 target_bitmap,
@@ -447,6 +453,28 @@ impl IslandWindow {
         }
     }
 
+    /// Shows pointer finger (`IDC_HAND`) when the island can be clicked to expand or hovering interactive controls.
+    pub fn apply_cursor(&self, cfg: &AppConfig) {
+        let pointer = match self.hover_target {
+            HitTarget::BtnPrev
+            | HitTarget::BtnPlayPause
+            | HitTarget::BtnNext
+            | HitTarget::BtnSettings
+            | HitTarget::ProgressBar => true,
+            HitTarget::PillBody => {
+                (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click) || self.expanded
+            }
+            HitTarget::None => false,
+        };
+        unsafe {
+            SetCursor(if pointer {
+                self.cursor_hand
+            } else {
+                self.cursor_arrow
+            });
+        }
+    }
+
     pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) {
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
@@ -617,20 +645,22 @@ impl IslandWindow {
         // Sync album art bitmap to GPU if updated
         self.renderer.sync_album_art(gpu, &self.dc, media);
 
-        // Compute spring target dimensions
+        // Compute spring target dimensions (Apple iOS Dynamic Island proportions scaled for desktop)
         let (target_w, target_h, target_r, target_morph) = if self.expanded {
             if media.has_session {
-                (cfg.expanded_width, 174.0, 34.0, 1.0)
+                // iOS Expanded Media Player ratio: 371:160 (~2.32:1) -> 326 x 142 (~2.30:1)
+                (cfg.expanded_width, 142.0, 28.0, 1.0)
             } else {
-                (332.0, 86.0, 26.0, 1.0)
+                (264.0, 66.0, 22.0, 1.0)
             }
         } else if media.has_session {
+            // iOS Compact Media Pill: refined 28dp height (14dp radius)
             let w = if cfg.show_compact_title {
                 cfg.compact_width
             } else {
-                118.0
+                104.0
             };
-            (w, 38.0, 19.0, 0.0)
+            (w, 28.0, 14.0, 0.0)
         } else {
             let (iw, ih, ir) = idle_pill_dimensions(cfg);
             (iw, ih, ir, 0.0)

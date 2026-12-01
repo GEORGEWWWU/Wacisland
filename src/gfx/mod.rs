@@ -488,6 +488,29 @@ pub fn windows_version() -> WindowsVersion {
     })
 }
 
+/// Queries Windows HKCU `AppsUseLightTheme` to detect live system Dark/Light mode (Win10 & Win11).
+pub fn system_uses_dark_theme() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    unsafe {
+        let mut val: u32 = 0;
+        let mut cb: u32 = size_of::<u32>() as u32;
+        let err = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut _ as *mut _),
+            Some(&mut cb),
+        );
+        if err.is_ok() {
+            return val == 0;
+        }
+    }
+    true
+}
+
 /// Returns (working_set_mb, private_mb) for live performance telemetry in Settings.
 pub fn get_process_memory_mb() -> (f32, f32) {
     unsafe {

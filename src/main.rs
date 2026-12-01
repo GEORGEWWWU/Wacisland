@@ -14,13 +14,15 @@ use std::cell::RefCell;
 
 use windows::core::w;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    CreateMutexW, GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -28,12 +30,13 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowThreadProcessId,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterWindowMessageW,
-    SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION, MSG, MWMO_INPUTAVAILABLE,
-    PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
+    ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
+    GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
+    RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION, MSG,
+    MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+    SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::audio::AudioSpectrum;
@@ -74,11 +77,21 @@ fn main() {
 
     let activate_msg = unsafe { RegisterWindowMessageW(w!("Wacisland_Activate_Settings_v1")) };
 
-    // Single-instance guard with direct HWND targeting & hung-zombie auto-recovery
+    // Bulletproof single-instance guard (handles both ERROR_ALREADY_EXISTS & ERROR_ACCESS_DENIED across elevation)
     let _mutex = unsafe {
-        let mut m = CreateMutexW(None, false, w!("Global\\Wacisland_SingleInstance_v1"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            logger::info("BOOT", "Secondary instance detected; locating existing Wacisland window");
+        let mut m = CreateMutexW(None, false, w!("Local\\Wacisland_SingleInstance_v1"));
+        let last_err = GetLastError();
+        let already_running =
+            m.is_err() || last_err == ERROR_ALREADY_EXISTS || last_err == ERROR_ACCESS_DENIED;
+        if already_running {
+            logger::info(
+                "BOOT",
+                &format!(
+                    "Secondary instance detected (err={:?}); activating existing Wacisland",
+                    last_err
+                ),
+            );
+            let mut took_over = false;
             if let Ok(existing_hwnd) = FindWindowW(w!("Wacisland_MainPill_Class"), None) {
                 let mut _res: usize = 0;
                 let ok = SendMessageTimeoutW(
@@ -95,42 +108,36 @@ fn main() {
                     CoUninitialize();
                     return;
                 }
-                // Existing instance is hung/unresponsive -> terminate zombie and take over!
+                // Only take over if we can genuinely terminate the hung zombie process
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(existing_hwnd, Some(&mut pid));
-                logger::warn(
-                    "BOOT",
-                    &format!("Existing instance (PID={}) is unresponsive; terminating zombie to recover", pid),
-                );
                 if pid != 0 {
-                    if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                        let _ = TerminateProcess(proc_h, 1);
+                    if let Ok(proc_h) = OpenProcess(
+                        PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                        false,
+                        pid,
+                    ) {
+                        if TerminateProcess(proc_h, 1).is_ok() {
+                            let _ = WaitForSingleObject(proc_h, 1500);
+                            took_over = true;
+                            logger::warn(
+                                "BOOT",
+                                &format!("Terminated unresponsive zombie PID={}; taking over", pid),
+                            );
+                        }
                         let _ = CloseHandle(proc_h);
-                        std::thread::sleep(std::time::Duration::from_millis(350));
                     }
                 }
-                if let Ok(h) = m {
-                    let _ = CloseHandle(h);
-                }
-                m = CreateMutexW(None, false, w!("Global\\Wacisland_SingleInstance_v1"));
-            } else {
-                logger::warn("BOOT", "Mutex exists but main window not found; retrying briefly");
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                if let Ok(existing_hwnd) = FindWindowW(w!("Wacisland_MainPill_Class"), None) {
-                    let mut _res: usize = 0;
-                    let _ = SendMessageTimeoutW(
-                        existing_hwnd,
-                        activate_msg,
-                        WPARAM(0),
-                        LPARAM(0),
-                        SMTO_ABORTIFHUNG | SMTO_NORMAL,
-                        2000,
-                        Some(&mut _res),
-                    );
-                    CoUninitialize();
-                    return;
-                }
             }
+            if !took_over {
+                logger::info("BOOT", "Exiting secondary instance to guarantee single process");
+                CoUninitialize();
+                return;
+            }
+            if let Ok(h) = m {
+                let _ = CloseHandle(h);
+            }
+            m = CreateMutexW(None, false, w!("Local\\Wacisland_SingleInstance_v1"));
         }
         m.ok()
     };
@@ -169,6 +176,10 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
     let smtc = SmtcController::start();
     let audio = AudioSpectrum::start();
     let island = IslandWindow::create(&gpu, &comp_host, &cfg, island_wndproc)?;
+    unsafe {
+        // Allow non-elevated secondary instances to wake an elevated primary instance across UIPI
+        let _ = ChangeWindowMessageFilterEx(island.hwnd, activate_msg, MSGFLT_ALLOW, None);
+    }
     smtc.set_notify_hwnd(island.hwnd);
     let tray = TrayIcon::new(island.hwnd);
 
@@ -464,6 +475,23 @@ unsafe extern "system" fn island_wndproc(
             }
             WM_MOUSEMOVE => {
                 app.island.on_mouse_move(loword_i32(lparam), hiword_i32(lparam));
+                app.island.apply_cursor(&app.cfg);
+                handled = true;
+            }
+            WM_SETCURSOR => {
+                app.island.apply_cursor(&app.cfg);
+                handled = true;
+            }
+            WM_SETTINGCHANGE => {
+                // Real-time Windows Dark/Light system theme sync for both Island & Settings
+                app.island.mark_dirty();
+                let snap = app.smtc.snapshot();
+                let levels = app.audio.levels();
+                app.island
+                    .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                if let Some(ref mut sw) = app.settings {
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                }
                 handled = true;
             }
             WM_LBUTTONDOWN => {
@@ -607,6 +635,7 @@ unsafe extern "system" fn settings_wndproc(
             WM_MOUSEMOVE => {
                 let (act, needs_redraw) =
                     sw.on_mouse_move(loword_i32(lparam), hiword_i32(lparam), &mut app.cfg);
+                sw.apply_cursor();
                 if needs_redraw {
                     let snap = app.smtc.snapshot();
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
@@ -618,6 +647,10 @@ unsafe extern "system" fn settings_wndproc(
                             .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
                     }
                 }
+                handled = true;
+            }
+            WM_SETCURSOR => {
+                sw.apply_cursor();
                 handled = true;
             }
             WM_LBUTTONDOWN => {

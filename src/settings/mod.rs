@@ -24,12 +24,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetSystemMetrics, IsIconic, LoadCursorW, LoadIconW,
-    RegisterClassExW, SetForegroundWindow, SetTimer, ShowWindow, IDC_ARROW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_POPUP, WS_VISIBLE,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, HCURSOR, IDC_ARROW,
+    IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WNDCLASSEXW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_VISIBLE,
 };
 
-use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent};
+use crate::config::{
+    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, ThemeMode,
+};
 use crate::gfx::backdrop::{
     set_win10_swca_acrylic, CompositionHost, WindowSwapChainComposition,
 };
@@ -40,7 +42,7 @@ use crate::logger;
 use crate::physics::clamp01;
 use crate::settings::components::{
     draw_action_button, draw_card, draw_dropdown, draw_dropdown_popup, draw_material_card,
-    draw_segmented, draw_setting_row_header, draw_slider, draw_text_s, draw_toggle, fill_rr,
+    draw_reset_icon_btn, draw_setting_row_header, draw_slider, draw_text_s, draw_toggle, fill_rr,
     stroke_rr, Theme,
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
@@ -59,6 +61,7 @@ pub enum SettingsTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropdownKind {
+    ThemeMode,
     ExpandTrigger,
     CollapseTrigger,
     IdleContent,
@@ -68,6 +71,7 @@ pub enum DropdownKind {
 impl DropdownKind {
     fn options(self) -> &'static [&'static str] {
         match self {
+            Self::ThemeMode => &["自动跟随系统", "深色", "浅色"],
             Self::ExpandTrigger => &["悬停展开", "点击展开"],
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
             Self::IdleContent => &["日期与时间", "纯空白胶囊"],
@@ -77,6 +81,11 @@ impl DropdownKind {
 
     fn selected_index(self, cfg: &AppConfig) -> usize {
         match self {
+            Self::ThemeMode => match cfg.theme_mode {
+                ThemeMode::Auto => 0,
+                ThemeMode::Dark => 1,
+                ThemeMode::Light => 2,
+            },
             Self::ExpandTrigger => {
                 if cfg.expand_trigger == ExpandTrigger::Hover { 0 } else { 1 }
             }
@@ -94,6 +103,17 @@ impl DropdownKind {
 
     fn apply_index(self, idx: usize, cfg: &mut AppConfig) -> bool {
         match self {
+            Self::ThemeMode => {
+                let v = match idx {
+                    1 => ThemeMode::Dark,
+                    2 => ThemeMode::Light,
+                    _ => ThemeMode::Auto,
+                };
+                if cfg.theme_mode != v {
+                    cfg.theme_mode = v;
+                    return true;
+                }
+            }
             Self::ExpandTrigger => {
                 let v = if idx == 0 { ExpandTrigger::Hover } else { ExpandTrigger::Click };
                 if cfg.expand_trigger != v {
@@ -128,6 +148,85 @@ impl DropdownKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetField {
+    PerformanceMode,
+    BlurStrength,
+    GlassOpacity,
+    TransitionBlur,
+    CoverAccent,
+    ThemeMode,
+    CompactTitle,
+    Visualizer,
+    ShowIdle,
+    IdleContent,
+    TimeFormat,
+    ExpandTrigger,
+    CollapseTrigger,
+    ExpandDelay,
+    CollapseDelay,
+    TopOffset,
+    CompactWidth,
+    ExpandedWidth,
+    SpringStiffness,
+}
+
+impl ResetField {
+    fn is_modified(self, cfg: &AppConfig) -> bool {
+        let def = AppConfig::default();
+        match self {
+            Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
+            Self::BlurStrength => (cfg.blur_strength - def.blur_strength).abs() > 0.1,
+            Self::GlassOpacity => (cfg.glass_opacity - def.glass_opacity).abs() > 0.005,
+            Self::TransitionBlur => cfg.transition_blur != def.transition_blur,
+            Self::CoverAccent => cfg.accent_from_cover != def.accent_from_cover,
+            Self::ThemeMode => cfg.theme_mode != def.theme_mode,
+            Self::CompactTitle => cfg.show_compact_title != def.show_compact_title,
+            Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
+            Self::ShowIdle => cfg.show_when_idle != def.show_when_idle,
+            Self::IdleContent => cfg.idle_content != def.idle_content,
+            Self::TimeFormat => cfg.use_24h_time != def.use_24h_time,
+            Self::ExpandTrigger => cfg.expand_trigger != def.expand_trigger,
+            Self::CollapseTrigger => cfg.collapse_trigger != def.collapse_trigger,
+            Self::ExpandDelay => cfg.expand_delay_ms != def.expand_delay_ms,
+            Self::CollapseDelay => cfg.collapse_delay_ms != def.collapse_delay_ms,
+            Self::TopOffset => (cfg.top_offset - def.top_offset).abs() > 0.1,
+            Self::CompactWidth => (cfg.compact_width - def.compact_width).abs() > 0.1,
+            Self::ExpandedWidth => (cfg.expanded_width - def.expanded_width).abs() > 0.1,
+            Self::SpringStiffness => (cfg.spring_stiffness - def.spring_stiffness).abs() > 0.1,
+        }
+    }
+
+    fn reset(self, cfg: &mut AppConfig) -> bool {
+        if !self.is_modified(cfg) {
+            return false;
+        }
+        let def = AppConfig::default();
+        match self {
+            Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
+            Self::BlurStrength => cfg.blur_strength = def.blur_strength,
+            Self::GlassOpacity => cfg.glass_opacity = def.glass_opacity,
+            Self::TransitionBlur => cfg.transition_blur = def.transition_blur,
+            Self::CoverAccent => cfg.accent_from_cover = def.accent_from_cover,
+            Self::ThemeMode => cfg.theme_mode = def.theme_mode,
+            Self::CompactTitle => cfg.show_compact_title = def.show_compact_title,
+            Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
+            Self::ShowIdle => cfg.show_when_idle = def.show_when_idle,
+            Self::IdleContent => cfg.idle_content = def.idle_content,
+            Self::TimeFormat => cfg.use_24h_time = def.use_24h_time,
+            Self::ExpandTrigger => cfg.expand_trigger = def.expand_trigger,
+            Self::CollapseTrigger => cfg.collapse_trigger = def.collapse_trigger,
+            Self::ExpandDelay => cfg.expand_delay_ms = def.expand_delay_ms,
+            Self::CollapseDelay => cfg.collapse_delay_ms = def.collapse_delay_ms,
+            Self::TopOffset => cfg.top_offset = def.top_offset,
+            Self::CompactWidth => cfg.compact_width = def.compact_width,
+            Self::ExpandedWidth => cfg.expanded_width = def.expanded_width,
+            Self::SpringStiffness => cfg.spring_stiffness = def.spring_stiffness,
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlId {
     TitleBar,
     BtnMinimize,
@@ -139,7 +238,6 @@ pub enum ControlId {
     SliderOpacity,
     ToggleTransitionBlur,
     ToggleCoverAccent,
-    SegmentedTheme(usize),
     ToggleCompactTitle,
     ToggleVisualizer,
     ToggleShowIdle,
@@ -147,6 +245,7 @@ pub enum ControlId {
     BtnTestNext,
     Dropdown(DropdownKind),
     DropdownOption(DropdownKind, usize),
+    ResetParam(ResetField),
     SliderExpandDelay,
     SliderCollapseDelay,
     SliderTopOffset,
@@ -178,6 +277,8 @@ pub enum SettingsAction {
 pub struct SettingsWindow {
     pub hwnd: HWND,
     dpi: f32,
+    cursor_arrow: HCURSOR,
+    cursor_hand: HCURSOR,
     swap_chain: IDXGISwapChain1,
     dc: ID2D1DeviceContext5,
     target_bitmap: ID2D1Bitmap1,
@@ -213,13 +314,15 @@ impl SettingsWindow {
             let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
             let class_name = w!("Wacisland_Settings_Class");
             let hicon = LoadIconW(hinst, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
+            let cursor_arrow = LoadCursorW(None, IDC_ARROW)?;
+            let cursor_hand = LoadCursorW(None, IDC_HAND)?;
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(wndproc),
                 hInstance: hinst.into(),
                 hIcon: hicon,
                 hIconSm: hicon,
-                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hCursor: cursor_arrow,
                 lpszClassName: class_name,
                 ..Default::default()
             };
@@ -271,7 +374,8 @@ impl SettingsWindow {
                 h_px as f32,
                 dpi,
             )?;
-            apply_window_glass_frame(hwnd, cfg.dark_settings_theme, comp.has_host_backdrop);
+            let is_dark = cfg.is_dark_effective();
+            apply_window_glass_frame(hwnd, is_dark, comp.has_host_backdrop);
 
             let font = "Microsoft YaHei UI";
             let display_font = windows_version().ui_display_font();
@@ -357,6 +461,8 @@ impl SettingsWindow {
             Ok(Self {
                 hwnd,
                 dpi,
+                cursor_arrow,
+                cursor_hand,
                 swap_chain,
                 dc,
                 target_bitmap,
@@ -372,11 +478,11 @@ impl SettingsWindow {
                 fmt_stat_val,
                 fmt_btn,
                 active_tab: SettingsTab::Appearance,
-                zones: Vec::with_capacity(40),
+                zones: Vec::with_capacity(64),
                 hovered: None,
                 dragging_slider: None,
                 open_dropdown: None,
-                last_dark_applied: cfg.dark_settings_theme,
+                last_dark_applied: is_dark,
             })
         }
     }
@@ -389,6 +495,47 @@ impl SettingsWindow {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
             }
             let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn apply_cursor(&self) {
+        let pointer = matches!(
+            self.hovered,
+            Some(
+                ControlId::Nav(_)
+                    | ControlId::MaterialCard(_)
+                    | ControlId::TogglePerformanceMode
+                    | ControlId::ToggleTransitionBlur
+                    | ControlId::ToggleCoverAccent
+                    | ControlId::ToggleCompactTitle
+                    | ControlId::ToggleVisualizer
+                    | ControlId::ToggleShowIdle
+                    | ControlId::BtnTestPlayPause
+                    | ControlId::BtnTestNext
+                    | ControlId::Dropdown(_)
+                    | ControlId::DropdownOption(_, _)
+                    | ControlId::ResetParam(_)
+                    | ControlId::SliderBlur
+                    | ControlId::SliderOpacity
+                    | ControlId::SliderExpandDelay
+                    | ControlId::SliderCollapseDelay
+                    | ControlId::SliderTopOffset
+                    | ControlId::SliderCompactWidth
+                    | ControlId::SliderExpandedWidth
+                    | ControlId::SliderStiffness
+                    | ControlId::BtnOpenConfigDir
+                    | ControlId::BtnOpenLogFile
+                    | ControlId::BtnResetDefaults
+                    | ControlId::BtnMinimize
+                    | ControlId::BtnClose
+            )
+        );
+        unsafe {
+            SetCursor(if pointer {
+                self.cursor_hand
+            } else {
+                self.cursor_arrow
+            });
         }
     }
 
@@ -533,13 +680,10 @@ impl SettingsWindow {
                 cfg.save();
                 SettingsAction::ConfigChanged
             }
-            ControlId::SegmentedTheme(idx) => {
-                let dark = idx == 0;
-                if cfg.dark_settings_theme != dark {
-                    cfg.dark_settings_theme = dark;
+            ControlId::ResetParam(field) => {
+                if field.reset(cfg) {
                     cfg.save();
-                    apply_window_glass_frame(self.hwnd, dark, self._comp.has_host_backdrop);
-                    self.last_dark_applied = dark;
+                    logger::info("SETTINGS", &format!("Reset parameter {:?}", field));
                     return SettingsAction::ConfigChanged;
                 }
                 SettingsAction::None
@@ -580,11 +724,9 @@ impl SettingsWindow {
                 SettingsAction::None
             }
             ControlId::BtnResetDefaults => {
-                let dark_keep = cfg.dark_settings_theme;
                 *cfg = AppConfig::default();
-                cfg.dark_settings_theme = dark_keep;
                 cfg.save();
-                logger::info("SETTINGS", "Reset settings to defaults");
+                logger::info("SETTINGS", "Reset all settings to defaults");
                 SettingsAction::ConfigChanged
             }
         }
@@ -606,16 +748,13 @@ impl SettingsWindow {
         media: &MediaSnapshot,
         current_fps: f32,
     ) {
-        if cfg.dark_settings_theme != self.last_dark_applied {
-            apply_window_glass_frame(
-                self.hwnd,
-                cfg.dark_settings_theme,
-                self._comp.has_host_backdrop,
-            );
-            self.last_dark_applied = cfg.dark_settings_theme;
+        let is_dark = cfg.is_dark_effective();
+        if is_dark != self.last_dark_applied {
+            apply_window_glass_frame(self.hwnd, is_dark, self._comp.has_host_backdrop);
+            self.last_dark_applied = is_dark;
         }
 
-        let theme = Theme::from_dark(cfg.dark_settings_theme);
+        let theme = Theme::from_dark(is_dark);
         self.zones.clear();
 
         let (ws_mb, priv_mb) = get_process_memory_mb();
@@ -1032,11 +1171,12 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r0, IconKind::Cpu,
             "性能模式（节能降帧）",
             "关闭时跟随显示器原生刷新率；开启后节能降帧并跳过离屏模糊",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-        let t0 = Rect { x: r0.x + r0.w - 50.0, y: r0.y + 14.0, w: 38.0, h: 20.0 };
+        let t0 = Rect { x: r0.x + r0.w - 78.0, y: r0.y + 14.0, w: 38.0, h: 20.0 };
         self.zones.push(HitZone { id: ControlId::TogglePerformanceMode, rect: t0 });
         draw_toggle(&self.dc, t0, cfg.performance_mode, self.hovered == Some(ControlId::TogglePerformanceMode), theme);
+        self.push_reset_btn(r0, ResetField::PerformanceMode, cfg, theme);
 
         self.draw_divider(card.x + 12.0, card.y + row_h, card.w - 24.0, theme);
 
@@ -1046,9 +1186,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r1, IconKind::Layers,
             "亚克力模糊强度",
             "调节桌面实时高斯模糊半径（仅亚克力材质生效）",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let s1 = Rect { x: r1.x + r1.w - 198.0, y: r1.y + 12.0, w: 128.0, h: 24.0 };
+        let s1 = Rect { x: r1.x + r1.w - 226.0, y: r1.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderBlur, rect: s1 });
         draw_slider(
             &self.dc, s1, (cfg.blur_strength - 4.0) / 32.0,
@@ -1057,6 +1197,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderBlur),
             theme, &self.fmt_badge,
         );
+        self.push_reset_btn(r1, ResetField::BlurStrength, cfg, theme);
 
         self.draw_divider(card.x + 12.0, card.y + row_h * 2.0, card.w - 24.0, theme);
 
@@ -1066,9 +1207,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r2, IconKind::Eye,
             "亚克力着墨浓度",
             "平衡背景通透度与前景文字的清晰对比度",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let s2 = Rect { x: r2.x + r2.w - 198.0, y: r2.y + 12.0, w: 128.0, h: 24.0 };
+        let s2 = Rect { x: r2.x + r2.w - 226.0, y: r2.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderOpacity, rect: s2 });
         draw_slider(
             &self.dc, s2, (cfg.glass_opacity - 0.35) / 0.61,
@@ -1077,6 +1218,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderOpacity),
             theme, &self.fmt_badge,
         );
+        self.push_reset_btn(r2, ResetField::GlassOpacity, cfg, theme);
 
         self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
 
@@ -1086,11 +1228,12 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r3, IconKind::Sparkles,
             "展开与切歌模糊过渡",
             "形态切换时启用 GPU 高斯模糊淡入淡出效果",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-        let t3 = Rect { x: r3.x + r3.w - 50.0, y: r3.y + 14.0, w: 38.0, h: 20.0 };
+        let t3 = Rect { x: r3.x + r3.w - 78.0, y: r3.y + 14.0, w: 38.0, h: 20.0 };
         self.zones.push(HitZone { id: ControlId::ToggleTransitionBlur, rect: t3 });
         draw_toggle(&self.dc, t3, cfg.transition_blur, self.hovered == Some(ControlId::ToggleTransitionBlur), theme);
+        self.push_reset_btn(r3, ResetField::TransitionBlur, cfg, theme);
 
         self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
 
@@ -1100,40 +1243,33 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r4, IconKind::Music,
             "封面流光取色",
             "自动提取专辑封面主色，同步渲染频谱与进度条",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-        let t4 = Rect { x: r4.x + r4.w - 50.0, y: r4.y + 14.0, w: 38.0, h: 20.0 };
+        let t4 = Rect { x: r4.x + r4.w - 78.0, y: r4.y + 14.0, w: 38.0, h: 20.0 };
         self.zones.push(HitZone { id: ControlId::ToggleCoverAccent, rect: t4 });
         draw_toggle(&self.dc, t4, cfg.accent_from_cover, self.hovered == Some(ControlId::ToggleCoverAccent), theme);
+        self.push_reset_btn(r4, ResetField::CoverAccent, cfg, theme);
 
         self.draw_divider(card.x + 12.0, card.y + row_h * 5.0, card.w - 24.0, theme);
 
-        // Row 6: Settings Window Theme
+        // Row 6: Unified Theme Mode (Auto / Dark / Light) for BOTH Island & Settings
         let r5 = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r5, IconKind::Settings,
-            "设置窗口主题",
-            "切换设置界面的深色 / 浅色中性亚克力外观",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 146.0,
+            "主题外观（灵动岛与设置同色）",
+            "支持自动实时跟随 Windows 系统主题，或固定深色 / 浅色",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
-        let seg = Rect { x: r5.x + r5.w - 138.0, y: r5.y + 10.0, w: 126.0, h: 28.0 };
-        self.zones.push(HitZone {
-            id: ControlId::SegmentedTheme(0),
-            rect: Rect { x: seg.x, y: seg.y, w: seg.w * 0.5, h: seg.h },
-        });
-        self.zones.push(HitZone {
-            id: ControlId::SegmentedTheme(1),
-            rect: Rect { x: seg.x + seg.w * 0.5, y: seg.y, w: seg.w * 0.5, h: seg.h },
-        });
-        let hov_seg = match self.hovered {
-            Some(ControlId::SegmentedTheme(i)) => Some(i),
-            _ => None,
-        };
-        draw_segmented(
-            &self.dc, seg, ["深色", "浅色"],
-            if cfg.dark_settings_theme { 0 } else { 1 },
-            hov_seg, theme, &self.fmt_badge,
+        let dd_theme = Rect { x: r5.x + r5.w - 172.0, y: r5.y + 10.0, w: 132.0, h: 28.0 };
+        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ThemeMode), rect: dd_theme });
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd_theme,
+            DropdownKind::ThemeMode.options()[DropdownKind::ThemeMode.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::ThemeMode, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::ThemeMode)),
+            theme, &self.fmt_nav,
         );
+        self.push_reset_btn(r5, ResetField::ThemeMode, cfg, theme);
     }
 
     fn render_media_tab(
@@ -1204,11 +1340,12 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r1, IconKind::Music,
             "胶囊态显示歌曲标题",
             "关闭后呈现紧凑的纯封面 + 律动频谱胶囊",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-        let t1 = Rect { x: r1.x + r1.w - 50.0, y: r1.y + 14.0, w: 38.0, h: 20.0 };
+        let t1 = Rect { x: r1.x + r1.w - 78.0, y: r1.y + 14.0, w: 38.0, h: 20.0 };
         self.zones.push(HitZone { id: ControlId::ToggleCompactTitle, rect: t1 });
         draw_toggle(&self.dc, t1, cfg.show_compact_title, self.hovered == Some(ControlId::ToggleCompactTitle), theme);
+        self.push_reset_btn(r1, ResetField::CompactTitle, cfg, theme);
 
         self.draw_divider(card.x + 12.0, card.y + row_h, card.w - 24.0, theme);
 
@@ -1217,11 +1354,12 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r2, IconKind::Sparkles,
             "WASAPI 实时音频频谱",
             "系统音频回环零分配 FFT 实时采样 4 频段律动",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-        let t2 = Rect { x: r2.x + r2.w - 50.0, y: r2.y + 14.0, w: 38.0, h: 20.0 };
+        let t2 = Rect { x: r2.x + r2.w - 78.0, y: r2.y + 14.0, w: 38.0, h: 20.0 };
         self.zones.push(HitZone { id: ControlId::ToggleVisualizer, rect: t2 });
         draw_toggle(&self.dc, t2, cfg.show_visualizer, self.hovered == Some(ControlId::ToggleVisualizer), theme);
+        self.push_reset_btn(r2, ResetField::Visualizer, cfg, theme);
 
         self.draw_divider(card.x + 12.0, card.y + row_h * 2.0, card.w - 24.0, theme);
 
@@ -1230,11 +1368,12 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r3, IconKind::Eye,
             "无媒体时保留待机胶囊",
             "关闭后在无音频播放时自动完全隐藏灵动岛",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 62.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
-        let t3 = Rect { x: r3.x + r3.w - 50.0, y: r3.y + 14.0, w: 38.0, h: 20.0 };
+        let t3 = Rect { x: r3.x + r3.w - 78.0, y: r3.y + 14.0, w: 38.0, h: 20.0 };
         self.zones.push(HitZone { id: ControlId::ToggleShowIdle, rect: t3 });
         draw_toggle(&self.dc, t3, cfg.show_when_idle, self.hovered == Some(ControlId::ToggleShowIdle), theme);
+        self.push_reset_btn(r3, ResetField::ShowIdle, cfg, theme);
 
         self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
 
@@ -1243,9 +1382,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r4, IconKind::Clock,
             "待机显示内容",
             "选择无媒体时显示日期时间（X月X日 00:00）或纯空白胶囊",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
-        let dd_idle = Rect { x: r4.x + r4.w - 144.0, y: r4.y + 10.0, w: 132.0, h: 28.0 };
+        let dd_idle = Rect { x: r4.x + r4.w - 172.0, y: r4.y + 10.0, w: 132.0, h: 28.0 };
         self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::IdleContent), rect: dd_idle });
         draw_dropdown(
             &self.dc, &mut self.svg, dd_idle,
@@ -1254,6 +1393,7 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleContent)),
             theme, &self.fmt_nav,
         );
+        self.push_reset_btn(r4, ResetField::IdleContent, cfg, theme);
 
         self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
 
@@ -1262,9 +1402,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r5, IconKind::Clock,
             "待机时间制式",
             "切换待机胶囊日期时间的 24 小时制或 12 小时制（AM/PM）",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
-        let dd_time = Rect { x: r5.x + r5.w - 144.0, y: r5.y + 10.0, w: 132.0, h: 28.0 };
+        let dd_time = Rect { x: r5.x + r5.w - 172.0, y: r5.y + 10.0, w: 132.0, h: 28.0 };
         self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::TimeFormat), rect: dd_time });
         draw_dropdown(
             &self.dc, &mut self.svg, dd_time,
@@ -1273,6 +1413,7 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
             theme, &self.fmt_nav,
         );
+        self.push_reset_btn(r5, ResetField::TimeFormat, cfg, theme);
     }
 
     fn render_layout_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
@@ -1294,9 +1435,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r1, IconKind::Sparkles,
             "展开方式",
             "选择鼠标悬停自动展开，或点击灵动岛胶囊展开",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
-        let dd_exp = Rect { x: r1.x + r1.w - 144.0, y: r1.y + 10.0, w: 132.0, h: 28.0 };
+        let dd_exp = Rect { x: r1.x + r1.w - 172.0, y: r1.y + 10.0, w: 132.0, h: 28.0 };
         self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ExpandTrigger), rect: dd_exp });
         draw_dropdown(
             &self.dc, &mut self.svg, dd_exp,
@@ -1305,6 +1446,7 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::ExpandTrigger)),
             theme, &self.fmt_nav,
         );
+        self.push_reset_btn(r1, ResetField::ExpandTrigger, cfg, theme);
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h, card1.w - 24.0, theme);
 
@@ -1313,9 +1455,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r2, IconKind::Sliders,
             "收缩方式",
             "选择鼠标离开灵动岛自动收缩，或点击岛外任意区域收缩",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
-        let dd_col = Rect { x: r2.x + r2.w - 144.0, y: r2.y + 10.0, w: 132.0, h: 28.0 };
+        let dd_col = Rect { x: r2.x + r2.w - 172.0, y: r2.y + 10.0, w: 132.0, h: 28.0 };
         self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::CollapseTrigger), rect: dd_col });
         draw_dropdown(
             &self.dc, &mut self.svg, dd_col,
@@ -1324,6 +1466,7 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::CollapseTrigger)),
             theme, &self.fmt_nav,
         );
+        self.push_reset_btn(r2, ResetField::CollapseTrigger, cfg, theme);
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
 
@@ -1332,9 +1475,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r3, IconKind::Clock,
             "悬停展开延迟",
             "鼠标移入胶囊后等待多久触发展开（0 ms 即刻响应）",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let sd1 = Rect { x: r3.x + r3.w - 198.0, y: r3.y + 12.0, w: 128.0, h: 24.0 };
+        let sd1 = Rect { x: r3.x + r3.w - 226.0, y: r3.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderExpandDelay, rect: sd1 });
         draw_slider(
             &self.dc, sd1, (cfg.expand_delay_ms as f32) / 800.0,
@@ -1343,6 +1486,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderExpandDelay),
             theme, &self.fmt_badge,
         );
+        self.push_reset_btn(r3, ResetField::ExpandDelay, cfg, theme);
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
 
@@ -1351,9 +1495,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, r4, IconKind::Clock,
             "离开收缩延迟",
             "鼠标离开灵动岛后等待多久自动收缩（离开收缩模式生效）",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let sd2 = Rect { x: r4.x + r4.w - 198.0, y: r4.y + 12.0, w: 128.0, h: 24.0 };
+        let sd2 = Rect { x: r4.x + r4.w - 226.0, y: r4.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderCollapseDelay, rect: sd2 });
         draw_slider(
             &self.dc, sd2, (cfg.collapse_delay_ms as f32) / 1500.0,
@@ -1362,6 +1506,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderCollapseDelay),
             theme, &self.fmt_badge,
         );
+        self.push_reset_btn(r4, ResetField::CollapseDelay, cfg, theme);
 
         // Card 2: Geometry & Spring Physics
         let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: row_h * 4.0 };
@@ -1372,9 +1517,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, g1, IconKind::Sliders,
             "屏幕顶部距离",
             "控制灵动岛胶囊与屏幕最上边缘的悬浮间距",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let s2 = Rect { x: g1.x + g1.w - 198.0, y: g1.y + 12.0, w: 128.0, h: 24.0 };
+        let s2 = Rect { x: g1.x + g1.w - 226.0, y: g1.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderTopOffset, rect: s2 });
         draw_slider(
             &self.dc, s2, cfg.top_offset / 48.0,
@@ -1383,6 +1528,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderTopOffset),
             theme, &self.fmt_badge,
         );
+        self.push_reset_btn(g1, ResetField::TopOffset, cfg, theme);
 
         self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
 
@@ -1390,18 +1536,19 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, g2, IconKind::Layers,
             "媒体胶囊宽度",
-            "调整媒体播放时收起态胶囊的横向宽度",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            "调整媒体播放时收起态胶囊的横向宽度（默认 196 px）",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let s3 = Rect { x: g2.x + g2.w - 198.0, y: g2.y + 12.0, w: 128.0, h: 24.0 };
+        let s3 = Rect { x: g2.x + g2.w - 226.0, y: g2.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderCompactWidth, rect: s3 });
         draw_slider(
-            &self.dc, s3, (cfg.compact_width - 200.0) / 140.0,
+            &self.dc, s3, (cfg.compact_width - 160.0) / 120.0,
             &format!("{:.0} px", cfg.compact_width),
             self.hovered == Some(ControlId::SliderCompactWidth),
             self.dragging_slider == Some(ControlId::SliderCompactWidth),
             theme, &self.fmt_badge,
         );
+        self.push_reset_btn(g2, ResetField::CompactWidth, cfg, theme);
 
         self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
 
@@ -1409,18 +1556,19 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, g3, IconKind::Layers,
             "展开面板宽度",
-            "调整完整媒体控制卡片的展开宽度",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            "调整完整媒体控制卡片的展开宽度（默认 326 px）",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let s4 = Rect { x: g3.x + g3.w - 198.0, y: g3.y + 12.0, w: 128.0, h: 24.0 };
+        let s4 = Rect { x: g3.x + g3.w - 226.0, y: g3.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderExpandedWidth, rect: s4 });
         draw_slider(
-            &self.dc, s4, (cfg.expanded_width - 368.0) / 132.0,
+            &self.dc, s4, (cfg.expanded_width - 280.0) / 140.0,
             &format!("{:.0} px", cfg.expanded_width),
             self.hovered == Some(ControlId::SliderExpandedWidth),
             self.dragging_slider == Some(ControlId::SliderExpandedWidth),
             theme, &self.fmt_badge,
         );
+        self.push_reset_btn(g3, ResetField::ExpandedWidth, cfg, theme);
 
         self.draw_divider(card2.x + 12.0, card2.y + row_h * 3.0, card2.w - 24.0, theme);
 
@@ -1429,9 +1577,9 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, g4, IconKind::Sparkles,
             "弹簧动画劲度",
             "数值越高展开回弹越干脆敏捷，数值越低越柔和",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
-        let s5 = Rect { x: g4.x + g4.w - 198.0, y: g4.y + 12.0, w: 128.0, h: 24.0 };
+        let s5 = Rect { x: g4.x + g4.w - 226.0, y: g4.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderStiffness, rect: s5 });
         draw_slider(
             &self.dc, s5, (cfg.spring_stiffness - 160.0) / 300.0,
@@ -1440,6 +1588,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderStiffness),
             theme, &self.fmt_badge,
         );
+        self.push_reset_btn(g4, ResetField::SpringStiffness, cfg, theme);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1515,6 +1664,25 @@ impl SettingsWindow {
         draw_action_button(&self.dc, &mut self.svg, btn_reset, IconKind::Reset, "恢复默认设置", false, self.hovered == Some(ControlId::BtnResetDefaults), theme, &self.fmt_btn);
     }
 
+    fn push_reset_btn(&mut self, row: Rect, field: ResetField, cfg: &AppConfig, theme: &Theme) {
+        let rb = Rect {
+            x: row.x + row.w - 30.0,
+            y: row.y + (row.h - 22.0) * 0.5,
+            w: 22.0,
+            h: 22.0,
+        };
+        let id = ControlId::ResetParam(field);
+        self.zones.push(HitZone { id, rect: rb });
+        draw_reset_icon_btn(
+            &self.dc,
+            &mut self.svg,
+            rb,
+            field.is_modified(cfg),
+            self.hovered == Some(id),
+            theme,
+        );
+    }
+
     fn draw_divider(&self, x: f32, y: f32, w: f32, theme: &Theme) {
         fill_rr(
             &self.dc,
@@ -1573,14 +1741,14 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             }
         }
         ControlId::SliderCompactWidth => {
-            let v = (200.0 + r * 140.0).round();
+            let v = (160.0 + r * 120.0).round();
             if (cfg.compact_width - v).abs() > 0.1 {
                 cfg.compact_width = v;
                 return true;
             }
         }
         ControlId::SliderExpandedWidth => {
-            let v = (368.0 + r * 132.0).round();
+            let v = (280.0 + r * 140.0).round();
             if (cfg.expanded_width - v).abs() > 0.1 {
                 cfg.expanded_width = v;
                 return true;
