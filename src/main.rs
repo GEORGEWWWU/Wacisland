@@ -16,6 +16,7 @@ use windows::core::w;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
@@ -24,13 +25,15 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowThreadProcessId,
-    PeekMessageW, PostQuitMessage, RegisterWindowMessageW, SendMessageTimeoutW, TranslateMessage,
-    MSG, PM_REMOVE, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
-    WM_RBUTTONUP, WM_TIMER,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterWindowMessageW,
+    SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION, MSG, MWMO_INPUTAVAILABLE,
+    PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
 };
 
 use crate::audio::AudioSpectrum;
@@ -243,7 +246,8 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
                     break;
                 }
 
-                // Render & present immediately on hardware VSync (60/120/144/165/240 FPS uncapped!)
+                // Render & pace cleanly on DWM hardware VSync (60/120/144/165/240/280 Hz!)
+                let frame_t0 = std::time::Instant::now();
                 APP.with(|cell| {
                     if let Ok(mut opt) = cell.try_borrow_mut() {
                         if let Some(app) = opt.as_mut() {
@@ -255,6 +259,18 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
                         }
                     }
                 });
+
+                // Sync to exact DWM monitor VSync; if DwmFlush fails or returns instantly
+                // (lock screen / RDP / occluded), wait interruptibly so mouse/UI wakes in 0ms!
+                let flush_ok = DwmFlush().is_ok();
+                if !flush_ok || frame_t0.elapsed().as_micros() < 1200 {
+                    let _ = MsgWaitForMultipleObjectsEx(
+                        None,
+                        16,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
+                }
             } else {
                 let res = GetMessageW(&mut msg, None, 0, 0);
                 if !res.as_bool() || res.0 == -1 {
@@ -347,18 +363,22 @@ fn open_log_file() {
     }
 }
 
-fn handle_island_event(app: &mut AppState, ev: IslandEvent) {
+fn handle_island_event(
+    app: &mut AppState,
+    ev: IslandEvent,
+    pending_menu: &mut Option<(HWND, AppConfig, bool, Option<i32>, Option<i32>)>,
+) {
     match ev {
         IslandEvent::None => {}
         IslandEvent::OpenSettings => open_or_focus_settings(app),
         IslandEvent::ShowContextMenu(x, y) => {
-            TrayIcon::show_menu(
+            *pending_menu = Some((
                 app.island.hwnd,
-                &app.cfg,
+                app.cfg.clone(),
                 app.island.expanded,
                 Some(x),
                 Some(y),
-            );
+            ));
         }
         IslandEvent::MediaCmd(cmd) => {
             app.smtc.send(cmd);
@@ -381,6 +401,7 @@ unsafe extern "system" fn island_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     let mut handled = false;
+    let mut pending_menu: Option<(HWND, AppConfig, bool, Option<i32>, Option<i32>)> = None;
 
     APP.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
@@ -457,12 +478,12 @@ unsafe extern "system" fn island_wndproc(
                     &app.cfg,
                     &snap,
                 );
-                handle_island_event(app, ev);
+                handle_island_event(app, ev, &mut pending_menu);
                 handled = true;
             }
             WM_RBUTTONUP => {
                 let ev = app.island.on_rbutton_up();
-                handle_island_event(app, ev);
+                handle_island_event(app, ev, &mut pending_menu);
                 handled = true;
             }
             WM_DISPLAYCHANGE => {
@@ -475,7 +496,13 @@ unsafe extern "system" fn island_wndproc(
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                     open_or_focus_settings(app);
                 } else if ev == WM_RBUTTONUP {
-                    TrayIcon::show_menu(app.island.hwnd, &app.cfg, app.island.expanded, None, None);
+                    pending_menu = Some((
+                        app.island.hwnd,
+                        app.cfg.clone(),
+                        app.island.expanded,
+                        None,
+                        None,
+                    ));
                 }
                 handled = true;
             }
@@ -540,6 +567,11 @@ unsafe extern "system" fn island_wndproc(
         }
     });
 
+    // Run modal context menu OUTSIDE APP RefCell borrow so timers & island keep animating!
+    if let Some((menu_hwnd, cfg_snap, exp, mx, my)) = pending_menu {
+        TrayIcon::show_menu(menu_hwnd, &cfg_snap, exp, mx, my);
+    }
+
     if handled {
         LRESULT(0)
     } else {
@@ -555,6 +587,7 @@ unsafe extern "system" fn settings_wndproc(
 ) -> LRESULT {
     let mut handled = false;
     let mut should_close = false;
+    let mut start_drag = false;
 
     APP.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
@@ -572,21 +605,27 @@ unsafe extern "system" fn settings_wndproc(
 
         match msg {
             WM_MOUSEMOVE => {
-                let act = sw.on_mouse_move(loword_i32(lparam), hiword_i32(lparam), &mut app.cfg);
-                let snap = app.smtc.snapshot();
-                sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
-                if matches!(act, SettingsAction::ConfigChanged) {
-                    sync_audio_capture(&app.audio, &app.cfg, &snap);
-                    let levels = app.audio.levels();
-                    app.island.mark_dirty();
-                    app.island
-                        .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                let (act, needs_redraw) =
+                    sw.on_mouse_move(loword_i32(lparam), hiword_i32(lparam), &mut app.cfg);
+                if needs_redraw {
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    if matches!(act, SettingsAction::ConfigChanged) {
+                        sync_audio_capture(&app.audio, &app.cfg, &snap);
+                        let levels = app.audio.levels();
+                        app.island.mark_dirty();
+                        app.island
+                            .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                    }
                 }
                 handled = true;
             }
             WM_LBUTTONDOWN => {
                 let act = sw.on_lbutton_down(loword_i32(lparam), hiword_i32(lparam), &mut app.cfg);
                 match act {
+                    SettingsAction::StartDragTitleBar => {
+                        start_drag = true;
+                    }
                     SettingsAction::CloseRequested => {
                         should_close = true;
                     }
@@ -631,6 +670,18 @@ unsafe extern "system" fn settings_wndproc(
             _ => {}
         }
     });
+
+    // Run modal window drag OUTSIDE APP RefCell borrow so Wacisland never freezes/drops messages!
+    if start_drag {
+        let _ = ReleaseCapture();
+        SendMessageW(
+            hwnd,
+            WM_NCLBUTTONDOWN,
+            WPARAM(HTCAPTION as usize),
+            LPARAM(0),
+        );
+        return LRESULT(0);
+    }
 
     if should_close {
         APP.with(|cell| {

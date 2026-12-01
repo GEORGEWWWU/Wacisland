@@ -2,9 +2,7 @@ pub mod renderer;
 
 use std::time::Instant;
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{
-    DXGI_STATUS_OCCLUDED, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext5};
 use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
@@ -85,9 +83,6 @@ pub struct IslandWindow {
     fps_frames: u32,
     fps_logged: bool,
     pub current_fps: f32,
-    pub is_occluded: bool,
-    occluded_streak: u32,
-    fast_frame_streak: u32,
     pub needs_gpu_recovery: bool,
 }
 
@@ -217,9 +212,6 @@ impl IslandWindow {
                 fps_frames: 0,
                 fps_logged: false,
                 current_fps: 0.0,
-                is_occluded: false,
-                occluded_streak: 0,
-                fast_frame_streak: 0,
                 needs_gpu_recovery: false,
             })
         }
@@ -605,11 +597,7 @@ impl IslandWindow {
             gpu.trim_gpu_memory();
         }
 
-        // Note: on CreateSwapChainForComposition, some GPU drivers may return DXGI_STATUS_OCCLUDED
-        // transiently on frame 1 or during normal composition. Only throttle when Present(1,0)
-        // actually returns without waiting for VSync (< 1.5ms)!
-        let frame_start = Instant::now();
-        let now = frame_start;
+        let now = Instant::now();
         let dt = (now - self.last_frame_at).as_secs_f32().clamp(0.0005, 0.05);
         self.last_frame_at = now;
 
@@ -707,49 +695,22 @@ impl IslandWindow {
             dt,
         );
 
-        let present_hr = unsafe {
-            // Hardware VSync present: matches native monitor refresh (60/120/144/165/240/280 Hz!)
-            self.swap_chain.Present(1, DXGI_PRESENT(0))
-        };
+        // Non-blocking Present(0, 0) for CreateSwapChainForComposition:
+        // DWM composites the surface on hardware VSync, and main() paces continuous animation
+        // with DwmFlush(). This guarantees wndproc / mouse / settings NEVER stall on Present!
+        let present_hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
 
         if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
             logger::error(
                 "GFX",
-                &format!("DXGI device lost in Present: 0x{:08X}; scheduling GPU recovery", present_hr.0 as u32),
+                &format!(
+                    "DXGI device lost in Present: 0x{:08X}; scheduling GPU recovery",
+                    present_hr.0 as u32
+                ),
             );
             self.needs_gpu_recovery = true;
             self.set_perf_timer(false);
             return;
-        }
-
-        let frame_us = frame_start.elapsed().as_micros();
-        if present_hr == DXGI_STATUS_OCCLUDED && frame_us < 1200 {
-            self.occluded_streak = self.occluded_streak.saturating_add(1);
-            if self.occluded_streak >= 12 {
-                // Truly occluded (lock screen / monitor off / fullscreen exclusive): VSync stopped blocking.
-                if !self.is_occluded {
-                    self.is_occluded = true;
-                    logger::info("GFX", "Display occluded without VSync; throttling to low-power mode");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(60));
-                return;
-            }
-        } else {
-            self.occluded_streak = 0;
-            if self.is_occluded {
-                self.is_occluded = false;
-                logger::info("GFX", "Display VSync resumed; restoring native refresh rate");
-            }
-        }
-
-        if !cfg.performance_mode && frame_us < 1000 {
-            self.fast_frame_streak = self.fast_frame_streak.saturating_add(1);
-            if self.fast_frame_streak >= 20 {
-                // Anti-spin safety guard for virtual/RDP displays with non-blocking VSync
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        } else {
-            self.fast_frame_streak = 0;
         }
 
         // Update FPS meter

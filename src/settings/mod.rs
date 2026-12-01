@@ -24,9 +24,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetSystemMetrics, IsIconic, LoadCursorW, LoadIconW,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, HTCAPTION,
-    IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_NCLBUTTONDOWN,
-    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_VISIBLE,
+    RegisterClassExW, SetForegroundWindow, SetTimer, ShowWindow, IDC_ARROW, SM_CXSCREEN,
+    SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_POPUP, WS_VISIBLE,
 };
 
 use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent};
@@ -169,6 +169,7 @@ pub enum SettingsAction {
     None,
     ConfigChanged,
     MediaCmd(MediaCommand),
+    StartDragTitleBar,
     CloseRequested,
 }
 
@@ -407,7 +408,12 @@ impl SettingsWindow {
             .map(|z| z.rect)
     }
 
-    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32, cfg: &mut AppConfig) -> SettingsAction {
+    pub fn on_mouse_move(
+        &mut self,
+        x_px: i32,
+        y_px: i32,
+        cfg: &mut AppConfig,
+    ) -> (SettingsAction, bool) {
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
@@ -416,17 +422,18 @@ impl SettingsWindow {
             if let Some(r) = self.slider_rect(sid) {
                 let ratio = clamp01((lx - r.x) / r.w.max(1.0));
                 if apply_slider_ratio(sid, ratio, cfg) {
-                    return SettingsAction::ConfigChanged;
+                    return (SettingsAction::ConfigChanged, true);
                 }
             }
-            return SettingsAction::None;
+            return (SettingsAction::None, false);
         }
 
         let new_h = self.hit_test(lx, ly);
         if new_h != self.hovered {
             self.hovered = new_h;
+            return (SettingsAction::None, true);
         }
-        SettingsAction::None
+        (SettingsAction::None, false)
     }
 
     pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32, cfg: &mut AppConfig) -> SettingsAction {
@@ -465,18 +472,7 @@ impl SettingsWindow {
         }
 
         match hit {
-            ControlId::TitleBar => {
-                unsafe {
-                    let _ = ReleaseCapture();
-                    SendMessageW(
-                        self.hwnd,
-                        WM_NCLBUTTONDOWN,
-                        WPARAM(HTCAPTION as usize),
-                        LPARAM(0),
-                    );
-                }
-                SettingsAction::None
-            }
+            ControlId::TitleBar => SettingsAction::StartDragTitleBar,
             ControlId::BtnMinimize => {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
@@ -961,7 +957,8 @@ impl SettingsWindow {
             }
 
             let _ = self.dc.EndDraw(None, None);
-            let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
+            // Non-blocking Present(0, 0): DWM composites on VSync without stalling UI input
+            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
         }
     }
 

@@ -93,6 +93,7 @@ pub struct IslandRenderer {
     blur_effect: ID2D1Effect,
     offscreen_compact: Option<ID2D1Bitmap1>,
     offscreen_expanded: Option<ID2D1Bitmap1>,
+    blur_last_used_at: Instant,
     solid_brush: ID2D1SolidColorBrush,
     cached_clip_key: (i32, i32, i32, i32, i32),
     cached_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
@@ -203,6 +204,7 @@ impl IslandRenderer {
             blur_effect,
             offscreen_compact: None,
             offscreen_expanded: None,
+            blur_last_used_at: Instant::now(),
             solid_brush,
             cached_clip_key: (-1, -1, -1, -1, -1),
             cached_clip_geo: None,
@@ -527,7 +529,10 @@ impl IslandRenderer {
 
             let _ = dc.EndDraw(None, None);
 
-            if !use_compact_blur && !use_expanded_blur {
+            if use_compact_blur || use_expanded_blur {
+                self.blur_last_used_at = Instant::now();
+            } else if self.blur_last_used_at.elapsed().as_secs() >= 15 {
+                // Keep transient blur targets warm for 15s to prevent GPU alloc hitch on repeated hover
                 self.release_transient_blur_surfaces();
             }
         }
