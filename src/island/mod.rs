@@ -1,0 +1,773 @@
+pub mod renderer;
+
+use std::time::Instant;
+use windows::core::{w, Result};
+use windows::Win32::Foundation::{
+    DXGI_STATUS_OCCLUDED, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext5};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadCursorW,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+use crate::config::{AppConfig, ExpandTrigger};
+use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
+use crate::gfx::GpuContext;
+use crate::island::renderer::{HitTarget, IslandRenderer, CANVAS_H_DIP, CANVAS_W_DIP};
+use crate::logger;
+use crate::physics::{clamp01, Spring};
+use crate::smtc::{MediaCommand, MediaSnapshot};
+
+pub const TIMER_CURSOR_POLL_ID: usize = 2;
+pub const TIMER_PERF_FRAME_ID: usize = 3;
+
+#[derive(Debug, Clone, Copy)]
+pub enum IslandEvent {
+    None,
+    OpenSettings,
+    ShowContextMenu(i32, i32),
+    MediaCmd(MediaCommand),
+}
+
+pub struct IslandWindow {
+    pub hwnd: HWND,
+    dpi: f32,
+    swap_chain: IDXGISwapChain1,
+    dc: ID2D1DeviceContext5,
+    target_bitmap: ID2D1Bitmap1,
+    composition: IslandCompositionSurface,
+    renderer: IslandRenderer,
+
+    // Spring physics state
+    width_spring: Spring,
+    height_spring: Spring,
+    radius_spring: Spring,
+    morph_spring: Spring,
+    track_blur_pulse: f32,
+    last_track_rev: u64,
+
+    // Interaction state
+    pub expanded: bool,
+    pub is_visible: bool,
+    hover_target: HitTarget,
+    pressed_target: HitTarget,
+    pointer_inside_pill: bool,
+    hover_enter_at: Option<Instant>,
+    hover_leave_at: Option<Instant>,
+    dragging_seek: bool,
+    seek_preview: Option<f32>,
+    click_through: bool,
+
+    // Frame timing & live FPS telemetry
+    last_frame_at: Instant,
+    last_trim_at: Instant,
+    perf_timer_active: bool,
+    dirty: bool,
+    startup_trimmed: bool,
+    created_at: Instant,
+    fps_window_start: Instant,
+    fps_frames: u32,
+    fps_logged: bool,
+    pub current_fps: f32,
+    pub is_occluded: bool,
+    occluded_streak: u32,
+    fast_frame_streak: u32,
+    pub needs_gpu_recovery: bool,
+}
+
+impl IslandWindow {
+    pub fn create(
+        gpu: &GpuContext,
+        comp_host: &CompositionHost,
+        cfg: &AppConfig,
+        wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    ) -> Result<Self> {
+        unsafe {
+            let hinst = GetModuleHandleW(None)?;
+            let class_name = w!("Wacisland_MainPill_Class");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let (mon_x, mon_y, mon_w) = primary_monitor_origin_width();
+            let ex_style = WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                | WS_EX_TRANSPARENT;
+
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name,
+                w!("Wacisland"),
+                WS_POPUP,
+                mon_x,
+                mon_y,
+                CANVAS_W_DIP as i32,
+                CANVAS_H_DIP as i32,
+                None,
+                None,
+                hinst,
+                None,
+            )?;
+
+            let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+            let scale = dpi / 96.0;
+            let w_px = (CANVAS_W_DIP * scale).round() as i32;
+            let h_px = (CANVAS_H_DIP * scale).round() as i32;
+            let win_x = mon_x + (mon_w - w_px) / 2;
+            let win_y = mon_y;
+
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                win_x,
+                win_y,
+                w_px,
+                h_px,
+                SWP_NOACTIVATE,
+            )?;
+
+            let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
+            let dc = gpu.create_device_context(dpi)?;
+            let target_bitmap = gpu.bind_swap_chain_target(&dc, &swap_chain, dpi)?;
+            let composition = IslandCompositionSurface::new(
+                comp_host,
+                hwnd,
+                &swap_chain,
+                w_px as f32,
+                h_px as f32,
+            )?;
+            let renderer = IslandRenderer::new(gpu, &dc, dpi)?;
+
+            if !cfg.hidden {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+
+            // Ultra-light cursor hit-test timer (20ms -> ~0% CPU, instant click-through toggle)
+            SetTimer(hwnd, TIMER_CURSOR_POLL_ID, 20, None);
+
+            logger::info(
+                "ISLAND",
+                &format!(
+                    "Main island window created: {}x{}px @ {:.0} DPI (mon_w={}px)",
+                    w_px, h_px, dpi, mon_w
+                ),
+            );
+
+            let init_w = 152.0;
+            let init_h = 36.0;
+            let init_r = 18.0;
+            let k = cfg.spring_stiffness;
+            let now = Instant::now();
+
+            Ok(Self {
+                hwnd,
+                dpi,
+                swap_chain,
+                dc,
+                target_bitmap,
+                composition,
+                renderer,
+                width_spring: Spring::new(init_w, k, 0.78),
+                height_spring: Spring::new(init_h, k, 0.78),
+                radius_spring: Spring::new(init_r, k, 0.82),
+                morph_spring: Spring::new(0.0, k * 1.05, 0.86),
+                track_blur_pulse: 0.0,
+                last_track_rev: 0,
+                expanded: false,
+                is_visible: !cfg.hidden,
+                hover_target: HitTarget::None,
+                pressed_target: HitTarget::None,
+                pointer_inside_pill: false,
+                hover_enter_at: None,
+                hover_leave_at: None,
+                dragging_seek: false,
+                seek_preview: None,
+                click_through: true,
+                last_frame_at: now,
+                last_trim_at: now,
+                perf_timer_active: false,
+                dirty: true,
+                startup_trimmed: false,
+                created_at: now,
+                fps_window_start: now,
+                fps_frames: 0,
+                fps_logged: false,
+                current_fps: 0.0,
+                is_occluded: false,
+                occluded_streak: 0,
+                fast_frame_streak: 0,
+                needs_gpu_recovery: false,
+            })
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn set_expanded(&mut self, exp: bool) {
+        if self.expanded != exp {
+            self.expanded = exp;
+            self.hover_enter_at = None;
+            self.hover_leave_at = None;
+            self.dirty = true;
+            logger::info("ISLAND", if exp { "Expanded" } else { "Collapsed" });
+        }
+    }
+
+    pub fn apply_config_visibility(&mut self, cfg: &AppConfig, has_media: bool) {
+        let should_show = !cfg.hidden && (has_media || cfg.show_when_idle);
+        if should_show != self.is_visible {
+            self.is_visible = should_show;
+            unsafe {
+                let _ = ShowWindow(
+                    self.hwnd,
+                    if should_show {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+            logger::info(
+                "ISLAND",
+                if should_show {
+                    "Island shown"
+                } else {
+                    "Island hidden"
+                },
+            );
+        }
+        let k = cfg.spring_stiffness;
+        self.width_spring.set_tuning(k, 0.78);
+        self.height_spring.set_tuning(k, 0.78);
+        self.radius_spring.set_tuning(k, 0.82);
+        self.morph_spring.set_tuning(k * 1.05, 0.86);
+        self.dirty = true;
+    }
+
+    pub fn recenter_on_primary(&self) {
+        let (mon_x, mon_y, mon_w) = primary_monitor_origin_width();
+        let scale = self.dpi / 96.0;
+        let w_px = (CANVAS_W_DIP * scale).round() as i32;
+        let win_x = mon_x + (mon_w - w_px) / 2;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                win_x,
+                mon_y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+        logger::info("ISLAND", &format!("Recentered on display (mon_w={}px)", mon_w));
+    }
+
+    pub fn raise_topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE
+                    | SWP_NOSIZE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
+            );
+            if self.is_visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    fn set_perf_timer(&mut self, active: bool) {
+        if self.perf_timer_active == active {
+            return;
+        }
+        unsafe {
+            if active {
+                // Performance mode: gentle 33ms (~30 FPS) pacing to save GPU/battery
+                SetTimer(self.hwnd, TIMER_PERF_FRAME_ID, 33, None);
+            } else {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    self.hwnd,
+                    TIMER_PERF_FRAME_ID,
+                );
+            }
+        }
+        self.perf_timer_active = active;
+    }
+
+    /// True when the island has live motion (spring morph, real-time WASAPI spectrum, or playing timeline)
+    /// and should run at uncapped native display refresh rate via DXGI VSync in Standard Mode.
+    pub fn needs_continuous_render(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
+        if !self.is_visible || self.needs_gpu_recovery {
+            return false;
+        }
+        let springs_moving = self.is_morph_active();
+        let ambient_playing =
+            media.has_session && media.is_playing && (cfg.show_visualizer || self.expanded);
+        self.dirty || springs_moving || ambient_playing || self.dragging_seek
+    }
+
+    fn is_morph_active(&self) -> bool {
+        (self.width_spring.value - self.width_spring.target).abs() >= 0.05
+            || self.width_spring.velocity.abs() >= 0.25
+            || (self.height_spring.value - self.height_spring.target).abs() >= 0.05
+            || self.height_spring.velocity.abs() >= 0.25
+            || (self.radius_spring.value - self.radius_spring.target).abs() >= 0.05
+            || (self.morph_spring.value - self.morph_spring.target).abs() >= 0.01
+            || self.track_blur_pulse > 0.005
+    }
+
+    fn set_click_through(&mut self, enable: bool) {
+        if self.click_through == enable {
+            return;
+        }
+        self.click_through = enable;
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let new_ex = if enable {
+                ex | (WS_EX_TRANSPARENT.0 as isize)
+            } else {
+                ex & !(WS_EX_TRANSPARENT.0 as isize)
+            };
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_ex);
+        }
+    }
+
+    /// Polled every 20ms to seamlessly toggle click-through and handle hover expand/collapse.
+    pub fn poll_cursor(&mut self, cfg: &AppConfig) {
+        if !self.is_visible {
+            return;
+        }
+        let mut pt = POINT::default();
+        let mut wr = RECT::default();
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() || GetWindowRect(self.hwnd, &mut wr).is_err() {
+                return;
+            }
+        }
+        let scale = self.dpi / 96.0;
+        let lx = (pt.x - wr.left) as f32 / scale;
+        let ly = (pt.y - wr.top) as f32 / scale;
+
+        let pill = self.renderer.layout.pill;
+        let pad = 3.0;
+        let inside = lx >= pill.x - pad
+            && lx <= pill.x + pill.w + pad
+            && ly >= pill.y - pad
+            && ly <= pill.y + pill.h + pad;
+
+        if inside || self.dragging_seek {
+            self.set_click_through(false);
+            if !self.pointer_inside_pill {
+                self.pointer_inside_pill = true;
+                self.hover_leave_at = None;
+                if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
+                    self.hover_enter_at = Some(Instant::now());
+                }
+            }
+            if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
+                if let Some(t0) = self.hover_enter_at {
+                    if t0.elapsed().as_millis() >= 100 {
+                        self.set_expanded(true);
+                    }
+                }
+            }
+            let new_hit = self.renderer.hit_test(lx, ly, self.morph_spring.value);
+            if new_hit != self.hover_target {
+                self.hover_target = new_hit;
+                self.dirty = true;
+            }
+        } else {
+            self.set_click_through(true);
+            if self.pointer_inside_pill {
+                self.pointer_inside_pill = false;
+                self.hover_target = HitTarget::None;
+                self.pressed_target = HitTarget::None;
+                self.hover_enter_at = None;
+                self.hover_leave_at = Some(Instant::now());
+                self.dirty = true;
+            }
+            if self.expanded && cfg.expand_trigger == ExpandTrigger::Hover {
+                if let Some(t_leave) = self.hover_leave_at {
+                    if t_leave.elapsed().as_millis() >= 300 {
+                        self.set_expanded(false);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) {
+        let scale = self.dpi / 96.0;
+        let lx = x_px as f32 / scale;
+        let ly = y_px as f32 / scale;
+
+        if self.dragging_seek {
+            let pb = self.renderer.layout.progress_bar;
+            if pb.w > 1.0 {
+                self.seek_preview = Some(clamp01((lx - pb.x) / pb.w));
+                self.dirty = true;
+            }
+            return;
+        }
+
+        let new_hit = self.renderer.hit_test(lx, ly, self.morph_spring.value);
+        if new_hit != self.hover_target {
+            self.hover_target = new_hit;
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32) {
+        let scale = self.dpi / 96.0;
+        let lx = x_px as f32 / scale;
+        let ly = y_px as f32 / scale;
+        let hit = self.renderer.hit_test(lx, ly, self.morph_spring.value);
+        self.pressed_target = hit;
+
+        if hit == HitTarget::ProgressBar {
+            self.dragging_seek = true;
+            let pb = self.renderer.layout.progress_bar;
+            if pb.w > 1.0 {
+                self.seek_preview = Some(clamp01((lx - pb.x) / pb.w));
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn on_lbutton_up(
+        &mut self,
+        x_px: i32,
+        y_px: i32,
+        cfg: &AppConfig,
+        media: &MediaSnapshot,
+    ) -> IslandEvent {
+        let scale = self.dpi / 96.0;
+        let lx = x_px as f32 / scale;
+        let ly = y_px as f32 / scale;
+        let was_pressed = self.pressed_target;
+        self.pressed_target = HitTarget::None;
+
+        if self.dragging_seek {
+            self.dragging_seek = false;
+            let ratio = self.seek_preview.take();
+            self.dirty = true;
+            if let Some(r) = ratio {
+                if media.duration_secs > 0.5 {
+                    let target_s = (r as f64) * media.duration_secs;
+                    logger::info("UI", &format!("Seek bar dragged to {:.1}s", target_s));
+                    return IslandEvent::MediaCmd(MediaCommand::SeekSeconds(target_s));
+                }
+            }
+            return IslandEvent::None;
+        }
+
+        let hit = self.renderer.hit_test(lx, ly, self.morph_spring.value);
+        self.dirty = true;
+
+        if hit != was_pressed {
+            return IslandEvent::None;
+        }
+
+        match hit {
+            HitTarget::BtnPlayPause => {
+                logger::info("UI", "Clicked Play/Pause");
+                IslandEvent::MediaCmd(MediaCommand::TogglePlayPause)
+            }
+            HitTarget::BtnPrev => {
+                logger::info("UI", "Clicked Previous");
+                IslandEvent::MediaCmd(MediaCommand::Previous)
+            }
+            HitTarget::BtnNext => {
+                logger::info("UI", "Clicked Next");
+                IslandEvent::MediaCmd(MediaCommand::Next)
+            }
+            HitTarget::BtnSettings => {
+                logger::info("UI", "Clicked Settings button on island");
+                IslandEvent::OpenSettings
+            }
+            HitTarget::PillBody => {
+                if cfg.expand_trigger == ExpandTrigger::Click || !self.expanded {
+                    self.set_expanded(!self.expanded);
+                } else {
+                    self.set_expanded(false);
+                }
+                IslandEvent::None
+            }
+            _ => IslandEvent::None,
+        }
+    }
+
+    pub fn on_rbutton_up(&mut self) -> IslandEvent {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        IslandEvent::ShowContextMenu(pt.x, pt.y)
+    }
+
+    /// Renders one frame.
+    /// - In Standard Mode (`!cfg.performance_mode`): runs uncapped at monitor-native VSync (`Present(1, 0)`).
+    /// - In Performance Mode (`cfg.performance_mode`): uses gentle 30 FPS timer pacing.
+    pub fn tick_and_render(
+        &mut self,
+        gpu: &GpuContext,
+        cfg: &AppConfig,
+        media: &MediaSnapshot,
+        spectrum_levels: [f32; 4],
+    ) {
+        self.apply_config_visibility(cfg, media.has_session);
+        if !self.is_visible {
+            self.set_perf_timer(false);
+            self.current_fps = 0.0;
+            return;
+        }
+
+        // One-time startup trim after GPU driver finishes initial shader compilation
+        if !self.startup_trimmed && self.created_at.elapsed().as_secs() >= 2 {
+            self.startup_trimmed = true;
+            self.last_trim_at = Instant::now();
+            gpu.trim_gpu_memory();
+            unsafe {
+                let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                );
+            }
+            let (ws, priv_mb) = crate::gfx::get_process_memory_mb();
+            logger::info(
+                "MEM",
+                &format!(
+                    "Startup GPU trim complete: WS={:.2} MB, PrivateCommit={:.2} MB",
+                    ws, priv_mb
+                ),
+            );
+        } else if self.startup_trimmed && self.last_trim_at.elapsed().as_secs() >= 300 {
+            // Periodic gentle D2D/DXGI scratch trim every 5 minutes for rock-solid 24/7 stability
+            self.last_trim_at = Instant::now();
+            gpu.trim_gpu_memory();
+        }
+
+        // Note: on CreateSwapChainForComposition, some GPU drivers may return DXGI_STATUS_OCCLUDED
+        // transiently on frame 1 or during normal composition. Only throttle when Present(1,0)
+        // actually returns without waiting for VSync (< 1.5ms)!
+        let frame_start = Instant::now();
+        let now = frame_start;
+        let dt = (now - self.last_frame_at).as_secs_f32().clamp(0.0005, 0.05);
+        self.last_frame_at = now;
+
+        // Detect song change -> trigger silky Gaussian blur pulse
+        if media.track_revision != self.last_track_rev {
+            if self.last_track_rev != 0 {
+                self.track_blur_pulse = 1.0;
+            }
+            self.last_track_rev = media.track_revision;
+            self.dirty = true;
+        }
+        if self.track_blur_pulse > 0.005 {
+            self.track_blur_pulse = (self.track_blur_pulse - dt * 3.6).max(0.0);
+            self.dirty = true;
+        }
+
+        // Sync album art bitmap to GPU if updated
+        self.renderer.sync_album_art(gpu, &self.dc, media);
+
+        // Compute spring target dimensions
+        let (target_w, target_h, target_r, target_morph) = if self.expanded {
+            if media.has_session {
+                (cfg.expanded_width, 174.0, 34.0, 1.0)
+            } else {
+                (332.0, 86.0, 26.0, 1.0)
+            }
+        } else if media.has_session {
+            let w = if cfg.show_compact_title {
+                cfg.compact_width
+            } else {
+                118.0
+            };
+            (w, 38.0, 19.0, 0.0)
+        } else {
+            (154.0, 36.0, 18.0, 0.0)
+        };
+
+        self.width_spring.set_target(target_w);
+        self.height_spring.set_target(target_h);
+        self.radius_spring.set_target(target_r);
+        self.morph_spring.set_target(target_morph);
+
+        let a1 = self.width_spring.update(dt);
+        let a2 = self.height_spring.update(dt);
+        let a3 = self.radius_spring.update(dt);
+        let a4 = self.morph_spring.update(dt);
+
+        let fast_animating = a1 || a2 || a3 || a4 || self.track_blur_pulse > 0.005 || self.dragging_seek;
+        let ambient_playing =
+            media.has_session && media.is_playing && (cfg.show_visualizer || self.expanded);
+
+        if !self.dirty && !fast_animating && !ambient_playing {
+            self.set_perf_timer(false);
+            self.current_fps = 0.0;
+            return;
+        }
+        self.dirty = false;
+
+        let pill_w = self.width_spring.value.clamp(96.0, CANVAS_W_DIP - 16.0);
+        let pill_h = self.height_spring.value.clamp(28.0, CANVAS_H_DIP - 16.0);
+        let corner_r = self.radius_spring.value.clamp(12.0, pill_h * 0.5);
+        let morph_t = clamp01(self.morph_spring.value);
+
+        // 1. Update live Windows.UI.Composition Desktop Backdrop Blur clip to exact spring pill
+        let scale = self.dpi / 96.0;
+        let pill_x = (CANVAS_W_DIP - pill_w) * 0.5;
+        let pill_y = cfg.top_offset.max(4.0);
+        self.composition.update_pill_backdrop(
+            cfg.material,
+            cfg.blur_strength,
+            pill_x * scale,
+            pill_y * scale,
+            pill_w * scale,
+            pill_h * scale,
+            corner_r * scale,
+        );
+
+        // 2. Render Direct2D GPU foreground + real WASAPI spectrum + blur morph transitions
+        self.renderer.render(
+            gpu,
+            &self.dc,
+            &self.target_bitmap,
+            cfg,
+            media,
+            spectrum_levels,
+            pill_w,
+            pill_h,
+            corner_r,
+            morph_t,
+            self.track_blur_pulse,
+            self.hover_target,
+            self.pressed_target,
+            self.seek_preview,
+            dt,
+        );
+
+        let present_hr = unsafe {
+            // Hardware VSync present: matches native monitor refresh (60/120/144/165/240/280 Hz!)
+            self.swap_chain.Present(1, DXGI_PRESENT(0))
+        };
+
+        if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
+            logger::error(
+                "GFX",
+                &format!("DXGI device lost in Present: 0x{:08X}; scheduling GPU recovery", present_hr.0 as u32),
+            );
+            self.needs_gpu_recovery = true;
+            self.set_perf_timer(false);
+            return;
+        }
+
+        let frame_us = frame_start.elapsed().as_micros();
+        if present_hr == DXGI_STATUS_OCCLUDED && frame_us < 1200 {
+            self.occluded_streak = self.occluded_streak.saturating_add(1);
+            if self.occluded_streak >= 12 {
+                // Truly occluded (lock screen / monitor off / fullscreen exclusive): VSync stopped blocking.
+                if !self.is_occluded {
+                    self.is_occluded = true;
+                    logger::info("GFX", "Display occluded without VSync; throttling to low-power mode");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                return;
+            }
+        } else {
+            self.occluded_streak = 0;
+            if self.is_occluded {
+                self.is_occluded = false;
+                logger::info("GFX", "Display VSync resumed; restoring native refresh rate");
+            }
+        }
+
+        if !cfg.performance_mode && frame_us < 1000 {
+            self.fast_frame_streak = self.fast_frame_streak.saturating_add(1);
+            if self.fast_frame_streak >= 20 {
+                // Anti-spin safety guard for virtual/RDP displays with non-blocking VSync
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        } else {
+            self.fast_frame_streak = 0;
+        }
+
+        // Update FPS meter
+        self.fps_frames += 1;
+        let win_elapsed = self.fps_window_start.elapsed().as_secs_f32();
+        if win_elapsed >= 1.0 {
+            self.current_fps = (self.fps_frames as f32) / win_elapsed;
+            self.fps_frames = 0;
+            self.fps_window_start = Instant::now();
+            if !self.fps_logged && self.created_at.elapsed().as_secs() >= 3 {
+                self.fps_logged = true;
+                logger::info(
+                    "PERF",
+                    &format!(
+                        "Live render={:.1} FPS (perf_mode={}) | WASAPI bands=[{:.2}, {:.2}, {:.2}, {:.2}]",
+                        self.current_fps,
+                        cfg.performance_mode,
+                        spectrum_levels[0],
+                        spectrum_levels[1],
+                        spectrum_levels[2],
+                        spectrum_levels[3]
+                    ),
+                );
+            }
+        }
+
+        // Performance Mode uses gentle 33ms timer; Standard Mode uses uncapped VSync loop in main()!
+        self.set_perf_timer(cfg.performance_mode && (fast_animating || ambient_playing));
+    }
+}
+
+impl Drop for IslandWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+fn primary_monitor_origin_width() -> (i32, i32, i32) {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let rc = info.rcMonitor;
+            return (rc.left, rc.top, rc.right - rc.left);
+        }
+    }
+    (0, 0, 1920)
+}

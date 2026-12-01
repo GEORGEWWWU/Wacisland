@@ -1,0 +1,183 @@
+use std::collections::HashMap;
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F;
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext5, ID2D1SvgDocument};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IconKind {
+    Play,
+    Pause,
+    SkipPrev,
+    SkipNext,
+    Music,
+    Settings,
+    Sliders,
+    Sparkles,
+    Layers,
+    Info,
+    Close,
+    Minimize,
+    Reset,
+    Check,
+    Cpu,
+    Clock,
+    Folder,
+    Eye,
+    Brand,
+}
+
+/// GPU-native SVG icon cache backed by Direct2D 1.3 `ID2D1SvgDocument`.
+/// Zero external SVG rasterizer bloat, razor-sharp at every DPI.
+pub struct SvgIconCache {
+    docs: HashMap<(IconKind, u32), ID2D1SvgDocument>,
+}
+
+impl SvgIconCache {
+    pub fn new() -> Self {
+        Self {
+            docs: HashMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.docs.clear();
+    }
+
+    /// Draws a crisp GPU vector SVG icon centered at `(x, y)` with logical size `size` (dp).
+    pub fn draw(
+        &mut self,
+        dc: &ID2D1DeviceContext5,
+        icon: IconKind,
+        x: f32,
+        y: f32,
+        size: f32,
+        rgb_hex: u32,
+        opacity: f32,
+    ) {
+        let alpha_q = (opacity.clamp(0.0, 1.0) * 20.0).round() as u32;
+        let key = (icon, (rgb_hex & 0x00FF_FFFF) | (alpha_q << 24));
+
+        if !self.docs.contains_key(&key) {
+            let xml = build_svg_xml(icon, rgb_hex, alpha_q as f32 / 20.0);
+            if let Some(stream) = unsafe { SHCreateMemStream(Some(xml.as_bytes())) } {
+                let vp = D2D_SIZE_F {
+                    width: 24.0,
+                    height: 24.0,
+                };
+                if let Ok(doc) = unsafe { dc.CreateSvgDocument(&stream, vp) } {
+                    self.docs.insert(key, doc);
+                }
+            }
+        }
+
+        if let Some(doc) = self.docs.get(&key) {
+            unsafe {
+                let mut prev = Matrix3x2::default();
+                dc.GetTransform(&mut prev);
+                let scale = size / 24.0;
+                let tx = x - size * 0.5;
+                let ty = y - size * 0.5;
+                let mat = Matrix3x2 {
+                    M11: scale,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: scale,
+                    M31: tx,
+                    M32: ty,
+                };
+                let combined = mat * prev;
+                dc.SetTransform(&combined);
+                dc.DrawSvgDocument(doc);
+                dc.SetTransform(&prev);
+            }
+        }
+    }
+}
+
+fn build_svg_xml(icon: IconKind, rgb_hex: u32, opacity: f32) -> String {
+    let color = format!("#{:06X}", rgb_hex & 0x00FF_FFFF);
+    let body = match icon {
+        IconKind::Play => format!(
+            r#"<path d="M7.5 5.25C7.5 4.35 8.48 3.8 9.25 4.27L19.1 10.27C19.83 10.72 19.83 11.78 19.1 12.23L9.25 18.23C8.48 18.7 7.5 18.15 7.5 17.25Z" fill="{c}" fill-opacity="{o:.2}"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Pause => format!(
+            r#"<rect x="6.5" y="4.5" width="4" height="15" rx="1.6" fill="{c}" fill-opacity="{o:.2}"/><rect x="13.5" y="4.5" width="4" height="15" rx="1.6" fill="{c}" fill-opacity="{o:.2}"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::SkipPrev => format!(
+            r#"<rect x="5" y="5.5" width="2.4" height="13" rx="1.2" fill="{c}" fill-opacity="{o:.2}"/><path d="M18.5 6.4C18.5 5.6 17.6 5.1 16.92 5.55L9.6 10.4C9.0 10.8 9.0 11.7 9.6 12.1L16.92 16.95C17.6 17.4 18.5 16.9 18.5 16.1Z" fill="{c}" fill-opacity="{o:.2}"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::SkipNext => format!(
+            r#"<rect x="16.6" y="5.5" width="2.4" height="13" rx="1.2" fill="{c}" fill-opacity="{o:.2}"/><path d="M5.5 6.4C5.5 5.6 6.4 5.1 7.08 5.55L14.4 10.4C15.0 10.8 15.0 11.7 14.4 12.1L7.08 16.95C6.4 17.4 5.5 16.9 5.5 16.1Z" fill="{c}" fill-opacity="{o:.2}"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Music => format!(
+            r#"<path d="M9 18V6.5L19 4.5V16" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.5" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2"/><circle cx="16.5" cy="16" r="2.5" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Settings => format!(
+            r#"<circle cx="12" cy="12" r="3.2" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Sliders => format!(
+            r#"<line x1="4" y1="6" x2="20" y2="6" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linecap="round"/><circle cx="9" cy="6" r="2.2" fill="{c}" fill-opacity="{o:.2}"/><line x1="4" y1="12" x2="20" y2="12" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linecap="round"/><circle cx="15.5" cy="12" r="2.2" fill="{c}" fill-opacity="{o:.2}"/><line x1="4" y1="18" x2="20" y2="18" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linecap="round"/><circle cx="10.5" cy="18" r="2.2" fill="{c}" fill-opacity="{o:.2}"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Sparkles => format!(
+            r#"<path d="M12 3L13.9 8.8L19.7 10.7L13.9 12.6L12 18.4L10.1 12.6L4.3 10.7L10.1 8.8Z" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.85" stroke-linejoin="round"/><path d="M19 16L19.8 18.2L22 19L19.8 19.8L19 22L18.2 19.8L16 19L18.2 18.2Z" fill="{c}" fill-opacity="{o:.2}"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Layers => format!(
+            r#"<polygon points="12,3 21,7.8 12,12.6 3,7.8" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linejoin="round"/><polyline points="3,12.5 12,17.2 21,12.5" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><polyline points="3,16.8 12,21.5 21,16.8" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Info => format!(
+            r#"<circle cx="12" cy="12" r="9" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9"/><line x1="12" y1="11" x2="12" y2="16.2" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="7.8" r="1.15" fill="{c}" fill-opacity="{o:.2}"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Close => format!(
+            r#"<line x1="6.5" y1="6.5" x2="17.5" y2="17.5" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2" stroke-linecap="round"/><line x1="17.5" y1="6.5" x2="6.5" y2="17.5" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2" stroke-linecap="round"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Minimize => format!(
+            r#"<line x1="6" y1="12.5" x2="18" y2="12.5" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2" stroke-linecap="round"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Reset => format!(
+            r#"<path d="M4.5 12a7.5 7.5 0 1 0 2.1-5.2L4.5 8.9" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><polyline points="4.5,4.2 4.5,8.9 9.2,8.9" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Check => format!(
+            r#"<polyline points="5.5,12.5 10,17 18.8,7.5" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Cpu => format!(
+            r#"<rect x="6" y="6" width="12" height="12" rx="2.2" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.85"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.8" fill="{c}" fill-opacity="{o:.2}"/><line x1="9" y1="3" x2="9" y2="6" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.8" stroke-linecap="round"/><line x1="15" y1="3" x2="15" y2="6" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.8" stroke-linecap="round"/><line x1="9" y1="18" x2="9" y2="21" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.8" stroke-linecap="round"/><line x1="15" y1="18" x2="15" y2="21" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.8" stroke-linecap="round"/><line x1="3" y1="9" x2="6" y2="9" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.8" stroke-linecap="round"/><line x1="3" y1="15" x2="6" y2="15" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.8" stroke-linecap="round"/><line x1="18" y1="9" x2="21" y2="9" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.8" stroke-linecap="round"/><line x1="18" y1="15" x2="21" y2="15" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.8" stroke-linecap="round"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Clock => format!(
+            r#"<circle cx="12" cy="12" r="8.8" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9"/><polyline points="12,7.2 12,12 15.6,14.2" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Folder => format!(
+            r#"<path d="M3.5 7.5A2 2 0 0 1 5.5 5.5H9.6L11.5 7.6H18.5A2 2 0 0 1 20.5 9.6V17A2 2 0 0 1 18.5 19H5.5A2 2 0 0 1 3.5 17Z" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linejoin="round"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Eye => format!(
+            r#"<path d="M2.5 12C4.6 7.8 8 5.8 12 5.8C16 5.8 19.4 7.8 21.5 12C19.4 16.2 16 18.2 12 18.2C8 18.2 4.6 16.2 2.5 12Z" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.8" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9"/>"#,
+            c = color, o = opacity
+        ),
+        IconKind::Brand => format!(
+            r#"<rect x="2" y="6.5" width="20" height="11" rx="5.5" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="1.9"/><circle cx="7.4" cy="12" r="2.5" fill="{c}" fill-opacity="{o:.2}"/><rect x="12.4" y="10.2" width="1.6" height="3.6" rx="0.8" fill="{c}" fill-opacity="{o:.2}"/><rect x="14.9" y="8.8" width="1.6" height="6.4" rx="0.8" fill="{c}" fill-opacity="{o:.2}"/><rect x="17.4" y="10.6" width="1.6" height="2.8" rx="0.8" fill="{c}" fill-opacity="{o:.2}"/>"#,
+            c = color, o = opacity
+        ),
+    };
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">{}</svg>"#,
+        body
+    )
+}

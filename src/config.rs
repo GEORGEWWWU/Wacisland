@@ -1,0 +1,134 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+use crate::logger;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassMaterial {
+    #[serde(alias = "Obsidian")]
+    Solid,
+    #[serde(alias = "LiquidGlass")]
+    Acrylic,
+}
+
+impl GlassMaterial {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Solid => "实体纯色",
+            Self::Acrylic => "亚克力磨砂",
+        }
+    }
+
+    pub fn subtitle_zh(self) -> &'static str {
+        match self {
+            Self::Solid => "纯净无边框纯黑填充，零背景合成开销",
+            Self::Acrylic => "Win10 / Win11 实时桌面高斯模糊磨砂融合",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpandTrigger {
+    Hover,
+    Click,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub material: GlassMaterial,
+    pub performance_mode: bool,
+    pub blur_strength: f32,
+    pub glass_opacity: f32,
+    pub accent_from_cover: bool,
+    pub transition_blur: bool,
+    pub top_offset: f32,
+    pub compact_width: f32,
+    pub expanded_width: f32,
+    pub expand_trigger: ExpandTrigger,
+    pub show_compact_title: bool,
+    pub show_when_idle: bool,
+    pub show_visualizer: bool,
+    pub spring_stiffness: f32,
+    pub dark_settings_theme: bool,
+    pub hidden: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            material: GlassMaterial::Acrylic,
+            performance_mode: false,
+            blur_strength: 22.0,
+            glass_opacity: 0.72,
+            accent_from_cover: true,
+            transition_blur: true,
+            top_offset: 10.0,
+            compact_width: 260.0,
+            expanded_width: 428.0,
+            expand_trigger: ExpandTrigger::Hover,
+            show_compact_title: true,
+            show_when_idle: true,
+            show_visualizer: true,
+            spring_stiffness: 290.0,
+            dark_settings_theme: true,
+            hidden: false,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Portable config path next to Wacisland.exe (never touches C: when portable).
+    pub fn config_path() -> PathBuf {
+        if let Ok(mut exe) = std::env::current_exe() {
+            exe.set_file_name("wacisland.json");
+            return exe;
+        }
+        PathBuf::from("wacisland.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        if let Ok(text) = fs::read_to_string(&path) {
+            let clean = text.trim_start_matches('\u{FEFF}');
+            match serde_json::from_str::<Self>(clean) {
+                Ok(mut cfg) => {
+                    cfg.sanitize();
+                    logger::info(
+                        "CONFIG",
+                        &format!(
+                            "Loaded config from {:?} (material={:?}, perf_mode={})",
+                            path, cfg.material, cfg.performance_mode
+                        ),
+                    );
+                    return cfg;
+                }
+                Err(err) => {
+                    logger::warn("CONFIG", &format!("Config parse failed, using defaults: {}", err));
+                }
+            }
+        }
+        let def = Self::default();
+        logger::info("CONFIG", "Using default configuration");
+        def
+    }
+
+    pub fn save(&self) {
+        let path = Self::config_path();
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            if let Err(err) = fs::write(&path, text) {
+                logger::error("CONFIG", &format!("Failed to save {:?}: {}", path, err));
+            }
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.blur_strength = self.blur_strength.clamp(4.0, 36.0);
+        self.glass_opacity = self.glass_opacity.clamp(0.35, 0.96);
+        self.top_offset = self.top_offset.clamp(0.0, 48.0);
+        self.compact_width = self.compact_width.clamp(200.0, 340.0);
+        self.expanded_width = self.expanded_width.clamp(368.0, 500.0);
+        self.spring_stiffness = self.spring_stiffness.clamp(160.0, 460.0);
+    }
+}

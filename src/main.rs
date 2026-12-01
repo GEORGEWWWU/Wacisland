@@ -1,0 +1,651 @@
+#![windows_subsystem = "windows"]
+
+mod audio;
+mod config;
+mod gfx;
+mod island;
+mod logger;
+mod physics;
+mod settings;
+mod smtc;
+mod tray;
+
+use std::cell::RefCell;
+
+use windows::core::w;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowThreadProcessId,
+    PeekMessageW, PostQuitMessage, RegisterWindowMessageW, SendMessageTimeoutW, TranslateMessage,
+    MSG, PM_REMOVE, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
+    WM_RBUTTONUP, WM_TIMER,
+};
+
+use crate::audio::AudioSpectrum;
+use crate::config::{AppConfig, GlassMaterial};
+use crate::gfx::backdrop::CompositionHost;
+use crate::gfx::GpuContext;
+use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_FRAME_ID};
+use crate::settings::{SettingsAction, SettingsWindow, SETTINGS_TELEMETRY_TIMER_ID};
+use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
+use crate::tray::{
+    TrayIcon, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_SOLID, MENU_OPEN_LOG, MENU_OPEN_SETTINGS,
+    MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PERF, WM_APP_TRAY,
+};
+
+struct AppState {
+    gpu: GpuContext,
+    comp_host: CompositionHost,
+    cfg: AppConfig,
+    smtc: SmtcController,
+    audio: AudioSpectrum,
+    island: IslandWindow,
+    settings: Option<SettingsWindow>,
+    _tray: TrayIcon,
+    activate_msg: u32,
+}
+
+thread_local! {
+    static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn main() {
+    logger::init();
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let activate_msg = unsafe { RegisterWindowMessageW(w!("Wacisland_Activate_Settings_v1")) };
+
+    // Single-instance guard with direct HWND targeting & hung-zombie auto-recovery
+    let _mutex = unsafe {
+        let mut m = CreateMutexW(None, false, w!("Global\\Wacisland_SingleInstance_v1"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            logger::info("BOOT", "Secondary instance detected; locating existing Wacisland window");
+            if let Ok(existing_hwnd) = FindWindowW(w!("Wacisland_MainPill_Class"), None) {
+                let mut _res: usize = 0;
+                let ok = SendMessageTimeoutW(
+                    existing_hwnd,
+                    activate_msg,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                    2000,
+                    Some(&mut _res),
+                );
+                if ok.0 != 0 {
+                    logger::info("BOOT", "Existing instance responded and activated Settings");
+                    CoUninitialize();
+                    return;
+                }
+                // Existing instance is hung/unresponsive -> terminate zombie and take over!
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(existing_hwnd, Some(&mut pid));
+                logger::warn(
+                    "BOOT",
+                    &format!("Existing instance (PID={}) is unresponsive; terminating zombie to recover", pid),
+                );
+                if pid != 0 {
+                    if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                        let _ = TerminateProcess(proc_h, 1);
+                        let _ = CloseHandle(proc_h);
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                    }
+                }
+                if let Ok(h) = m {
+                    let _ = CloseHandle(h);
+                }
+                m = CreateMutexW(None, false, w!("Global\\Wacisland_SingleInstance_v1"));
+            } else {
+                logger::warn("BOOT", "Mutex exists but main window not found; retrying briefly");
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if let Ok(existing_hwnd) = FindWindowW(w!("Wacisland_MainPill_Class"), None) {
+                    let mut _res: usize = 0;
+                    let _ = SendMessageTimeoutW(
+                        existing_hwnd,
+                        activate_msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                        2000,
+                        Some(&mut _res),
+                    );
+                    CoUninitialize();
+                    return;
+                }
+            }
+        }
+        m.ok()
+    };
+
+    if let Err(err) = run_app(activate_msg) {
+        logger::error("BOOT", &format!("Fatal initialization error: {:?}", err));
+        let msg = format!("Wacisland 初始化失败：\n{:?}", err);
+        let wmsg = windows::core::HSTRING::from(msg);
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                None,
+                &wmsg,
+                w!("Wacisland"),
+                windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+            );
+        }
+    }
+
+    logger::info("BOOT", "========== Wacisland clean shutdown ==========");
+    unsafe {
+        CoUninitialize();
+    }
+}
+
+fn run_app(activate_msg: u32) -> windows::core::Result<()> {
+    let cfg = AppConfig::load();
+    let gpu = GpuContext::new()?;
+    logger::info(
+        "GFX",
+        &format!(
+            "GPU initialized: '{}' (hardware={})",
+            gpu.gpu_name, gpu.is_hardware
+        ),
+    );
+    let comp_host = CompositionHost::new()?;
+    let smtc = SmtcController::start();
+    let audio = AudioSpectrum::start();
+    let island = IslandWindow::create(&gpu, &comp_host, &cfg, island_wndproc)?;
+    smtc.set_notify_hwnd(island.hwnd);
+    let tray = TrayIcon::new(island.hwnd);
+
+    let open_settings_on_start = std::env::args().any(|a| a == "--settings");
+
+    let mut state = AppState {
+        gpu,
+        comp_host,
+        cfg,
+        smtc,
+        audio,
+        island,
+        settings: None,
+        _tray: tray,
+        activate_msg,
+    };
+
+    let snap = state.smtc.snapshot();
+    sync_audio_capture(&state.audio, &state.cfg, &snap);
+    let levels = state.audio.levels();
+    state
+        .island
+        .tick_and_render(&state.gpu, &state.cfg, &snap, levels);
+
+    if open_settings_on_start {
+        open_or_focus_settings(&mut state);
+    }
+
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(state);
+    });
+
+    // Hybrid event loop:
+    // - Uncapped native VSync (`PeekMessageW` + `Present(1,0)`) whenever animating or playing in Standard Mode!
+    // - Pure zero-CPU blocking `GetMessageW` when idle, occluded, or in Performance Mode!
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            let (continuous_uncapped, needs_recovery) = APP.with(|cell| {
+                if let Ok(opt) = cell.try_borrow() {
+                    if let Some(app) = opt.as_ref() {
+                        let rec = app.island.needs_gpu_recovery;
+                        let cont = !rec
+                            && !app.cfg.performance_mode
+                            && app.island.needs_continuous_render(&app.cfg, &app.smtc.snapshot());
+                        return (cont, rec);
+                    }
+                }
+                (false, false)
+            });
+
+            if needs_recovery {
+                APP.with(|cell| {
+                    if let Ok(mut opt) = cell.try_borrow_mut() {
+                        if let Some(app) = opt.as_mut() {
+                            recover_gpu_pipeline(app);
+                        }
+                    }
+                });
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                continue;
+            }
+
+            if continuous_uncapped {
+                let mut quit = false;
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        quit = true;
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if quit {
+                    break;
+                }
+
+                // Render & present immediately on hardware VSync (60/120/144/165/240 FPS uncapped!)
+                APP.with(|cell| {
+                    if let Ok(mut opt) = cell.try_borrow_mut() {
+                        if let Some(app) = opt.as_mut() {
+                            let snap = app.smtc.snapshot();
+                            sync_audio_capture(&app.audio, &app.cfg, &snap);
+                            let levels = app.audio.levels();
+                            app.island
+                                .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                        }
+                    }
+                });
+            } else {
+                let res = GetMessageW(&mut msg, None, 0, 0);
+                if !res.as_bool() || res.0 == -1 {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    APP.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    Ok(())
+}
+
+fn sync_audio_capture(audio: &AudioSpectrum, cfg: &AppConfig, snap: &crate::smtc::MediaSnapshot) {
+    let want_audio = snap.has_session && snap.is_playing && cfg.show_visualizer && !cfg.hidden;
+    audio.set_active(want_audio);
+}
+
+fn recover_gpu_pipeline(app: &mut AppState) {
+    logger::warn("GFX", "Attempting automatic GPU / SwapChain recovery after device loss...");
+    app.settings = None;
+    match GpuContext::new() {
+        Ok(new_gpu) => {
+            match IslandWindow::create(&new_gpu, &app.comp_host, &app.cfg, island_wndproc) {
+                Ok(new_island) => {
+                    app.smtc.set_notify_hwnd(new_island.hwnd);
+                    app._tray = TrayIcon::new(new_island.hwnd);
+                    app.gpu = new_gpu;
+                    app.island = new_island;
+                    let snap = app.smtc.snapshot();
+                    let levels = app.audio.levels();
+                    app.island.tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                    logger::info("GFX", "GPU / SwapChain recovery succeeded");
+                }
+                Err(err) => {
+                    logger::error("GFX", &format!("GPU recovery IslandWindow::create failed: {:?}", err));
+                }
+            }
+        }
+        Err(err) => {
+            logger::error("GFX", &format!("GPU recovery GpuContext::new failed: {:?}", err));
+        }
+    }
+}
+
+fn open_or_focus_settings(app: &mut AppState) {
+    if let Some(ref sw) = app.settings {
+        sw.focus();
+        return;
+    }
+    match SettingsWindow::create(&app.gpu, &app.comp_host, &app.cfg, settings_wndproc) {
+        Ok(mut sw) => {
+            logger::info("SETTINGS", "Settings window opened");
+            let snap = app.smtc.snapshot();
+            sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+            app.settings = Some(sw);
+        }
+        Err(err) => {
+            logger::error("SETTINGS", &format!("Failed to open Settings: {:?}", err));
+        }
+    }
+}
+
+fn close_settings(app: &mut AppState) {
+    if app.settings.take().is_some() {
+        app.gpu.trim_gpu_memory();
+        unsafe {
+            let _ = EmptyWorkingSet(GetCurrentProcess());
+        }
+        let (ws, priv_mb) = crate::gfx::get_process_memory_mb();
+        logger::info(
+            "SETTINGS",
+            &format!(
+                "Settings window destroyed & trimmed (WS={:.2} MB, PrivateCommit={:.2} MB)",
+                ws, priv_mb
+            ),
+        );
+    }
+}
+
+fn open_log_file() {
+    let path = logger::log_path();
+    let wide = windows::core::HSTRING::from(path.as_os_str());
+    unsafe {
+        ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOW);
+    }
+}
+
+fn handle_island_event(app: &mut AppState, ev: IslandEvent) {
+    match ev {
+        IslandEvent::None => {}
+        IslandEvent::OpenSettings => open_or_focus_settings(app),
+        IslandEvent::ShowContextMenu(x, y) => {
+            TrayIcon::show_menu(
+                app.island.hwnd,
+                &app.cfg,
+                app.island.expanded,
+                Some(x),
+                Some(y),
+            );
+        }
+        IslandEvent::MediaCmd(cmd) => {
+            app.smtc.send(cmd);
+        }
+    }
+}
+
+fn loword_i32(lp: LPARAM) -> i32 {
+    (lp.0 & 0xFFFF) as i16 as i32
+}
+
+fn hiword_i32(lp: LPARAM) -> i32 {
+    ((lp.0 >> 16) & 0xFFFF) as i16 as i32
+}
+
+unsafe extern "system" fn island_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let mut handled = false;
+
+    APP.with(|cell| {
+        let Ok(mut opt) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = opt.as_mut() else {
+            return;
+        };
+
+        if msg == app.activate_msg && app.activate_msg != 0 {
+            logger::info("BOOT", "Activated by secondary instance -> raising island & opening Settings");
+            if app.cfg.hidden {
+                app.cfg.hidden = false;
+                app.cfg.save();
+            }
+            app.island.raise_topmost();
+            app.island.mark_dirty();
+            let snap = app.smtc.snapshot();
+            sync_audio_capture(&app.audio, &app.cfg, &snap);
+            let levels = app.audio.levels();
+            app.island.tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+            open_or_focus_settings(app);
+            handled = true;
+            return;
+        }
+
+        match msg {
+            WM_TIMER => {
+                if wparam.0 == TIMER_CURSOR_POLL_ID {
+                    app.island.poll_cursor(&app.cfg);
+                    // If dirty while in Performance Mode or idle, render immediately
+                    if app.cfg.performance_mode || !app.island.needs_continuous_render(&app.cfg, &app.smtc.snapshot()) {
+                        let snap = app.smtc.snapshot();
+                        sync_audio_capture(&app.audio, &app.cfg, &snap);
+                        let levels = app.audio.levels();
+                        app.island
+                            .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                    }
+                    handled = true;
+                } else if wparam.0 == TIMER_PERF_FRAME_ID {
+                    let snap = app.smtc.snapshot();
+                    sync_audio_capture(&app.audio, &app.cfg, &snap);
+                    let levels = app.audio.levels();
+                    app.island
+                        .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                    handled = true;
+                }
+            }
+            WM_APP_SMTC_UPDATED => {
+                let snap = app.smtc.snapshot();
+                sync_audio_capture(&app.audio, &app.cfg, &snap);
+                let levels = app.audio.levels();
+                app.island.mark_dirty();
+                app.island
+                    .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                if let Some(ref mut sw) = app.settings {
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                }
+                handled = true;
+            }
+            WM_MOUSEMOVE => {
+                app.island.on_mouse_move(loword_i32(lparam), hiword_i32(lparam));
+                handled = true;
+            }
+            WM_LBUTTONDOWN => {
+                app.island.on_lbutton_down(loword_i32(lparam), hiword_i32(lparam));
+                handled = true;
+            }
+            WM_LBUTTONUP => {
+                let snap = app.smtc.snapshot();
+                let ev = app.island.on_lbutton_up(
+                    loword_i32(lparam),
+                    hiword_i32(lparam),
+                    &app.cfg,
+                    &snap,
+                );
+                handle_island_event(app, ev);
+                handled = true;
+            }
+            WM_RBUTTONUP => {
+                let ev = app.island.on_rbutton_up();
+                handle_island_event(app, ev);
+                handled = true;
+            }
+            WM_DISPLAYCHANGE => {
+                app.island.recenter_on_primary();
+                app.island.mark_dirty();
+                handled = true;
+            }
+            WM_APP_TRAY => {
+                let ev = (lparam.0 & 0xFFFF) as u32;
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    open_or_focus_settings(app);
+                } else if ev == WM_RBUTTONUP {
+                    TrayIcon::show_menu(app.island.hwnd, &app.cfg, app.island.expanded, None, None);
+                }
+                handled = true;
+            }
+            WM_COMMAND => {
+                let cmd_id = wparam.0 & 0xFFFF;
+                let mut cfg_dirty = false;
+                match cmd_id {
+                    MENU_OPEN_SETTINGS => open_or_focus_settings(app),
+                    MENU_TOGGLE_EXPAND => {
+                        let next = !app.island.expanded;
+                        app.island.set_expanded(next);
+                    }
+                    MENU_MAT_SOLID => {
+                        app.cfg.material = GlassMaterial::Solid;
+                        logger::info("CONFIG", "Material switched to Solid via menu");
+                        cfg_dirty = true;
+                    }
+                    MENU_MAT_ACRYLIC => {
+                        app.cfg.material = GlassMaterial::Acrylic;
+                        logger::info("CONFIG", "Material switched to Acrylic via menu");
+                        cfg_dirty = true;
+                    }
+                    MENU_TOGGLE_PERF => {
+                        app.cfg.performance_mode = !app.cfg.performance_mode;
+                        logger::info(
+                            "CONFIG",
+                            &format!("Performance mode -> {}", app.cfg.performance_mode),
+                        );
+                        cfg_dirty = true;
+                    }
+                    MENU_TOGGLE_HIDE => {
+                        app.cfg.hidden = !app.cfg.hidden;
+                        logger::info("CONFIG", &format!("Hidden -> {}", app.cfg.hidden));
+                        cfg_dirty = true;
+                    }
+                    MENU_OPEN_LOG => open_log_file(),
+                    MENU_EXIT => {
+                        logger::info("APP", "Exit requested from menu");
+                        PostQuitMessage(0);
+                    }
+                    _ => {}
+                }
+                if cfg_dirty {
+                    app.cfg.save();
+                    let snap = app.smtc.snapshot();
+                    sync_audio_capture(&app.audio, &app.cfg, &snap);
+                    let levels = app.audio.levels();
+                    app.island.mark_dirty();
+                    app.island
+                        .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                    if let Some(ref mut sw) = app.settings {
+                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    }
+                }
+                handled = true;
+            }
+            WM_CLOSE => {
+                PostQuitMessage(0);
+                handled = true;
+            }
+            _ => {}
+        }
+    });
+
+    if handled {
+        LRESULT(0)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn settings_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let mut handled = false;
+    let mut should_close = false;
+
+    APP.with(|cell| {
+        let Ok(mut opt) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = opt.as_mut() else {
+            return;
+        };
+        let Some(ref mut sw) = app.settings else {
+            return;
+        };
+        if sw.hwnd != hwnd {
+            return;
+        }
+
+        match msg {
+            WM_MOUSEMOVE => {
+                let act = sw.on_mouse_move(loword_i32(lparam), hiword_i32(lparam), &mut app.cfg);
+                let snap = app.smtc.snapshot();
+                sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                if matches!(act, SettingsAction::ConfigChanged) {
+                    sync_audio_capture(&app.audio, &app.cfg, &snap);
+                    let levels = app.audio.levels();
+                    app.island.mark_dirty();
+                    app.island
+                        .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                }
+                handled = true;
+            }
+            WM_LBUTTONDOWN => {
+                let act = sw.on_lbutton_down(loword_i32(lparam), hiword_i32(lparam), &mut app.cfg);
+                match act {
+                    SettingsAction::CloseRequested => {
+                        should_close = true;
+                    }
+                    SettingsAction::MediaCmd(cmd) => {
+                        app.smtc.send(cmd);
+                        let snap = app.smtc.snapshot();
+                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    }
+                    SettingsAction::ConfigChanged => {
+                        let snap = app.smtc.snapshot();
+                        sync_audio_capture(&app.audio, &app.cfg, &snap);
+                        let levels = app.audio.levels();
+                        app.island.mark_dirty();
+                        app.island
+                            .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    }
+                    SettingsAction::None => {
+                        let snap = app.smtc.snapshot();
+                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    }
+                }
+                handled = true;
+            }
+            WM_LBUTTONUP => {
+                sw.on_lbutton_up(&app.cfg);
+                let snap = app.smtc.snapshot();
+                sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                handled = true;
+            }
+            WM_TIMER => {
+                if wparam.0 == SETTINGS_TELEMETRY_TIMER_ID {
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    handled = true;
+                }
+            }
+            WM_CLOSE => {
+                should_close = true;
+                handled = true;
+            }
+            _ => {}
+        }
+    });
+
+    if should_close {
+        APP.with(|cell| {
+            if let Ok(mut opt) = cell.try_borrow_mut() {
+                if let Some(app) = opt.as_mut() {
+                    close_settings(app);
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+
+    if handled {
+        LRESULT(0)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
