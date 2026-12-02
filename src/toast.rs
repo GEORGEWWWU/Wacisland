@@ -15,7 +15,11 @@ use windows::Win32::Media::Audio::{
     CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
 };
 use windows::Win32::Media::Multimedia::mciSendStringW;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadInformation, ThreadMemoryPriority, MEMORY_PRIORITY_BELOW_NORMAL,
@@ -24,6 +28,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::config::ToastSound;
+use crate::gfx::album_art::AlbumArt;
 use crate::logger;
 
 pub const WM_APP_TOAST_RECEIVED: u32 = WM_APP + 21;
@@ -36,6 +41,9 @@ pub struct ToastNotification {
     pub title: String,
     pub body: String,
     pub time_label: String,
+    pub avatar: Option<Arc<AlbumArt>>,
+    pub avatar_circle: bool,
+    pub app_icon: Option<Arc<AlbumArt>>,
     pub received_at: Instant,
 }
 
@@ -60,7 +68,7 @@ impl ToastController {
 
         let _ = thread::Builder::new()
             .name("wacisland-toast".into())
-            .stack_size(256 * 1024)
+            .stack_size(384 * 1024)
             .spawn(move || {
                 toast_worker_loop(l_clone, e_clone, s_clone, h_clone);
             });
@@ -144,6 +152,14 @@ struct WinSqlite {
     busy_timeout: Sqlite3BusyTimeout,
 }
 
+struct RawToastRow {
+    id: i64,
+    primary_id: String,
+    asset_display_name: String,
+    asset_icon_uri: String,
+    payload: String,
+}
+
 impl WinSqlite {
     fn load() -> Option<Self> {
         unsafe {
@@ -194,13 +210,16 @@ impl WinSqlite {
         }
     }
 
-    fn query_new_toasts(&self, db_path: &Path, after_id: i64) -> Vec<(i64, String, String)> {
+    fn query_new_toasts(&self, db_path: &Path, after_id: i64) -> Vec<RawToastRow> {
         let mut results = Vec::new();
         let Ok(path_c) = CString::new(db_path.to_string_lossy().as_bytes()) else {
             return results;
         };
         let sql = format!(
-            "SELECT n.Id, COALESCE(h.PrimaryId, ''), COALESCE(CAST(n.Payload AS TEXT), '') \
+            "SELECT n.Id, COALESCE(h.PrimaryId, ''), \
+                    COALESCE((SELECT a.AssetValue FROM HandlerAssets a WHERE a.HandlerId = n.HandlerId AND a.AssetKey = 'DisplayName' LIMIT 1), ''), \
+                    COALESCE((SELECT a.AssetValue FROM HandlerAssets a WHERE a.HandlerId = n.HandlerId AND a.AssetKey = 'IconUri' LIMIT 1), ''), \
+                    COALESCE(CAST(n.Payload AS TEXT), '') \
              FROM Notification n \
              LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
              WHERE n.Type = 'toast' AND n.Id > {} \
@@ -220,10 +239,13 @@ impl WinSqlite {
             let mut stmt: *mut c_void = std::ptr::null_mut();
             if (self.prepare_v2)(db, sql_c.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK && !stmt.is_null() {
                 while (self.step)(stmt) == SQLITE_ROW {
-                    let id = (self.column_int64)(stmt, 0);
-                    let primary_id = self.col_string(stmt, 1);
-                    let payload = self.col_string(stmt, 2);
-                    results.push((id, primary_id, payload));
+                    results.push(RawToastRow {
+                        id: (self.column_int64)(stmt, 0),
+                        primary_id: self.col_string(stmt, 1),
+                        asset_display_name: self.col_string(stmt, 2),
+                        asset_icon_uri: self.col_string(stmt, 3),
+                        payload: self.col_string(stmt, 4),
+                    });
                 }
                 (self.finalize)(stmt);
             }
@@ -271,8 +293,66 @@ fn unescape_xml(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
-/// Extracts `<text ...>...</text>` elements in order from Windows Toast XML payload.
-fn parse_toast_xml_texts(xml: &str) -> (String, String) {
+fn read_registry_string(root: HKEY, subkey: &str, value: &str) -> Option<String> {
+    let subkey_w = windows::core::HSTRING::from(subkey);
+    let value_w = windows::core::HSTRING::from(value);
+    let mut size: u32 = 0;
+    unsafe {
+        if RegGetValueW(root, &subkey_w, &value_w, RRF_RT_REG_SZ, None, None, Some(&mut size)).is_err() || size < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize + 1) / 2];
+        if RegGetValueW(
+            root,
+            &subkey_w,
+            &value_w,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn lookup_aumid_registry(primary_id: &str) -> (Option<String>, Option<String>) {
+    if primary_id.trim().is_empty() {
+        return (None, None);
+    }
+    let key = format!("Software\\Classes\\AppUserModelId\\{}", primary_id.trim());
+    let name = read_registry_string(HKEY_CURRENT_USER, &key, "DisplayName")
+        .or_else(|| read_registry_string(HKEY_LOCAL_MACHINE, &key, "DisplayName"));
+    let icon = read_registry_string(HKEY_CURRENT_USER, &key, "IconUri")
+        .or_else(|| read_registry_string(HKEY_LOCAL_MACHINE, &key, "IconUri"));
+    (name, icon)
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{}=\"", attr);
+    if let Some(pos) = tag.find(&needle) {
+        let rest = &tag[pos + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(unescape_xml(&rest[..end]));
+        }
+    }
+    let needle_sq = format!("{}='", attr);
+    if let Some(pos) = tag.find(&needle_sq) {
+        let rest = &tag[pos + needle_sq.len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(unescape_xml(&rest[..end]));
+        }
+    }
+    None
+}
+
+/// Extracts `<text>` elements and sender avatar (`placement="appLogoOverride"` or fallback `<image>`) from Toast XML.
+fn parse_toast_xml(xml: &str) -> (String, String, Option<String>, bool) {
     let mut texts: Vec<String> = Vec::new();
     let mut rest = xml;
     while let Some(start_tag) = rest.find("<text") {
@@ -290,14 +370,68 @@ fn parse_toast_xml_texts(xml: &str) -> (String, String) {
         }
         rest = &rest[close_tag + 7..];
     }
+
+    let mut avatar_src: Option<String> = None;
+    let mut avatar_circle = true;
+    let mut fallback_img: Option<String> = None;
+    let mut img_rest = xml;
+    while let Some(start_tag) = img_rest.find("<image") {
+        img_rest = &img_rest[start_tag + 6..];
+        let Some(tag_end) = img_rest.find('>') else { break };
+        let tag = &img_rest[..tag_end];
+        if let Some(src) = extract_xml_attr(tag, "src") {
+            let placement = extract_xml_attr(tag, "placement").unwrap_or_default();
+            let crop = extract_xml_attr(tag, "hint-crop").unwrap_or_default();
+            if placement.eq_ignore_ascii_case("appLogoOverride") {
+                avatar_src = Some(src);
+                avatar_circle = !crop.eq_ignore_ascii_case("none");
+                break;
+            } else if fallback_img.is_none() && !placement.eq_ignore_ascii_case("hero") {
+                fallback_img = Some(src);
+            }
+        }
+        img_rest = &img_rest[tag_end + 1..];
+    }
+
     let mut it = texts.into_iter();
     let title = it.next().unwrap_or_default();
     let body = it.collect::<Vec<_>>().join(" ");
-    (title, body)
+    (title, body, avatar_src.or(fallback_img), avatar_circle)
 }
 
-/// Resolves Windows NotificationHandler PrimaryId (AUMID / package name / exe path) into a clean display name.
-fn friendly_app_name(primary_id: &str) -> String {
+fn normalize_local_image_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("file:///")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    // Basic percent-decoding for spaces (%20) and forward slashes
+    let decoded = stripped.replace("%20", " ").replace('/', "\\");
+    let path = PathBuf::from(decoded);
+    path.is_file().then_some(path)
+}
+
+fn decode_local_image(uri: &str) -> Option<Arc<AlbumArt>> {
+    let path = normalize_local_image_path(uri)?;
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    AlbumArt::decode(&bytes).ok().map(Arc::new)
+}
+
+fn friendly_app_name(primary_id: &str, asset_name: &str, reg_name: Option<&str>) -> String {
+    if !asset_name.trim().is_empty() && !asset_name.starts_with("ms-resource:") {
+        return asset_name.trim().to_string();
+    }
+    if let Some(rn) = reg_name {
+        if !rn.trim().is_empty() && !rn.starts_with('@') {
+            return rn.trim().to_string();
+        }
+    }
     let raw = primary_id.trim();
     if raw.is_empty() {
         return "系统通知".to_string();
@@ -330,7 +464,6 @@ fn friendly_app_name(primary_id: &str) -> String {
     if lower.contains("cloudmusic") {
         return "网易云音乐".to_string();
     }
-    // Extract clean basename from exe path or AUMID
     let tail = raw.rsplit(['\\', '/', '!']).next().unwrap_or(raw);
     let cleaned = tail
         .strip_suffix(".exe")
@@ -338,7 +471,7 @@ fn friendly_app_name(primary_id: &str) -> String {
         .unwrap_or(tail);
     let seg = cleaned.split('_').next().unwrap_or(cleaned);
     let short = seg.rsplit('.').next().unwrap_or(seg).trim();
-    if short.is_empty() {
+    if short.is_empty() || short.starts_with('{') {
         "系统通知".to_string()
     } else {
         short.to_string()
@@ -352,6 +485,7 @@ fn toast_worker_loop(
     notify_hwnd: Arc<Mutex<isize>>,
 ) {
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let priority = MEMORY_PRIORITY_INFORMATION {
             MemoryPriority: MEMORY_PRIORITY_BELOW_NORMAL,
         };
@@ -365,10 +499,12 @@ fn toast_worker_loop(
 
     let Some(sqlite) = WinSqlite::load() else {
         logger::warn("TOAST", "winsqlite3.dll unavailable; Toast listener disabled");
+        unsafe { CoUninitialize(); }
         return;
     };
     let Some(db_path) = wpndatabase_path() else {
         logger::warn("TOAST", "wpndatabase.db not found; Toast listener disabled");
+        unsafe { CoUninitialize(); }
         return;
     };
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
@@ -391,30 +527,57 @@ fn toast_worker_loop(
             last_wal_stamp = cur_wal;
 
             let rows = sqlite.query_new_toasts(&db_path, last_id);
-            for (id, primary_id, payload) in rows {
-                if id > last_id {
-                    last_id = id;
+            for row in rows {
+                if row.id > last_id {
+                    last_id = row.id;
                 }
-                let (mut title, body) = parse_toast_xml_texts(&payload);
+                let (mut title, body, avatar_src, avatar_circle) = parse_toast_xml(&row.payload);
                 if title.is_empty() && body.is_empty() {
                     continue;
                 }
-                let app_name = friendly_app_name(&primary_id);
+                let (reg_name, reg_icon) = lookup_aumid_registry(&row.primary_id);
+                let app_name = friendly_app_name(&row.primary_id, &row.asset_display_name, reg_name.as_deref());
                 if title.is_empty() {
                     title = app_name.clone();
                 }
+
+                let avatar = avatar_src.as_deref().and_then(decode_local_image);
+                let icon_uri = if !row.asset_icon_uri.is_empty() {
+                    Some(row.asset_icon_uri.as_str())
+                } else {
+                    reg_icon.as_deref()
+                };
+                let app_icon = icon_uri.and_then(decode_local_image);
+
+                let time_label = current_hhmm();
+                logger::info(
+                    "TOAST",
+                    &format!(
+                        "Id={} app='{}' (primary='{}') title='{}' body='{}' time='{}' avatar='{}'(ok={}) app_icon='{}'(ok={})",
+                        row.id,
+                        app_name,
+                        row.primary_id,
+                        title,
+                        body,
+                        time_label,
+                        avatar_src.as_deref().unwrap_or("-"),
+                        avatar.is_some(),
+                        icon_uri.unwrap_or("-"),
+                        app_icon.is_some(),
+                    ),
+                );
+
                 let notif = ToastNotification {
-                    id: id as u64,
+                    id: row.id as u64,
                     app_name,
                     title,
                     body,
-                    time_label: current_hhmm(),
+                    time_label,
+                    avatar,
+                    avatar_circle,
+                    app_icon,
                     received_at: Instant::now(),
                 };
-                logger::info(
-                    "TOAST",
-                    &format!("Id={} [{}] {} — {}", id, notif.app_name, notif.title, notif.body),
-                );
                 if let Ok(mut guard) = latest.lock() {
                     *guard = Some(notif);
                 }
@@ -422,7 +585,11 @@ fn toast_worker_loop(
             }
         }
 
-        thread::sleep(Duration::from_millis(350));
+        thread::sleep(Duration::from_millis(300));
+    }
+
+    unsafe {
+        CoUninitialize();
     }
 }
 

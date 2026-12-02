@@ -844,8 +844,8 @@ impl IslandWindow {
         };
         let (target_w, target_h, target_r, target_morph) = if let Some(ref notif) = self.active_toast {
             let max_toast_w = (mon_w_dip * 0.80).max(260.0);
-            let tw = self.renderer.measure_toast_width(gpu, notif).clamp(220.0, max_toast_w);
-            (tw, 54.0, 22.0, 0.0)
+            let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
+            (tw, 54.0, 27.0, 0.0)
         } else if self.expanded {
             if media.has_session {
                 (expanded_width, 142.0, 28.0, 1.0)

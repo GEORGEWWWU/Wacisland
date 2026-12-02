@@ -284,6 +284,10 @@ pub struct IslandRenderer {
     fmt_time_left: IDWriteTextFormat,
     fmt_time_right: IDWriteTextFormat,
     fmt_timeline_unavailable: IDWriteTextFormat,
+    fmt_toast_title: IDWriteTextFormat,
+    fmt_toast_body: IDWriteTextFormat,
+    fmt_toast_app: IDWriteTextFormat,
+    fmt_toast_time: IDWriteTextFormat,
 
     dpi: f32,
     blur_effect: Option<ID2D1Effect>,
@@ -298,6 +302,9 @@ pub struct IslandRenderer {
 
     album_art: Option<ID2D1Bitmap1>,
     album_art_key: Option<(u64, u64)>,
+    toast_art_id: u64,
+    toast_avatar: Option<ID2D1Bitmap1>,
+    toast_app_icon: Option<ID2D1Bitmap1>,
     accent_rgb: [f32; 3],
     cover_glow_transition: f32,
     background_glow: Option<([u32; 4], ID2D1RadialGradientBrush)>,
@@ -380,6 +387,38 @@ impl IslandRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
+        let fmt_toast_title = gpu.create_text_format(
+            font,
+            13.2,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_toast_body = gpu.create_text_format(
+            font,
+            11.4,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_toast_app = gpu.create_text_format(
+            font,
+            11.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_toast_time = gpu.create_text_format(
+            text_font,
+            10.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
 
         let solid_brush = unsafe { dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)? };
 
@@ -392,6 +431,10 @@ impl IslandRenderer {
             fmt_time_left,
             fmt_time_right,
             fmt_timeline_unavailable,
+            fmt_toast_title,
+            fmt_toast_body,
+            fmt_toast_app,
+            fmt_toast_time,
             dpi,
             blur_effect: None,
             offscreen_content: None,
@@ -404,6 +447,9 @@ impl IslandRenderer {
             svg: SvgIconCache::new(),
             album_art: None,
             album_art_key: None,
+            toast_art_id: 0,
+            toast_avatar: None,
+            toast_app_icon: None,
             accent_rgb: NEUTRAL_ACCENT,
             cover_glow_transition: 0.0,
             background_glow: None,
@@ -422,12 +468,61 @@ impl IslandRenderer {
     /// Measures the exact horizontal width (in DIPs) of a compact media title using DirectWrite,
     /// cached by string content so there is zero per-frame layout allocation.
     pub fn measure_toast_width(&mut self, gpu: &GpuContext, notif: &ToastNotification) -> f32 {
-        let title_w = self.measure_compact_title_width(gpu, &notif.title);
+        let title_w = self.measure_compact_title_width(gpu, &notif.title) * 1.15;
         let body_w = self.measure_compact_title_width(gpu, &notif.body).min(460.0);
-        let app_w = self.measure_compact_title_width(gpu, &notif.app_name).clamp(44.0, 120.0);
-        let center_w = title_w.max(body_w).clamp(110.0, 480.0);
-        // Left icon (12 + 34 + 10) + center + gap (12) + right meta + right pad (14)
-        56.0 + center_w + 12.0 + app_w.max(46.0) + 14.0
+        let app_w = self.measure_compact_title_width(gpu, &notif.app_name).clamp(36.0, 110.0);
+        let time_w = self.measure_compact_title_width(gpu, &notif.time_label).max(36.0);
+        let right_w = app_w.max(time_w);
+        let center_w = title_w.max(body_w).clamp(96.0, 480.0);
+        // Left pad(10) + avatar(36) + gap(11) + center + gap(18) + right + right pad(18)
+        10.0 + 36.0 + 11.0 + center_w + 18.0 + right_w + 18.0
+    }
+
+    fn sync_toast_bitmaps(&mut self, dc: &ID2D1DeviceContext5, toast: Option<&ToastNotification>) {
+        let Some(notif) = toast else {
+            if self.toast_art_id != 0 {
+                self.toast_art_id = 0;
+                self.toast_avatar = None;
+                self.toast_app_icon = None;
+            }
+            return;
+        };
+        if self.toast_art_id == notif.id {
+            return;
+        }
+        self.toast_art_id = notif.id;
+        self.toast_avatar = notif.avatar.as_ref().and_then(|a| a.upload(dc).ok());
+        self.toast_app_icon = notif.app_icon.as_ref().and_then(|a| a.upload(dc).ok());
+    }
+
+    fn draw_rounded_bitmap(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        bitmap: &ID2D1Bitmap1,
+        rect: Rect,
+        radius: f32,
+    ) {
+        unsafe {
+            if let Ok(geo) = build_rounded_rect_geometry(dc, rect, radius) {
+                let mut params = rounded_clip(rect, &geo, 1.0);
+                dc.PushLayer(&params, None);
+                dc.DrawBitmap(
+                    bitmap,
+                    Some(&D2D_RECT_F {
+                        left: rect.x,
+                        top: rect.y,
+                        right: rect.x + rect.w,
+                        bottom: rect.y + rect.h,
+                    }),
+                    1.0,
+                    windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    None,
+                    None,
+                );
+                dc.PopLayer();
+                std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            }
+        }
     }
 
     fn draw_toast_content(
@@ -438,123 +533,181 @@ impl IslandRenderer {
         pill: Rect,
     ) {
         let is_dark = cfg.is_dark_effective();
-        let icon_size = 34.0;
+        let icon_size = 36.0;
         let icon_rect = Rect {
-            x: pill.x + 12.0,
+            x: pill.x + 10.0,
             y: pill.y + (pill.h - icon_size) * 0.5,
             w: icon_size,
             h: icon_size,
         };
-        let icon_bg = if is_dark {
-            rgba(1.0, 1.0, 1.0, 0.12)
-        } else {
-            rgba(0.0, 0.0, 0.0, 0.08)
-        };
         let primary = if is_dark {
-            rgba(0.97, 0.97, 0.99, 0.98)
+            rgba(0.98, 0.98, 1.0, 0.99)
         } else {
-            rgba(0.08, 0.08, 0.11, 0.98)
+            rgba(0.07, 0.07, 0.10, 0.98)
         };
         let secondary = if is_dark {
-            rgba(0.76, 0.78, 0.84, 0.88)
+            rgba(0.78, 0.80, 0.86, 0.88)
         } else {
             rgba(0.32, 0.34, 0.40, 0.90)
         };
         let muted = if is_dark {
-            rgba(0.62, 0.65, 0.72, 0.78)
+            rgba(0.62, 0.65, 0.72, 0.76)
         } else {
-            rgba(0.42, 0.44, 0.50, 0.82)
+            rgba(0.42, 0.44, 0.50, 0.80)
+        };
+        let ring_color = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.16)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.12)
         };
 
-        unsafe {
-            self.solid_brush.SetColor(&icon_bg);
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: icon_rect.x,
-                        top: icon_rect.y,
-                        right: icon_rect.x + icon_rect.w,
-                        bottom: icon_rect.y + icon_rect.h,
+        // Left slot: real sender avatar (circular) + optional bottom-right app icon badge
+        if let Some(avatar_bmp) = self.toast_avatar.clone() {
+            let r = if notif.avatar_circle { icon_size * 0.5 } else { 10.0 };
+            self.draw_rounded_bitmap(dc, &avatar_bmp, icon_rect, r);
+            unsafe {
+                self.solid_brush.SetColor(&ring_color);
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: icon_rect.x + 0.35,
+                            top: icon_rect.y + 0.35,
+                            right: icon_rect.x + icon_rect.w - 0.35,
+                            bottom: icon_rect.y + icon_rect.h - 0.35,
+                        },
+                        radiusX: r,
+                        radiusY: r,
                     },
-                    radiusX: 10.0,
-                    radiusY: 10.0,
-                },
-                &self.solid_brush,
+                    &self.solid_brush,
+                    0.7,
+                    None,
+                );
+            }
+            if let Some(app_bmp) = self.toast_app_icon.clone() {
+                let badge = Rect {
+                    x: icon_rect.x + icon_rect.w - 13.0,
+                    y: icon_rect.y + icon_rect.h - 13.0,
+                    w: 15.0,
+                    h: 15.0,
+                };
+                let cutout = if is_dark { rgba(0.07, 0.07, 0.09, 1.0) } else { rgba(0.95, 0.95, 0.97, 1.0) };
+                unsafe {
+                    self.solid_brush.SetColor(&cutout);
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: badge.x - 1.5,
+                                top: badge.y - 1.5,
+                                right: badge.x + badge.w + 1.5,
+                                bottom: badge.y + badge.h + 1.5,
+                            },
+                            radiusX: 9.0,
+                            radiusY: 9.0,
+                        },
+                        &self.solid_brush,
+                    );
+                }
+                self.draw_rounded_bitmap(dc, &app_bmp, badge, 7.5);
+            }
+        } else if let Some(app_bmp) = self.toast_app_icon.clone() {
+            self.draw_rounded_bitmap(dc, &app_bmp, icon_rect, 10.0);
+        } else {
+            let icon_bg = if is_dark {
+                rgba(1.0, 1.0, 1.0, 0.12)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.08)
+            };
+            unsafe {
+                self.solid_brush.SetColor(&icon_bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: icon_rect.x,
+                            top: icon_rect.y,
+                            right: icon_rect.x + icon_rect.w,
+                            bottom: icon_rect.y + icon_rect.h,
+                        },
+                        radiusX: icon_size * 0.5,
+                        radiusY: icon_size * 0.5,
+                    },
+                    &self.solid_brush,
+                );
+            }
+            // Centered SVG glyph (draw() takes center cx, cy!)
+            self.svg.draw(
+                dc,
+                IconKind::Sparkles,
+                icon_rect.x + icon_rect.w * 0.5,
+                icon_rect.y + icon_rect.h * 0.5,
+                17.0,
+                if is_dark { 0xF4F4F5 } else { 0x18181B },
+                0.92,
             );
         }
-        // Crisp notification glyph inside left avatar/appicon slot
-        self.svg.draw(
-            dc,
-            IconKind::Sparkles,
-            icon_rect.x + 8.0,
-            icon_rect.y + 8.0,
-            18.0,
-            if is_dark { 0xF4F4F5 } else { 0x18181B },
-            0.96,
-        );
 
-        let right_w = 88.0_f32.min((pill.w * 0.28).max(56.0));
-        let right_x = pill.x + pill.w - 14.0 - right_w;
-        let center_x = icon_rect.x + icon_rect.w + 10.0;
+        let right_pad = 18.0;
+        let right_w = 104.0_f32.min((pill.w * 0.30).max(54.0));
+        let right_x = pill.x + pill.w - right_pad - right_w;
+        let center_x = icon_rect.x + icon_rect.w + 11.0;
         let center_w = (right_x - center_x - 10.0).max(40.0);
-        let top_y = pill.y + (pill.h - 32.0) * 0.5;
+        let top_y = pill.y + (pill.h - 34.0) * 0.5;
 
-        // Center top: Title
+        // Center top: Bold Sender / Title
         unsafe { self.solid_brush.SetColor(&primary); }
         draw_text(
             dc,
             &notif.title,
-            &self.fmt_compact_title,
+            &self.fmt_toast_title,
             D2D_RECT_F {
                 left: center_x,
-                top: top_y,
+                top: top_y - 1.0,
                 right: center_x + center_w,
-                bottom: top_y + 16.0,
+                bottom: top_y + 17.0,
             },
             &self.solid_brush,
         );
 
-        // Center bottom: Body
+        // Center bottom: Message body
         unsafe { self.solid_brush.SetColor(&secondary); }
         draw_text(
             dc,
             &notif.body,
-            &self.fmt_exp_artist,
+            &self.fmt_toast_body,
             D2D_RECT_F {
                 left: center_x,
                 top: top_y + 17.0,
                 right: center_x + center_w,
-                bottom: top_y + 33.0,
+                bottom: top_y + 34.0,
             },
             &self.solid_brush,
         );
 
-        // Right top: AppName (distinct from title/body)
-        unsafe { self.solid_brush.SetColor(&secondary); }
+        // Right top: AppName (strictly right-aligned)
+        unsafe { self.solid_brush.SetColor(&primary); }
         draw_text(
             dc,
             &notif.app_name,
-            &self.fmt_idle_sub,
+            &self.fmt_toast_app,
             D2D_RECT_F {
                 left: right_x,
-                top: top_y + 1.0,
+                top: top_y,
                 right: right_x + right_w,
                 bottom: top_y + 16.0,
             },
             &self.solid_brush,
         );
 
-        // Right bottom: Time
+        // Right bottom: Time (strictly right-aligned)
         unsafe { self.solid_brush.SetColor(&muted); }
         draw_text(
             dc,
             &notif.time_label,
-            &self.fmt_idle_sub,
+            &self.fmt_toast_time,
             D2D_RECT_F {
                 left: right_x,
-                top: top_y + 17.0,
+                top: top_y + 18.0,
                 right: right_x + right_w,
-                bottom: top_y + 32.0,
+                bottom: top_y + 33.0,
             },
             &self.solid_brush,
         );
@@ -690,6 +843,7 @@ impl IslandRenderer {
         seek_preview: Option<f32>,
         toast: Option<&ToastNotification>,
     ) {
+        self.sync_toast_bitmaps(dc, toast);
         self.cover_glow_transition = cover_transition;
         let accent_reveal = if media.has_session {
             1.0 - cover_transition
