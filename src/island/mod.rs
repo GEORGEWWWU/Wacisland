@@ -35,6 +35,7 @@ use crate::island::renderer::{HitTarget, IslandRenderer, Rect, CANVAS_H_DIP, MIN
 use crate::logger;
 use crate::physics::{clamp01, Spring};
 use crate::smtc::{MediaCommand, MediaSnapshot};
+use crate::toast::ToastNotification;
 use region::PillRegion;
 
 pub const TIMER_CURSOR_POLL_ID: usize = 2;
@@ -98,6 +99,8 @@ pub struct IslandWindow {
     fps_logged: bool,
     pub current_fps: f32,
     pub needs_gpu_recovery: bool,
+    active_toast: Option<ToastNotification>,
+    toast_expires_at: Option<Instant>,
 }
 
 impl IslandWindow {
@@ -239,6 +242,8 @@ impl IslandWindow {
                 fps_logged: false,
                 current_fps: 0.0,
                 needs_gpu_recovery: false,
+                active_toast: None,
+                toast_expires_at: None,
             })
         }
     }
@@ -246,6 +251,20 @@ impl IslandWindow {
     pub fn refresh_system_animation(&mut self) {
         self.motion_enabled = system_animation_enabled();
         self.dirty = true;
+    }
+
+    pub fn show_toast(&mut self, notif: ToastNotification) {
+        self.active_toast = Some(notif);
+        self.toast_expires_at = Some(Instant::now() + Duration::from_secs(5));
+        self.expanded = false;
+        self.dirty = true;
+    }
+
+    pub fn dismiss_toast(&mut self) {
+        if self.active_toast.take().is_some() {
+            self.toast_expires_at = None;
+            self.dirty = true;
+        }
     }
 
     pub fn mark_dirty(&mut self) {
@@ -657,6 +676,10 @@ impl IslandWindow {
         let ly = y_px as f32 / scale;
         let was_pressed = self.pressed_target;
         self.pressed_target = HitTarget::None;
+        if self.active_toast.is_some() {
+            self.dismiss_toast();
+            return IslandEvent::None;
+        }
 
         if self.dragging_seek {
             self.dragging_seek = false;
@@ -734,7 +757,14 @@ impl IslandWindow {
         if self.needs_gpu_recovery {
             return;
         }
-        self.apply_config_visibility(cfg, media.has_session);
+        if let Some(exp) = self.toast_expires_at {
+            if Instant::now() >= exp {
+                self.active_toast = None;
+                self.toast_expires_at = None;
+                self.dirty = true;
+            }
+        }
+        self.apply_config_visibility(cfg, media.has_session || self.active_toast.is_some());
         self.renderer.expire_blur_surface();
         if !self.is_visible {
             self.set_frame_timer(0);
@@ -793,7 +823,11 @@ impl IslandWindow {
         } else {
             264.0
         };
-        let (target_w, target_h, target_r, target_morph) = if self.expanded {
+        let (target_w, target_h, target_r, target_morph) = if let Some(ref notif) = self.active_toast {
+            let max_toast_w = (mon_w_dip * 0.80).max(260.0);
+            let tw = self.renderer.measure_toast_width(gpu, notif).clamp(220.0, max_toast_w);
+            (tw, 54.0, 22.0, 0.0)
+        } else if self.expanded {
             if media.has_session {
                 (expanded_width, 142.0, 28.0, 1.0)
             } else {
@@ -809,19 +843,12 @@ impl IslandWindow {
         self.morph_spring.set_target(target_morph);
 
         let was_morph_active = self.is_morph_active();
-        let morph_active = if self.motion_enabled {
-            let a1 = self.width_spring.update(dt, 0.05);
-            let a2 = self.height_spring.update(dt, 0.05);
-            let a3 = self.radius_spring.update(dt, 0.05);
-            let a4 = self.morph_spring.update(dt, 0.001);
-            a1 || a2 || a3 || a4
-        } else {
-            self.width_spring.snap_to_target();
-            self.height_spring.snap_to_target();
-            self.radius_spring.snap_to_target();
-            self.morph_spring.snap_to_target();
-            false
-        };
+        // Always animate island size/morph changes with springs so no resize ever snaps.
+        let a1 = self.width_spring.update(dt, 0.05);
+        let a2 = self.height_spring.update(dt, 0.05);
+        let a3 = self.radius_spring.update(dt, 0.05);
+        let a4 = self.morph_spring.update(dt, 0.001);
+        let morph_active = a1 || a2 || a3 || a4;
         self.dirty |= was_morph_active && !morph_active;
         let fast_animating = morph_active
             || self.cover_transition > 0.0
@@ -918,6 +945,7 @@ impl IslandWindow {
             self.hover_target,
             self.pressed_target,
             self.seek_preview,
+            self.active_toast.as_ref(),
         );
 
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:

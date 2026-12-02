@@ -9,6 +9,7 @@ mod logger;
 mod physics;
 mod settings;
 mod smtc;
+mod toast;
 mod tray;
 
 use std::cell::RefCell;
@@ -48,6 +49,7 @@ use crate::gfx::GpuContext;
 use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_FRAME_ID};
 use crate::settings::{SettingsAction, SettingsWindow, SETTINGS_TELEMETRY_TIMER_ID};
 use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
+use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
 use crate::tray::{
     TrayIcon, TrayMenuWindow, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_SOLID, MENU_OPEN_LOG,
     MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PERF, WM_APP_TRAY,
@@ -58,6 +60,7 @@ struct AppState {
     comp_host: CompositionHost,
     cfg: AppConfig,
     smtc: SmtcController,
+    toast: ToastController,
     audio: AudioSpectrum,
     island: IslandWindow,
     settings: Option<SettingsWindow>,
@@ -240,6 +243,7 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
     );
     let comp_host = CompositionHost::new()?;
     let smtc = SmtcController::start();
+    let toast = ToastController::start(cfg.toast_enabled);
     let audio = AudioSpectrum::start();
     let island = IslandWindow::create(&gpu, &comp_host, &cfg, island_wndproc)?;
     unsafe {
@@ -247,6 +251,7 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
         let _ = ChangeWindowMessageFilterEx(island.hwnd, activate_msg, MSGFLT_ALLOW, None);
     }
     smtc.set_notify_hwnd(island.hwnd);
+    toast.set_notify_hwnd(island.hwnd);
     let tray = TrayIcon::new(island.hwnd);
 
     let open_settings_on_start = std::env::args().any(|a| a == "--settings");
@@ -256,6 +261,7 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
         comp_host,
         cfg,
         smtc,
+        toast,
         audio,
         island,
         settings: None,
@@ -378,6 +384,7 @@ fn recover_gpu_pipeline(app: &mut AppState) {
             match IslandWindow::create(&new_gpu, &app.comp_host, &app.cfg, island_wndproc) {
                 Ok(new_island) => {
                     app.smtc.set_notify_hwnd(new_island.hwnd);
+                    app.toast.set_notify_hwnd(new_island.hwnd);
                     app._tray = TrayIcon::new(new_island.hwnd);
                     app.gpu = new_gpu;
                     app.island = new_island;
@@ -510,6 +517,21 @@ unsafe extern "system" fn island_wndproc(
                     render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     handled = true;
                 }
+            }
+            WM_APP_TOAST_RECEIVED => {
+                if app.cfg.toast_enabled {
+                    if let Some(notif) = app.toast.take_latest() {
+                        crate::toast::play_toast_sound(
+                            app.cfg.toast_sound,
+                            app.cfg.toast_volume_percent,
+                        );
+                        app.island.show_toast(notif);
+                        let snap = app.smtc.snapshot();
+                        render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                        app.schedule_memory_trim(8);
+                    }
+                }
+                handled = true;
             }
             WM_APP_SMTC_UPDATED => {
                 let snap = app.smtc.snapshot();
@@ -815,6 +837,7 @@ unsafe extern "system" fn settings_wndproc(
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     }
                     SettingsAction::ConfigChanged => {
+                        app.toast.set_enabled(app.cfg.toast_enabled);
                         let snap = app.smtc.snapshot();
                         app.island.mark_dirty();
                         render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);

@@ -55,6 +55,14 @@ pub enum ThemeMode {
     Light,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToastSound {
+    Telegram,
+    Crisp,
+    Gentle,
+    Mute,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -83,6 +91,9 @@ pub struct AppConfig {
     pub hidden: bool,
     pub hide_in_fullscreen: bool,
     pub hide_from_capture: bool,
+    pub toast_enabled: bool,
+    pub toast_sound: ToastSound,
+    pub toast_volume_percent: u32,
 }
 
 impl Default for AppConfig {
@@ -114,6 +125,9 @@ impl Default for AppConfig {
             hidden: false,
             hide_in_fullscreen: false,
             hide_from_capture: false,
+            toast_enabled: true,
+            toast_sound: ToastSound::Telegram,
+            toast_volume_percent: 50,
         }
     }
 }

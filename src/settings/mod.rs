@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, ThemeMode,
+    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, ThemeMode, ToastSound,
     MAX_SPRING_BOUNCE,
 };
 use crate::gfx::backdrop::{
@@ -70,6 +70,8 @@ pub enum DropdownKind {
     CollapseTrigger,
     IdleContent,
     TimeFormat,
+    ToastSound,
+    ToastVolume,
 }
 
 impl DropdownKind {
@@ -81,6 +83,8 @@ impl DropdownKind {
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
             Self::IdleContent => &["日期与时间", "纯空白胶囊"],
             Self::TimeFormat => &["24 小时制", "12 小时制"],
+            Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
+            Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
         }
     }
 
@@ -112,6 +116,19 @@ impl DropdownKind {
             Self::TimeFormat => {
                 if cfg.use_24h_time { 0 } else { 1 }
             }
+            Self::ToastSound => match cfg.toast_sound {
+                ToastSound::Telegram => 0,
+                ToastSound::Crisp => 1,
+                ToastSound::Gentle => 2,
+                ToastSound::Mute => 3,
+            },
+            Self::ToastVolume => match cfg.toast_volume_percent {
+                10 => 0,
+                25 => 1,
+                75 => 3,
+                100 => 4,
+                _ => 2,
+            },
         }
     }
 
@@ -164,6 +181,28 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::ToastSound => {
+                let v = match idx {
+                    1 => ToastSound::Crisp,
+                    2 => ToastSound::Gentle,
+                    3 => ToastSound::Mute,
+                    _ => ToastSound::Telegram,
+                };
+                if cfg.toast_sound != v {
+                    cfg.toast_sound = v;
+                    crate::toast::play_toast_sound(cfg.toast_sound, cfg.toast_volume_percent);
+                    return true;
+                }
+            }
+            Self::ToastVolume => {
+                let vols = [10u32, 25, 50, 75, 100];
+                let v = vols.get(idx).copied().unwrap_or(50);
+                if cfg.toast_volume_percent != v {
+                    cfg.toast_volume_percent = v;
+                    crate::toast::play_toast_sound(cfg.toast_sound, cfg.toast_volume_percent);
+                    return true;
+                }
+            }
         }
         false
     }
@@ -174,6 +213,9 @@ pub enum ResetField {
     StartAtSignIn,
     HideInFullscreen,
     HideFromCapture,
+    ToastEnabled,
+    ToastSound,
+    ToastVolume,
     PerformanceMode,
     BlurStrength,
     GlassOpacity,
@@ -204,6 +246,9 @@ impl ResetField {
             Self::StartAtSignIn => crate::desktop::starts_at_sign_in(),
             Self::HideInFullscreen => cfg.hide_in_fullscreen,
             Self::HideFromCapture => cfg.hide_from_capture,
+            Self::ToastEnabled => cfg.toast_enabled != def.toast_enabled,
+            Self::ToastSound => cfg.toast_sound != def.toast_sound,
+            Self::ToastVolume => cfg.toast_volume_percent != def.toast_volume_percent,
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
             Self::BlurStrength => (cfg.blur_strength - def.blur_strength).abs() > 0.1,
             Self::GlassOpacity => (cfg.glass_opacity - def.glass_opacity).abs() > 0.005,
@@ -236,6 +281,9 @@ impl ResetField {
         match self {
             Self::StartAtSignIn | Self::HideFromCapture => return false,
             Self::HideInFullscreen => cfg.hide_in_fullscreen = false,
+            Self::ToastEnabled => cfg.toast_enabled = def.toast_enabled,
+            Self::ToastSound => cfg.toast_sound = def.toast_sound,
+            Self::ToastVolume => cfg.toast_volume_percent = def.toast_volume_percent,
             Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
             Self::BlurStrength => cfg.blur_strength = def.blur_strength,
             Self::GlassOpacity => cfg.glass_opacity = def.glass_opacity,
@@ -272,6 +320,7 @@ pub enum ControlId {
     ToggleStartAtSignIn,
     ToggleHideInFullscreen,
     ToggleHideFromCapture,
+    ToggleToastEnabled,
     TogglePerformanceMode,
     SliderBlur,
     SliderOpacity,
@@ -583,6 +632,7 @@ impl SettingsWindow {
             Some(
                 ControlId::Nav(_)
                     | ControlId::MaterialCard(_)
+                    | ControlId::ToggleToastEnabled
                     | ControlId::TogglePerformanceMode
                     | ControlId::ToggleTransitionBlur
                     | ControlId::ToggleCoverAccent
@@ -766,6 +816,14 @@ impl SettingsWindow {
                 self.general_error = None;
                 cfg.hide_from_capture = enabled;
                 cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleToastEnabled => {
+                cfg.toast_enabled = !cfg.toast_enabled;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Toast notifications -> {}", cfg.toast_enabled),
+                );
                 SettingsAction::ConfigChanged
             }
             ControlId::TogglePerformanceMode => {
@@ -1283,13 +1341,19 @@ impl SettingsWindow {
             &self.dc, "通用设置", &self.fmt_page_title,
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
-        let card = Rect { x: cx, y: 56.0, w: cw, h: 156.0 };
+        let row_h = 46.0;
+        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 4.0 };
         draw_card(&self.dc, card, theme);
         let rows = [
             (
                 IconKind::Brand, "开机自启", "登录 Windows 后自动启动 Wacisland",
                 ControlId::ToggleStartAtSignIn, ResetField::StartAtSignIn,
                 crate::desktop::starts_at_sign_in(),
+            ),
+            (
+                IconKind::Cpu, "性能模式（节能降帧）",
+                "关闭时跟随显示器原生刷新率；开启后节能降帧并跳过离屏模糊",
+                ControlId::TogglePerformanceMode, ResetField::PerformanceMode, cfg.performance_mode,
             ),
             (
                 IconKind::Layers, "全屏时隐藏", "全屏游戏、视频或独占全屏期间隐藏灵动岛，退出全屏后恢复",
@@ -1306,7 +1370,7 @@ impl SettingsWindow {
             ),
         ];
         for (i, (icon, title, description, control, reset, enabled)) in rows.into_iter().enumerate() {
-            let row = Rect { y: card.y + 52.0 * i as f32, h: 52.0, ..card };
+            let row = Rect { y: card.y + row_h * i as f32, h: row_h, ..card };
             if i > 0 {
                 self.draw_divider(card.x + 12.0, row.y, card.w - 24.0, theme);
             }
@@ -1314,15 +1378,72 @@ impl SettingsWindow {
                 &self.dc, &mut self.svg, row, icon, title, description,
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
             );
-            let toggle = Rect { x: row.x + row.w - 78.0, y: row.y + 16.0, w: 38.0, h: 20.0 };
+            let toggle = Rect { x: row.x + row.w - 78.0, y: row.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
             self.zones.push(HitZone { id: control, rect: toggle });
             draw_toggle(&self.dc, toggle, enabled, self.hovered == Some(control), theme);
             self.push_reset_btn(row, reset, cfg, theme);
         }
+
+        // Card 2: 系统通知 (Windows Toast)
+        let card2 = Rect { x: cx, y: card.y + card.h + 12.0, w: cw, h: row_h * 3.0 };
+        draw_card(&self.dc, card2, theme);
+
+        let tr0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, tr0, IconKind::Sparkles,
+            "系统通知",
+            "在灵动岛上以紧凑卡片显示 Windows 系统 Toast 通知（最大宽度 80% 屏幕）",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let tt0 = Rect { x: tr0.x + tr0.w - 78.0, y: tr0.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::ToggleToastEnabled, rect: tt0 });
+        draw_toggle(&self.dc, tt0, cfg.toast_enabled, self.hovered == Some(ControlId::ToggleToastEnabled), theme);
+        self.push_reset_btn(tr0, ResetField::ToastEnabled, cfg, theme);
+
+        self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
+
+        let tr1 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, tr1, IconKind::Music,
+            "通知提示音",
+            "收到系统通知时播放的内置提示音（默认 Telegram 风格）",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+        );
+        let dd_sound = Rect { x: tr1.x + tr1.w - 172.0, y: tr1.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
+        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ToastSound), rect: dd_sound });
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd_sound,
+            DropdownKind::ToastSound.options()[DropdownKind::ToastSound.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::ToastSound, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::ToastSound)),
+            theme, &self.fmt_nav,
+        );
+        self.push_reset_btn(tr1, ResetField::ToastSound, cfg, theme);
+
+        self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
+
+        let tr2 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, tr2, IconKind::Sliders,
+            "提示音音量",
+            "调节系统通知提示音的播放音量（默认 50%）",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+        );
+        let dd_vol = Rect { x: tr2.x + tr2.w - 172.0, y: tr2.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
+        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ToastVolume), rect: dd_vol });
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd_vol,
+            DropdownKind::ToastVolume.options()[DropdownKind::ToastVolume.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::ToastVolume, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::ToastVolume)),
+            theme, &self.fmt_nav,
+        );
+        self.push_reset_btn(tr2, ResetField::ToastVolume, cfg, theme);
+
         if let Some(error) = self.general_error {
             draw_text_s(
                 &self.dc, error, &self.fmt_row_title,
-                Rect { x: cx, y: 224.0, w: cw, h: 22.0 }, theme.text_primary,
+                Rect { x: cx, y: card2.y + card2.h + 10.0, w: cw, h: 22.0 }, theme.text_primary,
             );
         }
     }
@@ -1381,9 +1502,9 @@ impl SettingsWindow {
             );
         }
 
-        // Optical Sliders, Performance Mode, Theme & Island Scale Card (7 rows auto / 8 rows manual)
+        // Optical Sliders, Theme & Island Scale Card (6 rows auto / 7 rows manual)
         let row_h = 44.0;
-        let row_count = if cfg.auto_scale { 7.0 } else { 8.0 };
+        let row_count = if cfg.auto_scale { 6.0 } else { 7.0 };
         let card = Rect {
             x: cx,
             y: 176.0,
@@ -1392,23 +1513,8 @@ impl SettingsWindow {
         };
         draw_card(&self.dc, card, theme);
 
-        // Row 1: Performance Mode
-        let r0 = Rect { x: card.x, y: card.y, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r0, IconKind::Cpu,
-            "性能模式（节能降帧）",
-            "关闭时跟随显示器原生刷新率；开启后节能降帧并跳过离屏模糊",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-        );
-        let t0 = Rect { x: r0.x + r0.w - 78.0, y: r0.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        self.zones.push(HitZone { id: ControlId::TogglePerformanceMode, rect: t0 });
-        draw_toggle(&self.dc, t0, cfg.performance_mode, self.hovered == Some(ControlId::TogglePerformanceMode), theme);
-        self.push_reset_btn(r0, ResetField::PerformanceMode, cfg, theme);
-
-        self.draw_divider(card.x + 12.0, card.y + row_h, card.w - 24.0, theme);
-
-        // Row 2: Blur Strength
-        let r1 = Rect { x: card.x, y: card.y + row_h, w: card.w, h: row_h };
+        // Row 1: Blur Strength
+        let r1 = Rect { x: card.x, y: card.y, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r1, IconKind::Layers,
             "亚克力模糊强度",
@@ -1426,10 +1532,10 @@ impl SettingsWindow {
         );
         self.push_reset_btn(r1, ResetField::BlurStrength, cfg, theme);
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 2.0, card.w - 24.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h, card.w - 24.0, theme);
 
-        // Row 3: Glass Opacity
-        let r2 = Rect { x: card.x, y: card.y + row_h * 2.0, w: card.w, h: row_h };
+        // Row 2: Glass Opacity
+        let r2 = Rect { x: card.x, y: card.y + row_h, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r2, IconKind::Eye,
             "亚克力着墨浓度",
@@ -1447,10 +1553,10 @@ impl SettingsWindow {
         );
         self.push_reset_btn(r2, ResetField::GlassOpacity, cfg, theme);
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 2.0, card.w - 24.0, theme);
 
-        // Row 4: Transition Gaussian Blur
-        let r3 = Rect { x: card.x, y: card.y + row_h * 3.0, w: card.w, h: row_h };
+        // Row 3: Transition Gaussian Blur
+        let r3 = Rect { x: card.x, y: card.y + row_h * 2.0, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r3, IconKind::Sparkles,
             "展开与切歌模糊过渡",
@@ -1462,10 +1568,10 @@ impl SettingsWindow {
         draw_toggle(&self.dc, t3, cfg.transition_blur, self.hovered == Some(ControlId::ToggleTransitionBlur), theme);
         self.push_reset_btn(r3, ResetField::TransitionBlur, cfg, theme);
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
 
-        // Row 5: Album Cover Accent Glow
-        let r4 = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
+        // Row 4: Album Cover Accent Glow
+        let r4 = Rect { x: card.x, y: card.y + row_h * 3.0, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r4, IconKind::Music,
             "封面流光取色",
@@ -1477,10 +1583,10 @@ impl SettingsWindow {
         draw_toggle(&self.dc, t4, cfg.accent_from_cover, self.hovered == Some(ControlId::ToggleCoverAccent), theme);
         self.push_reset_btn(r4, ResetField::CoverAccent, cfg, theme);
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 5.0, card.w - 24.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
 
-        // Row 6: Unified Theme Mode (Auto / Dark / Light) for BOTH Island & Settings
-        let r5 = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
+        // Row 5: Unified Theme Mode (Auto / Dark / Light) for BOTH Island & Settings
+        let r5 = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r5, IconKind::Settings,
             "主题外观（灵动岛与设置同色）",
@@ -1498,10 +1604,10 @@ impl SettingsWindow {
         );
         self.push_reset_btn(r5, ResetField::ThemeMode, cfg, theme);
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 6.0, card.w - 24.0, theme);
+        self.draw_divider(card.x + 12.0, card.y + row_h * 5.0, card.w - 24.0, theme);
 
-        // Row 7: Island Auto Scale toggle (Auto vs Manual)
-        let r6 = Rect { x: card.x, y: card.y + row_h * 6.0, w: card.w, h: row_h };
+        // Row 6: Island Auto Scale toggle (Auto vs Manual)
+        let r6 = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r6, IconKind::Sliders,
             "灵动岛自动缩放",
@@ -1513,10 +1619,10 @@ impl SettingsWindow {
         draw_toggle(&self.dc, t6, cfg.auto_scale, self.hovered == Some(ControlId::ToggleAutoScale), theme);
         self.push_reset_btn(r6, ResetField::AutoScale, cfg, theme);
 
-        // Row 8 (only shown when Auto Scale is OFF): Manual DPI Scale dropdown
+        // Row 7 (only shown when Auto Scale is OFF): Manual DPI Scale dropdown
         if !cfg.auto_scale {
-            self.draw_divider(card.x + 12.0, card.y + row_h * 7.0, card.w - 24.0, theme);
-            let r7 = Rect { x: card.x, y: card.y + row_h * 7.0, w: card.w, h: row_h };
+            self.draw_divider(card.x + 12.0, card.y + row_h * 6.0, card.w - 24.0, theme);
+            let r7 = Rect { x: card.x, y: card.y + row_h * 6.0, w: card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r7, IconKind::Layers,
                 "灵动岛手动缩放",

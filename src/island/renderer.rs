@@ -27,6 +27,7 @@ use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::gfx::{rgba, GpuContext};
 use crate::physics::{lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
+use crate::toast::ToastNotification;
 
 pub const MIN_CANVAS_W_DIP: f32 = 500.0;
 pub const CANVAS_H_DIP: f32 = 224.0;
@@ -112,7 +113,7 @@ impl MediaHeader {
         let art_size = lerp(18.0, 50.0, t);
         let art = Rect {
             x: pill.x + lerp(6.0, 16.0, t) - inset,
-            y: pill.y + lerp(pill.h * 0.5 - 9.0, 15.0, t),
+            y: pill.y + lerp(5.0, 15.0, t),
             w: art_size,
             h: art_size,
         };
@@ -123,15 +124,20 @@ impl MediaHeader {
         let reserve = lerp(compact_reserve, 44.0, t) - inset;
         let compact_lane = compact_width - 31.0 - compact_reserve;
         let title_lane = lerp(compact_lane, pill.w.max(compact_lane), t) * title_scale;
+        // Anchor compact vertical center to the fixed 28dp compact height (14dp)
+        // so height-spring rebound never jitters the title or cover vertically.
+        let compact_title_y = pill.y + 14.0 - 17.0 * 0.5;
+        let expanded_title_y =
+            pill.y + 15.0 + 25.0 - if has_metadata { 8.0 } else { 0.0 } - (17.0 * 1.2) * 0.5;
         let title = Rect {
             x: title_x,
-            y: art.y + art.h * 0.5 - if has_metadata { 8.0 * t } else { 0.0 } - title_h * 0.5,
+            y: lerp(compact_title_y, expanded_title_y, t),
             w: (pill.x + pill.w - reserve - title_x).clamp(0.0, title_lane),
             h: title_h,
         };
         let visualizer = Rect {
             x: pill.x + pill.w - lerp(27.0, 36.0, t) + inset,
-            y: pill.y + lerp(pill.h * 0.5, 56.0, t),
+            y: pill.y + lerp(14.0, 56.0, t),
             w: lerp(19.0, 22.0, t),
             h: 0.0,
         };
@@ -415,6 +421,145 @@ impl IslandRenderer {
 
     /// Measures the exact horizontal width (in DIPs) of a compact media title using DirectWrite,
     /// cached by string content so there is zero per-frame layout allocation.
+    pub fn measure_toast_width(&mut self, gpu: &GpuContext, notif: &ToastNotification) -> f32 {
+        let title_w = self.measure_compact_title_width(gpu, &notif.title);
+        let body_w = self.measure_compact_title_width(gpu, &notif.body).min(460.0);
+        let app_w = self.measure_compact_title_width(gpu, &notif.app_name).clamp(44.0, 120.0);
+        let center_w = title_w.max(body_w).clamp(110.0, 480.0);
+        // Left icon (12 + 34 + 10) + center + gap (12) + right meta + right pad (14)
+        56.0 + center_w + 12.0 + app_w.max(46.0) + 14.0
+    }
+
+    fn draw_toast_content(
+        &mut self,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        notif: &ToastNotification,
+        pill: Rect,
+    ) {
+        let is_dark = cfg.is_dark_effective();
+        let icon_size = 34.0;
+        let icon_rect = Rect {
+            x: pill.x + 12.0,
+            y: pill.y + (pill.h - icon_size) * 0.5,
+            w: icon_size,
+            h: icon_size,
+        };
+        let icon_bg = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.12)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.08)
+        };
+        let primary = if is_dark {
+            rgba(0.97, 0.97, 0.99, 0.98)
+        } else {
+            rgba(0.08, 0.08, 0.11, 0.98)
+        };
+        let secondary = if is_dark {
+            rgba(0.76, 0.78, 0.84, 0.88)
+        } else {
+            rgba(0.32, 0.34, 0.40, 0.90)
+        };
+        let muted = if is_dark {
+            rgba(0.62, 0.65, 0.72, 0.78)
+        } else {
+            rgba(0.42, 0.44, 0.50, 0.82)
+        };
+
+        unsafe {
+            self.solid_brush.SetColor(&icon_bg);
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: icon_rect.x,
+                        top: icon_rect.y,
+                        right: icon_rect.x + icon_rect.w,
+                        bottom: icon_rect.y + icon_rect.h,
+                    },
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                },
+                &self.solid_brush,
+            );
+        }
+        // Crisp notification glyph inside left avatar/appicon slot
+        self.svg.draw(
+            dc,
+            IconKind::Sparkles,
+            icon_rect.x + 8.0,
+            icon_rect.y + 8.0,
+            18.0,
+            if is_dark { 0xF4F4F5 } else { 0x18181B },
+            0.96,
+        );
+
+        let right_w = 88.0_f32.min((pill.w * 0.28).max(56.0));
+        let right_x = pill.x + pill.w - 14.0 - right_w;
+        let center_x = icon_rect.x + icon_rect.w + 10.0;
+        let center_w = (right_x - center_x - 10.0).max(40.0);
+        let top_y = pill.y + (pill.h - 32.0) * 0.5;
+
+        // Center top: Title
+        unsafe { self.solid_brush.SetColor(&primary); }
+        draw_text(
+            dc,
+            &notif.title,
+            &self.fmt_compact_title,
+            D2D_RECT_F {
+                left: center_x,
+                top: top_y,
+                right: center_x + center_w,
+                bottom: top_y + 16.0,
+            },
+            &self.solid_brush,
+        );
+
+        // Center bottom: Body
+        unsafe { self.solid_brush.SetColor(&secondary); }
+        draw_text(
+            dc,
+            &notif.body,
+            &self.fmt_exp_artist,
+            D2D_RECT_F {
+                left: center_x,
+                top: top_y + 17.0,
+                right: center_x + center_w,
+                bottom: top_y + 33.0,
+            },
+            &self.solid_brush,
+        );
+
+        // Right top: AppName (distinct from title/body)
+        unsafe { self.solid_brush.SetColor(&secondary); }
+        draw_text(
+            dc,
+            &notif.app_name,
+            &self.fmt_idle_sub,
+            D2D_RECT_F {
+                left: right_x,
+                top: top_y + 1.0,
+                right: right_x + right_w,
+                bottom: top_y + 16.0,
+            },
+            &self.solid_brush,
+        );
+
+        // Right bottom: Time
+        unsafe { self.solid_brush.SetColor(&muted); }
+        draw_text(
+            dc,
+            &notif.time_label,
+            &self.fmt_idle_sub,
+            D2D_RECT_F {
+                left: right_x,
+                top: top_y + 17.0,
+                right: right_x + right_w,
+                bottom: top_y + 32.0,
+            },
+            &self.solid_brush,
+        );
+    }
+
     pub fn measure_compact_title_width(&mut self, gpu: &GpuContext, title: &str) -> f32 {
         let trimmed = title.trim();
         if trimmed.is_empty() {
@@ -543,6 +688,7 @@ impl IslandRenderer {
         hover_target: HitTarget,
         pressed_target: HitTarget,
         seek_preview: Option<f32>,
+        toast: Option<&ToastNotification>,
     ) {
         self.cover_glow_transition = cover_transition;
         let accent_reveal = if media.has_session {
@@ -647,6 +793,10 @@ impl IslandRenderer {
         // Draw the same layout in both modes. Only the enabled mode sends the content through
         // the blur effect, so it keeps the shared header and stable title measurement.
         let paint_content = |renderer: &mut Self| {
+            if let Some(notif) = toast {
+                renderer.draw_toast_content(dc, cfg, notif, pill);
+                return;
+            }
             if let Some(ref header) = header {
                 renderer.draw_media_header(
                     dc,
