@@ -270,11 +270,13 @@ impl IslandWindow {
         self.dirty = true;
     }
 
-    pub fn dismiss_toast(&mut self) {
-        if self.active_toast.take().is_some() {
+    pub fn dismiss_toast(&mut self) -> Option<ToastNotification> {
+        let taken = self.active_toast.take();
+        if taken.is_some() {
             self.toast_expires_at = None;
             self.dirty = true;
         }
+        taken
     }
 
     pub fn mark_dirty(&mut self) {
@@ -633,7 +635,9 @@ impl IslandWindow {
             | HitTarget::PrevSession
             | HitTarget::NextSession => true,
             HitTarget::PillBody => {
-                (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click) || self.expanded
+                self.active_toast.is_some()
+                    || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
+                    || self.expanded
             }
             HitTarget::None => false,
         };
@@ -699,8 +703,8 @@ impl IslandWindow {
         let ly = y_px as f32 / scale;
         let was_pressed = self.pressed_target;
         self.pressed_target = HitTarget::None;
-        if self.active_toast.is_some() {
-            self.dismiss_toast();
+        if let Some(notif) = self.dismiss_toast() {
+            crate::toast::activate_toast(&notif);
             return IslandEvent::None;
         }
 

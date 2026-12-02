@@ -15,7 +15,10 @@ use windows::Win32::Media::Audio::{
     CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
 };
 use windows::Win32::Media::Multimedia::mciSendStringW;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
@@ -25,7 +28,10 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadInformation, ThreadMemoryPriority, MEMORY_PRIORITY_BELOW_NORMAL,
     MEMORY_PRIORITY_INFORMATION,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW, AO_NONE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
 
 use crate::config::ToastSound;
 use crate::gfx::album_art::AlbumArt;
@@ -37,6 +43,9 @@ pub const WM_APP_TOAST_RECEIVED: u32 = WM_APP + 21;
 #[allow(dead_code)]
 pub struct ToastNotification {
     pub id: u64,
+    pub aumid: String,
+    pub launch: String,
+    pub activation_type: String,
     pub app_name: String,
     pub title: String,
     pub body: String,
@@ -157,6 +166,7 @@ struct RawToastRow {
     primary_id: String,
     asset_display_name: String,
     asset_icon_uri: String,
+    asset_launch_args: String,
     payload: String,
 }
 
@@ -219,6 +229,7 @@ impl WinSqlite {
             "SELECT n.Id, COALESCE(h.PrimaryId, ''), \
                     COALESCE((SELECT a.AssetValue FROM HandlerAssets a WHERE a.HandlerId = n.HandlerId AND a.AssetKey = 'DisplayName' LIMIT 1), ''), \
                     COALESCE((SELECT a.AssetValue FROM HandlerAssets a WHERE a.HandlerId = n.HandlerId AND a.AssetKey = 'IconUri' LIMIT 1), ''), \
+                    COALESCE((SELECT a.AssetValue FROM HandlerAssets a WHERE a.HandlerId = n.HandlerId AND a.AssetKey = 'LaunchArgs' LIMIT 1), ''), \
                     COALESCE(CAST(n.Payload AS TEXT), '') \
              FROM Notification n \
              LEFT JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
@@ -244,7 +255,8 @@ impl WinSqlite {
                         primary_id: self.col_string(stmt, 1),
                         asset_display_name: self.col_string(stmt, 2),
                         asset_icon_uri: self.col_string(stmt, 3),
-                        payload: self.col_string(stmt, 4),
+                        asset_launch_args: self.col_string(stmt, 4),
+                        payload: self.col_string(stmt, 5),
                     });
                 }
                 (self.finalize)(stmt);
@@ -351,8 +363,19 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     None
 }
 
-/// Extracts `<text>` elements and sender avatar (`placement="appLogoOverride"` or fallback `<image>`) from Toast XML.
-fn parse_toast_xml(xml: &str) -> (String, String, Option<String>, bool) {
+/// Extracts `<toast launch="..." activationType="...">`, `<text>`, and sender avatar from Toast XML.
+fn parse_toast_xml(xml: &str) -> (String, String, Option<String>, bool, String, String) {
+    let mut launch = String::new();
+    let mut activation_type = String::new();
+    if let Some(pos) = xml.find("<toast") {
+        let rest = &xml[pos + 6..];
+        if let Some(end) = rest.find('>') {
+            let tag = &rest[..end];
+            launch = extract_xml_attr(tag, "launch").unwrap_or_default();
+            activation_type = extract_xml_attr(tag, "activationType").unwrap_or_default();
+        }
+    }
+
     let mut texts: Vec<String> = Vec::new();
     let mut rest = xml;
     while let Some(start_tag) = rest.find("<text") {
@@ -396,7 +419,7 @@ fn parse_toast_xml(xml: &str) -> (String, String, Option<String>, bool) {
     let mut it = texts.into_iter();
     let title = it.next().unwrap_or_default();
     let body = it.collect::<Vec<_>>().join(" ");
-    (title, body, avatar_src.or(fallback_img), avatar_circle)
+    (title, body, avatar_src.or(fallback_img), avatar_circle, launch, activation_type)
 }
 
 fn normalize_local_image_path(uri: &str) -> Option<PathBuf> {
@@ -531,10 +554,16 @@ fn toast_worker_loop(
                 if row.id > last_id {
                     last_id = row.id;
                 }
-                let (mut title, body, avatar_src, avatar_circle) = parse_toast_xml(&row.payload);
+                let (mut title, body, avatar_src, avatar_circle, xml_launch, activation_type) =
+                    parse_toast_xml(&row.payload);
                 if title.is_empty() && body.is_empty() {
                     continue;
                 }
+                let launch = if !xml_launch.is_empty() {
+                    xml_launch
+                } else {
+                    row.asset_launch_args.clone()
+                };
                 let (reg_name, reg_icon) = lookup_aumid_registry(&row.primary_id);
                 let app_name = friendly_app_name(&row.primary_id, &row.asset_display_name, reg_name.as_deref());
                 if title.is_empty() {
@@ -553,13 +582,15 @@ fn toast_worker_loop(
                 logger::info(
                     "TOAST",
                     &format!(
-                        "Id={} app='{}' (primary='{}') title='{}' body='{}' time='{}' avatar='{}'(ok={}) app_icon='{}'(ok={})",
+                        "Id={} app='{}' aumid='{}' title='{}' body='{}' time='{}' act='{}' launch='{}' avatar='{}'(ok={}) app_icon='{}'(ok={})",
                         row.id,
                         app_name,
                         row.primary_id,
                         title,
                         body,
                         time_label,
+                        activation_type,
+                        launch,
                         avatar_src.as_deref().unwrap_or("-"),
                         avatar.is_some(),
                         icon_uri.unwrap_or("-"),
@@ -569,6 +600,9 @@ fn toast_worker_loop(
 
                 let notif = ToastNotification {
                     id: row.id as u64,
+                    aumid: row.primary_id,
+                    launch,
+                    activation_type,
                     app_name,
                     title,
                     body,
@@ -591,6 +625,103 @@ fn toast_worker_loop(
     unsafe {
         CoUninitialize();
     }
+}
+
+fn looks_like_protocol_uri(s: &str) -> bool {
+    let t = s.trim();
+    if t.contains("://") {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("ms-settings:")
+        || lower.starts_with("ms-windows-store:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+}
+
+/// Activates the source app / target page when the user clicks a Toast notification on the island.
+/// Priority:
+/// 1. Protocol URI (`activationType="protocol"` or URI scheme in `launch`, e.g. `ntqq-notification://...`)
+/// 2. Official Windows `IApplicationActivationManager::ActivateApplication(aumid, launch_args)`
+/// 3. Shell `shell:AppsFolder\<aumid>` or direct executable fallback
+pub fn activate_toast(notif: &ToastNotification) {
+    let aumid = notif.aumid.trim().to_string();
+    let launch = notif.launch.trim().to_string();
+    let act_type = notif.activation_type.trim().to_string();
+    let app_name = notif.app_name.clone();
+
+    if aumid.is_empty() && launch.is_empty() {
+        return;
+    }
+
+    let _ = thread::Builder::new()
+        .name("wacisland-activate".into())
+        .stack_size(128 * 1024)
+        .spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+            // 1. Direct protocol URI launch (e.g. QQ chat deep-link, browser URL, ms-settings)
+            if !launch.is_empty()
+                && (act_type.eq_ignore_ascii_case("protocol") || looks_like_protocol_uri(&launch))
+            {
+                let wide = windows::core::HSTRING::from(launch.as_str());
+                let res = ShellExecuteW(None, windows::core::w!("open"), &wide, None, None, SW_SHOWNORMAL);
+                if res.0 as isize > 32 {
+                    logger::info("TOAST", &format!("Activated protocol for '{}' -> {}", app_name, launch));
+                    CoUninitialize();
+                    return;
+                }
+            }
+
+            // 2. Official Windows Shell AUMID activation with launch arguments
+            if !aumid.is_empty() {
+                if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
+                    &ApplicationActivationManager,
+                    None,
+                    CLSCTX_LOCAL_SERVER,
+                ) {
+                    let aumid_w = windows::core::HSTRING::from(aumid.as_str());
+                    let args_w = windows::core::HSTRING::from(launch.as_str());
+                    match mgr.ActivateApplication(&aumid_w, &args_w, AO_NONE) {
+                        Ok(pid) => {
+                            logger::info(
+                                "TOAST",
+                                &format!("Activated AUMID '{}' for '{}' (pid={})", aumid, app_name, pid),
+                            );
+                            CoUninitialize();
+                            return;
+                        }
+                        Err(err) => {
+                            logger::warn(
+                                "TOAST",
+                                &format!("ActivateApplication failed for '{}': {:?}", aumid, err),
+                            );
+                        }
+                    }
+                }
+
+                // 3. Fallback: shell:AppsFolder\<aumid> or direct path
+                let target = if Path::new(&aumid).is_file() {
+                    aumid.clone()
+                } else {
+                    format!("shell:AppsFolder\\{}", aumid)
+                };
+                let target_w = windows::core::HSTRING::from(target.as_str());
+                let args_w = windows::core::HSTRING::from(launch.as_str());
+                let params = if launch.is_empty() {
+                    windows::core::PCWSTR::null()
+                } else {
+                    windows::core::PCWSTR(args_w.as_ptr())
+                };
+                let res = ShellExecuteW(None, windows::core::w!("open"), &target_w, params, None, SW_SHOWNORMAL);
+                logger::info(
+                    "TOAST",
+                    &format!("ShellExecute fallback for '{}' -> {} (rc={})", app_name, target, res.0 as isize),
+                );
+            }
+
+            CoUninitialize();
+        });
 }
 
 const TELEGRAM_MP3: &[u8] = include_bytes!("../assets/telegram_msg_incoming.mp3");
