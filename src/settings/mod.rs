@@ -231,6 +231,7 @@ pub enum ResetField {
     PerformanceMode,
     BlurStrength,
     GlassOpacity,
+    SolidOpacity,
     TransitionBlur,
     CoverAccent,
     ThemeMode,
@@ -240,7 +241,6 @@ pub enum ResetField {
     Visualizer,
     ShowIdle,
     IdleContent,
-    TimeFormat,
     ExpandTrigger,
     CollapseTrigger,
     ExpandDelay,
@@ -266,6 +266,7 @@ impl ResetField {
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
             Self::BlurStrength => (cfg.blur_strength - def.blur_strength).abs() > 0.1,
             Self::GlassOpacity => (cfg.glass_opacity - def.glass_opacity).abs() > 0.005,
+            Self::SolidOpacity => (cfg.solid_opacity - def.solid_opacity).abs() > 0.005,
             Self::TransitionBlur => cfg.transition_blur != def.transition_blur,
             Self::CoverAccent => cfg.accent_from_cover != def.accent_from_cover,
             Self::ThemeMode => cfg.theme_mode != def.theme_mode,
@@ -274,8 +275,9 @@ impl ResetField {
             Self::CompactTitle => cfg.show_compact_title != def.show_compact_title,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
             Self::ShowIdle => cfg.show_when_idle != def.show_when_idle,
-            Self::IdleContent => cfg.idle_content != def.idle_content,
-            Self::TimeFormat => cfg.use_24h_time != def.use_24h_time,
+            Self::IdleContent => {
+                cfg.idle_content != def.idle_content || cfg.use_24h_time != def.use_24h_time
+            }
             Self::ExpandTrigger => cfg.expand_trigger != def.expand_trigger,
             Self::CollapseTrigger => cfg.collapse_trigger != def.collapse_trigger,
             Self::ExpandDelay => cfg.expand_delay_ms != def.expand_delay_ms,
@@ -303,6 +305,7 @@ impl ResetField {
             Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
             Self::BlurStrength => cfg.blur_strength = def.blur_strength,
             Self::GlassOpacity => cfg.glass_opacity = def.glass_opacity,
+            Self::SolidOpacity => cfg.solid_opacity = def.solid_opacity,
             Self::TransitionBlur => cfg.transition_blur = def.transition_blur,
             Self::CoverAccent => cfg.accent_from_cover = def.accent_from_cover,
             Self::ThemeMode => cfg.theme_mode = def.theme_mode,
@@ -311,8 +314,10 @@ impl ResetField {
             Self::CompactTitle => cfg.show_compact_title = def.show_compact_title,
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
             Self::ShowIdle => cfg.show_when_idle = def.show_when_idle,
-            Self::IdleContent => cfg.idle_content = def.idle_content,
-            Self::TimeFormat => cfg.use_24h_time = def.use_24h_time,
+            Self::IdleContent => {
+                cfg.idle_content = def.idle_content;
+                cfg.use_24h_time = def.use_24h_time;
+            }
             Self::ExpandTrigger => cfg.expand_trigger = def.expand_trigger,
             Self::CollapseTrigger => cfg.collapse_trigger = def.collapse_trigger,
             Self::ExpandDelay => cfg.expand_delay_ms = def.expand_delay_ms,
@@ -342,6 +347,7 @@ pub enum ControlId {
     TogglePerformanceMode,
     SliderBlur,
     SliderOpacity,
+    SliderSolidOpacity,
     ToggleTransitionBlur,
     ToggleCoverAccent,
     ToggleAutoScale,
@@ -665,6 +671,7 @@ impl SettingsWindow {
                     | ControlId::ResetParam(_)
                     | ControlId::SliderBlur
                     | ControlId::SliderOpacity
+                    | ControlId::SliderSolidOpacity
                     | ControlId::SliderExpandDelay
                     | ControlId::SliderCollapseDelay
                     | ControlId::SliderTopOffset
@@ -855,6 +862,7 @@ impl SettingsWindow {
             }
             ControlId::SliderBlur
             | ControlId::SliderOpacity
+                    | ControlId::SliderSolidOpacity
             | ControlId::SliderExpandDelay
             | ControlId::SliderCollapseDelay
             | ControlId::SliderTopOffset
@@ -1100,7 +1108,7 @@ impl SettingsWindow {
             );
             draw_text_s(
                 &self.dc,
-                "v0.1.0 · Native",
+                "v0.2.0 · Native",
                 &self.fmt_row_sub,
                 Rect {
                     x: 50.0,
@@ -1531,10 +1539,10 @@ impl SettingsWindow {
             );
         }
 
-        // Optical Sliders (Acrylic only), Theme & Island Scale Card — hide Acrylic rows when Solid
+        // Optical Sliders (Acrylic: 2 rows / Solid: 1 row), Theme & Island Scale Card
         let is_acrylic = cfg.material == GlassMaterial::Acrylic;
         let row_h = 44.0;
-        let row_count = (if is_acrylic { 2.0 } else { 0.0 }) + 4.0 + (if cfg.auto_scale { 0.0 } else { 1.0 });
+        let row_count = (if is_acrylic { 2.0 } else { 1.0 }) + 4.0 + (if cfg.auto_scale { 0.0 } else { 1.0 });
         let card = Rect {
             x: cx,
             y: 176.0,
@@ -1582,6 +1590,25 @@ impl SettingsWindow {
                 theme, &self.fmt_badge,
             );
             self.push_reset_btn(r2, ResetField::GlassOpacity, cfg, theme);
+            idx += 1.0;
+        } else {
+            let rs = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, rs, IconKind::Eye,
+                "背景透明度",
+                "调节实体纯色背景图层的透明度",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
+            );
+            let ss = Rect { x: rs.x + rs.w - 226.0, y: rs.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
+            self.zones.push(HitZone { id: ControlId::SliderSolidOpacity, rect: ss });
+            draw_slider(
+                &self.dc, ss, (cfg.solid_opacity - 0.05) / 0.95,
+                &format!("{:.0}%", cfg.solid_opacity * 100.0),
+                self.hovered == Some(ControlId::SliderSolidOpacity),
+                self.dragging_slider == Some(ControlId::SliderSolidOpacity),
+                theme, &self.fmt_badge,
+            );
+            self.push_reset_btn(rs, ResetField::SolidOpacity, cfg, theme);
             idx += 1.0;
         }
 
@@ -1729,15 +1756,9 @@ impl SettingsWindow {
             false, self.hovered == Some(ControlId::BtnTestNext), theme, &self.fmt_btn,
         );
 
-        // Media & Idle Preferences Card — hide idle child rows when idle pill is OFF or Blank
+        // Media & Idle Preferences Card — TimeFormat sits inline left of IdleContent
         let row_h = 48.0;
-        let media_rows = if !cfg.show_when_idle {
-            3.0
-        } else if cfg.idle_content == IdleContent::Blank {
-            4.0
-        } else {
-            5.0
-        };
+        let media_rows = if cfg.show_when_idle { 4.0 } else { 3.0 };
         let card = Rect { x: cx, y: 162.0, w: cw, h: row_h * media_rows };
         draw_card(&self.dc, card, theme);
 
@@ -1785,13 +1806,26 @@ impl SettingsWindow {
             self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
 
             let r4 = Rect { x: card.x, y: card.y + row_h * 3.0, w: card.w, h: row_h };
+            let show_time_fmt = cfg.idle_content == IdleContent::Time;
+            let right_reserve = if show_time_fmt { 286.0 } else { 174.0 };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r4, IconKind::Clock,
                 "待机显示内容",
                 "选择无媒体时显示日期时间或纯空白胶囊",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, right_reserve,
             );
-            let dd_idle = Rect { x: r4.x + r4.w - 172.0, y: r4.y + 10.0, w: 132.0, h: 28.0 };
+            let dd_idle = Rect { x: r4.x + r4.w - 164.0, y: r4.y + 10.0, w: 124.0, h: 28.0 };
+            if show_time_fmt {
+                let dd_time = Rect { x: dd_idle.x - 112.0, y: r4.y + 10.0, w: 104.0, h: 28.0 };
+                self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::TimeFormat), rect: dd_time });
+                draw_dropdown(
+                    &self.dc, &mut self.svg, dd_time,
+                    DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
+                    matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
+                    theme, &self.fmt_nav,
+                );
+            }
             self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::IdleContent), rect: dd_idle });
             draw_dropdown(
                 &self.dc, &mut self.svg, dd_idle,
@@ -1801,28 +1835,6 @@ impl SettingsWindow {
                 theme, &self.fmt_nav,
             );
             self.push_reset_btn(r4, ResetField::IdleContent, cfg, theme);
-
-            if cfg.idle_content == IdleContent::Time {
-                self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
-
-                let r5 = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
-                draw_setting_row_header(
-                    &self.dc, &mut self.svg, r5, IconKind::Clock,
-                    "待机时间制式",
-                    "切换待机日期时间的 24 小时制或 12 小时制",
-                    theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-                );
-                let dd_time = Rect { x: r5.x + r5.w - 172.0, y: r5.y + 10.0, w: 132.0, h: 28.0 };
-                self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::TimeFormat), rect: dd_time });
-                draw_dropdown(
-                    &self.dc, &mut self.svg, dd_time,
-                    DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
-                    matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
-                    theme, &self.fmt_nav,
-                );
-                self.push_reset_btn(r5, ResetField::TimeFormat, cfg, theme);
-            }
         }
     }
 
@@ -2096,7 +2108,7 @@ impl SettingsWindow {
         );
         draw_text_s(
             &self.dc,
-            "v0.1.0 · Windows 原生 GPU 灵动岛",
+            "v0.2.0 · Windows 原生 GPU 灵动岛",
             &self.fmt_row_sub,
             Rect { x: c_app.x + 48.0, y: c_app.y + 38.0, w: c_app.w - 60.0, h: 16.0 },
             theme.text_muted,
@@ -2287,6 +2299,13 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             let v = ((0.35 + r * 0.61) * 100.0).round() / 100.0;
             if (cfg.glass_opacity - v).abs() > 0.005 {
                 cfg.glass_opacity = v;
+                return true;
+            }
+        }
+        ControlId::SliderSolidOpacity => {
+            let v = ((0.05 + r * 0.95) * 100.0).round() / 100.0;
+            if (cfg.solid_opacity - v).abs() > 0.005 {
+                cfg.solid_opacity = v;
                 return true;
             }
         }

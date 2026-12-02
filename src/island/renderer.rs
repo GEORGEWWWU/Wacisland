@@ -1147,10 +1147,11 @@ impl IslandRenderer {
 
             match cfg.material {
                 GlassMaterial::Solid => {
+                    let solid_a = cfg.solid_opacity.clamp(0.05, 1.0);
                     if is_dark {
-                        self.solid_brush.SetColor(&rgba(0.055, 0.055, 0.065, 1.0));
+                        self.solid_brush.SetColor(&rgba(0.055, 0.055, 0.065, solid_a));
                     } else {
-                        self.solid_brush.SetColor(&rgba(0.955, 0.955, 0.965, 1.0));
+                        self.solid_brush.SetColor(&rgba(0.955, 0.955, 0.965, solid_a));
                     }
                     fill_shell(&self.solid_brush);
                 }

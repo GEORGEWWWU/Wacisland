@@ -76,6 +76,7 @@ pub struct AppConfig {
     pub performance_mode: bool,
     pub blur_strength: f32,
     pub glass_opacity: f32,
+    pub solid_opacity: f32,
     pub accent_from_cover: bool,
     pub transition_blur: bool,
     pub island_position: IslandPosition,
@@ -111,6 +112,7 @@ impl Default for AppConfig {
             performance_mode: false,
             blur_strength: 22.0,
             glass_opacity: 0.72,
+            solid_opacity: 1.0,
             accent_from_cover: true,
             transition_blur: true,
             island_position: IslandPosition::Top,
@@ -198,7 +200,9 @@ impl AppConfig {
     pub fn sanitize(&mut self) {
         self.blur_strength = self.blur_strength.clamp(4.0, 36.0);
         self.glass_opacity = self.glass_opacity.clamp(0.35, 0.96);
+        self.solid_opacity = self.solid_opacity.clamp(0.05, 1.0);
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
+        self.bottom_offset = self.bottom_offset.clamp(0.0, 48.0);
         self.expanded_width = self.expanded_width.clamp(280.0, 420.0);
         self.manual_scale_percent = match self.manual_scale_percent {
             100 | 125 | 150 | 175 | 200 | 225 | 250 => self.manual_scale_percent,
