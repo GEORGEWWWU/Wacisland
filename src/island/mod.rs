@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::audio::SPECTRUM_BANDS;
-use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent};
+use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition};
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{HitTarget, IslandRenderer, Rect, CANVAS_H_DIP, MIN_CANVAS_W_DIP};
@@ -99,6 +99,7 @@ pub struct IslandWindow {
     fps_logged: bool,
     pub current_fps: f32,
     pub needs_gpu_recovery: bool,
+    last_position: IslandPosition,
     active_toast: Option<ToastNotification>,
     toast_expires_at: Option<Instant>,
 }
@@ -125,7 +126,7 @@ impl IslandWindow {
             };
             RegisterClassExW(&wc);
 
-            let (mon_x, mon_y, mon_w) = primary_monitor_origin_width();
+            let (mon_x, mon_y, mon_w, work_bottom) = primary_monitor_bounds();
             let ex_style =
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
@@ -151,7 +152,10 @@ impl IslandWindow {
             let w_px = (canvas_w_dip * scale).round() as i32;
             let h_px = (CANVAS_H_DIP * scale).round() as i32;
             let win_x = mon_x + (mon_w - w_px) / 2;
-            let win_y = mon_y;
+            let win_y = match cfg.island_position {
+                IslandPosition::Top => mon_y,
+                IslandPosition::Bottom => work_bottom - h_px,
+            };
 
             SetWindowPos(hwnd, HWND_TOPMOST, win_x, win_y, w_px, h_px, SWP_NOACTIVATE)?;
 
@@ -242,6 +246,7 @@ impl IslandWindow {
                 fps_logged: false,
                 current_fps: 0.0,
                 needs_gpu_recovery: false,
+                last_position: cfg.island_position,
                 active_toast: None,
                 toast_expires_at: None,
             })
@@ -349,16 +354,21 @@ impl IslandWindow {
     }
 
     pub fn recenter_on_primary(&self) {
-        let (mon_x, mon_y, mon_w) = primary_monitor_origin_width();
+        let (mon_x, mon_y, mon_w, work_bottom) = primary_monitor_bounds();
         let scale = self.dpi / 96.0;
         let w_px = (self.canvas_w_dip * scale).round() as i32;
+        let h_px = (CANVAS_H_DIP * scale).round() as i32;
         let win_x = mon_x + (mon_w - w_px) / 2;
+        let win_y = match self.last_position {
+            IslandPosition::Top => mon_y,
+            IslandPosition::Bottom => work_bottom - h_px,
+        };
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
                 win_x,
-                mon_y,
+                win_y,
                 0,
                 0,
                 SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
@@ -446,8 +456,12 @@ impl IslandWindow {
         let scale = target_dpi / 96.0;
         let w_px = (target_canvas_w_dip * scale).round().max(1.0) as i32;
         let h_px = (CANVAS_H_DIP * scale).round().max(1.0) as i32;
-        let (mon_x, mon_y, mon_w) = primary_monitor_origin_width();
+        let (mon_x, mon_y, mon_w, work_bottom) = primary_monitor_bounds();
         let win_x = mon_x + (mon_w - w_px) / 2;
+        let win_y = match self.last_position {
+            IslandPosition::Top => mon_y,
+            IslandPosition::Bottom => work_bottom - h_px,
+        };
 
         unsafe {
             let Ok(dummy) = gpu.create_offscreen_bitmap(&self.dc, 1, 1, target_dpi) else {
@@ -486,7 +500,7 @@ impl IslandWindow {
                 self.hwnd,
                 HWND_TOPMOST,
                 win_x,
-                mon_y,
+                win_y,
                 w_px,
                 h_px,
                 SWP_NOACTIVATE | SWP_NOZORDER,
@@ -801,7 +815,12 @@ impl IslandWindow {
         };
         self.dirty |= art_changed || previous_transition != self.cover_transition;
 
-        let (_, _, mon_w_px) = primary_monitor_origin_width();
+        if self.last_position != cfg.island_position {
+            self.last_position = cfg.island_position;
+            self.recenter_on_primary();
+            self.dirty = true;
+        }
+        let (_, _, mon_w_px, _) = primary_monitor_bounds();
         let mon_w_dip = (mon_w_px as f32 / (self.dpi / 96.0)).max(MIN_CANVAS_W_DIP);
         let (compact_width, compact_height, compact_radius) = if media.has_session {
             let width = if cfg.show_compact_title && !media.title.trim().is_empty() {
@@ -902,9 +921,13 @@ impl IslandWindow {
         .clamp(18.0, CANVAS_H_DIP - 16.0);
         let corner_r = self.radius_spring.value.clamp(9.0, (w * 0.5).min(h * 0.5));
         let morph_t = clamp01(self.morph_spring.value);
+        let pill_y = match cfg.island_position {
+            IslandPosition::Top => cfg.top_offset.max(4.0),
+            IslandPosition::Bottom => (CANVAS_H_DIP - cfg.bottom_offset.max(4.0) - h).max(4.0),
+        };
         let pill = Rect {
             x: (self.canvas_w_dip - w) * 0.5,
-            y: cfg.top_offset.max(4.0),
+            y: pill_y,
             w,
             h,
         };
@@ -1091,7 +1114,7 @@ fn current_minute_stamp() -> u16 {
     st.wHour * 60 + st.wMinute
 }
 
-fn primary_monitor_origin_width() -> (i32, i32, i32) {
+fn primary_monitor_bounds() -> (i32, i32, i32, i32) {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
@@ -1100,8 +1123,9 @@ fn primary_monitor_origin_width() -> (i32, i32, i32) {
         };
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
             let rc = info.rcMonitor;
-            return (rc.left, rc.top, rc.right - rc.left);
+            let work = info.rcWork;
+            return (rc.left, rc.top, rc.right - rc.left, work.bottom);
         }
     }
-    (0, 0, 1920)
+    (0, 0, 1920, 1040)
 }

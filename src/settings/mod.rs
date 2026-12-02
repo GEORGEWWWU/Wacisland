@@ -31,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, ThemeMode, ToastSound,
-    MAX_SPRING_BOUNCE,
+    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
+    ThemeMode, ToastSound, MAX_SPRING_BOUNCE,
 };
 use crate::gfx::backdrop::{
     set_win10_swca_acrylic, CompositionHost, WindowSwapChainComposition,
@@ -72,6 +72,7 @@ pub enum DropdownKind {
     TimeFormat,
     ToastSound,
     ToastVolume,
+    IslandPosition,
 }
 
 impl DropdownKind {
@@ -85,6 +86,7 @@ impl DropdownKind {
             Self::TimeFormat => &["24 小时制", "12 小时制"],
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
+            Self::IslandPosition => &["顶部", "底部"],
         }
     }
 
@@ -129,6 +131,9 @@ impl DropdownKind {
                 100 => 4,
                 _ => 2,
             },
+            Self::IslandPosition => {
+                if cfg.island_position == IslandPosition::Top { 0 } else { 1 }
+            }
         }
     }
 
@@ -203,6 +208,13 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::IslandPosition => {
+                let v = if idx == 0 { IslandPosition::Top } else { IslandPosition::Bottom };
+                if cfg.island_position != v {
+                    cfg.island_position = v;
+                    return true;
+                }
+            }
         }
         false
     }
@@ -233,7 +245,9 @@ pub enum ResetField {
     CollapseTrigger,
     ExpandDelay,
     CollapseDelay,
+    IslandPosition,
     TopOffset,
+    BottomOffset,
     ExpandedWidth,
     SpringStiffness,
     SpringBounce,
@@ -266,7 +280,9 @@ impl ResetField {
             Self::CollapseTrigger => cfg.collapse_trigger != def.collapse_trigger,
             Self::ExpandDelay => cfg.expand_delay_ms != def.expand_delay_ms,
             Self::CollapseDelay => cfg.collapse_delay_ms != def.collapse_delay_ms,
+            Self::IslandPosition => cfg.island_position != def.island_position,
             Self::TopOffset => (cfg.top_offset - def.top_offset).abs() > 0.1,
+            Self::BottomOffset => (cfg.bottom_offset - def.bottom_offset).abs() > 0.1,
             Self::ExpandedWidth => (cfg.expanded_width - def.expanded_width).abs() > 0.1,
             Self::SpringStiffness => (cfg.spring_stiffness - def.spring_stiffness).abs() > 0.1,
             Self::SpringBounce => cfg.spring_bounce != def.spring_bounce,
@@ -301,7 +317,9 @@ impl ResetField {
             Self::CollapseTrigger => cfg.collapse_trigger = def.collapse_trigger,
             Self::ExpandDelay => cfg.expand_delay_ms = def.expand_delay_ms,
             Self::CollapseDelay => cfg.collapse_delay_ms = def.collapse_delay_ms,
+            Self::IslandPosition => cfg.island_position = def.island_position,
             Self::TopOffset => cfg.top_offset = def.top_offset,
+            Self::BottomOffset => cfg.bottom_offset = def.bottom_offset,
             Self::ExpandedWidth => cfg.expanded_width = def.expanded_width,
             Self::SpringStiffness => cfg.spring_stiffness = def.spring_stiffness,
             Self::SpringBounce => cfg.spring_bounce = def.spring_bounce,
@@ -1351,8 +1369,8 @@ impl SettingsWindow {
                 crate::desktop::starts_at_sign_in(),
             ),
             (
-                IconKind::Cpu, "性能模式（节能降帧）",
-                "关闭时跟随显示器原生刷新率；开启后节能降帧并跳过离屏模糊",
+                IconKind::Cpu, "性能模式",
+                "开启后节能降帧并跳过离屏模糊",
                 ControlId::TogglePerformanceMode, ResetField::PerformanceMode, cfg.performance_mode,
             ),
             (
@@ -1399,7 +1417,7 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, tr0, IconKind::Sparkles,
             "系统通知",
-            "在灵动岛上以紧凑卡片显示 Windows 系统 Toast 通知（最大宽度 80% 屏幕）",
+            "在灵动岛上以紧凑卡片显示 Windows 系统通知",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let tt0 = Rect { x: tr0.x + tr0.w - 78.0, y: tr0.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
@@ -1414,7 +1432,7 @@ impl SettingsWindow {
             draw_setting_row_header(
                 &self.dc, &mut self.svg, tr1, IconKind::Music,
                 "通知提示音",
-                "收到系统通知时播放的提示音（默认 Telegram 原版提示音）",
+                "收到系统通知时播放的提示音",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
             );
             let dd_sound = Rect { x: tr1.x + tr1.w - 172.0, y: tr1.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
@@ -1435,7 +1453,7 @@ impl SettingsWindow {
                 draw_setting_row_header(
                     &self.dc, &mut self.svg, tr2, IconKind::Sliders,
                     "提示音音量",
-                    "调节系统通知提示音的播放音量（默认 50%）",
+                    "调节系统通知提示音的播放音量",
                     theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
                 );
                 let dd_vol = Rect { x: tr2.x + tr2.w - 172.0, y: tr2.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
@@ -1474,7 +1492,7 @@ impl SettingsWindow {
         );
         draw_text_s(
             &self.dc,
-            "Direct2D 1.3 + Windows.UI.Composition 原生 GPU 合成管线（Win10 / Win11）",
+            "Direct2D 1.3 + Windows.UI.Composition 原生 GPU 合成管线",
             &self.fmt_row_sub,
             Rect {
                 x: cx,
@@ -1531,7 +1549,7 @@ impl SettingsWindow {
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r1, IconKind::Layers,
                 "亚克力模糊强度",
-                "调节桌面实时高斯模糊半径（仅亚克力材质生效）",
+                "调节桌面实时高斯模糊半径",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
             );
             let s1 = Rect { x: r1.x + r1.w - 226.0, y: r1.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
@@ -1601,8 +1619,8 @@ impl SettingsWindow {
         let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r5, IconKind::Settings,
-            "主题外观（灵动岛与设置同色）",
-            "支持自动实时跟随 Windows 系统主题，或固定深色 / 浅色",
+            "主题外观",
+            "灵动岛与设置窗口同步浅色、深色或跟随系统",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
         let dd_theme = Rect { x: r5.x + r5.w - 172.0, y: r5.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
@@ -1637,7 +1655,7 @@ impl SettingsWindow {
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r7, IconKind::Layers,
                 "灵动岛手动缩放",
-                "对应 Windows 显示设置中的 DPI 缩放百分比（100% – 250%）",
+                "手动指定 Windows DPI 缩放百分比",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
             );
             let dd_scale = Rect { x: r7.x + r7.w - 172.0, y: r7.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
@@ -1694,7 +1712,7 @@ impl SettingsWindow {
         };
         draw_text_s(&self.dc, &status_label, &self.fmt_section, Rect { x: live.x + 85.0, y: live.y + 15.0, w: live.w - 230.0, h: 16.0 }, theme.text_secondary);
         draw_text_s(&self.dc, if media.has_session { &media.title } else { "等待媒体播放..." }, &self.fmt_brand, Rect { x: live.x + 74.0, y: live.y + 34.0, w: live.w - 220.0, h: 20.0 }, theme.text_primary);
-        draw_text_s(&self.dc, if media.has_session { media.artist_or_source() } else { "SMTC 实时监听中（0% 空载 CPU）" }, &self.fmt_row_sub, Rect { x: live.x + 74.0, y: live.y + 56.0, w: live.w - 220.0, h: 16.0 }, theme.text_muted);
+        draw_text_s(&self.dc, if media.has_session { media.artist_or_source() } else { "SMTC 实时监听中" }, &self.fmt_row_sub, Rect { x: live.x + 74.0, y: live.y + 56.0, w: live.w - 220.0, h: 16.0 }, theme.text_muted);
 
         let btn_pp = Rect { x: live.x + live.w - 132.0, y: live.y + 12.0, w: 118.0, h: 28.0 };
         let btn_next = Rect { x: live.x + live.w - 132.0, y: live.y + 46.0, w: 118.0, h: 28.0 };
@@ -1770,7 +1788,7 @@ impl SettingsWindow {
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r4, IconKind::Clock,
                 "待机显示内容",
-                "选择无媒体时显示日期时间（X月X日 00:00）或纯空白胶囊",
+                "选择无媒体时显示日期时间或纯空白胶囊",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
             );
             let dd_idle = Rect { x: r4.x + r4.w - 172.0, y: r4.y + 10.0, w: 132.0, h: 28.0 };
@@ -1791,7 +1809,7 @@ impl SettingsWindow {
                 draw_setting_row_header(
                     &self.dc, &mut self.svg, r5, IconKind::Clock,
                     "待机时间制式",
-                    "切换待机胶囊日期时间的 24 小时制或 12 小时制（AM/PM）",
+                    "切换待机日期时间的 24 小时制或 12 小时制",
                     theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
                 );
                 let dd_time = Rect { x: r5.x + r5.w - 172.0, y: r5.y + 10.0, w: 132.0, h: 28.0 };
@@ -1866,7 +1884,7 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, r3, IconKind::Clock,
             "悬停展开延迟",
-            "鼠标移入胶囊后等待多久触发展开（0 ms 即刻响应）",
+            "鼠标移入胶囊后等待多久触发展开",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let sd1 = Rect { x: r3.x + r3.w - 226.0, y: r3.y + 12.0, w: 128.0, h: 24.0 };
@@ -1886,7 +1904,7 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, r4, IconKind::Clock,
             "离开收缩延迟",
-            "鼠标离开灵动岛后等待多久自动收缩（离开收缩模式生效）",
+            "鼠标离开灵动岛后等待多久自动收缩",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let sd2 = Rect { x: r4.x + r4.w - 226.0, y: r4.y + 12.0, w: 128.0, h: 24.0 };
@@ -1900,35 +1918,57 @@ impl SettingsWindow {
         );
         self.push_reset_btn(r4, ResetField::CollapseDelay, cfg, theme);
 
-        // Card 2: Geometry & Spring Physics
-        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: row_h * 4.0 };
+        // Card 2: Geometry & Spring Physics (5 rows: Position, Offset, ExpandedWidth, Stiffness, Bounce)
+        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: row_h * 5.0 };
         draw_card(&self.dc, card2, theme);
 
-        let g1 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
+        let g0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, g0, IconKind::Layers,
+            "灵动岛位置",
+            "选择显示在屏幕顶部或任务栏上方",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+        );
+        let dd_pos = Rect { x: g0.x + g0.w - 172.0, y: g0.y + 10.0, w: 132.0, h: 28.0 };
+        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::IslandPosition), rect: dd_pos });
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd_pos,
+            DropdownKind::IslandPosition.options()[DropdownKind::IslandPosition.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::IslandPosition, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::IslandPosition)),
+            theme, &self.fmt_nav,
+        );
+        self.push_reset_btn(g0, ResetField::IslandPosition, cfg, theme);
+
+        self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
+
+        let is_bottom = cfg.island_position == IslandPosition::Bottom;
+        let offset_val = if is_bottom { cfg.bottom_offset } else { cfg.top_offset };
+        let g1 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g1, IconKind::Sliders,
-            "屏幕顶部距离",
-            "控制灵动岛胶囊与屏幕最上边缘的悬浮间距",
+            if is_bottom { "屏幕底部距离" } else { "屏幕顶部距离" },
+            if is_bottom { "控制灵动岛与任务栏上边缘的悬浮间距" } else { "控制灵动岛与屏幕最上边缘的悬浮间距" },
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s2 = Rect { x: g1.x + g1.w - 226.0, y: g1.y + 12.0, w: 128.0, h: 24.0 };
         self.zones.push(HitZone { id: ControlId::SliderTopOffset, rect: s2 });
         draw_slider(
-            &self.dc, s2, cfg.top_offset / 48.0,
-            &format!("{:.0} px", cfg.top_offset),
+            &self.dc, s2, offset_val / 48.0,
+            &format!("{:.0} px", offset_val),
             self.hovered == Some(ControlId::SliderTopOffset),
             self.dragging_slider == Some(ControlId::SliderTopOffset),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(g1, ResetField::TopOffset, cfg, theme);
+        self.push_reset_btn(g1, if is_bottom { ResetField::BottomOffset } else { ResetField::TopOffset }, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
+        self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
 
-        let g3 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
+        let g3 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g3, IconKind::Layers,
             "展开面板宽度",
-            "调整完整媒体控制卡片的展开宽度（默认 326 px）",
+            "调整完整媒体控制卡片的展开宽度",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s4 = Rect { x: g3.x + g3.w - 226.0, y: g3.y + 12.0, w: 128.0, h: 24.0 };
@@ -1942,9 +1982,9 @@ impl SettingsWindow {
         );
         self.push_reset_btn(g3, ResetField::ExpandedWidth, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
+        self.draw_divider(card2.x + 12.0, card2.y + row_h * 3.0, card2.w - 24.0, theme);
 
-        let g4 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
+        let g4 = Rect { x: card2.x, y: card2.y + row_h * 3.0, w: card2.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g4, IconKind::Sparkles,
             "弹簧动画劲度",
@@ -1962,9 +2002,9 @@ impl SettingsWindow {
         );
         self.push_reset_btn(g4, ResetField::SpringStiffness, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h * 3.0, card2.w - 24.0, theme);
+        self.draw_divider(card2.x + 12.0, card2.y + row_h * 4.0, card2.w - 24.0, theme);
 
-        let g5 = Rect { x: card2.x, y: card2.y + row_h * 3.0, w: card2.w, h: row_h };
+        let g5 = Rect { x: card2.x, y: card2.y + row_h * 4.0, w: card2.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g5, IconKind::Sparkles,
             "变形回弹幅度",
@@ -2012,7 +2052,7 @@ impl SettingsWindow {
             "0 FPS (休眠)".to_string()
         };
         let fps_sub = if cfg.performance_mode {
-            "性能模式（节能）".to_string()
+            "性能模式".to_string()
         } else {
             "原生 VSync 无上限".to_string()
         };
@@ -2266,7 +2306,12 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
         }
         ControlId::SliderTopOffset => {
             let v = (r * 48.0).round();
-            if (cfg.top_offset - v).abs() > 0.1 {
+            if cfg.island_position == IslandPosition::Bottom {
+                if (cfg.bottom_offset - v).abs() > 0.1 {
+                    cfg.bottom_offset = v;
+                    return true;
+                }
+            } else if (cfg.top_offset - v).abs() > 0.1 {
                 cfg.top_offset = v;
                 return true;
             }

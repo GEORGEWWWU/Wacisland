@@ -63,6 +63,12 @@ pub enum ToastSound {
     Mute,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IslandPosition {
+    Top,
+    Bottom,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -72,7 +78,9 @@ pub struct AppConfig {
     pub glass_opacity: f32,
     pub accent_from_cover: bool,
     pub transition_blur: bool,
+    pub island_position: IslandPosition,
     pub top_offset: f32,
+    pub bottom_offset: f32,
     pub expanded_width: f32,
     pub auto_scale: bool,
     pub manual_scale_percent: u32,
@@ -105,7 +113,9 @@ impl Default for AppConfig {
             glass_opacity: 0.72,
             accent_from_cover: true,
             transition_blur: true,
+            island_position: IslandPosition::Top,
             top_offset: 10.0,
+            bottom_offset: 10.0,
             // Apple iOS Dynamic Island media proportions scaled for desktop
             expanded_width: 326.0,
             auto_scale: true,
