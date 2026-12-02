@@ -7,6 +7,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use crate::config::ThemeMode;
 use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
@@ -20,7 +21,6 @@ use windows::Win32::System::Threading::{
     SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_SETFOREGROUND};
 
 use super::{check_cancel, Error, Result};
 
@@ -362,13 +362,6 @@ fn start_and_confirm(installed: &Path, token: &str, version: &str, ready: &Handl
     result
 }
 
-pub(super) fn show_failure(text: &str) {
-    unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(text),
-            w!("Wacisland 更新"),
-            MB_ICONERROR | MB_SETFOREGROUND,
-        );
-    }
+fn show_failure(text: &str) {
+    super::dialog::show_failure(text, ThemeMode::Auto);
 }

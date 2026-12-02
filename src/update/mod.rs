@@ -326,7 +326,7 @@ impl Startup {
         })
     }
 
-    pub fn started(&self) {
+    pub fn started(&self, theme: crate::config::ThemeMode) {
         if let Some(token) = &self.ready {
             install::acknowledge_start(token);
         }
@@ -337,7 +337,7 @@ impl Startup {
             logger::warn("UPDATE", &failure);
             let _ = std::thread::Builder::new()
                 .name("update-rollback-notice".into())
-                .spawn(move || install::show_failure(&failure));
+                .spawn(move || dialog::show_failure(&failure, theme));
         }
     }
 

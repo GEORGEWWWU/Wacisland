@@ -5,15 +5,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::SS_NOPREFIX;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -21,13 +23,13 @@ use super::{download, ignore, ignored_version, latest, Error, Release, Result, T
 use crate::{config::ThemeMode, gfx, logger};
 
 const CLASS: PCWSTR = w!("Wacisland_UpdateDialog");
-const WIDTH: i32 = 360;
-const HEIGHT: i32 = 142;
+const WIDTH: i32 = 344;
+const HEIGHT: i32 = 132;
 const TIMER: usize = 1;
 const FIRST: usize = 101;
 const SECOND: usize = 102;
 const THIRD: usize = 103;
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_CLIPCHILDREN.0);
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0);
 const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_CONTROLPARENT.0);
 
 thread_local! {
@@ -61,9 +63,9 @@ struct Colors {
     background: COLORREF,
     text: COLORREF,
     secondary: COLORREF,
-    border: COLORREF,
-    button: COLORREF,
+    track: COLORREF,
     pressed: COLORREF,
+    primary_active: COLORREF,
 }
 
 #[derive(Clone, Copy)]
@@ -85,18 +87,18 @@ impl Colors {
                 background: rgb(0x18181b),
                 text: rgb(0xf4f4f5),
                 secondary: rgb(0xb6b6bd),
-                border: rgb(0x49494e),
-                button: rgb(0x252528),
-                pressed: rgb(0x37373c),
+                track: rgb(0x363639),
+                pressed: rgb(0x2b2b2e),
+                primary_active: rgb(0xd2d2d5),
             }
         } else {
             Self {
                 background: rgb(0xf8f8f9),
                 text: rgb(0x18181b),
                 secondary: rgb(0x54545c),
-                border: rgb(0xd2d2d7),
-                button: rgb(0xffffff),
-                pressed: rgb(0xe9e9ec),
+                track: rgb(0xe1e1e4),
+                pressed: rgb(0xeaeaed),
+                primary_active: rgb(0x424248),
             }
         }
     }
@@ -108,6 +110,7 @@ struct Dialog {
     detail: HWND,
     buttons: [HWND; 3],
     dpi: u32,
+    height_dip: i32,
     fonts: [HFONT; 3],
     colors: Colors,
     background: HBRUSH,
@@ -143,16 +146,17 @@ pub fn check(manual: bool, anchor: HWND, theme: ThemeMode) {
     if existing.is_some() {
         return;
     }
-    match Dialog::create(manual, anchor, theme) {
-        Ok(dialog) => DIALOG.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            *slot = Some(dialog);
-            let dialog = slot.as_mut().unwrap();
-            dialog.refresh();
-            if manual {
-                dialog.show();
+    match Dialog::create(anchor, theme, HEIGHT) {
+        Ok(mut dialog) => match dialog.begin_check(manual) {
+            Ok(()) => present(dialog, manual),
+            Err(error) => {
+                logger::warn("UPDATE", &format!("Could not start update check: {error}"));
+                if manual {
+                    dialog.error("无法检查更新", error, None);
+                    present(dialog, true);
+                }
             }
-        }),
+        },
         Err(error) => {
             logger::warn("UPDATE", &format!("Could not open update window: {error}"));
             if manual {
@@ -167,6 +171,49 @@ pub fn check(manual: bool, anchor: HWND, theme: ThemeMode) {
             }
         }
     }
+}
+
+fn present(dialog: Dialog, show: bool) {
+    DIALOG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let dialog = slot.insert(dialog);
+        dialog.refresh();
+        if show {
+            dialog.show();
+        }
+    });
+}
+
+pub(super) fn show_failure(text: &str, theme: ThemeMode) {
+    let Ok(mut dialog) = Dialog::create(HWND::default(), theme, HEIGHT + 52) else {
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(text),
+                w!("Wacisland 更新"),
+                MB_ICONERROR | MB_SETFOREGROUND,
+            );
+        }
+        return;
+    };
+    dialog.phase = Phase::Notice {
+        title: "更新未完成",
+        detail: text.to_owned(),
+        retry: None,
+    };
+    present(dialog, true);
+    unsafe {
+        let mut message = MSG::default();
+        while DIALOG.with(|slot| slot.borrow().is_some())
+            && GetMessageW(&mut message, None, 0, 0).0 > 0
+        {
+            if !translate_dialog_message(&message) {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+    close();
 }
 
 pub fn translate_dialog_message(message: &MSG) -> bool {
@@ -184,7 +231,7 @@ pub fn close() {
 }
 
 impl Dialog {
-    fn create(manual: bool, anchor: HWND, theme: ThemeMode) -> Result<Self> {
+    fn create(anchor: HWND, theme: ThemeMode, height_dip: i32) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class = WNDCLASSW {
@@ -216,7 +263,7 @@ impl Dialog {
                 work.left + 16,
                 work.top + 16,
                 WIDTH,
-                HEIGHT,
+                height_dip,
                 None,
                 None,
                 instance,
@@ -224,15 +271,15 @@ impl Dialog {
             )?;
             let dpi = GetDpiForWindow(hwnd).max(96);
             let colors = Colors::new(is_dark(theme));
-            let cancelled = Arc::new(AtomicBool::new(false));
 
-            // Keep the HWND owned by Dialog before creating child controls or starting any work.
+            // Keep the HWND owned by Dialog before creating child controls.
             let mut dialog = Self {
                 hwnd,
                 title: HWND::default(),
                 detail: HWND::default(),
                 buttons: [HWND::default(); 3],
                 dpi,
+                height_dip,
                 fonts: [HFONT::default(); 3],
                 colors,
                 background: CreateSolidBrush(colors.background),
@@ -243,6 +290,12 @@ impl Dialog {
                     retry: None,
                 },
             };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                std::ptr::from_ref(&DWMNCRP_DISABLED).cast(),
+                size_of_val(&DWMNCRP_DISABLED) as u32,
+            );
             dialog.title =
                 dialog.control(w!("STATIC"), WS_VISIBLE | WINDOW_STYLE(SS_NOPREFIX.0), 0)?;
             dialog.detail =
@@ -256,6 +309,7 @@ impl Dialog {
             }
             dialog.apply_theme();
             let (width, height) = dialog.size();
+            dialog.clip_surface(width, height);
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -266,20 +320,26 @@ impl Dialog {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             dialog.update_fonts();
-            let worker = launch_worker("update-check", {
-                let cancelled = cancelled.clone();
-                move || latest(&cancelled)
-            })?;
-            dialog.phase = Phase::Checking {
-                worker,
-                cancelled,
-                manual,
-            };
-            if SetTimer(hwnd, TIMER, 100, None) == 0 {
-                return Err(windows::core::Error::from_win32().into());
-            }
             Ok(dialog)
         }
+    }
+
+    fn begin_check(&mut self, manual: bool) -> Result<()> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker = launch_worker("update-check", {
+            let cancelled = cancelled.clone();
+            move || latest(&cancelled)
+        })?;
+        if unsafe { SetTimer(self.hwnd, TIMER, 100, None) } == 0 {
+            cancelled.store(true, Ordering::Relaxed);
+            return Err(windows::core::Error::from_win32().into());
+        }
+        self.phase = Phase::Checking {
+            worker,
+            cancelled,
+            manual,
+        };
+        Ok(())
     }
 
     unsafe fn control(&self, class: PCWSTR, style: WINDOW_STYLE, id: usize) -> Result<HWND> {
@@ -304,15 +364,17 @@ impl Dialog {
     }
 
     fn size(&self) -> (i32, i32) {
-        let mut rect = RECT {
-            right: self.px(WIDTH),
-            bottom: self.px(HEIGHT),
-            ..Default::default()
-        };
+        (self.px(WIDTH), self.px(self.height_dip))
+    }
+
+    fn clip_surface(&self, width: i32, height: i32) {
         unsafe {
-            let _ = AdjustWindowRectExForDpi(&mut rect, STYLE, false, EX_STYLE, self.dpi);
+            let corner = self.px(12);
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, corner, corner);
+            if !region.0.is_null() && SetWindowRgn(self.hwnd, region, false) == 0 {
+                let _ = DeleteObject(region);
+            }
         }
-        (rect.right - rect.left, rect.bottom - rect.top)
     }
 
     fn update_fonts(&mut self) {
@@ -351,26 +413,8 @@ impl Dialog {
     }
 
     fn apply_theme(&mut self) {
-        let dark = is_dark(self.theme);
         unsafe {
-            let value = i32::from(dark);
-            let data = std::ptr::from_ref(&value).cast();
-            if DwmSetWindowAttribute(
-                self.hwnd,
-                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(20),
-                data,
-                4,
-            )
-            .is_err()
-            {
-                let _ = DwmSetWindowAttribute(
-                    self.hwnd,
-                    windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19),
-                    data,
-                    4,
-                );
-            }
-            self.colors = Colors::new(dark);
+            self.colors = Colors::new(is_dark(self.theme));
             let _ = DeleteObject(self.background);
             self.background = CreateSolidBrush(self.colors.background);
             STATIC_STYLE.set(Some(StaticStyle {
@@ -379,18 +423,6 @@ impl Dialog {
                 background: self.background,
                 colors: self.colors,
             }));
-            for (attribute, color) in [
-                (DWMWA_BORDER_COLOR, self.colors.border),
-                (DWMWA_CAPTION_COLOR, self.colors.background),
-                (DWMWA_TEXT_COLOR, self.colors.secondary),
-            ] {
-                let _ = DwmSetWindowAttribute(
-                    self.hwnd,
-                    attribute,
-                    std::ptr::from_ref(&color).cast(),
-                    4,
-                );
-            }
             let _ = InvalidateRect(self.hwnd, None, true);
             for control in [self.title, self.detail].into_iter().chain(self.buttons) {
                 let _ = InvalidateRect(control, None, true);
@@ -412,15 +444,21 @@ impl Dialog {
     }
 
     fn layout(&self) {
-        self.place(self.title, 20, 16, WIDTH - 40, 33);
+        self.place(self.title, 20, 14, WIDTH - 40, 33);
         let detail_height = if matches!(self.phase, Phase::Downloading { .. }) {
             22
         } else {
-            43
+            self.height_dip - 91
         };
-        self.place(self.detail, 20, 53, WIDTH - 40, detail_height);
+        self.place(self.detail, 20, 49, WIDTH - 40, detail_height);
         for (index, button) in self.buttons.into_iter().enumerate() {
-            self.place(button, [20, 158, 230][index], 102, [96, 64, 110][index], 30);
+            self.place(
+                button,
+                [12, 168, 232][index],
+                self.height_dip - 42,
+                [94, 56, 92][index],
+                30,
+            );
         }
     }
 
@@ -674,11 +712,11 @@ impl Dialog {
         {
             let x = self.px(20);
             let width = self.px(WIDTH - 40);
-            let y = self.px(80);
-            let height = self.px(5);
+            let y = self.px(76);
+            let height = self.px(4);
             let filled = (transfer.downloaded.load(Ordering::Relaxed) as i64 * width as i64
                 / release.size as i64) as i32;
-            rounded(
+            fill_color(
                 dc,
                 RECT {
                     left: x,
@@ -686,12 +724,10 @@ impl Dialog {
                     top: y,
                     bottom: y + height,
                 },
-                self.px(4),
-                self.colors.border,
-                self.colors.border,
+                self.colors.track,
             );
             if filled > 0 {
-                rounded(
+                fill_color(
                     dc,
                     RECT {
                         left: x,
@@ -699,8 +735,6 @@ impl Dialog {
                         top: y,
                         bottom: y + height,
                     },
-                    self.px(4),
-                    self.colors.text,
                     self.colors.text,
                 );
             }
@@ -713,35 +747,41 @@ impl Dialog {
         let mut rect = item.rcItem;
         let primary = item.CtlID as usize == THIRD;
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
-        let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
-        let fill = if pressed {
-            self.colors.pressed
+        let focused = item.itemState.0 & (ODS_FOCUS.0 | ODS_NOFOCUSRECT.0) == ODS_FOCUS.0;
+        let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+        let (fill, ink) = if primary && disabled {
+            (Some(self.colors.track), self.colors.secondary)
         } else if primary {
-            self.colors.text
+            let fill = if pressed || focused {
+                self.colors.primary_active
+            } else {
+                self.colors.text
+            };
+            (Some(fill), self.colors.background)
         } else {
-            self.colors.button
-        };
-        let ink = if primary && !pressed {
-            self.colors.background
-        } else {
-            self.colors.text
+            let ink = if focused || pressed {
+                self.colors.text
+            } else {
+                self.colors.secondary
+            };
+            (pressed.then_some(self.colors.pressed), ink)
         };
         FillRect(dc, &rect, self.background);
-        rounded(
-            dc,
-            rect,
-            self.px(9),
-            fill,
-            if focused && primary {
-                self.colors.secondary
-            } else if focused {
-                self.colors.text
-            } else if primary && !pressed {
-                fill
-            } else {
-                self.colors.border
-            },
-        );
+        if let Some(fill) = fill {
+            let corner = self.px(10);
+            let area = CreateRoundRectRgn(
+                rect.left,
+                rect.top,
+                rect.right + 1,
+                rect.bottom + 1,
+                corner,
+                corner,
+            );
+            let brush = CreateSolidBrush(fill);
+            let _ = FillRgn(dc, area, brush);
+            let _ = DeleteObject(brush);
+            let _ = DeleteObject(area);
+        }
         let mut text = [0u16; 32];
         let chars = GetWindowTextW(item.hwndItem, &mut text).max(0) as usize;
         let old_font = SelectObject(dc, self.fonts[2]);
@@ -793,23 +833,9 @@ fn is_dark(theme: ThemeMode) -> bool {
     }
 }
 
-unsafe fn rounded(dc: HDC, rect: RECT, diameter: i32, fill: COLORREF, outline: COLORREF) {
-    let brush = CreateSolidBrush(fill);
-    let pen = CreatePen(PS_SOLID, 1, outline);
-    let old_brush = SelectObject(dc, brush);
-    let old_pen = SelectObject(dc, pen);
-    let _ = RoundRect(
-        dc,
-        rect.left,
-        rect.top,
-        rect.right,
-        rect.bottom,
-        diameter,
-        diameter,
-    );
-    SelectObject(dc, old_pen);
-    SelectObject(dc, old_brush);
-    let _ = DeleteObject(pen);
+unsafe fn fill_color(dc: HDC, rect: RECT, color: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    FillRect(dc, &rect, brush);
     let _ = DeleteObject(brush);
 }
 
@@ -859,10 +885,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 dismiss = dialog.can_close();
                 LRESULT(0)
             }
+            WM_NCHITTEST => {
+                let mut point = POINT {
+                    x: lparam.0 as i16 as i32,
+                    y: (lparam.0 >> 16) as i16 as i32,
+                };
+                if ScreenToClient(hwnd, &mut point).as_bool()
+                    && (0..dialog.px(72)).contains(&point.y)
+                {
+                    LRESULT(HTCAPTION as isize)
+                } else {
+                    return None;
+                }
+            }
             WM_DPICHANGED => {
                 dialog.dpi = (wparam.0 & 0xffff) as u32;
                 let rect = &*(lparam.0 as *const RECT);
                 let (width, height) = dialog.size();
+                dialog.clip_surface(width, height);
                 let _ = SetWindowPos(
                     hwnd,
                     None,

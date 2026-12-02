@@ -1504,8 +1504,10 @@ impl SettingsWindow {
         );
         let button = Rect { x: check.x + check.w - 118.0, y: check.y + (row_h - 28.0) * 0.5, w: 100.0, h: 28.0 };
         self.zones.push(HitZone { id: ControlId::BtnCheckUpdates, rect: button });
-        draw_action_button(&self.dc, &mut self.svg, button, IconKind::Reset, "检查更新", false,
-            self.hovered == Some(ControlId::BtnCheckUpdates), theme, &self.fmt_btn);
+        if self.hovered == Some(ControlId::BtnCheckUpdates) {
+            fill_rr(&self.dc, button, 5.0, theme.hover_bg);
+        }
+        draw_text_s(&self.dc, "检查更新", &self.fmt_btn, button, theme.text_primary);
 
         // Collapse the notification rows when their master toggle is off.
         let toast_rows = if !cfg.toast_enabled {

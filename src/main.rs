@@ -288,15 +288,15 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         open_or_focus_settings(&mut state);
     }
 
+    let theme = state.cfg.theme_mode;
     let startup_check = (state.cfg.auto_check_updates && !update_startup.recovered()).then(|| {
-        let anchor = state.settings.as_ref().map_or(HWND::default(), |settings| settings.hwnd);
-        (anchor, state.cfg.theme_mode)
+        state.settings.as_ref().map_or(HWND::default(), |settings| settings.hwnd)
     });
     APP.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
-    update_startup.started();
-    if let Some((anchor, theme)) = startup_check {
+    update_startup.started(theme);
+    if let Some(anchor) = startup_check {
         update::check(false, anchor, theme);
     }
 
