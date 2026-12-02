@@ -1384,8 +1384,15 @@ impl SettingsWindow {
             self.push_reset_btn(row, reset, cfg, theme);
         }
 
-        // Card 2: 系统通知 (Windows Toast)
-        let card2 = Rect { x: cx, y: card.y + card.h + 12.0, w: cw, h: row_h * 3.0 };
+        // Card 2: 系统通知 (Windows Toast) — collapse child rows when master toggle is OFF
+        let toast_rows = if !cfg.toast_enabled {
+            1.0
+        } else if cfg.toast_sound == ToastSound::Mute {
+            2.0
+        } else {
+            3.0
+        };
+        let card2 = Rect { x: cx, y: card.y + card.h + 12.0, w: cw, h: row_h * toast_rows };
         draw_card(&self.dc, card2, theme);
 
         let tr0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
@@ -1400,45 +1407,49 @@ impl SettingsWindow {
         draw_toggle(&self.dc, tt0, cfg.toast_enabled, self.hovered == Some(ControlId::ToggleToastEnabled), theme);
         self.push_reset_btn(tr0, ResetField::ToastEnabled, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
+        if cfg.toast_enabled {
+            self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
 
-        let tr1 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, tr1, IconKind::Music,
-            "通知提示音",
-            "收到系统通知时播放的内置提示音（默认 Telegram 风格）",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-        );
-        let dd_sound = Rect { x: tr1.x + tr1.w - 172.0, y: tr1.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ToastSound), rect: dd_sound });
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_sound,
-            DropdownKind::ToastSound.options()[DropdownKind::ToastSound.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::ToastSound, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ToastSound)),
-            theme, &self.fmt_nav,
-        );
-        self.push_reset_btn(tr1, ResetField::ToastSound, cfg, theme);
+            let tr1 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, tr1, IconKind::Music,
+                "通知提示音",
+                "收到系统通知时播放的提示音（默认 Telegram 原版提示音）",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+            );
+            let dd_sound = Rect { x: tr1.x + tr1.w - 172.0, y: tr1.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
+            self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ToastSound), rect: dd_sound });
+            draw_dropdown(
+                &self.dc, &mut self.svg, dd_sound,
+                DropdownKind::ToastSound.options()[DropdownKind::ToastSound.selected_index(cfg)],
+                matches!(self.open_dropdown, Some((DropdownKind::ToastSound, _))),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::ToastSound)),
+                theme, &self.fmt_nav,
+            );
+            self.push_reset_btn(tr1, ResetField::ToastSound, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
+            if cfg.toast_sound != ToastSound::Mute {
+                self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
 
-        let tr2 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, tr2, IconKind::Sliders,
-            "提示音音量",
-            "调节系统通知提示音的播放音量（默认 50%）",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-        );
-        let dd_vol = Rect { x: tr2.x + tr2.w - 172.0, y: tr2.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ToastVolume), rect: dd_vol });
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_vol,
-            DropdownKind::ToastVolume.options()[DropdownKind::ToastVolume.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::ToastVolume, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ToastVolume)),
-            theme, &self.fmt_nav,
-        );
-        self.push_reset_btn(tr2, ResetField::ToastVolume, cfg, theme);
+                let tr2 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
+                draw_setting_row_header(
+                    &self.dc, &mut self.svg, tr2, IconKind::Sliders,
+                    "提示音音量",
+                    "调节系统通知提示音的播放音量（默认 50%）",
+                    theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+                );
+                let dd_vol = Rect { x: tr2.x + tr2.w - 172.0, y: tr2.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
+                self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ToastVolume), rect: dd_vol });
+                draw_dropdown(
+                    &self.dc, &mut self.svg, dd_vol,
+                    DropdownKind::ToastVolume.options()[DropdownKind::ToastVolume.selected_index(cfg)],
+                    matches!(self.open_dropdown, Some((DropdownKind::ToastVolume, _))),
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::ToastVolume)),
+                    theme, &self.fmt_nav,
+                );
+                self.push_reset_btn(tr2, ResetField::ToastVolume, cfg, theme);
+            }
+        }
 
         if let Some(error) = self.general_error {
             draw_text_s(
@@ -1502,9 +1513,10 @@ impl SettingsWindow {
             );
         }
 
-        // Optical Sliders, Theme & Island Scale Card (6 rows auto / 7 rows manual)
+        // Optical Sliders (Acrylic only), Theme & Island Scale Card — hide Acrylic rows when Solid
+        let is_acrylic = cfg.material == GlassMaterial::Acrylic;
         let row_h = 44.0;
-        let row_count = if cfg.auto_scale { 6.0 } else { 7.0 };
+        let row_count = (if is_acrylic { 2.0 } else { 0.0 }) + 4.0 + (if cfg.auto_scale { 0.0 } else { 1.0 });
         let card = Rect {
             x: cx,
             y: 176.0,
@@ -1512,51 +1524,53 @@ impl SettingsWindow {
             h: row_h * row_count,
         };
         draw_card(&self.dc, card, theme);
+        let mut idx = 0.0;
 
-        // Row 1: Blur Strength
-        let r1 = Rect { x: card.x, y: card.y, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r1, IconKind::Layers,
-            "亚克力模糊强度",
-            "调节桌面实时高斯模糊半径（仅亚克力材质生效）",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
-        );
-        let s1 = Rect { x: r1.x + r1.w - 226.0, y: r1.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderBlur, rect: s1 });
-        draw_slider(
-            &self.dc, s1, (cfg.blur_strength - 4.0) / 32.0,
-            &format!("{:.0} px", cfg.blur_strength),
-            self.hovered == Some(ControlId::SliderBlur),
-            self.dragging_slider == Some(ControlId::SliderBlur),
-            theme, &self.fmt_badge,
-        );
-        self.push_reset_btn(r1, ResetField::BlurStrength, cfg, theme);
+        if is_acrylic {
+            let r1 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, r1, IconKind::Layers,
+                "亚克力模糊强度",
+                "调节桌面实时高斯模糊半径（仅亚克力材质生效）",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
+            );
+            let s1 = Rect { x: r1.x + r1.w - 226.0, y: r1.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
+            self.zones.push(HitZone { id: ControlId::SliderBlur, rect: s1 });
+            draw_slider(
+                &self.dc, s1, (cfg.blur_strength - 4.0) / 32.0,
+                &format!("{:.0} px", cfg.blur_strength),
+                self.hovered == Some(ControlId::SliderBlur),
+                self.dragging_slider == Some(ControlId::SliderBlur),
+                theme, &self.fmt_badge,
+            );
+            self.push_reset_btn(r1, ResetField::BlurStrength, cfg, theme);
+            idx += 1.0;
 
-        self.draw_divider(card.x + 12.0, card.y + row_h, card.w - 24.0, theme);
+            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+            let r2 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, r2, IconKind::Eye,
+                "亚克力着墨浓度",
+                "平衡背景通透度与前景文字的清晰对比度",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
+            );
+            let s2 = Rect { x: r2.x + r2.w - 226.0, y: r2.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
+            self.zones.push(HitZone { id: ControlId::SliderOpacity, rect: s2 });
+            draw_slider(
+                &self.dc, s2, (cfg.glass_opacity - 0.35) / 0.61,
+                &format!("{:.0}%", cfg.glass_opacity * 100.0),
+                self.hovered == Some(ControlId::SliderOpacity),
+                self.dragging_slider == Some(ControlId::SliderOpacity),
+                theme, &self.fmt_badge,
+            );
+            self.push_reset_btn(r2, ResetField::GlassOpacity, cfg, theme);
+            idx += 1.0;
+        }
 
-        // Row 2: Glass Opacity
-        let r2 = Rect { x: card.x, y: card.y + row_h, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r2, IconKind::Eye,
-            "亚克力着墨浓度",
-            "平衡背景通透度与前景文字的清晰对比度",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
-        );
-        let s2 = Rect { x: r2.x + r2.w - 226.0, y: r2.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderOpacity, rect: s2 });
-        draw_slider(
-            &self.dc, s2, (cfg.glass_opacity - 0.35) / 0.61,
-            &format!("{:.0}%", cfg.glass_opacity * 100.0),
-            self.hovered == Some(ControlId::SliderOpacity),
-            self.dragging_slider == Some(ControlId::SliderOpacity),
-            theme, &self.fmt_badge,
-        );
-        self.push_reset_btn(r2, ResetField::GlassOpacity, cfg, theme);
-
-        self.draw_divider(card.x + 12.0, card.y + row_h * 2.0, card.w - 24.0, theme);
-
-        // Row 3: Transition Gaussian Blur
-        let r3 = Rect { x: card.x, y: card.y + row_h * 2.0, w: card.w, h: row_h };
+        if idx > 0.0 {
+            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+        }
+        let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r3, IconKind::Sparkles,
             "展开与切歌模糊过渡",
@@ -1567,11 +1581,10 @@ impl SettingsWindow {
         self.zones.push(HitZone { id: ControlId::ToggleTransitionBlur, rect: t3 });
         draw_toggle(&self.dc, t3, cfg.transition_blur, self.hovered == Some(ControlId::ToggleTransitionBlur), theme);
         self.push_reset_btn(r3, ResetField::TransitionBlur, cfg, theme);
+        idx += 1.0;
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
-
-        // Row 4: Album Cover Accent Glow
-        let r4 = Rect { x: card.x, y: card.y + row_h * 3.0, w: card.w, h: row_h };
+        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+        let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r4, IconKind::Music,
             "封面流光取色",
@@ -1582,11 +1595,10 @@ impl SettingsWindow {
         self.zones.push(HitZone { id: ControlId::ToggleCoverAccent, rect: t4 });
         draw_toggle(&self.dc, t4, cfg.accent_from_cover, self.hovered == Some(ControlId::ToggleCoverAccent), theme);
         self.push_reset_btn(r4, ResetField::CoverAccent, cfg, theme);
+        idx += 1.0;
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
-
-        // Row 5: Unified Theme Mode (Auto / Dark / Light) for BOTH Island & Settings
-        let r5 = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
+        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+        let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r5, IconKind::Settings,
             "主题外观（灵动岛与设置同色）",
@@ -1603,11 +1615,10 @@ impl SettingsWindow {
             theme, &self.fmt_nav,
         );
         self.push_reset_btn(r5, ResetField::ThemeMode, cfg, theme);
+        idx += 1.0;
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 5.0, card.w - 24.0, theme);
-
-        // Row 6: Island Auto Scale toggle (Auto vs Manual)
-        let r6 = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
+        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+        let r6 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r6, IconKind::Sliders,
             "灵动岛自动缩放",
@@ -1618,11 +1629,11 @@ impl SettingsWindow {
         self.zones.push(HitZone { id: ControlId::ToggleAutoScale, rect: t6 });
         draw_toggle(&self.dc, t6, cfg.auto_scale, self.hovered == Some(ControlId::ToggleAutoScale), theme);
         self.push_reset_btn(r6, ResetField::AutoScale, cfg, theme);
+        idx += 1.0;
 
-        // Row 7 (only shown when Auto Scale is OFF): Manual DPI Scale dropdown
         if !cfg.auto_scale {
-            self.draw_divider(card.x + 12.0, card.y + row_h * 6.0, card.w - 24.0, theme);
-            let r7 = Rect { x: card.x, y: card.y + row_h * 6.0, w: card.w, h: row_h };
+            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+            let r7 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r7, IconKind::Layers,
                 "灵动岛手动缩放",
@@ -1700,9 +1711,16 @@ impl SettingsWindow {
             false, self.hovered == Some(ControlId::BtnTestNext), theme, &self.fmt_btn,
         );
 
-        // Media & Idle Preferences Card (5 rows x 48dp = 240dp)
+        // Media & Idle Preferences Card — hide idle child rows when idle pill is OFF or Blank
         let row_h = 48.0;
-        let card = Rect { x: cx, y: 162.0, w: cw, h: row_h * 5.0 };
+        let media_rows = if !cfg.show_when_idle {
+            3.0
+        } else if cfg.idle_content == IdleContent::Blank {
+            4.0
+        } else {
+            5.0
+        };
+        let card = Rect { x: cx, y: 162.0, w: cw, h: row_h * media_rows };
         draw_card(&self.dc, card, theme);
 
         let r1 = Rect { x: card.x, y: card.y, w: card.w, h: row_h };
@@ -1745,45 +1763,49 @@ impl SettingsWindow {
         draw_toggle(&self.dc, t3, cfg.show_when_idle, self.hovered == Some(ControlId::ToggleShowIdle), theme);
         self.push_reset_btn(r3, ResetField::ShowIdle, cfg, theme);
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
+        if cfg.show_when_idle {
+            self.draw_divider(card.x + 12.0, card.y + row_h * 3.0, card.w - 24.0, theme);
 
-        let r4 = Rect { x: card.x, y: card.y + row_h * 3.0, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r4, IconKind::Clock,
-            "待机显示内容",
-            "选择无媒体时显示日期时间（X月X日 00:00）或纯空白胶囊",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-        );
-        let dd_idle = Rect { x: r4.x + r4.w - 172.0, y: r4.y + 10.0, w: 132.0, h: 28.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::IdleContent), rect: dd_idle });
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_idle,
-            DropdownKind::IdleContent.options()[DropdownKind::IdleContent.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::IdleContent, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleContent)),
-            theme, &self.fmt_nav,
-        );
-        self.push_reset_btn(r4, ResetField::IdleContent, cfg, theme);
+            let r4 = Rect { x: card.x, y: card.y + row_h * 3.0, w: card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, r4, IconKind::Clock,
+                "待机显示内容",
+                "选择无媒体时显示日期时间（X月X日 00:00）或纯空白胶囊",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+            );
+            let dd_idle = Rect { x: r4.x + r4.w - 172.0, y: r4.y + 10.0, w: 132.0, h: 28.0 };
+            self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::IdleContent), rect: dd_idle });
+            draw_dropdown(
+                &self.dc, &mut self.svg, dd_idle,
+                DropdownKind::IdleContent.options()[DropdownKind::IdleContent.selected_index(cfg)],
+                matches!(self.open_dropdown, Some((DropdownKind::IdleContent, _))),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleContent)),
+                theme, &self.fmt_nav,
+            );
+            self.push_reset_btn(r4, ResetField::IdleContent, cfg, theme);
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
+            if cfg.idle_content == IdleContent::Time {
+                self.draw_divider(card.x + 12.0, card.y + row_h * 4.0, card.w - 24.0, theme);
 
-        let r5 = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r5, IconKind::Clock,
-            "待机时间制式",
-            "切换待机胶囊日期时间的 24 小时制或 12 小时制（AM/PM）",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-        );
-        let dd_time = Rect { x: r5.x + r5.w - 172.0, y: r5.y + 10.0, w: 132.0, h: 28.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::TimeFormat), rect: dd_time });
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_time,
-            DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
-            theme, &self.fmt_nav,
-        );
-        self.push_reset_btn(r5, ResetField::TimeFormat, cfg, theme);
+                let r5 = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
+                draw_setting_row_header(
+                    &self.dc, &mut self.svg, r5, IconKind::Clock,
+                    "待机时间制式",
+                    "切换待机胶囊日期时间的 24 小时制或 12 小时制（AM/PM）",
+                    theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+                );
+                let dd_time = Rect { x: r5.x + r5.w - 172.0, y: r5.y + 10.0, w: 132.0, h: 28.0 };
+                self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::TimeFormat), rect: dd_time });
+                draw_dropdown(
+                    &self.dc, &mut self.svg, dd_time,
+                    DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
+                    matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
+                    theme, &self.fmt_nav,
+                );
+                self.push_reset_btn(r5, ResetField::TimeFormat, cfg, theme);
+            }
+        }
     }
 
     fn render_layout_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {

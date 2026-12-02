@@ -11,6 +11,7 @@ use windows::Win32::Media::Audio::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
     CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
 };
+use windows::Win32::Media::Multimedia::mciSendStringW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -321,19 +322,71 @@ fn toast_worker_loop(
     }
 }
 
-/// Synthesizes and plays a lightweight, zero-asset notification chime in a detached thread.
+const TELEGRAM_MP3: &[u8] = include_bytes!("../assets/telegram_msg_incoming.mp3");
+
+/// Plays the selected notification sound (official Telegram Desktop MP3 or built-in PCM) in a detached thread.
 pub fn play_toast_sound(sound: ToastSound, volume_percent: u32) {
     if sound == ToastSound::Mute || volume_percent == 0 {
         return;
     }
-    let gain = (volume_percent.clamp(0, 100) as f32 / 100.0) * 0.42;
+    let vol = volume_percent.clamp(0, 100);
     let _ = thread::Builder::new()
         .name("wacisland-chime".into())
         .stack_size(128 * 1024)
         .spawn(move || {
+            if sound == ToastSound::Telegram {
+                if play_embedded_telegram_mp3(vol) {
+                    return;
+                }
+            }
+            let gain = (vol as f32 / 100.0) * 0.42;
             let pcm = synthesize_chime_pcm(sound, gain);
             play_pcm_44100_mono(&pcm);
         });
+}
+
+fn play_embedded_telegram_mp3(volume_percent: u32) -> bool {
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("logs").join("telegram_notify.mp3")));
+    let Some(mp3_path) = path else {
+        return false;
+    };
+    if let Some(parent) = mp3_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let need_write = std::fs::metadata(&mp3_path)
+        .map(|m| m.len() != TELEGRAM_MP3.len() as u64)
+        .unwrap_or(true);
+    if need_write && std::fs::write(&mp3_path, TELEGRAM_MP3).is_err() {
+        return false;
+    }
+
+    let path_str = mp3_path.to_string_lossy();
+    let mci_vol = volume_percent.clamp(0, 100) * 10;
+    let alias = "wac_tg_notify";
+    unsafe {
+        let close_cmd = windows::core::HSTRING::from(format!("close {}", alias));
+        let _ = mciSendStringW(&close_cmd, None, HWND::default());
+
+        let open_cmd = windows::core::HSTRING::from(format!(
+            "open \"{}\" type mpegvideo alias {}",
+            path_str, alias
+        ));
+        if mciSendStringW(&open_cmd, None, HWND::default()) != 0 {
+            return false;
+        }
+        let vol_cmd = windows::core::HSTRING::from(format!(
+            "setaudio {} volume to {}",
+            alias, mci_vol
+        ));
+        let _ = mciSendStringW(&vol_cmd, None, HWND::default());
+
+        let play_cmd = windows::core::HSTRING::from(format!("play {} wait", alias));
+        let ok = mciSendStringW(&play_cmd, None, HWND::default()) == 0;
+        let _ = mciSendStringW(&close_cmd, None, HWND::default());
+        ok
+    }
 }
 
 fn synthesize_chime_pcm(sound: ToastSound, gain: f32) -> Vec<i16> {
