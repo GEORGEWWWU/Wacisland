@@ -228,6 +228,9 @@ fn wasapi_worker(
     for (i, w) in hann.iter_mut().enumerate() {
         *w = 0.5 * (1.0 - (2.0 * PI * (i as f32) / (FFT_SIZE as f32 - 1.0)).cos());
     }
+    let twiddles: Vec<_> = (0..FFT_SIZE / 2)
+        .map(|i| (-2.0 * PI * i as f32 / FFT_SIZE as f32).sin_cos())
+        .collect();
     let mut ring = vec![0.0f32; FFT_SIZE];
     let mut ring_pos = 0usize;
     let mut re = vec![0.0f32; FFT_SIZE];
@@ -246,11 +249,7 @@ fn wasapi_worker(
             }
             if let Ok(mut guard) = wake.0.lock() {
                 while !active.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-                    let res = wake.1.wait_timeout(guard, Duration::from_millis(500));
-                    guard = match res {
-                        Ok((g, _)) => g,
-                        Err(e) => e.into_inner().0,
-                    };
+                    guard = wake.1.wait(guard).unwrap_or_else(|err| err.into_inner());
                 }
             }
             continue;
@@ -357,7 +356,7 @@ fn wasapi_worker(
                         re[i] = (ring[idx] - dc_mean) * hann[i];
                         im[i] = 0.0;
                     }
-                    fft_radix2(&mut re, &mut im);
+                    fft_radix2(&mut re, &mut im, &twiddles);
 
                     let bin_hz = (cap.sample_rate as f32) / (FFT_SIZE as f32);
                     // 5 true logarithmic bands: leftmost = deepest sub-bass, rightmost = highest treble.
@@ -431,8 +430,8 @@ fn wasapi_worker(
             session = None;
             thread::sleep(Duration::from_millis(250));
         } else {
-            // ~12ms capture cadence (~83Hz real-time FFT updates -> <0.1% CPU!)
-            thread::sleep(Duration::from_millis(12));
+            // A new spectrum sample for each ambient frame is sufficient.
+            thread::sleep(Duration::from_millis(16));
         }
     }
 
@@ -443,7 +442,7 @@ fn wasapi_worker(
 }
 
 /// Zero-allocation in-place Radix-2 Cooley-Tukey FFT (`re.len()` must be power of 2).
-fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
+fn fft_radix2(re: &mut [f32], im: &mut [f32], twiddles: &[(f32, f32)]) {
     let n = re.len();
     // Bit-reversal permutation
     let mut j = 0usize;
@@ -463,15 +462,12 @@ fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
     let mut len = 2usize;
     while len <= n {
         let half = len >> 1;
-        let ang = -2.0 * PI / (len as f32);
-        let wlen_r = ang.cos();
-        let wlen_i = ang.sin();
+        let stride = n / len;
 
         let mut i = 0usize;
         while i < n {
-            let mut wr = 1.0f32;
-            let mut wi = 0.0f32;
             for k in 0..half {
+                let (wi, wr) = twiddles[k * stride];
                 let u_r = re[i + k];
                 let u_i = im[i + k];
                 let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
@@ -481,13 +477,28 @@ fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
                 im[i + k] = u_i + v_i;
                 re[i + k + half] = u_r - v_r;
                 im[i + k + half] = u_i - v_i;
-
-                let next_wr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = next_wr;
             }
             i += len;
         }
         len <<= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precomputed_twiddles_keep_frequency_bins_in_place() {
+        let mut real = std::array::from_fn::<_, 8, _>(|i| (2.0 * PI * i as f32 / 8.0).cos());
+        let mut imaginary = [0.0; 8];
+        let twiddles = std::array::from_fn::<_, 4, _>(|i| (-2.0 * PI * i as f32 / 8.0).sin_cos());
+        fft_radix2(&mut real, &mut imaginary, &twiddles);
+
+        for (i, &value) in real.iter().enumerate() {
+            let expected = if i == 1 || i == 7 { 4.0 } else { 0.0 };
+            assert!((value - expected).abs() < 0.0001, "bin {i}: {value}");
+            assert!(imaginary[i].abs() < 0.0001, "bin {i}: {}", imaginary[i]);
+        }
     }
 }

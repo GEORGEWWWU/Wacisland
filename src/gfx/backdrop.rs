@@ -291,10 +291,9 @@ pub struct IslandCompositionSurface {
     backdrop_brush: Option<CompositionEffectBrush>,
     compositor: Compositor,
     last_blur: f32,
-    last_sat: f32,
     last_rect: (f32, f32, f32, f32, f32),
     last_visible: Option<bool>,
-    backdrop_available: bool,
+    backdrop_unavailable: bool,
     use_win10_swca_fallback: bool,
 }
 
@@ -351,45 +350,12 @@ impl IslandCompositionSurface {
         backdrop_visual.SetSize(Vector2::new(width_px, height_px))?;
         backdrop_visual.SetOpacity(0.0)?;
 
-        let mut backdrop_brush = None;
-        let mut backdrop_available = false;
-        let mut use_win10_swca_fallback = false;
-        match build_host_backdrop_brush(&compositor, 22.0, 1.35) {
-            Ok(brush) => {
-                let _ = backdrop_visual.SetBrush(&brush);
-                backdrop_brush = Some(brush);
-                backdrop_available = true;
-                logger::info(
-                    "GFX",
-                    &format!(
-                        "HostBackdropBrush acrylic pipeline initialized on {}",
-                        os.os_label()
-                    ),
-                );
-            }
-            Err(err) => {
-                logger::warn(
-                    "GFX",
-                    &format!(
-                        "HostBackdropBrush unavailable on {} ({:?}); enabling Win10 SWCA Acrylic fallback",
-                        os.os_label(),
-                        err
-                    ),
-                );
-                if !os.is_win11() {
-                    use_win10_swca_fallback = true;
-                    backdrop_available = true;
-                }
-            }
-        }
-
         let pill_clip_geom = compositor.CreateRoundedRectangleGeometry()?;
         pill_clip_geom.SetSize(Vector2::new(1.0, 1.0))?;
         let pill_clip = compositor.CreateGeometricClipWithGeometry(&pill_clip_geom)?;
         // Composite the background and foreground first, then apply one soft edge.
         // The SWCA compatibility material is outside the visual tree.
-        let clips_pill = !use_win10_swca_fallback
-            && root.SetBorderMode(CompositionBorderMode::Soft).is_ok()
+        let clips_pill = root.SetBorderMode(CompositionBorderMode::Soft).is_ok()
             && root.SetClip(&pill_clip).is_ok();
         if !clips_pill {
             let _ = backdrop_visual.SetBorderMode(CompositionBorderMode::Soft);
@@ -420,14 +386,13 @@ impl IslandCompositionSurface {
             _pill_clip: pill_clip,
             clips_pill,
             _content_visual: content_visual,
-            backdrop_brush,
+            backdrop_brush: None,
             compositor,
             last_blur: 22.0,
-            last_sat: 1.35,
             last_rect: (-1.0, -1.0, -1.0, -1.0, -1.0),
             last_visible: None,
-            backdrop_available,
-            use_win10_swca_fallback,
+            backdrop_unavailable: false,
+            use_win10_swca_fallback: false,
         })
     }
 
@@ -459,7 +424,7 @@ impl IslandCompositionSurface {
         pill_h_px: f32,
         corner_r_px: f32,
     ) {
-        if self.clips_pill || (self.backdrop_available && !self.use_win10_swca_fallback) {
+        if !self.use_win10_swca_fallback {
             let r = corner_r_px.min(pill_w_px * 0.5).min(pill_h_px * 0.5);
             let rect = (pill_x_px, pill_y_px, pill_w_px, pill_h_px, r);
             if self.last_rect != rect
@@ -479,55 +444,59 @@ impl IslandCompositionSurface {
                 self.last_rect = rect;
             }
         }
-        if !self.backdrop_available {
-            return;
-        }
-
-        let (visible, target_blur, target_sat) = match material {
-            GlassMaterial::Solid => (false, 0.0, 1.0),
-            GlassMaterial::Acrylic => (true, blur_strength.clamp(4.0, 36.0), 1.35),
-        };
-
-        if self.use_win10_swca_fallback {
-            if !visible {
-                if self.last_visible != Some(false) {
-                    set_win10_swca_acrylic(self.hwnd, false, 0);
+        let visible = material == GlassMaterial::Acrylic;
+        if !visible {
+            if self.use_win10_swca_fallback && self.last_visible == Some(true) {
+                if set_win10_swca_acrylic(self.hwnd, false, 0) {
                     self.last_visible = Some(false);
                 }
-                return;
             }
-            if self.last_visible != Some(true) {
-                // Subtle translucent dark tint (AABBGGRR) for Win10 SWCA Acrylic
-                set_win10_swca_acrylic(self.hwnd, true, 0x5518_110E);
-                self.last_visible = Some(true);
-            }
-            return;
-        }
-
-        if !visible {
-            if self.last_visible != Some(false) {
+            if self.backdrop_brush.is_some() {
                 let _ = self.backdrop_visual.SetOpacity(0.0);
-                self.last_visible = Some(false);
+                if self.backdrop_visual.SetBrush(None).is_ok() {
+                    self.backdrop_brush = None;
+                    self.last_visible = Some(false);
+                }
             }
             return;
         }
 
-        if self.last_visible != Some(true) {
-            let _ = self.backdrop_visual.SetOpacity(1.0);
-            self.last_visible = Some(true);
-        }
-
-        // Rebuild effect brush only when user changes blur/material significantly (zero per-frame cost!)
-        if (target_blur - self.last_blur).abs() > 0.75 || (target_sat - self.last_sat).abs() > 0.05
-        {
-            if let Ok(new_brush) =
-                build_host_backdrop_brush(&self.compositor, target_blur, target_sat)
-            {
-                let _ = self.backdrop_visual.SetBrush(&new_brush);
-                self.backdrop_brush = Some(new_brush);
-                self.last_blur = target_blur;
-                self.last_sat = target_sat;
+        let blur = blur_strength.clamp(4.0, 36.0);
+        if !self.backdrop_unavailable && (self.backdrop_brush.is_none() || (blur - self.last_blur).abs() > 0.75) {
+            match build_host_backdrop_brush(&self.compositor, blur, 1.35)
+                .and_then(|brush| {
+                    self.backdrop_visual.SetOpacity(1.0)?;
+                    self.backdrop_visual.SetBrush(&brush)?;
+                    Ok(brush)
+                }) {
+                Ok(brush) => {
+                    if self.backdrop_brush.is_none() {
+                        logger::info("GFX", &format!("Host backdrop attached on {}", windows_version().os_label()));
+                    }
+                    self.backdrop_brush = Some(brush);
+                    self.last_blur = blur;
+                    self.last_visible = Some(true);
+                }
+                Err(err) if self.backdrop_brush.is_none() => {
+                    self.backdrop_unavailable = true;
+                    if !windows_version().is_win11() {
+                        self.use_win10_swca_fallback = true;
+                        // The HWND material is outside this tree. The foreground
+                        // supplies its own antialiased clip on this path.
+                        if self.clips_pill {
+                            let _ = self._root.SetClip(None);
+                            self.clips_pill = false;
+                        }
+                    }
+                    logger::warn("GFX", &format!("Host backdrop unavailable: {err}"));
+                }
+                Err(_) => {}
             }
+        }
+        if self.use_win10_swca_fallback && self.last_visible != Some(true)
+            && set_win10_swca_acrylic(self.hwnd, true, 0x5518_110E)
+        {
+            self.last_visible = Some(true);
         }
     }
 }

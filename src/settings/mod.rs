@@ -1469,7 +1469,7 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, r4, IconKind::Music,
             "封面流光取色",
-            "自动提取专辑封面主色，同步渲染频谱与进度条",
+            "仅将专辑封面的主色用于灵动岛背景流光",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let t4 = Rect { x: r4.x + r4.w - 78.0, y: r4.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };

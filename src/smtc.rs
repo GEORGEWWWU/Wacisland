@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
@@ -14,6 +15,12 @@ use windows::Storage::Streams::{Buffer, InputStreamOptions};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadInformation, ThreadMemoryPriority, ThreadPowerThrottling,
+    MEMORY_PRIORITY_BELOW_NORMAL, MEMORY_PRIORITY_INFORMATION,
+    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    THREAD_POWER_THROTTLING_STATE,
+};
 
 use crate::logger;
 use crate::gfx::album_art::AlbumArt;
@@ -187,14 +194,17 @@ fn smtc_worker_loop(
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let priority = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_BELOW_NORMAL };
+        let _ = SetThreadInformation(
+            GetCurrentThread(), ThreadMemoryPriority, (&priority as *const MEMORY_PRIORITY_INFORMATION).cast(),
+            std::mem::size_of_val(&priority) as u32,
+        );
     }
 
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut last_track_key = String::new();
-    let mut art_retries: u8 = 0;
-    let mut cached_art = None;
+    let mut cover = CoverState::new();
     let mut track_rev: u64 = 0;
-    let mut art_rev: u64 = 0;
     let mut last_poll = Instant::now() - Duration::from_secs(10);
 
     while !stop.load(Ordering::Relaxed) {
@@ -210,7 +220,7 @@ fn smtc_worker_loop(
         let poll_interval = {
             let playing = state.lock().map(|s| s.is_playing).unwrap_or(false);
             let has_sess = state.lock().map(|s| s.has_session).unwrap_or(false);
-            if art_retries > 0 {
+            if cover.is_waiting_for_new_art() {
                 Duration::from_millis(350)
             } else if playing {
                 Duration::from_millis(650)
@@ -225,6 +235,7 @@ fn smtc_worker_loop(
         let force_refresh;
 
         match cmd_rx.recv_timeout(wait_time) {
+            Ok(MediaCommand::Refresh) => force_refresh = true,
             Ok(cmd) => {
                 if let Some(ref mgr) = manager {
                     if let Some(session) = pick_best_session(mgr) {
@@ -248,18 +259,7 @@ fn smtc_worker_loop(
         if force_refresh {
             last_poll = Instant::now();
             if let Some(ref mgr) = manager {
-                let changed = poll_smtc(
-                    mgr,
-                    &state,
-                    &mut last_track_key,
-                    &mut art_retries,
-                    &mut cached_art,
-                    &mut track_rev,
-                    &mut art_rev,
-                );
-                if changed {
-                    post_notify(&notify_hwnd);
-                }
+                poll_smtc(mgr, &state, &notify_hwnd, &mut last_track_key, &mut cover, &mut track_rev);
             }
         }
     }
@@ -334,28 +334,92 @@ fn execute_command(session: &GlobalSystemMediaTransportControlsSession, cmd: Med
     }
 }
 
+fn set_artwork_eco_qos(enabled: bool) -> bool {
+    let mask = if enabled { THREAD_POWER_THROTTLING_EXECUTION_SPEED } else { 0 };
+    let qos = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: mask,
+        StateMask: mask,
+    };
+    unsafe {
+        SetThreadInformation(
+            GetCurrentThread(), ThreadPowerThrottling, (&qos as *const THREAD_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of_val(&qos) as u32,
+        ).is_ok()
+    }
+}
+
+struct CoverState {
+    art: Option<Arc<AlbumArt>>,
+    previous: Option<(u64, String, String)>,
+    revision: u64,
+    track_changed_at: Instant,
+    retry_at: Instant,
+}
+
+impl CoverState {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { art: None, previous: None, revision: 0, track_changed_at: now, retry_at: now }
+    }
+
+    fn begin_track(&mut self) {
+        self.art = None;
+        self.track_changed_at = Instant::now();
+        self.retry_at = self.track_changed_at;
+    }
+
+    fn is_waiting_for_new_art(&self) -> bool {
+        self.art.is_none() && self.track_changed_at.elapsed() < Duration::from_secs(3)
+    }
+
+    fn accepts_thumbnail(&self, fingerprint: u64, app_id: &str, album: &str) -> bool {
+        let Some((prior, prior_app, prior_album)) = &self.previous else {
+            return true;
+        };
+        *prior != fingerprint || app_id != prior_app || (!album.is_empty() && album == prior_album
+            && self.track_changed_at.elapsed() >= Duration::from_millis(1500))
+    }
+
+    fn fetch(&mut self, thumb_ref: Option<windows::Storage::Streams::IRandomAccessStreamReference>,
+             app_id: &str, album: &str) {
+        if self.art.is_some() || Instant::now() < self.retry_at {
+            return;
+        }
+        let interval = if self.is_waiting_for_new_art() { 300 } else { 2000 };
+        self.retry_at = Instant::now() + Duration::from_millis(interval);
+        let Some(bytes) = thumb_ref.as_ref().and_then(read_thumbnail_bytes) else { return };
+        let mut hash = DefaultHasher::new();
+        bytes.hash(&mut hash);
+        let fingerprint = hash.finish();
+        if self.accepts_thumbnail(fingerprint, app_id, album) {
+            let eco_enabled = set_artwork_eco_qos(true);
+            let decoded = AlbumArt::decode(&bytes);
+            if eco_enabled {
+                set_artwork_eco_qos(false);
+            }
+            if let Ok(art) = decoded {
+                self.art = Some(Arc::new(art));
+                self.revision = self.revision.wrapping_add(1);
+                self.previous = Some((fingerprint, app_id.to_owned(), album.to_owned()));
+            }
+        }
+    }
+}
+
 fn poll_smtc(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
     state: &Arc<Mutex<Arc<MediaSnapshot>>>,
+    notify_hwnd: &Arc<Mutex<isize>>,
     last_track_key: &mut String,
-    art_retries: &mut u8,
-    cached_art: &mut Option<Arc<AlbumArt>>,
+    cover: &mut CoverState,
     track_rev: &mut u64,
-    art_rev: &mut u64,
-) -> bool {
+) {
     let Some(session) = pick_best_session(mgr) else {
-        let mut guard = match state.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        if guard.has_session {
-            *guard = Arc::new(MediaSnapshot::default());
-            last_track_key.clear();
-            *cached_art = None;
-            *art_retries = 0;
-            return true;
-        }
-        return false;
+        publish_media(state, notify_hwnd, MediaSnapshot::default());
+        last_track_key.clear();
+        *cover = CoverState::new();
+        return;
     };
 
     let app_id = session
@@ -386,93 +450,98 @@ fn poll_smtc(
                 props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default(),
                 props.Thumbnail().ok(),
             ),
-            Err(_) => (String::new(), String::new(), String::new(), None),
+            Err(_) => return,
         },
-        Err(_) => (String::new(), String::new(), String::new(), None),
+        Err(_) => return,
     };
 
-    // If title is empty and not playing, treat as inactive session
     if title.trim().is_empty() && !is_playing {
-        let mut guard = match state.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        if guard.has_session {
-            *guard = Arc::new(MediaSnapshot::default());
-            last_track_key.clear();
-            *cached_art = None;
-            *art_retries = 0;
-            return true;
-        }
-        return false;
+        publish_media(state, notify_hwnd, MediaSnapshot::default());
+        last_track_key.clear();
+        *cover = CoverState::new();
+        return;
     }
 
     let (position_secs, duration_secs) = read_timeline(&session, is_playing);
-    let track_key = format!("{}|{}|{}", app_id, title, artist);
-    let track_changed = track_key != *last_track_key;
-
+    let track_key = format!("{app_id}\0{title}\0{artist}");
+    let track_changed = track_key != *last_track_key
+        || (!album.is_empty() && state.lock().is_ok_and(|previous| {
+            !previous.album.is_empty() && previous.album != album
+        }));
     if track_changed {
-        logger::info(
-            "SMTC",
-            &format!("Track -> '{}' - '{}' [{}]", title, artist, source_app),
-        );
+        logger::info("SMTC", &format!("Track -> '{title}' - '{artist}' [{source_app}]"));
         *last_track_key = track_key;
-        *track_rev += 1;
-        *art_retries = 4;
-        *cached_art = None;
+        *track_rev = track_rev.wrapping_add(1);
+        cover.begin_track();
     }
 
-    // Fetch album art if track changed or we are retrying delayed cover load (common in NetEase Cloud Music)
-    if *art_retries > 0 && cached_art.is_none() {
-        let decoded = thumb_ref
-            .and_then(|thumbnail| read_thumbnail_bytes(&thumbnail))
-            .and_then(|bytes| AlbumArt::decode(&bytes).ok());
-        if let Some(art) = decoded {
-            *cached_art = Some(Arc::new(art));
-            *art_rev += 1;
-            *art_retries = 0;
-        } else {
-            *art_retries -= 1;
-        }
+    let mut snapshot = MediaSnapshot {
+        has_session: true,
+        is_playing,
+        title: if title.trim().is_empty() { "正在播放".into() } else { title },
+        artist,
+        album,
+        source_app,
+        app_id,
+        position_secs,
+        duration_secs,
+        can_seek,
+        captured_at: Instant::now(),
+        track_revision: *track_rev,
+        art_revision: cover.revision,
+        art: cover.art.clone(),
+    };
+    if track_changed {
+        // Some players change the title before replacing the thumbnail stream.
+        // Publish the new title and its placeholder before reading that stream.
+        publish_media(state, notify_hwnd, snapshot.clone());
     }
+    cover.fetch(thumb_ref, &snapshot.app_id, &snapshot.album);
+    snapshot.art_revision = cover.revision;
+    snapshot.art = cover.art.clone();
+    publish_media(state, notify_hwnd, snapshot);
+}
 
-    let mut guard = match state.lock() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
+fn publish_media(
+    state: &Mutex<Arc<MediaSnapshot>>,
+    notify_hwnd: &Arc<Mutex<isize>>,
+    next: MediaSnapshot,
+) {
+    let Ok(mut current) = state.lock() else { return };
+    let changed = current.has_session != next.has_session
+        || current.is_playing != next.is_playing
+        || current.can_seek != next.can_seek
+        || current.album != next.album
+        || current.track_revision != next.track_revision
+        || current.art_revision != next.art_revision
+        || current.duration_secs != next.duration_secs
+        || (current.live_position_secs() - next.position_secs).abs() > 1.3;
+    *Arc::make_mut(&mut *current) = next;
+    drop(current);
+    if changed {
+        post_notify(notify_hwnd);
+    }
+}
 
-    let changed = !guard.has_session
-        || guard.is_playing != is_playing
-        || guard.app_id != app_id
-        || guard.can_seek != can_seek
-        || guard.title != title
-        || guard.artist != artist
-        || guard.album != album
-        || guard.art_revision != *art_rev
-        || guard.duration_secs != duration_secs
-        || (guard.live_position_secs() - position_secs).abs() > 1.3;
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
 
-    let guard = Arc::make_mut(&mut *guard);
-    guard.has_session = true;
-    guard.is_playing = is_playing;
-    guard.title = if title.trim().is_empty() {
-        "正在播放".to_string()
-    } else {
-        title
-    };
-    guard.artist = artist;
-    guard.album = album;
-    guard.source_app = source_app;
-    guard.app_id = app_id;
-    guard.position_secs = position_secs;
-    guard.duration_secs = duration_secs;
-    guard.can_seek = can_seek;
-    guard.captured_at = Instant::now();
-    guard.track_revision = *track_rev;
-    guard.art_revision = *art_rev;
-    guard.art = cached_art.clone();
+    #[test]
+    fn stale_thumbnail_cannot_replace_the_new_track_placeholder() {
+        let mut cover = CoverState::new();
+        cover.previous = Some((7, "player".into(), "album A".into()));
+        cover.begin_track();
+        assert!(!cover.accepts_thumbnail(7, "player", "album B"));
+        assert!(!cover.accepts_thumbnail(7, "player", "album A"));
+        assert!(cover.accepts_thumbnail(8, "player", "album B"));
 
-    changed
+        cover.track_changed_at -= Duration::from_secs(2);
+        assert!(cover.accepts_thumbnail(7, "player", "album A"));
+        assert!(!cover.accepts_thumbnail(7, "player", ""));
+        assert!(cover.accepts_thumbnail(7, "another player", "album A"));
+        assert!(!cover.accepts_thumbnail(7, "player", "album B"));
+    }
 }
 
 fn read_timeline(

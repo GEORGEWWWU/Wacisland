@@ -90,7 +90,7 @@ pub struct IslandWindow {
     // Frame timing & live FPS telemetry
     last_frame_at: Instant,
     trim_after: Option<Instant>,
-    perf_timer_active: bool,
+    frame_timer_ms: u32,
     dirty: bool,
     created_at: Instant,
     fps_window_start: Instant,
@@ -231,7 +231,7 @@ impl IslandWindow {
                 last_region,
                 last_frame_at: now,
                 trim_after: None,
-                perf_timer_active: false,
+                frame_timer_ms: 0,
                 dirty: true,
                 created_at: now,
                 fps_window_start: now,
@@ -368,14 +368,15 @@ impl IslandWindow {
         }
     }
 
-    fn set_perf_timer(&mut self, active: bool) {
-        if self.perf_timer_active == active {
+    fn set_frame_timer(&mut self, interval_ms: u32) {
+        if self.frame_timer_ms == interval_ms {
             return;
         }
         unsafe {
-            if active {
-                // Performance mode: gentle 33ms (~30 FPS) pacing to save GPU/battery
-                SetTimer(self.hwnd, TIMER_PERF_FRAME_ID, 33, None);
+            if interval_ms != 0 {
+                if SetTimer(self.hwnd, TIMER_PERF_FRAME_ID, interval_ms, None) == 0 {
+                    return;
+                }
             } else {
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
                     self.hwnd,
@@ -383,30 +384,19 @@ impl IslandWindow {
                 );
             }
         }
-        self.perf_timer_active = active;
+        self.frame_timer_ms = interval_ms;
     }
 
-    /// True when the island has live motion (spring morph, real-time WASAPI spectrum, or playing timeline)
-    /// and should run at uncapped native display refresh rate via DXGI VSync in Standard Mode.
-    pub fn needs_continuous_render(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
-        if !self.is_visible || self.needs_gpu_recovery {
-            return false;
-        }
-        let springs_moving = self.is_morph_active();
-        let ambient_playing = media.has_session
-            && media.is_playing
-            && (cfg.show_visualizer || (self.expanded && media.has_timeline()));
-        self.dirty || springs_moving || ambient_playing || self.dragging_seek
+    // Keep interaction and spring motion at display refresh. The audio bands
+    // and elapsed time can share a lower-frequency timer between interactions.
+    pub fn needs_continuous_render(&self) -> bool {
+        self.is_visible && !self.needs_gpu_recovery
+            && (self.dirty || self.is_morph_active() || self.dragging_seek)
     }
 
-    pub fn should_render_on_cursor_timer(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
-        if cfg.performance_mode {
-            !self.perf_timer_active
-        } else {
-            !self.needs_continuous_render(cfg, media)
-        }
+    pub fn should_render_on_cursor_timer(&self, cfg: &AppConfig) -> bool {
+        self.frame_timer_ms == 0 && (cfg.performance_mode || !self.needs_continuous_render())
     }
-
     fn is_morph_active(&self) -> bool {
         self.width_spring.is_active(0.05)
             || self.height_spring.is_active(0.05)
@@ -747,7 +737,7 @@ impl IslandWindow {
         self.apply_config_visibility(cfg, media.has_session);
         self.renderer.expire_blur_surface();
         if !self.is_visible {
-            self.set_perf_timer(false);
+            self.set_frame_timer(0);
             self.current_fps = 0.0;
             self.trim_if_idle(gpu);
             return;
@@ -842,7 +832,7 @@ impl IslandWindow {
             && (cfg.show_visualizer || (self.expanded && media.has_timeline()));
 
         if !self.dirty && !fast_animating && !ambient_playing {
-            self.set_perf_timer(false);
+            self.set_frame_timer(0);
             self.current_fps = 0.0;
             self.trim_if_idle(gpu);
             return;
@@ -945,7 +935,7 @@ impl IslandWindow {
                 ),
             );
             self.needs_gpu_recovery = true;
-            self.set_perf_timer(false);
+            self.set_frame_timer(0);
             return;
         }
 
@@ -974,8 +964,12 @@ impl IslandWindow {
             }
         }
 
-        // Performance Mode uses gentle 33ms timer; Standard Mode uses uncapped VSync loop in main()!
-        self.set_perf_timer(cfg.performance_mode && (fast_animating || ambient_playing));
+        let timer_ms = match (cfg.performance_mode, fast_animating, ambient_playing) {
+            (true, true, _) | (true, _, true) => 33,
+            (false, false, true) => 16,
+            _ => 0,
+        };
+        self.set_frame_timer(timer_ms);
     }
 
     fn trim_if_idle(&mut self, gpu: &GpuContext) {

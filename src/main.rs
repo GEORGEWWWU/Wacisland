@@ -12,6 +12,7 @@ mod smtc;
 mod tray;
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{
@@ -20,8 +21,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, TerminateProcess, WaitForSingleObject,
+    CreateMutexW, GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::HiDpi::{
@@ -62,6 +64,7 @@ struct AppState {
     tray_menu: Option<TrayMenuWindow>,
     _tray: TrayIcon,
     activate_msg: u32,
+    release_cold_pages_at: Option<Instant>,
 }
 
 thread_local! {
@@ -202,6 +205,7 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
         tray_menu: None,
         _tray: tray,
         activate_msg,
+        release_cold_pages_at: Some(Instant::now() + Duration::from_secs(5)),
     };
 
     let snap = state.smtc.snapshot();
@@ -215,9 +219,8 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
         *cell.borrow_mut() = Some(state);
     });
 
-    // Hybrid event loop:
-    // - Uncapped native VSync (`PeekMessageW` + `Present(1,0)`) whenever animating or playing in Standard Mode!
-    // - Pure zero-CPU blocking `GetMessageW` when idle, occluded, or in Performance Mode!
+    // Present at display refresh during interaction and wait for timer
+    // messages when the remaining changes are only spectrum or playback time.
     unsafe {
         let mut msg = MSG::default();
         loop {
@@ -227,7 +230,7 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
                         let rec = app.island.needs_gpu_recovery;
                         let cont = !rec
                             && !app.cfg.performance_mode
-                            && app.island.needs_continuous_render(&app.cfg, &app.smtc.snapshot());
+                            && app.island.needs_continuous_render();
                         return (cont, rec);
                     }
                 }
@@ -355,6 +358,7 @@ fn open_or_focus_settings(app: &mut AppState) {
 fn close_settings(app: &mut AppState) {
     if app.settings.take().is_some() {
         app.gpu.trim_gpu_memory();
+        app.release_cold_pages_at = Some(Instant::now() + Duration::from_secs(4));
         let (ws, priv_mb) = crate::gfx::get_process_memory_mb();
         logger::info(
             "SETTINGS",
@@ -436,8 +440,17 @@ unsafe extern "system" fn island_wndproc(
                 if wparam.0 == TIMER_CURSOR_POLL_ID {
                     app.island.refresh_fullscreen(&app.cfg);
                     app.island.poll_cursor(&app.cfg);
+                    if app.settings.is_none() && app.tray_menu.is_none() && !app.island.expanded
+                        && !app.island.needs_continuous_render()
+                        && app.release_cold_pages_at.is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        app.release_cold_pages_at = None;
+                        // Release cold startup or settings pages once. The active
+                        // rendering path can warm its own pages back up normally.
+                        let _ = EmptyWorkingSet(GetCurrentProcess());
+                    }
                     let snap = app.smtc.snapshot();
-                    if app.island.should_render_on_cursor_timer(&app.cfg, &snap) {
+                    if app.island.should_render_on_cursor_timer(&app.cfg) {
                         render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     }
                     handled = true;

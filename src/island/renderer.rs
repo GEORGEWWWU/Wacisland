@@ -280,7 +280,7 @@ pub struct IslandRenderer {
     fmt_timeline_unavailable: IDWriteTextFormat,
 
     dpi: f32,
-    blur_effect: ID2D1Effect,
+    blur_effect: Option<ID2D1Effect>,
     offscreen_content: Option<ID2D1Bitmap1>,
     blur_last_used_at: Instant,
     solid_brush: ID2D1SolidColorBrush,
@@ -293,6 +293,8 @@ pub struct IslandRenderer {
     album_art: Option<ID2D1Bitmap1>,
     album_art_key: Option<(u64, u64)>,
     accent_rgb: [f32; 3],
+    cover_glow_transition: f32,
+    background_glow: Option<([u32; 4], ID2D1RadialGradientBrush)>,
     target_accent_rgb: [f32; 3],
     cached_title_text: String,
     cached_title_width: f32,
@@ -373,7 +375,6 @@ impl IslandRenderer {
             false,
         )?;
 
-        let blur_effect = gpu.create_gaussian_blur_effect(dc)?;
         let solid_brush = unsafe { dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)? };
 
         Ok(Self {
@@ -386,7 +387,7 @@ impl IslandRenderer {
             fmt_time_right,
             fmt_timeline_unavailable,
             dpi,
-            blur_effect,
+            blur_effect: None,
             offscreen_content: None,
             blur_last_used_at: Instant::now(),
             solid_brush,
@@ -398,6 +399,8 @@ impl IslandRenderer {
             album_art: None,
             album_art_key: None,
             accent_rgb: NEUTRAL_ACCENT,
+            cover_glow_transition: 0.0,
+            background_glow: None,
             target_accent_rgb: NEUTRAL_ACCENT,
             cached_title_text: String::new(),
             cached_title_width: 0.0,
@@ -500,7 +503,9 @@ impl IslandRenderer {
     pub fn release_transient_blur_surfaces(&mut self) {
         if self.offscreen_content.is_some() {
             unsafe {
-                self.blur_effect.SetInput(0, None, true);
+                if let Some(effect) = self.blur_effect.take() {
+                    effect.SetInput(0, None, true);
+                }
             }
             self.offscreen_content = None;
         }
@@ -539,7 +544,8 @@ impl IslandRenderer {
         pressed_target: HitTarget,
         seek_preview: Option<f32>,
     ) {
-        let accent_reveal = if cfg.accent_from_cover && media.has_session {
+        self.cover_glow_transition = cover_transition;
+        let accent_reveal = if media.has_session {
             1.0 - cover_transition
         } else {
             0.0
@@ -678,7 +684,10 @@ impl IslandRenderer {
                     || cfg.idle_content == IdleContent::Time
                     || panel_opacity > 0.01)
             {
-                if self.offscreen_content.is_none() {
+                if self.blur_effect.is_none() {
+                    self.blur_effect = gpu.create_gaussian_blur_effect(dc).ok();
+                }
+                if self.offscreen_content.is_none() && self.blur_effect.is_some() {
                     let size = main_target.GetPixelSize();
                     self.offscreen_content = gpu
                         .create_offscreen_bitmap(dc, size.width, size.height, self.dpi)
@@ -772,7 +781,7 @@ impl IslandRenderer {
         sigma: f32,
     ) -> bool {
         unsafe {
-            let effect = &self.blur_effect;
+            let Some(effect) = &self.blur_effect else { return false };
             effect.SetInput(0, source, true);
             let _ = set_effect_f32(
                 effect,
@@ -806,7 +815,7 @@ impl IslandRenderer {
 
     /// Clean borderless, shadowless pill surface matching shared Dark/Light theme.
     fn draw_pill_shell(
-        &self,
+        &mut self,
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
         pill: Rect,
@@ -835,9 +844,9 @@ impl IslandRenderer {
             match cfg.material {
                 GlassMaterial::Solid => {
                     if is_dark {
-                        self.solid_brush.SetColor(&rgba(0.055, 0.055, 0.065, 0.99));
+                        self.solid_brush.SetColor(&rgba(0.055, 0.055, 0.065, 1.0));
                     } else {
-                        self.solid_brush.SetColor(&rgba(0.955, 0.955, 0.965, 0.99));
+                        self.solid_brush.SetColor(&rgba(0.955, 0.955, 0.965, 1.0));
                     }
                     fill_shell(&self.solid_brush);
                 }
@@ -856,7 +865,7 @@ impl IslandRenderer {
 
             // Optional subtle album cover ambient glow inside the pill
             if has_media && cfg.accent_from_cover && !cfg.performance_mode {
-                let [ar, ag, ab] = self.accent_rgb;
+                let [ar, ag, ab] = self.target_accent_rgb;
                 let glow_alpha = if is_dark {
                     match cfg.material {
                         GlassMaterial::Acrylic => 0.16,
@@ -865,30 +874,28 @@ impl IslandRenderer {
                 } else {
                     0.12
                 };
-                let stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: rgba(ar, ag, ab, glow_alpha),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: rgba(ar, ag, ab, 0.0),
-                    },
-                ];
-                if let Ok(rad) = make_radial_brush(
-                    dc,
-                    pill.x + 48.0,
-                    pill.y + pill.h * 0.45,
-                    pill.w * 0.50,
-                    pill.h * 0.90,
-                    &stops,
-                ) {
-                    fill_shell(&rad);
+                let key = [ar, ag, ab, glow_alpha].map(f32::to_bits);
+                if self.background_glow.as_ref().is_none_or(|(cached, _)| *cached != key) {
+                    let stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: rgba(ar, ag, ab, glow_alpha) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: rgba(ar, ag, ab, 0.0) },
+                    ];
+                    self.background_glow = make_radial_brush(
+                        dc, 0.0, 0.0, 1.0, 1.0, &stops,
+                    ).ok().map(|brush| (key, brush));
                 }
+                if let Some((_, brush)) = &self.background_glow {
+                    brush.SetOpacity(1.0 - self.cover_glow_transition);
+                    brush.SetCenter(D2D_POINT_2F { x: pill.x + 48.0, y: pill.y + pill.h * 0.45 });
+                    brush.SetRadiusX(pill.w * 0.50);
+                    brush.SetRadiusY(pill.h * 0.90);
+                    fill_shell(brush);
+                }
+            } else {
+                self.background_glow = None;
             }
         }
     }
-
     fn draw_idle_clock(&self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, pill: Rect, alpha: f32) {
         let (clock, _) = current_local_time_strings(cfg.use_24h_time);
         let tone = if cfg.is_dark_effective() { 0.96 } else { 0.09 };
@@ -1180,12 +1187,7 @@ impl IslandRenderer {
             );
 
             if fill_w > 1.0 {
-                let fill_c = if cfg.accent_from_cover {
-                    rgba(ar, ag, ab, 0.95 * alpha)
-                } else {
-                    fg_primary
-                };
-                self.solid_brush.SetColor(&fill_c);
+                self.solid_brush.SetColor(&rgba(ar, ag, ab, 0.95 * alpha));
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
