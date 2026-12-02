@@ -1018,6 +1018,16 @@ impl IslandRenderer {
                     pressed_target,
                     seek_preview,
                 );
+                if media.has_session {
+                    renderer.draw_session_pager_bars(
+                        dc,
+                        cfg,
+                        slide_pill,
+                        panel_opacity,
+                        hover_target,
+                        pressed_target,
+                    );
+                }
             }
         };
 
@@ -1102,48 +1112,6 @@ impl IslandRenderer {
                 .is_some_and(|source| self.composite_blurred_bitmap(dc, source, sigma));
             if !drew_blur {
                 paint_content(self);
-            }
-
-            // Draw crisp edge session-pager vertical bars (4px from left/right edges) in expanded media state
-            if toast.is_none() && media.has_session && panel_opacity > 0.01 {
-                let is_dark = cfg.is_dark_effective();
-                let draw_bar = |left_side: bool, active_rect: Rect, target: HitTarget| {
-                    if active_rect.w <= 0.0 {
-                        return;
-                    }
-                    let is_hov = hover_target == target;
-                    let is_press = pressed_target == target;
-                    let bw = if is_press { 2.8 } else if is_hov { 3.2 } else { 2.5 };
-                    let bh = if is_press { 11.0 } else if is_hov { 15.0 } else { 13.0 };
-                    let bx = if left_side {
-                        pill.x + 4.0
-                    } else {
-                        pill.x + pill.w - 4.0 - bw
-                    };
-                    let by = pill.y + (pill.h - bh) * 0.5;
-                    let alpha = (if is_press { 0.92 } else if is_hov { 0.82 } else { 0.36 }) * panel_opacity;
-                    let col = if is_dark {
-                        rgba(1.0, 1.0, 1.0, alpha)
-                    } else {
-                        rgba(0.08, 0.08, 0.12, alpha)
-                    };
-                    self.solid_brush.SetColor(&col);
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: bx,
-                                top: by,
-                                right: bx + bw,
-                                bottom: by + bh,
-                            },
-                            radiusX: bw * 0.5,
-                            radiusY: bw * 0.5,
-                        },
-                        &self.solid_brush,
-                    );
-                };
-                draw_bar(true, self.layout.btn_page_prev, HitTarget::PrevSession);
-                draw_bar(false, self.layout.btn_page_next, HitTarget::NextSession);
             }
 
             if let Some(mut params) = clip {
@@ -1400,6 +1368,58 @@ impl IslandRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_session_pager_bars(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        pill: Rect,
+        panel_opacity: f32,
+        hover_target: HitTarget,
+        pressed_target: HitTarget,
+    ) {
+        let is_dark = cfg.is_dark_effective();
+        let draw_bar = |left_side: bool, active_rect: Rect, target: HitTarget| {
+            if active_rect.w <= 0.0 {
+                return;
+            }
+            let is_hov = hover_target == target;
+            let is_press = pressed_target == target;
+            let bw = if is_press { 2.8 } else if is_hov { 3.2 } else { 2.5 };
+            let bh = if is_press { 11.0 } else if is_hov { 15.0 } else { 13.0 };
+            let bx = if left_side {
+                pill.x + 4.0
+            } else {
+                pill.x + pill.w - 4.0 - bw
+            };
+            let by = pill.y + (pill.h - bh) * 0.5;
+            let alpha =
+                (if is_press { 0.92 } else if is_hov { 0.82 } else { 0.36 }) * panel_opacity;
+            let col = if is_dark {
+                rgba(1.0, 1.0, 1.0, alpha)
+            } else {
+                rgba(0.08, 0.08, 0.12, alpha)
+            };
+            unsafe {
+                self.solid_brush.SetColor(&col);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bx,
+                            top: by,
+                            right: bx + bw,
+                            bottom: by + bh,
+                        },
+                        radiusX: bw * 0.5,
+                        radiusY: bw * 0.5,
+                    },
+                    &self.solid_brush,
+                );
+            }
+        };
+        draw_bar(true, self.layout.btn_page_prev, HitTarget::PrevSession);
+        draw_bar(false, self.layout.btn_page_next, HitTarget::NextSession);
+    }
+
     fn draw_expanded_content(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -1498,8 +1518,10 @@ impl IslandRenderer {
         }
 
         let [ar, ag, ab] = self.accent_rgb;
+        let dx = pill.x - self.layout.pill.x;
+        let shift = |r: Rect| Rect { x: r.x + dx, ..r };
 
-        let sb = self.layout.btn_settings;
+        let sb = shift(self.layout.btn_settings);
         unsafe {
             let gear_bg = match (
                 hover == HitTarget::BtnSettings,
@@ -1542,7 +1564,7 @@ impl IslandRenderer {
         );
 
         // 4. Interactive Timeline Progress Bar + Timestamps
-        let pb = self.layout.progress_bar;
+        let pb = shift(self.layout.progress_bar);
         let has_timeline = media.has_timeline();
         let can_seek = has_timeline && media.can_seek;
         let seek_preview = seek_preview.filter(|_| can_seek);
@@ -1652,7 +1674,7 @@ impl IslandRenderer {
         // 5. Transport Buttons: Previous | Play/Pause | Next
         self.draw_transport_button(
             dc,
-            self.layout.btn_prev,
+            shift(self.layout.btn_prev),
             IconKind::SkipPrev,
             22.0,
             hover == HitTarget::BtnPrev,
@@ -1662,7 +1684,7 @@ impl IslandRenderer {
         );
         self.draw_transport_button(
             dc,
-            self.layout.btn_play,
+            shift(self.layout.btn_play),
             if media.is_playing {
                 IconKind::Pause
             } else {
@@ -1676,7 +1698,7 @@ impl IslandRenderer {
         );
         self.draw_transport_button(
             dc,
-            self.layout.btn_next,
+            shift(self.layout.btn_next),
             IconKind::SkipNext,
             22.0,
             hover == HitTarget::BtnNext,

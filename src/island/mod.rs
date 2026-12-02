@@ -70,6 +70,8 @@ pub struct IslandWindow {
     morph_spring: Spring,
     page_slide_spring: Spring,
     page_blur_pulse: f32,
+    page_anticipation_dir: i32,
+    page_anticipation_elapsed: f32,
     cover_transition: f32,
     track_blur_pulse: f32,
     last_track_revision: Option<u64>,
@@ -223,6 +225,8 @@ impl IslandWindow {
                 morph_spring: Spring::new(0.0, k * 1.05, 0.0),
                 page_slide_spring: Spring::new(0.0, k, bounce * 0.7),
                 page_blur_pulse: 0.0,
+                page_anticipation_dir: 0,
+                page_anticipation_elapsed: 0.0,
                 cover_transition: 0.0,
                 track_blur_pulse: 0.0,
                 last_track_revision: None,
@@ -440,6 +444,7 @@ impl IslandWindow {
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
             || self.page_slide_spring.is_active(0.08)
+            || self.page_anticipation_dir != 0
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
     }
@@ -769,16 +774,13 @@ impl IslandWindow {
         }
     }
 
-    fn trigger_session_page_transition(&mut self, dir: i32, cfg: &AppConfig) {
-        let sign = if dir >= 0 { 1.0 } else { -1.0 };
-        self.page_slide_spring.value = sign * 36.0;
-        self.page_slide_spring.velocity = -sign * 70.0;
+    fn trigger_session_page_transition(&mut self, dir: i32, _cfg: &AppConfig) {
+        // Subtle 3.2px reverse wind-up (~52ms) before launching the main spring slide.
+        self.page_anticipation_dir = if dir >= 0 { 1 } else { -1 };
+        self.page_anticipation_elapsed = 0.0;
+        self.page_slide_spring.value = 0.0;
+        self.page_slide_spring.velocity = 0.0;
         self.page_slide_spring.set_target(0.0);
-        self.page_blur_pulse = if !cfg.performance_mode && cfg.transition_blur {
-            1.0
-        } else {
-            0.0
-        };
         self.dirty = true;
     }
 
@@ -905,11 +907,42 @@ impl IslandWindow {
         };
         self.dirty |= previous_page_blur != self.page_blur_pulse;
 
+        // Anticipation wind-up phase (subtle 3.2px reverse pull over ~52ms), then spring launch
+        let anticipation_active = if self.page_anticipation_dir != 0 {
+            const WINDUP_SECS: f32 = 0.052;
+            const WINDUP_PX: f32 = 3.2;
+            self.page_anticipation_elapsed += dt;
+            let sign = self.page_anticipation_dir as f32;
+            if self.page_anticipation_elapsed < WINDUP_SECS {
+                let u = (self.page_anticipation_elapsed / WINDUP_SECS).clamp(0.0, 1.0);
+                // Smooth sine ease-out for a light, tactile wind-up
+                self.page_slide_spring.value = -sign * WINDUP_PX * (u * std::f32::consts::FRAC_PI_2).sin();
+                self.page_slide_spring.velocity = 0.0;
+                true
+            } else {
+                self.page_anticipation_dir = 0;
+                self.page_anticipation_elapsed = 0.0;
+                self.page_slide_spring.value = sign * 34.0;
+                self.page_slide_spring.velocity = -sign * 74.0;
+                self.page_slide_spring.set_target(0.0);
+                if allow_blur {
+                    self.page_blur_pulse = 1.0;
+                }
+                true
+            }
+        } else {
+            false
+        };
+
         let a1 = self.width_spring.update(dt, 0.05);
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
-        let a5 = self.page_slide_spring.update(dt, 0.08);
+        let a5 = if anticipation_active {
+            true
+        } else {
+            self.page_slide_spring.update(dt, 0.08)
+        };
         let morph_active = a1 || a2 || a3 || a4 || a5;
         self.dirty |= was_morph_active && !morph_active;
         let fast_animating = morph_active
