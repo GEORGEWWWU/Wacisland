@@ -480,8 +480,7 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_SETTINGCHANGE => {
-                // Real-time Windows Dark/Light system theme sync for both Island & Settings
-                app.island.mark_dirty();
+                app.island.refresh_system_animation();
                 let snap = app.smtc.snapshot();
                 let levels = app.audio.levels();
                 app.island

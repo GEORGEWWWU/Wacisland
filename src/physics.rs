@@ -35,6 +35,11 @@ impl Spring {
         self.target = target;
     }
 
+    pub fn snap_to_target(&mut self) {
+        self.value = self.target;
+        self.velocity = 0.0;
+    }
+
     pub fn is_active(&self, tolerance: f32) -> bool {
         (self.value - self.target).abs() >= tolerance
             || self.velocity.abs() >= tolerance * self.frequency
@@ -63,8 +68,7 @@ impl Spring {
         }
         let active = self.is_active(tolerance);
         if !active {
-            self.value = self.target;
-            self.velocity = 0.0;
+            self.snap_to_target();
         }
         active
     }

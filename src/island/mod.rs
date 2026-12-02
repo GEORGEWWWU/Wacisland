@@ -2,14 +2,14 @@ pub mod renderer;
 
 use std::time::Instant;
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext5};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
+    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -20,16 +20,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW, RegisterClassExW,
-    SetCursor, SetTimer, SetWindowPos, ShowWindow, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetCursor, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, HCURSOR, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::audio::SPECTRUM_BANDS;
 use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, IdleContent};
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
-use crate::island::renderer::{HitTarget, IslandRenderer, CANVAS_H_DIP, MIN_CANVAS_W_DIP};
+use crate::island::renderer::{HitTarget, IslandRenderer, Rect, CANVAS_H_DIP, MIN_CANVAS_W_DIP};
 use crate::logger;
 use crate::physics::{clamp01, Spring};
 use crate::smtc::{MediaCommand, MediaSnapshot};
@@ -63,8 +64,8 @@ pub struct IslandWindow {
     height_spring: Spring,
     radius_spring: Spring,
     morph_spring: Spring,
-    track_blur_pulse: f32,
-    last_track_rev: u64,
+    cover_transition: f32,
+    motion_enabled: bool,
 
     // Interaction state
     pub expanded: bool,
@@ -144,15 +145,7 @@ impl IslandWindow {
             let win_x = mon_x + (mon_w - w_px) / 2;
             let win_y = mon_y;
 
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                win_x,
-                win_y,
-                w_px,
-                h_px,
-                SWP_NOACTIVATE,
-            )?;
+            SetWindowPos(hwnd, HWND_TOPMOST, win_x, win_y, w_px, h_px, SWP_NOACTIVATE)?;
 
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
             let init_x_px = ((canvas_w_dip - init_w) * 0.5 * scale).floor() as i32 - 1;
@@ -217,8 +210,8 @@ impl IslandWindow {
                 height_spring: Spring::new(init_h, k, bounce),
                 radius_spring: Spring::new(init_r, k, bounce),
                 morph_spring: Spring::new(0.0, k * 1.05, 0.0),
-                track_blur_pulse: 0.0,
-                last_track_rev: 0,
+                cover_transition: 0.0,
+                motion_enabled: system_animation_enabled(),
                 expanded: false,
                 is_visible: !cfg.hidden,
                 hover_target: HitTarget::None,
@@ -244,6 +237,11 @@ impl IslandWindow {
                 needs_gpu_recovery: false,
             })
         }
+    }
+
+    pub fn refresh_system_animation(&mut self) {
+        self.motion_enabled = system_animation_enabled();
+        self.dirty = true;
     }
 
     pub fn mark_dirty(&mut self) {
@@ -308,7 +306,10 @@ impl IslandWindow {
                 SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
             );
         }
-        logger::info("ISLAND", &format!("Recentered on display (mon_w={}px)", mon_w));
+        logger::info(
+            "ISLAND",
+            &format!("Recentered on display (mon_w={}px)", mon_w),
+        );
     }
 
     pub fn raise_topmost(&self) {
@@ -320,9 +321,7 @@ impl IslandWindow {
                 0,
                 0,
                 0,
-                SWP_NOACTIVATE
-                    | SWP_NOSIZE
-                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
+                SWP_NOACTIVATE | SWP_NOSIZE | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
             );
             if self.is_visible {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -355,7 +354,8 @@ impl IslandWindow {
             return false;
         }
         let springs_moving = self.is_morph_active();
-        let ambient_playing = media.has_session && media.is_playing
+        let ambient_playing = media.has_session
+            && media.is_playing
             && (cfg.show_visualizer || (self.expanded && media.has_timeline()));
         self.dirty || springs_moving || ambient_playing || self.dragging_seek
     }
@@ -365,7 +365,7 @@ impl IslandWindow {
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
-            || self.track_blur_pulse > 0.005
+            || self.cover_transition > 0.0
     }
 
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
@@ -388,81 +388,79 @@ impl IslandWindow {
         let win_x = mon_x + (mon_w - w_px) / 2;
 
         unsafe {
+            let Ok(dummy) = gpu.create_offscreen_bitmap(&self.dc, 1, 1, target_dpi) else {
+                return;
+            };
+            self.renderer.release_transient_blur_surfaces();
             self.dc.SetTarget(None);
-        }
-        let resized = unsafe {
-            if let Ok(dummy) = gpu.create_offscreen_bitmap(&self.dc, 1, 1, target_dpi) {
-                self.target_bitmap = dummy;
-                self.swap_chain
-                    .ResizeBuffers(
-                        0,
-                        w_px as u32,
-                        h_px as u32,
-                        DXGI_FORMAT_UNKNOWN,
-                        windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-                    )
-                    .is_ok()
-            } else {
-                false
-            }
-        };
+            self.target_bitmap = dummy;
+            let resized = self
+                .swap_chain
+                .ResizeBuffers(
+                    0,
+                    w_px as u32,
+                    h_px as u32,
+                    DXGI_FORMAT_UNKNOWN,
+                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .is_ok();
 
-        if resized {
-            unsafe {
-                self.dc.SetDpi(target_dpi, target_dpi);
-                if let Ok(new_bmp) = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, target_dpi) {
-                    self.target_bitmap = new_bmp;
-                    self.dpi = target_dpi;
-                    self.canvas_w_dip = target_canvas_w_dip;
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        HWND_TOPMOST,
-                        win_x,
-                        mon_y,
-                        w_px,
-                        h_px,
-                        SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
-                    self.composition.resize(w_px as f32, h_px as f32);
-                    self.renderer.set_canvas_size(target_dpi, target_canvas_w_dip);
-                    self.last_rgn_px = (-1, -1, -1, -1, -1);
-                    self.dirty = true;
-                    logger::info(
-                        "ISLAND",
-                        &format!(
-                            "Surface resized: {}x{}px (canvas_w={:.0}dp @ {:.0} DPI)",
-                            w_px, h_px, target_canvas_w_dip, target_dpi
-                        ),
-                    );
-                }
+            // A failed resize leaves the previous buffers usable. Restore the original target.
+            let bound_dpi = if resized { target_dpi } else { self.dpi };
+            let Ok(bitmap) = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, bound_dpi)
+            else {
+                self.needs_gpu_recovery = true;
+                return;
+            };
+            self.target_bitmap = bitmap;
+            if !resized {
+                return;
             }
+
+            self.dc.SetDpi(target_dpi, target_dpi);
+            self.dpi = target_dpi;
+            self.canvas_w_dip = target_canvas_w_dip;
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                win_x,
+                mon_y,
+                w_px,
+                h_px,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            self.composition.resize(w_px as f32, h_px as f32);
+            self.renderer.set_canvas_dpi(target_dpi);
+            self.last_rgn_px = (-1, -1, -1, -1, -1);
+            self.dirty = true;
+            logger::info(
+                "ISLAND",
+                &format!("Surface resized: {w_px}x{h_px}px (canvas_w={target_canvas_w_dip:.0}dp @ {target_dpi:.0} DPI)"),
+            );
         }
     }
 
     /// Tightly constrains the HWND hit-test region to the exact rendered pill outline.
     /// Everything outside the pill is 100% pass-through to underlying windows (zero ghost window!).
-    fn sync_window_rgn(
-        &mut self,
-        pill_x_px: f32,
-        pill_y_px: f32,
-        pill_w_px: f32,
-        pill_h_px: f32,
-        corner_r_px: f32,
-    ) {
-        let left = (pill_x_px.floor() as i32 - 1).max(0);
-        let top = (pill_y_px.floor() as i32 - 1).max(0);
-        let right = (pill_x_px + pill_w_px).ceil() as i32 + 2;
-        let bottom = (pill_y_px + pill_h_px).ceil() as i32 + 2;
-        let dia = ((corner_r_px.min(pill_w_px * 0.5).min(pill_h_px * 0.5)) * 2.0).round() as i32;
-        let key = (left, top, right, bottom, dia);
+    fn sync_window_rgn(&mut self, pill: Rect, radius: f32) {
+        // Leave one physical pixel for the antialiased edge.
+        let left = (pill.x.floor() as i32 - 1).max(0);
+        let top = (pill.y.floor() as i32 - 1).max(0);
+        let right = (pill.x + pill.w).ceil() as i32 + 1;
+        let bottom = (pill.y + pill.h).ceil() as i32 + 1;
+        let diameter = (radius * 2.0).round() as i32 + 2;
+        let key = (left, top, right, bottom, diameter);
         if key == self.last_rgn_px {
             return;
         }
-        self.last_rgn_px = key;
         unsafe {
-            let rgn = CreateRoundRectRgn(left, top, right, bottom, dia, dia);
-            if !rgn.is_invalid() {
-                let _ = SetWindowRgn(self.hwnd, rgn, false);
+            let region = CreateRoundRectRgn(left, top, right, bottom, diameter, diameter);
+            if !region.is_invalid() {
+                if SetWindowRgn(self.hwnd, region, false) != 0 {
+                    self.last_rgn_px = key;
+                } else {
+                    let _ = DeleteObject(region);
+                }
             }
         }
     }
@@ -493,12 +491,13 @@ impl IslandWindow {
         let lx = (pt.x - wr.left) as f32 / scale;
         let ly = (pt.y - wr.top) as f32 / scale;
 
-        let pill = self.renderer.layout.pill;
-        let pad = 3.0;
-        let inside = lx >= pill.x - pad
-            && lx <= pill.x + pill.w + pad
-            && ly >= pill.y - pad
-            && ly <= pill.y + pill.h + pad;
+        let layout = &self.renderer.layout;
+        let inside = layout.pill.contains_rounded(
+            lx,
+            ly,
+            layout.corner_radius,
+            if self.pointer_inside_pill { 3.0 } else { 0.0 },
+        );
 
         if inside || self.dragging_seek {
             self.outside_mouse_down = false;
@@ -516,7 +515,7 @@ impl IslandWindow {
                     }
                 }
             }
-            let new_hit = self.renderer.hit_test(lx, ly, self.morph_spring.value);
+            let new_hit = self.renderer.hit_test(lx, ly);
             if new_hit != self.hover_target {
                 self.hover_target = new_hit;
                 self.dirty = true;
@@ -592,7 +591,7 @@ impl IslandWindow {
             return;
         }
 
-        let new_hit = self.renderer.hit_test(lx, ly, self.morph_spring.value);
+        let new_hit = self.renderer.hit_test(lx, ly);
         if new_hit != self.hover_target {
             self.hover_target = new_hit;
             self.dirty = true;
@@ -603,7 +602,7 @@ impl IslandWindow {
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
-        let hit = self.renderer.hit_test(lx, ly, self.morph_spring.value);
+        let hit = self.renderer.hit_test(lx, ly);
         self.pressed_target = hit;
 
         if hit == HitTarget::ProgressBar {
@@ -649,7 +648,7 @@ impl IslandWindow {
             return IslandEvent::None;
         }
 
-        let hit = self.renderer.hit_test(lx, ly, self.morph_spring.value);
+        let hit = self.renderer.hit_test(lx, ly);
         self.dirty = true;
 
         if hit != was_pressed {
@@ -704,6 +703,9 @@ impl IslandWindow {
         spectrum_levels: [f32; SPECTRUM_BANDS],
     ) {
         self.apply_scale(gpu, cfg);
+        if self.needs_gpu_recovery {
+            return;
+        }
         self.apply_config_visibility(cfg, media.has_session);
         if !self.is_visible {
             self.set_perf_timer(false);
@@ -739,49 +741,48 @@ impl IslandWindow {
         let dt = (now - self.last_frame_at).as_secs_f32().clamp(0.0005, 0.05);
         self.last_frame_at = now;
 
-        // Detect song change -> trigger silky Gaussian blur pulse
-        if media.track_revision != self.last_track_rev {
-            if self.last_track_rev != 0 {
-                self.track_blur_pulse = 1.0;
-            }
-            self.last_track_rev = media.track_revision;
-            self.dirty = true;
-        }
-        if self.track_blur_pulse > 0.005 {
-            self.track_blur_pulse = (self.track_blur_pulse - dt * 3.6).max(0.0);
-            self.dirty = true;
-        }
+        let allow_blur = self.motion_enabled && cfg.transition_blur && !cfg.performance_mode;
+        let art_changed = self.renderer.sync_album_art(gpu, &self.dc, media);
+        let previous_transition = self.cover_transition;
+        self.cover_transition = if !allow_blur || !media.has_session {
+            0.0
+        } else if art_changed {
+            1.0
+        } else {
+            (previous_transition - dt * 6.0).max(0.0)
+        };
+        self.dirty |= art_changed || previous_transition != self.cover_transition;
 
-        // Sync album art bitmap to GPU if updated
-        self.renderer.sync_album_art(gpu, &self.dc, media);
-
-        // Compute spring target dimensions (Apple iOS Dynamic Island proportions scaled for desktop)
-        let (target_w, target_h, target_r, target_morph) = if self.expanded {
-            if media.has_session {
-                // iOS Expanded Media Player ratio: 371:160 (~2.32:1) -> 326 x 142 (~2.30:1)
-                (cfg.expanded_width, 142.0, 28.0, 1.0)
-            } else {
-                (264.0, 66.0, 22.0, 1.0)
-            }
-        } else if media.has_session {
-            // Unlimited dynamic compact media pill width: auto-fits exact measured song title
-            // (and future lyrics) with no artificial length cap (only bounded by physical screen width).
-            let w = if cfg.show_compact_title && !media.title.trim().is_empty() {
+        let (_, _, mon_w_px) = primary_monitor_origin_width();
+        let mon_w_dip = (mon_w_px as f32 / (self.dpi / 96.0)).max(MIN_CANVAS_W_DIP);
+        let (compact_width, compact_height, compact_radius) = if media.has_session {
+            let width = if cfg.show_compact_title && !media.title.trim().is_empty() {
                 let title_w = self.renderer.measure_compact_title_width(gpu, &media.title);
                 let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
-                let natural_w = 6.0 + 18.0 + 7.0 + title_w + 6.0 + right_block;
-                let (_, _, mon_w_px) = primary_monitor_origin_width();
-                let mon_w_dip = (mon_w_px as f32 / (self.dpi / 96.0)).max(MIN_CANVAS_W_DIP);
-                natural_w.clamp(100.0, (mon_w_dip - 24.0).max(200.0))
+                let natural_width = 6.0 + 18.0 + 7.0 + title_w + 6.0 + right_block;
+                natural_width.clamp(100.0, (mon_w_dip - 24.0).max(200.0))
             } else if cfg.show_visualizer {
                 96.0
             } else {
                 72.0
             };
-            (w, 28.0, 14.0, 0.0)
+            (width, 28.0, 14.0)
         } else {
-            let (iw, ih, ir) = idle_pill_dimensions(cfg);
-            (iw, ih, ir, 0.0)
+            idle_pill_dimensions(cfg)
+        };
+        let expanded_width = if media.has_session {
+            cfg.expanded_width
+        } else {
+            264.0
+        };
+        let (target_w, target_h, target_r, target_morph) = if self.expanded {
+            if media.has_session {
+                (expanded_width, 142.0, 28.0, 1.0)
+            } else {
+                (expanded_width, 66.0, 22.0, 1.0)
+            }
+        } else {
+            (compact_width, compact_height, compact_radius, 0.0)
         };
 
         self.width_spring.set_target(target_w);
@@ -790,15 +791,23 @@ impl IslandWindow {
         self.morph_spring.set_target(target_morph);
 
         let was_morph_active = self.is_morph_active();
-        let a1 = self.width_spring.update(dt, 0.05);
-        let a2 = self.height_spring.update(dt, 0.05);
-        let a3 = self.radius_spring.update(dt, 0.05);
-        let a4 = self.morph_spring.update(dt, 0.001);
-
-        let morph_active = a1 || a2 || a3 || a4;
+        let morph_active = if self.motion_enabled {
+            let a1 = self.width_spring.update(dt, 0.05);
+            let a2 = self.height_spring.update(dt, 0.05);
+            let a3 = self.radius_spring.update(dt, 0.05);
+            let a4 = self.morph_spring.update(dt, 0.001);
+            a1 || a2 || a3 || a4
+        } else {
+            self.width_spring.snap_to_target();
+            self.height_spring.snap_to_target();
+            self.radius_spring.snap_to_target();
+            self.morph_spring.snap_to_target();
+            false
+        };
         self.dirty |= was_morph_active && !morph_active;
-        let fast_animating = morph_active || self.track_blur_pulse > 0.005 || self.dragging_seek;
-        let ambient_playing = media.has_session && media.is_playing
+        let fast_animating = morph_active || self.cover_transition > 0.0 || self.dragging_seek;
+        let ambient_playing = media.has_session
+            && media.is_playing
             && (cfg.show_visualizer || (self.expanded && media.has_timeline()));
 
         if !self.dirty && !fast_animating && !ambient_playing {
@@ -809,42 +818,62 @@ impl IslandWindow {
         self.dirty = false;
 
         // Grow or shrink dynamic canvas width smoothly so arbitrarily long titles/lyrics never clip
-        let (_, _, mon_w_px) = primary_monitor_origin_width();
-        let mon_w_dip = (mon_w_px as f32 / (self.dpi / 96.0)).max(MIN_CANVAS_W_DIP);
         let needed_w = target_w.max(self.width_spring.value) + 24.0;
         if needed_w > self.canvas_w_dip && self.canvas_w_dip < mon_w_dip {
             let next_cw = (needed_w + 48.0).min(mon_w_dip);
             self.resize_surface(gpu, self.dpi, next_cw);
-        } else if self.canvas_w_dip > MIN_CANVAS_W_DIP
+        } else if !morph_active
+            && !self.dragging_seek
+            && self.canvas_w_dip > MIN_CANVAS_W_DIP
             && target_w <= MIN_CANVAS_W_DIP - 40.0
             && self.width_spring.value <= MIN_CANVAS_W_DIP - 40.0
         {
             self.resize_surface(gpu, self.dpi, MIN_CANVAS_W_DIP);
         }
 
-        let pill_w = self.width_spring.value.clamp(72.0, self.canvas_w_dip - 8.0);
-        let pill_h = self.height_spring.value.clamp(18.0, CANVAS_H_DIP - 16.0);
-        let corner_r = self.radius_spring.value.clamp(9.0, pill_h * 0.5);
+        if self.needs_gpu_recovery {
+            return;
+        }
+        // Shared geometry for the renderer, input region and desktop backdrop.
+        let w = if media.has_session {
+            soften_undershoot(
+                self.width_spring.value,
+                compact_width.min(expanded_width),
+                5.0,
+            )
+        } else {
+            self.width_spring.value
+        }
+        .clamp(72.0, self.canvas_w_dip - 8.0);
+        let h = if media.has_session {
+            soften_undershoot(self.height_spring.value, compact_height, 3.0)
+        } else {
+            self.height_spring.value
+        }
+        .clamp(18.0, CANVAS_H_DIP - 16.0);
+        let corner_r = self.radius_spring.value.clamp(9.0, (w * 0.5).min(h * 0.5));
         let morph_t = clamp01(self.morph_spring.value);
-
-        // 1. Update HWND hit-test region & live Windows.UI.Composition Desktop Backdrop Blur clip
+        let pill = Rect {
+            x: (self.canvas_w_dip - w) * 0.5,
+            y: cfg.top_offset.max(4.0),
+            w,
+            h,
+        };
         let scale = self.dpi / 96.0;
-        let pill_x = (self.canvas_w_dip - pill_w) * 0.5;
-        let pill_y = cfg.top_offset.max(4.0);
-        self.sync_window_rgn(
-            pill_x * scale,
-            pill_y * scale,
-            pill_w * scale,
-            pill_h * scale,
-            corner_r * scale,
-        );
+        let pixels = Rect {
+            x: pill.x * scale,
+            y: pill.y * scale,
+            w: w * scale,
+            h: h * scale,
+        };
+        self.sync_window_rgn(pixels, corner_r * scale);
         self.composition.update_pill_backdrop(
             cfg.material,
             cfg.blur_strength,
-            pill_x * scale,
-            pill_y * scale,
-            pill_w * scale,
-            pill_h * scale,
+            pixels.x,
+            pixels.y,
+            pixels.w,
+            pixels.h,
             corner_r * scale,
         );
 
@@ -856,15 +885,15 @@ impl IslandWindow {
             cfg,
             media,
             spectrum_levels,
-            pill_w,
-            pill_h,
+            pill,
             corner_r,
             morph_t,
-            self.track_blur_pulse,
+            compact_width,
+            self.cover_transition,
+            allow_blur,
             self.hover_target,
             self.pressed_target,
             self.seek_preview,
-            dt,
         );
 
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:
@@ -921,6 +950,28 @@ impl Drop for IslandWindow {
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+/// Retains a visible rebound while keeping compact content within its available insets.
+pub(super) fn soften_undershoot(value: f32, rest: f32, room: f32) -> f32 {
+    let distance = (rest - value).max(0.0);
+    if distance == 0.0 {
+        return value;
+    }
+    rest - distance / (1.0 + distance / room)
+}
+
+fn system_animation_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    enabled.as_bool()
 }
 
 fn effective_dpi(system_dpi: f32, cfg: &AppConfig) -> f32 {

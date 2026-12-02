@@ -1418,7 +1418,7 @@ impl SettingsWindow {
         };
         draw_text_s(&self.dc, &status_label, &self.fmt_section, Rect { x: live.x + 85.0, y: live.y + 15.0, w: live.w - 230.0, h: 16.0 }, theme.text_secondary);
         draw_text_s(&self.dc, if media.has_session { &media.title } else { "等待媒体播放..." }, &self.fmt_brand, Rect { x: live.x + 74.0, y: live.y + 34.0, w: live.w - 220.0, h: 20.0 }, theme.text_primary);
-        draw_text_s(&self.dc, if media.has_session { &media.artist } else { "SMTC 实时监听中（0% 空载 CPU）" }, &self.fmt_row_sub, Rect { x: live.x + 74.0, y: live.y + 56.0, w: live.w - 220.0, h: 16.0 }, theme.text_muted);
+        draw_text_s(&self.dc, if media.has_session { media.artist_or_source() } else { "SMTC 实时监听中（0% 空载 CPU）" }, &self.fmt_row_sub, Rect { x: live.x + 74.0, y: live.y + 56.0, w: live.w - 220.0, h: 16.0 }, theme.text_muted);
 
         let btn_pp = Rect { x: live.x + live.w - 132.0, y: live.y + 12.0, w: 118.0, h: 28.0 };
         let btn_next = Rect { x: live.x + live.w - 132.0, y: live.y + 46.0, w: 118.0, h: 28.0 };

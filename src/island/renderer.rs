@@ -6,20 +6,19 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext5, ID2D1Effect, ID2D1LinearGradientBrush,
-    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
+    ID2D1Bitmap1, ID2D1DeviceContext5, ID2D1Effect, ID2D1RadialGradientBrush, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -32,6 +31,7 @@ use crate::smtc::MediaSnapshot;
 
 pub const MIN_CANVAS_W_DIP: f32 = 500.0;
 pub const CANVAS_H_DIP: f32 = 224.0;
+const NEUTRAL_ACCENT: [f32; 3] = [0.34, 0.74, 1.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitTarget {
@@ -44,11 +44,6 @@ pub enum HitTarget {
     ProgressBar,
 }
 
-enum CoverStyle {
-    Compact { dimmed: bool },
-    Expanded,
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Rect {
     pub x: f32,
@@ -59,7 +54,24 @@ pub struct Rect {
 
 impl Rect {
     pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+        self.w > 0.0
+            && self.h > 0.0
+            && px >= self.x
+            && px <= self.x + self.w
+            && py >= self.y
+            && py <= self.y + self.h
+    }
+
+    pub fn contains_rounded(&self, x: f32, y: f32, radius: f32, padding: f32) -> bool {
+        if self.w <= 0.0 || self.h <= 0.0 {
+            return false;
+        }
+        let half_w = self.w * 0.5;
+        let half_h = self.h * 0.5;
+        let r = radius.min(half_w).min(half_h);
+        let dx = ((x - (self.x + half_w)).abs() - (half_w - r)).max(0.0);
+        let dy = ((y - (self.y + half_h)).abs() - (half_h - r)).max(0.0);
+        dx * dx + dy * dy <= (r + padding).powi(2)
     }
 
     pub fn d2d(&self) -> D2D_RECT_F {
@@ -82,6 +94,155 @@ pub struct IslandLayout {
     pub btn_settings: Rect,
     pub progress_hit: Rect,
     pub progress_bar: Rect,
+    panel_opacity: f32,
+}
+
+struct MediaHeader {
+    art: Rect,
+    title: Rect,
+    title_scale: f32,
+    visualizer: Rect,
+    progress: f32,
+}
+
+impl MediaHeader {
+    fn new(pill: Rect, compact_width: f32, show_visualizer: bool, has_metadata: bool) -> Self {
+        // Keep the compact layout fixed around the spring's final crossing.
+        let t = smoothstep(32.0, 142.0, pill.h);
+        let inset = (compact_width - pill.w).clamp(0.0, 5.0) * 0.5 * (1.0 - t);
+        let art_size = lerp(18.0, 50.0, t);
+        let art = Rect {
+            x: pill.x + lerp(6.0, 16.0, t) - inset,
+            y: pill.y + lerp(pill.h * 0.5 - 9.0, 15.0, t),
+            w: art_size,
+            h: art_size,
+        };
+        let title_x = art.x + art.w + lerp(7.0, 12.0, t);
+        let title_scale = lerp(1.0, 1.2, t);
+        let title_h = 17.0 * title_scale;
+        let compact_reserve = if show_visualizer { 32.0 } else { 8.0 };
+        let reserve = lerp(compact_reserve, 44.0, t) - inset;
+        let compact_lane = compact_width - 31.0 - compact_reserve;
+        let title_lane = lerp(compact_lane, pill.w.max(compact_lane), t) * title_scale;
+        let title = Rect {
+            x: title_x,
+            y: art.y + art.h * 0.5 - if has_metadata { 8.0 * t } else { 0.0 } - title_h * 0.5,
+            w: (pill.x + pill.w - reserve - title_x).clamp(0.0, title_lane),
+            h: title_h,
+        };
+        let visualizer = Rect {
+            x: pill.x + pill.w - lerp(27.0, 36.0, t) + inset,
+            y: pill.y + lerp(pill.h * 0.5, 56.0, t),
+            w: lerp(19.0, 22.0, t),
+            h: 0.0,
+        };
+        Self {
+            art,
+            title,
+            title_scale,
+            visualizer,
+            progress: t,
+        }
+    }
+
+    fn cover_opacity(&self, playing: bool, transition: f32) -> f32 {
+        lerp(if playing { 1.0 } else { 0.65 }, 1.0, self.progress) * (1.0 - 0.25 * transition)
+    }
+}
+
+fn square_crop(width: f32, height: f32) -> D2D_RECT_F {
+    let size = width.min(height);
+    let left = (width - size) * 0.5;
+    let top = (height - size) * 0.5;
+    D2D_RECT_F {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{square_crop, MediaHeader, Rect};
+    use crate::island::soften_undershoot;
+    use crate::physics::Spring;
+
+    #[test]
+    fn compact_title_keeps_its_lane_during_rebound() {
+        for fps in [30, 60, 120, 144, 280] {
+            for bounce in [0.0, 0.34, 0.40] {
+                for (compact, visualizer) in [(150.0, true), (126.0, false), (480.0, true)] {
+                    let mut width = Spring::new(326.0, 290.0, bounce);
+                    let mut height = Spring::new(142.0, 290.0, bounce);
+                    width.set_target(compact);
+                    height.set_target(28.0);
+                    let settled = MediaHeader::new(
+                        Rect {
+                            x: 0.0,
+                            y: 10.0,
+                            w: compact,
+                            h: 28.0,
+                        },
+                        compact,
+                        visualizer,
+                        true,
+                    );
+                    let dt = 1.0 / fps as f32;
+                    for _ in 0..fps {
+                        width.update(dt, 0.05);
+                        height.update(dt, 0.05);
+                        let w = soften_undershoot(width.value, compact.min(326.0), 5.0);
+                        let h = soften_undershoot(height.value, 28.0, 3.0);
+                        let header = MediaHeader::new(
+                            Rect {
+                                x: 0.0,
+                                y: 10.0,
+                                w,
+                                h,
+                            },
+                            compact,
+                            visualizer,
+                            true,
+                        );
+                        if height.value <= 28.0 && compact <= 326.0 {
+                            assert!((header.title.w - settled.title.w).abs() < 0.001);
+                        }
+                        assert!(header.art.y >= 10.0);
+                        assert!(header.art.y + header.art.h <= 10.0 + h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crops_wide_and_tall_art_to_center_without_stretching() {
+        let wide = square_crop(150.0, 50.0);
+        assert_eq!(
+            (wide.left, wide.top, wide.right, wide.bottom),
+            (50.0, 0.0, 100.0, 50.0)
+        );
+        let tall = square_crop(50.0, 150.0);
+        assert_eq!(
+            (tall.left, tall.top, tall.right, tall.bottom),
+            (0.0, 50.0, 50.0, 100.0)
+        );
+    }
+
+    #[test]
+    fn rounded_hit_area_rejects_its_transparent_corners() {
+        let pill = Rect {
+            x: 22.1,
+            y: 10.0,
+            w: 150.0,
+            h: 28.0,
+        };
+        assert!(!pill.contains_rounded(22.1, 10.0, 14.0, 0.0));
+        assert!(pill.contains_rounded(97.1, 24.0, 14.0, 0.0));
+        assert!(!pill.contains_rounded(97.1, 39.0, 14.0, 0.0));
+        assert!(pill.contains_rounded(97.1, 39.0, 14.0, 3.0));
+    }
 }
 
 pub struct IslandRenderer {
@@ -90,16 +251,15 @@ pub struct IslandRenderer {
     fmt_idle_sub: IDWriteTextFormat,
     fmt_exp_title: IDWriteTextFormat,
     fmt_exp_artist: IDWriteTextFormat,
-    fmt_badge: IDWriteTextFormat,
     fmt_time_left: IDWriteTextFormat,
     fmt_time_right: IDWriteTextFormat,
     fmt_timeline_unavailable: IDWriteTextFormat,
 
     dpi: f32,
-    canvas_w_dip: f32,
     blur_effect: ID2D1Effect,
-    offscreen_compact: Option<ID2D1Bitmap1>,
+    cover_blur_effect: ID2D1Effect,
     offscreen_expanded: Option<ID2D1Bitmap1>,
+    offscreen_cover: Option<ID2D1Bitmap1>,
     blur_last_used_at: Instant,
     solid_brush: ID2D1SolidColorBrush,
     cached_clip_key: (i32, i32, i32, i32, i32),
@@ -109,18 +269,21 @@ pub struct IslandRenderer {
     svg: SvgIconCache,
 
     album_art: Option<ID2D1Bitmap1>,
-    album_art_rev: u64,
+    album_art_key: Option<(u64, u64)>,
     accent_rgb: [f32; 3],
     target_accent_rgb: [f32; 3],
     cached_title_text: String,
     cached_title_width: f32,
 
-    started_at: Instant,
     pub layout: IslandLayout,
 }
 
 impl IslandRenderer {
-    pub fn new(gpu: &GpuContext, dc: &ID2D1DeviceContext5, dpi: f32) -> windows::core::Result<Self> {
+    pub fn new(
+        gpu: &GpuContext,
+        dc: &ID2D1DeviceContext5,
+        dpi: f32,
+    ) -> windows::core::Result<Self> {
         let font = "Microsoft YaHei UI";
         let text_font = crate::gfx::windows_version().ui_text_font();
         let fmt_compact_title = gpu.create_text_format(
@@ -163,14 +326,6 @@ impl IslandRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true,
         )?;
-        let fmt_badge = gpu.create_text_format(
-            font,
-            10.0,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
         let fmt_time_left = gpu.create_text_format(
             text_font,
             10.2,
@@ -190,13 +345,14 @@ impl IslandRenderer {
         let fmt_timeline_unavailable = gpu.create_text_format(
             font,
             8.5,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
 
         let blur_effect = gpu.create_gaussian_blur_effect(dc)?;
+        let cover_blur_effect = gpu.create_gaussian_blur_effect(dc)?;
         let solid_brush = unsafe { dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)? };
 
         Ok(Self {
@@ -205,15 +361,14 @@ impl IslandRenderer {
             fmt_idle_sub,
             fmt_exp_title,
             fmt_exp_artist,
-            fmt_badge,
             fmt_time_left,
             fmt_time_right,
             fmt_timeline_unavailable,
             dpi,
-            canvas_w_dip: MIN_CANVAS_W_DIP,
             blur_effect,
-            offscreen_compact: None,
+            cover_blur_effect,
             offscreen_expanded: None,
+            offscreen_cover: None,
             blur_last_used_at: Instant::now(),
             solid_brush,
             cached_clip_key: (-1, -1, -1, -1, -1),
@@ -222,21 +377,18 @@ impl IslandRenderer {
             cached_art_clip_geo: None,
             svg: SvgIconCache::new(),
             album_art: None,
-            album_art_rev: 0,
-            accent_rgb: [0.32, 0.72, 1.0],
-            target_accent_rgb: [0.32, 0.72, 1.0],
+            album_art_key: None,
+            accent_rgb: NEUTRAL_ACCENT,
+            target_accent_rgb: NEUTRAL_ACCENT,
             cached_title_text: String::new(),
             cached_title_width: 0.0,
-            started_at: Instant::now(),
             layout: IslandLayout::default(),
         })
     }
 
-    pub fn set_canvas_size(&mut self, dpi: f32, canvas_w_dip: f32) {
+    pub fn set_canvas_dpi(&mut self, dpi: f32) {
         self.dpi = dpi;
-        self.canvas_w_dip = canvas_w_dip;
-        self.offscreen_compact = None;
-        self.offscreen_expanded = None;
+        self.release_transient_blur_surfaces();
     }
 
     /// Measures the exact horizontal width (in DIPs) of a compact media title using DirectWrite,
@@ -251,12 +403,10 @@ impl IslandRenderer {
         }
         let w = unsafe {
             let wide: Vec<u16> = trimmed.encode_utf16().collect();
-            if let Ok(layout) = gpu.dwrite_factory.CreateTextLayout(
-                &wide,
-                &self.fmt_compact_title,
-                10000.0,
-                28.0,
-            ) {
+            if let Ok(layout) =
+                gpu.dwrite_factory
+                    .CreateTextLayout(&wide, &self.fmt_compact_title, 10000.0, 28.0)
+            {
                 let mut metrics =
                     windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
                 if layout.GetMetrics(&mut metrics).is_ok() {
@@ -279,59 +429,68 @@ impl IslandRenderer {
         gpu: &GpuContext,
         dc: &ID2D1DeviceContext5,
         media: &MediaSnapshot,
-    ) {
-        if !media.has_session {
-            self.album_art = None;
-            self.album_art_rev = 0;
-            self.target_accent_rgb = [0.32, 0.72, 1.0];
-            return;
+    ) -> bool {
+        let art_key = media
+            .art_bytes
+            .as_ref()
+            .filter(|_| media.has_session)
+            .map(|_| (media.track_revision, media.art_revision));
+        if art_key == self.album_art_key {
+            return false;
         }
-        if media.art_revision != self.album_art_rev {
-            self.album_art_rev = media.art_revision;
-            if let Some(ref bytes) = media.art_bytes {
-                if let Ok((bmp, accent)) = gpu.decode_album_art(dc, bytes) {
-                    self.album_art = Some(bmp);
-                    self.target_accent_rgb = accent;
-                    return;
-                }
+        self.album_art_key = art_key;
+        if let Some(bytes) = media.art_bytes.as_ref().filter(|_| art_key.is_some()) {
+            if let Ok((bitmap, accent)) = gpu.decode_album_art(dc, bytes) {
+                self.album_art = Some(bitmap);
+                self.target_accent_rgb = accent;
+                return true;
             }
-            self.album_art = None;
-            self.target_accent_rgb = [0.36, 0.72, 1.0];
         }
+        self.album_art = None;
+        self.target_accent_rgb = NEUTRAL_ACCENT;
+        false
     }
 
-    pub fn hit_test(&self, x: f32, y: f32, morph_t: f32) -> HitTarget {
-        if !self.layout.pill.contains(x, y) {
+    pub fn hit_test(&self, x: f32, y: f32) -> HitTarget {
+        let layout = &self.layout;
+        if !layout
+            .pill
+            .contains_rounded(x, y, layout.corner_radius, 0.0)
+        {
             return HitTarget::None;
         }
-        if morph_t > 0.65 {
-            if self.layout.btn_settings.contains(x, y) {
-                return HitTarget::BtnSettings;
-            }
-            if self.layout.btn_play.contains(x, y) {
-                return HitTarget::BtnPlayPause;
-            }
-            if self.layout.btn_prev.contains(x, y) {
-                return HitTarget::BtnPrev;
-            }
-            if self.layout.btn_next.contains(x, y) {
-                return HitTarget::BtnNext;
-            }
-            if self.layout.progress_hit.contains(x, y) {
-                return HitTarget::ProgressBar;
+        if layout.panel_opacity > 0.01 {
+            for (area, target) in [
+                (layout.btn_settings, HitTarget::BtnSettings),
+                (layout.btn_play, HitTarget::BtnPlayPause),
+                (layout.btn_prev, HitTarget::BtnPrev),
+                (layout.btn_next, HitTarget::BtnNext),
+                (layout.progress_hit, HitTarget::ProgressBar),
+            ] {
+                if area.contains(x, y) {
+                    return if layout.panel_opacity >= 0.65 {
+                        target
+                    } else {
+                        HitTarget::None
+                    };
+                }
             }
         }
         HitTarget::PillBody
     }
 
-    /// Releases temporary offscreen Gaussian blur GPU surfaces once morphing settles.
     pub fn release_transient_blur_surfaces(&mut self) {
-        if self.offscreen_compact.is_some() || self.offscreen_expanded.is_some() {
+        if self.offscreen_expanded.is_some() {
             unsafe {
                 self.blur_effect.SetInput(0, None, true);
             }
-            self.offscreen_compact = None;
             self.offscreen_expanded = None;
+        }
+        if self.offscreen_cover.is_some() {
+            unsafe {
+                self.cover_blur_effect.SetInput(0, None, true);
+            }
+            self.offscreen_cover = None;
         }
     }
 
@@ -344,35 +503,25 @@ impl IslandRenderer {
         cfg: &AppConfig,
         media: &MediaSnapshot,
         spectrum_levels: [f32; SPECTRUM_BANDS],
-        pill_w: f32,
-        pill_h: f32,
+        pill: Rect,
         corner_r: f32,
         morph_t: f32,
-        track_blur_pulse: f32,
+        compact_width: f32,
+        cover_transition: f32,
+        allow_blur: bool,
         hover_target: HitTarget,
         pressed_target: HitTarget,
         seek_preview: Option<f32>,
-        dt: f32,
     ) {
-        // Smoothly interpolate accent color
-        let target_acc = if cfg.accent_from_cover && media.has_session {
-            self.target_accent_rgb
+        let accent_reveal = if cfg.accent_from_cover && media.has_session {
+            1.0 - cover_transition
         } else {
-            [0.34, 0.74, 1.0]
+            0.0
         };
-        let blend_k = (dt * 6.5).clamp(0.02, 0.35);
-        for i in 0..3 {
-            self.accent_rgb[i] = lerp(self.accent_rgb[i], target_acc[i], blend_k);
-        }
+        self.accent_rgb = std::array::from_fn(|i| {
+            lerp(NEUTRAL_ACCENT[i], self.target_accent_rgb[i], accent_reveal)
+        });
 
-        let pill_x = (self.canvas_w_dip - pill_w) * 0.5;
-        let pill_y = cfg.top_offset.max(4.0);
-        let pill = Rect {
-            x: pill_x,
-            y: pill_y,
-            w: pill_w,
-            h: pill_h,
-        };
         self.layout.pill = pill;
         self.layout.corner_radius = corner_r;
 
@@ -386,14 +535,14 @@ impl IslandRenderer {
             };
             self.layout.progress_bar = Rect {
                 x: pill.x + 16.0,
-                y: pill.y + 79.0,
+                y: pill.y + 76.0,
                 w: (pill.w - 32.0).max(40.0),
                 h: 4.0,
             };
             self.layout.progress_hit = if media.has_timeline() && media.can_seek {
                 Rect {
                     x: pill.x + 12.0,
-                    y: pill.y + 70.0,
+                    y: pill.y + 67.0,
                     w: (pill.w - 24.0).max(40.0),
                     h: 22.0,
                 }
@@ -401,7 +550,7 @@ impl IslandRenderer {
                 Rect::default()
             };
             let cx = pill.x + pill.w * 0.5;
-            let cy = pill.y + pill.h - 26.0;
+            let cy = pill.y + (pill.h - 21.0).min(116.0);
             self.layout.btn_play = Rect {
                 x: cx - 19.0,
                 y: cy - 19.0,
@@ -435,48 +584,68 @@ impl IslandRenderer {
             self.layout.progress_bar = Rect::default();
         }
 
-        let elapsed = self.started_at.elapsed().as_secs_f32();
-
-        let compact_alpha = 1.0 - smoothstep(0.04, 0.46, morph_t);
-        let expanded_alpha = smoothstep(0.32, 0.88, morph_t);
-
-        let compact_blur = if cfg.transition_blur && !cfg.performance_mode {
-            (morph_t * 11.0).clamp(0.0, 9.0)
+        let panel_opacity = if media.has_session {
+            smoothstep(121.0, 141.0, pill.h) * smoothstep(0.54, 0.92, morph_t)
         } else {
-            0.0
+            smoothstep(49.0, 65.0, pill.h) * smoothstep(0.42, 0.90, morph_t)
         };
-        let expanded_blur = if cfg.transition_blur && !cfg.performance_mode {
-            ((1.0 - morph_t) * 12.0 + track_blur_pulse * 6.5).clamp(0.0, 12.0)
+        self.layout.panel_opacity = panel_opacity;
+        let interactions_ready = panel_opacity >= 0.65;
+        let hover_target = if interactions_ready {
+            hover_target
         } else {
-            0.0
+            HitTarget::None
         };
+        let pressed_target = if interactions_ready {
+            pressed_target
+        } else {
+            HitTarget::None
+        };
+        let sigma = (1.0 - panel_opacity) * 3.0;
+        let mut panel_blurred = false;
+        let mut cover_blurred = false;
+        let metadata = media.artist_or_album();
+        let header = media.has_session.then(|| {
+            MediaHeader::new(
+                pill,
+                compact_width,
+                cfg.show_visualizer,
+                !metadata.is_empty(),
+            )
+        });
 
         unsafe {
-            let scale = self.dpi / 96.0;
-            let ow = (self.canvas_w_dip * scale).ceil() as u32;
-            let oh = (CANVAS_H_DIP * scale).ceil() as u32;
-
-            // Pre-render blurred layers lazily ONLY during active morph / track-switch transitions
-            let use_compact_blur = compact_alpha > 0.01 && compact_blur > 0.35;
-            if use_compact_blur {
-                if self.offscreen_compact.is_none() {
-                    self.offscreen_compact = gpu.create_offscreen_bitmap(dc, ow, oh, self.dpi).ok();
-                }
-                if let Some(target_bmp) = self.offscreen_compact.clone() {
-                    dc.SetTarget(&target_bmp);
-                    dc.BeginDraw();
-                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                    dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-                    self.draw_compact_content(dc, cfg, media, spectrum_levels, pill, elapsed, 1.0);
-                    let _ = dc.EndDraw(None, None);
+            if let Some(ref header) = header {
+                if allow_blur && cover_transition > 0.10 && self.album_art.is_some() {
+                    if self.offscreen_cover.is_none() {
+                        let size = main_target.GetPixelSize();
+                        self.offscreen_cover = gpu
+                            .create_offscreen_bitmap(dc, size.width, size.height, self.dpi)
+                            .ok();
+                    }
+                    if let Some(bitmap) = self.offscreen_cover.clone() {
+                        dc.SetTarget(&bitmap);
+                        dc.BeginDraw();
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                        self.draw_album_art(
+                            dc,
+                            header.art,
+                            lerp(5.0, 14.0, header.progress),
+                            header.cover_opacity(media.is_playing, cover_transition),
+                            cfg.is_dark_effective(),
+                        );
+                        cover_blurred = dc.EndDraw(None, None).is_ok();
+                    }
                 }
             }
-
-            let use_expanded_blur = expanded_alpha > 0.01 && expanded_blur > 0.35;
-            if use_expanded_blur {
+            if allow_blur && panel_opacity > 0.01 && sigma > 0.35 {
                 if self.offscreen_expanded.is_none() {
-                    self.offscreen_expanded = gpu.create_offscreen_bitmap(dc, ow, oh, self.dpi).ok();
+                    let size = main_target.GetPixelSize();
+                    // The dimensions come from the bound target, including after a canvas resize.
+                    self.offscreen_expanded = gpu
+                        .create_offscreen_bitmap(dc, size.width, size.height, self.dpi)
+                        .ok();
                 }
                 if let Some(target_bmp) = self.offscreen_expanded.clone() {
                     dc.SetTarget(&target_bmp);
@@ -488,14 +657,13 @@ impl IslandRenderer {
                         dc,
                         cfg,
                         media,
-                        spectrum_levels,
                         pill,
                         1.0,
                         hover_target,
                         pressed_target,
                         seek_preview,
                     );
-                    let _ = dc.EndDraw(None, None);
+                    panel_blurred = dc.EndDraw(None, None).is_ok();
                 }
             }
 
@@ -540,38 +708,42 @@ impl IslandRenderer {
                 pushed_layer = true;
             }
 
-            // 3. Draw Compact & Expanded content with GPU Gaussian Blur morph transition!
-            if compact_alpha > 0.01 {
-                if use_compact_blur {
-                    if let Some(ref bmp) = self.offscreen_compact {
-                        self.composite_blurred_bitmap(dc, bmp, compact_blur, compact_alpha);
-                    }
-                } else {
-                    self.draw_compact_content(
-                        dc,
-                        cfg,
-                        media,
-                        spectrum_levels,
-                        pill,
-                        elapsed,
-                        compact_alpha,
-                    );
+            if let Some(ref header) = header {
+                self.draw_media_header(
+                    dc,
+                    cfg,
+                    media,
+                    spectrum_levels,
+                    header,
+                    metadata,
+                    cover_transition,
+                    cover_blurred,
+                );
+            } else {
+                let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
+                if compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
+                    self.draw_idle_clock(dc, cfg, pill, compact_alpha);
                 }
             }
 
-            if expanded_alpha > 0.01 {
-                if use_expanded_blur {
-                    if let Some(ref bmp) = self.offscreen_expanded {
-                        self.composite_blurred_bitmap(dc, bmp, expanded_blur, expanded_alpha);
+            if panel_opacity > 0.01 {
+                if panel_blurred {
+                    if let Some(ref bitmap) = self.offscreen_expanded {
+                        self.composite_blurred_bitmap(
+                            dc,
+                            &self.blur_effect,
+                            bitmap,
+                            sigma,
+                            panel_opacity,
+                        );
                     }
                 } else {
                     self.draw_expanded_content(
                         dc,
                         cfg,
                         media,
-                        spectrum_levels,
                         pill,
-                        expanded_alpha,
+                        panel_opacity,
                         hover_target,
                         pressed_target,
                         seek_preview,
@@ -588,7 +760,7 @@ impl IslandRenderer {
 
             let _ = dc.EndDraw(None, None);
 
-            if use_compact_blur || use_expanded_blur {
+            if panel_blurred || cover_blurred {
                 self.blur_last_used_at = Instant::now();
             } else if self.blur_last_used_at.elapsed().as_secs() >= 15 {
                 // Keep transient blur targets warm for 15s to prevent GPU alloc hitch on repeated hover
@@ -601,29 +773,30 @@ impl IslandRenderer {
     fn composite_blurred_bitmap(
         &self,
         dc: &ID2D1DeviceContext5,
+        effect: &ID2D1Effect,
         source: &ID2D1Bitmap1,
         sigma: f32,
         opacity: f32,
     ) {
         unsafe {
-            self.blur_effect.SetInput(0, source, true);
+            effect.SetInput(0, source, true);
             let _ = set_effect_f32(
-                &self.blur_effect,
+                effect,
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
                 sigma,
             );
             let _ = set_effect_u32(
-                &self.blur_effect,
+                effect,
                 D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
                 D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32,
             );
             let _ = set_effect_u32(
-                &self.blur_effect,
+                effect,
                 D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
                 D2D1_BORDER_MODE_SOFT.0 as u32,
             );
 
-            if let Ok(output) = self.blur_effect.GetOutput() {
+            if let Ok(output) = effect.GetOutput() {
                 let use_op_layer = opacity < 0.99;
                 if use_op_layer {
                     let params = D2D1_LAYER_PARAMETERS1 {
@@ -725,89 +898,141 @@ impl IslandRenderer {
         }
     }
 
+    fn draw_idle_clock(&self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, pill: Rect, alpha: f32) {
+        let (clock, _) = current_local_time_strings(cfg.use_24h_time);
+        let tone = if cfg.is_dark_effective() { 0.96 } else { 0.09 };
+        unsafe {
+            self.solid_brush
+                .SetColor(&rgba(tone, tone, tone, 0.95 * alpha));
+        }
+        draw_text(
+            dc,
+            &clock,
+            &self.fmt_idle_time,
+            D2D_RECT_F {
+                left: pill.x + 8.0,
+                top: pill.y,
+                right: pill.x + pill.w - 8.0,
+                bottom: pill.y + pill.h,
+            },
+            &self.solid_brush,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn draw_compact_content(
+    fn draw_media_header(
         &mut self,
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
         media: &MediaSnapshot,
         spectrum_levels: [f32; SPECTRUM_BANDS],
-        pill: Rect,
-        elapsed: f32,
-        alpha: f32,
+        header: &MediaHeader,
+        metadata: &str,
+        cover_transition: f32,
+        cover_blurred: bool,
     ) {
-        let cy = pill.y + pill.h * 0.5;
         let is_dark = cfg.is_dark_effective();
-        let fg_primary = if is_dark {
-            rgba(0.96, 0.96, 0.97, 0.95 * alpha)
-        } else {
-            rgba(0.09, 0.09, 0.11, 0.95 * alpha)
-        };
-
-        if !media.has_session {
-            // Idle Pill: either pure minimalist blank iOS pill, or compact "X月X日 00:00" clock
-            if cfg.idle_content == IdleContent::Blank {
-                return;
-            }
-            let _ = elapsed;
-            let (compact_dt, _) = current_local_time_strings(cfg.use_24h_time);
+        let t = header.progress;
+        if let Some((bitmap, geometry)) = self
+            .offscreen_cover
+            .as_ref()
+            .zip(self.cached_art_clip_geo.as_ref())
+            .filter(|_| cover_blurred)
+        {
             unsafe {
-                self.solid_brush.SetColor(&fg_primary);
-                let tr = D2D_RECT_F {
-                    left: pill.x + 8.0,
-                    top: pill.y,
-                    right: pill.x + pill.w - 8.0,
-                    bottom: pill.y + pill.h,
-                };
-                draw_text(dc, &compact_dt, &self.fmt_idle_time, tr, &self.solid_brush);
+                let mut clip = album_clip(header.art, geometry, 1.0);
+                dc.PushLayer(&clip, None);
+                self.composite_blurred_bitmap(
+                    dc,
+                    &self.cover_blur_effect,
+                    bitmap,
+                    cover_transition * 2.8,
+                    1.0,
+                );
+                dc.PopLayer();
+                std::mem::ManuallyDrop::drop(&mut clip.geometricMask);
             }
-            return;
-        }
-
-        // --- Active Media Compact Pill (refined 28dp iOS proportion) ---
-        let art_size = 18.0;
-        let art_rect = Rect {
-            x: pill.x + 6.0,
-            y: cy - art_size * 0.5,
-            w: art_size,
-            h: art_size,
-        };
-        self.draw_album_art(
-            dc,
-            art_rect,
-            alpha,
-            CoverStyle::Compact { dimmed: !media.is_playing },
-            is_dark,
-        );
-
-        let right_reserved = if cfg.show_visualizer { 32.0 } else { 8.0 };
-        if cfg.show_visualizer {
-            self.draw_visualizer(
+        } else {
+            self.draw_album_art(
                 dc,
-                pill.x + pill.w - 27.0,
-                cy,
-                19.0,
-                12.0,
-                media.is_playing,
-                spectrum_levels,
-                alpha,
+                header.art,
+                lerp(5.0, 14.0, t),
+                header.cover_opacity(media.is_playing, cover_transition),
                 is_dark,
             );
         }
 
-        if cfg.show_compact_title && pill.w > 76.0 {
-            let text_left = art_rect.x + art_rect.w + 7.0;
-            let text_right = (pill.x + pill.w - right_reserved).max(text_left + 12.0);
+        if cfg.show_visualizer {
+            self.draw_visualizer(
+                dc,
+                header.visualizer.x,
+                header.visualizer.y,
+                header.visualizer.w,
+                lerp(12.0, 14.0, t),
+                media.is_playing,
+                spectrum_levels,
+                1.0,
+                is_dark,
+            );
+        }
+
+        let title_opacity = if cfg.show_compact_title {
+            1.0
+        } else {
+            smoothstep(0.18, 0.70, t)
+        };
+        let tone = if is_dark { 0.97 } else { 0.09 };
+        if title_opacity > 0.01 && header.title.w > 0.0 {
+            let scale = header.title_scale;
             unsafe {
-                self.solid_brush.SetColor(&fg_primary);
-                let rect = D2D_RECT_F {
-                    left: text_left,
-                    top: pill.y,
-                    right: text_right,
-                    bottom: pill.y + pill.h,
+                self.solid_brush
+                    .SetColor(&rgba(tone, tone, tone, 0.97 * title_opacity));
+                let transform = Matrix3x2 {
+                    M11: scale,
+                    M22: scale,
+                    M31: header.title.x,
+                    M32: header.title.y,
+                    ..Matrix3x2::identity()
                 };
-                draw_text(dc, &media.title, &self.fmt_compact_title, rect, &self.solid_brush);
+                dc.SetTransform(&transform);
+                draw_text(
+                    dc,
+                    media.title.trim(),
+                    &self.fmt_compact_title,
+                    D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: header.title.w / scale,
+                        bottom: header.title.h / scale,
+                    },
+                    &self.solid_brush,
+                );
+                dc.SetTransform(&identity_matrix());
             }
+        }
+
+        let artist_alpha = smoothstep(0.48, 0.92, t);
+        if artist_alpha > 0.01 && !metadata.is_empty() {
+            let color = if is_dark {
+                rgba(0.76, 0.78, 0.84, 0.90 * artist_alpha)
+            } else {
+                rgba(0.34, 0.36, 0.42, 0.94 * artist_alpha)
+            };
+            unsafe {
+                self.solid_brush.SetColor(&color);
+            }
+            draw_text(
+                dc,
+                metadata,
+                &self.fmt_exp_artist,
+                D2D_RECT_F {
+                    left: header.title.x,
+                    top: header.title.y + header.title.h,
+                    right: header.title.x + header.title.w,
+                    bottom: header.title.y + header.title.h + 16.0,
+                },
+                &self.solid_brush,
+            );
         }
     }
 
@@ -817,7 +1042,6 @@ impl IslandRenderer {
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
         media: &MediaSnapshot,
-        spectrum_levels: [f32; SPECTRUM_BANDS],
         pill: Rect,
         alpha: f32,
         hover: HitTarget,
@@ -910,70 +1134,8 @@ impl IslandRenderer {
             return;
         }
 
-        // --- Active Media Expanded Card (iOS 2.3:1 proportion: 326 x 142) ---
         let [ar, ag, ab] = self.accent_rgb;
 
-        // 1. Album cover
-        let art_rect = Rect {
-            x: pill.x + 16.0,
-            y: pill.y + 15.0,
-            w: 50.0,
-            h: 50.0,
-        };
-        self.draw_album_art(dc, art_rect, alpha, CoverStyle::Expanded, is_dark);
-
-        // 2. Track Title + Artist + Compact Source App Badge
-        let text_x = art_rect.x + art_rect.w + 12.0;
-        let text_right = pill.x + pill.w - 44.0;
-        unsafe {
-            self.solid_brush.SetColor(&fg_primary);
-            draw_text(
-                dc,
-                &media.title,
-                &self.fmt_exp_title,
-                D2D_RECT_F {
-                    left: text_x,
-                    top: pill.y + 14.0,
-                    right: text_right,
-                    bottom: pill.y + 34.0,
-                },
-                &self.solid_brush,
-            );
-            self.solid_brush.SetColor(&fg_secondary);
-            draw_text(
-                dc,
-                &media.artist,
-                &self.fmt_exp_artist,
-                D2D_RECT_F {
-                    left: text_x,
-                    top: pill.y + 34.0,
-                    right: text_right,
-                    bottom: pill.y + 50.0,
-                },
-                &self.solid_brush,
-            );
-
-            let badge_w = ((media.source_app.chars().count() as f32) * 9.5 + 18.0).clamp(48.0, 108.0);
-            let badge_r = Rect {
-                x: text_x,
-                y: pill.y + 51.0,
-                w: badge_w,
-                h: 15.0,
-            };
-            self.solid_brush.SetColor(&rgba(ar, ag, ab, if is_dark { 0.20 * alpha } else { 0.16 * alpha }));
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: badge_r.d2d(),
-                    radiusX: 7.5,
-                    radiusY: 7.5,
-                },
-                &self.solid_brush,
-            );
-            self.solid_brush.SetColor(&fg_primary);
-            draw_text(dc, &media.source_app, &self.fmt_badge, badge_r.d2d(), &self.solid_brush);
-        }
-
-        // 3. Top-Right: Settings Gear Button & Mini Visualizer
         let sb = self.layout.btn_settings;
         unsafe {
             let gear_bg = match (
@@ -1015,20 +1177,6 @@ impl IslandRenderer {
                 0.68 * alpha
             },
         );
-
-        if cfg.show_visualizer {
-            self.draw_visualizer(
-                dc,
-                pill.x + pill.w - 36.0,
-                pill.y + 56.0,
-                22.0,
-                14.0,
-                media.is_playing,
-                spectrum_levels,
-                alpha,
-                is_dark,
-            );
-        }
 
         // 4. Interactive Timeline Progress Bar + Timestamps
         let pb = self.layout.progress_bar;
@@ -1111,7 +1259,12 @@ impl IslandRenderer {
             } else {
                 ("未提供歌曲进度", &self.fmt_timeline_unavailable)
             };
-            self.solid_brush.SetColor(&fg_secondary);
+            let time_color = if is_dark {
+                rgba(0.86, 0.87, 0.90, 0.96 * alpha)
+            } else {
+                rgba(0.27, 0.29, 0.33, 0.99 * alpha)
+            };
+            self.solid_brush.SetColor(&time_color);
             draw_text(
                 dc,
                 &left_s,
@@ -1143,7 +1296,7 @@ impl IslandRenderer {
             dc,
             self.layout.btn_prev,
             IconKind::SkipPrev,
-            29.0,
+            22.0,
             hover == HitTarget::BtnPrev,
             pressed == HitTarget::BtnPrev,
             alpha,
@@ -1157,7 +1310,7 @@ impl IslandRenderer {
             } else {
                 IconKind::Play
             },
-            36.0,
+            28.0,
             hover == HitTarget::BtnPlayPause,
             pressed == HitTarget::BtnPlayPause,
             alpha,
@@ -1167,7 +1320,7 @@ impl IslandRenderer {
             dc,
             self.layout.btn_next,
             IconKind::SkipNext,
-            29.0,
+            22.0,
             hover == HitTarget::BtnNext,
             pressed == HitTarget::BtnNext,
             alpha,
@@ -1196,7 +1349,7 @@ impl IslandRenderer {
         } else {
             1.0
         };
-        let rad = rect.w * 0.5 * scale;
+        let rad = (icon_size + 4.0) * 0.5 * scale;
 
         if hovered || pressed {
             unsafe {
@@ -1232,106 +1385,51 @@ impl IslandRenderer {
         &mut self,
         dc: &ID2D1DeviceContext5,
         rect: Rect,
+        radius: f32,
         alpha: f32,
-        style: CoverStyle,
         is_dark: bool,
     ) {
-        let [ar, ag, ab] = self.accent_rgb;
-        let (radius, dimmed) = match style {
-            CoverStyle::Compact { dimmed } => (5.0, dimmed),
-            CoverStyle::Expanded => (14.0, false),
-        };
         unsafe {
             let rr = D2D1_ROUNDED_RECT {
                 rect: rect.d2d(),
                 radiusX: radius,
                 radiusY: radius,
             };
-
             if let Some(ref bmp) = self.album_art {
                 let art_key = (
-                    (rect.x * 4.0) as i32,
-                    (rect.y * 4.0) as i32,
-                    (rect.w * 4.0) as i32,
-                    (rect.h * 4.0) as i32,
-                    (radius * 4.0) as i32,
+                    (rect.x * 8.0).round() as i32,
+                    (rect.y * 8.0).round() as i32,
+                    (rect.w * 8.0).round() as i32,
+                    (rect.h * 8.0).round() as i32,
+                    (radius * 8.0).round() as i32,
                 );
                 if art_key != self.cached_art_clip_key || self.cached_art_clip_geo.is_none() {
                     self.cached_art_clip_geo = build_rounded_rect_geometry(dc, rect, radius).ok();
                     self.cached_art_clip_key = art_key;
                 }
                 if let Some(ref geo) = self.cached_art_clip_geo {
-                    let mut params = D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: rect.d2d(),
-                        geometricMask: std::mem::ManuallyDrop::new(Some(geo.clone().into())),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: identity_matrix(),
-                        opacity: if dimmed { 0.65 * alpha } else { alpha },
-                        opacityBrush: std::mem::ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    };
+                    let mut params = album_clip(rect, geo, alpha);
+                    let size = bmp.GetSize();
+                    let source = square_crop(size.width, size.height);
                     dc.PushLayer(&params, None);
                     dc.DrawBitmap(
                         bmp,
                         Some(&rect.d2d()),
                         1.0,
                         D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
+                        Some(&source),
                         None,
                     );
                     dc.PopLayer();
                     std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-                }
-                if matches!(style, CoverStyle::Expanded) {
                     return;
                 }
-            } else if matches!(style, CoverStyle::Expanded) {
-                let tone = if is_dark { 1.0 } else { 0.0 };
-                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.07 * alpha));
-                dc.FillRoundedRectangle(&rr, &self.solid_brush);
-                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.12 * alpha));
-                dc.DrawRoundedRectangle(&rr, &self.solid_brush, 0.7, None);
-                return;
-            } else {
-                // Stylish fallback gradient cover with SVG music icon
-                let stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: rgba(ar, ag, ab, 0.88 * alpha),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: rgba(ar * 0.45, ag * 0.38, (ab * 0.95).min(1.0), 0.92 * alpha),
-                    },
-                ];
-                if let Ok(br) = make_linear_brush(
-                    dc,
-                    rect.x,
-                    rect.y,
-                    rect.x + rect.w,
-                    rect.y + rect.h,
-                    &stops,
-                ) {
-                    dc.FillRoundedRectangle(&rr, &br);
-                }
-                self.svg.draw(
-                    dc,
-                    IconKind::Music,
-                    rect.x + rect.w * 0.5,
-                    rect.y + rect.h * 0.5,
-                    rect.w * 0.48,
-                    0xFFFFFF,
-                    0.92 * alpha,
-                );
             }
-
-            // Subtle border around album art
-            self.solid_brush.SetColor(&if is_dark {
-                rgba(1.0, 1.0, 1.0, 0.22 * alpha)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.14 * alpha)
-            });
-            dc.DrawRoundedRectangle(&rr, &self.solid_brush, 0.8, None);
+            let tone = if is_dark { 1.0 } else { 0.0 };
+            self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.07));
+            dc.FillRoundedRectangle(&rr, &self.solid_brush);
+            self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.12));
+            dc.DrawRoundedRectangle(&rr, &self.solid_brush, 0.7, None);
         }
     }
 
@@ -1376,7 +1474,11 @@ impl IslandRenderer {
                     r,
                     g,
                     b,
-                    if is_playing { 0.96 * alpha } else { 0.45 * alpha },
+                    if is_playing {
+                        0.96 * alpha
+                    } else {
+                        0.45 * alpha
+                    },
                 ));
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -1406,7 +1508,10 @@ fn format_mmss(secs: f64) -> String {
 fn current_local_time_strings(use_24h: bool) -> (String, String) {
     let st = unsafe { GetLocalTime() };
     let compact = if use_24h {
-        format!("{}月{}日 {:02}:{:02}", st.wMonth, st.wDay, st.wHour, st.wMinute)
+        format!(
+            "{}月{}日 {:02}:{:02}",
+            st.wMonth, st.wDay, st.wHour, st.wMinute
+        )
     } else {
         let h12 = match st.wHour % 12 {
             0 => 12,
@@ -1468,22 +1573,19 @@ fn build_rounded_rect_geometry(
     }
 }
 
-fn make_linear_brush(
-    dc: &ID2D1DeviceContext5,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    stops: &[D2D1_GRADIENT_STOP],
-) -> windows::core::Result<ID2D1LinearGradientBrush> {
-    unsafe {
-        let rt: &ID2D1RenderTarget = dc;
-        let coll = rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: D2D_POINT_2F { x: x0, y: y0 },
-            endPoint: D2D_POINT_2F { x: x1, y: y1 },
-        };
-        dc.CreateLinearGradientBrush(&props, None, &coll)
+fn album_clip(
+    rect: Rect,
+    geometry: &windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry,
+    opacity: f32,
+) -> D2D1_LAYER_PARAMETERS1 {
+    D2D1_LAYER_PARAMETERS1 {
+        contentBounds: rect.d2d(),
+        geometricMask: std::mem::ManuallyDrop::new(Some(geometry.clone().into())),
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: identity_matrix(),
+        opacity,
+        opacityBrush: std::mem::ManuallyDrop::new(None),
+        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
     }
 }
 
@@ -1497,7 +1599,8 @@ fn make_radial_brush(
 ) -> windows::core::Result<ID2D1RadialGradientBrush> {
     unsafe {
         let rt: &ID2D1RenderTarget = dc;
-        let coll = rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        let coll =
+            rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
         let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
             center: D2D_POINT_2F { x: cx, y: cy },
             gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },

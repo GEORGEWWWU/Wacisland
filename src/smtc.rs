@@ -61,6 +61,21 @@ impl Default for MediaSnapshot {
 }
 
 impl MediaSnapshot {
+    pub fn artist_or_album(&self) -> &str {
+        let artist = self.artist.trim();
+        if artist.is_empty() { self.album.trim() } else { artist }
+    }
+
+    pub fn artist_or_source(&self) -> &str {
+        if !self.artist.trim().is_empty() {
+            &self.artist
+        } else if !self.album.trim().is_empty() {
+            &self.album
+        } else {
+            &self.source_app
+        }
+    }
+
     pub fn has_timeline(&self) -> bool {
         self.has_session && self.duration_secs > 0.0
     }
@@ -435,6 +450,7 @@ fn poll_smtc(
         || guard.can_seek != can_seek
         || guard.title != title
         || guard.artist != artist
+        || guard.album != album
         || guard.art_revision != *art_rev
         || guard.duration_secs != duration_secs
         || (guard.live_position_secs() - position_secs).abs() > 1.3;
@@ -446,15 +462,7 @@ fn poll_smtc(
     } else {
         title
     };
-    guard.artist = if artist.trim().is_empty() {
-        if !album.trim().is_empty() {
-            album.clone()
-        } else {
-            source_app.clone()
-        }
-    } else {
-        artist
-    };
+    guard.artist = artist;
     guard.album = album;
     guard.source_app = source_app;
     guard.app_id = app_id;
