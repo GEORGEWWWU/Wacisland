@@ -81,6 +81,8 @@ pub struct AppConfig {
     pub spring_bounce: u32,
     pub theme_mode: ThemeMode,
     pub hidden: bool,
+    pub hide_in_fullscreen: bool,
+    pub hide_from_capture: bool,
 }
 
 impl Default for AppConfig {
@@ -110,6 +112,8 @@ impl Default for AppConfig {
             spring_bounce: 34,
             theme_mode: ThemeMode::Auto,
             hidden: false,
+            hide_in_fullscreen: false,
+            hide_from_capture: false,
         }
     }
 }

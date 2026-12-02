@@ -1,5 +1,4 @@
 use std::time::Instant;
-use windows::core::HSTRING;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BORDER_MODE_SOFT, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D_POINT_2F,
@@ -446,12 +445,11 @@ impl IslandRenderer {
 
     pub fn sync_album_art(
         &mut self,
-        gpu: &GpuContext,
         dc: &ID2D1DeviceContext5,
         media: &MediaSnapshot,
     ) -> bool {
         let art_key = media
-            .art_bytes
+            .art
             .as_ref()
             .filter(|_| media.has_session)
             .map(|_| (media.track_revision, media.art_revision));
@@ -459,14 +457,14 @@ impl IslandRenderer {
             return false;
         }
         self.album_art_key = art_key;
-        if let Some(bytes) = media.art_bytes.as_ref().filter(|_| art_key.is_some()) {
-            if let Ok((bitmap, accent)) = gpu.decode_album_art(dc, bytes) {
+        self.album_art = None;
+        if let Some(art) = media.art.as_ref().filter(|_| art_key.is_some()) {
+            if let Ok(bitmap) = art.upload(dc) {
                 self.album_art = Some(bitmap);
-                self.target_accent_rgb = accent;
+                self.target_accent_rgb = art.accent;
                 return true;
             }
         }
-        self.album_art = None;
         self.target_accent_rgb = NEUTRAL_ACCENT;
         false
     }
@@ -506,6 +504,18 @@ impl IslandRenderer {
             }
             self.offscreen_content = None;
         }
+    }
+
+    pub fn expire_blur_surface(&mut self) {
+        if self.offscreen_content.is_some() && self.blur_last_used_at.elapsed().as_secs() >= 5 {
+            self.release_transient_blur_surfaces();
+        }
+    }
+
+    pub fn release_hidden_surfaces(&mut self) {
+        self.release_transient_blur_surfaces();
+        self.album_art = None;
+        self.album_art_key = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -750,9 +760,6 @@ impl IslandRenderer {
 
             if drew_blur {
                 self.blur_last_used_at = Instant::now();
-            } else if self.blur_last_used_at.elapsed().as_secs() >= 15 {
-                // Keep transient blur targets warm for 15s to prevent GPU alloc hitch on repeated hover
-                self.release_transient_blur_surfaces();
             }
         }
     }
@@ -919,7 +926,7 @@ impl IslandRenderer {
         self.draw_album_art(
             dc,
             header.art,
-            lerp(5.0, 14.0, t),
+            lerp(6.5, 16.0, t),
             header.cover_opacity(media.is_playing, cover_transition),
             is_dark,
         );
@@ -1311,27 +1318,6 @@ impl IslandRenderer {
         } else {
             1.0
         };
-        let rad = (icon_size + 4.0) * 0.5 * scale;
-
-        if hovered || pressed {
-            unsafe {
-                let bg_a = if pressed { 0.20 } else { 0.12 };
-                let fill_c = if is_dark {
-                    rgba(1.0, 1.0, 1.0, bg_a * alpha)
-                } else {
-                    rgba(0.0, 0.0, 0.0, bg_a * alpha)
-                };
-                self.solid_brush.SetColor(&fill_c);
-                dc.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: cx, y: cy },
-                        radiusX: rad,
-                        radiusY: rad,
-                    },
-                    &self.solid_brush,
-                );
-            }
-        }
         self.svg.draw(
             dc,
             icon,
@@ -1505,11 +1491,23 @@ fn draw_text(
     rect: D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let wide = HSTRING::from(text);
+    let mut inline = [0u16; 128];
+    let long;
+    let wide = if text.len() > inline.len() {
+        long = text.encode_utf16().collect::<Vec<_>>();
+        long.as_slice()
+    } else {
+        let mut len = 0;
+        for unit in text.encode_utf16() {
+            inline[len] = unit;
+            len += 1;
+        }
+        &inline[..len]
+    };
     unsafe {
         let rt: &ID2D1RenderTarget = dc;
         rt.DrawText(
-            wide.as_wide(),
+            wide,
             fmt,
             &rect,
             brush,

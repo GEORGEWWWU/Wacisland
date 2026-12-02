@@ -538,6 +538,7 @@ pub struct WindowSwapChainComposition {
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
     _root_clip: Option<CompositionGeometricClip>,
+    rounded_geometry: Option<CompositionRoundedRectangleGeometry>,
     _backdrop: Option<SpriteVisual>,
     _content: SpriteVisual,
     pub has_host_backdrop: bool,
@@ -582,6 +583,7 @@ impl WindowSwapChainComposition {
 
         // On Windows 10 (no DWMWA_WINDOW_CORNER_PREFERENCE), clip root visual to crisp 8dp rounded corners!
         let mut root_clip = None;
+        let mut rounded_geometry = None;
         if !os.is_win11() {
             if let Ok(geom) = compositor.CreateRoundedRectangleGeometry() {
                 let r = 8.0 * (dpi / 96.0);
@@ -591,6 +593,7 @@ impl WindowSwapChainComposition {
                 if let Ok(clip) = compositor.CreateGeometricClipWithGeometry(&geom) {
                     let _ = root.SetClip(&clip);
                     root_clip = Some(clip);
+                    rounded_geometry = Some(geom);
                 }
             }
         }
@@ -622,10 +625,31 @@ impl WindowSwapChainComposition {
             _target: target,
             _root: root,
             _root_clip: root_clip,
+            rounded_geometry,
             _backdrop: backdrop,
             _content: content,
             has_host_backdrop,
         })
+    }
+
+    pub fn resize(&self, width: f32, height: f32, dpi: f32) {
+        let size = Vector2::new(width, height);
+        let _ = self._root.SetSize(size);
+        let _ = self._content.SetSize(size);
+        if let Some(backdrop) = &self._backdrop {
+            let _ = backdrop.SetSize(size);
+        }
+        if let Some(geometry) = &self.rounded_geometry {
+            let radius = 8.0 * dpi / 96.0;
+            let _ = geometry.SetSize(size);
+            let _ = geometry.SetCornerRadius(Vector2::new(radius, radius));
+        }
+    }
+}
+
+impl Drop for WindowSwapChainComposition {
+    fn drop(&mut self) {
+        let _ = self._target.SetRoot(None);
     }
 }
 

@@ -16,6 +16,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::logger;
+use crate::gfx::album_art::AlbumArt;
 
 pub const WM_APP_SMTC_UPDATED: u32 = 0x8000 + 101;
 
@@ -34,9 +35,9 @@ pub struct MediaSnapshot {
     pub captured_at: Instant,
     /// Monotonically increasing version when track identity changes (triggers blur transition!)
     pub track_revision: u64,
-    /// Monotonically increasing version when thumbnail bytes change (triggers GPU WIC upload!)
+    /// Monotonically increasing version when the thumbnail is decoded.
     pub art_revision: u64,
-    pub art_bytes: Option<Arc<Vec<u8>>>,
+    pub art: Option<Arc<AlbumArt>>,
 }
 
 impl Default for MediaSnapshot {
@@ -55,7 +56,7 @@ impl Default for MediaSnapshot {
             captured_at: Instant::now(),
             track_revision: 0,
             art_revision: 0,
-            art_bytes: None,
+            art: None,
         }
     }
 }
@@ -110,7 +111,7 @@ pub enum MediaCommand {
 }
 
 pub struct SmtcController {
-    state: Arc<Mutex<MediaSnapshot>>,
+    state: Arc<Mutex<Arc<MediaSnapshot>>>,
     cmd_tx: Sender<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
@@ -118,7 +119,7 @@ pub struct SmtcController {
 
 impl SmtcController {
     pub fn start() -> Self {
-        let state = Arc::new(Mutex::new(MediaSnapshot::default()));
+        let state = Arc::new(Mutex::new(Arc::new(MediaSnapshot::default())));
         let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCommand>();
         let stop = Arc::new(AtomicBool::new(false));
         let notify_hwnd = Arc::new(Mutex::new(0isize));
@@ -148,7 +149,7 @@ impl SmtcController {
         }
     }
 
-    pub fn snapshot(&self) -> MediaSnapshot {
+    pub fn snapshot(&self) -> Arc<MediaSnapshot> {
         self.state
             .lock()
             .map(|s| s.clone())
@@ -179,7 +180,7 @@ fn post_notify(notify_hwnd: &Arc<Mutex<isize>>) {
 }
 
 fn smtc_worker_loop(
-    state: Arc<Mutex<MediaSnapshot>>,
+    state: Arc<Mutex<Arc<MediaSnapshot>>>,
     cmd_rx: Receiver<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
@@ -191,7 +192,7 @@ fn smtc_worker_loop(
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut last_track_key = String::new();
     let mut art_retries: u8 = 0;
-    let mut cached_art: Option<Arc<Vec<u8>>> = None;
+    let mut cached_art = None;
     let mut track_rev: u64 = 0;
     let mut art_rev: u64 = 0;
     let mut last_poll = Instant::now() - Duration::from_secs(10);
@@ -263,6 +264,7 @@ fn smtc_worker_loop(
         }
     }
 
+    drop(manager);
     unsafe {
         CoUninitialize();
     }
@@ -334,10 +336,10 @@ fn execute_command(session: &GlobalSystemMediaTransportControlsSession, cmd: Med
 
 fn poll_smtc(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
-    state: &Arc<Mutex<MediaSnapshot>>,
+    state: &Arc<Mutex<Arc<MediaSnapshot>>>,
     last_track_key: &mut String,
     art_retries: &mut u8,
-    cached_art: &mut Option<Arc<Vec<u8>>>,
+    cached_art: &mut Option<Arc<AlbumArt>>,
     track_rev: &mut u64,
     art_rev: &mut u64,
 ) -> bool {
@@ -347,7 +349,7 @@ fn poll_smtc(
             Err(_) => return false,
         };
         if guard.has_session {
-            *guard = MediaSnapshot::default();
+            *guard = Arc::new(MediaSnapshot::default());
             last_track_key.clear();
             *cached_art = None;
             *art_retries = 0;
@@ -396,7 +398,7 @@ fn poll_smtc(
             Err(_) => return false,
         };
         if guard.has_session {
-            *guard = MediaSnapshot::default();
+            *guard = Arc::new(MediaSnapshot::default());
             last_track_key.clear();
             *cached_art = None;
             *art_retries = 0;
@@ -421,20 +423,15 @@ fn poll_smtc(
     }
 
     // Fetch album art if track changed or we are retrying delayed cover load (common in NetEase Cloud Music)
-    if track_changed || (*art_retries > 0 && cached_art.is_none()) {
-        if let Some(tref) = thumb_ref {
-            if let Some(bytes) = read_thumbnail_bytes(&tref) {
-                if !bytes.is_empty() {
-                    *cached_art = Some(Arc::new(bytes));
-                    *art_rev += 1;
-                    *art_retries = 0;
-                } else if *art_retries > 0 {
-                    *art_retries -= 1;
-                }
-            } else if *art_retries > 0 {
-                *art_retries -= 1;
-            }
-        } else if *art_retries > 0 {
+    if *art_retries > 0 && cached_art.is_none() {
+        let decoded = thumb_ref
+            .and_then(|thumbnail| read_thumbnail_bytes(&thumbnail))
+            .and_then(|bytes| AlbumArt::decode(&bytes).ok());
+        if let Some(art) = decoded {
+            *cached_art = Some(Arc::new(art));
+            *art_rev += 1;
+            *art_retries = 0;
+        } else {
             *art_retries -= 1;
         }
     }
@@ -455,6 +452,7 @@ fn poll_smtc(
         || guard.duration_secs != duration_secs
         || (guard.live_position_secs() - position_secs).abs() > 1.3;
 
+    let guard = Arc::make_mut(&mut *guard);
     guard.has_session = true;
     guard.is_playing = is_playing;
     guard.title = if title.trim().is_empty() {
@@ -472,7 +470,7 @@ fn poll_smtc(
     guard.captured_at = Instant::now();
     guard.track_revision = *track_rev;
     guard.art_revision = *art_rev;
-    guard.art_bytes = cached_art.clone();
+    guard.art = cached_art.clone();
 
     changed
 }

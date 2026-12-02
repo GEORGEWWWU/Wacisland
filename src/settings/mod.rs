@@ -1,7 +1,7 @@
 pub mod components;
 
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext5, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -17,16 +17,17 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGISwapChain1, DXGI_PRESENT};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+use windows::Win32::Graphics::Dxgi::{IDXGISwapChain1, DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetSystemMetrics, IsIconic, LoadCursorW, LoadIconW,
+    CreateWindowExW, DestroyWindow, GetSystemMetrics, GetWindowRect, IsIconic, LoadCursorW, LoadIconW,
     RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, HCURSOR, IDC_ARROW,
     IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WNDCLASSEXW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_VISIBLE,
+    SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::config::{
@@ -54,6 +55,7 @@ pub const SETTINGS_TELEMETRY_TIMER_ID: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
+    General = 4,
     Appearance = 0,
     Media = 1,
     Layout = 2,
@@ -169,6 +171,9 @@ impl DropdownKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetField {
+    StartAtSignIn,
+    HideInFullscreen,
+    HideFromCapture,
     PerformanceMode,
     BlurStrength,
     GlassOpacity,
@@ -196,6 +201,9 @@ impl ResetField {
     fn is_modified(self, cfg: &AppConfig) -> bool {
         let def = AppConfig::default();
         match self {
+            Self::StartAtSignIn => crate::desktop::starts_at_sign_in(),
+            Self::HideInFullscreen => cfg.hide_in_fullscreen,
+            Self::HideFromCapture => cfg.hide_from_capture,
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
             Self::BlurStrength => (cfg.blur_strength - def.blur_strength).abs() > 0.1,
             Self::GlassOpacity => (cfg.glass_opacity - def.glass_opacity).abs() > 0.005,
@@ -226,6 +234,8 @@ impl ResetField {
         }
         let def = AppConfig::default();
         match self {
+            Self::StartAtSignIn | Self::HideFromCapture => return false,
+            Self::HideInFullscreen => cfg.hide_in_fullscreen = false,
             Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
             Self::BlurStrength => cfg.blur_strength = def.blur_strength,
             Self::GlassOpacity => cfg.glass_opacity = def.glass_opacity,
@@ -259,6 +269,9 @@ pub enum ControlId {
     BtnClose,
     Nav(SettingsTab),
     MaterialCard(GlassMaterial),
+    ToggleStartAtSignIn,
+    ToggleHideInFullscreen,
+    ToggleHideFromCapture,
     TogglePerformanceMode,
     SliderBlur,
     SliderOpacity,
@@ -311,7 +324,8 @@ pub struct SettingsWindow {
     cursor_hand: HCURSOR,
     swap_chain: IDXGISwapChain1,
     dc: ID2D1DeviceContext5,
-    target_bitmap: ID2D1Bitmap1,
+    target_bitmap: Option<ID2D1Bitmap1>,
+    general_error: Option<&'static str>,
     _comp: WindowSwapChainComposition,
     svg: SvgIconCache,
 
@@ -496,7 +510,8 @@ impl SettingsWindow {
                 cursor_hand,
                 swap_chain,
                 dc,
-                target_bitmap,
+                target_bitmap: Some(target_bitmap),
+                general_error: None,
                 _comp: comp,
                 svg: SvgIconCache::new(),
                 fmt_brand,
@@ -516,6 +531,38 @@ impl SettingsWindow {
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
             })
+        }
+    }
+
+    pub fn resize_for_dpi(&mut self, gpu: &GpuContext, dpi: u32, suggested: Option<RECT>) {
+        let dpi = dpi as f32;
+        if dpi <= 0.0 || (self.dpi == dpi && self.target_bitmap.is_some()) {
+            return;
+        }
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                return;
+            }
+            let w = (SETTINGS_W_DIP * dpi / 96.0).round() as i32;
+            let h = (SETTINGS_H_DIP * dpi / 96.0).round() as i32;
+            let mut rect = suggested.unwrap_or_default();
+            if suggested.is_none() && GetWindowRect(self.hwnd, &mut rect).is_err() {
+                return;
+            }
+
+            self.dc.SetTarget(None);
+            self.target_bitmap = None;
+            let resized = self.swap_chain.ResizeBuffers(
+                0, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0),
+            ).is_ok();
+            if resized {
+                self.dpi = dpi;
+                self.dc.SetDpi(dpi, dpi);
+                self._comp.resize(w as f32, h as f32, dpi);
+                let _ = SetWindowPos(self.hwnd, None, rect.left, rect.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+                self.hovered = None;
+            }
+            self.target_bitmap = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, self.dpi).ok();
         }
     }
 
@@ -619,7 +666,9 @@ impl SettingsWindow {
         (SettingsAction::None, false)
     }
 
-    pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32, cfg: &mut AppConfig) -> SettingsAction {
+    pub fn on_lbutton_down(
+        &mut self, x_px: i32, y_px: i32, cfg: &mut AppConfig, island: HWND,
+    ) -> SettingsAction {
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
@@ -681,6 +730,43 @@ impl SettingsWindow {
                     return SettingsAction::ConfigChanged;
                 }
                 SettingsAction::None
+            }
+            ControlId::ToggleStartAtSignIn | ControlId::ResetParam(ResetField::StartAtSignIn) => {
+                if hit == ControlId::ResetParam(ResetField::StartAtSignIn)
+                    && !crate::desktop::starts_at_sign_in()
+                {
+                    return SettingsAction::None;
+                }
+                let enabled = hit == ControlId::ToggleStartAtSignIn
+                    && !crate::desktop::starts_at_sign_in();
+                if let Err(err) = crate::desktop::set_start_at_sign_in(enabled) {
+                    logger::warn("SETTINGS", &format!("Could not update sign-in startup: {err}"));
+                    self.general_error = Some("无法更新开机自启，请检查启动项权限和程序路径长度。");
+                } else {
+                    self.general_error = None;
+                }
+                SettingsAction::None
+            }
+            ControlId::ToggleHideInFullscreen => {
+                cfg.hide_in_fullscreen = !cfg.hide_in_fullscreen;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleHideFromCapture | ControlId::ResetParam(ResetField::HideFromCapture) => {
+                let enabled = hit == ControlId::ToggleHideFromCapture && !cfg.hide_from_capture;
+                if let Err(err) = crate::desktop::exclude_from_capture(island, enabled) {
+                    logger::warn("SETTINGS", &format!("Could not update capture exclusion: {err}"));
+                    self.general_error = Some(if crate::desktop::supports_capture_exclusion() {
+                        "无法更新截图隐藏，Windows 未能更改此窗口的捕获设置。"
+                    } else {
+                        "截图隐藏需要 Windows 10 2004 或更高版本。"
+                    });
+                    return SettingsAction::None;
+                }
+                self.general_error = None;
+                cfg.hide_from_capture = enabled;
+                cfg.save();
+                SettingsAction::ConfigChanged
             }
             ControlId::TogglePerformanceMode => {
                 cfg.performance_mode = !cfg.performance_mode;
@@ -791,6 +877,23 @@ impl SettingsWindow {
                     return SettingsAction::None;
                 }
                 self.reset_confirm_pending = false;
+                if crate::desktop::starts_at_sign_in() {
+                    if let Err(err) = crate::desktop::set_start_at_sign_in(false) {
+                        logger::warn("SETTINGS", &format!("Could not reset sign-in startup: {err}"));
+                        self.general_error = Some("无法恢复开机自启设置，请检查 Windows 启动项权限。");
+                        self.active_tab = SettingsTab::General;
+                        return SettingsAction::None;
+                    }
+                }
+                if cfg.hide_from_capture {
+                    if let Err(err) = crate::desktop::exclude_from_capture(island, false) {
+                        logger::warn("SETTINGS", &format!("Could not reset capture exclusion: {err}"));
+                        self.general_error = Some("无法恢复截图隐藏，Windows 未能更改此窗口的捕获设置。");
+                        self.active_tab = SettingsTab::General;
+                        return SettingsAction::None;
+                    }
+                }
+                self.general_error = None;
                 *cfg = AppConfig::default();
                 cfg.save();
                 logger::info("SETTINGS", "Reset all settings to defaults (double-confirmed)");
@@ -815,6 +918,11 @@ impl SettingsWindow {
         media: &MediaSnapshot,
         current_fps: f32,
     ) {
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return;
+        }
+        self.resize_for_dpi(gpu, unsafe { GetDpiForWindow(self.hwnd) }, None);
+        let Some(target_bitmap) = &self.target_bitmap else { return };
         let is_dark = cfg.is_dark_effective();
         if is_dark != self.last_dark_applied {
             apply_window_glass_frame(self.hwnd, is_dark, self._comp.has_host_backdrop);
@@ -827,7 +935,7 @@ impl SettingsWindow {
         let (ws_mb, priv_mb) = get_process_memory_mb();
 
         unsafe {
-            self.dc.SetTarget(&self.target_bitmap);
+            self.dc.SetTarget(target_bitmap);
             self.dc.BeginDraw();
             self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -929,6 +1037,7 @@ impl SettingsWindow {
 
             // Nav items (tight 32dp rows, 5dp radius)
             let nav_items = [
+                (SettingsTab::General, IconKind::Settings, "通用设置"),
                 (SettingsTab::Appearance, IconKind::Sparkles, "外观与材质"),
                 (SettingsTab::Media, IconKind::Music, "媒体与待机"),
                 (SettingsTab::Layout, IconKind::Sliders, "布局与交互"),
@@ -1096,6 +1205,7 @@ impl SettingsWindow {
             let content_w = SETTINGS_W_DIP - content_x - 18.0;
 
             match self.active_tab {
+                SettingsTab::General => self.render_general_tab(content_x, content_w, cfg, &theme),
                 SettingsTab::Appearance => {
                     self.render_appearance_tab(content_x, content_w, cfg, &theme);
                 }
@@ -1165,6 +1275,55 @@ impl SettingsWindow {
             let _ = self.dc.EndDraw(None, None);
             // Non-blocking Present(0, 0): DWM composites on VSync without stalling UI input
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+        }
+    }
+
+    fn render_general_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
+        draw_text_s(
+            &self.dc, "通用设置", &self.fmt_page_title,
+            Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
+        );
+        let card = Rect { x: cx, y: 56.0, w: cw, h: 156.0 };
+        draw_card(&self.dc, card, theme);
+        let rows = [
+            (
+                IconKind::Brand, "开机自启", "登录 Windows 后自动启动 Wacisland",
+                ControlId::ToggleStartAtSignIn, ResetField::StartAtSignIn,
+                crate::desktop::starts_at_sign_in(),
+            ),
+            (
+                IconKind::Layers, "全屏时隐藏", "全屏游戏、视频或独占全屏期间隐藏灵动岛，退出全屏后恢复",
+                ControlId::ToggleHideInFullscreen, ResetField::HideInFullscreen, cfg.hide_in_fullscreen,
+            ),
+            (
+                IconKind::Eye, "截图时隐藏",
+                if crate::desktop::supports_capture_exclusion() {
+                    "从 Windows 屏幕捕获画面中排除灵动岛，桌面上仍可操作"
+                } else {
+                    "需要 Windows 10 2004 或更高版本"
+                },
+                ControlId::ToggleHideFromCapture, ResetField::HideFromCapture, cfg.hide_from_capture,
+            ),
+        ];
+        for (i, (icon, title, description, control, reset, enabled)) in rows.into_iter().enumerate() {
+            let row = Rect { y: card.y + 52.0 * i as f32, h: 52.0, ..card };
+            if i > 0 {
+                self.draw_divider(card.x + 12.0, row.y, card.w - 24.0, theme);
+            }
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, row, icon, title, description,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let toggle = Rect { x: row.x + row.w - 78.0, y: row.y + 16.0, w: 38.0, h: 20.0 };
+            self.zones.push(HitZone { id: control, rect: toggle });
+            draw_toggle(&self.dc, toggle, enabled, self.hovered == Some(control), theme);
+            self.push_reset_btn(row, reset, cfg, theme);
+        }
+        if let Some(error) = self.general_error {
+            draw_text_s(
+                &self.dc, error, &self.fmt_row_title,
+                Rect { x: cx, y: 224.0, w: cw, h: 22.0 }, theme.text_primary,
+            );
         }
     }
 

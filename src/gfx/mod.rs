@@ -1,8 +1,10 @@
+pub mod album_art;
 pub mod backdrop;
 pub mod svg;
 
 use std::mem::size_of;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use windows::core::{s, Interface, Result, HSTRING};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -33,23 +35,16 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
-};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::Shell::SHCreateMemStream;
 
-/// Shared hardware-accelerated GPU engine (D3D11 + DXGI + Direct2D 1.3 + DirectWrite + WIC).
+/// Shared hardware-accelerated GPU engine (D3D11 + DXGI + Direct2D 1.3 + DirectWrite).
 pub struct GpuContext {
     pub d3d_device: ID3D11Device,
     pub dxgi_factory: IDXGIFactory2,
     _d2d_factory: ID2D1Factory6,
     pub d2d_device: ID2D1Device5,
     pub dwrite_factory: IDWriteFactory,
-    pub wic_factory: IWICImagingFactory,
     pub gpu_name: String,
     pub is_hardware: bool,
 }
@@ -105,8 +100,6 @@ impl GpuContext {
             let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
 
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let wic_factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
 
             Ok(Self {
                 d3d_device,
@@ -114,7 +107,6 @@ impl GpuContext {
                 _d2d_factory: d2d_factory,
                 d2d_device,
                 dwrite_factory,
-                wic_factory,
                 gpu_name,
                 is_hardware,
             })
@@ -264,63 +256,6 @@ impl GpuContext {
         }
     }
 
-    /// Decodes encoded image bytes (PNG/JPEG/BMP from SMTC thumbnail) directly via WIC into a GPU bitmap
-    /// AND extracts a vibrant accent color `[r, g, b]` in 0..=1 range.
-    pub fn decode_album_art(
-        &self,
-        dc: &ID2D1DeviceContext5,
-        bytes: &[u8],
-    ) -> Result<(ID2D1Bitmap1, [f32; 3])> {
-        unsafe {
-            let stream = SHCreateMemStream(Some(bytes))
-                .ok_or_else(|| windows::core::Error::from_win32())?;
-            let decoder = self.wic_factory.CreateDecoderFromStream(
-                &stream,
-                std::ptr::null(),
-                WICDecodeMetadataCacheOnDemand,
-            )?;
-            let frame = decoder.GetFrame(0)?;
-            let converter = self.wic_factory.CreateFormatConverter()?;
-            converter.Initialize(
-                &frame,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )?;
-
-            let mut w = 0u32;
-            let mut h = 0u32;
-            converter.GetSize(&mut w, &mut h)?;
-
-            // Copy pixels once to extract dominant vibrant accent color + upload to GPU
-            let stride = w * 4;
-            let mut pixels = vec![0u8; (stride * h) as usize];
-            converter.CopyPixels(std::ptr::null(), stride, &mut pixels)?;
-            let accent = extract_vibrant_accent(&pixels, w, h);
-
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            };
-            let bitmap = dc.CreateBitmap(
-                windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
-                    width: w.max(1),
-                    height: h.max(1),
-                },
-                Some(pixels.as_ptr() as *const _),
-                stride,
-                &props,
-            )?;
-            Ok((bitmap, accent))
-        }
-    }
 }
 
 #[inline]
@@ -488,11 +423,19 @@ pub fn windows_version() -> WindowsVersion {
     })
 }
 
-/// Queries Windows HKCU `AppsUseLightTheme` to detect live system Dark/Light mode (Win10 & Win11).
+static SYSTEM_THEME: AtomicU8 = AtomicU8::new(0);
+
 pub fn system_uses_dark_theme() -> bool {
+    match SYSTEM_THEME.load(Ordering::Relaxed) {
+        0 => refresh_system_theme(),
+        value => value == 2,
+    }
+}
+
+pub fn refresh_system_theme() -> bool {
     use windows::core::w;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    unsafe {
+    let dark = unsafe {
         let mut val: u32 = 0;
         let mut cb: u32 = size_of::<u32>() as u32;
         let err = RegGetValueW(
@@ -504,11 +447,10 @@ pub fn system_uses_dark_theme() -> bool {
             Some(&mut val as *mut _ as *mut _),
             Some(&mut cb),
         );
-        if err.is_ok() {
-            return val == 0;
-        }
-    }
-    true
+        !err.is_ok() || val == 0
+    };
+    SYSTEM_THEME.store(if dark { 2 } else { 1 }, Ordering::Relaxed);
+    dark
 }
 
 /// Returns (working_set_mb, private_mb) for live performance telemetry in Settings.

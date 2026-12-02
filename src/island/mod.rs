@@ -1,7 +1,7 @@
 mod region;
 pub mod renderer;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext5};
@@ -74,6 +74,8 @@ pub struct IslandWindow {
     // Interaction state
     pub expanded: bool,
     pub is_visible: bool,
+    fullscreen_blocked: bool,
+    fullscreen_last_checked: Option<Instant>,
     hover_target: HitTarget,
     pressed_target: HitTarget,
     pointer_inside_pill: bool,
@@ -87,10 +89,9 @@ pub struct IslandWindow {
 
     // Frame timing & live FPS telemetry
     last_frame_at: Instant,
-    last_trim_at: Instant,
+    trim_after: Option<Instant>,
     perf_timer_active: bool,
     dirty: bool,
-    startup_trimmed: bool,
     created_at: Instant,
     fps_window_start: Instant,
     fps_frames: u32,
@@ -173,8 +174,10 @@ impl IslandWindow {
             let region = PillRegion::new(initial, init_r * scale, edge_padding);
             let last_region = apply_window_region(hwnd, region).then_some(region);
 
-            if !cfg.hidden {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if cfg.hide_from_capture {
+                if let Err(err) = crate::desktop::exclude_from_capture(hwnd, true) {
+                    logger::warn("CAPTURE", &format!("Could not apply capture exclusion: {err}"));
+                }
             }
 
             // Ultra-light cursor hit-test timer (20ms -> ~0% CPU, hover/leave/outside-click handling)
@@ -213,7 +216,9 @@ impl IslandWindow {
                 last_track_revision: None,
                 motion_enabled: system_animation_enabled(),
                 expanded: false,
-                is_visible: !cfg.hidden,
+                is_visible: false,
+                fullscreen_blocked: false,
+                fullscreen_last_checked: None,
                 hover_target: HitTarget::None,
                 pressed_target: HitTarget::None,
                 pointer_inside_pill: false,
@@ -225,10 +230,9 @@ impl IslandWindow {
                 seek_preview: None,
                 last_region,
                 last_frame_at: now,
-                last_trim_at: now,
+                trim_after: None,
                 perf_timer_active: false,
                 dirty: true,
-                startup_trimmed: false,
                 created_at: now,
                 fps_window_start: now,
                 fps_frames: 0,
@@ -258,10 +262,46 @@ impl IslandWindow {
         }
     }
 
-    pub fn apply_config_visibility(&mut self, cfg: &AppConfig, has_media: bool) {
-        let should_show = !cfg.hidden && (has_media || cfg.show_when_idle);
+    pub fn refresh_fullscreen(&mut self, cfg: &AppConfig) {
+        let now = Instant::now();
+        let blocked = if !cfg.hide_in_fullscreen {
+            self.fullscreen_last_checked = None;
+            false
+        } else if self.fullscreen_last_checked.is_none_or(|last| now - last >= Duration::from_millis(200)) {
+            self.fullscreen_last_checked = Some(now);
+            crate::desktop::fullscreen_on_island_monitor(self.hwnd)
+        } else {
+            return;
+        };
+        if blocked != self.fullscreen_blocked {
+            self.fullscreen_blocked = blocked;
+            self.dirty = true;
+        }
+    }
+
+    pub fn wants_audio(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
+        self.is_visible && media.has_session && media.is_playing && cfg.show_visualizer
+    }
+
+    fn apply_config_visibility(&mut self, cfg: &AppConfig, has_media: bool) {
+        let should_show = !cfg.hidden && !self.fullscreen_blocked && (has_media || cfg.show_when_idle);
         if should_show != self.is_visible {
             self.is_visible = should_show;
+            self.dirty = true;
+            if !should_show {
+                if self.dragging_seek {
+                    unsafe { let _ = ReleaseCapture(); }
+                }
+                self.dragging_seek = false;
+                self.seek_preview = None;
+                self.hover_target = HitTarget::None;
+                self.pressed_target = HitTarget::None;
+                self.pointer_inside_pill = false;
+                self.set_expanded(false);
+                self.hover_enter_at = None;
+                self.hover_leave_at = None;
+                self.renderer.release_hidden_surfaces();
+            }
             unsafe {
                 let _ = ShowWindow(
                     self.hwnd,
@@ -287,7 +327,6 @@ impl IslandWindow {
         self.height_spring.set_tuning(k, bounce);
         self.radius_spring.set_tuning(k, bounce);
         self.morph_spring.set_tuning(k * 1.05, 0.0);
-        self.dirty = true;
     }
 
     pub fn recenter_on_primary(&self) {
@@ -360,6 +399,14 @@ impl IslandWindow {
         self.dirty || springs_moving || ambient_playing || self.dragging_seek
     }
 
+    pub fn should_render_on_cursor_timer(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
+        if cfg.performance_mode {
+            !self.perf_timer_active
+        } else {
+            !self.needs_continuous_render(cfg, media)
+        }
+    }
+
     fn is_morph_active(&self) -> bool {
         self.width_spring.is_active(0.05)
             || self.height_spring.is_active(0.05)
@@ -371,8 +418,13 @@ impl IslandWindow {
 
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
     pub fn apply_scale(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
-        let sys = unsafe { (GetDpiForWindow(self.hwnd) as f32).max(96.0) };
-        self.system_dpi = sys;
+        self.apply_system_dpi(gpu, cfg, unsafe { GetDpiForWindow(self.hwnd) });
+    }
+
+    pub fn apply_system_dpi(&mut self, gpu: &GpuContext, cfg: &AppConfig, dpi: u32) {
+        if dpi > 0 {
+            self.system_dpi = dpi as f32;
+        }
         let target_dpi = effective_dpi(self.system_dpi, cfg);
         if (target_dpi - self.dpi).abs() >= 0.5 {
             self.resize_surface(gpu, target_dpi, self.canvas_w_dip);
@@ -460,7 +512,7 @@ impl IslandWindow {
         let min_now = current_minute_stamp();
         if min_now != self.last_idle_minute {
             self.last_idle_minute = min_now;
-            if cfg.idle_content == IdleContent::Time {
+            if cfg.idle_content == IdleContent::Time || self.expanded {
                 self.dirty = true;
             }
         }
@@ -687,39 +739,18 @@ impl IslandWindow {
         media: &MediaSnapshot,
         spectrum_levels: [f32; SPECTRUM_BANDS],
     ) {
+        self.refresh_fullscreen(cfg);
         self.apply_scale(gpu, cfg);
         if self.needs_gpu_recovery {
             return;
         }
         self.apply_config_visibility(cfg, media.has_session);
+        self.renderer.expire_blur_surface();
         if !self.is_visible {
             self.set_perf_timer(false);
             self.current_fps = 0.0;
+            self.trim_if_idle(gpu);
             return;
-        }
-
-        // One-time startup trim after GPU driver finishes initial shader compilation
-        if !self.startup_trimmed && self.created_at.elapsed().as_secs() >= 2 {
-            self.startup_trimmed = true;
-            self.last_trim_at = Instant::now();
-            gpu.trim_gpu_memory();
-            unsafe {
-                let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
-                    windows::Win32::System::Threading::GetCurrentProcess(),
-                );
-            }
-            let (ws, priv_mb) = crate::gfx::get_process_memory_mb();
-            logger::info(
-                "MEM",
-                &format!(
-                    "Startup GPU trim complete: WS={:.2} MB, PrivateCommit={:.2} MB",
-                    ws, priv_mb
-                ),
-            );
-        } else if self.startup_trimmed && self.last_trim_at.elapsed().as_secs() >= 300 {
-            // Periodic gentle D2D/DXGI scratch trim every 5 minutes for rock-solid 24/7 stability
-            self.last_trim_at = Instant::now();
-            gpu.trim_gpu_memory();
         }
 
         let now = Instant::now();
@@ -739,7 +770,7 @@ impl IslandWindow {
         self.last_track_revision = revision;
         self.dirty |= previous_pulse != self.track_blur_pulse;
 
-        let art_changed = self.renderer.sync_album_art(gpu, &self.dc, media);
+        let art_changed = self.renderer.sync_album_art(&self.dc, media);
         let previous_transition = self.cover_transition;
         self.cover_transition = if !allow_blur || !media.has_session {
             0.0
@@ -813,6 +844,7 @@ impl IslandWindow {
         if !self.dirty && !fast_animating && !ambient_playing {
             self.set_perf_timer(false);
             self.current_fps = 0.0;
+            self.trim_if_idle(gpu);
             return;
         }
         self.dirty = false;
@@ -902,6 +934,7 @@ impl IslandWindow {
         // DWM composites the surface on hardware VSync, and main() paces continuous animation
         // with DwmFlush(). This guarantees wndproc / mouse / settings NEVER stall on Present!
         let present_hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        self.trim_after = Some(now + Duration::from_secs(8));
 
         if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
             logger::error(
@@ -943,6 +976,13 @@ impl IslandWindow {
 
         // Performance Mode uses gentle 33ms timer; Standard Mode uses uncapped VSync loop in main()!
         self.set_perf_timer(cfg.performance_mode && (fast_animating || ambient_playing));
+    }
+
+    fn trim_if_idle(&mut self, gpu: &GpuContext) {
+        if self.trim_after.is_some_and(|deadline| Instant::now() >= deadline) {
+            self.trim_after = None;
+            gpu.trim_gpu_memory();
+        }
     }
 }
 

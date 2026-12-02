@@ -2,6 +2,7 @@
 
 mod audio;
 mod config;
+mod desktop;
 mod gfx;
 mod island;
 mod logger;
@@ -15,13 +16,12 @@ use std::cell::RefCell;
 use windows::core::w;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT,
-    WPARAM,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject,
+    CreateMutexW, OpenProcess, TerminateProcess, WaitForSingleObject,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::HiDpi::{
@@ -70,6 +70,7 @@ thread_local! {
 
 fn main() {
     logger::init();
+    let started_at_sign_in = std::env::args_os().any(|arg| arg == "--autostart");
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -85,6 +86,10 @@ fn main() {
         let already_running =
             m.is_err() || last_err == ERROR_ALREADY_EXISTS || last_err == ERROR_ACCESS_DENIED;
         if already_running {
+            if started_at_sign_in {
+                CoUninitialize();
+                return;
+            }
             logger::info(
                 "BOOT",
                 &format!(
@@ -200,11 +205,7 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
     };
 
     let snap = state.smtc.snapshot();
-    sync_audio_capture(&state.audio, &state.cfg, &snap);
-    let levels = state.audio.levels();
-    state
-        .island
-        .tick_and_render(&state.gpu, &state.cfg, &snap, levels);
+    render_island(&mut state.island, &state.gpu, &state.cfg, &snap, &state.audio);
 
     if open_settings_on_start {
         open_or_focus_settings(&mut state);
@@ -265,10 +266,7 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
                     if let Ok(mut opt) = cell.try_borrow_mut() {
                         if let Some(app) = opt.as_mut() {
                             let snap = app.smtc.snapshot();
-                            sync_audio_capture(&app.audio, &app.cfg, &snap);
-                            let levels = app.audio.levels();
-                            app.island
-                                .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                            render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                         }
                     }
                 });
@@ -301,9 +299,12 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
     Ok(())
 }
 
-fn sync_audio_capture(audio: &AudioSpectrum, cfg: &AppConfig, snap: &crate::smtc::MediaSnapshot) {
-    let want_audio = snap.has_session && snap.is_playing && cfg.show_visualizer && !cfg.hidden;
-    audio.set_active(want_audio);
+fn render_island(
+    island: &mut IslandWindow, gpu: &GpuContext, cfg: &AppConfig,
+    snap: &crate::smtc::MediaSnapshot, audio: &AudioSpectrum,
+) {
+    island.tick_and_render(gpu, cfg, snap, audio.levels());
+    audio.set_active(island.wants_audio(cfg, snap));
 }
 
 fn recover_gpu_pipeline(app: &mut AppState) {
@@ -319,8 +320,7 @@ fn recover_gpu_pipeline(app: &mut AppState) {
                     app.gpu = new_gpu;
                     app.island = new_island;
                     let snap = app.smtc.snapshot();
-                    let levels = app.audio.levels();
-                    app.island.tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                    render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     logger::info("GFX", "GPU / SwapChain recovery succeeded");
                 }
                 Err(err) => {
@@ -355,9 +355,6 @@ fn open_or_focus_settings(app: &mut AppState) {
 fn close_settings(app: &mut AppState) {
     if app.settings.take().is_some() {
         app.gpu.trim_gpu_memory();
-        unsafe {
-            let _ = EmptyWorkingSet(GetCurrentProcess());
-        }
         let (ws, priv_mb) = crate::gfx::get_process_memory_mb();
         logger::info(
             "SETTINGS",
@@ -428,9 +425,7 @@ unsafe extern "system" fn island_wndproc(
             app.island.raise_topmost();
             app.island.mark_dirty();
             let snap = app.smtc.snapshot();
-            sync_audio_capture(&app.audio, &app.cfg, &snap);
-            let levels = app.audio.levels();
-            app.island.tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+            render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
             open_or_focus_settings(app);
             handled = true;
             return;
@@ -439,32 +434,23 @@ unsafe extern "system" fn island_wndproc(
         match msg {
             WM_TIMER => {
                 if wparam.0 == TIMER_CURSOR_POLL_ID {
+                    app.island.refresh_fullscreen(&app.cfg);
                     app.island.poll_cursor(&app.cfg);
-                    // If dirty while in Performance Mode or idle, render immediately
-                    if app.cfg.performance_mode || !app.island.needs_continuous_render(&app.cfg, &app.smtc.snapshot()) {
-                        let snap = app.smtc.snapshot();
-                        sync_audio_capture(&app.audio, &app.cfg, &snap);
-                        let levels = app.audio.levels();
-                        app.island
-                            .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                    let snap = app.smtc.snapshot();
+                    if app.island.should_render_on_cursor_timer(&app.cfg, &snap) {
+                        render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     }
                     handled = true;
                 } else if wparam.0 == TIMER_PERF_FRAME_ID {
                     let snap = app.smtc.snapshot();
-                    sync_audio_capture(&app.audio, &app.cfg, &snap);
-                    let levels = app.audio.levels();
-                    app.island
-                        .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                    render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     handled = true;
                 }
             }
             WM_APP_SMTC_UPDATED => {
                 let snap = app.smtc.snapshot();
-                sync_audio_capture(&app.audio, &app.cfg, &snap);
-                let levels = app.audio.levels();
                 app.island.mark_dirty();
-                app.island
-                    .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                 if let Some(ref mut sw) = app.settings {
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                 }
@@ -480,11 +466,10 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_SETTINGCHANGE => {
+                crate::gfx::refresh_system_theme();
                 app.island.refresh_system_animation();
                 let snap = app.smtc.snapshot();
-                let levels = app.audio.levels();
-                app.island
-                    .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                 if let Some(ref mut sw) = app.settings {
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                 }
@@ -516,7 +501,7 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_DPICHANGED => {
-                app.island.apply_scale(&app.gpu, &app.cfg);
+                app.island.apply_system_dpi(&app.gpu, &app.cfg, (wparam.0 & 0xFFFF) as u32);
                 app.island.mark_dirty();
                 handled = true;
             }
@@ -572,11 +557,8 @@ unsafe extern "system" fn island_wndproc(
                 if cfg_dirty {
                     app.cfg.save();
                     let snap = app.smtc.snapshot();
-                    sync_audio_capture(&app.audio, &app.cfg, &snap);
-                    let levels = app.audio.levels();
                     app.island.mark_dirty();
-                    app.island
-                        .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                    render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     if let Some(ref mut sw) = app.settings {
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     }
@@ -740,11 +722,8 @@ unsafe extern "system" fn settings_wndproc(
                     let snap = app.smtc.snapshot();
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     if matches!(act, SettingsAction::ConfigChanged) {
-                        sync_audio_capture(&app.audio, &app.cfg, &snap);
-                        let levels = app.audio.levels();
                         app.island.mark_dirty();
-                        app.island
-                            .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                        render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     }
                 }
                 handled = true;
@@ -754,7 +733,9 @@ unsafe extern "system" fn settings_wndproc(
                 handled = true;
             }
             WM_LBUTTONDOWN => {
-                let act = sw.on_lbutton_down(loword_i32(lparam), hiword_i32(lparam), &mut app.cfg);
+                let act = sw.on_lbutton_down(
+                    loword_i32(lparam), hiword_i32(lparam), &mut app.cfg, app.island.hwnd,
+                );
                 match act {
                     SettingsAction::StartDragTitleBar => {
                         start_drag = true;
@@ -769,11 +750,8 @@ unsafe extern "system" fn settings_wndproc(
                     }
                     SettingsAction::ConfigChanged => {
                         let snap = app.smtc.snapshot();
-                        sync_audio_capture(&app.audio, &app.cfg, &snap);
-                        let levels = app.audio.levels();
                         app.island.mark_dirty();
-                        app.island
-                            .tick_and_render(&app.gpu, &app.cfg, &snap, levels);
+                        render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     }
                     SettingsAction::None => {
@@ -795,6 +773,13 @@ unsafe extern "system" fn settings_wndproc(
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     handled = true;
                 }
+            }
+            WM_DPICHANGED => {
+                let suggested = (lparam.0 as *const RECT).as_ref().copied();
+                sw.resize_for_dpi(&app.gpu, (wparam.0 & 0xFFFF) as u32, suggested);
+                let snap = app.smtc.snapshot();
+                sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                handled = true;
             }
             WM_CLOSE => {
                 should_close = true;
