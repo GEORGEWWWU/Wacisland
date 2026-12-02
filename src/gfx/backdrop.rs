@@ -6,11 +6,6 @@ use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
 };
 use windows::System::DispatcherQueueController;
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{
-    CompositionEffectBrush, CompositionEffectSourceParameter, CompositionGeometricClip,
-    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
-};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
 use windows::Win32::Graphics::Direct2D::{
@@ -20,18 +15,24 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
-    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
-    GRAPHICS_EFFECT_PROPERTY_MAPPING, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
 };
 use windows::Win32::System::WinRT::{
-    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE,
-    DQTYPE_THREAD_CURRENT,
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionBorderMode, CompositionEffectBrush, CompositionEffectSourceParameter,
+    CompositionGeometricClip, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
+    SpriteVisual,
 };
 
 use crate::config::GlassMaterial;
@@ -283,8 +284,9 @@ pub struct IslandCompositionSurface {
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
     backdrop_visual: SpriteVisual,
-    backdrop_clip_geom: CompositionRoundedRectangleGeometry,
-    _backdrop_clip: CompositionGeometricClip,
+    pill_clip_geom: CompositionRoundedRectangleGeometry,
+    _pill_clip: CompositionGeometricClip,
+    clips_pill: bool,
     _content_visual: SpriteVisual,
     backdrop_brush: Option<CompositionEffectBrush>,
     compositor: Compositor,
@@ -317,6 +319,13 @@ impl IslandCompositionSurface {
                     &enable as *const _ as *const _,
                     std::mem::size_of::<BOOL>() as u32,
                 );
+                let preference = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&preference as *const _ as *const core::ffi::c_void).cast(),
+                    std::mem::size_of_val(&preference) as u32,
+                );
             } else {
                 // On Windows 10 (1809–22H2), extending DWM frame into client area enables
                 // live desktop backdrop behind WS_EX_NOREDIRECTIONBITMAP Composition HWNDs.
@@ -337,17 +346,10 @@ impl IslandCompositionSurface {
         root.SetSize(Vector2::new(width_px, height_px))?;
         target.SetRoot(&root)?;
 
-        // Layer 0: Live Desktop Backdrop Visual clipped to animated rounded rectangle
+        // Layer 0: Live desktop backdrop under the swap chain.
         let backdrop_visual = compositor.CreateSpriteVisual()?;
         backdrop_visual.SetSize(Vector2::new(width_px, height_px))?;
-
-        let backdrop_clip_geom = compositor.CreateRoundedRectangleGeometry()?;
-        backdrop_clip_geom.SetOffset(Vector2::new(0.0, 0.0))?;
-        backdrop_clip_geom.SetSize(Vector2::new(100.0, 36.0))?;
-        backdrop_clip_geom.SetCornerRadius(Vector2::new(18.0, 18.0))?;
-
-        let backdrop_clip = compositor.CreateGeometricClipWithGeometry(&backdrop_clip_geom)?;
-        backdrop_visual.SetClip(&backdrop_clip)?;
+        backdrop_visual.SetOpacity(0.0)?;
 
         let mut backdrop_brush = None;
         let mut backdrop_available = false;
@@ -381,10 +383,24 @@ impl IslandCompositionSurface {
             }
         }
 
+        let pill_clip_geom = compositor.CreateRoundedRectangleGeometry()?;
+        pill_clip_geom.SetSize(Vector2::new(1.0, 1.0))?;
+        let pill_clip = compositor.CreateGeometricClipWithGeometry(&pill_clip_geom)?;
+        // Composite the background and foreground first, then apply one soft edge.
+        // The SWCA compatibility material is outside the visual tree.
+        let clips_pill = !use_win10_swca_fallback
+            && root.SetBorderMode(CompositionBorderMode::Soft).is_ok()
+            && root.SetClip(&pill_clip).is_ok();
+        if !clips_pill {
+            let _ = backdrop_visual.SetBorderMode(CompositionBorderMode::Soft);
+            backdrop_visual.SetClip(&pill_clip)?;
+        }
+
         // Layer 1: Hardware D3D11/Direct2D SwapChain Visual
         let comp_interop: ICompositorInterop = compositor.cast()?;
         let swap_unknown: windows::core::IUnknown = swap_chain.cast()?;
-        let comp_surface = unsafe { comp_interop.CreateCompositionSurfaceForSwapChain(&swap_unknown)? };
+        let comp_surface =
+            unsafe { comp_interop.CreateCompositionSurfaceForSwapChain(&swap_unknown)? };
         let surface_brush = compositor.CreateSurfaceBrushWithSurface(&comp_surface)?;
 
         let content_visual = compositor.CreateSpriteVisual()?;
@@ -400,8 +416,9 @@ impl IslandCompositionSurface {
             _target: target,
             _root: root,
             backdrop_visual,
-            backdrop_clip_geom,
-            _backdrop_clip: backdrop_clip,
+            pill_clip_geom,
+            _pill_clip: pill_clip,
+            clips_pill,
             _content_visual: content_visual,
             backdrop_brush,
             compositor,
@@ -412,6 +429,14 @@ impl IslandCompositionSurface {
             backdrop_available,
             use_win10_swca_fallback,
         })
+    }
+
+    pub fn clips_pill(&self) -> bool {
+        self.clips_pill
+    }
+
+    pub fn uses_hwnd_acrylic(&self) -> bool {
+        self.use_win10_swca_fallback
     }
 
     /// Resizes the composition visual tree when the island DPI scale changes.
@@ -434,6 +459,26 @@ impl IslandCompositionSurface {
         pill_h_px: f32,
         corner_r_px: f32,
     ) {
+        if self.clips_pill || (self.backdrop_available && !self.use_win10_swca_fallback) {
+            let r = corner_r_px.min(pill_w_px * 0.5).min(pill_h_px * 0.5);
+            let rect = (pill_x_px, pill_y_px, pill_w_px, pill_h_px, r);
+            if self.last_rect != rect
+                && self
+                    .pill_clip_geom
+                    .SetOffset(Vector2::new(pill_x_px, pill_y_px))
+                    .is_ok()
+                && self
+                    .pill_clip_geom
+                    .SetSize(Vector2::new(pill_w_px, pill_h_px))
+                    .is_ok()
+                && self
+                    .pill_clip_geom
+                    .SetCornerRadius(Vector2::new(r, r))
+                    .is_ok()
+            {
+                self.last_rect = rect;
+            }
+        }
         if !self.backdrop_available {
             return;
         }
@@ -472,26 +517,9 @@ impl IslandCompositionSurface {
             self.last_visible = Some(true);
         }
 
-        let r = corner_r_px.min(pill_w_px * 0.5).min(pill_h_px * 0.5);
-        let (lx, ly, lw, lh, lr) = self.last_rect;
-        if (pill_x_px - lx).abs() > 0.15
-            || (pill_y_px - ly).abs() > 0.15
-            || (pill_w_px - lw).abs() > 0.15
-            || (pill_h_px - lh).abs() > 0.15
-            || (r - lr).abs() > 0.15
-        {
-            let _ = self
-                .backdrop_clip_geom
-                .SetOffset(Vector2::new(pill_x_px, pill_y_px));
-            let _ = self
-                .backdrop_clip_geom
-                .SetSize(Vector2::new(pill_w_px.max(1.0), pill_h_px.max(1.0)));
-            let _ = self.backdrop_clip_geom.SetCornerRadius(Vector2::new(r, r));
-            self.last_rect = (pill_x_px, pill_y_px, pill_w_px, pill_h_px, r);
-        }
-
         // Rebuild effect brush only when user changes blur/material significantly (zero per-frame cost!)
-        if (target_blur - self.last_blur).abs() > 0.75 || (target_sat - self.last_sat).abs() > 0.05 {
+        if (target_blur - self.last_blur).abs() > 0.75 || (target_sat - self.last_sat).abs() > 0.05
+        {
             if let Ok(new_brush) =
                 build_host_backdrop_brush(&self.compositor, target_blur, target_sat)
             {
@@ -581,7 +609,8 @@ impl WindowSwapChainComposition {
 
         let comp_interop: ICompositorInterop = compositor.cast()?;
         let swap_unknown: windows::core::IUnknown = swap_chain.cast()?;
-        let comp_surface = unsafe { comp_interop.CreateCompositionSurfaceForSwapChain(&swap_unknown)? };
+        let comp_surface =
+            unsafe { comp_interop.CreateCompositionSurfaceForSwapChain(&swap_unknown)? };
         let surface_brush = compositor.CreateSurfaceBrushWithSurface(&comp_surface)?;
 
         let content = compositor.CreateSpriteVisual()?;

@@ -1,3 +1,4 @@
+mod region;
 pub mod renderer;
 
 use std::time::Instant;
@@ -9,7 +10,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
+    DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,13 +28,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::audio::SPECTRUM_BANDS;
-use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, IdleContent};
+use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent};
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{HitTarget, IslandRenderer, Rect, CANVAS_H_DIP, MIN_CANVAS_W_DIP};
 use crate::logger;
 use crate::physics::{clamp01, Spring};
 use crate::smtc::{MediaCommand, MediaSnapshot};
+use region::PillRegion;
 
 pub const TIMER_CURSOR_POLL_ID: usize = 2;
 pub const TIMER_PERF_FRAME_ID: usize = 3;
@@ -81,7 +83,7 @@ pub struct IslandWindow {
     last_idle_minute: u16,
     dragging_seek: bool,
     seek_preview: Option<f32>,
-    last_rgn_px: (i32, i32, i32, i32, i32),
+    last_region: Option<PillRegion>,
 
     // Frame timing & live FPS telemetry
     last_frame_at: Instant,
@@ -150,21 +152,6 @@ impl IslandWindow {
             SetWindowPos(hwnd, HWND_TOPMOST, win_x, win_y, w_px, h_px, SWP_NOACTIVATE)?;
 
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
-            let init_x_px = ((canvas_w_dip - init_w) * 0.5 * scale).floor() as i32 - 1;
-            let init_y_px = (cfg.top_offset.max(4.0) * scale).floor() as i32 - 1;
-            let init_r_px = (init_r * scale).ceil() as i32;
-            let init_rgn = CreateRoundRectRgn(
-                init_x_px.max(0),
-                init_y_px.max(0),
-                init_x_px + (init_w * scale).ceil() as i32 + 3,
-                init_y_px + (init_h * scale).ceil() as i32 + 3,
-                init_r_px * 2,
-                init_r_px * 2,
-            );
-            if !init_rgn.is_invalid() {
-                let _ = SetWindowRgn(hwnd, init_rgn, false);
-            }
-
             let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
             let dc = gpu.create_device_context(dpi)?;
             let target_bitmap = gpu.bind_swap_chain_target(&dc, &swap_chain, dpi)?;
@@ -176,6 +163,15 @@ impl IslandWindow {
                 h_px as f32,
             )?;
             let renderer = IslandRenderer::new(gpu, &dc, dpi)?;
+            let initial = Rect {
+                x: (canvas_w_dip - init_w) * 0.5 * scale,
+                y: cfg.top_offset.max(4.0) * scale,
+                w: init_w * scale,
+                h: init_h * scale,
+            };
+            let edge_padding = region_padding(&composition, cfg.material);
+            let region = PillRegion::new(initial, init_r * scale, edge_padding);
+            let last_region = apply_window_region(hwnd, region).then_some(region);
 
             if !cfg.hidden {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -227,7 +223,7 @@ impl IslandWindow {
                 last_idle_minute: current_minute_stamp(),
                 dragging_seek: false,
                 seek_preview: None,
-                last_rgn_px: (-1, -1, -1, -1, -1),
+                last_region,
                 last_frame_at: now,
                 last_trim_at: now,
                 perf_timer_active: false,
@@ -436,7 +432,7 @@ impl IslandWindow {
             );
             self.composition.resize(w_px as f32, h_px as f32);
             self.renderer.set_canvas_dpi(target_dpi);
-            self.last_rgn_px = (-1, -1, -1, -1, -1);
+            self.last_region = None;
             self.dirty = true;
             logger::info(
                 "ISLAND",
@@ -445,28 +441,12 @@ impl IslandWindow {
         }
     }
 
-    /// Tightly constrains the HWND hit-test region to the exact rendered pill outline.
-    /// Everything outside the pill is 100% pass-through to underlying windows (zero ghost window!).
-    fn sync_window_rgn(&mut self, pill: Rect, radius: f32) {
-        // Leave one physical pixel for the antialiased edge.
-        let left = (pill.x.floor() as i32 - 1).max(0);
-        let top = (pill.y.floor() as i32 - 1).max(0);
-        let right = (pill.x + pill.w).ceil() as i32 + 1;
-        let bottom = (pill.y + pill.h).ceil() as i32 + 1;
-        let diameter = (radius * 2.0).round() as i32 + 2;
-        let key = (left, top, right, bottom, diameter);
-        if key == self.last_rgn_px {
-            return;
-        }
-        unsafe {
-            let region = CreateRoundRectRgn(left, top, right, bottom, diameter, diameter);
-            if !region.is_invalid() {
-                if SetWindowRgn(self.hwnd, region, false) != 0 {
-                    self.last_rgn_px = key;
-                } else {
-                    let _ = DeleteObject(region);
-                }
-            }
+    /// Keeps input within the pill pixels without clipping fractional visual alpha.
+    fn sync_window_rgn(&mut self, pill: Rect, radius: f32, material: GlassMaterial) {
+        let padding = region_padding(&self.composition, material);
+        let region = PillRegion::new(pill, radius, padding);
+        if self.last_region != Some(region) && apply_window_region(self.hwnd, region) {
+            self.last_region = Some(region);
         }
     }
 
@@ -886,7 +866,7 @@ impl IslandWindow {
             w: w * scale,
             h: h * scale,
         };
-        self.sync_window_rgn(pixels, corner_r * scale);
+        self.sync_window_rgn(pixels, corner_r * scale, cfg.material);
         self.composition.update_pill_backdrop(
             cfg.material,
             cfg.blur_strength,
@@ -902,6 +882,7 @@ impl IslandWindow {
             gpu,
             &self.dc,
             &self.target_bitmap,
+            self.composition.clips_pill(),
             cfg,
             media,
             spectrum_levels,
@@ -980,6 +961,29 @@ pub(super) fn soften_undershoot(value: f32, rest: f32, room: f32) -> f32 {
         return value;
     }
     rest - distance / (1.0 + distance / room)
+}
+
+fn region_padding(composition: &IslandCompositionSurface, material: GlassMaterial) -> f32 {
+    if material == GlassMaterial::Acrylic && composition.uses_hwnd_acrylic() {
+        // The legacy HWND material paints the entire region, so keep its envelope tight.
+        0.0
+    } else {
+        0.5
+    }
+}
+
+fn apply_window_region(hwnd: HWND, outline: PillRegion) -> bool {
+    let region = outline.create();
+    if region.is_invalid() {
+        return false;
+    }
+    unsafe {
+        if SetWindowRgn(hwnd, region, false) != 0 {
+            return true;
+        }
+        let _ = DeleteObject(region);
+    }
+    false
 }
 
 fn system_animation_enabled() -> bool {

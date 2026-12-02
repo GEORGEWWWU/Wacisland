@@ -6,13 +6,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext5, ID2D1Effect, ID2D1RadialGradientBrush, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
-    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1RadialGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -285,7 +285,7 @@ pub struct IslandRenderer {
     offscreen_content: Option<ID2D1Bitmap1>,
     blur_last_used_at: Instant,
     solid_brush: ID2D1SolidColorBrush,
-    cached_clip_key: (i32, i32, i32, i32, i32),
+    cached_clip_key: (u32, u32, u32, u32, u32),
     cached_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
     cached_art_clip_key: (i32, i32, i32, i32, i32),
     cached_art_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
@@ -391,7 +391,7 @@ impl IslandRenderer {
             offscreen_content: None,
             blur_last_used_at: Instant::now(),
             solid_brush,
-            cached_clip_key: (-1, -1, -1, -1, -1),
+            cached_clip_key: (0, 0, 0, 0, 0),
             cached_clip_geo: None,
             cached_art_clip_key: (-1, -1, -1, -1, -1),
             cached_art_clip_geo: None,
@@ -514,6 +514,7 @@ impl IslandRenderer {
         gpu: &GpuContext,
         dc: &ID2D1DeviceContext5,
         main_target: &ID2D1Bitmap1,
+        compositor_clips_pill: bool,
         cfg: &AppConfig,
         media: &MediaSnapshot,
         spectrum_levels: [f32; SPECTRUM_BANDS],
@@ -693,39 +694,45 @@ impl IslandRenderer {
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-            // 1. Draw Clean Frameless Pill Surface (NO shadow, NO border!)
-            self.draw_pill_shell(dc, cfg, pill, corner_r, media.has_session);
+            // Let the compositor apply one antialiased silhouette to the completed
+            // backdrop and swap chain. The Direct2D fallback uses the same shape.
+            let padding = 2.0 * 96.0 / self.dpi;
+            let fill = D2D_RECT_F {
+                left: pill.x - padding,
+                top: pill.y - padding,
+                right: pill.x + pill.w + padding,
+                bottom: pill.y + pill.h + padding,
+            };
+            let mut clip = None;
+            if !compositor_clips_pill {
+                let key = (
+                    pill.x.to_bits(),
+                    pill.y.to_bits(),
+                    pill.w.to_bits(),
+                    pill.h.to_bits(),
+                    corner_r.to_bits(),
+                );
+                if key != self.cached_clip_key || self.cached_clip_geo.is_none() {
+                    self.cached_clip_geo = build_rounded_rect_geometry(dc, pill, corner_r).ok();
+                    self.cached_clip_key = key;
+                }
+                if let Some(ref geometry) = self.cached_clip_geo {
+                    let mut params = rounded_clip(pill, geometry, 1.0);
+                    params.contentBounds = fill;
+                    dc.PushLayer(&params, None);
+                    clip = Some(params);
+                }
+            }
 
-            // 2. Clip inner content strictly to the morphing rounded pill (cached geometry!)
-            let clip_key = (
-                (pill.x * 4.0) as i32,
-                (pill.y * 4.0) as i32,
-                (pill.w * 4.0) as i32,
-                (pill.h * 4.0) as i32,
-                (corner_r * 4.0) as i32,
+            self.draw_pill_shell(
+                dc,
+                cfg,
+                pill,
+                corner_r,
+                fill,
+                clip.is_some() || compositor_clips_pill,
+                media.has_session,
             );
-            if clip_key != self.cached_clip_key || self.cached_clip_geo.is_none() {
-                self.cached_clip_geo = build_rounded_rect_geometry(dc, pill, corner_r).ok();
-                self.cached_clip_key = clip_key;
-            }
-            let mut pushed_layer = false;
-            let mut layer_mask: Option<
-                std::mem::ManuallyDrop<Option<windows::Win32::Graphics::Direct2D::ID2D1Geometry>>,
-            > = None;
-            if let Some(ref geo) = self.cached_clip_geo {
-                let params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: pill.d2d(),
-                    geometricMask: std::mem::ManuallyDrop::new(Some(geo.clone().into())),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: identity_matrix(),
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                };
-                dc.PushLayer(&params, None);
-                layer_mask = Some(params.geometricMask);
-                pushed_layer = true;
-            }
 
             let drew_blur = blurred_source
                 .as_ref()
@@ -734,11 +741,9 @@ impl IslandRenderer {
                 paint_content(self);
             }
 
-            if pushed_layer {
+            if let Some(mut params) = clip {
                 dc.PopLayer();
-            }
-            if let Some(mut mask) = layer_mask {
-                std::mem::ManuallyDrop::drop(&mut mask);
+                std::mem::ManuallyDrop::drop(&mut params.geometricMask);
             }
 
             let _ = dc.EndDraw(None, None);
@@ -798,15 +803,26 @@ impl IslandRenderer {
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
         pill: Rect,
-        r: f32,
+        radius: f32,
+        fill: D2D_RECT_F,
+        clipped: bool,
         has_media: bool,
     ) {
         let is_dark = cfg.is_dark_effective();
         unsafe {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: pill.d2d(),
-                radiusX: r,
-                radiusY: r,
+            let fill_shell = |brush: &ID2D1Brush| {
+                if clipped {
+                    dc.FillRectangle(&fill, brush);
+                } else {
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: pill.d2d(),
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        brush,
+                    );
+                }
             };
 
             match cfg.material {
@@ -816,7 +832,7 @@ impl IslandRenderer {
                     } else {
                         self.solid_brush.SetColor(&rgba(0.955, 0.955, 0.965, 0.99));
                     }
-                    dc.FillRoundedRectangle(&rr, &self.solid_brush);
+                    fill_shell(&self.solid_brush);
                 }
                 GlassMaterial::Acrylic => {
                     let base_a = (cfg.glass_opacity * 0.80).clamp(0.30, 0.90);
@@ -827,7 +843,7 @@ impl IslandRenderer {
                         self.solid_brush
                             .SetColor(&rgba(0.955, 0.960, 0.970, base_a));
                     }
-                    dc.FillRoundedRectangle(&rr, &self.solid_brush);
+                    fill_shell(&self.solid_brush);
                 }
             }
 
@@ -860,7 +876,7 @@ impl IslandRenderer {
                     pill.h * 0.90,
                     &stops,
                 ) {
-                    dc.FillRoundedRectangle(&rr, &rad);
+                    fill_shell(&rad);
                 }
             }
         }
@@ -1354,7 +1370,7 @@ impl IslandRenderer {
                     self.cached_art_clip_key = art_key;
                 }
                 if let Some(ref geo) = self.cached_art_clip_geo {
-                    let mut params = album_clip(rect, geo, alpha);
+                    let mut params = rounded_clip(rect, geo, alpha);
                     let size = bmp.GetSize();
                     let source = square_crop(size.width, size.height);
                     dc.PushLayer(&params, None);
@@ -1519,7 +1535,7 @@ fn build_rounded_rect_geometry(
     }
 }
 
-fn album_clip(
+fn rounded_clip(
     rect: Rect,
     geometry: &windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry,
     opacity: f32,
