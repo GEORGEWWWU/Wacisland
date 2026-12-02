@@ -1,6 +1,7 @@
+use std::env;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -14,8 +15,22 @@ fn main() {
     }
     generate_ico(ico_path).expect("failed to generate assets/wacisland.ico");
 
-    embed_resource::compile("app.rc", embed_resource::NONE)
-        .manifest_optional()
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));
+    let [major, minor, patch] = [
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    ]
+    .map(|part| part.parse::<u16>().expect("Windows version components must fit in 16 bits"));
+    let version = env!("CARGO_PKG_VERSION");
+    fs::write(
+        out_dir.join("wacisland-version.h"),
+        format!("#define WACISLAND_VERSION {major},{minor},{patch},0\n#define WACISLAND_VERSION_TEXT \"{version}\"\n"),
+    )
+    .expect("failed to generate Windows version header");
+
+    embed_resource::compile("app.rc", embed_resource::ParamsIncludeDirs([out_dir]))
+        .manifest_required()
         .expect("failed to compile Windows resources");
 }
 
