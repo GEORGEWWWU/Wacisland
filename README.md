@@ -33,7 +33,7 @@
   <a href="#credits">开发者</a>
 </p>
 
-<a href="assets/Wacisland-0.2.0-Poster.png"><img src="assets/Wacisland-0.2.0-Poster.png" width="960" alt="Wacisland v0.2.0 实机海报，展示网易云音乐实播和专辑封面" /></a>
+<a href="assets/Wacisland-0.2.0-Poster.png"><img src="assets/Wacisland-0.2.0-Poster.png" width="960" alt="Wacisland v0.2.0 海报，展示汽水音乐实播的常态、展开态和媒体会话翻页按钮" /></a>
 
 </div>
 
