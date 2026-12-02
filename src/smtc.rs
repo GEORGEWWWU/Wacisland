@@ -227,7 +227,7 @@ fn smtc_worker_loop(
             } else if has_sess {
                 Duration::from_millis(1200)
             } else {
-                Duration::from_millis(1500)
+                Duration::from_millis(3000)
             }
         };
 

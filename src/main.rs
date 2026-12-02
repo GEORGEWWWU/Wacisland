@@ -65,6 +65,63 @@ struct AppState {
     _tray: TrayIcon,
     activate_msg: u32,
     release_cold_pages_at: Option<Instant>,
+    last_memory_trim_at: Instant,
+    was_expanded: bool,
+}
+
+impl AppState {
+    fn schedule_memory_trim(&mut self, delay_secs: u64) {
+        let target = Instant::now() + Duration::from_secs(delay_secs);
+        self.release_cold_pages_at = Some(match self.release_cold_pages_at {
+            Some(existing) if existing > target => existing,
+            _ => target,
+        });
+    }
+
+    fn maybe_trim_memory(&mut self, is_playing: bool) {
+        let expanded = self.island.expanded;
+        if self.was_expanded && !expanded {
+            // Reclaim blur surface & expanded layout pages right after the 5s blur cache expires.
+            self.schedule_memory_trim(6);
+        }
+        self.was_expanded = expanded;
+
+        if self.settings.is_some()
+            || self.tray_menu.is_some()
+            || expanded
+            || self.island.needs_continuous_render()
+        {
+            return;
+        }
+
+        let now = Instant::now();
+        let since_last = now.saturating_duration_since(self.last_memory_trim_at);
+        if since_last < Duration::from_secs(10) {
+            return;
+        }
+
+        let scheduled_due = self
+            .release_cold_pages_at
+            .is_some_and(|deadline| now >= deadline);
+        let periodic_interval = if is_playing {
+            Duration::from_secs(75)
+        } else {
+            Duration::from_secs(45)
+        };
+        let periodic_due = since_last >= periodic_interval && {
+            let (ws_mb, _) = crate::gfx::get_process_memory_mb();
+            ws_mb > 10.0
+        };
+
+        if scheduled_due || periodic_due {
+            self.release_cold_pages_at = None;
+            self.last_memory_trim_at = now;
+            self.gpu.trim_gpu_memory();
+            unsafe {
+                let _ = EmptyWorkingSet(GetCurrentProcess());
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -206,6 +263,8 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
         _tray: tray,
         activate_msg,
         release_cold_pages_at: Some(Instant::now() + Duration::from_secs(5)),
+        last_memory_trim_at: Instant::now() - Duration::from_secs(30),
+        was_expanded: false,
     };
 
     let snap = state.smtc.snapshot();
@@ -358,7 +417,7 @@ fn open_or_focus_settings(app: &mut AppState) {
 fn close_settings(app: &mut AppState) {
     if app.settings.take().is_some() {
         app.gpu.trim_gpu_memory();
-        app.release_cold_pages_at = Some(Instant::now() + Duration::from_secs(4));
+        app.schedule_memory_trim(3);
         let (ws, priv_mb) = crate::gfx::get_process_memory_mb();
         logger::info(
             "SETTINGS",
@@ -440,16 +499,8 @@ unsafe extern "system" fn island_wndproc(
                 if wparam.0 == TIMER_CURSOR_POLL_ID {
                     app.island.refresh_fullscreen(&app.cfg);
                     app.island.poll_cursor(&app.cfg);
-                    if app.settings.is_none() && app.tray_menu.is_none() && !app.island.expanded
-                        && !app.island.needs_continuous_render()
-                        && app.release_cold_pages_at.is_some_and(|deadline| Instant::now() >= deadline)
-                    {
-                        app.release_cold_pages_at = None;
-                        // Release cold startup or settings pages once. The active
-                        // rendering path can warm its own pages back up normally.
-                        let _ = EmptyWorkingSet(GetCurrentProcess());
-                    }
                     let snap = app.smtc.snapshot();
+                    app.maybe_trim_memory(snap.has_session && snap.is_playing);
                     if app.island.should_render_on_cursor_timer(&app.cfg) {
                         render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     }
@@ -467,6 +518,7 @@ unsafe extern "system" fn island_wndproc(
                 if let Some(ref mut sw) = app.settings {
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                 }
+                app.schedule_memory_trim(6);
                 handled = true;
             }
             WM_MOUSEMOVE => {
@@ -688,6 +740,7 @@ unsafe extern "system" fn tray_menu_wndproc(
                 if let Some(app) = opt.as_mut() {
                     if app.tray_menu.as_ref().is_some_and(|m| m.hwnd == hwnd) {
                         app.tray_menu = None;
+                        app.schedule_memory_trim(3);
                     }
                 }
             }
