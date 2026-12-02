@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4?style=flat-square&amp;logo=windows" alt="Windows 10 / 11 x64" />
   <img src="https://img.shields.io/badge/built%20with-Pure%20Rust-DEA584?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Pure Rust" />
   <img src="https://img.shields.io/badge/render-D3D11%20%2B%20D2D1.3-10B981?style=flat-square" alt="Direct3D 11 + Direct2D 1.3" />
-  <img src="https://img.shields.io/badge/v0.1.0-556%20KiB-6366F1?style=flat-square" alt="v0.1.0 便携版 556 KiB" />
+  <img src="https://img.shields.io/badge/v0.2.0-707.5%20KiB-6366F1?style=flat-square" alt="v0.2.0 便携版 707.5 KiB" />
   <a href="#benchmarks"><img src="https://img.shields.io/badge/v0.1.0%20RAM-6.57%20MiB-0EA5E9?style=flat-square" alt="v0.1.0 实测私有工作集中位数 6.57 MiB" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -33,7 +33,7 @@
   <a href="#credits">开发者</a>
 </p>
 
-<a href="assets/Wacisland-0.1.0-Poster.png"><img src="assets/Wacisland-0.1.0-Poster.png" width="960" alt="Wacisland v0.1.0 实机海报，展示播放常态与展开态" /></a>
+<a href="assets/Wacisland-0.2.0-Poster.png"><img src="assets/Wacisland-0.2.0-Poster.png" width="960" alt="Wacisland v0.2.0 实机海报，展示网易云音乐实播和专辑封面" /></a>
 
 </div>
 
