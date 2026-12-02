@@ -1,20 +1,72 @@
 <div align="center">
 
-<img src="assets/wacisland.svg" width="88" height="88" alt="Wacisland 图标">
+<br />
+
+<img src="assets/wacisland.svg" width="96" height="96" alt="Wacisland 图标" />
 
 # Wacisland
 
-**第三代 Windows 原生灵动岛**
+**第三代 Windows 原生灵动岛 · 原生 GPU 渲染 · 单文件便携**
 
 把正在播放的音乐放在屏幕顶部。亚克力磨砂、实时频谱和展开播控，由 Rust 与 Windows 原生图形管线驱动。
 
-[下载 Windows x64 版](https://github.com/GEORGEWWWU/Wacisland/releases/latest) · [媒体与外观](#媒体与外观) · [实机性能](#实机性能) · [源码构建](#源码构建)
+<p>
+  <a href="https://github.com/GEORGEWWWU/Wacisland/releases/latest"><img src="https://img.shields.io/github/v/release/GEORGEWWWU/Wacisland?style=flat-square&amp;logo=github&amp;color=18181B" alt="最新发行版" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4?style=flat-square&amp;logo=windows" alt="Windows 10 / 11 x64" />
+  <img src="https://img.shields.io/badge/built%20with-Pure%20Rust-DEA584?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Pure Rust" />
+  <img src="https://img.shields.io/badge/render-D3D11%20%2B%20D2D1.3-10B981?style=flat-square" alt="Direct3D 11 + Direct2D 1.3" />
+  <img src="https://img.shields.io/badge/v0.1.0-556%20KiB-6366F1?style=flat-square" alt="v0.1.0 便携版 556 KiB" />
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/v0.1.0%20RAM-6.57%20MiB-0EA5E9?style=flat-square" alt="v0.1.0 实测私有工作集中位数 6.57 MiB" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
+</p>
 
-Windows 10 / 11 · 556 KiB 便携版 · MIT
+<p>
+  <a href="https://github.com/GEORGEWWWU/Wacisland/releases/latest/download/Wacisland-Windows-amd64.exe"><img src="https://img.shields.io/badge/下载-Windows%20x64-0078D4?style=for-the-badge&amp;logo=windows&amp;logoColor=white" alt="下载 Windows x64 便携版" /></a>
+</p>
+
+<p>
+  <a href="#features">核心特性</a> •
+  <a href="#architecture">世代对比</a> •
+  <a href="#benchmarks">实机性能</a> •
+  <a href="#quickstart">快速开始</a> •
+  <a href="#build-source">源码构建</a> •
+  <a href="#credits">开发者</a>
+</p>
+
+<a href="assets/Wacisland-0.1.0-Poster.png"><img src="assets/Wacisland-0.1.0-Poster.png" width="960" alt="Wacisland v0.1.0 实机海报，展示播放常态与展开态" /></a>
 
 </div>
 
-## 媒体与外观
+---
+
+<a name="features"></a>
+
+## ✨ 核心特性
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🎨 原生双材质</h3>
+      <p>实时桌面亚克力与实体纯色。灵动岛、设置窗口和托盘菜单共用浅色、深色或系统主题。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎵 媒体与实时频谱</h3>
+      <p>通过 Windows SMTC 读取媒体会话。WASAPI 回环采样与 2048 点 FFT 驱动五段实时频谱。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🖱️ 交互与缩放</h3>
+      <p>分别调节展开和收起方式、延迟与变形回弹。胶囊外点击穿透，支持系统 DPI 与 100%–250% 手动缩放。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🧩 设置与托盘</h3>
+      <p>设置窗口按需创建，关闭时释放窗口和交换链资源。托盘菜单可快速切换材质、性能模式与显示状态。</p>
+    </td>
+  </tr>
+</table>
+
+### 媒体形态
 
 | 形态 | 显示与操作 |
 | --- | --- |
@@ -22,23 +74,30 @@ Windows 10 / 11 · 556 KiB 便携版 · MIT
 | **媒体展开态** | 查看曲目、歌手和媒体来源。支持播放、暂停、切歌和拖动进度，具体操作取决于媒体应用。 |
 | **待机** | 显示日期和时间，或保留空白胶囊。展开后可直达设置。 |
 
-- **材质与主题**　实时桌面亚克力或实体纯色。灵动岛、设置窗口和托盘菜单共用浅色、深色或跟随系统主题。
-- **交互与缩放**　可分别指定展开、收起的触发方式与延迟。胶囊外的区域支持点击穿透。缩放默认跟随屏幕 DPI，也可手动设为 100%–250%。
-- **音频与媒体**　通过 Windows SMTC 读取媒体会话。WASAPI 回环采样通过 2048 点 FFT 生成从低到高的五段频谱。
+---
 
-## 第三代渲染架构
+<a name="architecture"></a>
 
-| 路线 | 界面与合成 |
-| --- | --- |
-| WebView / Electron | 采用浏览器引擎构建界面。 |
-| .NET / Skia 等桌面方案 | 使用桌面运行时和通用绘图库，硬件加速取决于实现。 |
-| **Wacisland** | 使用 Rust、Direct3D 11、Direct2D 1.3、DirectWrite 和 Windows.UI.Composition。硬件模式下，界面绘制、亚克力和形态过渡采用 **100% GPU 硬件加速**的渲染管线。 |
+## ⚡ 第三代渲染架构
 
-默认渲染节奏跟随桌面刷新率，也可开启性能模式降低负载。硬件设备初始化失败时，程序可回退到 Windows WARP。设置窗口按需创建，关闭时释放窗口和交换链资源。
+| 维度 | WebView / Electron | .NET / Skia | **Wacisland** |
+| --- | --- | --- | --- |
+| 界面 | 浏览器引擎 | 桌面运行时与通用绘图库 | **Rust + Direct2D 1.3 + DirectWrite** |
+| 绘制与合成 | 由浏览器引擎管理 | 取决于绘图后端和实现 | **Direct3D 11 + Windows.UI.Composition** |
+| 桌面模糊与过渡 | 取决于宿主窗口和 Web 技术 | 取决于系统合成和绘图库接入 | **原生亚克力 + GPU 高斯模糊过渡** |
 
-## 实机性能
+硬件模式下，界面绘制、亚克力和形态过渡采用 **100% GPU 硬件加速**。默认跟随桌面刷新率，可开启性能模式降低负载。硬件设备初始化失败时可回退到 Windows WARP。
+
+---
+
+<a name="benchmarks"></a>
+
+## 📊 实机性能
 
 **v0.1.0 发布版实测**　亚克力媒体常态、网易云音乐播放中、设置窗口关闭、性能模式关闭。Windows 11 25H2 与 AMD Radeon RX 5700 XT 上，约 12 秒采样的平均 CPU 占用为 **2.90%**，私有工作集中位数为 **6.57 MiB**。
+
+<details>
+<summary>展开早期高刷基准</summary>
 
 下表为早期构建的基准记录，测试显示器刷新率为 280 Hz。内存列采用进程私有工作集。
 
@@ -50,15 +109,35 @@ Windows 10 / 11 · 556 KiB 便携版 · MIT
 
 完整测试条件和功能验收记录见 [实测报告](TEST_REPORT.md)。
 
-## 快速开始
+</details>
+
+---
+
+<a name="quickstart"></a>
+
+## 🚀 快速开始
 
 1. 从 [Releases](https://github.com/GEORGEWWWU/Wacisland/releases/latest) 下载 `Wacisland-Windows-amd64.exe`。
 2. 在 Windows 10（1903 或更新版本）或 Windows 11 的 x64 设备上双击运行。程序为单文件便携版。
-3. 播放音乐后，可在屏幕顶部查看媒体胶囊。左键点击托盘图标打开设置，右键点击托盘图标或灵动岛打开快捷菜单。
+3. 播放音乐后，可在屏幕顶部查看媒体胶囊。
 
 使用 `--settings` 参数可直接打开设置。配置和日志分别保存在程序同目录的 `wacisland.json` 和 `logs/wacisland.log`。
 
-## 源码构建
+### 🎮 交互一览
+
+| 操作 | 响应 |
+| --- | --- |
+| 悬停或点击胶囊 | 按设置展开灵动岛。 |
+| 鼠标离开或点击岛外 | 按设置收起灵动岛。 |
+| 点击或拖动进度条 | 媒体应用支持定位时跳转进度。 |
+| 左键点击托盘图标 | 打开设置。 |
+| 右键点击灵动岛或托盘图标 | 打开快捷菜单。 |
+
+---
+
+<a name="build-source"></a>
+
+## 🛠️ 源码构建
 
 使用 Rust MSVC 工具链（`x86_64-pc-windows-msvc`）、Visual Studio Build Tools 和 Windows SDK。
 
@@ -71,7 +150,7 @@ cargo build --release --locked
 生成文件位于 `target\release\Wacisland.exe`。
 
 <details>
-<summary>源码导航</summary>
+<summary>📂 查看源码导航</summary>
 
 | 路径 | 职责 |
 | --- | --- |
@@ -85,8 +164,22 @@ cargo build --release --locked
 
 </details>
 
-## 开发者与许可
+---
+
+<a name="credits"></a>
+
+## 👤 开发者与许可
+
+<div align="center">
 
 由 **Ryenryen** 独立设计与开发，采用 MIT 许可。
 
-[个人主页](https://georgewu.top) · [博客](https://blog.georgewu.top) · [MIT License](LICENSE)
+<p>
+  <a href="https://georgewu.top"><img src="https://img.shields.io/badge/个人主页-georgewu.top-18181B?style=flat-square&amp;logo=googlechrome&amp;logoColor=white" alt="个人主页" /></a>
+  <a href="https://blog.georgewu.top"><img src="https://img.shields.io/badge/个人博客-blog.georgewu.top-3F3F46?style=flat-square&amp;logo=rss&amp;logoColor=white" alt="个人博客" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
+</p>
+
+如果 Wacisland 对你有帮助，欢迎点亮一颗 ⭐ [Star](https://github.com/GEORGEWWWU/Wacisland)。
+
+</div>
