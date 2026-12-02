@@ -1,6 +1,7 @@
 mod region;
 pub mod renderer;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -50,6 +51,172 @@ pub enum IslandEvent {
     CycleSession(i32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PagePhase {
+    Idle,
+    WindUp,
+    Exit,
+    WaitSwap,
+    Enter,
+}
+
+struct SessionPager {
+    phase: PagePhase,
+    dir: i32,
+    elapsed: f32,
+    outgoing: Option<Arc<MediaSnapshot>>,
+    slide_spring: Spring,
+    opacity: f32,
+    blur_pulse: f32,
+}
+
+impl SessionPager {
+    const WINDUP_SECS: f32 = 0.048;
+    const WINDUP_PX: f32 = 3.2;
+    const EXIT_SECS: f32 = 0.100;
+    const EXIT_PX: f32 = 42.0;
+    const MAX_WAIT_SWAP_SECS: f32 = 0.085;
+    const ENTER_FADE_SECS: f32 = 0.085;
+
+    fn new(stiffness: f32, bounce: f32) -> Self {
+        Self {
+            phase: PagePhase::Idle,
+            dir: 0,
+            elapsed: 0.0,
+            outgoing: None,
+            slide_spring: Spring::new(0.0, stiffness, bounce * 0.7),
+            opacity: 1.0,
+            blur_pulse: 0.0,
+        }
+    }
+
+    fn set_tuning(&mut self, stiffness: f32, bounce: f32) {
+        self.slide_spring.set_tuning(stiffness, bounce * 0.7);
+    }
+
+    fn is_active(&self) -> bool {
+        self.phase != PagePhase::Idle
+    }
+
+    fn start(&mut self, dir: i32, current: &MediaSnapshot) {
+        let norm_dir = if dir >= 0 { 1 } else { -1 };
+        // Freeze the currently displayed session so SMTC updates never flash prematurely.
+        if self.outgoing.is_none() {
+            self.outgoing = Some(Arc::new(current.clone()));
+        }
+        self.phase = PagePhase::WindUp;
+        self.dir = norm_dir;
+        self.elapsed = 0.0;
+        self.slide_spring.value = 0.0;
+        self.slide_spring.velocity = 0.0;
+        self.slide_spring.set_target(0.0);
+        self.opacity = 1.0;
+        self.blur_pulse = 0.0;
+    }
+
+    fn cancel(&mut self) {
+        self.phase = PagePhase::Idle;
+        self.dir = 0;
+        self.elapsed = 0.0;
+        self.outgoing = None;
+        self.slide_spring.value = 0.0;
+        self.slide_spring.velocity = 0.0;
+        self.slide_spring.set_target(0.0);
+        self.opacity = 1.0;
+        self.blur_pulse = 0.0;
+    }
+
+    fn update(&mut self, dt: f32, live: &MediaSnapshot, allow_blur: bool) -> bool {
+        if self.phase == PagePhase::Idle {
+            return false;
+        }
+        let sign = self.dir as f32;
+        match self.phase {
+            PagePhase::Idle => return false,
+            PagePhase::WindUp => {
+                self.elapsed += dt;
+                if self.elapsed < Self::WINDUP_SECS {
+                    let u = (self.elapsed / Self::WINDUP_SECS).clamp(0.0, 1.0);
+                    // Light reverse wind-up: Next (+1) pulls right (+3.2px), Prev (-1) pulls left (-3.2px)
+                    self.slide_spring.value = sign * Self::WINDUP_PX * (u * std::f32::consts::FRAC_PI_2).sin();
+                    self.opacity = 1.0;
+                    self.blur_pulse = 0.0;
+                } else {
+                    self.phase = PagePhase::Exit;
+                    self.elapsed = 0.0;
+                    self.slide_spring.value = sign * Self::WINDUP_PX;
+                }
+            }
+            PagePhase::Exit => {
+                self.elapsed += dt;
+                let u = (self.elapsed / Self::EXIT_SECS).clamp(0.0, 1.0);
+                let ease_in = u * u;
+                // Slide smoothly from +3.2*sign out to -42.0*sign while fading to 0.0
+                self.slide_spring.value =
+                    sign * (Self::WINDUP_PX + (-Self::EXIT_PX - Self::WINDUP_PX) * ease_in);
+                self.opacity = (1.0 - u).clamp(0.0, 1.0);
+                self.blur_pulse = if allow_blur { u } else { 0.0 };
+                if self.elapsed >= Self::EXIT_SECS {
+                    self.opacity = 0.0;
+                    self.phase = PagePhase::WaitSwap;
+                    self.elapsed = 0.0;
+                }
+            }
+            PagePhase::WaitSwap => {
+                self.opacity = 0.0;
+                self.blur_pulse = if allow_blur { 1.0 } else { 0.0 };
+                let swapped = self
+                    .outgoing
+                    .as_ref()
+                    .is_none_or(|old| !live.app_id.eq_ignore_ascii_case(&old.app_id));
+                self.elapsed += dt;
+                if swapped || self.elapsed >= Self::MAX_WAIT_SWAP_SECS {
+                    // Invisible handoff: drop frozen outgoing snapshot and spring-enter live session
+                    self.outgoing = None;
+                    self.phase = PagePhase::Enter;
+                    self.elapsed = 0.0;
+                    self.slide_spring.value = sign * Self::EXIT_PX;
+                    self.slide_spring.velocity = -sign * 150.0;
+                    self.slide_spring.set_target(0.0);
+                }
+            }
+            PagePhase::Enter => {
+                self.elapsed += dt;
+                let spring_active = self.slide_spring.update(dt, 0.08);
+                let fade_u = (self.elapsed / Self::ENTER_FADE_SECS).clamp(0.0, 1.0);
+                self.opacity = fade_u * (2.0 - fade_u); // smooth ease-out fade in
+                self.blur_pulse = if allow_blur {
+                    (self.blur_pulse - dt * 4.5).max(0.0)
+                } else {
+                    0.0
+                };
+                if !spring_active && fade_u >= 1.0 && self.blur_pulse <= 0.001 {
+                    self.cancel();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn outgoing_clone(&self) -> Option<Arc<MediaSnapshot>> {
+        match self.phase {
+            PagePhase::WindUp | PagePhase::Exit | PagePhase::WaitSwap => self.outgoing.clone(),
+            PagePhase::Idle | PagePhase::Enter => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn displayed_media<'a>(&'a self, live: &'a MediaSnapshot) -> &'a MediaSnapshot {
+        match self.phase {
+            PagePhase::WindUp | PagePhase::Exit | PagePhase::WaitSwap => {
+                self.outgoing.as_deref().unwrap_or(live)
+            }
+            PagePhase::Idle | PagePhase::Enter => live,
+        }
+    }
+}
+
 pub struct IslandWindow {
     pub hwnd: HWND,
     system_dpi: f32,
@@ -68,10 +235,7 @@ pub struct IslandWindow {
     height_spring: Spring,
     radius_spring: Spring,
     morph_spring: Spring,
-    page_slide_spring: Spring,
-    page_blur_pulse: f32,
-    page_anticipation_dir: i32,
-    page_anticipation_elapsed: f32,
+    pager: SessionPager,
     cover_transition: f32,
     track_blur_pulse: f32,
     last_track_revision: Option<u64>,
@@ -223,10 +387,7 @@ impl IslandWindow {
                 height_spring: Spring::new(init_h, k, bounce),
                 radius_spring: Spring::new(init_r, k, bounce),
                 morph_spring: Spring::new(0.0, k * 1.05, 0.0),
-                page_slide_spring: Spring::new(0.0, k, bounce * 0.7),
-                page_blur_pulse: 0.0,
-                page_anticipation_dir: 0,
-                page_anticipation_elapsed: 0.0,
+                pager: SessionPager::new(k, bounce),
                 cover_transition: 0.0,
                 track_blur_pulse: 0.0,
                 last_track_revision: None,
@@ -362,7 +523,7 @@ impl IslandWindow {
         self.height_spring.set_tuning(k, bounce);
         self.radius_spring.set_tuning(k, bounce);
         self.morph_spring.set_tuning(k * 1.05, 0.0);
-        self.page_slide_spring.set_tuning(k, bounce * 0.7);
+        self.pager.set_tuning(k, bounce);
     }
 
     pub fn recenter_on_primary(&self) {
@@ -443,8 +604,7 @@ impl IslandWindow {
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
-            || self.page_slide_spring.is_active(0.08)
-            || self.page_anticipation_dir != 0
+            || self.pager.is_active()
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
     }
@@ -755,11 +915,13 @@ impl IslandWindow {
                 IslandEvent::OpenSettings
             }
             HitTarget::PrevSession => {
-                self.trigger_session_page_transition(-1, cfg);
+                self.pager.start(-1, media);
+                self.dirty = true;
                 IslandEvent::CycleSession(-1)
             }
             HitTarget::NextSession => {
-                self.trigger_session_page_transition(1, cfg);
+                self.pager.start(1, media);
+                self.dirty = true;
                 IslandEvent::CycleSession(1)
             }
             HitTarget::PillBody => {
@@ -772,16 +934,6 @@ impl IslandWindow {
             }
             _ => IslandEvent::None,
         }
-    }
-
-    fn trigger_session_page_transition(&mut self, dir: i32, _cfg: &AppConfig) {
-        // Subtle 3.2px reverse wind-up (~52ms) before launching the main spring slide.
-        self.page_anticipation_dir = if dir >= 0 { 1 } else { -1 };
-        self.page_anticipation_elapsed = 0.0;
-        self.page_slide_spring.value = 0.0;
-        self.page_slide_spring.velocity = 0.0;
-        self.page_slide_spring.set_target(0.0);
-        self.dirty = true;
     }
 
     pub fn on_rbutton_up(&mut self) -> IslandEvent {
@@ -828,9 +980,16 @@ impl IslandWindow {
         self.last_frame_at = now;
 
         let allow_blur = self.motion_enabled && cfg.transition_blur && !cfg.performance_mode;
-        let revision = media.has_session.then_some(media.track_revision);
+        if !self.expanded || self.active_toast.is_some() || !media.has_session {
+            self.pager.cancel();
+        }
+        let pager_active = self.pager.update(dt, media, allow_blur);
+        let frozen_outgoing = self.pager.outgoing_clone();
+        let displayed_media = frozen_outgoing.as_deref().unwrap_or(media);
+
+        let revision = displayed_media.has_session.then_some(displayed_media.track_revision);
         let previous_pulse = self.track_blur_pulse;
-        self.track_blur_pulse = if !allow_blur || revision.is_none() {
+        self.track_blur_pulse = if !allow_blur || revision.is_none() || pager_active {
             0.0
         } else if self.last_track_revision.is_some() && self.last_track_revision != revision {
             1.0
@@ -840,9 +999,9 @@ impl IslandWindow {
         self.last_track_revision = revision;
         self.dirty |= previous_pulse != self.track_blur_pulse;
 
-        let art_changed = self.renderer.sync_album_art(&self.dc, media);
+        let art_changed = self.renderer.sync_album_art(&self.dc, displayed_media);
         let previous_transition = self.cover_transition;
-        self.cover_transition = if !allow_blur || !media.has_session {
+        self.cover_transition = if !allow_blur || !displayed_media.has_session || pager_active {
             0.0
         } else if art_changed {
             1.0
@@ -899,56 +1058,15 @@ impl IslandWindow {
 
         let was_morph_active = self.is_morph_active();
         // Always animate island size/morph changes with springs so no resize ever snaps.
-        let previous_page_blur = self.page_blur_pulse;
-        self.page_blur_pulse = if !allow_blur {
-            0.0
-        } else {
-            (previous_page_blur - dt * 3.8).max(0.0)
-        };
-        self.dirty |= previous_page_blur != self.page_blur_pulse;
-
-        // Anticipation wind-up phase (subtle 3.2px reverse pull over ~52ms), then spring launch
-        let anticipation_active = if self.page_anticipation_dir != 0 {
-            const WINDUP_SECS: f32 = 0.052;
-            const WINDUP_PX: f32 = 3.2;
-            self.page_anticipation_elapsed += dt;
-            let sign = self.page_anticipation_dir as f32;
-            if self.page_anticipation_elapsed < WINDUP_SECS {
-                let u = (self.page_anticipation_elapsed / WINDUP_SECS).clamp(0.0, 1.0);
-                // Smooth sine ease-out for a light, tactile wind-up
-                self.page_slide_spring.value = -sign * WINDUP_PX * (u * std::f32::consts::FRAC_PI_2).sin();
-                self.page_slide_spring.velocity = 0.0;
-                true
-            } else {
-                self.page_anticipation_dir = 0;
-                self.page_anticipation_elapsed = 0.0;
-                self.page_slide_spring.value = sign * 34.0;
-                self.page_slide_spring.velocity = -sign * 74.0;
-                self.page_slide_spring.set_target(0.0);
-                if allow_blur {
-                    self.page_blur_pulse = 1.0;
-                }
-                true
-            }
-        } else {
-            false
-        };
-
         let a1 = self.width_spring.update(dt, 0.05);
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
-        let a5 = if anticipation_active {
-            true
-        } else {
-            self.page_slide_spring.update(dt, 0.08)
-        };
-        let morph_active = a1 || a2 || a3 || a4 || a5;
+        let morph_active = a1 || a2 || a3 || a4 || pager_active;
         self.dirty |= was_morph_active && !morph_active;
         let fast_animating = morph_active
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
-            || self.page_blur_pulse > 0.0
             || self.dragging_seek;
         let ambient_playing = media.has_session
             && media.is_playing
@@ -1033,7 +1151,7 @@ impl IslandWindow {
             &self.target_bitmap,
             self.composition.clips_pill(),
             cfg,
-            media,
+            displayed_media,
             spectrum_levels,
             pill,
             corner_r,
@@ -1046,8 +1164,9 @@ impl IslandWindow {
             self.pressed_target,
             self.seek_preview,
             self.active_toast.as_ref(),
-            self.page_slide_spring.value,
-            self.page_blur_pulse,
+            self.pager.slide_spring.value,
+            self.pager.opacity,
+            self.pager.blur_pulse,
         );
 
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:
@@ -1207,4 +1326,134 @@ fn primary_monitor_bounds() -> (i32, i32, i32, i32) {
         }
     }
     (0, 0, 1920, 1040)
+}
+
+
+#[cfg(test)]
+mod pager_tests {
+    use super::*;
+
+    fn mock_media(app_id: &str, title: &str) -> MediaSnapshot {
+        MediaSnapshot {
+            has_session: true,
+            is_playing: true,
+            title: title.into(),
+            app_id: app_id.into(),
+            source_app: app_id.into(),
+            ..MediaSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn pager_never_flashes_new_session_before_invisible_handoff() {
+        let mut pager = SessionPager::new(290.0, 0.34);
+        let sess_a = mock_media("cloudmusic.exe", "Song A");
+        let sess_b = mock_media("msedge.exe", "Video B");
+
+        pager.start(1, &sess_a);
+        assert_eq!(pager.phase, PagePhase::WindUp);
+
+        // Even though SMTC already returned sess_b on frame 1 (16ms),
+        // displayed_media MUST stay frozen on sess_a during WindUp and Exit!
+        for _ in 0..3 {
+            assert!(pager.update(0.016, &sess_b, true));
+            assert_eq!(pager.displayed_media(&sess_b).app_id, "cloudmusic.exe");
+            assert!(pager.slide_spring.value >= 0.0); // reverse pull right (+x)
+            assert_eq!(pager.opacity, 1.0);
+        }
+
+        // Advance through Exit: still frozen on sess_a until opacity reaches 0.0
+        let mut saw_exit = false;
+        let mut saw_zero_handoff = false;
+        for _ in 0..20 {
+            pager.update(0.010, &sess_b, true);
+            match pager.phase {
+                PagePhase::Exit => {
+                    saw_exit = true;
+                    assert_eq!(pager.displayed_media(&sess_b).app_id, "cloudmusic.exe");
+                }
+                PagePhase::WaitSwap => {
+                    saw_zero_handoff = true;
+                    assert_eq!(pager.opacity, 0.0);
+                }
+                PagePhase::Enter => {
+                    assert_eq!(pager.displayed_media(&sess_b).app_id, "msedge.exe");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_exit, "should pass through Exit phase");
+        assert!(saw_zero_handoff, "should hand off at opacity == 0.0");
+
+        // Settle Enter spring cleanly to Idle
+        for _ in 0..120 {
+            if !pager.update(0.016, &sess_b, true) {
+                break;
+            }
+        }
+        assert_eq!(pager.phase, PagePhase::Idle);
+        assert!(pager.outgoing.is_none());
+        assert_eq!(pager.opacity, 1.0);
+        assert_eq!(pager.slide_spring.value, 0.0);
+    }
+
+    #[test]
+    fn pager_waits_invisibly_for_slow_smtc_then_enters() {
+        let mut pager = SessionPager::new(290.0, 0.34);
+        let sess_a = mock_media("cloudmusic.exe", "Song A");
+        let sess_b = mock_media("spotify.exe", "Song B");
+
+        pager.start(-1, &sess_a);
+        // Advance through WindUp + Exit while SMTC still reports sess_a
+        for _ in 0..20 {
+            pager.update(0.010, &sess_a, true);
+            if pager.phase == PagePhase::WaitSwap {
+                break;
+            }
+        }
+        assert_eq!(pager.phase, PagePhase::WaitSwap);
+        assert_eq!(pager.opacity, 0.0);
+
+        // Still waiting 30ms later while SMTC hasn't updated yet -> stays invisible
+        pager.update(0.030, &sess_a, true);
+        assert_eq!(pager.phase, PagePhase::WaitSwap);
+        assert_eq!(pager.opacity, 0.0);
+
+        // Now sess_b arrives -> immediately enters from left (-42px)
+        pager.update(0.010, &sess_b, true);
+        assert_eq!(pager.phase, PagePhase::Enter);
+        assert_eq!(pager.displayed_media(&sess_b).app_id, "spotify.exe");
+        assert!(pager.slide_spring.value < 0.0);
+    }
+
+    #[test]
+    fn pager_disables_blur_in_performance_mode() {
+        let mut pager = SessionPager::new(290.0, 0.34);
+        let sess_a = mock_media("a.exe", "A");
+        let sess_b = mock_media("b.exe", "B");
+        pager.start(1, &sess_a);
+        for _ in 0..150 {
+            let active = pager.update(0.016, &sess_b, false);
+            assert_eq!(pager.blur_pulse, 0.0);
+            if !active {
+                break;
+            }
+        }
+        assert_eq!(pager.phase, PagePhase::Idle);
+    }
+
+    #[test]
+    fn pager_cancel_clears_frozen_snapshot_immediately() {
+        let mut pager = SessionPager::new(290.0, 0.34);
+        let sess_a = mock_media("a.exe", "A");
+        pager.start(1, &sess_a);
+        pager.update(0.020, &sess_a, true);
+        pager.cancel();
+        assert_eq!(pager.phase, PagePhase::Idle);
+        assert!(pager.outgoing.is_none());
+        assert_eq!(pager.opacity, 1.0);
+        assert_eq!(pager.slide_spring.value, 0.0);
+        assert_eq!(pager.blur_pulse, 0.0);
+    }
 }

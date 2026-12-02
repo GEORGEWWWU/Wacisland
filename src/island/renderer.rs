@@ -849,6 +849,7 @@ impl IslandRenderer {
         seek_preview: Option<f32>,
         toast: Option<&ToastNotification>,
         page_slide_x: f32,
+        page_opacity: f32,
         page_blur_pulse: f32,
     ) {
         self.sync_toast_bitmaps(dc, toast);
@@ -1107,11 +1108,28 @@ impl IslandRenderer {
                 media.has_session,
             );
 
-            let drew_blur = blurred_source
-                .as_ref()
-                .is_some_and(|source| self.composite_blurred_bitmap(dc, source, sigma));
-            if !drew_blur {
-                paint_content(self);
+            if page_opacity > 0.005 {
+                let pushed_opacity = page_opacity < 0.995;
+                if pushed_opacity {
+                    let params = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: fill,
+                        opacity: page_opacity.clamp(0.0, 1.0),
+                        ..Default::default()
+                    };
+                    dc.PushLayer(&params, None);
+                }
+                let drew_blur = blurred_source
+                    .as_ref()
+                    .is_some_and(|source| self.composite_blurred_bitmap(dc, source, sigma));
+                if !drew_blur {
+                    paint_content(self);
+                }
+                if pushed_opacity {
+                    dc.PopLayer();
+                }
+                if drew_blur {
+                    self.blur_last_used_at = Instant::now();
+                }
             }
 
             if let Some(mut params) = clip {
@@ -1120,10 +1138,6 @@ impl IslandRenderer {
             }
 
             let _ = dc.EndDraw(None, None);
-
-            if drew_blur {
-                self.blur_last_used_at = Instant::now();
-            }
         }
     }
 
