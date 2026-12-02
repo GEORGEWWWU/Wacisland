@@ -65,6 +65,8 @@ pub struct IslandWindow {
     radius_spring: Spring,
     morph_spring: Spring,
     cover_transition: f32,
+    track_blur_pulse: f32,
+    last_track_revision: Option<u64>,
     motion_enabled: bool,
 
     // Interaction state
@@ -211,6 +213,8 @@ impl IslandWindow {
                 radius_spring: Spring::new(init_r, k, bounce),
                 morph_spring: Spring::new(0.0, k * 1.05, 0.0),
                 cover_transition: 0.0,
+                track_blur_pulse: 0.0,
+                last_track_revision: None,
                 motion_enabled: system_animation_enabled(),
                 expanded: false,
                 is_visible: !cfg.hidden,
@@ -366,6 +370,7 @@ impl IslandWindow {
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
             || self.cover_transition > 0.0
+            || self.track_blur_pulse > 0.0
     }
 
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
@@ -742,6 +747,18 @@ impl IslandWindow {
         self.last_frame_at = now;
 
         let allow_blur = self.motion_enabled && cfg.transition_blur && !cfg.performance_mode;
+        let revision = media.has_session.then_some(media.track_revision);
+        let previous_pulse = self.track_blur_pulse;
+        self.track_blur_pulse = if !allow_blur || revision.is_none() {
+            0.0
+        } else if self.last_track_revision.is_some() && self.last_track_revision != revision {
+            1.0
+        } else {
+            (previous_pulse - dt * 3.6).max(0.0)
+        };
+        self.last_track_revision = revision;
+        self.dirty |= previous_pulse != self.track_blur_pulse;
+
         let art_changed = self.renderer.sync_album_art(gpu, &self.dc, media);
         let previous_transition = self.cover_transition;
         self.cover_transition = if !allow_blur || !media.has_session {
@@ -805,7 +822,10 @@ impl IslandWindow {
             false
         };
         self.dirty |= was_morph_active && !morph_active;
-        let fast_animating = morph_active || self.cover_transition > 0.0 || self.dragging_seek;
+        let fast_animating = morph_active
+            || self.cover_transition > 0.0
+            || self.track_blur_pulse > 0.0
+            || self.dragging_seek;
         let ambient_playing = media.has_session
             && media.is_playing
             && (cfg.show_visualizer || (self.expanded && media.has_timeline()));
@@ -890,6 +910,7 @@ impl IslandWindow {
             morph_t,
             compact_width,
             self.cover_transition,
+            self.track_blur_pulse,
             allow_blur,
             self.hover_target,
             self.pressed_target,

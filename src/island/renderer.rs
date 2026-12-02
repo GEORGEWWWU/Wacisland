@@ -26,7 +26,7 @@ use crate::audio::SPECTRUM_BANDS;
 use crate::config::{AppConfig, GlassMaterial, IdleContent};
 use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::gfx::{rgba, GpuContext};
-use crate::physics::{clamp01, lerp, smoothstep};
+use crate::physics::{lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
 
 pub const MIN_CANVAS_W_DIP: f32 = 500.0;
@@ -150,6 +150,21 @@ impl MediaHeader {
     }
 }
 
+fn transition_blur_sigma(enabled: bool, morph: f32, track_pulse: f32) -> f32 {
+    if !enabled {
+        return 0.0;
+    }
+    let compact_sigma = (morph * 11.0).min(9.0);
+    let expanded_sigma = (1.0 - morph) * 12.0;
+    let shape_sigma = lerp(compact_sigma, expanded_sigma, smoothstep(0.30, 0.68, morph));
+    let sigma = (shape_sigma + track_pulse * 6.5).min(12.0);
+    if sigma > 0.35 {
+        sigma
+    } else {
+        0.0
+    }
+}
+
 fn square_crop(width: f32, height: f32) -> D2D_RECT_F {
     let size = width.min(height);
     let left = (width - size) * 0.5;
@@ -164,9 +179,19 @@ fn square_crop(width: f32, height: f32) -> D2D_RECT_F {
 
 #[cfg(test)]
 mod tests {
-    use super::{square_crop, MediaHeader, Rect};
+    use super::{square_crop, transition_blur_sigma, MediaHeader, Rect};
     use crate::island::soften_undershoot;
     use crate::physics::Spring;
+
+    #[test]
+    fn blur_applies_only_to_enabled_transitions() {
+        assert_eq!(transition_blur_sigma(false, 0.5, 1.0), 0.0);
+        assert_eq!(transition_blur_sigma(true, 0.0, 0.0), 0.0);
+        assert_eq!(transition_blur_sigma(true, 1.0, 0.0), 0.0);
+        assert!(transition_blur_sigma(true, 0.45, 0.0) > 4.0);
+        assert_eq!(transition_blur_sigma(true, 0.0, 1.0), 6.5);
+        assert_eq!(transition_blur_sigma(true, 1.0, 1.0), 6.5);
+    }
 
     #[test]
     fn compact_title_keeps_its_lane_during_rebound() {
@@ -257,9 +282,7 @@ pub struct IslandRenderer {
 
     dpi: f32,
     blur_effect: ID2D1Effect,
-    cover_blur_effect: ID2D1Effect,
-    offscreen_expanded: Option<ID2D1Bitmap1>,
-    offscreen_cover: Option<ID2D1Bitmap1>,
+    offscreen_content: Option<ID2D1Bitmap1>,
     blur_last_used_at: Instant,
     solid_brush: ID2D1SolidColorBrush,
     cached_clip_key: (i32, i32, i32, i32, i32),
@@ -352,7 +375,6 @@ impl IslandRenderer {
         )?;
 
         let blur_effect = gpu.create_gaussian_blur_effect(dc)?;
-        let cover_blur_effect = gpu.create_gaussian_blur_effect(dc)?;
         let solid_brush = unsafe { dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)? };
 
         Ok(Self {
@@ -366,9 +388,7 @@ impl IslandRenderer {
             fmt_timeline_unavailable,
             dpi,
             blur_effect,
-            cover_blur_effect,
-            offscreen_expanded: None,
-            offscreen_cover: None,
+            offscreen_content: None,
             blur_last_used_at: Instant::now(),
             solid_brush,
             cached_clip_key: (-1, -1, -1, -1, -1),
@@ -480,17 +500,11 @@ impl IslandRenderer {
     }
 
     pub fn release_transient_blur_surfaces(&mut self) {
-        if self.offscreen_expanded.is_some() {
+        if self.offscreen_content.is_some() {
             unsafe {
                 self.blur_effect.SetInput(0, None, true);
             }
-            self.offscreen_expanded = None;
-        }
-        if self.offscreen_cover.is_some() {
-            unsafe {
-                self.cover_blur_effect.SetInput(0, None, true);
-            }
-            self.offscreen_cover = None;
+            self.offscreen_content = None;
         }
     }
 
@@ -508,6 +522,7 @@ impl IslandRenderer {
         morph_t: f32,
         compact_width: f32,
         cover_transition: f32,
+        track_blur_pulse: f32,
         allow_blur: bool,
         hover_target: HitTarget,
         pressed_target: HitTarget,
@@ -601,9 +616,7 @@ impl IslandRenderer {
         } else {
             HitTarget::None
         };
-        let sigma = (1.0 - panel_opacity) * 3.0;
-        let mut panel_blurred = false;
-        let mut cover_blurred = false;
+        let sigma = transition_blur_sigma(allow_blur, morph_t, track_blur_pulse);
         let metadata = media.artist_or_album();
         let header = media.has_session.then(|| {
             MediaHeader::new(
@@ -614,56 +627,62 @@ impl IslandRenderer {
             )
         });
 
-        unsafe {
+        // Draw the same layout in both modes. Only the enabled mode sends the content through
+        // the blur effect, so it keeps the shared header and stable title measurement.
+        let paint_content = |renderer: &mut Self| {
             if let Some(ref header) = header {
-                if allow_blur && cover_transition > 0.10 && self.album_art.is_some() {
-                    if self.offscreen_cover.is_none() {
-                        let size = main_target.GetPixelSize();
-                        self.offscreen_cover = gpu
-                            .create_offscreen_bitmap(dc, size.width, size.height, self.dpi)
-                            .ok();
-                    }
-                    if let Some(bitmap) = self.offscreen_cover.clone() {
-                        dc.SetTarget(&bitmap);
-                        dc.BeginDraw();
-                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-                        self.draw_album_art(
-                            dc,
-                            header.art,
-                            lerp(5.0, 14.0, header.progress),
-                            header.cover_opacity(media.is_playing, cover_transition),
-                            cfg.is_dark_effective(),
-                        );
-                        cover_blurred = dc.EndDraw(None, None).is_ok();
-                    }
+                renderer.draw_media_header(
+                    dc,
+                    cfg,
+                    media,
+                    spectrum_levels,
+                    header,
+                    metadata,
+                    cover_transition,
+                );
+            } else {
+                let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
+                if compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
+                    renderer.draw_idle_clock(dc, cfg, pill, compact_alpha);
                 }
             }
-            if allow_blur && panel_opacity > 0.01 && sigma > 0.35 {
-                if self.offscreen_expanded.is_none() {
+            if panel_opacity > 0.01 {
+                renderer.draw_expanded_content(
+                    dc,
+                    cfg,
+                    media,
+                    pill,
+                    panel_opacity,
+                    hover_target,
+                    pressed_target,
+                    seek_preview,
+                );
+            }
+        };
+
+        unsafe {
+            let mut blurred_source = None;
+            if sigma > 0.0
+                && (media.has_session
+                    || cfg.idle_content == IdleContent::Time
+                    || panel_opacity > 0.01)
+            {
+                if self.offscreen_content.is_none() {
                     let size = main_target.GetPixelSize();
-                    // The dimensions come from the bound target, including after a canvas resize.
-                    self.offscreen_expanded = gpu
+                    self.offscreen_content = gpu
                         .create_offscreen_bitmap(dc, size.width, size.height, self.dpi)
                         .ok();
                 }
-                if let Some(target_bmp) = self.offscreen_expanded.clone() {
-                    dc.SetTarget(&target_bmp);
+                if let Some(bitmap) = self.offscreen_content.clone() {
+                    dc.SetTarget(&bitmap);
                     dc.BeginDraw();
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                     dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-                    self.draw_expanded_content(
-                        dc,
-                        cfg,
-                        media,
-                        pill,
-                        1.0,
-                        hover_target,
-                        pressed_target,
-                        seek_preview,
-                    );
-                    panel_blurred = dc.EndDraw(None, None).is_ok();
+                    paint_content(self);
+                    if dc.EndDraw(None, None).is_ok() {
+                        blurred_source = Some(bitmap);
+                    }
                 }
             }
 
@@ -708,47 +727,11 @@ impl IslandRenderer {
                 pushed_layer = true;
             }
 
-            if let Some(ref header) = header {
-                self.draw_media_header(
-                    dc,
-                    cfg,
-                    media,
-                    spectrum_levels,
-                    header,
-                    metadata,
-                    cover_transition,
-                    cover_blurred,
-                );
-            } else {
-                let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
-                if compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
-                    self.draw_idle_clock(dc, cfg, pill, compact_alpha);
-                }
-            }
-
-            if panel_opacity > 0.01 {
-                if panel_blurred {
-                    if let Some(ref bitmap) = self.offscreen_expanded {
-                        self.composite_blurred_bitmap(
-                            dc,
-                            &self.blur_effect,
-                            bitmap,
-                            sigma,
-                            panel_opacity,
-                        );
-                    }
-                } else {
-                    self.draw_expanded_content(
-                        dc,
-                        cfg,
-                        media,
-                        pill,
-                        panel_opacity,
-                        hover_target,
-                        pressed_target,
-                        seek_preview,
-                    );
-                }
+            let drew_blur = blurred_source
+                .as_ref()
+                .is_some_and(|source| self.composite_blurred_bitmap(dc, source, sigma));
+            if !drew_blur {
+                paint_content(self);
             }
 
             if pushed_layer {
@@ -760,7 +743,7 @@ impl IslandRenderer {
 
             let _ = dc.EndDraw(None, None);
 
-            if panel_blurred || cover_blurred {
+            if drew_blur {
                 self.blur_last_used_at = Instant::now();
             } else if self.blur_last_used_at.elapsed().as_secs() >= 15 {
                 // Keep transient blur targets warm for 15s to prevent GPU alloc hitch on repeated hover
@@ -769,16 +752,15 @@ impl IslandRenderer {
         }
     }
 
-    /// Composites a pre-rendered offscreen GPU bitmap through `CLSID_D2D1GaussianBlur`.
+    /// Composites a pre-rendered offscreen GPU bitmap through the Gaussian blur effect.
     fn composite_blurred_bitmap(
         &self,
         dc: &ID2D1DeviceContext5,
-        effect: &ID2D1Effect,
         source: &ID2D1Bitmap1,
         sigma: f32,
-        opacity: f32,
-    ) {
+    ) -> bool {
         unsafe {
+            let effect = &self.blur_effect;
             effect.SetInput(0, source, true);
             let _ = set_effect_f32(
                 effect,
@@ -796,31 +778,17 @@ impl IslandRenderer {
                 D2D1_BORDER_MODE_SOFT.0 as u32,
             );
 
-            if let Ok(output) = effect.GetOutput() {
-                let use_op_layer = opacity < 0.99;
-                if use_op_layer {
-                    let params = D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: self.layout.pill.d2d(),
-                        geometricMask: std::mem::ManuallyDrop::new(None),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: identity_matrix(),
-                        opacity: clamp01(opacity),
-                        opacityBrush: std::mem::ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                    };
-                    dc.PushLayer(&params, None);
-                }
-                dc.DrawImage(
-                    &output,
-                    None,
-                    None,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                );
-                if use_op_layer {
-                    dc.PopLayer();
-                }
-            }
+            let Ok(output) = effect.GetOutput() else {
+                return false;
+            };
+            dc.DrawImage(
+                &output,
+                None,
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            true
         }
     }
 
@@ -929,38 +897,16 @@ impl IslandRenderer {
         header: &MediaHeader,
         metadata: &str,
         cover_transition: f32,
-        cover_blurred: bool,
     ) {
         let is_dark = cfg.is_dark_effective();
         let t = header.progress;
-        if let Some((bitmap, geometry)) = self
-            .offscreen_cover
-            .as_ref()
-            .zip(self.cached_art_clip_geo.as_ref())
-            .filter(|_| cover_blurred)
-        {
-            unsafe {
-                let mut clip = album_clip(header.art, geometry, 1.0);
-                dc.PushLayer(&clip, None);
-                self.composite_blurred_bitmap(
-                    dc,
-                    &self.cover_blur_effect,
-                    bitmap,
-                    cover_transition * 2.8,
-                    1.0,
-                );
-                dc.PopLayer();
-                std::mem::ManuallyDrop::drop(&mut clip.geometricMask);
-            }
-        } else {
-            self.draw_album_art(
-                dc,
-                header.art,
-                lerp(5.0, 14.0, t),
-                header.cover_opacity(media.is_playing, cover_transition),
-                is_dark,
-            );
-        }
+        self.draw_album_art(
+            dc,
+            header.art,
+            lerp(5.0, 14.0, t),
+            header.cover_opacity(media.is_playing, cover_transition),
+            is_dark,
+        );
 
         if cfg.show_visualizer {
             self.draw_visualizer(
