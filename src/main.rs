@@ -242,7 +242,7 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
         ),
     );
     let comp_host = CompositionHost::new()?;
-    let smtc = SmtcController::start();
+    let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_id.clone());
     let toast = ToastController::start(cfg.toast_enabled);
     let audio = AudioSpectrum::start();
     let island = IslandWindow::create(&gpu, &comp_host, &cfg, island_wndproc)?;
@@ -838,6 +838,10 @@ unsafe extern "system" fn settings_wndproc(
                     }
                     SettingsAction::ConfigChanged => {
                         app.toast.set_enabled(app.cfg.toast_enabled);
+                        app.smtc.set_selection(
+                            app.cfg.smtc_auto_select,
+                            app.cfg.smtc_manual_source_id.clone(),
+                        );
                         let snap = app.smtc.snapshot();
                         app.island.mark_dirty();
                         render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);

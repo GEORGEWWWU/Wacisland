@@ -27,6 +27,13 @@ use crate::gfx::album_art::AlbumArt;
 
 pub const WM_APP_SMTC_UPDATED: u32 = 0x8000 + 101;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmtcSessionEntry {
+    pub source_id: String,
+    pub display_name: String,
+    pub is_playing: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaSnapshot {
     pub has_session: bool,
@@ -45,6 +52,7 @@ pub struct MediaSnapshot {
     /// Monotonically increasing version when the thumbnail is decoded.
     pub art_revision: u64,
     pub art: Option<Arc<AlbumArt>>,
+    pub available_sessions: Vec<SmtcSessionEntry>,
 }
 
 impl Default for MediaSnapshot {
@@ -64,6 +72,7 @@ impl Default for MediaSnapshot {
             track_revision: 0,
             art_revision: 0,
             art: None,
+            available_sessions: Vec::new(),
         }
     }
 }
@@ -119,19 +128,22 @@ pub enum MediaCommand {
 
 pub struct SmtcController {
     state: Arc<Mutex<Arc<MediaSnapshot>>>,
+    selection: Arc<Mutex<(bool, String)>>,
     cmd_tx: Sender<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
 }
 
 impl SmtcController {
-    pub fn start() -> Self {
+    pub fn start(auto_select: bool, manual_source_id: String) -> Self {
         let state = Arc::new(Mutex::new(Arc::new(MediaSnapshot::default())));
+        let selection = Arc::new(Mutex::new((auto_select, manual_source_id)));
         let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCommand>();
         let stop = Arc::new(AtomicBool::new(false));
         let notify_hwnd = Arc::new(Mutex::new(0isize));
 
         let s_clone = Arc::clone(&state);
+        let sel_clone = Arc::clone(&selection);
         let stop_clone = Arc::clone(&stop);
         let hwnd_clone = Arc::clone(&notify_hwnd);
 
@@ -139,14 +151,31 @@ impl SmtcController {
             .name("wacisland-smtc".into())
             .stack_size(512 * 1024) // Slim 512KB stack for ultra-low memory
             .spawn(move || {
-                smtc_worker_loop(s_clone, cmd_rx, stop_clone, hwnd_clone);
+                smtc_worker_loop(s_clone, sel_clone, cmd_rx, stop_clone, hwnd_clone);
             });
 
         Self {
             state,
+            selection,
             cmd_tx,
             stop,
             notify_hwnd,
+        }
+    }
+
+    pub fn set_selection(&self, auto: bool, manual_source_id: String) {
+        let changed = if let Ok(mut guard) = self.selection.lock() {
+            if guard.0 != auto || guard.1 != manual_source_id {
+                *guard = (auto, manual_source_id);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            let _ = self.cmd_tx.send(MediaCommand::Refresh);
         }
     }
 
@@ -188,6 +217,7 @@ fn post_notify(notify_hwnd: &Arc<Mutex<isize>>) {
 
 fn smtc_worker_loop(
     state: Arc<Mutex<Arc<MediaSnapshot>>>,
+    selection: Arc<Mutex<(bool, String)>>,
     cmd_rx: Receiver<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
@@ -203,6 +233,7 @@ fn smtc_worker_loop(
 
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut last_track_key = String::new();
+    let mut last_active_app_id = String::new();
     let mut cover = CoverState::new();
     let mut track_rev: u64 = 0;
     let mut last_poll = Instant::now() - Duration::from_secs(10);
@@ -234,11 +265,22 @@ fn smtc_worker_loop(
         let wait_time = poll_interval.saturating_sub(last_poll.elapsed());
         let force_refresh;
 
+        let (auto_select, manual_source_id) = selection
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or((true, String::new()));
+
         match cmd_rx.recv_timeout(wait_time) {
             Ok(MediaCommand::Refresh) => force_refresh = true,
             Ok(cmd) => {
                 if let Some(ref mgr) = manager {
-                    if let Some(session) = pick_best_session(mgr) {
+                    let (chosen, _) = pick_session_and_list(
+                        mgr,
+                        auto_select,
+                        &manual_source_id,
+                        &last_active_app_id,
+                    );
+                    if let Some(session) = chosen {
                         execute_command(&session, cmd);
                     }
                 }
@@ -258,8 +300,22 @@ fn smtc_worker_loop(
 
         if force_refresh {
             last_poll = Instant::now();
+            let (auto_select, manual_source_id) = selection
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or((true, String::new()));
             if let Some(ref mgr) = manager {
-                poll_smtc(mgr, &state, &notify_hwnd, &mut last_track_key, &mut cover, &mut track_rev);
+                poll_smtc(
+                    mgr,
+                    &state,
+                    &notify_hwnd,
+                    &mut last_track_key,
+                    &mut last_active_app_id,
+                    &mut cover,
+                    &mut track_rev,
+                    auto_select,
+                    &manual_source_id,
+                );
             }
         }
     }
@@ -270,41 +326,136 @@ fn smtc_worker_loop(
     }
 }
 
-fn pick_best_session(
+fn is_dedicated_music_player(aumid: &str) -> bool {
+    let lower = aumid.to_ascii_lowercase();
+    [
+        "cloudmusic",
+        "qqmusic",
+        "kugou",
+        "kuwo",
+        "spotify",
+        "applemusic",
+        "foobar",
+        "musicbee",
+        "potplayer",
+        "lx-music",
+        "yesplaymusic",
+        "saltplayer",
+        "aimp",
+        "itunes",
+        "tidal",
+        "groove",
+        "zune",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+fn pick_session_and_list(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
-) -> Option<GlobalSystemMediaTransportControlsSession> {
-    // 1. Prefer any session that is actively Playing right now
+    auto_select: bool,
+    manual_source_id: &str,
+    last_active_app_id: &str,
+) -> (Option<GlobalSystemMediaTransportControlsSession>, Vec<SmtcSessionEntry>) {
+    let mut entries: Vec<SmtcSessionEntry> = Vec::new();
+    let mut chosen: Option<GlobalSystemMediaTransportControlsSession> = None;
+    let mut best_score: i32 = i32::MIN;
+
+    let current_id = mgr
+        .GetCurrentSession()
+        .ok()
+        .and_then(|s| s.SourceAppUserModelId().ok())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+
     if let Ok(sessions) = mgr.GetSessions() {
         let count = sessions.Size().unwrap_or(0);
-        let mut fallback_paused = None;
         for i in 0..count {
-            if let Ok(s) = sessions.GetAt(i) {
-                if let Ok(info) = s.GetPlaybackInfo() {
-                    if let Ok(status) = info.PlaybackStatus() {
-                        if status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
-                        {
-                            return Some(s);
-                        }
-                        if fallback_paused.is_none()
-                            && status
-                                == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused
-                        {
-                            fallback_paused = Some(s);
-                        }
+            let Ok(s) = sessions.GetAt(i) else { continue };
+            let source_id = s
+                .SourceAppUserModelId()
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            if source_id.is_empty() {
+                continue;
+            }
+            let status = s
+                .GetPlaybackInfo()
+                .ok()
+                .and_then(|info| info.PlaybackStatus().ok());
+            let is_playing =
+                status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+            let is_paused =
+                status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused);
+
+            if !entries.iter().any(|e| e.source_id.eq_ignore_ascii_case(&source_id)) {
+                entries.push(SmtcSessionEntry {
+                    display_name: friendly_app_name(&source_id),
+                    source_id: source_id.clone(),
+                    is_playing,
+                });
+            } else if is_playing {
+                if let Some(e) = entries
+                    .iter_mut()
+                    .find(|e| e.source_id.eq_ignore_ascii_case(&source_id))
+                {
+                    e.is_playing = true;
+                }
+            }
+
+            if !auto_select {
+                if !manual_source_id.is_empty()
+                    && source_id.eq_ignore_ascii_case(manual_source_id)
+                {
+                    let score = if is_playing { 2 } else { 1 };
+                    if score > best_score {
+                        best_score = score;
+                        chosen = Some(s);
                     }
+                }
+            } else {
+                // Smart auto-selection priority (outperforms basic OS current-session switching):
+                // Playing music player > Playing OS current > Any playing > Sticky last-active > OS current > Paused music player > Other
+                let mut score: i32 = 0;
+                if is_playing {
+                    score += 1000;
+                    if is_dedicated_music_player(&source_id) {
+                        score += 200;
+                    }
+                } else if is_paused {
+                    score += 200;
+                    if is_dedicated_music_player(&source_id) {
+                        score += 60;
+                    }
+                }
+                if !current_id.is_empty() && source_id.eq_ignore_ascii_case(&current_id) {
+                    score += 120;
+                }
+                if !last_active_app_id.is_empty()
+                    && source_id.eq_ignore_ascii_case(last_active_app_id)
+                {
+                    score += 80;
+                }
+                if score > best_score {
+                    best_score = score;
+                    chosen = Some(s);
                 }
             }
         }
-        // 2. Otherwise prefer OS current session
-        if let Ok(curr) = mgr.GetCurrentSession() {
-            return Some(curr);
-        }
-        // 3. Otherwise paused session
-        if fallback_paused.is_some() {
-            return fallback_paused;
-        }
     }
-    mgr.GetCurrentSession().ok()
+
+    // Sort session list: playing first, then alphabetical by display name
+    entries.sort_by(|a, b| {
+        b.is_playing
+            .cmp(&a.is_playing)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+
+    if auto_select && chosen.is_none() {
+        chosen = mgr.GetCurrentSession().ok();
+    }
+
+    (chosen, entries)
 }
 
 fn execute_command(session: &GlobalSystemMediaTransportControlsSession, cmd: MediaCommand) {
@@ -412,11 +563,20 @@ fn poll_smtc(
     state: &Arc<Mutex<Arc<MediaSnapshot>>>,
     notify_hwnd: &Arc<Mutex<isize>>,
     last_track_key: &mut String,
+    last_active_app_id: &mut String,
     cover: &mut CoverState,
     track_rev: &mut u64,
+    auto_select: bool,
+    manual_source_id: &str,
 ) {
-    let Some(session) = pick_best_session(mgr) else {
-        publish_media(state, notify_hwnd, MediaSnapshot::default());
+    let (chosen, available_sessions) =
+        pick_session_and_list(mgr, auto_select, manual_source_id, last_active_app_id);
+    let Some(session) = chosen else {
+        let empty = MediaSnapshot {
+            available_sessions,
+            ..MediaSnapshot::default()
+        };
+        publish_media(state, notify_hwnd, empty);
         last_track_key.clear();
         *cover = CoverState::new();
         return;
@@ -456,10 +616,18 @@ fn poll_smtc(
     };
 
     if title.trim().is_empty() && !is_playing {
-        publish_media(state, notify_hwnd, MediaSnapshot::default());
+        let empty = MediaSnapshot {
+            available_sessions,
+            ..MediaSnapshot::default()
+        };
+        publish_media(state, notify_hwnd, empty);
         last_track_key.clear();
         *cover = CoverState::new();
         return;
+    }
+
+    if is_playing {
+        *last_active_app_id = app_id.clone();
     }
 
     let (position_secs, duration_secs) = read_timeline(&session, is_playing);
@@ -490,6 +658,7 @@ fn poll_smtc(
         track_revision: *track_rev,
         art_revision: cover.revision,
         art: cover.art.clone(),
+        available_sessions,
     };
     if track_changed {
         // Some players change the title before replacing the thumbnail stream.
@@ -515,6 +684,7 @@ fn publish_media(
         || current.track_revision != next.track_revision
         || current.art_revision != next.art_revision
         || current.duration_secs != next.duration_secs
+        || current.available_sessions != next.available_sessions
         || (current.live_position_secs() - next.position_secs).abs() > 1.3;
     *Arc::make_mut(&mut *current) = next;
     drop(current);
