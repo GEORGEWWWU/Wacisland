@@ -1,5 +1,7 @@
 pub mod components;
 
+use std::time::{Duration, Instant};
+
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
@@ -24,10 +26,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetSystemMetrics, GetWindowRect, IsIconic, LoadCursorW, LoadIconW,
-    RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, HCURSOR, IDC_ARROW,
-    IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WNDCLASSEXW,
-    SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, GetSystemMetrics, GetWindowRect, IsIconic, KillTimer,
+    LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
+    HCURSOR, IDC_ARROW, IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WNDCLASSEXW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use crate::config::{
@@ -437,6 +440,10 @@ pub struct SettingsWindow {
     smtc_session_choices: Vec<(String, String)>,
     reset_confirm_pending: bool,
     last_dark_applied: bool,
+    last_activity_at: Instant,
+    last_tele_ws_tenth: u32,
+    last_tele_priv_tenth: u32,
+    last_tele_fps: u32,
 }
 
 impl SettingsWindow {
@@ -591,8 +598,6 @@ impl SettingsWindow {
 
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
-            // Refresh live RAM / SMTC telemetry every 1s while settings window is open
-            SetTimer(hwnd, SETTINGS_TELEMETRY_TIMER_ID, 1000, None);
 
             Ok(Self {
                 hwnd,
@@ -622,6 +627,10 @@ impl SettingsWindow {
                 smtc_session_choices: Vec::new(),
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
+                last_activity_at: Instant::now(),
+                last_tele_ws_tenth: 0,
+                last_tele_priv_tenth: 0,
+                last_tele_fps: 0,
             })
         }
     }
@@ -658,7 +667,8 @@ impl SettingsWindow {
         }
     }
 
-    pub fn focus(&self) {
+    pub fn focus(&mut self) {
+        self.last_activity_at = Instant::now();
         unsafe {
             if IsIconic(self.hwnd).as_bool() {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
@@ -666,6 +676,43 @@ impl SettingsWindow {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
             }
             let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn is_idle_for_trim(&self) -> bool {
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            return true;
+        }
+        self.dragging_slider.is_none()
+            && self.last_activity_at.elapsed() >= Duration::from_secs(3)
+    }
+
+    pub fn needs_media_refresh(&self) -> bool {
+        self.active_tab == SettingsTab::Media
+    }
+
+    pub fn should_render_telemetry(&self, current_fps: f32) -> bool {
+        if self.active_tab != SettingsTab::About || unsafe { IsIconic(self.hwnd).as_bool() } {
+            return false;
+        }
+        let (ws_mb, priv_mb) = get_process_memory_mb();
+        let ws_tenth = (ws_mb * 10.0).round().max(0.0) as u32;
+        let priv_tenth = (priv_mb * 10.0).round().max(0.0) as u32;
+        let fps_i = current_fps.round().max(0.0) as u32;
+        if fps_i != self.last_tele_fps || priv_tenth.abs_diff(self.last_tele_priv_tenth) >= 3 {
+            return true;
+        }
+        // Avoid observer-effect redraw loops when idle trimming lowers working set.
+        ws_tenth > self.last_tele_ws_tenth + 10
+    }
+
+    fn sync_telemetry_timer(&self) {
+        unsafe {
+            if self.active_tab == SettingsTab::About {
+                SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 2000, None);
+            } else {
+                let _ = KillTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID);
+            }
         }
     }
 
@@ -746,6 +793,7 @@ impl SettingsWindow {
         let ly = y_px as f32 / scale;
 
         if let Some(sid) = self.dragging_slider {
+            self.last_activity_at = Instant::now();
             if let Some(r) = self.slider_rect(sid) {
                 let ratio = clamp01((lx - r.x) / r.w.max(1.0));
                 if apply_slider_ratio(sid, ratio, cfg) {
@@ -758,6 +806,7 @@ impl SettingsWindow {
         let new_h = self.hit_test(lx, ly);
         if new_h != self.hovered {
             self.hovered = new_h;
+            self.last_activity_at = Instant::now();
             return (SettingsAction::None, true);
         }
         (SettingsAction::None, false)
@@ -766,6 +815,7 @@ impl SettingsWindow {
     pub fn on_lbutton_down(
         &mut self, x_px: i32, y_px: i32, cfg: &mut AppConfig, island: HWND,
     ) -> SettingsAction {
+        self.last_activity_at = Instant::now();
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
@@ -834,6 +884,7 @@ impl SettingsWindow {
             ControlId::Nav(tab) => {
                 self.open_dropdown = None;
                 self.active_tab = tab;
+                self.sync_telemetry_timer();
                 SettingsAction::None
             }
             ControlId::MaterialCard(mat) => {
@@ -1015,6 +1066,7 @@ impl SettingsWindow {
                         logger::warn("SETTINGS", &format!("Could not reset sign-in startup: {err}"));
                         self.general_error = Some("无法恢复开机自启设置，请检查 Windows 启动项权限。");
                         self.active_tab = SettingsTab::General;
+                        self.sync_telemetry_timer();
                         return SettingsAction::None;
                     }
                 }
@@ -1023,6 +1075,7 @@ impl SettingsWindow {
                         logger::warn("SETTINGS", &format!("Could not reset capture exclusion: {err}"));
                         self.general_error = Some("无法恢复截图隐藏，Windows 未能更改此窗口的捕获设置。");
                         self.active_tab = SettingsTab::General;
+                        self.sync_telemetry_timer();
                         return SettingsAction::None;
                     }
                 }
@@ -1035,13 +1088,16 @@ impl SettingsWindow {
         }
     }
 
-    pub fn on_lbutton_up(&mut self, cfg: &AppConfig) {
+    pub fn on_lbutton_up(&mut self, cfg: &AppConfig) -> bool {
         if self.dragging_slider.take().is_some() {
+            self.last_activity_at = Instant::now();
             unsafe {
                 let _ = ReleaseCapture();
             }
             cfg.save();
+            return true;
         }
+        false
     }
 
     pub fn render(
@@ -1066,6 +1122,9 @@ impl SettingsWindow {
         self.zones.clear();
 
         let (ws_mb, priv_mb) = get_process_memory_mb();
+        self.last_tele_ws_tenth = (ws_mb * 10.0).round().max(0.0) as u32;
+        self.last_tele_priv_tenth = (priv_mb * 10.0).round().max(0.0) as u32;
+        self.last_tele_fps = current_fps.round().max(0.0) as u32;
 
         unsafe {
             self.dc.SetTarget(target_bitmap);
@@ -1432,6 +1491,8 @@ impl SettingsWindow {
             let _ = self.dc.EndDraw(None, None);
             // Non-blocking Present(0, 0): DWM composites on VSync without stalling UI input
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            // Detach target between event-driven frames so idle GPU trimming can release scratch state
+            self.dc.SetTarget(None);
         }
     }
 

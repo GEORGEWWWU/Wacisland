@@ -90,7 +90,11 @@ impl AppState {
         }
         self.was_expanded = expanded;
 
-        if self.settings.is_some()
+        let settings_busy = self
+            .settings
+            .as_ref()
+            .is_some_and(|sw| !sw.is_idle_for_trim());
+        if settings_busy
             || self.tray_menu.is_some()
             || expanded
             || self.island.needs_continuous_render()
@@ -425,8 +429,9 @@ fn recover_gpu_pipeline(app: &mut AppState) {
 }
 
 fn open_or_focus_settings(app: &mut AppState) {
-    if let Some(ref sw) = app.settings {
+    if let Some(ref mut sw) = app.settings {
         sw.focus();
+        app.schedule_memory_trim(4);
         return;
     }
     match SettingsWindow::create(&app.gpu, &app.comp_host, &app.cfg, settings_wndproc) {
@@ -435,6 +440,7 @@ fn open_or_focus_settings(app: &mut AppState) {
             let snap = app.smtc.snapshot();
             sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
             app.settings = Some(sw);
+            app.schedule_memory_trim(4);
         }
         Err(err) => {
             logger::error("SETTINGS", &format!("Failed to open Settings: {:?}", err));
@@ -562,7 +568,9 @@ unsafe extern "system" fn island_wndproc(
                 app.island.mark_dirty();
                 render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                 if let Some(ref mut sw) = app.settings {
-                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    if sw.needs_media_refresh() {
+                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    }
                 }
                 app.schedule_memory_trim(6);
                 handled = true;
@@ -838,6 +846,7 @@ unsafe extern "system" fn settings_wndproc(
                         app.island.mark_dirty();
                         render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     }
+                    app.schedule_memory_trim(4);
                 }
                 handled = true;
             }
@@ -880,18 +889,26 @@ unsafe extern "system" fn settings_wndproc(
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     }
                 }
+                if !should_close {
+                    app.schedule_memory_trim(4);
+                }
                 handled = true;
             }
             WM_LBUTTONUP => {
-                sw.on_lbutton_up(&app.cfg);
-                let snap = app.smtc.snapshot();
-                sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                if sw.on_lbutton_up(&app.cfg) {
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    app.schedule_memory_trim(4);
+                }
                 handled = true;
             }
             WM_TIMER => {
                 if wparam.0 == SETTINGS_TELEMETRY_TIMER_ID {
-                    let snap = app.smtc.snapshot();
-                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    if sw.should_render_telemetry(app.island.current_fps) {
+                        let snap = app.smtc.snapshot();
+                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                        app.schedule_memory_trim(4);
+                    }
                     handled = true;
                 }
             }
@@ -900,6 +917,7 @@ unsafe extern "system" fn settings_wndproc(
                 sw.resize_for_dpi(&app.gpu, (wparam.0 & 0xFFFF) as u32, suggested);
                 let snap = app.smtc.snapshot();
                 sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                app.schedule_memory_trim(4);
                 handled = true;
             }
             WM_CLOSE => {
