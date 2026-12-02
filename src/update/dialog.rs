@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
 };
@@ -30,7 +30,8 @@ const FIRST: usize = 101;
 const SECOND: usize = 102;
 const THIRD: usize = 103;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0);
-const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_CONTROLPARENT.0);
+const EX_STYLE: WINDOW_EX_STYLE =
+    WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_CONTROLPARENT.0 | WS_EX_LAYERED.0);
 
 thread_local! {
     static DIALOG: RefCell<Option<Dialog>> = const { RefCell::new(None) };
@@ -309,7 +310,6 @@ impl Dialog {
             }
             dialog.apply_theme();
             let (width, height) = dialog.size();
-            dialog.clip_surface(width, height);
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -365,16 +365,6 @@ impl Dialog {
 
     fn size(&self) -> (i32, i32) {
         (self.px(WIDTH), self.px(self.height_dip))
-    }
-
-    fn clip_surface(&self, width: i32, height: i32) {
-        unsafe {
-            let corner = self.px(12);
-            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, corner, corner);
-            if !region.0.is_null() && SetWindowRgn(self.hwnd, region, false) == 0 {
-                let _ = DeleteObject(region);
-            }
-        }
     }
 
     fn update_fonts(&mut self) {
@@ -536,6 +526,7 @@ impl Dialog {
             } else {
                 let _ = FlashWindow(self.hwnd, true);
             }
+            self.render_surface();
         }
     }
 
@@ -704,8 +695,40 @@ impl Dialog {
 
     unsafe fn paint(&self) {
         let mut paint = PAINTSTRUCT::default();
-        let dc = BeginPaint(self.hwnd, &mut paint);
-        FillRect(dc, &paint.rcPaint, self.background);
+        BeginPaint(self.hwnd, &mut paint);
+        let _ = EndPaint(self.hwnd, &paint);
+        self.render_surface();
+    }
+
+    unsafe fn render_surface(&self) {
+        let (width, height) = self.size();
+        let dc = CreateCompatibleDC(None);
+        if dc.0.is_null() {
+            return;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let Ok(bitmap) = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return;
+        };
+        let previous = SelectObject(dc, bitmap);
+        let bounds = RECT {
+            right: width,
+            bottom: height,
+            ..Default::default()
+        };
+        FillRect(dc, &bounds, self.background);
         if let Phase::Downloading {
             transfer, release, ..
         } = &self.phase
@@ -725,6 +748,8 @@ impl Dialog {
                     bottom: y + height,
                 },
                 self.colors.track,
+                self.colors.background,
+                height as f32 / 2.0,
             );
             if filled > 0 {
                 fill_color(
@@ -736,10 +761,97 @@ impl Dialog {
                         bottom: y + height,
                     },
                     self.colors.text,
+                    self.colors.track,
+                    height as f32 / 2.0,
                 );
             }
         }
-        let _ = EndPaint(self.hwnd, &paint);
+        for (index, control) in [self.title, self.detail].into_iter().enumerate() {
+            let mut rect = self.control_rect(control);
+            let mut text = [0u16; 512];
+            let len = GetWindowTextW(control, &mut text).max(0) as usize;
+            let old = SelectObject(dc, self.fonts[index]);
+            SetTextColor(
+                dc,
+                if index == 0 {
+                    self.colors.text
+                } else {
+                    self.colors.secondary
+                },
+            );
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, &mut text[..len], &mut rect, DT_NOPREFIX | DT_WORDBREAK);
+            SelectObject(dc, old);
+        }
+        for (index, control) in self.buttons.into_iter().enumerate() {
+            if IsWindowVisible(control).as_bool() {
+                let state = SendMessageW(control, BM_GETSTATE, WPARAM(0), LPARAM(0)).0 as u32;
+                let mut item = DRAWITEMSTRUCT {
+                    CtlID: (FIRST + index) as u32,
+                    hwndItem: control,
+                    hDC: dc,
+                    rcItem: self.control_rect(control),
+                    ..Default::default()
+                };
+                if state & 4 != 0 {
+                    item.itemState.0 |= ODS_SELECTED.0;
+                }
+                if state & 8 != 0 {
+                    item.itemState.0 |= ODS_FOCUS.0;
+                }
+                if !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(control).as_bool()
+                {
+                    item.itemState.0 |= ODS_DISABLED.0;
+                }
+                self.draw_button(&item);
+            }
+        }
+        let _ = GdiFlush();
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
+        let radius = self.px(6) as f32;
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            let x = index as i32 % width;
+            let y = index as i32 / width;
+            let alpha = coverage(bounds, x, y, radius);
+            let color = *pixel & 0x00ffffff;
+            *pixel = (alpha << 24) | mix_rgb(color, 0, alpha);
+        }
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let origin = POINT::default();
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            BlendFlags: 0,
+        };
+        let _ = UpdateLayeredWindow(
+            self.hwnd,
+            None,
+            None,
+            Some(&size),
+            dc,
+            Some(&origin),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        SelectObject(dc, previous);
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(dc);
+    }
+
+    unsafe fn control_rect(&self, control: HWND) -> RECT {
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(control, &mut rect);
+        MapWindowPoints(
+            HWND::default(),
+            self.hwnd,
+            std::slice::from_raw_parts_mut((&mut rect as *mut RECT).cast::<POINT>(), 2),
+        );
+        rect
     }
 
     unsafe fn draw_button(&self, item: &DRAWITEMSTRUCT) {
@@ -768,19 +880,7 @@ impl Dialog {
         };
         FillRect(dc, &rect, self.background);
         if let Some(fill) = fill {
-            let corner = self.px(10);
-            let area = CreateRoundRectRgn(
-                rect.left,
-                rect.top,
-                rect.right + 1,
-                rect.bottom + 1,
-                corner,
-                corner,
-            );
-            let brush = CreateSolidBrush(fill);
-            let _ = FillRgn(dc, area, brush);
-            let _ = DeleteObject(brush);
-            let _ = DeleteObject(area);
+            fill_color(dc, rect, fill, self.colors.background, self.px(5) as f32);
         }
         let mut text = [0u16; 32];
         let chars = GetWindowTextW(item.hwndItem, &mut text).max(0) as usize;
@@ -833,10 +933,64 @@ fn is_dark(theme: ThemeMode) -> bool {
     }
 }
 
-unsafe fn fill_color(dc: HDC, rect: RECT, color: COLORREF) {
+fn coverage(rect: RECT, x: i32, y: i32, radius: f32) -> u32 {
+    let x = ((x - rect.left).min(rect.right - x - 1) as f32 + 0.5 - radius).min(0.0);
+    let y = ((y - rect.top).min(rect.bottom - y - 1) as f32 + 0.5 - radius).min(0.0);
+    if x == 0.0 || y == 0.0 {
+        return 255;
+    }
+    ((radius + 0.5 - (x * x + y * y).sqrt()).clamp(0.0, 1.0) * 255.0).round() as u32
+}
+
+fn mix_rgb(color: u32, background: u32, alpha: u32) -> u32 {
+    let mix = |shift: u32| {
+        let front = (color >> shift) & 255u32;
+        let back = (background >> shift) & 255u32;
+        ((front * alpha + back * (255 - alpha) + 127u32) / 255u32) << shift
+    };
+    mix(0) | mix(8) | mix(16)
+}
+
+unsafe fn fill_color(dc: HDC, rect: RECT, color: COLORREF, background: COLORREF, radius: f32) {
     let brush = CreateSolidBrush(color);
     FillRect(dc, &rect, brush);
     let _ = DeleteObject(brush);
+    let radius = radius.min((rect.right - rect.left) as f32 / 2.0);
+    let corner = radius.ceil() as i32;
+    for y in rect.top..rect.bottom {
+        for x in (rect.left..rect.left + corner).chain(rect.right - corner..rect.right) {
+            let alpha = coverage(rect, x, y, radius);
+            if alpha != 255 {
+                let _ = SetPixelV(dc, x, y, COLORREF(mix_rgb(color.0, background.0, alpha)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_corners_have_transparent_opaque_and_partially_covered_pixels() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let radius = 6.0 * scale;
+            let bounds = RECT {
+                right: 344,
+                bottom: 132,
+                ..Default::default()
+            };
+            assert_eq!(coverage(bounds, 0, 0, radius), 0);
+            assert_eq!(coverage(bounds, 172, 0, radius), 255);
+            assert!((0..radius.ceil() as i32)
+                .any(|x| (1..255).contains(&coverage(bounds, x, 0, radius))));
+            assert_eq!(
+                coverage(bounds, 2, 1, radius),
+                coverage(bounds, 341, 130, radius)
+            );
+        }
+        assert_eq!(mix_rgb(0x00ffffff, 0, 128), 0x00808080);
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -902,7 +1056,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 dialog.dpi = (wparam.0 & 0xffff) as u32;
                 let rect = &*(lparam.0 as *const RECT);
                 let (width, height) = dialog.size();
-                dialog.clip_surface(width, height);
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -914,6 +1067,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 );
                 dialog.update_fonts();
                 dialog.layout();
+                let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
@@ -924,8 +1078,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 dialog.paint();
                 LRESULT(0)
             }
-            WM_DRAWITEM if lparam.0 != 0 => {
-                dialog.draw_button(&*(lparam.0 as *const DRAWITEMSTRUCT));
+            WM_DRAWITEM => {
+                let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(1)
             }
             _ => return None,
