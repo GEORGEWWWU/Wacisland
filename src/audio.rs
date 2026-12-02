@@ -1,16 +1,19 @@
 use std::f32::consts::PI;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc, Condvar, Mutex,
+    Arc,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use windows::core::{implement, Result, PCWSTR};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    eConsole, eRender, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE,
     WAVEFORMATEX,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED,
@@ -34,7 +37,7 @@ pub struct AudioSpectrum {
     bands: Arc<[AtomicU32; SPECTRUM_BANDS]>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    wake: Arc<(Mutex<bool>, Condvar)>,
+    worker: Option<thread::Thread>,
 }
 
 impl AudioSpectrum {
@@ -48,34 +51,32 @@ impl AudioSpectrum {
         ]);
         let active = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(false), Condvar::new()));
-
         let b_clone = Arc::clone(&bands);
         let a_clone = Arc::clone(&active);
         let s_clone = Arc::clone(&stop);
-        let w_clone = Arc::clone(&wake);
 
-        let _ = thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("wacisland-wasapi".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                wasapi_worker(b_clone, a_clone, s_clone, w_clone);
-            });
+                wasapi_worker(b_clone, a_clone, s_clone);
+            })
+            .ok()
+            .map(|handle| handle.thread().clone());
 
         Self {
             bands,
             active,
             stop,
-            wake,
+            worker,
         }
     }
 
     pub fn set_active(&self, enabled: bool) {
-        let prev = self.active.swap(enabled, Ordering::Relaxed);
+        let prev = self.active.swap(enabled, Ordering::Release);
         if prev != enabled {
-            if let Ok(mut guard) = self.wake.0.lock() {
-                *guard = enabled;
-                self.wake.1.notify_one();
+            if let Some(worker) = &self.worker {
+                worker.unpark();
             }
             if !enabled {
                 for b in self.bands.iter() {
@@ -100,11 +101,70 @@ impl AudioSpectrum {
 
 impl Drop for AudioSpectrum {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.active.store(false, Ordering::Relaxed);
-        if let Ok(mut guard) = self.wake.0.lock() {
-            *guard = true;
-            self.wake.1.notify_one();
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            worker.unpark();
+        }
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DefaultOutputNotification {
+    changed: Arc<AtomicBool>,
+    worker: thread::Thread,
+}
+
+impl IMMNotificationClient_Impl for DefaultOutputNotification_Impl {
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
+        if flow == eRender && role == eConsole {
+            self.changed.store(true, Ordering::Release);
+            self.worker.unpark();
+        }
+        Ok(())
+    }
+
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct EndpointNotifications {
+    enumerator: IMMDeviceEnumerator,
+    callback: IMMNotificationClient,
+}
+
+impl EndpointNotifications {
+    fn register(changed: Arc<AtomicBool>) -> Result<Self> {
+        let callback = DefaultOutputNotification {
+            changed,
+            worker: thread::current(),
+        }
+        .into();
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            enumerator.RegisterEndpointNotificationCallback(&callback)?;
+            Ok(Self { enumerator, callback })
+        }
+    }
+}
+
+impl Drop for EndpointNotifications {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.callback);
         }
     }
 }
@@ -216,10 +276,9 @@ fn wasapi_worker(
     bands_out: Arc<[AtomicU32; SPECTRUM_BANDS]>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    wake: Arc<(Mutex<bool>, Condvar)>,
 ) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+        return;
     }
 
     // Precomputed Hann window + zero-allocation 2048-pt FFT ring/work buffers
@@ -239,28 +298,56 @@ fn wasapi_worker(
     let mut peak_agc = 0.18f32;
 
     let mut session: Option<CaptureSession> = None;
+    let output_changed = Arc::new(AtomicBool::new(false));
+    let mut notifications = None;
+    let mut next_registration = Instant::now();
 
-    while !stop.load(Ordering::Relaxed) {
-        if !active.load(Ordering::Relaxed) {
-            if session.is_some() {
-                session = None;
-                smooth = [0.0; SPECTRUM_BANDS];
+    while !stop.load(Ordering::Acquire) {
+        if !active.load(Ordering::Acquire) {
+            if session.take().is_some() {
+                for band in bands_out.iter() {
+                    band.store(0.0f32.to_bits(), Ordering::Relaxed);
+                }
                 logger::info("AUDIO", "WASAPI loopback suspended (idle/paused)");
             }
-            if let Ok(mut guard) = wake.0.lock() {
-                while !active.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-                    guard = wake.1.wait(guard).unwrap_or_else(|err| err.into_inner());
-                }
+            if !active.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                thread::park();
             }
             continue;
         }
 
+        if notifications.is_none() && Instant::now() >= next_registration {
+            match EndpointNotifications::register(Arc::clone(&output_changed)) {
+                Ok(subscription) => {
+                    notifications = Some(subscription);
+                    // The default may have changed while registration was unavailable.
+                    output_changed.store(true, Ordering::Release);
+                }
+                Err(err) => {
+                    logger::warn("AUDIO", &format!("WASAPI device notifications unavailable: {err}"));
+                    next_registration = Instant::now() + Duration::from_secs(5);
+                }
+            }
+        }
+
+        // Consume the notification before opening so changes during open stay pending.
+        if output_changed.swap(false, Ordering::AcqRel) && session.take().is_some() {
+            logger::info("AUDIO", "Default audio output changed; reopening WASAPI loopback");
+        }
+
         if session.is_none() {
+            for band in bands_out.iter() {
+                band.store(0.0f32.to_bits(), Ordering::Relaxed);
+            }
             session = CaptureSession::open();
             if session.is_none() {
-                thread::sleep(Duration::from_millis(400));
+                thread::park_timeout(Duration::from_millis(400));
                 continue;
             }
+            ring.fill(0.0);
+            ring_pos = 0;
+            smooth = [0.0; SPECTRUM_BANDS];
+            peak_agc = 0.18;
         }
 
         let mut device_lost = false;
@@ -338,7 +425,10 @@ fn wasapi_worker(
                     }
                 }
 
-                let _ = unsafe { cap.capture.ReleaseBuffer(num_frames) };
+                if unsafe { cap.capture.ReleaseBuffer(num_frames) }.is_err() {
+                    device_lost = true;
+                    break;
+                }
             }
 
             if !device_lost {
@@ -428,14 +518,18 @@ fn wasapi_worker(
         if device_lost {
             logger::warn("AUDIO", "WASAPI audio endpoint invalidated; reopening...");
             session = None;
-            thread::sleep(Duration::from_millis(250));
+            for band in bands_out.iter() {
+                band.store(0.0f32.to_bits(), Ordering::Relaxed);
+            }
+            thread::park_timeout(Duration::from_millis(250));
         } else {
             // A new spectrum sample for each ambient frame is sufficient.
-            thread::sleep(Duration::from_millis(16));
+            thread::park_timeout(Duration::from_millis(16));
         }
     }
 
     drop(session);
+    drop(notifications);
     unsafe {
         CoUninitialize();
     }
@@ -487,6 +581,33 @@ fn fft_radix2(re: &mut [f32], im: &mut [f32], twiddles: &[(f32, f32)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Media::Audio::{eCapture, eCommunications};
+
+    #[test]
+    fn only_default_playback_changes_request_reopen() {
+        let changed = Arc::new(AtomicBool::new(false));
+        let callback: IMMNotificationClient = DefaultOutputNotification {
+            changed: Arc::clone(&changed),
+            worker: thread::current(),
+        }
+        .into();
+
+        unsafe {
+            callback
+                .OnDefaultDeviceChanged(eCapture, eConsole, PCWSTR::null())
+                .unwrap();
+            callback
+                .OnDefaultDeviceChanged(eRender, eCommunications, PCWSTR::null())
+                .unwrap();
+            assert!(!changed.load(Ordering::Acquire));
+
+            // Windows supplies a null endpoint ID when there is no default device left.
+            callback
+                .OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null())
+                .unwrap();
+            assert!(changed.swap(false, Ordering::AcqRel));
+        }
+    }
 
     #[test]
     fn precomputed_twiddles_keep_frequency_bins_in_place() {
