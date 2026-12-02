@@ -35,7 +35,7 @@ fn main() {
 }
 
 fn generate_ico(path: &Path) -> std::io::Result<()> {
-    let sizes: &[u32] = &[16, 24, 32, 48, 64, 128, 256];
+    let sizes: &[u32] = &[16, 24, 32, 48, 256];
     let mut png_blobs: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
 
     for &size in sizes {
@@ -45,6 +45,8 @@ fn generate_ico(path: &Path) -> std::io::Result<()> {
             let mut encoder = png::Encoder::new(&mut buf, size, size);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Best);
+            encoder.set_filter(png::FilterType::Paeth);
             let mut writer = encoder.write_header().expect("png header");
             writer.write_image_data(&rgba).expect("png data");
         }
