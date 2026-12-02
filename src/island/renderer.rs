@@ -93,6 +93,7 @@ pub struct IslandRenderer {
     fmt_badge: IDWriteTextFormat,
     fmt_time_left: IDWriteTextFormat,
     fmt_time_right: IDWriteTextFormat,
+    fmt_timeline_unavailable: IDWriteTextFormat,
 
     dpi: f32,
     canvas_w_dip: f32,
@@ -186,6 +187,14 @@ impl IslandRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
+        let fmt_timeline_unavailable = gpu.create_text_format(
+            font,
+            8.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
 
         let blur_effect = gpu.create_gaussian_blur_effect(dc)?;
         let solid_brush = unsafe { dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)? };
@@ -199,6 +208,7 @@ impl IslandRenderer {
             fmt_badge,
             fmt_time_left,
             fmt_time_right,
+            fmt_timeline_unavailable,
             dpi,
             canvas_w_dip: MIN_CANVAS_W_DIP,
             blur_effect,
@@ -1094,14 +1104,12 @@ impl IslandRenderer {
                 media.live_position_secs()
             };
             let left_s = format_mmss(cur_secs);
-            let right_s = if has_timeline {
-                format_mmss(media.duration_secs)
+            let duration_label;
+            let (right_s, right_format) = if has_timeline {
+                duration_label = format_mmss(media.duration_secs);
+                (duration_label.as_str(), &self.fmt_time_right)
             } else {
-                let platform = match media.source_app.as_str() {
-                    "网易云音乐" => "网易云",
-                    name => name,
-                };
-                format!("{platform}未提供歌曲进度")
+                ("未提供歌曲进度", &self.fmt_timeline_unavailable)
             };
             self.solid_brush.SetColor(&fg_secondary);
             draw_text(
@@ -1118,8 +1126,8 @@ impl IslandRenderer {
             );
             draw_text(
                 dc,
-                &right_s,
-                &self.fmt_time_right,
+                right_s,
+                right_format,
                 D2D_RECT_F {
                     left: pb.x + 56.0,
                     top: pb.y + 6.0,
