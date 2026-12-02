@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use crate::logger;
 
+pub const MAX_SPRING_BOUNCE: u32 = 40;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassMaterial {
     #[serde(alias = "Obsidian")]
@@ -76,6 +78,7 @@ pub struct AppConfig {
     pub show_when_idle: bool,
     pub show_visualizer: bool,
     pub spring_stiffness: f32,
+    pub spring_bounce: u32,
     pub theme_mode: ThemeMode,
     pub hidden: bool,
 }
@@ -104,6 +107,7 @@ impl Default for AppConfig {
             show_when_idle: true,
             show_visualizer: true,
             spring_stiffness: 290.0,
+            spring_bounce: 34,
             theme_mode: ThemeMode::Auto,
             hidden: false,
         }
@@ -182,5 +186,6 @@ impl AppConfig {
         self.expand_delay_ms = self.expand_delay_ms.min(800);
         self.collapse_delay_ms = self.collapse_delay_ms.min(1500);
         self.spring_stiffness = self.spring_stiffness.clamp(160.0, 460.0);
+        self.spring_bounce = self.spring_bounce.min(MAX_SPRING_BOUNCE);
     }
 }

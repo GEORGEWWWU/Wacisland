@@ -61,24 +61,24 @@ impl Default for MediaSnapshot {
 }
 
 impl MediaSnapshot {
+    pub fn has_timeline(&self) -> bool {
+        self.has_session && self.duration_secs > 0.0
+    }
+
     /// Smoothly interpolated playback position in seconds.
     pub fn live_position_secs(&self) -> f64 {
-        if !self.has_session {
+        if !self.has_timeline() {
             return 0.0;
         }
         let mut pos = self.position_secs;
         if self.is_playing {
             pos += self.captured_at.elapsed().as_secs_f64();
         }
-        if self.duration_secs > 0.0 {
-            pos.clamp(0.0, self.duration_secs)
-        } else {
-            pos.max(0.0)
-        }
+        pos.clamp(0.0, self.duration_secs)
     }
 
     pub fn progress_ratio(&self) -> f32 {
-        if self.duration_secs <= 0.1 {
+        if !self.has_timeline() {
             return 0.0;
         }
         (self.live_position_secs() / self.duration_secs).clamp(0.0, 1.0) as f32
@@ -359,7 +359,7 @@ fn poll_smtc(
         .ok()
         .and_then(|info| info.Controls().ok())
         .and_then(|c| c.IsPlaybackPositionEnabled().ok())
-        .unwrap_or(true);
+        .unwrap_or(false);
 
     let (title, artist, album, thumb_ref) = match session.TryGetMediaPropertiesAsync() {
         Ok(op) => match op.get() {
@@ -431,10 +431,12 @@ fn poll_smtc(
 
     let changed = !guard.has_session
         || guard.is_playing != is_playing
+        || guard.app_id != app_id
+        || guard.can_seek != can_seek
         || guard.title != title
         || guard.artist != artist
         || guard.art_revision != *art_rev
-        || (guard.duration_secs - duration_secs).abs() > 0.5
+        || guard.duration_secs != duration_secs
         || (guard.live_position_secs() - position_secs).abs() > 1.3;
 
     guard.has_session = true;
@@ -474,11 +476,14 @@ fn read_timeline(
     let Ok(tl) = session.GetTimelineProperties() else {
         return (0.0, 0.0);
     };
-    let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
-    let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
-    let pos = tl.Position().map(|t| t.Duration).unwrap_or(0);
-    let duration_secs = ((end - start).max(0) as f64) / 10_000_000.0;
-    let mut pos_secs = ((pos - start).max(0) as f64) / 10_000_000.0;
+    let (Ok(start), Ok(end), Ok(pos)) = (tl.StartTime(), tl.EndTime(), tl.Position()) else {
+        return (0.0, 0.0);
+    };
+    if end.Duration <= start.Duration {
+        return (0.0, 0.0);
+    }
+    let duration_secs = end.Duration.saturating_sub(start.Duration) as f64 / 10_000_000.0;
+    let mut pos_secs = pos.Duration.saturating_sub(start.Duration) as f64 / 10_000_000.0;
 
     // Account for time elapsed since player last pushed LastUpdatedTime
     if is_playing {
@@ -492,10 +497,7 @@ fn read_timeline(
             }
         }
     }
-    if duration_secs > 0.0 {
-        pos_secs = pos_secs.clamp(0.0, duration_secs);
-    }
-    (pos_secs, duration_secs)
+    (pos_secs.clamp(0.0, duration_secs), duration_secs)
 }
 
 fn current_filetime_100ns() -> i64 {

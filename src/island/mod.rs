@@ -198,6 +198,7 @@ impl IslandWindow {
             );
 
             let k = cfg.spring_stiffness;
+            let bounce = cfg.spring_bounce as f32 / 100.0;
             let now = Instant::now();
 
             Ok(Self {
@@ -212,10 +213,10 @@ impl IslandWindow {
                 target_bitmap,
                 composition,
                 renderer,
-                width_spring: Spring::new(init_w, k, 0.78),
-                height_spring: Spring::new(init_h, k, 0.78),
-                radius_spring: Spring::new(init_r, k, 0.82),
-                morph_spring: Spring::new(0.0, k * 1.05, 0.86),
+                width_spring: Spring::new(init_w, k, bounce),
+                height_spring: Spring::new(init_h, k, bounce),
+                radius_spring: Spring::new(init_r, k, bounce),
+                morph_spring: Spring::new(0.0, k * 1.05, 0.0),
                 track_blur_pulse: 0.0,
                 last_track_rev: 0,
                 expanded: false,
@@ -283,10 +284,11 @@ impl IslandWindow {
             );
         }
         let k = cfg.spring_stiffness;
-        self.width_spring.set_tuning(k, 0.78);
-        self.height_spring.set_tuning(k, 0.78);
-        self.radius_spring.set_tuning(k, 0.82);
-        self.morph_spring.set_tuning(k * 1.05, 0.86);
+        let bounce = cfg.spring_bounce as f32 / 100.0;
+        self.width_spring.set_tuning(k, bounce);
+        self.height_spring.set_tuning(k, bounce);
+        self.radius_spring.set_tuning(k, bounce);
+        self.morph_spring.set_tuning(k * 1.05, 0.0);
         self.dirty = true;
     }
 
@@ -353,18 +355,16 @@ impl IslandWindow {
             return false;
         }
         let springs_moving = self.is_morph_active();
-        let ambient_playing =
-            media.has_session && media.is_playing && (cfg.show_visualizer || self.expanded);
+        let ambient_playing = media.has_session && media.is_playing
+            && (cfg.show_visualizer || (self.expanded && media.has_timeline()));
         self.dirty || springs_moving || ambient_playing || self.dragging_seek
     }
 
     fn is_morph_active(&self) -> bool {
-        (self.width_spring.value - self.width_spring.target).abs() >= 0.05
-            || self.width_spring.velocity.abs() >= 0.25
-            || (self.height_spring.value - self.height_spring.target).abs() >= 0.05
-            || self.height_spring.velocity.abs() >= 0.25
-            || (self.radius_spring.value - self.radius_spring.target).abs() >= 0.05
-            || (self.morph_spring.value - self.morph_spring.target).abs() >= 0.01
+        self.width_spring.is_active(0.05)
+            || self.height_spring.is_active(0.05)
+            || self.radius_spring.is_active(0.05)
+            || self.morph_spring.is_active(0.001)
             || self.track_blur_pulse > 0.005
     }
 
@@ -640,7 +640,7 @@ impl IslandWindow {
             let ratio = self.seek_preview.take();
             self.dirty = true;
             if let Some(r) = ratio {
-                if media.duration_secs > 0.5 {
+                if media.can_seek && media.has_timeline() {
                     let target_s = (r as f64) * media.duration_secs;
                     logger::info("UI", &format!("Seek bar dragged to {:.1}s", target_s));
                     return IslandEvent::MediaCmd(MediaCommand::SeekSeconds(target_s));
@@ -789,14 +789,17 @@ impl IslandWindow {
         self.radius_spring.set_target(target_r);
         self.morph_spring.set_target(target_morph);
 
-        let a1 = self.width_spring.update(dt);
-        let a2 = self.height_spring.update(dt);
-        let a3 = self.radius_spring.update(dt);
-        let a4 = self.morph_spring.update(dt);
+        let was_morph_active = self.is_morph_active();
+        let a1 = self.width_spring.update(dt, 0.05);
+        let a2 = self.height_spring.update(dt, 0.05);
+        let a3 = self.radius_spring.update(dt, 0.05);
+        let a4 = self.morph_spring.update(dt, 0.001);
 
-        let fast_animating = a1 || a2 || a3 || a4 || self.track_blur_pulse > 0.005 || self.dragging_seek;
-        let ambient_playing =
-            media.has_session && media.is_playing && (cfg.show_visualizer || self.expanded);
+        let morph_active = a1 || a2 || a3 || a4;
+        self.dirty |= was_morph_active && !morph_active;
+        let fast_animating = morph_active || self.track_blur_pulse > 0.005 || self.dragging_seek;
+        let ambient_playing = media.has_session && media.is_playing
+            && (cfg.show_visualizer || (self.expanded && media.has_timeline()));
 
         if !self.dirty && !fast_animating && !ambient_playing {
             self.set_perf_timer(false);
@@ -820,8 +823,8 @@ impl IslandWindow {
         }
 
         let pill_w = self.width_spring.value.clamp(72.0, self.canvas_w_dip - 8.0);
-        let pill_h = self.height_spring.value.clamp(22.0, CANVAS_H_DIP - 16.0);
-        let corner_r = self.radius_spring.value.clamp(10.0, pill_h * 0.5);
+        let pill_h = self.height_spring.value.clamp(18.0, CANVAS_H_DIP - 16.0);
+        let corner_r = self.radius_spring.value.clamp(9.0, pill_h * 0.5);
         let morph_t = clamp01(self.morph_spring.value);
 
         // 1. Update HWND hit-test region & live Windows.UI.Composition Desktop Backdrop Blur clip

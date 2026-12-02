@@ -108,14 +108,16 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32, opacity: f32) -> String {
             r#"<rect x="6.5" y="4.5" width="4" height="15" rx="1.6" fill="{c}" fill-opacity="{o:.2}"/><rect x="13.5" y="4.5" width="4" height="15" rx="1.6" fill="{c}" fill-opacity="{o:.2}"/>"#,
             c = color, o = opacity
         ),
-        IconKind::SkipPrev => format!(
-            r#"<rect x="5" y="5.5" width="2.4" height="13" rx="1.2" fill="{c}" fill-opacity="{o:.2}"/><path d="M18.5 6.4C18.5 5.6 17.6 5.1 16.92 5.55L9.6 10.4C9.0 10.8 9.0 11.7 9.6 12.1L16.92 16.95C17.6 17.4 18.5 16.9 18.5 16.1Z" fill="{c}" fill-opacity="{o:.2}"/>"#,
-            c = color, o = opacity
-        ),
-        IconKind::SkipNext => format!(
-            r#"<rect x="16.6" y="5.5" width="2.4" height="13" rx="1.2" fill="{c}" fill-opacity="{o:.2}"/><path d="M5.5 6.4C5.5 5.6 6.4 5.1 7.08 5.55L14.4 10.4C15.0 10.8 15.0 11.7 14.4 12.1L7.08 16.95C6.4 17.4 5.5 16.9 5.5 16.1Z" fill="{c}" fill-opacity="{o:.2}"/>"#,
-            c = color, o = opacity
-        ),
+        IconKind::SkipPrev | IconKind::SkipNext => {
+            let transform = if icon == IconKind::SkipPrev {
+                "matrix(-1 0 0 1 24 0)"
+            } else {
+                "matrix(1 0 0 1 0 0)"
+            };
+            format!(
+                r#"<path transform="{transform}" d="M1.5 6.8Q1.5 5.4 2.8 6.1L11.5 11.1Q12.8 12 11.5 12.9L2.8 17.9Q1.5 18.6 1.5 17.2ZM12 6.8Q12 5.4 13.3 6.1L22 11.1Q23.3 12 22 12.9L13.3 17.9Q12 18.6 12 17.2Z" fill="{color}" fill-opacity="{opacity:.2}"/>"#
+            )
+        }
         IconKind::Music => format!(
             r#"<path d="M9 18V6.5L19 4.5V16" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.5" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2"/><circle cx="16.5" cy="16" r="2.5" fill="none" stroke="{c}" stroke-opacity="{o:.2}" stroke-width="2"/>"#,
             c = color, o = opacity

@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, ThemeMode,
+    MAX_SPRING_BOUNCE,
 };
 use crate::gfx::backdrop::{
     set_win10_swca_acrylic, CompositionHost, WindowSwapChainComposition,
@@ -188,6 +189,7 @@ pub enum ResetField {
     TopOffset,
     ExpandedWidth,
     SpringStiffness,
+    SpringBounce,
 }
 
 impl ResetField {
@@ -214,6 +216,7 @@ impl ResetField {
             Self::TopOffset => (cfg.top_offset - def.top_offset).abs() > 0.1,
             Self::ExpandedWidth => (cfg.expanded_width - def.expanded_width).abs() > 0.1,
             Self::SpringStiffness => (cfg.spring_stiffness - def.spring_stiffness).abs() > 0.1,
+            Self::SpringBounce => cfg.spring_bounce != def.spring_bounce,
         }
     }
 
@@ -243,6 +246,7 @@ impl ResetField {
             Self::TopOffset => cfg.top_offset = def.top_offset,
             Self::ExpandedWidth => cfg.expanded_width = def.expanded_width,
             Self::SpringStiffness => cfg.spring_stiffness = def.spring_stiffness,
+            Self::SpringBounce => cfg.spring_bounce = def.spring_bounce,
         }
         true
     }
@@ -274,6 +278,7 @@ pub enum ControlId {
     SliderTopOffset,
     SliderExpandedWidth,
     SliderStiffness,
+    SliderBounce,
     BtnOpenRepo,
     BtnOpenHomepage,
     BtnOpenBlog,
@@ -550,6 +555,7 @@ impl SettingsWindow {
                     | ControlId::SliderTopOffset
                     | ControlId::SliderExpandedWidth
                     | ControlId::SliderStiffness
+                    | ControlId::SliderBounce
                     | ControlId::BtnOpenRepo
                     | ControlId::BtnOpenHomepage
                     | ControlId::BtnOpenBlog
@@ -691,7 +697,8 @@ impl SettingsWindow {
             | ControlId::SliderCollapseDelay
             | ControlId::SliderTopOffset
             | ControlId::SliderExpandedWidth
-            | ControlId::SliderStiffness => {
+            | ControlId::SliderStiffness
+            | ControlId::SliderBounce => {
                 self.dragging_slider = Some(hit);
                 unsafe {
                     SetCapture(self.hwnd);
@@ -1607,7 +1614,7 @@ impl SettingsWindow {
         self.push_reset_btn(r4, ResetField::CollapseDelay, cfg, theme);
 
         // Card 2: Geometry & Spring Physics
-        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: row_h * 3.0 };
+        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: row_h * 4.0 };
         draw_card(&self.dc, card2, theme);
 
         let g1 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
@@ -1654,7 +1661,7 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, g4, IconKind::Sparkles,
             "弹簧动画劲度",
-            "数值越高展开回弹越干脆敏捷，数值越低越柔和",
+            "数值越高，展开和收缩的动作越快",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s5 = Rect { x: g4.x + g4.w - 226.0, y: g4.y + 12.0, w: 128.0, h: 24.0 };
@@ -1667,6 +1674,26 @@ impl SettingsWindow {
             theme, &self.fmt_badge,
         );
         self.push_reset_btn(g4, ResetField::SpringStiffness, cfg, theme);
+
+        self.draw_divider(card2.x + 12.0, card2.y + row_h * 3.0, card2.w - 24.0, theme);
+
+        let g5 = Rect { x: card2.x, y: card2.y + row_h * 3.0, w: card2.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, g5, IconKind::Sparkles,
+            "变形回弹幅度",
+            "数值越高，展开和收缩到位后的回弹越明显",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
+        );
+        let s6 = Rect { x: g5.x + g5.w - 226.0, y: g5.y + 12.0, w: 128.0, h: 24.0 };
+        self.zones.push(HitZone { id: ControlId::SliderBounce, rect: s6 });
+        draw_slider(
+            &self.dc, s6, cfg.spring_bounce as f32 / MAX_SPRING_BOUNCE as f32,
+            &format!("{}%", cfg.spring_bounce),
+            self.hovered == Some(ControlId::SliderBounce),
+            self.dragging_slider == Some(ControlId::SliderBounce),
+            theme, &self.fmt_badge,
+        );
+        self.push_reset_btn(g5, ResetField::SpringBounce, cfg, theme);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1968,6 +1995,13 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             let v = (160.0 + r * 300.0).round();
             if (cfg.spring_stiffness - v).abs() > 0.1 {
                 cfg.spring_stiffness = v;
+                return true;
+            }
+        }
+        ControlId::SliderBounce => {
+            let v = (r * MAX_SPRING_BOUNCE as f32).round() as u32;
+            if cfg.spring_bounce != v {
+                cfg.spring_bounce = v;
                 return true;
             }
         }

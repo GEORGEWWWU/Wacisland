@@ -44,6 +44,11 @@ pub enum HitTarget {
     ProgressBar,
 }
 
+enum CoverStyle {
+    Compact { dimmed: bool },
+    Expanded,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Rect {
     pub x: f32,
@@ -375,11 +380,15 @@ impl IslandRenderer {
                 w: (pill.w - 32.0).max(40.0),
                 h: 4.0,
             };
-            self.layout.progress_hit = Rect {
-                x: pill.x + 12.0,
-                y: pill.y + 70.0,
-                w: (pill.w - 24.0).max(40.0),
-                h: 22.0,
+            self.layout.progress_hit = if media.has_timeline() && media.can_seek {
+                Rect {
+                    x: pill.x + 12.0,
+                    y: pill.y + 70.0,
+                    w: (pill.w - 24.0).max(40.0),
+                    h: 22.0,
+                }
+            } else {
+                Rect::default()
             };
             let cx = pill.x + pill.w * 0.5;
             let cy = pill.y + pill.h - 26.0;
@@ -753,7 +762,13 @@ impl IslandRenderer {
             w: art_size,
             h: art_size,
         };
-        self.draw_album_art(dc, art_rect, 5.0, alpha, !media.is_playing, is_dark);
+        self.draw_album_art(
+            dc,
+            art_rect,
+            alpha,
+            CoverStyle::Compact { dimmed: !media.is_playing },
+            is_dark,
+        );
 
         let right_reserved = if cfg.show_visualizer { 32.0 } else { 8.0 };
         if cfg.show_visualizer {
@@ -888,28 +903,14 @@ impl IslandRenderer {
         // --- Active Media Expanded Card (iOS 2.3:1 proportion: 326 x 142) ---
         let [ar, ag, ab] = self.accent_rgb;
 
-        // 1. 50x50 Album Cover with subtle halo
+        // 1. Album cover
         let art_rect = Rect {
             x: pill.x + 16.0,
             y: pill.y + 15.0,
             w: 50.0,
             h: 50.0,
         };
-        unsafe {
-            self.solid_brush.SetColor(&rgba(ar, ag, ab, 0.20 * alpha));
-            let hrect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: art_rect.x - 2.0,
-                    top: art_rect.y + 2.0,
-                    right: art_rect.x + art_rect.w + 2.0,
-                    bottom: art_rect.y + art_rect.h + 4.0,
-                },
-                radiusX: 12.0,
-                radiusY: 12.0,
-            };
-            dc.FillRoundedRectangle(&hrect, &self.solid_brush);
-        }
-        self.draw_album_art(dc, art_rect, 10.0, alpha, false, is_dark);
+        self.draw_album_art(dc, art_rect, alpha, CoverStyle::Expanded, is_dark);
 
         // 2. Track Title + Artist + Compact Source App Badge
         let text_x = art_rect.x + art_rect.w + 12.0;
@@ -1021,7 +1022,10 @@ impl IslandRenderer {
 
         // 4. Interactive Timeline Progress Bar + Timestamps
         let pb = self.layout.progress_bar;
-        let is_prog_hover = hover == HitTarget::ProgressBar || seek_preview.is_some();
+        let has_timeline = media.has_timeline();
+        let can_seek = has_timeline && media.can_seek;
+        let seek_preview = seek_preview.filter(|_| can_seek);
+        let is_prog_hover = can_seek && (hover == HitTarget::ProgressBar || seek_preview.is_some());
         let bar_h = if is_prog_hover { 5.5 } else { 3.8 };
         let bar_y = pb.y + (pb.h - bar_h) * 0.5;
         let ratio = seek_preview.unwrap_or_else(|| media.progress_ratio());
@@ -1070,7 +1074,7 @@ impl IslandRenderer {
                 );
             }
 
-            if is_prog_hover && media.duration_secs > 0.5 {
+            if is_prog_hover {
                 let kx = pb.x + fill_w;
                 let ky = bar_y + bar_h * 0.5;
                 self.solid_brush.SetColor(&fg_primary);
@@ -1090,10 +1094,14 @@ impl IslandRenderer {
                 media.live_position_secs()
             };
             let left_s = format_mmss(cur_secs);
-            let right_s = if media.duration_secs > 0.5 {
+            let right_s = if has_timeline {
                 format_mmss(media.duration_secs)
             } else {
-                "--:--".to_string()
+                let platform = match media.source_app.as_str() {
+                    "网易云音乐" => "网易云",
+                    name => name,
+                };
+                format!("{platform}未提供歌曲进度")
             };
             self.solid_brush.SetColor(&fg_secondary);
             draw_text(
@@ -1113,7 +1121,7 @@ impl IslandRenderer {
                 &right_s,
                 &self.fmt_time_right,
                 D2D_RECT_F {
-                    left: pb.x + pb.w - 56.0,
+                    left: pb.x + 56.0,
                     top: pb.y + 6.0,
                     right: pb.x + pb.w,
                     bottom: pb.y + 20.0,
@@ -1127,8 +1135,7 @@ impl IslandRenderer {
             dc,
             self.layout.btn_prev,
             IconKind::SkipPrev,
-            17.0,
-            false,
+            29.0,
             hover == HitTarget::BtnPrev,
             pressed == HitTarget::BtnPrev,
             alpha,
@@ -1142,8 +1149,7 @@ impl IslandRenderer {
             } else {
                 IconKind::Play
             },
-            18.5,
-            true,
+            36.0,
             hover == HitTarget::BtnPlayPause,
             pressed == HitTarget::BtnPlayPause,
             alpha,
@@ -1153,8 +1159,7 @@ impl IslandRenderer {
             dc,
             self.layout.btn_next,
             IconKind::SkipNext,
-            17.0,
-            false,
+            29.0,
             hover == HitTarget::BtnNext,
             pressed == HitTarget::BtnNext,
             alpha,
@@ -1169,7 +1174,6 @@ impl IslandRenderer {
         rect: Rect,
         icon: IconKind,
         icon_size: f32,
-        primary: bool,
         hovered: bool,
         pressed: bool,
         alpha: f32,
@@ -1186,19 +1190,13 @@ impl IslandRenderer {
         };
         let rad = rect.w * 0.5 * scale;
 
-        unsafe {
-            if primary {
-                let bg_a = if pressed {
-                    0.88
-                } else if hovered {
-                    1.0
-                } else {
-                    0.94
-                };
+        if hovered || pressed {
+            unsafe {
+                let bg_a = if pressed { 0.20 } else { 0.12 };
                 let fill_c = if is_dark {
-                    rgba(0.96, 0.96, 0.97, bg_a * alpha)
+                    rgba(1.0, 1.0, 1.0, bg_a * alpha)
                 } else {
-                    rgba(0.095, 0.095, 0.105, bg_a * alpha)
+                    rgba(0.0, 0.0, 0.0, bg_a * alpha)
                 };
                 self.solid_brush.SetColor(&fill_c);
                 dc.FillEllipse(
@@ -1209,63 +1207,32 @@ impl IslandRenderer {
                     },
                     &self.solid_brush,
                 );
-                self.svg.draw(
-                    dc,
-                    icon,
-                    cx,
-                    cy,
-                    icon_size * scale,
-                    if is_dark { 0x141417 } else { 0xFFFFFF },
-                    0.96 * alpha,
-                );
-            } else {
-                let bg_a = if pressed {
-                    0.20
-                } else if hovered {
-                    0.12
-                } else {
-                    0.0
-                };
-                if bg_a > 0.01 {
-                    let fill_c = if is_dark {
-                        rgba(1.0, 1.0, 1.0, bg_a * alpha)
-                    } else {
-                        rgba(0.0, 0.0, 0.0, bg_a * alpha)
-                    };
-                    self.solid_brush.SetColor(&fill_c);
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: rad,
-                            radiusY: rad,
-                        },
-                        &self.solid_brush,
-                    );
-                }
-                self.svg.draw(
-                    dc,
-                    icon,
-                    cx,
-                    cy,
-                    icon_size * scale,
-                    if is_dark { 0xF4F4F5 } else { 0x18181B },
-                    if hovered { 1.0 * alpha } else { 0.86 * alpha },
-                );
             }
         }
+        self.svg.draw(
+            dc,
+            icon,
+            cx,
+            cy,
+            icon_size * scale,
+            if is_dark { 0xF4F4F5 } else { 0x18181B },
+            0.98 * alpha,
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_album_art(
         &mut self,
         dc: &ID2D1DeviceContext5,
         rect: Rect,
-        radius: f32,
         alpha: f32,
-        dimmed: bool,
+        style: CoverStyle,
         is_dark: bool,
     ) {
         let [ar, ag, ab] = self.accent_rgb;
+        let (radius, dimmed) = match style {
+            CoverStyle::Compact { dimmed } => (5.0, dimmed),
+            CoverStyle::Expanded => (14.0, false),
+        };
         unsafe {
             let rr = D2D1_ROUNDED_RECT {
                 rect: rect.d2d(),
@@ -1307,6 +1274,16 @@ impl IslandRenderer {
                     dc.PopLayer();
                     std::mem::ManuallyDrop::drop(&mut params.geometricMask);
                 }
+                if matches!(style, CoverStyle::Expanded) {
+                    return;
+                }
+            } else if matches!(style, CoverStyle::Expanded) {
+                let tone = if is_dark { 1.0 } else { 0.0 };
+                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.07 * alpha));
+                dc.FillRoundedRectangle(&rr, &self.solid_brush);
+                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.12 * alpha));
+                dc.DrawRoundedRectangle(&rr, &self.solid_brush, 0.7, None);
+                return;
             } else {
                 // Stylish fallback gradient cover with SVG music icon
                 let stops = [
