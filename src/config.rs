@@ -146,7 +146,7 @@ impl Default for AppConfig {
             hidden: false,
             hide_in_fullscreen: false,
             hide_from_capture: false,
-            auto_check_updates: false,
+            auto_check_updates: true,
             toast_enabled: true,
             toast_sound: ToastSound::Telegram,
             toast_volume_percent: 50,

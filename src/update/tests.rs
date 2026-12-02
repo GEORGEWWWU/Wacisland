@@ -134,14 +134,19 @@ fn aborts_an_inflight_winhttp_read_without_waiting_for_the_server() {
 }
 
 #[test]
-fn older_config_loads_with_auto_check_off_and_unknown_settings_survive_resave() {
+fn startup_check_defaults_to_on_and_respects_saved_opt_out() {
     let mut cfg: crate::config::AppConfig =
         serde_json::from_str(r#"{"top_offset":18.0,"future_setting":{"data":[1,2,3]}}"#).unwrap();
-    assert!(!cfg.auto_check_updates);
-    cfg.auto_check_updates = true;
+    assert!(cfg.auto_check_updates);
+    cfg.auto_check_updates = false;
     let stored = serde_json::to_value(cfg).unwrap();
     assert_eq!(stored["top_offset"], json!(18.0));
-    assert_eq!(stored["auto_check_updates"], json!(true));
+    assert_eq!(stored["auto_check_updates"], json!(false));
+    assert!(
+        !serde_json::from_value::<crate::config::AppConfig>(stored.clone())
+            .unwrap()
+            .auto_check_updates
+    );
     assert_eq!(stored["future_setting"]["data"], json!([1, 2, 3]));
 }
 
