@@ -11,6 +11,7 @@ mod settings;
 mod smtc;
 mod toast;
 mod tray;
+mod update;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -132,6 +133,9 @@ thread_local! {
 }
 
 fn main() {
+    let Some(update_startup) = update::Startup::from_args() else {
+        return;
+    };
     logger::init();
     let started_at_sign_in = std::env::args_os().any(|arg| arg == "--autostart");
 
@@ -211,8 +215,12 @@ fn main() {
         m.ok()
     };
 
-    if let Err(err) = run_app(activate_msg) {
+    if let Err(err) = run_app(activate_msg, &update_startup) {
         logger::error("BOOT", &format!("Fatal initialization error: {:?}", err));
+        if update_startup.validating() {
+            unsafe { CoUninitialize(); }
+            return;
+        }
         let msg = format!("Wacisland 初始化失败：\n{:?}", err);
         let wmsg = windows::core::HSTRING::from(msg);
         unsafe {
@@ -231,7 +239,7 @@ fn main() {
     }
 }
 
-fn run_app(activate_msg: u32) -> windows::core::Result<()> {
+fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core::Result<()> {
     let cfg = AppConfig::load();
     let gpu = GpuContext::new()?;
     logger::info(
@@ -280,9 +288,17 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
         open_or_focus_settings(&mut state);
     }
 
+    let startup_check = (state.cfg.auto_check_updates && !update_startup.recovered()).then(|| {
+        let anchor = state.settings.as_ref().map_or(HWND::default(), |settings| settings.hwnd);
+        (anchor, state.cfg.theme_mode)
+    });
     APP.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
+    update_startup.started();
+    if let Some((anchor, theme)) = startup_check {
+        update::check(false, anchor, theme);
+    }
 
     // Present at display refresh during interaction and wait for timer
     // messages when the remaining changes are only spectrum or playback time.
@@ -321,8 +337,10 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
                         quit = true;
                         break;
                     }
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    if !update::translate_dialog_message(&msg) {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
                 if quit {
                     break;
@@ -355,12 +373,15 @@ fn run_app(activate_msg: u32) -> windows::core::Result<()> {
                 if !res.as_bool() || res.0 == -1 {
                     break;
                 }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if !update::translate_dialog_message(&msg) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
     }
 
+    update::close();
     APP.with(|cell| {
         *cell.borrow_mut() = None;
     });
@@ -789,6 +810,7 @@ unsafe extern "system" fn settings_wndproc(
     let mut handled = false;
     let mut should_close = false;
     let mut start_drag = false;
+    let mut update_theme = None;
 
     APP.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
@@ -833,6 +855,9 @@ unsafe extern "system" fn settings_wndproc(
                     }
                     SettingsAction::CloseRequested => {
                         should_close = true;
+                    }
+                    SettingsAction::CheckUpdates => {
+                        update_theme = Some(app.cfg.theme_mode);
                     }
                     SettingsAction::MediaCmd(cmd) => {
                         app.smtc.send(cmd);
@@ -884,6 +909,10 @@ unsafe extern "system" fn settings_wndproc(
             _ => {}
         }
     });
+
+    if let Some(theme) = update_theme {
+        update::check(true, hwnd, theme);
+    }
 
     // Run modal window drag OUTSIDE APP RefCell borrow so Wacisland never freezes/drops messages!
     if start_drag {

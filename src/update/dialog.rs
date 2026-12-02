@@ -1,0 +1,898 @@
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::SS_NOPREFIX;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::{download, ignore, ignored_version, latest, Error, Release, Result, Transfer, VERSION};
+use crate::{config::ThemeMode, gfx, logger};
+
+const CLASS: PCWSTR = w!("Wacisland_UpdateDialog");
+const WIDTH: i32 = 360;
+const HEIGHT: i32 = 142;
+const TIMER: usize = 1;
+const FIRST: usize = 101;
+const SECOND: usize = 102;
+const THIRD: usize = 103;
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_CLIPCHILDREN.0);
+const EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(WS_EX_APPWINDOW.0 | WS_EX_CONTROLPARENT.0);
+
+thread_local! {
+    static DIALOG: RefCell<Option<Dialog>> = const { RefCell::new(None) };
+    static STATIC_STYLE: Cell<Option<StaticStyle>> = const { Cell::new(None) };
+}
+
+enum Phase {
+    Checking {
+        worker: Receiver<Result<Option<Release>>>,
+        cancelled: Arc<AtomicBool>,
+        manual: bool,
+    },
+    Offer(Release),
+    Downloading {
+        worker: Receiver<Result<super::install::Prepared>>,
+        transfer: Arc<Transfer>,
+        release: Release,
+        sample: (Instant, u32),
+        speed: f64,
+    },
+    Notice {
+        title: &'static str,
+        detail: String,
+        retry: Option<Release>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Colors {
+    background: COLORREF,
+    text: COLORREF,
+    secondary: COLORREF,
+    border: COLORREF,
+    button: COLORREF,
+    pressed: COLORREF,
+}
+
+#[derive(Clone, Copy)]
+struct StaticStyle {
+    parent: HWND,
+    title: HWND,
+    background: HBRUSH,
+    colors: Colors,
+}
+
+fn rgb(hex: u32) -> COLORREF {
+    COLORREF(((hex & 0xff0000) >> 16) | (hex & 0xff00) | ((hex & 0xff) << 16))
+}
+
+impl Colors {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                background: rgb(0x18181b),
+                text: rgb(0xf4f4f5),
+                secondary: rgb(0xb6b6bd),
+                border: rgb(0x49494e),
+                button: rgb(0x252528),
+                pressed: rgb(0x37373c),
+            }
+        } else {
+            Self {
+                background: rgb(0xf8f8f9),
+                text: rgb(0x18181b),
+                secondary: rgb(0x54545c),
+                border: rgb(0xd2d2d7),
+                button: rgb(0xffffff),
+                pressed: rgb(0xe9e9ec),
+            }
+        }
+    }
+}
+
+struct Dialog {
+    hwnd: HWND,
+    title: HWND,
+    detail: HWND,
+    buttons: [HWND; 3],
+    dpi: u32,
+    fonts: [HFONT; 3],
+    colors: Colors,
+    background: HBRUSH,
+    theme: ThemeMode,
+    phase: Phase,
+}
+
+fn launch_worker<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<Receiver<Result<T>>> {
+    let (send, receive) = mpsc::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _ = send.send(work());
+        })?;
+    Ok(receive)
+}
+
+pub fn check(manual: bool, anchor: HWND, theme: ThemeMode) {
+    let existing = DIALOG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let dialog = slot.as_mut()?;
+        if manual {
+            if let Phase::Checking { manual, .. } = &mut dialog.phase {
+                *manual = true;
+            }
+            dialog.show();
+        }
+        Some(())
+    });
+    if existing.is_some() {
+        return;
+    }
+    match Dialog::create(manual, anchor, theme) {
+        Ok(dialog) => DIALOG.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            *slot = Some(dialog);
+            let dialog = slot.as_mut().unwrap();
+            dialog.refresh();
+            if manual {
+                dialog.show();
+            }
+        }),
+        Err(error) => {
+            logger::warn("UPDATE", &format!("Could not open update window: {error}"));
+            if manual {
+                unsafe {
+                    MessageBoxW(
+                        anchor,
+                        &HSTRING::from(error.to_string()),
+                        w!("Wacisland 更新"),
+                        MB_ICONERROR,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fn translate_dialog_message(message: &MSG) -> bool {
+    let hwnd = DIALOG.with(|slot| slot.borrow().as_ref().map(|dialog| dialog.hwnd));
+    hwnd.is_some_and(|hwnd| unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd).as_bool())
+            && IsDialogMessageW(hwnd, message).as_bool()
+    })
+}
+
+pub fn close() {
+    let dialog = DIALOG.with(|slot| slot.borrow_mut().take());
+    drop(dialog);
+}
+
+impl Dialog {
+    fn create(manual: bool, anchor: HWND, theme: ThemeMode) -> Result<Self> {
+        unsafe {
+            let instance = GetModuleHandleW(None)?;
+            let class = WNDCLASSW {
+                hInstance: instance.into(),
+                lpszClassName: CLASS,
+                lpfnWndProc: Some(wndproc),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hIcon: LoadIconW(instance, PCWSTR(1 as _)).unwrap_or_default(),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let anchor = if anchor.0.is_null() {
+                GetForegroundWindow()
+            } else {
+                anchor
+            };
+            let monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(monitor, &mut info);
+            let work = info.rcWork;
+            let hwnd = CreateWindowExW(
+                EX_STYLE,
+                CLASS,
+                w!("Wacisland 更新"),
+                STYLE,
+                work.left + 16,
+                work.top + 16,
+                WIDTH,
+                HEIGHT,
+                None,
+                None,
+                instance,
+                None,
+            )?;
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let colors = Colors::new(is_dark(theme));
+            let cancelled = Arc::new(AtomicBool::new(false));
+
+            // Keep the HWND owned by Dialog before creating child controls or starting any work.
+            let mut dialog = Self {
+                hwnd,
+                title: HWND::default(),
+                detail: HWND::default(),
+                buttons: [HWND::default(); 3],
+                dpi,
+                fonts: [HFONT::default(); 3],
+                colors,
+                background: CreateSolidBrush(colors.background),
+                theme,
+                phase: Phase::Notice {
+                    title: "",
+                    detail: String::new(),
+                    retry: None,
+                },
+            };
+            dialog.title =
+                dialog.control(w!("STATIC"), WS_VISIBLE | WINDOW_STYLE(SS_NOPREFIX.0), 0)?;
+            dialog.detail =
+                dialog.control(w!("STATIC"), WS_VISIBLE | WINDOW_STYLE(SS_NOPREFIX.0), 0)?;
+            for index in 0..dialog.buttons.len() {
+                dialog.buttons[index] = dialog.control(
+                    w!("BUTTON"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    FIRST + index,
+                )?;
+            }
+            dialog.apply_theme();
+            let (width, height) = dialog.size();
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                work.left + (work.right - work.left - width) / 2,
+                work.top + (work.bottom - work.top - height) / 2,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            dialog.update_fonts();
+            let worker = launch_worker("update-check", {
+                let cancelled = cancelled.clone();
+                move || latest(&cancelled)
+            })?;
+            dialog.phase = Phase::Checking {
+                worker,
+                cancelled,
+                manual,
+            };
+            if SetTimer(hwnd, TIMER, 100, None) == 0 {
+                return Err(windows::core::Error::from_win32().into());
+            }
+            Ok(dialog)
+        }
+    }
+
+    unsafe fn control(&self, class: PCWSTR, style: WINDOW_STYLE, id: usize) -> Result<HWND> {
+        Ok(CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            None,
+            WS_CHILD | style,
+            0,
+            0,
+            0,
+            0,
+            self.hwnd,
+            HMENU(id as _),
+            GetModuleHandleW(None)?,
+            None,
+        )?)
+    }
+
+    fn px(&self, dip: i32) -> i32 {
+        (dip * self.dpi as i32 + 48) / 96
+    }
+
+    fn size(&self) -> (i32, i32) {
+        let mut rect = RECT {
+            right: self.px(WIDTH),
+            bottom: self.px(HEIGHT),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = AdjustWindowRectExForDpi(&mut rect, STYLE, false, EX_STYLE, self.dpi);
+        }
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    fn update_fonts(&mut self) {
+        let face = HSTRING::from("Microsoft YaHei UI");
+        for (index, (height, weight)) in [(23, FW_SEMIBOLD), (13, FW_NORMAL), (13, FW_MEDIUM)]
+            .into_iter()
+            .enumerate()
+        {
+            unsafe {
+                let font = CreateFontW(
+                    -self.px(height),
+                    0,
+                    0,
+                    0,
+                    weight.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.0 as u32,
+                    OUT_DEFAULT_PRECIS.0 as u32,
+                    CLIP_DEFAULT_PRECIS.0 as u32,
+                    CLEARTYPE_QUALITY.0 as u32,
+                    0,
+                    &face,
+                );
+                let old = std::mem::replace(&mut self.fonts[index], font);
+                if index == 0 || index == 1 {
+                    let field = if index == 0 { self.title } else { self.detail };
+                    SendMessageW(field, WM_SETFONT, WPARAM(font.0 as _), LPARAM(1));
+                }
+                if !old.0.is_null() {
+                    let _ = DeleteObject(old);
+                }
+            }
+        }
+    }
+
+    fn apply_theme(&mut self) {
+        let dark = is_dark(self.theme);
+        unsafe {
+            let value = i32::from(dark);
+            let data = std::ptr::from_ref(&value).cast();
+            if DwmSetWindowAttribute(
+                self.hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(20),
+                data,
+                4,
+            )
+            .is_err()
+            {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19),
+                    data,
+                    4,
+                );
+            }
+            self.colors = Colors::new(dark);
+            let _ = DeleteObject(self.background);
+            self.background = CreateSolidBrush(self.colors.background);
+            STATIC_STYLE.set(Some(StaticStyle {
+                parent: self.hwnd,
+                title: self.title,
+                background: self.background,
+                colors: self.colors,
+            }));
+            for (attribute, color) in [
+                (DWMWA_BORDER_COLOR, self.colors.border),
+                (DWMWA_CAPTION_COLOR, self.colors.background),
+                (DWMWA_TEXT_COLOR, self.colors.secondary),
+            ] {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    attribute,
+                    std::ptr::from_ref(&color).cast(),
+                    4,
+                );
+            }
+            let _ = InvalidateRect(self.hwnd, None, true);
+            for control in [self.title, self.detail].into_iter().chain(self.buttons) {
+                let _ = InvalidateRect(control, None, true);
+            }
+        }
+    }
+
+    fn place(&self, control: HWND, x: i32, y: i32, width: i32, height: i32) {
+        unsafe {
+            let _ = MoveWindow(
+                control,
+                self.px(x),
+                self.px(y),
+                self.px(width),
+                self.px(height),
+                true,
+            );
+        }
+    }
+
+    fn layout(&self) {
+        self.place(self.title, 20, 16, WIDTH - 40, 33);
+        let detail_height = if matches!(self.phase, Phase::Downloading { .. }) {
+            22
+        } else {
+            43
+        };
+        self.place(self.detail, 20, 53, WIDTH - 40, detail_height);
+        for (index, button) in self.buttons.into_iter().enumerate() {
+            self.place(button, [20, 158, 230][index], 102, [96, 64, 110][index], 30);
+        }
+    }
+
+    fn refresh(&self) {
+        let (title, detail, labels, focus) = match &self.phase {
+            Phase::Checking { .. } => (
+                "正在检查更新".to_owned(),
+                String::new(),
+                ["", "", "取消"],
+                2,
+            ),
+            Phase::Offer(release) => (
+                format!(
+                    "v{}.{}.{}",
+                    release.version[0], release.version[1], release.version[2]
+                ),
+                release.published.clone(),
+                ["忽略此版本", "跳过", "一键更新"],
+                1,
+            ),
+            Phase::Downloading { release, .. } => (
+                format!("正在下载 {}", release.tag),
+                "0%    ·    0 KB/s".to_owned(),
+                ["", "", "取消更新"],
+                2,
+            ),
+            Phase::Notice {
+                title,
+                detail,
+                retry,
+            } => (
+                (*title).to_owned(),
+                detail.clone(),
+                [
+                    "",
+                    if retry.is_some() { "关闭" } else { "" },
+                    if retry.is_some() { "返回" } else { "关闭" },
+                ],
+                2,
+            ),
+        };
+        self.layout();
+        unsafe {
+            let _ = SetWindowTextW(self.title, &HSTRING::from(title));
+            let _ = SetWindowTextW(self.detail, &HSTRING::from(detail));
+            for (index, label) in labels.into_iter().enumerate() {
+                let button = self.buttons[index];
+                let _ = SetWindowTextW(button, &HSTRING::from(label));
+                let _ = EnableWindow(button, true);
+                let _ = ShowWindow(button, if label.is_empty() { SW_HIDE } else { SW_SHOWNA });
+                let _ = InvalidateRect(button, None, true);
+            }
+            self.focus(focus);
+            let _ = InvalidateRect(self.hwnd, None, true);
+        }
+    }
+
+    fn focus(&self, index: usize) {
+        unsafe {
+            if IsWindowVisible(self.hwnd).as_bool() {
+                let _ = SetFocus(self.buttons[index]);
+            }
+        }
+    }
+
+    fn show(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            if SetForegroundWindow(self.hwnd).as_bool() {
+                self.focus(if matches!(self.phase, Phase::Offer(_)) {
+                    1
+                } else {
+                    2
+                });
+            } else {
+                let _ = FlashWindow(self.hwnd, true);
+            }
+        }
+    }
+
+    fn can_close(&self) -> bool {
+        !matches!(self.phase, Phase::Offer(_) | Phase::Downloading { .. })
+    }
+
+    fn command(&mut self, id: usize) -> bool {
+        match (&self.phase, id) {
+            (Phase::Offer(release), FIRST) => {
+                if let Err(error) = ignore(release) {
+                    self.error("无法忽略此版本", error, Some(release.clone()));
+                } else {
+                    return true;
+                }
+            }
+            (Phase::Offer(_), SECOND) => return true,
+            (Phase::Offer(release), THIRD) => {
+                let release = release.clone();
+                let transfer = Arc::new(Transfer::default());
+                let worker = launch_worker("update-download", {
+                    let transfer = transfer.clone();
+                    let release = release.clone();
+                    move || download(&release, &transfer)
+                });
+                match worker {
+                    Ok(worker) => {
+                        self.phase = Phase::Downloading {
+                            worker,
+                            transfer,
+                            release,
+                            sample: (Instant::now(), 0),
+                            speed: 0.0,
+                        };
+                        unsafe {
+                            SetTimer(self.hwnd, TIMER, 100, None);
+                        }
+                        self.refresh();
+                    }
+                    Err(error) => self.error("无法下载更新", error, Some(release)),
+                }
+            }
+            (Phase::Downloading { transfer, .. }, THIRD) => {
+                transfer.cancel.store(true, Ordering::Relaxed);
+                unsafe {
+                    let _ = SetWindowTextW(self.detail, w!("正在取消…"));
+                    let _ = EnableWindow(self.buttons[2], false);
+                }
+            }
+            (
+                Phase::Notice {
+                    retry: Some(release),
+                    ..
+                },
+                THIRD,
+            ) => {
+                self.phase = Phase::Offer(release.clone());
+                self.refresh();
+            }
+            (Phase::Notice { .. }, SECOND | THIRD) | (Phase::Checking { .. }, THIRD) => {
+                return true
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn error(&mut self, title: &'static str, error: Error, retry: Option<Release>) {
+        logger::warn("UPDATE", &format!("{title}: {error:?}"));
+        self.phase = Phase::Notice {
+            title,
+            detail: error.to_string(),
+            retry,
+        };
+        self.refresh();
+    }
+
+    fn tick(&mut self) -> bool {
+        match &mut self.phase {
+            Phase::Checking { worker, manual, .. } => {
+                let manual = *manual;
+                let Some(result) = poll(worker) else {
+                    return false;
+                };
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER);
+                }
+                match result {
+                    Ok(Some(release)) if manual || ignored_version() != Some(release.version) => {
+                        logger::info("UPDATE", &format!("New release {}", release.tag));
+                        self.phase = Phase::Offer(release);
+                        self.refresh();
+                        self.show();
+                    }
+                    Ok(_) if manual => {
+                        self.phase = Phase::Notice {
+                            title: "已是最新版本",
+                            detail: format!("当前版本 v{VERSION}"),
+                            retry: None,
+                        };
+                        self.refresh();
+                    }
+                    Ok(_) => return true,
+                    Err(error) if manual => self.error("无法检查更新", error, None),
+                    Err(error) => {
+                        logger::warn("UPDATE", &format!("Startup check failed: {error:?}"));
+                        return true;
+                    }
+                }
+            }
+            Phase::Downloading {
+                worker,
+                transfer,
+                release,
+                sample,
+                speed,
+            } => {
+                let cancelled = transfer.cancel.load(Ordering::Relaxed);
+                if let Some(result) = poll(worker) {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER);
+                    }
+                    if cancelled {
+                        return true;
+                    }
+                    let release = release.clone();
+                    match result.and_then(|prepared| prepared.commit()) {
+                        Ok(()) => {
+                            logger::info("UPDATE", &format!("Installing {}", release.tag));
+                            unsafe {
+                                PostQuitMessage(0);
+                            }
+                            return true;
+                        }
+                        Err(Error::Cancelled) => return true,
+                        Err(error) => self.error("更新未完成", error, Some(release)),
+                    }
+                } else if !cancelled {
+                    let bytes = transfer.downloaded.load(Ordering::Relaxed);
+                    let elapsed = sample.0.elapsed();
+                    if elapsed >= Duration::from_millis(400) {
+                        *speed = (bytes - sample.1) as f64 / elapsed.as_secs_f64();
+                        *sample = (Instant::now(), bytes);
+                    }
+                    let percent = (100 * bytes as u64 / release.size as u64).min(100);
+                    let speed = if *speed >= 1024.0 * 1024.0 {
+                        format!("{:.1} MB/s", *speed / (1024.0 * 1024.0))
+                    } else {
+                        format!("{:.0} KB/s", *speed / 1024.0)
+                    };
+                    let label = if percent == 100 {
+                        "100%    ·    正在验证并准备更新".to_owned()
+                    } else {
+                        format!("{percent}%    ·    {speed}")
+                    };
+                    unsafe {
+                        let _ = SetWindowTextW(self.detail, &HSTRING::from(label));
+                        let _ = InvalidateRect(self.hwnd, None, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    unsafe fn paint(&self) {
+        let mut paint = PAINTSTRUCT::default();
+        let dc = BeginPaint(self.hwnd, &mut paint);
+        FillRect(dc, &paint.rcPaint, self.background);
+        if let Phase::Downloading {
+            transfer, release, ..
+        } = &self.phase
+        {
+            let x = self.px(20);
+            let width = self.px(WIDTH - 40);
+            let y = self.px(80);
+            let height = self.px(5);
+            let filled = (transfer.downloaded.load(Ordering::Relaxed) as i64 * width as i64
+                / release.size as i64) as i32;
+            rounded(
+                dc,
+                RECT {
+                    left: x,
+                    right: x + width,
+                    top: y,
+                    bottom: y + height,
+                },
+                self.px(4),
+                self.colors.border,
+                self.colors.border,
+            );
+            if filled > 0 {
+                rounded(
+                    dc,
+                    RECT {
+                        left: x,
+                        right: x + filled,
+                        top: y,
+                        bottom: y + height,
+                    },
+                    self.px(4),
+                    self.colors.text,
+                    self.colors.text,
+                );
+            }
+        }
+        let _ = EndPaint(self.hwnd, &paint);
+    }
+
+    unsafe fn draw_button(&self, item: &DRAWITEMSTRUCT) {
+        let dc = item.hDC;
+        let mut rect = item.rcItem;
+        let primary = item.CtlID as usize == THIRD;
+        let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
+        let fill = if pressed {
+            self.colors.pressed
+        } else if primary {
+            self.colors.text
+        } else {
+            self.colors.button
+        };
+        let ink = if primary && !pressed {
+            self.colors.background
+        } else {
+            self.colors.text
+        };
+        FillRect(dc, &rect, self.background);
+        rounded(
+            dc,
+            rect,
+            self.px(9),
+            fill,
+            if focused && primary {
+                self.colors.secondary
+            } else if focused {
+                self.colors.text
+            } else if primary && !pressed {
+                fill
+            } else {
+                self.colors.border
+            },
+        );
+        let mut text = [0u16; 32];
+        let chars = GetWindowTextW(item.hwndItem, &mut text).max(0) as usize;
+        let old_font = SelectObject(dc, self.fonts[2]);
+        SetTextColor(dc, ink);
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(
+            dc,
+            &mut text[..chars],
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(dc, old_font);
+    }
+}
+
+fn poll<T>(worker: &Receiver<Result<T>>) -> Option<Result<T>> {
+    match worker.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err(Error::Message("更新任务已中断，请重试。"))),
+    }
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        match &self.phase {
+            Phase::Checking { cancelled, .. } => cancelled.store(true, Ordering::Relaxed),
+            Phase::Downloading { transfer, .. } => transfer.cancel.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            STATIC_STYLE.set(None);
+            for font in self.fonts {
+                if !font.0.is_null() {
+                    let _ = DeleteObject(font);
+                }
+            }
+            let _ = DeleteObject(self.background);
+        }
+    }
+}
+
+fn is_dark(theme: ThemeMode) -> bool {
+    match theme {
+        ThemeMode::Auto => gfx::system_uses_dark_theme(),
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+    }
+}
+
+unsafe fn rounded(dc: HDC, rect: RECT, diameter: i32, fill: COLORREF, outline: COLORREF) {
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, outline);
+    let old_brush = SelectObject(dc, brush);
+    let old_pen = SelectObject(dc, pen);
+    let _ = RoundRect(
+        dc,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        diameter,
+        diameter,
+    );
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    let _ = DeleteObject(pen);
+    let _ = DeleteObject(brush);
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Native statics also ask for colors synchronously while their text or size is changing.
+    if msg == WM_CTLCOLORSTATIC {
+        if let Some(style) = STATIC_STYLE.get().filter(|style| style.parent == hwnd) {
+            let dc = HDC(wparam.0 as _);
+            let color = if HWND(lparam.0 as _) == style.title {
+                style.colors.text
+            } else {
+                style.colors.secondary
+            };
+            SetTextColor(dc, color);
+            SetBkColor(dc, style.colors.background);
+            SetBkMode(dc, OPAQUE);
+            return LRESULT(style.background.0 as _);
+        }
+    }
+    let mut dismiss = false;
+    let handled = DIALOG.with(|slot| {
+        let mut slot = slot.try_borrow_mut().ok()?;
+        let dialog = slot.as_mut().filter(|dialog| dialog.hwnd == hwnd)?;
+        Some(match msg {
+            WM_TIMER if wparam.0 == TIMER => {
+                dismiss = dialog.tick();
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xffff;
+                dismiss = if id == IDCANCEL.0 as usize {
+                    if matches!(dialog.phase, Phase::Downloading { .. }) {
+                        dialog.command(THIRD)
+                    } else {
+                        dialog.can_close()
+                    }
+                } else {
+                    dialog.command(id)
+                };
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                dismiss = dialog.can_close();
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND if wparam.0 & 0xfff0 == SC_CLOSE as usize => {
+                dismiss = dialog.can_close();
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                dialog.dpi = (wparam.0 & 0xffff) as u32;
+                let rect = &*(lparam.0 as *const RECT);
+                let (width, height) = dialog.size();
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                dialog.update_fonts();
+                dialog.layout();
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                dialog.apply_theme();
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                dialog.paint();
+                LRESULT(0)
+            }
+            WM_DRAWITEM if lparam.0 != 0 => {
+                dialog.draw_button(&*(lparam.0 as *const DRAWITEMSTRUCT));
+                LRESULT(1)
+            }
+            _ => return None,
+        })
+    });
+    if dismiss {
+        close();
+    }
+    handled.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+}

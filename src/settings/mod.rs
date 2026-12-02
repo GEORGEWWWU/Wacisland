@@ -229,6 +229,7 @@ pub enum ResetField {
     StartAtSignIn,
     HideInFullscreen,
     HideFromCapture,
+    AutoCheckUpdates,
     ToastEnabled,
     ToastSound,
     ToastVolume,
@@ -266,6 +267,7 @@ impl ResetField {
             Self::StartAtSignIn => crate::desktop::starts_at_sign_in(),
             Self::HideInFullscreen => cfg.hide_in_fullscreen,
             Self::HideFromCapture => cfg.hide_from_capture,
+            Self::AutoCheckUpdates => cfg.auto_check_updates != def.auto_check_updates,
             Self::ToastEnabled => cfg.toast_enabled != def.toast_enabled,
             Self::ToastSound => cfg.toast_sound != def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent != def.toast_volume_percent,
@@ -307,6 +309,7 @@ impl ResetField {
         match self {
             Self::StartAtSignIn | Self::HideFromCapture => return false,
             Self::HideInFullscreen => cfg.hide_in_fullscreen = false,
+            Self::AutoCheckUpdates => cfg.auto_check_updates = def.auto_check_updates,
             Self::ToastEnabled => cfg.toast_enabled = def.toast_enabled,
             Self::ToastSound => cfg.toast_sound = def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent = def.toast_volume_percent,
@@ -353,6 +356,8 @@ pub enum ControlId {
     ToggleStartAtSignIn,
     ToggleHideInFullscreen,
     ToggleHideFromCapture,
+    ToggleAutoCheckUpdates,
+    BtnCheckUpdates,
     ToggleToastEnabled,
     TogglePerformanceMode,
     SliderBlur,
@@ -397,6 +402,7 @@ pub enum SettingsAction {
     MediaCmd(MediaCommand),
     StartDragTitleBar,
     CloseRequested,
+    CheckUpdates,
 }
 
 /// On-demand modern Fluent 2 / Glass Settings Window.
@@ -671,6 +677,8 @@ impl SettingsWindow {
                     | ControlId::MaterialCard(_)
                     | ControlId::ToggleToastEnabled
                     | ControlId::TogglePerformanceMode
+                    | ControlId::ToggleAutoCheckUpdates
+                    | ControlId::BtnCheckUpdates
                     | ControlId::ToggleTransitionBlur
                     | ControlId::ToggleCoverAccent
                     | ControlId::ToggleAutoScale
@@ -817,6 +825,12 @@ impl SettingsWindow {
                 SettingsAction::None
             }
             ControlId::BtnClose => SettingsAction::CloseRequested,
+            ControlId::BtnCheckUpdates => SettingsAction::CheckUpdates,
+            ControlId::ToggleAutoCheckUpdates => {
+                cfg.auto_check_updates = !cfg.auto_check_updates;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
             ControlId::Nav(tab) => {
                 self.open_dropdown = None;
                 self.active_tab = tab;
@@ -1143,7 +1157,7 @@ impl SettingsWindow {
             );
             draw_text_s(
                 &self.dc,
-                "v0.2.0 · Native",
+                concat!("v", env!("CARGO_PKG_VERSION"), " · Native"),
                 &self.fmt_row_sub,
                 Rect {
                     x: 50.0,
@@ -1469,7 +1483,31 @@ impl SettingsWindow {
             self.push_reset_btn(row, reset, cfg, theme);
         }
 
-        // Card 2: 系统通知 (Windows Toast) — collapse child rows when master toggle is OFF
+        let update_card = Rect { x: cx, y: card.y + card.h + 12.0, w: cw, h: row_h * 2.0 };
+        draw_card(&self.dc, update_card, theme);
+        let auto = Rect { h: row_h, ..update_card };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, auto, IconKind::Layers, "启动时自动检查更新",
+            "发现新版时弹窗提示", theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let toggle = Rect { x: auto.x + auto.w - 78.0, y: auto.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::ToggleAutoCheckUpdates, rect: toggle });
+        draw_toggle(&self.dc, toggle, cfg.auto_check_updates, self.hovered == Some(ControlId::ToggleAutoCheckUpdates), theme);
+        self.push_reset_btn(auto, ResetField::AutoCheckUpdates, cfg, theme);
+
+        let check = Rect { y: auto.y + row_h, ..auto };
+        self.draw_divider(check.x + 12.0, check.y, check.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, check, IconKind::Brand, "软件更新",
+            concat!("当前版本 v", env!("CARGO_PKG_VERSION")),
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 130.0,
+        );
+        let button = Rect { x: check.x + check.w - 118.0, y: check.y + (row_h - 28.0) * 0.5, w: 100.0, h: 28.0 };
+        self.zones.push(HitZone { id: ControlId::BtnCheckUpdates, rect: button });
+        draw_action_button(&self.dc, &mut self.svg, button, IconKind::Reset, "检查更新", false,
+            self.hovered == Some(ControlId::BtnCheckUpdates), theme, &self.fmt_btn);
+
+        // Collapse the notification rows when their master toggle is off.
         let toast_rows = if !cfg.toast_enabled {
             1.0
         } else if cfg.toast_sound == ToastSound::Mute {
@@ -1477,7 +1515,7 @@ impl SettingsWindow {
         } else {
             3.0
         };
-        let card2 = Rect { x: cx, y: card.y + card.h + 12.0, w: cw, h: row_h * toast_rows };
+        let card2 = Rect { x: cx, y: update_card.y + update_card.h + 12.0, w: cw, h: row_h * toast_rows };
         draw_card(&self.dc, card2, theme);
 
         let tr0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
@@ -2225,7 +2263,7 @@ impl SettingsWindow {
         );
         draw_text_s(
             &self.dc,
-            "v0.2.0 · Windows 原生 GPU 灵动岛",
+            concat!("v", env!("CARGO_PKG_VERSION"), " · Windows 原生 GPU 灵动岛"),
             &self.fmt_row_sub,
             Rect { x: c_app.x + 48.0, y: c_app.y + 38.0, w: c_app.w - 60.0, h: 16.0 },
             theme.text_muted,

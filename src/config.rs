@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use crate::logger;
@@ -102,9 +104,12 @@ pub struct AppConfig {
     pub hidden: bool,
     pub hide_in_fullscreen: bool,
     pub hide_from_capture: bool,
+    pub auto_check_updates: bool,
     pub toast_enabled: bool,
     pub toast_sound: ToastSound,
     pub toast_volume_percent: u32,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for AppConfig {
@@ -141,9 +146,11 @@ impl Default for AppConfig {
             hidden: false,
             hide_in_fullscreen: false,
             hide_from_capture: false,
+            auto_check_updates: false,
             toast_enabled: true,
             toast_sound: ToastSound::Telegram,
             toast_volume_percent: 50,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -195,7 +202,16 @@ impl AppConfig {
     pub fn save(&self) {
         let path = Self::config_path();
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            if let Err(err) = fs::write(&path, text) {
+            let staged = path.with_extension(format!("json-{}.tmp", std::process::id()));
+            let result = (|| {
+                let mut file = fs::File::create(&staged)?;
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&staged, &path)
+            })();
+            if let Err(err) = result {
+                let _ = fs::remove_file(&staged);
                 logger::error("CONFIG", &format!("Failed to save {:?}: {}", path, err));
             }
         }
