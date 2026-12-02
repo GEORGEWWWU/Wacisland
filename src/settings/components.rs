@@ -1,8 +1,10 @@
 use windows::core::HSTRING;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext5, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_ROUNDED_RECT,
+    ID2D1Bitmap1, ID2D1DeviceContext5, ID2D1RenderTarget, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL};
 
@@ -112,6 +114,53 @@ pub fn stroke_rr(dc: &ID2D1DeviceContext5, rect: Rect, r: f32, width: f32, color
                 None,
             );
         }
+    }
+}
+
+/// Draws a GPU bitmap center-cropped into a rounded rectangle using a bitmap brush
+/// (single draw call, zero offscreen layer allocation).
+pub fn draw_rounded_bitmap(
+    dc: &ID2D1DeviceContext5,
+    bmp: &ID2D1Bitmap1,
+    rect: Rect,
+    radius: f32,
+) -> bool {
+    unsafe {
+        let size = bmp.GetSize();
+        let side = size.width.min(size.height);
+        if side <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return false;
+        }
+        let src_x = (size.width - side) * 0.5;
+        let src_y = (size.height - side) * 0.5;
+        let scale_x = rect.w / side;
+        let scale_y = rect.h / side;
+        let bitmap_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+        };
+        let brush_props = D2D1_BRUSH_PROPERTIES {
+            opacity: 1.0,
+            transform: Matrix3x2 {
+                M11: scale_x,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale_y,
+                M31: rect.x - src_x * scale_x,
+                M32: rect.y - src_y * scale_y,
+            },
+        };
+        if let Ok(brush) = dc.CreateBitmapBrush(bmp, Some(&bitmap_props), Some(&brush_props)) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect.d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            dc.FillRoundedRectangle(&rr, &brush);
+            return true;
+        }
+        false
     }
 }
 

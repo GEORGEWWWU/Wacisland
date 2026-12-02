@@ -428,6 +428,22 @@ fn recover_gpu_pipeline(app: &mut AppState) {
     }
 }
 
+fn render_settings_window(
+    sw: &mut SettingsWindow,
+    gpu: &GpuContext,
+    cfg: &AppConfig,
+    snap: &crate::smtc::MediaSnapshot,
+    island: &mut IslandWindow,
+) {
+    let current_fps = island.current_fps;
+    let album_art = if sw.needs_media_refresh() {
+        island.shared_album_art(snap)
+    } else {
+        None
+    };
+    sw.render(gpu, cfg, snap, album_art, current_fps);
+}
+
 fn open_or_focus_settings(app: &mut AppState) {
     if let Some(ref mut sw) = app.settings {
         sw.focus();
@@ -438,7 +454,7 @@ fn open_or_focus_settings(app: &mut AppState) {
         Ok(mut sw) => {
             logger::info("SETTINGS", "Settings window opened");
             let snap = app.smtc.snapshot();
-            sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+            render_settings_window(&mut sw, &app.gpu, &app.cfg, &snap, &mut app.island);
             app.settings = Some(sw);
             app.schedule_memory_trim(4);
         }
@@ -450,6 +466,7 @@ fn open_or_focus_settings(app: &mut AppState) {
 
 fn close_settings(app: &mut AppState) {
     if app.settings.take().is_some() {
+        app.island.release_hidden_surfaces_if_hidden();
         app.gpu.trim_gpu_memory();
         app.schedule_memory_trim(3);
         let (ws, priv_mb) = crate::gfx::get_process_memory_mb();
@@ -569,7 +586,7 @@ unsafe extern "system" fn island_wndproc(
                 render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                 if let Some(ref mut sw) = app.settings {
                     if sw.needs_media_refresh() {
-                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                        render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     }
                 }
                 app.schedule_memory_trim(6);
@@ -590,7 +607,7 @@ unsafe extern "system" fn island_wndproc(
                 let snap = app.smtc.snapshot();
                 render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                 if let Some(ref mut sw) = app.settings {
-                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                 }
                 handled = true;
             }
@@ -679,7 +696,7 @@ unsafe extern "system" fn island_wndproc(
                     app.island.mark_dirty();
                     render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
                     if let Some(ref mut sw) = app.settings {
-                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                        render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     }
                 }
                 handled = true;
@@ -841,7 +858,7 @@ unsafe extern "system" fn settings_wndproc(
                 sw.apply_cursor();
                 if needs_redraw {
                     let snap = app.smtc.snapshot();
-                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     if matches!(act, SettingsAction::ConfigChanged) {
                         app.island.mark_dirty();
                         render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
@@ -871,7 +888,7 @@ unsafe extern "system" fn settings_wndproc(
                     SettingsAction::MediaCmd(cmd) => {
                         app.smtc.send(cmd);
                         let snap = app.smtc.snapshot();
-                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                        render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     }
                     SettingsAction::ConfigChanged => {
                         app.toast.set_enabled(app.cfg.toast_enabled);
@@ -882,11 +899,11 @@ unsafe extern "system" fn settings_wndproc(
                         let snap = app.smtc.snapshot();
                         app.island.mark_dirty();
                         render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
-                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                        render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     }
                     SettingsAction::None => {
                         let snap = app.smtc.snapshot();
-                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                        render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     }
                 }
                 if !should_close {
@@ -897,7 +914,7 @@ unsafe extern "system" fn settings_wndproc(
             WM_LBUTTONUP => {
                 if sw.on_lbutton_up(&app.cfg) {
                     let snap = app.smtc.snapshot();
-                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     app.schedule_memory_trim(4);
                 }
                 handled = true;
@@ -906,7 +923,7 @@ unsafe extern "system" fn settings_wndproc(
                 if wparam.0 == SETTINGS_TELEMETRY_TIMER_ID {
                     if sw.should_render_telemetry(app.island.current_fps) {
                         let snap = app.smtc.snapshot();
-                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                        render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                         app.schedule_memory_trim(4);
                     }
                     handled = true;
@@ -916,7 +933,7 @@ unsafe extern "system" fn settings_wndproc(
                 let suggested = (lparam.0 as *const RECT).as_ref().copied();
                 sw.resize_for_dpi(&app.gpu, (wparam.0 & 0xFFFF) as u32, suggested);
                 let snap = app.smtc.snapshot();
-                sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                 app.schedule_memory_trim(4);
                 handled = true;
             }

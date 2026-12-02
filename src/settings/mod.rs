@@ -1,5 +1,6 @@
 pub mod components;
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
@@ -47,8 +48,8 @@ use crate::logger;
 use crate::physics::clamp01;
 use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_popup,
-    draw_material_card, draw_reset_icon_btn, draw_setting_row_header, draw_slider, draw_text_s,
-    draw_toggle, fill_rr, stroke_rr, Theme,
+    draw_material_card, draw_reset_icon_btn, draw_rounded_bitmap, draw_setting_row_header,
+    draw_slider, draw_text_s, draw_toggle, fill_rr, stroke_rr, Theme,
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
 
@@ -529,7 +530,7 @@ impl SettingsWindow {
                 DWRITE_FONT_WEIGHT_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
+                true,
             )?;
             let fmt_page_title = gpu.create_text_format(
                 font,
@@ -545,7 +546,7 @@ impl SettingsWindow {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
+                true,
             )?;
             let fmt_row_title = gpu.create_text_format(
                 font,
@@ -1105,6 +1106,7 @@ impl SettingsWindow {
         gpu: &GpuContext,
         cfg: &AppConfig,
         media: &MediaSnapshot,
+        album_art: Option<&ID2D1Bitmap1>,
         current_fps: f32,
     ) {
         if unsafe { IsIconic(self.hwnd).as_bool() } {
@@ -1402,7 +1404,7 @@ impl SettingsWindow {
                     self.render_appearance_tab(content_x, content_w, cfg, &theme);
                 }
                 SettingsTab::Media => {
-                    self.render_media_tab(content_x, content_w, cfg, media, &theme);
+                    self.render_media_tab(content_x, content_w, cfg, media, album_art, &theme);
                 }
                 SettingsTab::Layout => {
                     self.render_layout_tab(content_x, content_w, cfg, &theme);
@@ -1866,6 +1868,7 @@ impl SettingsWindow {
         cw: f32,
         cfg: &AppConfig,
         media: &MediaSnapshot,
+        album_art: Option<&ID2D1Bitmap1>,
         theme: &Theme,
     ) {
         draw_text_s(
@@ -1881,9 +1884,15 @@ impl SettingsWindow {
         let live = Rect { x: cx, y: 66.0, w: cw, h: 86.0 };
         draw_card(&self.dc, live, theme);
         let icon_box = Rect { x: live.x + 14.0, y: live.y + 19.0, w: 48.0, h: 48.0 };
-        fill_rr(&self.dc, icon_box, 6.0, theme.active_bg);
-        stroke_rr(&self.dc, icon_box, 6.0, 1.0, theme.card_border);
-        self.svg.draw(&self.dc, IconKind::Music, icon_box.x + 24.0, icon_box.y + 24.0, 22.0, theme.icon_primary, 0.9);
+        let drew_cover = media.has_session
+            && album_art.is_some_and(|bmp| draw_rounded_bitmap(&self.dc, bmp, icon_box, 6.0));
+        if drew_cover {
+            stroke_rr(&self.dc, icon_box, 6.0, 1.0, theme.card_border);
+        } else {
+            fill_rr(&self.dc, icon_box, 6.0, theme.active_bg);
+            stroke_rr(&self.dc, icon_box, 6.0, 1.0, theme.card_border);
+            self.svg.draw(&self.dc, IconKind::Music, icon_box.x + 24.0, icon_box.y + 24.0, 22.0, theme.icon_primary, 0.9);
+        }
 
         let status_dot = if media.has_session && media.is_playing {
             rgba(0.18, 0.80, 0.48, 0.96)
@@ -1895,13 +1904,27 @@ impl SettingsWindow {
         fill_rr(&self.dc, Rect { x: live.x + 74.0, y: live.y + 20.0, w: 6.0, h: 6.0 }, 3.0, status_dot);
 
         let status_label = if media.has_session {
-            format!("{} · {}", media.source_app, if media.is_playing { "正在播放" } else { "已暂停" })
+            format!(
+                "{} · {}",
+                single_line_text(&media.source_app),
+                if media.is_playing { "正在播放" } else { "已暂停" }
+            )
         } else {
             "未检测到活跃媒体会话".to_string()
         };
+        let title_text = if media.has_session {
+            single_line_text(&media.title)
+        } else {
+            Cow::Borrowed("等待媒体播放...")
+        };
+        let sub_text = if media.has_session {
+            single_line_text(media.artist_or_source())
+        } else {
+            Cow::Borrowed("SMTC 实时监听中")
+        };
         draw_text_s(&self.dc, &status_label, &self.fmt_section, Rect { x: live.x + 85.0, y: live.y + 15.0, w: live.w - 230.0, h: 16.0 }, theme.text_secondary);
-        draw_text_s(&self.dc, if media.has_session { &media.title } else { "等待媒体播放..." }, &self.fmt_brand, Rect { x: live.x + 74.0, y: live.y + 34.0, w: live.w - 220.0, h: 20.0 }, theme.text_primary);
-        draw_text_s(&self.dc, if media.has_session { media.artist_or_source() } else { "SMTC 实时监听中" }, &self.fmt_row_sub, Rect { x: live.x + 74.0, y: live.y + 56.0, w: live.w - 220.0, h: 16.0 }, theme.text_muted);
+        draw_text_s(&self.dc, &title_text, &self.fmt_brand, Rect { x: live.x + 74.0, y: live.y + 34.0, w: live.w - 220.0, h: 20.0 }, theme.text_primary);
+        draw_text_s(&self.dc, &sub_text, &self.fmt_row_sub, Rect { x: live.x + 74.0, y: live.y + 56.0, w: live.w - 220.0, h: 16.0 }, theme.text_muted);
 
         let btn_pp = Rect { x: live.x + live.w - 132.0, y: live.y + 12.0, w: 118.0, h: 28.0 };
         let btn_next = Rect { x: live.x + live.w - 132.0, y: live.y + 46.0, w: 118.0, h: 28.0 };
@@ -2641,5 +2664,37 @@ fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {
             let tint = if dark { 0x6616_1210 } else { 0x66F4_F2F0 };
             set_win10_swca_acrylic(hwnd, true, tint);
         }
+    }
+}
+
+fn single_line_text(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\r', '\n']) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single_line_text;
+    use std::borrow::Cow;
+
+    #[test]
+    fn single_line_text_borrows_clean_strings_and_flattens_newlines() {
+        assert!(matches!(single_line_text("夜曲 - 周杰伦"), Cow::Borrowed("夜曲 - 周杰伦")));
+        assert_eq!(single_line_text("第一行\r\n第二行\n第三行"), "第一行 第二行 第三行");
     }
 }

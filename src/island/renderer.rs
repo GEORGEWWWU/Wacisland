@@ -750,6 +750,19 @@ impl IslandRenderer {
         w
     }
 
+    pub fn cached_album_art(&self, media: &MediaSnapshot) -> Option<&ID2D1Bitmap1> {
+        let art_key = media
+            .art
+            .as_ref()
+            .filter(|_| media.has_session)
+            .map(|_| (media.track_revision, media.art_revision));
+        if art_key.is_some() && art_key == self.album_art_key {
+            self.album_art.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub fn sync_album_art(
         &mut self,
         dc: &ID2D1DeviceContext5,

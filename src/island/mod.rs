@@ -479,6 +479,21 @@ impl IslandWindow {
         self.is_visible && media.has_session && media.is_playing && cfg.show_visualizer
     }
 
+    /// Returns a borrowed reference to the island's cached GPU album art bitmap
+    /// so the settings window can display it without duplicating GPU textures.
+    pub fn shared_album_art(&mut self, media: &MediaSnapshot) -> Option<&ID2D1Bitmap1> {
+        if !self.is_visible {
+            self.renderer.sync_album_art(&self.dc, media);
+        }
+        self.renderer.cached_album_art(media)
+    }
+
+    pub fn release_hidden_surfaces_if_hidden(&mut self) {
+        if !self.is_visible {
+            self.renderer.release_hidden_surfaces();
+        }
+    }
+
     fn apply_config_visibility(&mut self, cfg: &AppConfig, has_media: bool) {
         let should_show = !cfg.hidden && !self.fullscreen_blocked && (has_media || cfg.show_when_idle);
         if should_show != self.is_visible {
