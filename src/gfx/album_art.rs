@@ -6,6 +6,10 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext5, D2D1_BITMAP_PROPERTIES1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -84,6 +88,101 @@ impl AlbumArt {
             let accent = super::extract_vibrant_accent(&pixels, edge, edge);
 
             Ok(Self {
+                edge,
+                pixels: pixels.into_boxed_slice(),
+                accent,
+            })
+        }
+    }
+
+    /// Converts a Windows Shell `HBITMAP` (32-bit BGRA icon from `IShellItemImageFactory`)
+    /// into a premultiplied square `AlbumArt` GPU-ready buffer. Caller still owns `hbitmap`.
+    pub fn from_hbitmap(hbitmap: HBITMAP) -> Option<Self> {
+        unsafe {
+            let mut bm = BITMAP::default();
+            if GetObjectW(
+                hbitmap,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            ) == 0
+            {
+                return None;
+            }
+            let w = bm.bmWidth.max(0) as u32;
+            let h = bm.bmHeight.max(0) as u32;
+            if w == 0 || h == 0 || w > 512 || h > 512 {
+                return None;
+            }
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut raw = vec![0u8; (w * h * 4) as usize];
+            let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return None;
+            }
+            let lines = GetDIBits(
+                hdc,
+                hbitmap,
+                0,
+                h,
+                Some(raw.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteDC(hdc);
+            if lines == 0 {
+                return None;
+            }
+
+            // Detect whether alpha channel is populated; premultiply for Direct2D
+            let has_alpha = raw.chunks_exact(4).any(|px| px[3] != 0);
+            if !has_alpha {
+                // Legacy opaque icon without alpha
+                for px in raw.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            } else {
+                for px in raw.chunks_exact_mut(4) {
+                    let a = px[3] as u16;
+                    px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+                    px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+                    px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+                }
+            }
+
+            // Reject completely blank/transparent icons
+            if !raw.chunks_exact(4).any(|px| px[3] > 8) {
+                return None;
+            }
+
+            let edge = w.min(h);
+            let pixels = if w == h {
+                raw
+            } else {
+                let ox = (w - edge) / 2;
+                let oy = (h - edge) / 2;
+                let mut sq = vec![0u8; (edge * edge * 4) as usize];
+                for y in 0..edge {
+                    let src_start = (((oy + y) * w + ox) * 4) as usize;
+                    let dst_start = (y * edge * 4) as usize;
+                    let row_bytes = (edge * 4) as usize;
+                    sq[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&raw[src_start..src_start + row_bytes]);
+                }
+                sq
+            };
+            let accent = super::extract_vibrant_accent(&pixels, edge, edge);
+            Some(Self {
                 edge,
                 pixels: pixels.into_boxed_slice(),
                 accent,

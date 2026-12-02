@@ -44,6 +44,7 @@ pub enum HitTarget {
     ProgressBar,
     PrevSession,
     NextSession,
+    AlbumArt,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -98,6 +99,7 @@ pub struct IslandLayout {
     pub progress_bar: Rect,
     pub btn_page_prev: Rect,
     pub btn_page_next: Rect,
+    pub art_hit: Rect,
     panel_opacity: f32,
 }
 
@@ -801,6 +803,9 @@ impl IslandRenderer {
                 }
             }
         }
+        if layout.art_hit.contains(x, y) {
+            return HitTarget::AlbumArt;
+        }
         HitTarget::PillBody
     }
 
@@ -984,6 +989,12 @@ impl IslandRenderer {
                 !metadata.is_empty(),
             )
         });
+        // Bind AlbumArt click zone strictly when a media session with AUMID is displayed (never in idle or Toast)
+        self.layout.art_hit = if toast.is_none() && media.has_session && !media.app_id.trim().is_empty() {
+            header.as_ref().map(|h| h.art).unwrap_or_default()
+        } else {
+            Rect::default()
+        };
 
         // Draw the same layout in both modes. Only the enabled mode sends the content through
         // the blur effect, so it keeps the shared header and stable title measurement.

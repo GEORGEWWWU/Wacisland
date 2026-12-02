@@ -9,7 +9,8 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Media::Audio::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
     CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
@@ -29,7 +30,8 @@ use windows::Win32::System::Threading::{
     MEMORY_PRIORITY_INFORMATION,
 };
 use windows::Win32::UI::Shell::{
-    ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW, AO_NONE,
+    ApplicationActivationManager, IApplicationActivationManager, IShellItemImageFactory,
+    SHCreateItemFromParsingName, ShellExecuteW, AO_NONE, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
 
@@ -446,6 +448,49 @@ fn decode_local_image(uri: &str) -> Option<Arc<AlbumArt>> {
     AlbumArt::decode(&bytes).ok().map(Arc::new)
 }
 
+fn decode_shell_item_icon(parsing_name: &str) -> Option<Arc<AlbumArt>> {
+    let wide = windows::core::HSTRING::from(parsing_name);
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&wide, None).ok()?;
+        let hbmp = factory
+            .GetImage(
+                SIZE { cx: 64, cy: 64 },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+        let art = AlbumArt::from_hbitmap(hbmp);
+        let _ = DeleteObject(hbmp);
+        art.map(Arc::new)
+    }
+}
+
+/// Resolves an application's real icon by AUMID / IconUri:
+/// 1. Direct local image file in `IconUri`
+/// 2. Official Windows Shell `shell:AppsFolder\<aumid>` via `IShellItemImageFactory`
+///    (works for UWP, MSIX, Win32 Start Menu apps like QQ / WeChat / NetEase, and GUID AUMIDs)
+/// 3. Direct executable/file path via `IShellItemImageFactory`
+pub fn extract_app_icon_by_aumid(aumid: &str, icon_uri: Option<&str>) -> Option<Arc<AlbumArt>> {
+    if let Some(uri) = icon_uri {
+        if let Some(art) = decode_local_image(uri) {
+            return Some(art);
+        }
+    }
+    let clean = aumid.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(art) = decode_shell_item_icon(&format!("shell:AppsFolder\\{}", clean)) {
+        return Some(art);
+    }
+    if Path::new(clean).exists() {
+        if let Some(art) = decode_shell_item_icon(clean) {
+            return Some(art);
+        }
+    }
+    None
+}
+
 fn friendly_app_name(primary_id: &str, asset_name: &str, reg_name: Option<&str>) -> String {
     if !asset_name.trim().is_empty() && !asset_name.starts_with("ms-resource:") {
         return asset_name.trim().to_string();
@@ -576,7 +621,7 @@ fn toast_worker_loop(
                 } else {
                     reg_icon.as_deref()
                 };
-                let app_icon = icon_uri.and_then(decode_local_image);
+                let app_icon = extract_app_icon_by_aumid(&row.primary_id, icon_uri);
 
                 let time_label = current_hhmm();
                 logger::info(
@@ -645,10 +690,19 @@ fn looks_like_protocol_uri(s: &str) -> bool {
 /// 2. Official Windows `IApplicationActivationManager::ActivateApplication(aumid, launch_args)`
 /// 3. Shell `shell:AppsFolder\<aumid>` or direct executable fallback
 pub fn activate_toast(notif: &ToastNotification) {
-    let aumid = notif.aumid.trim().to_string();
-    let launch = notif.launch.trim().to_string();
-    let act_type = notif.activation_type.trim().to_string();
-    let app_name = notif.app_name.clone();
+    activate_aumid(
+        &notif.aumid,
+        &notif.launch,
+        &notif.activation_type,
+        &notif.app_name,
+    );
+}
+
+pub fn activate_aumid(aumid: &str, launch: &str, activation_type: &str, app_name: &str) {
+    let aumid = aumid.trim().to_string();
+    let launch = launch.trim().to_string();
+    let act_type = activation_type.trim().to_string();
+    let app_name = app_name.to_string();
 
     if aumid.is_empty() && launch.is_empty() {
         return;
@@ -852,5 +906,39 @@ fn play_pcm_44100_mono(samples: &[i16]) {
             let _ = waveOutUnprepareHeader(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32);
         }
         let _ = waveOutClose(hwo);
+    }
+}
+
+
+#[cfg(test)]
+mod toast_icon_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_real_app_icon_from_windows_shell() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        // Verify real Windows Shell icon extraction works on standard Windows executables & AppsFolder AUMIDs
+        let explorer = extract_app_icon_by_aumid(r"C:\Windows\explorer.exe", None);
+        assert!(explorer.is_some(), "should extract real icon from explorer.exe");
+
+        // Also test QQ if installed on this machine (non-fatal if absent, logged for verification)
+        let qq = extract_app_icon_by_aumid("QQ", None);
+        eprintln!("[TEST] QQ app_icon extracted = {}", qq.is_some());
+
+        // Test Windows Security AUMID
+        let sec = extract_app_icon_by_aumid(
+            "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy!SecHealthUI",
+            None,
+        );
+        eprintln!("[TEST] SecHealthUI app_icon extracted = {}", sec.is_some());
+        assert!(
+            qq.is_some() || sec.is_some(),
+            "should extract at least one real AppsFolder AUMID icon"
+        );
+        unsafe {
+            CoUninitialize();
+        }
     }
 }

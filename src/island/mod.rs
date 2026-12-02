@@ -798,7 +798,8 @@ impl IslandWindow {
             | HitTarget::BtnSettings
             | HitTarget::ProgressBar
             | HitTarget::PrevSession
-            | HitTarget::NextSession => true,
+            | HitTarget::NextSession
+            | HitTarget::AlbumArt => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
@@ -923,6 +924,16 @@ impl IslandWindow {
                 self.pager.start(1, media);
                 self.dirty = true;
                 IslandEvent::CycleSession(1)
+            }
+            HitTarget::AlbumArt => {
+                if media.has_session && !media.app_id.trim().is_empty() {
+                    logger::info(
+                        "UI",
+                        &format!("Clicked album art -> activating '{}' ({})", media.source_app, media.app_id),
+                    );
+                    crate::toast::activate_aumid(&media.app_id, "", "", &media.source_app);
+                }
+                IslandEvent::None
             }
             HitTarget::PillBody => {
                 if cfg.expand_trigger == ExpandTrigger::Click || !self.expanded {
