@@ -42,6 +42,8 @@ pub enum HitTarget {
     BtnNext,
     BtnSettings,
     ProgressBar,
+    PrevSession,
+    NextSession,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -94,6 +96,8 @@ pub struct IslandLayout {
     pub btn_settings: Rect,
     pub progress_hit: Rect,
     pub progress_bar: Rect,
+    pub btn_page_prev: Rect,
+    pub btn_page_next: Rect,
     panel_opacity: f32,
 }
 
@@ -785,6 +789,8 @@ impl IslandRenderer {
                 (layout.btn_prev, HitTarget::BtnPrev),
                 (layout.btn_next, HitTarget::BtnNext),
                 (layout.progress_hit, HitTarget::ProgressBar),
+                (layout.btn_page_prev, HitTarget::PrevSession),
+                (layout.btn_page_next, HitTarget::NextSession),
             ] {
                 if area.contains(x, y) {
                     return if layout.panel_opacity >= 0.65 {
@@ -842,6 +848,8 @@ impl IslandRenderer {
         pressed_target: HitTarget,
         seek_preview: Option<f32>,
         toast: Option<&ToastNotification>,
+        page_slide_x: f32,
+        page_blur_pulse: f32,
     ) {
         self.sync_toast_bitmaps(dc, toast);
         self.cover_glow_transition = cover_transition;
@@ -901,6 +909,30 @@ impl IslandRenderer {
                 w: 32.0,
                 h: 32.0,
             };
+            let sess_count = media.available_sessions.len();
+            if toast.is_none() && sess_count > 1 {
+                let cur_idx = media
+                    .available_sessions
+                    .iter()
+                    .position(|e| e.source_id.eq_ignore_ascii_case(&media.app_id))
+                    .unwrap_or(0);
+                let show_prev = sess_count >= 3 || cur_idx > 0;
+                let show_next = sess_count >= 3 || cur_idx == 0;
+                let hit_y = pill.y + (pill.h - 34.0) * 0.5;
+                self.layout.btn_page_prev = if show_prev {
+                    Rect { x: pill.x + 1.0, y: hit_y, w: 14.0, h: 34.0 }
+                } else {
+                    Rect::default()
+                };
+                self.layout.btn_page_next = if show_next {
+                    Rect { x: pill.x + pill.w - 15.0, y: hit_y, w: 14.0, h: 34.0 }
+                } else {
+                    Rect::default()
+                };
+            } else {
+                self.layout.btn_page_prev = Rect::default();
+                self.layout.btn_page_next = Rect::default();
+            }
         } else {
             // Compact icon-only settings button on right of idle expanded card
             self.layout.btn_settings = Rect {
@@ -914,6 +946,8 @@ impl IslandRenderer {
             self.layout.btn_next = Rect::default();
             self.layout.progress_hit = Rect::default();
             self.layout.progress_bar = Rect::default();
+            self.layout.btn_page_prev = Rect::default();
+            self.layout.btn_page_next = Rect::default();
         }
 
         let panel_opacity = if media.has_session {
@@ -933,11 +967,17 @@ impl IslandRenderer {
         } else {
             HitTarget::None
         };
-        let sigma = transition_blur_sigma(allow_blur, morph_t, track_blur_pulse);
+        let combined_blur_pulse = track_blur_pulse.max(page_blur_pulse);
+        let sigma = transition_blur_sigma(allow_blur, morph_t, combined_blur_pulse);
         let metadata = media.artist_or_album();
+        let slide_pill = if page_slide_x.abs() > 0.05 && toast.is_none() {
+            Rect { x: pill.x + page_slide_x, ..pill }
+        } else {
+            pill
+        };
         let header = media.has_session.then(|| {
             MediaHeader::new(
-                pill,
+                slide_pill,
                 compact_width,
                 cfg.show_visualizer,
                 !metadata.is_empty(),
@@ -972,7 +1012,7 @@ impl IslandRenderer {
                     dc,
                     cfg,
                     media,
-                    pill,
+                    slide_pill,
                     panel_opacity,
                     hover_target,
                     pressed_target,
@@ -1062,6 +1102,48 @@ impl IslandRenderer {
                 .is_some_and(|source| self.composite_blurred_bitmap(dc, source, sigma));
             if !drew_blur {
                 paint_content(self);
+            }
+
+            // Draw crisp edge session-pager vertical bars (4px from left/right edges) in expanded media state
+            if toast.is_none() && media.has_session && panel_opacity > 0.01 {
+                let is_dark = cfg.is_dark_effective();
+                let draw_bar = |left_side: bool, active_rect: Rect, target: HitTarget| {
+                    if active_rect.w <= 0.0 {
+                        return;
+                    }
+                    let is_hov = hover_target == target;
+                    let is_press = pressed_target == target;
+                    let bw = if is_press { 2.8 } else if is_hov { 3.2 } else { 2.5 };
+                    let bh = if is_press { 11.0 } else if is_hov { 15.0 } else { 13.0 };
+                    let bx = if left_side {
+                        pill.x + 4.0
+                    } else {
+                        pill.x + pill.w - 4.0 - bw
+                    };
+                    let by = pill.y + (pill.h - bh) * 0.5;
+                    let alpha = (if is_press { 0.92 } else if is_hov { 0.82 } else { 0.36 }) * panel_opacity;
+                    let col = if is_dark {
+                        rgba(1.0, 1.0, 1.0, alpha)
+                    } else {
+                        rgba(0.08, 0.08, 0.12, alpha)
+                    };
+                    self.solid_brush.SetColor(&col);
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: bx,
+                                top: by,
+                                right: bx + bw,
+                                bottom: by + bh,
+                            },
+                            radiusX: bw * 0.5,
+                            radiusY: bw * 0.5,
+                        },
+                        &self.solid_brush,
+                    );
+                };
+                draw_bar(true, self.layout.btn_page_prev, HitTarget::PrevSession);
+                draw_bar(false, self.layout.btn_page_next, HitTarget::NextSession);
             }
 
             if let Some(mut params) = clip {

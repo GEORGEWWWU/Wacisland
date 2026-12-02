@@ -47,6 +47,7 @@ pub enum IslandEvent {
     OpenSettings,
     ShowContextMenu(i32, i32),
     MediaCmd(MediaCommand),
+    CycleSession(i32),
 }
 
 pub struct IslandWindow {
@@ -67,6 +68,8 @@ pub struct IslandWindow {
     height_spring: Spring,
     radius_spring: Spring,
     morph_spring: Spring,
+    page_slide_spring: Spring,
+    page_blur_pulse: f32,
     cover_transition: f32,
     track_blur_pulse: f32,
     last_track_revision: Option<u64>,
@@ -218,6 +221,8 @@ impl IslandWindow {
                 height_spring: Spring::new(init_h, k, bounce),
                 radius_spring: Spring::new(init_r, k, bounce),
                 morph_spring: Spring::new(0.0, k * 1.05, 0.0),
+                page_slide_spring: Spring::new(0.0, k, bounce * 0.7),
+                page_blur_pulse: 0.0,
                 cover_transition: 0.0,
                 track_blur_pulse: 0.0,
                 last_track_revision: None,
@@ -351,6 +356,7 @@ impl IslandWindow {
         self.height_spring.set_tuning(k, bounce);
         self.radius_spring.set_tuning(k, bounce);
         self.morph_spring.set_tuning(k * 1.05, 0.0);
+        self.page_slide_spring.set_tuning(k, bounce * 0.7);
     }
 
     pub fn recenter_on_primary(&self) {
@@ -431,6 +437,7 @@ impl IslandWindow {
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
+            || self.page_slide_spring.is_active(0.08)
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
     }
@@ -622,7 +629,9 @@ impl IslandWindow {
             | HitTarget::BtnPlayPause
             | HitTarget::BtnNext
             | HitTarget::BtnSettings
-            | HitTarget::ProgressBar => true,
+            | HitTarget::ProgressBar
+            | HitTarget::PrevSession
+            | HitTarget::NextSession => true,
             HitTarget::PillBody => {
                 (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click) || self.expanded
             }
@@ -736,6 +745,14 @@ impl IslandWindow {
                 logger::info("UI", "Clicked Settings button on island");
                 IslandEvent::OpenSettings
             }
+            HitTarget::PrevSession => {
+                self.trigger_session_page_transition(-1, cfg);
+                IslandEvent::CycleSession(-1)
+            }
+            HitTarget::NextSession => {
+                self.trigger_session_page_transition(1, cfg);
+                IslandEvent::CycleSession(1)
+            }
             HitTarget::PillBody => {
                 if cfg.expand_trigger == ExpandTrigger::Click || !self.expanded {
                     self.set_expanded(!self.expanded);
@@ -746,6 +763,19 @@ impl IslandWindow {
             }
             _ => IslandEvent::None,
         }
+    }
+
+    fn trigger_session_page_transition(&mut self, dir: i32, cfg: &AppConfig) {
+        let sign = if dir >= 0 { 1.0 } else { -1.0 };
+        self.page_slide_spring.value = sign * 36.0;
+        self.page_slide_spring.velocity = -sign * 70.0;
+        self.page_slide_spring.set_target(0.0);
+        self.page_blur_pulse = if !cfg.performance_mode && cfg.transition_blur {
+            1.0
+        } else {
+            0.0
+        };
+        self.dirty = true;
     }
 
     pub fn on_rbutton_up(&mut self) -> IslandEvent {
@@ -863,15 +893,25 @@ impl IslandWindow {
 
         let was_morph_active = self.is_morph_active();
         // Always animate island size/morph changes with springs so no resize ever snaps.
+        let previous_page_blur = self.page_blur_pulse;
+        self.page_blur_pulse = if !allow_blur {
+            0.0
+        } else {
+            (previous_page_blur - dt * 3.8).max(0.0)
+        };
+        self.dirty |= previous_page_blur != self.page_blur_pulse;
+
         let a1 = self.width_spring.update(dt, 0.05);
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
-        let morph_active = a1 || a2 || a3 || a4;
+        let a5 = self.page_slide_spring.update(dt, 0.08);
+        let morph_active = a1 || a2 || a3 || a4 || a5;
         self.dirty |= was_morph_active && !morph_active;
         let fast_animating = morph_active
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
+            || self.page_blur_pulse > 0.0
             || self.dragging_seek;
         let ambient_playing = media.has_session
             && media.is_playing
@@ -969,6 +1009,8 @@ impl IslandWindow {
             self.pressed_target,
             self.seek_preview,
             self.active_toast.as_ref(),
+            self.page_slide_spring.value,
+            self.page_blur_pulse,
         );
 
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:

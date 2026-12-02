@@ -458,6 +458,9 @@ fn handle_island_event(
         IslandEvent::MediaCmd(cmd) => {
             app.smtc.send(cmd);
         }
+        IslandEvent::CycleSession(dir) => {
+            app.smtc.cycle_session(dir);
+        }
     }
 }
 

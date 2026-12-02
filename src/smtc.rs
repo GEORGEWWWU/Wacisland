@@ -128,7 +128,7 @@ pub enum MediaCommand {
 
 pub struct SmtcController {
     state: Arc<Mutex<Arc<MediaSnapshot>>>,
-    selection: Arc<Mutex<(bool, String)>>,
+    selection: Arc<Mutex<(bool, String, String)>>,
     cmd_tx: Sender<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
@@ -137,7 +137,7 @@ pub struct SmtcController {
 impl SmtcController {
     pub fn start(auto_select: bool, manual_source_id: String) -> Self {
         let state = Arc::new(Mutex::new(Arc::new(MediaSnapshot::default())));
-        let selection = Arc::new(Mutex::new((auto_select, manual_source_id)));
+        let selection = Arc::new(Mutex::new((auto_select, manual_source_id, String::new())));
         let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCommand>();
         let stop = Arc::new(AtomicBool::new(false));
         let notify_hwnd = Arc::new(Mutex::new(0isize));
@@ -165,8 +165,8 @@ impl SmtcController {
 
     pub fn set_selection(&self, auto: bool, manual_source_id: String) {
         let changed = if let Ok(mut guard) = self.selection.lock() {
-            if guard.0 != auto || guard.1 != manual_source_id {
-                *guard = (auto, manual_source_id);
+            if guard.0 != auto || guard.1 != manual_source_id || !guard.2.is_empty() {
+                *guard = (auto, manual_source_id, String::new());
                 true
             } else {
                 false
@@ -177,6 +177,33 @@ impl SmtcController {
         if changed {
             let _ = self.cmd_tx.send(MediaCommand::Refresh);
         }
+    }
+
+    /// Infinitely cycles to the previous (`dir < 0`) or next (`dir > 0`) live SMTC session.
+    pub fn cycle_session(&self, dir: i32) -> bool {
+        let snap = self.snapshot();
+        let len = snap.available_sessions.len();
+        if len <= 1 {
+            return false;
+        }
+        let cur_idx = snap
+            .available_sessions
+            .iter()
+            .position(|e| e.source_id.eq_ignore_ascii_case(&snap.app_id))
+            .unwrap_or(0);
+        let step = if dir >= 0 { 1 } else { len - 1 };
+        let next_idx = (cur_idx + step) % len;
+        let next_id = snap.available_sessions[next_idx].source_id.clone();
+        let next_name = snap.available_sessions[next_idx].display_name.clone();
+        if let Ok(mut guard) = self.selection.lock() {
+            guard.2 = next_id.clone();
+        }
+        logger::info(
+            "SMTC",
+            &format!("Island paged session ({}) -> {} ({})", if dir >= 0 { "next" } else { "prev" }, next_name, next_id),
+        );
+        let _ = self.cmd_tx.send(MediaCommand::Refresh);
+        true
     }
 
     pub fn set_notify_hwnd(&self, hwnd: HWND) {
@@ -217,7 +244,7 @@ fn post_notify(notify_hwnd: &Arc<Mutex<isize>>) {
 
 fn smtc_worker_loop(
     state: Arc<Mutex<Arc<MediaSnapshot>>>,
-    selection: Arc<Mutex<(bool, String)>>,
+    selection: Arc<Mutex<(bool, String, String)>>,
     cmd_rx: Receiver<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
@@ -265,19 +292,20 @@ fn smtc_worker_loop(
         let wait_time = poll_interval.saturating_sub(last_poll.elapsed());
         let force_refresh;
 
-        let (auto_select, manual_source_id) = selection
+        let (auto_select, manual_source_id, override_source_id) = selection
             .lock()
             .map(|g| g.clone())
-            .unwrap_or((true, String::new()));
+            .unwrap_or((true, String::new(), String::new()));
 
         match cmd_rx.recv_timeout(wait_time) {
             Ok(MediaCommand::Refresh) => force_refresh = true,
             Ok(cmd) => {
                 if let Some(ref mgr) = manager {
-                    let (chosen, _) = pick_session_and_list(
+                    let (chosen, _, _) = pick_session_and_list(
                         mgr,
                         auto_select,
                         &manual_source_id,
+                        &override_source_id,
                         &last_active_app_id,
                     );
                     if let Some(session) = chosen {
@@ -300,12 +328,12 @@ fn smtc_worker_loop(
 
         if force_refresh {
             last_poll = Instant::now();
-            let (auto_select, manual_source_id) = selection
+            let (auto_select, manual_source_id, override_source_id) = selection
                 .lock()
                 .map(|g| g.clone())
-                .unwrap_or((true, String::new()));
+                .unwrap_or((true, String::new(), String::new()));
             if let Some(ref mgr) = manager {
-                poll_smtc(
+                let clear_override = poll_smtc(
                     mgr,
                     &state,
                     &notify_hwnd,
@@ -315,7 +343,13 @@ fn smtc_worker_loop(
                     &mut track_rev,
                     auto_select,
                     &manual_source_id,
+                    &override_source_id,
                 );
+                if clear_override {
+                    if let Ok(mut guard) = selection.lock() {
+                        guard.2.clear();
+                    }
+                }
             }
         }
     }
@@ -355,10 +389,12 @@ fn pick_session_and_list(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
     auto_select: bool,
     manual_source_id: &str,
+    override_source_id: &str,
     last_active_app_id: &str,
-) -> (Option<GlobalSystemMediaTransportControlsSession>, Vec<SmtcSessionEntry>) {
+) -> (Option<GlobalSystemMediaTransportControlsSession>, Vec<SmtcSessionEntry>, bool) {
     let mut entries: Vec<SmtcSessionEntry> = Vec::new();
     let mut chosen: Option<GlobalSystemMediaTransportControlsSession> = None;
+    let mut override_match: Option<GlobalSystemMediaTransportControlsSession> = None;
     let mut best_score: i32 = i32::MIN;
 
     let current_id = mgr
@@ -401,6 +437,13 @@ fn pick_session_and_list(
                 {
                     e.is_playing = true;
                 }
+            }
+
+            if !override_source_id.is_empty()
+                && source_id.eq_ignore_ascii_case(override_source_id)
+                && override_match.is_none()
+            {
+                override_match = Some(s.clone());
             }
 
             if !auto_select {
@@ -451,11 +494,14 @@ fn pick_session_and_list(
             .then_with(|| a.display_name.cmp(&b.display_name))
     });
 
-    if auto_select && chosen.is_none() {
+    let override_expired = !override_source_id.is_empty() && override_match.is_none();
+    if let Some(ov) = override_match {
+        chosen = Some(ov);
+    } else if auto_select && chosen.is_none() {
         chosen = mgr.GetCurrentSession().ok();
     }
 
-    (chosen, entries)
+    (chosen, entries, override_expired)
 }
 
 fn execute_command(session: &GlobalSystemMediaTransportControlsSession, cmd: MediaCommand) {
@@ -568,9 +614,15 @@ fn poll_smtc(
     track_rev: &mut u64,
     auto_select: bool,
     manual_source_id: &str,
-) {
-    let (chosen, available_sessions) =
-        pick_session_and_list(mgr, auto_select, manual_source_id, last_active_app_id);
+    override_source_id: &str,
+) -> bool {
+    let (chosen, available_sessions, override_expired) = pick_session_and_list(
+        mgr,
+        auto_select,
+        manual_source_id,
+        override_source_id,
+        last_active_app_id,
+    );
     let Some(session) = chosen else {
         let empty = MediaSnapshot {
             available_sessions,
@@ -579,7 +631,7 @@ fn poll_smtc(
         publish_media(state, notify_hwnd, empty);
         last_track_key.clear();
         *cover = CoverState::new();
-        return;
+        return override_expired;
     };
 
     let app_id = session
@@ -610,9 +662,9 @@ fn poll_smtc(
                 props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default(),
                 props.Thumbnail().ok(),
             ),
-            Err(_) => return,
+            Err(_) => return override_expired,
         },
-        Err(_) => return,
+        Err(_) => return override_expired,
     };
 
     if title.trim().is_empty() && !is_playing {
@@ -623,7 +675,7 @@ fn poll_smtc(
         publish_media(state, notify_hwnd, empty);
         last_track_key.clear();
         *cover = CoverState::new();
-        return;
+        return override_expired;
     }
 
     if is_playing {
@@ -669,6 +721,7 @@ fn poll_smtc(
     snapshot.art_revision = cover.revision;
     snapshot.art = cover.art.clone();
     publish_media(state, notify_hwnd, snapshot);
+    override_expired
 }
 
 fn publish_media(
