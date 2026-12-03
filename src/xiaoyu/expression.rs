@@ -23,6 +23,8 @@ pub enum Expression {
     Surprised,
     /// Gently closed curved eyelids (`︶ ︶`) + rising fading `Z z` letters.
     Sleepy,
+    /// Waking up yawn: squeezed sleepy eyelids + smoothly opening/closing wide oval yawn mouth.
+    Yawn,
     /// Cute glancing half-squint eyes + tiny smile + rosy cheek blushes + rising mini heart.
     Shy,
     /// Asymmetric curious eyes (one slightly wider/raised) + subtle tilt + bobbing `?` mark at upper-right.
@@ -58,7 +60,7 @@ pub enum AccentVfx {
 impl Expression {
     pub fn accent_vfx(self) -> AccentVfx {
         match self {
-            Self::Neutral | Self::Happy | Self::Smug => AccentVfx::None,
+            Self::Neutral | Self::Happy | Self::Smug | Self::Yawn => AccentVfx::None,
             Self::BigSmile | Self::Sparkle | Self::Playful => AccentVfx::Sparkles,
             Self::Angry => AccentVfx::AngerVein,
             Self::Sad => AccentVfx::Raindrops,
@@ -102,7 +104,8 @@ impl Expression {
             Self::Sad => "小雨助手 · 下起小雨啦",
             Self::Speechless => "小雨助手 · 无语住了...",
             Self::Surprised => "小雨助手 · 吓你一跳！",
-            Self::Sleepy => "小雨助手 · 迷糊打盹中",
+            Self::Sleepy => "小雨助手 · 呼呼大睡中",
+            Self::Yawn => "小雨助手 · 打了个大哈欠",
             Self::Shy => "小雨助手 · 有点小害羞",
             Self::Curious => "小雨助手 · 好奇观察中",
             Self::Love => "小雨助手 · 给你比个心",

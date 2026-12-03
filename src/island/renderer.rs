@@ -738,6 +738,9 @@ pub struct IslandRenderer {
     cached_xiaoyu_greeting: &'static str,
     cached_xiaoyu_greeting_utf16: Vec<u16>,
     cached_xiaoyu_greeting_width: f32,
+    cached_xiaoyu_exp_headline: &'static str,
+    cached_xiaoyu_exp_subline: String,
+    cached_xiaoyu_exp_width: f32,
     xiaoyu_renderer: XiaoyuRenderer,
     wave_out_cache: CachedWaveLayout,
     wave_in_cache: CachedWaveLayout,
@@ -914,6 +917,9 @@ impl IslandRenderer {
             cached_xiaoyu_greeting: "",
             cached_xiaoyu_greeting_utf16: Vec::new(),
             cached_xiaoyu_greeting_width: 0.0,
+            cached_xiaoyu_exp_headline: "",
+            cached_xiaoyu_exp_subline: String::new(),
+            cached_xiaoyu_exp_width: 312.0,
             xiaoyu_renderer: XiaoyuRenderer::new(),
             wave_out_cache: CachedWaveLayout::default(),
             wave_in_cache: CachedWaveLayout::default(),
@@ -1270,6 +1276,43 @@ impl IslandRenderer {
         w
     }
 
+    /// Measures and caches the expanded card width needed to display Xiaoyu + both text lines
+    /// + settings gear completely without clipping or `...` ellipsis truncation.
+    pub fn measure_xiaoyu_expanded_width(
+        &mut self,
+        gpu: &GpuContext,
+        headline: &'static str,
+        subline: &str,
+    ) -> f32 {
+        if self.cached_xiaoyu_exp_headline == headline
+            && self.cached_xiaoyu_exp_subline == subline
+        {
+            return self.cached_xiaoyu_exp_width;
+        }
+        let measure = |text: &str, fmt: &IDWriteTextFormat, fallback_px: f32| -> f32 {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            unsafe {
+                if let Ok(layout) = gpu.dwrite_factory.CreateTextLayout(&wide, fmt, 1000.0, 28.0) {
+                    let mut metrics =
+                        windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut metrics).is_ok() {
+                        return metrics.widthIncludingTrailingWhitespace.ceil();
+                    }
+                }
+            }
+            (text.chars().count() as f32) * fallback_px
+        };
+        let hw = measure(headline, &self.fmt_exp_title, 14.0);
+        let sw = measure(subline, &self.fmt_idle_sub, 10.5);
+        // Left Xiaoyu showcase lane (78dp) + full text width + 14dp breathing + right gear lane (46dp)
+        let needed = (78.0 + hw.max(sw) + 60.0).clamp(306.0, 420.0);
+        self.cached_xiaoyu_exp_headline = headline;
+        self.cached_xiaoyu_exp_subline.clear();
+        self.cached_xiaoyu_exp_subline.push_str(subline);
+        self.cached_xiaoyu_exp_width = needed;
+        needed
+    }
+
     /// Releases cached Xiaoyu vector geometries & buffers immediately when Xiaoyu becomes dormant.
     pub fn release_xiaoyu_resources(&mut self) {
         self.xiaoyu_renderer.clear();
@@ -1277,6 +1320,10 @@ impl IslandRenderer {
         self.cached_xiaoyu_greeting_utf16.clear();
         self.cached_xiaoyu_greeting_utf16.shrink_to_fit();
         self.cached_xiaoyu_greeting_width = 0.0;
+        self.cached_xiaoyu_exp_headline = "";
+        self.cached_xiaoyu_exp_subline.clear();
+        self.cached_xiaoyu_exp_subline.shrink_to_fit();
+        self.cached_xiaoyu_exp_width = 312.0;
     }
 
     pub fn cached_album_art(&self, media: &MediaSnapshot) -> Option<&ID2D1Bitmap1> {
@@ -1418,8 +1465,8 @@ impl IslandRenderer {
         page_opacity: f32,
         page_blur_pulse: f32,
         lyrics: LyricRenderState<'_>,
-        xiaoyu_compact: Option<&XiaoyuFrame>,
-        xiaoyu_expanded: Option<&XiaoyuFrame>,
+        xiaoyu: Option<&XiaoyuFrame>,
+        idle_expanded_width: f32,
     ) {
         self.sync_toast_bitmaps(dc, toast);
         self.cover_glow_transition = cover_transition;
@@ -1523,7 +1570,7 @@ impl IslandRenderer {
         let panel_opacity = if media.has_session {
             smoothstep(121.0, 141.0, pill.h) * smoothstep(0.54, 0.92, morph_t)
         } else {
-            smoothstep(49.0, 65.0, pill.h) * smoothstep(0.42, 0.90, morph_t)
+            smoothstep(48.0, 64.0, pill.h) * smoothstep(0.42, 0.90, morph_t)
         };
         self.layout.panel_opacity = panel_opacity;
         let interactions_ready = panel_opacity >= 0.65;
@@ -1758,14 +1805,21 @@ impl IslandRenderer {
                     prepared_lyric_out.as_ref(),
                     prepared_lyric_in.as_ref(),
                 );
+            } else if let Some(xy) = xiaoyu {
+                // Single continuous Xiaoyu glides & scales seamlessly across compact <-> expanded
+                // inside `paint_content` so Gaussian transition blur wraps it uniformly with zero flash!
+                let is_dark = cfg.is_dark_effective();
+                renderer
+                    .xiaoyu_renderer
+                    .draw(dc, &renderer.solid_brush, xy, is_dark, 1.0);
+                let compact_text_alpha = 1.0 - smoothstep(0.05, 0.34, morph_t);
+                if compact_text_alpha > 0.01 {
+                    renderer.draw_xiaoyu_compact_greeting(dc, cfg, pill, xy, compact_text_alpha);
+                }
             } else {
                 let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
-                if compact_alpha > 0.01 {
-                    if let Some(xy) = xiaoyu_compact {
-                        renderer.draw_xiaoyu_compact(dc, cfg, pill, xy, compact_alpha);
-                    } else if cfg.idle_content == IdleContent::Time {
-                        renderer.draw_idle_clock(dc, cfg, pill, compact_alpha);
-                    }
+                if compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
+                    renderer.draw_idle_clock(dc, cfg, pill, compact_alpha);
                 }
             }
             if panel_opacity > 0.01 {
@@ -1778,7 +1832,8 @@ impl IslandRenderer {
                     hover_target,
                     pressed_target,
                     seek_preview,
-                    xiaoyu_expanded,
+                    xiaoyu,
+                    idle_expanded_width,
                 );
                 if media.has_session {
                     renderer.draw_session_pager_bars(
@@ -1798,7 +1853,7 @@ impl IslandRenderer {
             if sigma > 0.0
                 && (media.has_session
                     || cfg.idle_content == IdleContent::Time
-                    || xiaoyu_compact.is_some()
+                    || xiaoyu.is_some()
                     || panel_opacity > 0.01)
             {
                 if self.blur_effect.is_none() {
@@ -2048,7 +2103,7 @@ impl IslandRenderer {
         );
     }
 
-    fn draw_xiaoyu_compact(
+    fn draw_xiaoyu_compact_greeting(
         &mut self,
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
@@ -2056,13 +2111,10 @@ impl IslandRenderer {
         frame: &XiaoyuFrame,
         alpha: f32,
     ) {
-        let is_dark = cfg.is_dark_effective();
-        self.xiaoyu_renderer
-            .draw(dc, &self.solid_brush, frame, is_dark, alpha);
-
         if let Some(greeting) = frame.greeting {
             let text_alpha = (frame.greeting_alpha * alpha).clamp(0.0, 1.0);
             if text_alpha > 0.01 {
+                let is_dark = cfg.is_dark_effective();
                 let tone = if is_dark { 0.96 } else { 0.09 };
                 unsafe {
                     self.solid_brush
@@ -2839,6 +2891,7 @@ impl IslandRenderer {
         draw_bar(false, self.layout.btn_page_next, HitTarget::NextSession);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_expanded_content(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -2849,7 +2902,8 @@ impl IslandRenderer {
         hover: HitTarget,
         pressed: HitTarget,
         seek_preview: Option<f32>,
-        xiaoyu_expanded: Option<&XiaoyuFrame>,
+        xiaoyu: Option<&XiaoyuFrame>,
+        idle_expanded_width: f32,
     ) {
         let is_dark = cfg.is_dark_effective();
         let fg_primary = if is_dark {
@@ -2865,40 +2919,38 @@ impl IslandRenderer {
         let icon_hex = if is_dark { 0xF4F4F5 } else { 0x18181B };
 
         if !media.has_session {
-            // --- Expanded Idle Quick Card (compact 264x66 with icon-only settings button) ---
-            let (time_str, date_str) = current_local_time_strings(cfg.use_24h_time);
-            if let Some(xy) = xiaoyu_expanded {
-                self.xiaoyu_renderer
-                    .draw(dc, &self.solid_brush, xy, is_dark, alpha);
+            // --- Expanded Idle Quick Card (adaptive width for Xiaoyu so both lines never truncate) ---
+            if let Some(xy) = xiaoyu {
                 let headline = xy
                     .greeting
                     .unwrap_or_else(|| xy.expression.expanded_title_zh());
+                let subline = current_xiaoyu_subline(cfg.use_24h_time);
+                // Lock text layout lane to target expanded width so spring bounce never triggers `...`
+                let locked_lane_w = (idle_expanded_width - 78.0 - 52.0).max(170.0);
+                let text_left = pill.x + 78.0;
+                let text_right = text_left + locked_lane_w;
+                let mid_y = pill.y + pill.h * 0.5;
                 unsafe {
                     self.solid_brush.SetColor(&fg_primary);
                     let r1 = D2D_RECT_F {
-                        left: pill.x + 68.0,
-                        top: pill.y + 13.0,
-                        right: pill.x + pill.w - 48.0,
-                        bottom: pill.y + 34.0,
+                        left: text_left,
+                        top: mid_y - 21.0,
+                        right: text_right,
+                        bottom: mid_y + 1.0,
                     };
                     draw_text(dc, headline, &self.fmt_exp_title, r1, &self.solid_brush);
 
                     self.solid_brush.SetColor(&fg_secondary);
                     let r2 = D2D_RECT_F {
-                        left: pill.x + 68.0,
-                        top: pill.y + 35.0,
-                        right: pill.x + pill.w - 48.0,
-                        bottom: pill.y + 53.0,
+                        left: text_left,
+                        top: mid_y + 3.0,
+                        right: text_right,
+                        bottom: mid_y + 21.0,
                     };
-                    draw_text(
-                        dc,
-                        &format!("{} · {}", time_str, date_str),
-                        &self.fmt_idle_sub,
-                        r2,
-                        &self.solid_brush,
-                    );
+                    draw_text(dc, &subline, &self.fmt_idle_sub, r2, &self.solid_brush);
                 }
             } else {
+                let (time_str, date_str) = current_local_time_strings(cfg.use_24h_time);
                 unsafe {
                     self.solid_brush.SetColor(&fg_primary);
                     let r1 = D2D_RECT_F {
@@ -3347,6 +3399,36 @@ fn current_local_time_strings(use_24h: bool) -> (String, String) {
     };
     let date = format!("{}月{}日 {}", st.wMonth, st.wDay, week);
     (compact, date)
+}
+
+/// Clean non-duplicated local date + weekday + clock subline for Xiaoyu's expanded idle card.
+pub(super) fn current_xiaoyu_subline(use_24h: bool) -> String {
+    let st = unsafe { GetLocalTime() };
+    let week = match st.wDayOfWeek {
+        0 => "周日",
+        1 => "周一",
+        2 => "周二",
+        3 => "周三",
+        4 => "周四",
+        5 => "周五",
+        _ => "周六",
+    };
+    if use_24h {
+        format!(
+            "{}月{}日 {} · {:02}:{:02}",
+            st.wMonth, st.wDay, week, st.wHour, st.wMinute
+        )
+    } else {
+        let h12 = match st.wHour % 12 {
+            0 => 12,
+            h => h,
+        };
+        let meridiem = if st.wHour < 12 { "AM" } else { "PM" };
+        format!(
+            "{}月{}日 {} · {:02}:{:02} {}",
+            st.wMonth, st.wDay, week, h12, st.wMinute, meridiem
+        )
+    }
 }
 
 fn draw_text_utf16_no_snap(

@@ -36,16 +36,15 @@ use crate::config::{
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
-    wave_transition_duration_secs, HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect,
-    CANVAS_H_DIP, LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT, LYRIC_GAP_RIGHT_PLAIN,
-    LYRIC_GAP_RIGHT_VIZ, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
+    current_xiaoyu_subline, wave_transition_duration_secs, HitTarget, IslandRenderer, LyricContent,
+    LyricRenderState, Rect, CANVAS_H_DIP, LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT,
+    LYRIC_GAP_RIGHT_PLAIN, LYRIC_GAP_RIGHT_VIZ, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
 };
 use crate::logger;
 use crate::lyrics::{LyricDisplayCue, LyricTimeline, LyricTrack};
 use crate::physics::{clamp01, Spring};
 use crate::xiaoyu::{
-    XiaoyuController, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W, XIAOYU_COMPACT_UNIT_DIP,
-    XIAOYU_EXPANDED_UNIT_DIP,
+    XiaoyuController, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W, XIAOYU_EXPANDED_H,
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
 use crate::toast::ToastNotification;
@@ -561,6 +560,7 @@ impl IslandWindow {
     pub fn set_expanded(&mut self, exp: bool) {
         if self.expanded != exp {
             self.expanded = exp;
+            self.xiaoyu.notify_user_activity();
             self.hover_enter_at = None;
             self.hover_leave_at = None;
             if exp {
@@ -913,6 +913,7 @@ impl IslandWindow {
             self.outside_mouse_down = false;
             if !self.pointer_inside_pill {
                 self.pointer_inside_pill = true;
+                self.xiaoyu.notify_user_activity();
                 self.hover_leave_at = None;
                 if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
                     let pill_growing_into_cursor = (self.width_spring.value
@@ -1030,6 +1031,7 @@ impl IslandWindow {
     }
 
     pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32) {
+        self.xiaoyu.notify_user_activity();
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
@@ -1365,8 +1367,7 @@ impl IslandWindow {
             }
         } else if cfg.idle_content == IdleContent::Xiaoyu {
             if !self.xiaoyu.is_visible() || self.xiaoyu.is_exiting() {
-                self.xiaoyu
-                    .start_enter(self.width_spring.value.max(XIAOYU_COMPACT_REST_W));
+                self.xiaoyu.start_enter(XIAOYU_COMPACT_REST_W);
                 self.dirty = true;
             }
         } else if self.xiaoyu.is_visible() && !self.xiaoyu.is_exiting() {
@@ -1376,9 +1377,19 @@ impl IslandWindow {
 
         if self.xiaoyu.is_visible() {
             let st = unsafe { GetLocalTime() };
-            let stage_w = self.width_spring.value.max(XIAOYU_COMPACT_REST_W);
+            // Always feed COMPACT width (never expanded width!) so Xiaoyu never roams past compact pill edges
+            let compact_stage_w = if !self.xiaoyu.is_exiting() {
+                if let Some(greeting) = self.xiaoyu.active_greeting() {
+                    let gw = self.renderer.measure_xiaoyu_greeting_width(gpu, greeting);
+                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 256.0)
+                } else {
+                    XIAOYU_COMPACT_REST_W
+                }
+            } else {
+                XIAOYU_COMPACT_REST_W
+            };
             self.xiaoyu
-                .tick(dt, stage_w, st.wHour, st.wMinute, self.expanded);
+                .tick(dt, compact_stage_w, st.wHour, st.wMinute, self.expanded);
             if !self.xiaoyu.is_visible() && was_xiaoyu_visible {
                 self.renderer.release_xiaoyu_resources();
             }
@@ -1416,7 +1427,7 @@ impl IslandWindow {
             let w = if !self.xiaoyu.is_exiting() {
                 if let Some(greeting) = self.xiaoyu.active_greeting() {
                     let gw = self.renderer.measure_xiaoyu_greeting_width(gpu, greeting);
-                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 240.0)
+                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 256.0)
                 } else {
                     XIAOYU_COMPACT_REST_W
                 }
@@ -1427,21 +1438,27 @@ impl IslandWindow {
         } else {
             idle_pill_dimensions(cfg)
         };
-        let expanded_width = if media.has_session {
-            cfg.expanded_width
+        let (expanded_width, idle_expanded_h, idle_expanded_r) = if media.has_session {
+            (cfg.expanded_width, 142.0, 28.0)
+        } else if self.xiaoyu.is_visible() {
+            let headline = self
+                .xiaoyu
+                .active_greeting()
+                .unwrap_or_else(|| self.xiaoyu.current_expression().expanded_title_zh());
+            let subline = current_xiaoyu_subline(cfg.use_24h_time);
+            let ew = self
+                .renderer
+                .measure_xiaoyu_expanded_width(gpu, headline, &subline);
+            (ew, XIAOYU_EXPANDED_H, 24.0)
         } else {
-            264.0
+            (264.0, 66.0, 22.0)
         };
         let (target_w, target_h, target_r, target_morph) = if let Some(ref notif) = self.active_toast {
             let max_toast_w = (mon_w_dip * 0.80).max(260.0);
             let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
             (tw, 54.0, 27.0, 0.0)
         } else if self.expanded {
-            if media.has_session {
-                (expanded_width, 142.0, 28.0, 1.0)
-            } else {
-                (expanded_width, 66.0, 22.0, 1.0)
-            }
+            (expanded_width, idle_expanded_h, idle_expanded_r, 1.0)
         } else {
             (compact_width, compact_height, compact_radius, 0.0)
         };
@@ -1573,30 +1590,14 @@ impl IslandWindow {
             countdown_remaining: self.lyric_countdown_remaining,
         };
 
-        let xiaoyu_compact = if !media.has_session
+        let xiaoyu_frame = if !media.has_session
             && self.active_toast.is_none()
             && self.xiaoyu.is_visible()
         {
-            Some(self.xiaoyu.frame_for_stage(
-                pill.x + pill.w * 0.5,
-                pill.y + pill.h * 0.5 + 0.5,
-                XIAOYU_COMPACT_UNIT_DIP,
-                1.0,
-            ))
-        } else {
-            None
-        };
-        let xiaoyu_expanded = if !media.has_session
-            && self.active_toast.is_none()
-            && self.xiaoyu.is_visible()
-            && morph_t > 0.05
-        {
-            Some(self.xiaoyu.frame_for_stage(
-                pill.x + 36.0,
-                pill.y + pill.h * 0.5 + 1.0,
-                XIAOYU_EXPANDED_UNIT_DIP,
-                0.16,
-            ))
+            Some(
+                self.xiaoyu
+                    .frame_for_unified_morph(pill.x, pill.y, pill.w, pill.h, morph_t),
+            )
         } else {
             None
         };
@@ -1625,8 +1626,8 @@ impl IslandWindow {
             self.pager.opacity,
             self.pager.blur_pulse,
             lyric_render,
-            xiaoyu_compact.as_ref(),
-            xiaoyu_expanded.as_ref(),
+            xiaoyu_frame.as_ref(),
+            expanded_width,
         );
 
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:

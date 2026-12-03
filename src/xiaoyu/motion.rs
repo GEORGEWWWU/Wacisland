@@ -4,11 +4,15 @@ use crate::physics::{clamp01, lerp, smoothstep};
 use crate::xiaoyu::expression::{Expression, ExpressionState};
 use crate::xiaoyu::rig::{HandTarget, RigPoseTarget, SolvedRig, XiaoyuRig};
 
-/// Compact resting pill dimensions for Xiaoyu Assistant (sleek iOS-like 28dp height matching media compact).
+/// Compact resting pill dimensions for Xiaoyu Assistant (sleek 28dp height matching media compact).
 pub const XIAOYU_COMPACT_REST_W: f32 = 124.0;
 pub const XIAOYU_COMPACT_H: f32 = 28.0;
+pub const XIAOYU_EXPANDED_H: f32 = 72.0;
 pub const XIAOYU_COMPACT_UNIT_DIP: f32 = 8.4;
-pub const XIAOYU_EXPANDED_UNIT_DIP: f32 = 14.2;
+pub const XIAOYU_EXPANDED_UNIT_DIP: f32 = 13.4;
+
+/// Seconds of no user interaction with the Dynamic Island before Xiaoyu curls up to sleep.
+pub const INACTIVITY_SLEEP_SECS: f32 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnterStyle {
@@ -28,16 +32,34 @@ pub enum ExitStyle {
     SneakOut,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PetMood {
+    Calm,
+    Cheerful,
+    Curious,
+    Playful,
+    Pouty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeFollowUp {
+    None,
+    StretchThenChat,
+    ChatNow,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ActionKind {
     IdleBreathe,
     Wander { from_x: f32, to_x: f32 },
-    WaveGreet { from_x: f32, to_x: f32 },
+    WaveGreet { from_x: f32 },
     JoyJump,
     AngryStomp,
     SadSigh,
     CuriousLook,
-    SleepyDoze,
+    DeepSleep,
+    WakeYawn,
+    Stretch,
     ShyWiggle,
     SpeechlessFreeze,
     SmugGroove,
@@ -52,6 +74,7 @@ pub enum XiaoyuLifecycle {
 }
 
 /// Snapshot passed to `IslandRenderer` for zero-allocation GPU drawing.
+/// Represents ONE single continuous Xiaoyu across compact, morphing, and expanded states.
 #[derive(Debug, Clone, Copy)]
 pub struct XiaoyuFrame {
     pub visible: bool,
@@ -82,7 +105,6 @@ impl TinyRng {
         x
     }
 
-    /// Returns a uniform float in `[0.0, 1.0)`.
     fn unit(&mut self) -> f32 {
         ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
     }
@@ -101,33 +123,44 @@ impl TinyRng {
 
 /// Complete autonomous director for Xiaoyu Assistant:
 /// - Manages lifecycle (`Hidden` -> `Entering` -> `Active` -> `Exiting` -> `Hidden`)
-/// - Drives the 3-node skeletal rig (`XiaoyuRig`) + 14-expression system (`ExpressionState`)
-/// - Coordinates time-of-day greetings & periodic cozy remarks
+/// - Drives the 3-node skeletal rig (`XiaoyuRig`) + 15-expression system (`ExpressionState`)
+/// - Simulates organic mood inertia, 1-minute inactivity sleep -> wake yawn -> stretch -> chat
+/// - Coordinates time-of-day greetings & continuous periodic companionship chatting
 pub struct XiaoyuController {
     lifecycle: XiaoyuLifecycle,
     rig: XiaoyuRig,
     expr: ExpressionState,
     rng: TinyRng,
 
-    // Current body position in pill-local DIPs (`x=0` center, `y=0` vertical center)
+    // Current body position in COMPACT pill-local DIPs (`x=0` center, `y=0` vertical center)
     anchor_x: f32,
     body_x: f32,
     body_y: f32,
     phase_elapsed: f32,
     phase_duration: f32,
 
-    // Active behavior choreography
+    // Active behavior choreography + organic mood inertia
     action: ActionKind,
-    last_action_tag: u8,
+    mood: PetMood,
+    mood_timer: f32,
+    consecutive_active_emotes: u8,
+    last_emote_tag: u8,
     idle_clock: f32,
+    glance_target: f32,
+    glance_timer: f32,
 
-    // Greeting state
+    // 1-minute inactivity sleep & wake-up sequence
+    no_interaction_secs: f32,
+    wake_follow_up: WakeFollowUp,
+    woke_from_sleep_chat: bool,
+
+    // Greeting & continuous chat state
     greeting_text: Option<&'static str>,
     greeting_alpha: f32,
     greeting_slide_x: f32,
-    greeting_cooldown: f32,
+    chat_cooldown: f32,
     greeted_since_enter: bool,
-    last_greeting_idx: usize,
+    last_chat_hash: u64,
 }
 
 impl XiaoyuController {
@@ -143,20 +176,33 @@ impl XiaoyuController {
             phase_elapsed: 0.0,
             phase_duration: 1.0,
             action: ActionKind::IdleBreathe,
-            last_action_tag: 0,
+            mood: PetMood::Calm,
+            mood_timer: 28.0,
+            consecutive_active_emotes: 0,
+            last_emote_tag: 0,
             idle_clock: 0.0,
+            glance_target: 0.0,
+            glance_timer: 2.5,
+            no_interaction_secs: 0.0,
+            wake_follow_up: WakeFollowUp::None,
+            woke_from_sleep_chat: false,
             greeting_text: None,
             greeting_alpha: 0.0,
             greeting_slide_x: 0.0,
-            greeting_cooldown: 4.5,
+            chat_cooldown: 1.2,
             greeted_since_enter: false,
-            last_greeting_idx: usize::MAX,
+            last_chat_hash: 0,
         }
     }
 
     #[cfg(test)]
     pub fn lifecycle(&self) -> XiaoyuLifecycle {
         self.lifecycle
+    }
+
+    #[cfg(test)]
+    pub fn current_action(&self) -> ActionKind {
+        self.action
     }
 
     pub fn is_visible(&self) -> bool {
@@ -167,7 +213,6 @@ impl XiaoyuController {
         matches!(self.lifecycle, XiaoyuLifecycle::Exiting(_))
     }
 
-    #[cfg(test)]
     pub fn current_expression(&self) -> Expression {
         self.expr.current
     }
@@ -186,6 +231,20 @@ impl XiaoyuController {
         )
     }
 
+    /// Notifies Xiaoyu that the user interacted with the island (hover, click, expand, collapse).
+    /// Resets the 1-minute sleep timer and gently wakes Xiaoyu up if it was deep sleeping!
+    pub fn notify_user_activity(&mut self) {
+        self.no_interaction_secs = 0.0;
+        if self.lifecycle == XiaoyuLifecycle::Active && self.action == ActionKind::DeepSleep {
+            self.action = ActionKind::WakeYawn;
+            self.phase_elapsed = 0.0;
+            self.phase_duration = 2.0;
+            self.wake_follow_up = WakeFollowUp::ChatNow;
+            self.woke_from_sleep_chat = true;
+            self.expr.set(Expression::Yawn);
+        }
+    }
+
     /// Immediately hides Xiaoyu without an exit animation (e.g. when media playback takes over the island).
     pub fn hide_immediately(&mut self) {
         self.lifecycle = XiaoyuLifecycle::Hidden;
@@ -193,10 +252,13 @@ impl XiaoyuController {
         self.greeting_alpha = 0.0;
         self.greeting_slide_x = 0.0;
         self.greeted_since_enter = false;
+        self.wake_follow_up = WakeFollowUp::None;
+        self.woke_from_sleep_chat = false;
+        self.no_interaction_secs = 0.0;
     }
 
     /// Starts a fresh entrance into the Dynamic Island (randomly picking JumpScare, SneakCrawl, or SlidePeek).
-    pub fn start_enter(&mut self, pill_w: f32) {
+    pub fn start_enter(&mut self, compact_pill_w: f32) {
         let style = match self.rng.index(3) {
             0 => EnterStyle::JumpScare,
             1 => EnterStyle::SneakCrawl,
@@ -204,18 +266,23 @@ impl XiaoyuController {
                 from_left: self.rng.unit() < 0.5,
             },
         };
-        self.start_enter_with_style(style, pill_w);
+        self.start_enter_with_style(style, compact_pill_w);
     }
 
-    pub fn start_enter_with_style(&mut self, style: EnterStyle, pill_w: f32) {
-        let half_roam = roam_half_limit(pill_w);
+    pub fn start_enter_with_style(&mut self, style: EnterStyle, compact_pill_w: f32) {
+        let safe_w = compact_pill_w.clamp(XIAOYU_COMPACT_REST_W, 240.0);
+        let half_roam = roam_half_limit(safe_w);
         self.lifecycle = XiaoyuLifecycle::Entering(style);
         self.phase_elapsed = 0.0;
         self.greeting_text = None;
         self.greeting_alpha = 0.0;
         self.greeting_slide_x = 0.0;
         self.greeted_since_enter = false;
-        self.greeting_cooldown = 0.9;
+        self.chat_cooldown = 1.0;
+        self.no_interaction_secs = 0.0;
+        self.wake_follow_up = WakeFollowUp::None;
+        self.woke_from_sleep_chat = false;
+        self.consecutive_active_emotes = 0;
 
         let start_pose = match style {
             EnterStyle::JumpScare => {
@@ -253,7 +320,7 @@ impl XiaoyuController {
             EnterStyle::SlidePeek { from_left } => {
                 self.phase_duration = 1.25;
                 let dir = if from_left { -1.0 } else { 1.0 };
-                let start_x = dir * (pill_w * 0.5 + 22.0);
+                let start_x = dir * (safe_w * 0.5 + 22.0);
                 self.anchor_x = dir * (half_roam * 0.25);
                 self.body_x = start_x;
                 self.body_y = 0.0;
@@ -287,11 +354,15 @@ impl XiaoyuController {
 
     pub fn start_exit_with_style(&mut self, style: ExitStyle) {
         self.lifecycle = XiaoyuLifecycle::Exiting(style);
-        self.anchor_x = self.body_x;
+        self.anchor_x = self.body_x.clamp(
+            -roam_half_limit(XIAOYU_COMPACT_REST_W),
+            roam_half_limit(XIAOYU_COMPACT_REST_W),
+        );
         self.phase_elapsed = 0.0;
         self.greeting_text = None;
         self.greeting_alpha = 0.0;
         self.greeting_slide_x = 0.0;
+        self.wake_follow_up = WakeFollowUp::None;
         match style {
             ExitStyle::LeapOut { .. } => {
                 self.phase_duration = 0.66;
@@ -304,11 +375,13 @@ impl XiaoyuController {
         }
     }
 
-    /// Advances choreography, rig springs, expressions, and greetings by `dt` seconds.
+    /// Advances choreography, rig springs, expressions, sleep cycle, and chatting by `dt` seconds.
+    /// `compact_pill_w` MUST always be the COMPACT pill width (never expanded width!) so Xiaoyu
+    /// never wanders outside the compact capsule on repeated expand/collapse.
     pub fn tick(
         &mut self,
         dt: f32,
-        pill_w: f32,
+        compact_pill_w: f32,
         local_hour: u16,
         local_minute: u16,
         expanded: bool,
@@ -317,32 +390,98 @@ impl XiaoyuController {
             return;
         }
         let dt = dt.clamp(0.0005, 0.05);
+        let safe_compact_w = compact_pill_w.clamp(XIAOYU_COMPACT_REST_W, 260.0);
         self.idle_clock += dt;
         self.phase_elapsed += dt;
+
+        // Track inactivity while island is un-expanded and Xiaoyu is awake
+        if expanded {
+            self.no_interaction_secs = 0.0;
+        } else if self.lifecycle == XiaoyuLifecycle::Active
+            && !matches!(
+                self.action,
+                ActionKind::DeepSleep | ActionKind::WakeYawn | ActionKind::Stretch
+            )
+        {
+            self.no_interaction_secs += dt;
+        }
 
         let rng_u = self.rng.unit();
         self.expr.update(dt, rng_u);
 
         let pose = match self.lifecycle {
             XiaoyuLifecycle::Hidden => return,
-            XiaoyuLifecycle::Entering(style) => self.eval_entering(style, pill_w),
+            XiaoyuLifecycle::Entering(style) => self.eval_entering(style, safe_compact_w),
             XiaoyuLifecycle::Active => {
-                self.eval_active(dt, pill_w, local_hour, local_minute, expanded)
+                self.eval_active(dt, safe_compact_w, local_hour, local_minute, expanded)
             }
-            XiaoyuLifecycle::Exiting(style) => self.eval_exiting(style, pill_w),
+            XiaoyuLifecycle::Exiting(style) => self.eval_exiting(style, safe_compact_w),
         };
 
         self.body_x = pose.body_x;
         self.body_y = pose.body_y;
 
-        // Solve rig in pill-local space (origin 0,0); final screen placement is computed in `frame_for_stage`.
         let _ = self.rig.step_and_solve(dt, &pose, 0.0, 0.0, XIAOYU_COMPACT_UNIT_DIP);
     }
 
-    /// Produces a zero-allocation `XiaoyuFrame` positioned inside a specific rendering stage.
-    /// - For compact pill: pass `(pill_center_x, pill_center_y, XIAOYU_COMPACT_UNIT_DIP, 1.0)`.
-    /// - For expanded idle card: pass `(left_stage_x, left_stage_y, XIAOYU_EXPANDED_UNIT_DIP, 0.28)` so
-    ///   Xiaoyu stays comfortably centered in its expanded showcase stage while preserving every bounce & emote!
+    /// Produces ONE unified, zero-allocation `XiaoyuFrame` smoothly interpolated across compact (`morph_t=0`)
+    /// and expanded (`morph_t=1`) stages, strictly clamped inside the live pill during `Active` so repeated
+    /// expand/collapse can never cause center flashing or edge clipping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_for_unified_morph(
+        &self,
+        pill_x: f32,
+        pill_y: f32,
+        pill_w: f32,
+        pill_h: f32,
+        morph_t: f32,
+    ) -> XiaoyuFrame {
+        let p = smoothstep(0.0, 1.0, clamp01(morph_t));
+        let unit_dip = lerp(XIAOYU_COMPACT_UNIT_DIP, XIAOYU_EXPANDED_UNIT_DIP, p);
+        let y_scale = unit_dip / XIAOYU_COMPACT_UNIT_DIP;
+
+        // Compact X strictly clamped to the live pill width during `Active` (Entering/Exiting
+        // intentionally cross the clipped outer edge!).
+        let compact_x = if self.lifecycle == XiaoyuLifecycle::Active {
+            let live_limit = roam_half_limit(pill_w);
+            self.body_x.clamp(-live_limit, live_limit)
+        } else {
+            self.body_x
+        };
+
+        let cx_compact = pill_x + pill_w * 0.5 + compact_x;
+        let cy_compact = pill_y + pill_h * 0.5 + 0.5;
+
+        // Expanded showcase stage on left of expanded idle card (40dp from left edge, generous room for hands+VFX)
+        let cx_expanded = pill_x + 40.0 + compact_x * 0.08;
+        let cy_expanded = pill_y + pill_h * 0.5 + 1.0;
+
+        let origin_x = lerp(cx_compact, cx_expanded, p);
+        let origin_y = lerp(cy_compact, cy_expanded, p);
+
+        // Gently soften vertical offset slightly in expanded stage so tall leaps/stretches stay unclipped
+        let body_y_scaled = if self.lifecycle == XiaoyuLifecycle::Active {
+            (self.body_y * y_scale).clamp(-pill_h * 0.22, pill_h * 0.22)
+        } else {
+            self.body_y * y_scale
+        };
+
+        let solved = self.rig.solve_current(origin_x, origin_y, 0.0, body_y_scaled, unit_dip);
+        XiaoyuFrame {
+            visible: self.is_visible(),
+            rig: solved,
+            expression: self.expr.current,
+            eye_openness: self.expr.eye_openness,
+            vfx_time: self.expr.vfx_time,
+            vfx_pop: self.expr.vfx_pop(),
+            greeting: self.greeting_text,
+            greeting_alpha: self.greeting_alpha,
+            greeting_slide_x: self.greeting_slide_x,
+        }
+    }
+
+    /// Stage-positioned frame helper used by unit tests and hardware GPU benchmark.
+    #[cfg(test)]
     pub fn frame_for_stage(
         &self,
         stage_origin_x: f32,
@@ -379,7 +518,6 @@ impl XiaoyuController {
             EnterStyle::JumpScare => {
                 pose.body_x = self.anchor_x;
                 if t < 0.36 {
-                    // Explosive jump upward from clipped bottom edge to high apex
                     let u = t / 0.36;
                     let ease = 1.0 - (1.0 - u).powi(3);
                     pose.body_y = lerp(26.0, -4.2, ease);
@@ -400,7 +538,6 @@ impl XiaoyuController {
                     };
                     self.expr.set(Expression::Surprised);
                 } else if t < 0.62 {
-                    // Land with juicy squash bounce
                     let u = (t - 0.36) / 0.26;
                     let land = u * u;
                     pose.body_y = lerp(-4.2, 2.2, land);
@@ -423,7 +560,6 @@ impl XiaoyuController {
                         self.expr.set(Expression::BigSmile);
                     }
                 } else {
-                    // Rebound joyfully into resting posture
                     let u = (t - 0.62) / 0.38;
                     let settle = (u * PI).sin() * (1.0 - u);
                     pose.body_y = lerp(2.2, 0.0, smoothstep(0.0, 0.7, u)) - settle * 2.2;
@@ -448,27 +584,15 @@ impl XiaoyuController {
             EnterStyle::SneakCrawl => {
                 pose.body_x = self.anchor_x;
                 if t < 0.34 {
-                    // Slowly creep dome & eyes above bottom rim
                     let u = smoothstep(0.0, 1.0, t / 0.34);
                     pose.body_y = lerp(25.0, 9.2, u);
                     pose.body_rot = (t * 20.0).sin() * 0.04;
                     pose.body_sx = 1.04;
                     pose.body_sy = 0.96;
-                    pose.left_hand = HandTarget {
-                        dx: -0.04,
-                        dy: -0.34,
-                        rot: 0.15,
-                        ..Default::default()
-                    };
-                    pose.right_hand = HandTarget {
-                        dx: 0.04,
-                        dy: -0.34,
-                        rot: -0.15,
-                        ..Default::default()
-                    };
+                    pose.left_hand = HandTarget { dx: -0.04, dy: -0.34, rot: 0.15, ..Default::default() };
+                    pose.right_hand = HandTarget { dx: 0.04, dy: -0.34, rot: -0.15, ..Default::default() };
                     self.expr.set(Expression::Curious);
                 } else if t < 0.68 {
-                    // Pause peeking: look left, then look right furtively!
                     let u = (t - 0.34) / 0.34;
                     pose.body_y = 9.2 + (u * PI * 2.0).sin() * 0.5;
                     let look = if u < 0.5 {
@@ -485,24 +609,13 @@ impl XiaoyuController {
                         self.expr.set(Expression::Smug);
                     }
                 } else {
-                    // Hop cleanly all the way inside!
                     let u = (t - 0.68) / 0.32;
                     let arc = (u * PI).sin();
                     pose.body_y = lerp(9.2, 0.0, smoothstep(0.0, 0.85, u)) - arc * 4.5;
                     pose.body_sx = 1.0 - 0.10 * arc + smoothstep(0.75, 0.92, u) * (1.0 - u) * 0.35;
                     pose.body_sy = 1.0 + 0.12 * arc - smoothstep(0.75, 0.92, u) * (1.0 - u) * 0.35;
-                    pose.left_hand = HandTarget {
-                        dx: -0.08 * arc,
-                        dy: -0.45 * arc,
-                        rot: -0.25 * arc,
-                        ..Default::default()
-                    };
-                    pose.right_hand = HandTarget {
-                        dx: 0.08 * arc,
-                        dy: -0.45 * arc,
-                        rot: 0.25 * arc,
-                        ..Default::default()
-                    };
+                    pose.left_hand = HandTarget { dx: -0.08 * arc, dy: -0.45 * arc, rot: -0.25 * arc, ..Default::default() };
+                    pose.right_hand = HandTarget { dx: 0.08 * arc, dy: -0.45 * arc, rot: 0.25 * arc, ..Default::default() };
                     self.expr.set(Expression::Happy);
                 }
             }
@@ -511,7 +624,6 @@ impl XiaoyuController {
                 let start_x = dir * (pill_w * 0.5 + 22.0);
                 let peek_x = dir * (pill_w * 0.5 - 8.5);
                 if t < 0.42 {
-                    // Peek around side edge with playful tilt
                     let u = smoothstep(0.0, 1.0, t / 0.42);
                     pose.body_x = lerp(start_x, peek_x, u);
                     pose.body_y = 0.5;
@@ -535,7 +647,6 @@ impl XiaoyuController {
                     }
                     self.expr.set(Expression::Curious);
                 } else {
-                    // Two cheerful little hop-steps into the pill
                     let u = (t - 0.42) / 0.58;
                     let ease = smoothstep(0.0, 1.0, u);
                     pose.body_x = lerp(peek_x, self.anchor_x, ease);
@@ -546,14 +657,8 @@ impl XiaoyuController {
                     pose.body_sx = 1.0 - 0.08 * hop;
                     pose.body_sy = 1.0 + 0.10 * hop;
                     let swing = (u * PI * 2.0).sin();
-                    pose.left_hand = HandTarget {
-                        dy: -0.25 * hop + swing * 0.14,
-                        ..Default::default()
-                    };
-                    pose.right_hand = HandTarget {
-                        dy: -0.25 * hop - swing * 0.14,
-                        ..Default::default()
-                    };
+                    pose.left_hand = HandTarget { dy: -0.25 * hop + swing * 0.14, ..Default::default() };
+                    pose.right_hand = HandTarget { dy: -0.25 * hop - swing * 0.14, ..Default::default() };
                     self.expr.set(Expression::Happy);
                 }
             }
@@ -561,11 +666,11 @@ impl XiaoyuController {
 
         if t >= 1.0 {
             self.lifecycle = XiaoyuLifecycle::Active;
-            self.anchor_x = pose.body_x.clamp(-roam_half_limit(pill_w), roam_half_limit(pill_w));
+            let limit = roam_half_limit(XIAOYU_COMPACT_REST_W);
+            self.anchor_x = pose.body_x.clamp(-limit, limit);
             self.action = ActionKind::IdleBreathe;
             self.phase_elapsed = 0.0;
-            self.phase_duration = 0.85;
-            self.last_action_tag = 0;
+            self.phase_duration = 0.9;
         }
         pose
     }
@@ -578,7 +683,6 @@ impl XiaoyuController {
             ExitStyle::LeapOut { to_right } => {
                 let dir = if to_right { 1.0 } else { -1.0 };
                 if t < 0.30 {
-                    // Anticipation squash crouch
                     let u = smoothstep(0.0, 1.0, t / 0.30);
                     pose.body_x = self.anchor_x;
                     pose.body_y = lerp(0.0, 3.2, u);
@@ -588,7 +692,6 @@ impl XiaoyuController {
                     pose.left_hand = HandTarget { dy: 0.24 * u, ..Default::default() };
                     pose.right_hand = HandTarget { dy: 0.24 * u, ..Default::default() };
                 } else {
-                    // Crisp parabolic leap right out of the top/side of the clipped island
                     let u = (t - 0.30) / 0.70;
                     let ease = u * u;
                     pose.body_x = self.anchor_x + dir * (pill_w * 0.18) * u;
@@ -596,24 +699,13 @@ impl XiaoyuController {
                     pose.body_sx = lerp(1.10, 0.82, u);
                     pose.body_sy = lerp(0.88, 1.24, u);
                     pose.body_rot = dir * 0.28 * u;
-                    pose.left_hand = HandTarget {
-                        dx: -0.10 * u,
-                        dy: -0.75 * u,
-                        rot: -0.4 * u,
-                        ..Default::default()
-                    };
-                    pose.right_hand = HandTarget {
-                        dx: 0.10 * u,
-                        dy: -0.75 * u,
-                        rot: 0.4 * u,
-                        ..Default::default()
-                    };
+                    pose.left_hand = HandTarget { dx: -0.10 * u, dy: -0.75 * u, rot: -0.4 * u, ..Default::default() };
+                    pose.right_hand = HandTarget { dx: 0.10 * u, dy: -0.75 * u, rot: 0.4 * u, ..Default::default() };
                 }
             }
             ExitStyle::SneakOut => {
                 pose.body_x = self.anchor_x;
                 if t < 0.42 {
-                    // Quick sweet goodbye wave
                     let u = t / 0.42;
                     let wave = (u * PI * 4.0).sin();
                     pose.body_y = (u * PI).sin() * -1.0;
@@ -625,7 +717,6 @@ impl XiaoyuController {
                         ..Default::default()
                     };
                 } else {
-                    // Smooth ease-in sink below clipped bottom edge
                     let u = (t - 0.42) / 0.58;
                     let ease = u * u;
                     pose.body_y = lerp(0.0, 27.0, ease);
@@ -646,22 +737,59 @@ impl XiaoyuController {
     fn eval_active(
         &mut self,
         dt: f32,
-        pill_w: f32,
+        compact_pill_w: f32,
         local_hour: u16,
         local_minute: u16,
         expanded: bool,
     ) -> RigPoseTarget {
-        self.greeting_cooldown = (self.greeting_cooldown - dt).max(0.0);
+        // Slowly drift mood over 22..48s for believable human-like emotional continuity
+        self.mood_timer -= dt;
+        if self.mood_timer <= 0.0 {
+            self.mood_timer = self.rng.range(24.0, 48.0);
+            self.mood = match self.rng.index(10) {
+                0..=3 => PetMood::Calm,
+                4..=5 => PetMood::Cheerful,
+                6..=7 => PetMood::Curious,
+                8 => PetMood::Playful,
+                _ => PetMood::Pouty,
+            };
+        }
 
-        if self.phase_elapsed >= self.phase_duration {
-            self.pick_next_action(pill_w, local_hour, local_minute, expanded);
+        // Countdown chat cooldown while awake (pauses while sleeping)
+        if !matches!(self.action, ActionKind::DeepSleep) {
+            self.chat_cooldown = (self.chat_cooldown - dt).max(0.0);
+        }
+
+        // Subtle organic gaze wander during calm breathing
+        self.glance_timer -= dt;
+        if self.glance_timer <= 0.0 {
+            self.glance_timer = self.rng.range(1.6, 4.2);
+            let r = self.rng.unit();
+            self.glance_target = if r < 0.45 {
+                0.0
+            } else if r < 0.72 {
+                self.rng.range(-0.68, -0.22)
+            } else {
+                self.rng.range(0.22, 0.68)
+            };
+        }
+
+        // Trigger 1-minute inactivity sleep gracefully once current action settles
+        if self.no_interaction_secs >= INACTIVITY_SLEEP_SECS
+            && !expanded
+            && self.action == ActionKind::IdleBreathe
+            && self.phase_elapsed >= 1.5
+        {
+            self.enter_deep_sleep();
+        } else if self.phase_elapsed >= self.phase_duration {
+            self.pick_next_action(compact_pill_w, local_hour, local_minute, expanded);
         }
 
         let t = clamp01(self.phase_elapsed / self.phase_duration.max(0.01));
         let clk = self.idle_clock;
+        let rest_limit = roam_half_limit(XIAOYU_COMPACT_REST_W);
         let mut pose = RigPoseTarget::default();
 
-        // Keep greeting smoothly faded in/out only during WaveGreet
         if !matches!(self.action, ActionKind::WaveGreet { .. }) {
             self.greeting_text = None;
             self.greeting_alpha = 0.0;
@@ -670,25 +798,24 @@ impl XiaoyuController {
 
         match self.action {
             ActionKind::IdleBreathe => {
-                let half_roam = roam_half_limit(pill_w);
-                self.anchor_x = self.anchor_x.clamp(-half_roam, half_roam);
-                let breath = (clk * 2.3).sin();
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
+                let breath = (clk * 1.9).sin();
                 pose.body_x = self.anchor_x;
-                pose.body_y = breath * 1.15;
-                pose.body_rot = (clk * 1.15).sin() * 0.04;
-                pose.body_sx = 1.0 + breath * 0.025;
-                pose.body_sy = 1.0 - breath * 0.025;
-                pose.gaze_x = (clk * 0.65).sin() * 0.25;
+                pose.body_y = breath * 0.95;
+                pose.body_rot = (clk * 0.85).sin() * 0.032 + self.glance_target * 0.04;
+                pose.body_sx = 1.0 + breath * 0.022;
+                pose.body_sy = 1.0 - breath * 0.022;
+                pose.gaze_x = self.glance_target;
                 pose.left_hand = HandTarget {
-                    dx: (clk * 1.6).cos() * 0.06,
-                    dy: (clk * 2.3 + 0.9).sin() * 0.14,
-                    rot: (clk * 1.6).sin() * 0.10,
+                    dx: (clk * 1.35).cos() * 0.05,
+                    dy: (clk * 1.9 + 0.9).sin() * 0.12,
+                    rot: (clk * 1.35).sin() * 0.08,
                     ..Default::default()
                 };
                 pose.right_hand = HandTarget {
-                    dx: -(clk * 1.6 + 0.5).cos() * 0.06,
-                    dy: (clk * 2.3 + 2.1).sin() * 0.14,
-                    rot: -(clk * 1.6 + 0.5).sin() * 0.10,
+                    dx: -(clk * 1.35 + 0.5).cos() * 0.05,
+                    dy: (clk * 1.9 + 2.1).sin() * 0.12,
+                    rot: -(clk * 1.35 + 0.5).sin() * 0.08,
                     ..Default::default()
                 };
             }
@@ -696,213 +823,218 @@ impl XiaoyuController {
                 let ease = smoothstep(0.0, 1.0, t);
                 let dist = to_x - from_x;
                 let dir = if dist >= 0.0 { 1.0 } else { -1.0 };
-                let steps = (dist.abs() / 16.0).clamp(2.0, 5.0).round();
+                let steps = (dist.abs() / 16.0).clamp(2.0, 4.0).round();
                 let hop_phase = t * steps * PI;
                 let hop = hop_phase.sin().abs();
                 let step_alt = (t * steps * PI).sin();
 
-                pose.body_x = lerp(from_x, to_x, ease);
+                pose.body_x = lerp(from_x, to_x, ease).clamp(-rest_limit, rest_limit);
                 self.anchor_x = pose.body_x;
-                pose.body_y = -hop * 2.9 + 0.5;
+                pose.body_y = -hop * 2.5 + 0.4;
                 let move_env = (t * PI).sin();
-                pose.body_rot = dir * 0.13 * move_env;
-                pose.body_sx = 1.0 - 0.07 * hop;
-                pose.body_sy = 1.0 + 0.08 * hop;
-                pose.gaze_x = dir * 0.72 * move_env;
+                pose.body_rot = dir * 0.12 * move_env;
+                pose.body_sx = 1.0 - 0.06 * hop;
+                pose.body_sy = 1.0 + 0.07 * hop;
+                pose.gaze_x = dir * 0.68 * move_env;
                 pose.left_hand = HandTarget {
-                    dx: step_alt * 0.14 * move_env,
-                    dy: -0.20 * hop + step_alt * 0.16 * move_env,
-                    rot: step_alt * 0.25 * move_env,
+                    dx: step_alt * 0.13 * move_env,
+                    dy: -0.18 * hop + step_alt * 0.14 * move_env,
+                    rot: step_alt * 0.22 * move_env,
                     ..Default::default()
                 };
                 pose.right_hand = HandTarget {
-                    dx: -step_alt * 0.14 * move_env,
-                    dy: -0.20 * hop - step_alt * 0.16 * move_env,
-                    rot: -step_alt * 0.25 * move_env,
+                    dx: -step_alt * 0.13 * move_env,
+                    dy: -0.18 * hop - step_alt * 0.14 * move_env,
+                    rot: -step_alt * 0.22 * move_env,
                     ..Default::default()
                 };
             }
-            ActionKind::WaveGreet { from_x, to_x } => {
-                // Smoothly scoot to left greeting slot during first 16% of action, then wave enthusiastically!
+            ActionKind::WaveGreet { from_x } => {
+                // Always target the compact chat left slot (strictly bounded by compact_pill_w!)
                 let move_u = smoothstep(0.0, 0.18, t);
-                let target_x = if expanded { to_x } else { -(pill_w * 0.5 - 22.5).max(0.0) };
-                pose.body_x = lerp(from_x, target_x, move_u);
-                self.anchor_x = pose.body_x;
+                let chat_left_x = -(compact_pill_w * 0.5 - 22.0).max(0.0);
+                pose.body_x = lerp(from_x, chat_left_x, move_u);
+                // Keep anchor_x within resting compact limit so when chat finishes, return is seamless
+                self.anchor_x = pose.body_x.clamp(-rest_limit, rest_limit);
 
-                let wave_env = smoothstep(0.10, 0.22, t) * (1.0 - smoothstep(0.84, 0.96, t));
-                let wave = (self.phase_elapsed * 10.5).sin();
-                let bounce = (self.phase_elapsed * 5.25).sin().abs();
+                let wave_env = smoothstep(0.08, 0.20, t) * (1.0 - smoothstep(0.84, 0.96, t));
+                let wave = (self.phase_elapsed * 9.5).sin();
+                let bounce = (self.phase_elapsed * 4.75).sin().abs();
 
-                pose.body_y = -bounce * 1.45 * wave_env + (clk * 2.2).sin() * 0.5;
-                pose.body_rot = -0.08 * wave_env + wave * 0.03 * wave_env;
-                pose.body_sx = 1.0 - 0.03 * bounce * wave_env;
-                pose.body_sy = 1.0 + 0.04 * bounce * wave_env;
-                pose.gaze_x = 0.35 * wave_env;
+                pose.body_y = -bounce * 1.25 * wave_env + (clk * 2.0).sin() * 0.45;
+                pose.body_rot = -0.07 * wave_env + wave * 0.025 * wave_env;
+                pose.body_sx = 1.0 - 0.025 * bounce * wave_env;
+                pose.body_sy = 1.0 + 0.035 * bounce * wave_env;
+                pose.gaze_x = 0.38 * wave_env;
                 pose.left_hand = HandTarget {
                     dx: -0.05 * wave_env,
-                    dy: 0.08 * wave_env + (clk * 3.0).sin() * 0.08,
+                    dy: 0.08 * wave_env + (clk * 2.6).sin() * 0.07,
                     ..Default::default()
                 };
                 pose.right_hand = HandTarget {
-                    dx: (0.14 + wave * 0.20) * wave_env,
-                    dy: (-0.76 + wave.abs() * 0.08) * wave_env,
-                    rot: (0.35 + wave * 0.42) * wave_env,
+                    dx: (0.14 + wave * 0.18) * wave_env,
+                    dy: (-0.74 + wave.abs() * 0.08) * wave_env,
+                    rot: (0.34 + wave * 0.38) * wave_env,
                     ..Default::default()
                 };
 
-                // Greeting text fade & subtle slide-in
-                let fade_in = smoothstep(0.10, 0.24, t);
-                let fade_out = 1.0 - smoothstep(0.84, 0.98, t);
+                let fade_in = smoothstep(0.09, 0.22, t);
+                let fade_out = 1.0 - smoothstep(0.86, 0.98, t);
                 self.greeting_alpha = (fade_in * fade_out).clamp(0.0, 1.0);
                 self.greeting_slide_x = (1.0 - fade_in) * 5.0;
             }
+            ActionKind::DeepSleep => {
+                // Cozy deep breathing sleep after 1 minute of inactivity
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
+                let enter_env = smoothstep(0.0, 0.06, t);
+                let slow_breath = (self.phase_elapsed * 1.15).sin();
+                let gentle_nod = (self.phase_elapsed * 0.55).sin() * 0.05;
+                pose.body_x = self.anchor_x;
+                pose.body_y = (1.55 + slow_breath * 0.65) * enter_env;
+                pose.body_rot = (0.10 + gentle_nod) * enter_env;
+                pose.body_sx = 1.0 + (0.04 + slow_breath * 0.038) * enter_env;
+                pose.body_sy = 1.0 - (0.04 + slow_breath * 0.038) * enter_env;
+                pose.left_hand = HandTarget {
+                    dx: 0.06 * enter_env,
+                    dy: (0.32 + slow_breath * 0.07) * enter_env,
+                    rot: 0.12 * enter_env,
+                    ..Default::default()
+                };
+                pose.right_hand = HandTarget {
+                    dx: -0.06 * enter_env,
+                    dy: (0.32 + slow_breath * 0.07) * enter_env,
+                    rot: -0.12 * enter_env,
+                    ..Default::default()
+                };
+            }
+            ActionKind::WakeYawn => {
+                // Adorable waking yawn: gentle tilt back, tall soft stretch, right hand rises near face!
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
+                let env = smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.82, 1.0, t));
+                let peak = (t * PI).sin();
+                pose.body_x = self.anchor_x;
+                pose.body_y = lerp(1.0, -1.2, peak) * env;
+                pose.body_rot = -0.12 * peak * env;
+                pose.body_sx = 1.0 - 0.09 * peak * env;
+                pose.body_sy = 1.0 + 0.13 * peak * env;
+                pose.gaze_y = -0.25 * peak * env;
+                pose.left_hand = HandTarget {
+                    dx: -0.08 * peak * env,
+                    dy: (-0.18 * peak + 0.15 * (1.0 - peak)) * env,
+                    rot: -0.2 * peak * env,
+                    ..Default::default()
+                };
+                pose.right_hand = HandTarget {
+                    dx: -0.34 * peak * env,
+                    dy: -0.14 * peak * env,
+                    rot: -0.32 * peak * env,
+                    ..Default::default()
+                };
+            }
+            ActionKind::Stretch => {
+                // Big satisfying overhead stretch! Both hands reach way up & wide, swaying left then right!
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
+                let stretch_env = smoothstep(0.0, 0.22, t) * (1.0 - smoothstep(0.76, 0.94, t));
+                let relax_drop = smoothstep(0.76, 0.90, t) * (1.0 - smoothstep(0.90, 1.0, t));
+                let sway = (t * PI * 2.0).sin() * stretch_env;
+                pose.body_x = self.anchor_x + sway * 1.4;
+                pose.body_y = -2.2 * stretch_env + 1.5 * relax_drop;
+                pose.body_rot = sway * 0.16;
+                pose.body_sx = 1.0 - 0.12 * stretch_env + 0.12 * relax_drop;
+                pose.body_sy = 1.0 + 0.17 * stretch_env - 0.10 * relax_drop;
+                pose.gaze_y = -0.30 * stretch_env;
+                pose.left_hand = HandTarget {
+                    dx: -0.24 * stretch_env,
+                    dy: -0.88 * stretch_env + 0.18 * relax_drop,
+                    rot: -0.45 * stretch_env,
+                    ..Default::default()
+                };
+                pose.right_hand = HandTarget {
+                    dx: 0.24 * stretch_env,
+                    dy: -0.88 * stretch_env + 0.18 * relax_drop,
+                    rot: 0.45 * stretch_env,
+                    ..Default::default()
+                };
+            }
             ActionKind::JoyJump => {
-                // Two energetic joyful hops with hands pumping up!
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let hop_u = (t * 2.0).fract();
                 let env = 1.0 - smoothstep(0.88, 1.0, t);
                 let (y, sx, sy, hand_y) = if hop_u < 0.22 {
                     let u = hop_u / 0.22;
                     let s = (u * PI).sin();
-                    (1.8 * s, 1.0 + 0.16 * s, 1.0 - 0.14 * s, 0.22 * s)
+                    (1.6 * s, 1.0 + 0.15 * s, 1.0 - 0.13 * s, 0.20 * s)
                 } else if hop_u < 0.78 {
                     let u = (hop_u - 0.22) / 0.56;
                     let arc = (u * PI).sin();
-                    (-4.8 * arc, 1.0 - 0.12 * arc, 1.0 + 0.15 * arc, -0.82 * arc)
+                    (-4.2 * arc, 1.0 - 0.11 * arc, 1.0 + 0.14 * arc, -0.78 * arc)
                 } else {
                     let u = (hop_u - 0.78) / 0.22;
                     let s = (u * PI).sin();
-                    (1.6 * s, 1.0 + 0.14 * s, 1.0 - 0.12 * s, 0.16 * s)
+                    (1.4 * s, 1.0 + 0.13 * s, 1.0 - 0.11 * s, 0.15 * s)
                 };
                 pose.body_x = self.anchor_x;
                 pose.body_y = y * env;
-                pose.body_rot = (t * PI * 4.0).sin() * 0.07 * env;
+                pose.body_rot = (t * PI * 4.0).sin() * 0.065 * env;
                 pose.body_sx = lerp(1.0, sx, env);
                 pose.body_sy = lerp(1.0, sy, env);
-                pose.left_hand = HandTarget {
-                    dx: -0.14 * env,
-                    dy: hand_y * env,
-                    rot: -0.35 * env,
-                    ..Default::default()
-                };
-                pose.right_hand = HandTarget {
-                    dx: 0.14 * env,
-                    dy: hand_y * env,
-                    rot: 0.35 * env,
-                    ..Default::default()
-                };
+                pose.left_hand = HandTarget { dx: -0.14 * env, dy: hand_y * env, rot: -0.35 * env, ..Default::default() };
+                pose.right_hand = HandTarget { dx: 0.14 * env, dy: hand_y * env, rot: 0.35 * env, ..Default::default() };
             }
             ActionKind::AngryStomp => {
-                // Grumpy trembling + two stubby angry stomps + shaking fists!
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let env = smoothstep(0.0, 0.12, t) * (1.0 - smoothstep(0.86, 1.0, t));
-                let shake = (self.phase_elapsed * 40.0).sin() * 0.75 * env;
+                let shake = (self.phase_elapsed * 38.0).sin() * 0.70 * env;
                 let stomp = (t * PI * 4.0).sin().abs();
-                let fist = (self.phase_elapsed * 16.0).sin();
+                let fist = (self.phase_elapsed * 15.0).sin();
 
-                pose.body_x = self.anchor_x + shake;
-                pose.body_y = -stomp * 1.8 * env + 0.8 * env;
-                pose.body_rot = (self.phase_elapsed * 16.0).cos() * 0.06 * env;
-                pose.body_sx = 1.0 + 0.08 * (1.0 - stomp) * env;
-                pose.body_sy = 1.0 - 0.07 * (1.0 - stomp) * env;
-                pose.left_hand = HandTarget {
-                    dx: 0.08 * env,
-                    dy: (-0.22 + fist * 0.28) * env,
-                    rot: 0.25 * fist * env,
-                    ..Default::default()
-                };
-                pose.right_hand = HandTarget {
-                    dx: -0.08 * env,
-                    dy: (-0.22 - fist * 0.28) * env,
-                    rot: -0.25 * fist * env,
-                    ..Default::default()
-                };
+                pose.body_x = (self.anchor_x + shake).clamp(-rest_limit, rest_limit);
+                pose.body_y = -stomp * 1.7 * env + 0.7 * env;
+                pose.body_rot = (self.phase_elapsed * 15.0).cos() * 0.055 * env;
+                pose.body_sx = 1.0 + 0.07 * (1.0 - stomp) * env;
+                pose.body_sy = 1.0 - 0.06 * (1.0 - stomp) * env;
+                pose.left_hand = HandTarget { dx: 0.08 * env, dy: (-0.22 + fist * 0.26) * env, rot: 0.22 * fist * env, ..Default::default() };
+                pose.right_hand = HandTarget { dx: -0.08 * env, dy: (-0.22 - fist * 0.26) * env, rot: -0.22 * fist * env, ..Default::default() };
             }
             ActionKind::SadSigh => {
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let env = smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.82, 1.0, t));
                 let sigh = (t * PI * 2.0).sin();
                 pose.body_x = self.anchor_x;
-                pose.body_y = (1.7 + sigh * 0.6) * env;
+                pose.body_y = (1.6 + sigh * 0.55) * env;
                 pose.body_rot = -0.08 * env;
                 pose.body_sx = 1.0 + 0.05 * env;
                 pose.body_sy = 1.0 - 0.07 * env;
                 pose.gaze_y = 0.45 * env;
-                pose.left_hand = HandTarget {
-                    dx: 0.08 * env,
-                    dy: (0.34 + sigh * 0.06) * env,
-                    rot: 0.18 * env,
-                    ..Default::default()
-                };
-                pose.right_hand = HandTarget {
-                    dx: -0.08 * env,
-                    dy: (0.34 + sigh * 0.06) * env,
-                    rot: -0.18 * env,
-                    ..Default::default()
-                };
+                pose.left_hand = HandTarget { dx: 0.08 * env, dy: (0.34 + sigh * 0.06) * env, rot: 0.18 * env, ..Default::default() };
+                pose.right_hand = HandTarget { dx: -0.08 * env, dy: (0.34 + sigh * 0.06) * env, rot: -0.18 * env, ..Default::default() };
             }
             ActionKind::CuriousLook => {
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let env = smoothstep(0.0, 0.15, t) * (1.0 - smoothstep(0.85, 1.0, t));
                 let look = (t * PI * 2.0).sin();
                 pose.body_x = self.anchor_x;
-                pose.body_y = (clk * 2.0).sin() * 0.7;
-                pose.body_rot = look * 0.17 * env;
-                pose.gaze_x = look * 0.80 * env;
-                pose.gaze_y = -0.20 * env;
-                pose.left_hand = HandTarget {
-                    dx: 0.10 * env,
-                    dy: -0.12 * env,
-                    ..Default::default()
-                };
-                pose.right_hand = HandTarget {
-                    dx: -0.20 * env,
-                    dy: -0.26 * env,
-                    rot: -0.25 * env,
-                    ..Default::default()
-                };
-            }
-            ActionKind::SleepyDoze => {
-                let env = smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.85, 1.0, t));
-                let slow_breath = (self.phase_elapsed * 1.5).sin();
-                // Gentle head droop with a tiny cute mid-nap startle recovery around t = 0.62
-                let jolt = if (0.58..0.68).contains(&t) {
-                    -((t - 0.58) / 0.10 * PI).sin() * 1.8
-                } else {
-                    0.0
-                };
-                let droop = smoothstep(0.10, 0.56, t) * (1.0 - smoothstep(0.56, 0.64, t))
-                    + smoothstep(0.68, 0.90, t) * 0.6;
-                pose.body_x = self.anchor_x;
-                pose.body_y = (1.1 + slow_breath * 0.55) * env + jolt;
-                pose.body_rot = (0.14 * droop + slow_breath * 0.04) * env;
-                pose.body_sx = 1.0 + slow_breath * 0.035 * env;
-                pose.body_sy = 1.0 - slow_breath * 0.035 * env;
-                pose.left_hand = HandTarget {
-                    dy: (0.28 + slow_breath * 0.08) * env,
-                    ..Default::default()
-                };
-                pose.right_hand = HandTarget {
-                    dy: (0.28 + slow_breath * 0.08) * env,
-                    ..Default::default()
-                };
+                pose.body_y = (clk * 1.9).sin() * 0.65;
+                pose.body_rot = look * 0.16 * env;
+                pose.gaze_x = look * 0.78 * env;
+                pose.gaze_y = -0.18 * env;
+                pose.left_hand = HandTarget { dx: 0.10 * env, dy: -0.12 * env, ..Default::default() };
+                pose.right_hand = HandTarget { dx: -0.20 * env, dy: -0.25 * env, rot: -0.24 * env, ..Default::default() };
             }
             ActionKind::ShyWiggle => {
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let env = smoothstep(0.0, 0.16, t) * (1.0 - smoothstep(0.84, 1.0, t));
-                let wiggle = (self.phase_elapsed * 4.8).sin();
-                pose.body_x = self.anchor_x + wiggle * 1.2 * env;
-                pose.body_y = wiggle.abs() * 0.55 * env;
-                pose.body_rot = wiggle * 0.12 * env;
+                let wiggle = (self.phase_elapsed * 4.4).sin();
+                pose.body_x = (self.anchor_x + wiggle * 1.1 * env).clamp(-rest_limit, rest_limit);
+                pose.body_y = wiggle.abs() * 0.50 * env;
+                pose.body_rot = wiggle * 0.11 * env;
                 pose.gaze_x = 0.55 * env;
                 pose.gaze_y = 0.15 * env;
-                pose.left_hand = HandTarget {
-                    dx: 0.22 * env,
-                    dy: (-0.16 + wiggle * 0.09) * env,
-                    ..Default::default()
-                };
-                pose.right_hand = HandTarget {
-                    dx: -0.22 * env,
-                    dy: (-0.16 - wiggle * 0.09) * env,
-                    ..Default::default()
-                };
+                pose.left_hand = HandTarget { dx: 0.22 * env, dy: (-0.16 + wiggle * 0.08) * env, ..Default::default() };
+                pose.right_hand = HandTarget { dx: -0.22 * env, dy: (-0.16 - wiggle * 0.08) * env, ..Default::default() };
             }
             ActionKind::SpeechlessFreeze => {
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let env = smoothstep(0.0, 0.14, t) * (1.0 - smoothstep(0.86, 1.0, t));
                 pose.body_x = self.anchor_x;
                 pose.body_y = 0.8 * env;
@@ -914,96 +1046,124 @@ impl XiaoyuController {
                 pose.right_hand = HandTarget { dy: 0.22 * env, ..Default::default() };
             }
             ActionKind::SmugGroove => {
+                self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let env = smoothstep(0.0, 0.15, t) * (1.0 - smoothstep(0.85, 1.0, t));
-                let groove = (self.phase_elapsed * 5.2).sin();
-                let beat = (self.phase_elapsed * 5.2).cos().abs();
-                pose.body_x = self.anchor_x + groove * 2.2 * env;
-                pose.body_y = -beat * 1.2 * env;
-                pose.body_rot = groove * 0.11 * env;
+                let groove = (self.phase_elapsed * 4.8).sin();
+                let beat = (self.phase_elapsed * 4.8).cos().abs();
+                pose.body_x = (self.anchor_x + groove * 2.0 * env).clamp(-rest_limit, rest_limit);
+                pose.body_y = -beat * 1.1 * env;
+                pose.body_rot = groove * 0.10 * env;
                 pose.gaze_x = -groove * 0.35 * env;
-                pose.left_hand = HandTarget {
-                    dx: -0.06 * env,
-                    dy: (-0.15 + groove * 0.26) * env,
-                    rot: groove * 0.25 * env,
-                    ..Default::default()
-                };
-                pose.right_hand = HandTarget {
-                    dx: 0.06 * env,
-                    dy: (-0.15 - groove * 0.26) * env,
-                    rot: -groove * 0.25 * env,
-                    ..Default::default()
-                };
+                pose.left_hand = HandTarget { dx: -0.06 * env, dy: (-0.14 + groove * 0.24) * env, rot: groove * 0.22 * env, ..Default::default() };
+                pose.right_hand = HandTarget { dx: 0.06 * env, dy: (-0.14 - groove * 0.24) * env, rot: -groove * 0.22 * env, ..Default::default() };
             }
         }
 
         pose
     }
 
+    fn enter_deep_sleep(&mut self) {
+        self.action = ActionKind::DeepSleep;
+        self.phase_elapsed = 0.0;
+        self.phase_duration = self.rng.range(42.0, 75.0);
+        self.greeting_text = None;
+        self.greeting_alpha = 0.0;
+        self.wake_follow_up = WakeFollowUp::None;
+        self.expr.set(Expression::Sleepy);
+    }
+
+    fn start_chat(&mut self, text: &'static str, expr: Expression) {
+        self.greeting_text = Some(text);
+        self.greeting_alpha = 0.0;
+        self.greeting_slide_x = 5.0;
+        self.action = ActionKind::WaveGreet { from_x: self.anchor_x };
+        self.phase_elapsed = 0.0;
+        self.phase_duration = 4.4;
+        self.expr.set(expr);
+    }
+
     fn pick_next_action(
         &mut self,
-        pill_w: f32,
+        _compact_pill_w: f32,
         local_hour: u16,
         local_minute: u16,
         expanded: bool,
     ) {
         self.phase_elapsed = 0.0;
-        let half_roam = roam_half_limit(pill_w);
+        let rest_limit = roam_half_limit(XIAOYU_COMPACT_REST_W);
 
-        // Greet promptly once right after entering, then periodically (~32..58s)
-        let should_greet = !self.greeted_since_enter || self.greeting_cooldown <= 0.0;
-        if should_greet {
-            self.greeted_since_enter = true;
-            self.greeting_cooldown = self.rng.range(34.0, 58.0);
-            let greeting = self.pick_greeting(local_hour, local_minute);
-            self.greeting_text = Some(greeting);
-            self.greeting_alpha = 0.0;
-            self.greeting_slide_x = 5.0;
-            let to_x = if expanded { 0.0 } else { -(pill_w * 0.5 - 22.5).max(0.0) };
-            self.action = ActionKind::WaveGreet {
-                from_x: self.anchor_x,
-                to_x,
-            };
-            self.phase_duration = 3.7;
-            self.last_action_tag = 2;
-            let greet_expr = match self.rng.index(3) {
-                0 => Expression::Happy,
-                1 => Expression::BigSmile,
-                _ => Expression::Sparkle,
-            };
-            self.expr.set(greet_expr);
+        // 1. Handle multi-stage wake-up routine: DeepSleep -> WakeYawn -> Stretch -> Post-Nap Chat!
+        if self.action == ActionKind::DeepSleep {
+            self.no_interaction_secs = 0.0;
+            self.action = ActionKind::WakeYawn;
+            self.phase_duration = 2.5;
+            self.wake_follow_up = WakeFollowUp::StretchThenChat;
+            self.woke_from_sleep_chat = true;
+            self.expr.set(Expression::Yawn);
+            return;
+        }
+        match self.wake_follow_up {
+            WakeFollowUp::StretchThenChat => {
+                self.wake_follow_up = WakeFollowUp::ChatNow;
+                self.action = ActionKind::Stretch;
+                self.phase_duration = 2.6;
+                self.expr.set(if self.rng.unit() < 0.5 {
+                    Expression::BigSmile
+                } else {
+                    Expression::Playful
+                });
+                return;
+            }
+            WakeFollowUp::ChatNow => {
+                self.wake_follow_up = WakeFollowUp::None;
+                let (text, expr) = if self.woke_from_sleep_chat {
+                    self.woke_from_sleep_chat = false;
+                    self.pick_post_sleep_chat()
+                } else {
+                    self.pick_companionship_chat(local_hour, local_minute)
+                };
+                self.chat_cooldown = self.rng.range(18.0, 30.0);
+                self.start_chat(text, expr);
+                return;
+            }
+            WakeFollowUp::None => {}
+        }
+
+        // 2. If 1 minute of inactivity has elapsed, curl up to sleep!
+        if self.no_interaction_secs >= INACTIVITY_SLEEP_SECS && !expanded {
+            self.enter_deep_sleep();
             return;
         }
 
-        // Choose a varied next action (avoid repeating the exact previous action tag)
-        let mut choice = self.rng.index(11) as u8;
-        if choice == self.last_action_tag || choice == 2 {
-            choice = (choice + 1 + (self.rng.index(3) as u8)) % 11;
-            if choice == 2 {
-                choice = 1;
-            }
+        // 3. Startup time-of-day greeting OR periodic companionship chatting (every ~16..28s)!
+        if !self.greeted_since_enter {
+            self.greeted_since_enter = true;
+            self.chat_cooldown = self.rng.range(16.0, 26.0);
+            let (text, expr) = self.pick_time_greeting(local_hour, local_minute);
+            self.start_chat(text, expr);
+            return;
         }
-        self.last_action_tag = choice;
+        if self.chat_cooldown <= 0.0 {
+            self.chat_cooldown = self.rng.range(17.0, 29.0);
+            let (text, expr) = self.pick_companionship_chat(local_hour, local_minute);
+            self.consecutive_active_emotes = 0;
+            self.start_chat(text, expr);
+            return;
+        }
 
-        match choice {
-            // Calm breathing / standard prototype or cozy resting face
-            0 => {
-                self.action = ActionKind::IdleBreathe;
-                self.phase_duration = self.rng.range(2.2, 3.8);
-                let expr = match self.rng.index(4) {
-                    0 | 1 => Expression::Neutral,
-                    2 => Expression::Happy,
-                    _ => Expression::Smug,
-                };
-                self.expr.set(expr);
-            }
-            // Roam left/right inside the pill! (weighted nicely so Xiaoyu moves around often)
-            1 | 10 => {
-                let mut target_x = self.rng.range(-half_roam, half_roam);
-                if (target_x - self.anchor_x).abs() < 16.0 {
+        // 4. Organic human-like pacing: after an expressive emote, naturally settle back into calm
+        //    resting or a leisurely stroll rather than whiplash-cycling emotions every 2 seconds!
+        let r = self.rng.unit();
+        if self.consecutive_active_emotes >= 1 || r < 0.46 {
+            self.consecutive_active_emotes = 0;
+            if r < 0.24 {
+                // Leisurely stroll across the compact capsule
+                let mut target_x = self.rng.range(-rest_limit, rest_limit);
+                if (target_x - self.anchor_x).abs() < 15.0 {
                     target_x = if self.anchor_x >= 0.0 {
-                        -half_roam * self.rng.range(0.45, 0.95)
+                        -rest_limit * self.rng.range(0.40, 0.92)
                     } else {
-                        half_roam * self.rng.range(0.45, 0.95)
+                        rest_limit * self.rng.range(0.40, 0.92)
                     };
                 }
                 let dist = (target_x - self.anchor_x).abs();
@@ -1011,18 +1171,61 @@ impl XiaoyuController {
                     from_x: self.anchor_x,
                     to_x: target_x,
                 };
-                self.phase_duration = (0.85 + dist / 38.0).clamp(1.0, 2.2);
-                let expr = match self.rng.index(4) {
-                    0 => Expression::Neutral,
-                    1 => Expression::Happy,
-                    2 => Expression::Smug,
-                    _ => Expression::Curious,
+                self.phase_duration = (1.0 + dist / 34.0).clamp(1.15, 2.4);
+                let walk_expr = match self.mood {
+                    PetMood::Cheerful | PetMood::Playful if self.rng.unit() < 0.45 => Expression::Happy,
+                    PetMood::Curious if self.rng.unit() < 0.35 => Expression::Curious,
+                    _ => Expression::Neutral,
                 };
-                self.expr.set(expr);
+                self.expr.set(walk_expr);
+            } else {
+                // Peaceful natural breathing / looking around (irregular 4.2..8.4s dwell!)
+                self.action = ActionKind::IdleBreathe;
+                self.phase_duration = self.rng.range(4.2, 8.4);
+                let rest_expr = match self.mood {
+                    PetMood::Calm => Expression::Neutral,
+                    PetMood::Cheerful => {
+                        if self.rng.unit() < 0.60 { Expression::Neutral } else { Expression::Happy }
+                    }
+                    PetMood::Curious => {
+                        if self.rng.unit() < 0.68 { Expression::Neutral } else { Expression::Smug }
+                    }
+                    PetMood::Playful => {
+                        if self.rng.unit() < 0.55 { Expression::Neutral } else { Expression::Smug }
+                    }
+                    PetMood::Pouty => Expression::Neutral,
+                };
+                self.expr.set(rest_expr);
+            }
+            return;
+        }
+
+        // 5. Pick a mood-coherent expressive moment (lasting a natural 3.0..4.8s, never repeating back-to-back)
+        self.consecutive_active_emotes += 1;
+        let pool: &[u8] = match self.mood {
+            PetMood::Calm => &[1, 6, 8, 10, 11],       // Wander, Curious, Shy, Stretch, Yawn
+            PetMood::Cheerful => &[3, 8, 10, 1, 9],    // JoyJump, Shy/Love, Stretch, Wander, SmugGroove
+            PetMood::Curious => &[6, 1, 7, 9, 10],     // Curious, Wander, Speechless, SmugGroove, Stretch
+            PetMood::Playful => &[3, 9, 1, 10, 6],     // JoyJump, SmugGroove, Wander, Stretch, Curious
+            PetMood::Pouty => &[4, 5, 7, 11, 1],       // Angry, Sad, Speechless, Yawn, Wander
+        };
+        let mut tag = pool[self.rng.index(pool.len())];
+        if tag == self.last_emote_tag {
+            tag = pool[(self.rng.index(pool.len()) + 1) % pool.len()];
+        }
+        self.last_emote_tag = tag;
+
+        match tag {
+            1 => {
+                let target_x = self.rng.range(-rest_limit, rest_limit);
+                let dist = (target_x - self.anchor_x).abs();
+                self.action = ActionKind::Wander { from_x: self.anchor_x, to_x: target_x };
+                self.phase_duration = (1.0 + dist / 34.0).clamp(1.15, 2.4);
+                self.expr.set(if self.rng.unit() < 0.5 { Expression::Neutral } else { Expression::Happy });
             }
             3 => {
                 self.action = ActionKind::JoyJump;
-                self.phase_duration = 2.1;
+                self.phase_duration = self.rng.range(2.4, 3.1);
                 let expr = match self.rng.index(3) {
                     0 => Expression::BigSmile,
                     1 => Expression::Sparkle,
@@ -1032,99 +1235,152 @@ impl XiaoyuController {
             }
             4 => {
                 self.action = ActionKind::AngryStomp;
-                self.phase_duration = 2.5;
+                self.phase_duration = self.rng.range(2.8, 3.6);
                 self.expr.set(Expression::Angry);
             }
             5 => {
                 self.action = ActionKind::SadSigh;
-                self.phase_duration = 3.2;
+                self.phase_duration = self.rng.range(3.6, 4.6);
                 self.expr.set(Expression::Sad);
             }
             6 => {
                 self.action = ActionKind::CuriousLook;
-                self.phase_duration = 2.7;
+                self.phase_duration = self.rng.range(3.0, 4.2);
                 self.expr.set(Expression::Curious);
             }
             7 => {
-                self.action = ActionKind::SleepyDoze;
-                self.phase_duration = 3.8;
-                self.expr.set(Expression::Sleepy);
+                self.action = ActionKind::SpeechlessFreeze;
+                self.phase_duration = self.rng.range(3.0, 3.9);
+                self.expr.set(Expression::Speechless);
             }
             8 => {
                 self.action = ActionKind::ShyWiggle;
-                self.phase_duration = 2.6;
-                let expr = if self.rng.unit() < 0.55 {
-                    Expression::Shy
-                } else {
-                    Expression::Love
-                };
-                self.expr.set(expr);
+                self.phase_duration = self.rng.range(3.0, 4.0);
+                self.expr.set(if self.rng.unit() < 0.52 { Expression::Shy } else { Expression::Love });
             }
             9 => {
-                self.action = ActionKind::SpeechlessFreeze;
-                self.phase_duration = 2.5;
-                self.expr.set(Expression::Speechless);
+                self.action = ActionKind::SmugGroove;
+                self.phase_duration = self.rng.range(3.0, 4.0);
+                self.expr.set(Expression::Smug);
+            }
+            10 => {
+                self.action = ActionKind::Stretch;
+                self.phase_duration = 2.6;
+                self.expr.set(Expression::BigSmile);
             }
             _ => {
-                self.action = ActionKind::SmugGroove;
-                self.phase_duration = 2.5;
-                self.expr.set(Expression::Smug);
+                self.action = ActionKind::WakeYawn;
+                self.phase_duration = 2.4;
+                self.expr.set(Expression::Yawn);
             }
         }
     }
 
-    fn pick_greeting(&mut self, hour: u16, minute: u16) -> &'static str {
+    fn pick_from_pairs(&mut self, pool: &[(&'static str, Expression)]) -> (&'static str, Expression) {
+        let mut idx = self.rng.index(pool.len());
+        let hash = |s: &str| {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for b in s.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+            h
+        };
+        if hash(pool[idx].0) == self.last_chat_hash && pool.len() > 1 {
+            idx = (idx + 1) % pool.len();
+        }
+        self.last_chat_hash = hash(pool[idx].0);
+        pool[idx]
+    }
+
+    fn pick_time_greeting(&mut self, hour: u16, minute: u16) -> (&'static str, Expression) {
         let mins = hour * 60 + minute;
-        let pool: &[&'static str] = if (5 * 60..9 * 60).contains(&mins) {
+        let pool: &[(&'static str, Expression)] = if (5 * 60..9 * 60).contains(&mins) {
             &[
-                "早上好呀~",
-                "早安，元气满满！",
-                "新的一天加油哦~",
-                "嗨，小雨来陪你啦",
+                ("早上好呀~", Expression::Happy),
+                ("早安，元气满满！", Expression::BigSmile),
+                ("新的一天加油哦~", Expression::Sparkle),
+                ("嗨，小雨来陪你啦", Expression::Happy),
             ]
         } else if (9 * 60..11 * 60 + 30).contains(&mins) {
             &[
-                "上午好呀~",
-                "今天也要开心哦",
-                "嗨~ 小雨在这里",
-                "忙碌也要记得喝水~",
+                ("上午好呀~", Expression::Happy),
+                ("今天也要开心哦", Expression::BigSmile),
+                ("嗨~ 小雨在这里", Expression::Sparkle),
+                ("忙碌也要记得喝水~", Expression::Happy),
             ]
         } else if (11 * 60 + 30..13 * 60 + 30).contains(&mins) {
             &[
-                "中午好，记得吃饭~",
-                "午休一下吧~",
-                "干饭时间到啦！",
-                "小雨陪你午休~",
+                ("中午好，记得吃饭~", Expression::Happy),
+                ("午休一下吧~", Expression::Smug),
+                ("干饭时间到啦！", Expression::BigSmile),
+                ("小雨陪你午休~", Expression::Love),
             ]
         } else if (13 * 60 + 30..18 * 60).contains(&mins) {
             &[
-                "下午好呀~",
-                "喝口水休息一下吧",
-                "加油，小雨在呢~",
-                "稍微伸个懒腰吧~",
+                ("下午好呀~", Expression::Happy),
+                ("喝口水休息一下吧", Expression::Happy),
+                ("加油，小雨在呢~", Expression::Sparkle),
+                ("稍微伸个懒腰吧~", Expression::BigSmile),
             ]
         } else if (18 * 60..22 * 60).contains(&mins) {
             &[
-                "晚上好呀~",
-                "辛苦一天啦~",
-                "放松一下吧~",
-                "小雨给你比心~",
+                ("晚上好呀~", Expression::Happy),
+                ("辛苦一天啦~", Expression::Love),
+                ("放松一下吧~", Expression::Smug),
+                ("小雨给你比心~", Expression::Love),
             ]
         } else {
             &[
-                "夜深啦，早点休息~",
-                "别熬太晚哦~",
-                "晚安，祝你好梦~",
-                "小雨陪你守夜呢~",
+                ("夜深啦，早点休息~", Expression::Shy),
+                ("别熬太晚哦~", Expression::Happy),
+                ("晚安，祝你好梦~", Expression::Love),
+                ("小雨陪你守夜呢~", Expression::Sparkle),
             ]
         };
+        self.pick_from_pairs(pool)
+    }
 
-        let mut idx = self.rng.index(pool.len());
-        if idx == self.last_greeting_idx && pool.len() > 1 {
-            idx = (idx + 1) % pool.len();
+    fn pick_companionship_chat(&mut self, hour: u16, minute: u16) -> (&'static str, Expression) {
+        // Occasionally weave a time-aware remark into ongoing chat (~25%)
+        if self.rng.unit() < 0.25 {
+            return self.pick_time_greeting(hour, minute);
         }
-        self.last_greeting_idx = idx;
-        pool[idx]
+        const CHAT_POOL: &[(&str, Expression)] = &[
+            ("今天过得怎么样呀？", Expression::Curious),
+            ("你在忙什么好玩的事呀？", Expression::Curious),
+            ("偷偷瞄你一眼~", Expression::Smug),
+            ("我在这里陪你呢~", Expression::Happy),
+            ("别一直盯着屏幕啦，眨眨眼~", Expression::Happy),
+            ("喝口水润润嗓子吧~", Expression::Sparkle),
+            ("摸鱼被小雨发现啦~", Expression::Smug),
+            ("哼哼，我可是灵动岛常驻嘉宾", Expression::Smug),
+            ("要不要听点音乐放松下？", Expression::Curious),
+            ("能陪着你真好呀~", Expression::Love),
+            ("给你一点点小能量！", Expression::Sparkle),
+            ("辛苦啦，摸摸头~", Expression::Love),
+            ("稍微活动下肩膀吧~", Expression::BigSmile),
+            ("今天天气怎么样呢？", Expression::Curious),
+            ("嗯...突然想和你聊两句~", Expression::Shy),
+            ("小雨随时都在岛上等你哦", Expression::Happy),
+            ("专注的时候你超酷的！", Expression::Sparkle),
+            ("累了就停下来歇两分钟吧", Expression::Love),
+            ("嘿嘿，猜猜我现在什么心情？", Expression::Playful),
+            ("有没有想好下一顿吃什么呀？", Expression::Curious),
+        ];
+        self.pick_from_pairs(CHAT_POOL)
+    }
+
+    fn pick_post_sleep_chat(&mut self) -> (&'static str, Expression) {
+        const WAKE_POOL: &[(&str, Expression)] = &[
+            ("呼~ 睡得好香呀", Expression::Happy),
+            ("唔...伸个大懒腰，满血复活！", Expression::BigSmile),
+            ("发呆好久啦，你在忙什么呢？", Expression::Curious),
+            ("偷偷睡了一觉，没被发现吧~", Expression::Shy),
+            ("唔...刚刚眯了一小会儿~", Expression::Happy),
+            ("醒啦醒啦，继续陪你呀！", Expression::Sparkle),
+        ];
+        self.pick_from_pairs(WAKE_POOL)
     }
 }
 
@@ -1186,24 +1442,78 @@ mod tests {
     }
 
     #[test]
-    fn active_director_triggers_greeting_and_cycles_diverse_expressions() {
+    fn ongoing_chat_continues_beyond_initial_greeting_with_natural_rhythm() {
         let mut ctrl = XiaoyuController::new(123456);
         ctrl.start_enter_with_style(EnterStyle::JumpScare, XIAOYU_COMPACT_REST_W);
 
-        let mut saw_greeting = false;
-        let mut seen_exprs = std::collections::HashSet::new();
-        for _ in 0..(60 * 40) {
-            ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 8, 15, false);
-            if ctrl.active_greeting().is_some() {
-                saw_greeting = true;
+        let mut distinct_chats = std::collections::HashSet::new();
+        for _ in 0..(60 * 55) {
+            // Keep awake with periodic activity
+            ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 14, 15, false);
+            if let Some(msg) = ctrl.active_greeting() {
+                distinct_chats.insert(msg);
             }
-            seen_exprs.insert(ctrl.current_expression());
         }
-        assert!(saw_greeting, "Xiaoyu should greet the user after entering");
         assert!(
-            seen_exprs.len() >= 5,
-            "expected rich expression variety over 40s, saw only {:?}",
-            seen_exprs
+            distinct_chats.len() >= 2,
+            "expected Xiaoyu to chat again after initial greeting, only saw {:?}",
+            distinct_chats
         );
+    }
+
+    #[test]
+    fn inactivity_for_one_minute_triggers_sleep_then_wake_yawn_stretch_and_chat() {
+        let mut ctrl = XiaoyuController::new(777);
+        ctrl.start_enter_with_style(EnterStyle::JumpScare, XIAOYU_COMPACT_REST_W);
+
+        let mut saw_sleep = false;
+        let mut saw_yawn = false;
+        let mut saw_stretch = false;
+        let mut saw_post_sleep_chat = false;
+
+        // Simulate 160 seconds with zero user interaction
+        for _ in 0..(60 * 160) {
+            ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 15, 0, false);
+            match ctrl.current_action() {
+                ActionKind::DeepSleep => saw_sleep = true,
+                ActionKind::WakeYawn if saw_sleep => saw_yawn = true,
+                ActionKind::Stretch if saw_yawn => saw_stretch = true,
+                ActionKind::WaveGreet { .. } if saw_stretch && ctrl.active_greeting().is_some() => {
+                    saw_post_sleep_chat = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_sleep, "Xiaoyu should fall asleep after 1 minute of inactivity");
+        assert!(saw_yawn, "Xiaoyu should wake up with a yawn after sleeping");
+        assert!(saw_stretch, "Xiaoyu should stretch after yawning");
+        assert!(saw_post_sleep_chat, "Xiaoyu should chat with the user after waking & stretching");
+    }
+
+    #[test]
+    fn repeated_expand_and_collapse_never_overflows_compact_pill_bounds() {
+        let mut ctrl = XiaoyuController::new(2026);
+        ctrl.start_enter_with_style(EnterStyle::JumpScare, XIAOYU_COMPACT_REST_W);
+        for _ in 0..80 {
+            ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 11, 0, false);
+        }
+
+        let pill_x = 278.0_f32;
+        let pill_y = 10.0_f32;
+        for step in 0..600 {
+            let expanded = (step / 25) % 2 == 1;
+            let morph_t = if expanded { 1.0 } else { 0.0 };
+            let pill_w = if expanded { 320.0 } else { XIAOYU_COMPACT_REST_W };
+            let pill_h = if expanded { XIAOYU_EXPANDED_H } else { XIAOYU_COMPACT_H };
+            ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 11, 0, expanded);
+            let frame = ctrl.frame_for_unified_morph(pill_x, pill_y, pill_w, pill_h, morph_t);
+            let (cx, _) = frame.rig.body_center;
+            assert!(
+                cx >= pill_x + 20.0 && cx <= pill_x + pill_w - 20.0,
+                "step {step} (expanded={expanded}): Xiaoyu center {cx:.1} overflowed pill [{:.1}, {:.1}]",
+                pill_x,
+                pill_x + pill_w
+            );
+        }
     }
 }

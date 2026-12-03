@@ -136,6 +136,7 @@ impl XiaoyuRenderer {
                 &body_m,
                 frame.expression,
                 frame.eye_openness,
+                frame.vfx_time,
                 frame.rig.gaze,
                 feature_dark,
                 specular_white,
@@ -159,6 +160,7 @@ unsafe fn draw_face(
     body_m: &Matrix3x2,
     expr: Expression,
     eye_openness: f32,
+    vfx_time: f32,
     gaze: (f32, f32),
     feature_dark: D2D1_COLOR_F,
     specular_white: D2D1_COLOR_F,
@@ -348,6 +350,35 @@ unsafe fn draw_face(
                 },
                 brush,
             );
+        }
+        Expression::Yawn => {
+            // Squeezed sleepy eyes (`︶ ︶`) + big organic opening/closing yawning `O` mouth
+            draw_geom_at(dc, brush, &geos.arc_sleepy_eye, &geos.stroke_round, body_m, lx, ey + 0.02, 1.0, 0.095);
+            draw_geom_at(dc, brush, &geos.arc_sleepy_eye, &geos.stroke_round, body_m, rx, ey + 0.02, 1.0, 0.095);
+            let yawn_wave = (vfx_time * 1.35).sin().abs().powf(0.75);
+            let mr_x = 0.075 + 0.095 * yawn_wave;
+            let mr_y = 0.065 + 0.145 * yawn_wave;
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: gx, y: ey + 0.34 },
+                    radiusX: mr_x,
+                    radiusY: mr_y,
+                },
+                brush,
+            );
+            // Tiny subtle rosy sleep-blush
+            brush.SetColor(&rgba(blush_pink.r, blush_pink.g, blush_pink.b, blush_pink.a * 0.72));
+            for bx in [lx - 0.18, rx + 0.18] {
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: bx, y: ey + 0.25 },
+                        radiusX: 0.115,
+                        radiusY: 0.062,
+                    },
+                    brush,
+                );
+            }
+            brush.SetColor(&feature_dark);
         }
         Expression::Shy => {
             draw_pill_eye(dc, brush, lx, ey + 0.01, 0.115, 0.175 * open);

@@ -4,14 +4,14 @@ pub mod render;
 pub mod rig;
 
 pub use motion::{
-    XiaoyuController, XiaoyuFrame, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W,
-    XIAOYU_COMPACT_UNIT_DIP, XIAOYU_EXPANDED_UNIT_DIP,
+    XiaoyuController, XiaoyuFrame, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W, XIAOYU_EXPANDED_H,
 };
 pub use render::XiaoyuRenderer;
 
 #[cfg(test)]
 mod perf_bench {
     use super::*;
+    use crate::xiaoyu::motion::XIAOYU_COMPACT_UNIT_DIP;
     use std::time::Instant;
     use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
     use windows::Win32::Graphics::Direct2D::{
