@@ -348,7 +348,8 @@ impl IslandWindow {
             };
             let edge_padding = region_padding(&composition, cfg.material);
             let region = PillRegion::new(initial, init_r * scale, edge_padding);
-            let last_region = apply_window_region(hwnd, region).then_some(region);
+            let last_region =
+                apply_window_region(hwnd, region, composition.uses_hwnd_acrylic()).then_some(region);
 
             if cfg.hide_from_capture {
                 if let Err(err) = crate::desktop::exclude_from_capture(hwnd, true) {
@@ -709,7 +710,8 @@ impl IslandWindow {
     fn sync_window_rgn(&mut self, pill: Rect, radius: f32, material: GlassMaterial) {
         let padding = region_padding(&self.composition, material);
         let region = PillRegion::new(pill, radius, padding);
-        if self.last_region != Some(region) && apply_window_region(self.hwnd, region) {
+        let redraw = self.composition.uses_hwnd_acrylic();
+        if self.last_region != Some(region) && apply_window_region(self.hwnd, region, redraw) {
             self.last_region = Some(region);
         }
     }
@@ -1281,13 +1283,13 @@ fn region_padding(composition: &IslandCompositionSurface, material: GlassMateria
     }
 }
 
-fn apply_window_region(hwnd: HWND, outline: PillRegion) -> bool {
+fn apply_window_region(hwnd: HWND, outline: PillRegion, redraw: bool) -> bool {
     let region = outline.create();
     if region.is_invalid() {
         return false;
     }
     unsafe {
-        if SetWindowRgn(hwnd, region, false) != 0 {
+        if SetWindowRgn(hwnd, region, redraw) != 0 {
             return true;
         }
         let _ = DeleteObject(region);

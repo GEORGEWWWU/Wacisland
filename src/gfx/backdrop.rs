@@ -59,9 +59,14 @@ struct WindowCompositionAttribData {
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+const ACCENT_ENABLE_HOSTBACKDROP: u32 = 5;
 
-/// Enables or disables Windows 10 native Acrylic blur via `user32!SetWindowCompositionAttribute`.
-pub fn set_win10_swca_acrylic(hwnd: HWND, enable: bool, tint_abgr: u32) -> bool {
+fn set_window_accent_policy(
+    hwnd: HWND,
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+) -> bool {
     unsafe {
         let Ok(user32) = GetModuleHandleA(s!("user32.dll")) else {
             return false;
@@ -72,13 +77,9 @@ pub fn set_win10_swca_acrylic(hwnd: HWND, enable: bool, tint_abgr: u32) -> bool 
         let set_wca: extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32 =
             std::mem::transmute(proc_fn);
         let mut policy = AccentPolicy {
-            accent_state: if enable {
-                ACCENT_ENABLE_ACRYLICBLURBEHIND
-            } else {
-                ACCENT_DISABLED
-            },
-            accent_flags: if enable { 2 } else { 0 },
-            gradient_color: if enable { tint_abgr } else { 0 },
+            accent_state,
+            accent_flags,
+            gradient_color,
             animation_id: 0,
         };
         let mut data = WindowCompositionAttribData {
@@ -87,6 +88,62 @@ pub fn set_win10_swca_acrylic(hwnd: HWND, enable: bool, tint_abgr: u32) -> bool 
             cb_data: std::mem::size_of::<AccentPolicy>(),
         };
         set_wca(hwnd, &mut data) != 0
+    }
+}
+
+/// Enables or disables Windows 10 HostBackdrop sampling (`ACCENT_ENABLE_HOSTBACKDROP`)
+/// so `Compositor::CreateHostBackdropBrush` receives live desktop pixels on Win32 HWNDs
+/// (Windows 10 1809–22H2 / Build 17763–19045, where `DWMWA_USE_HOSTBACKDROPBRUSH` does not exist).
+pub fn set_win10_host_backdrop(hwnd: HWND, enable: bool) -> bool {
+    set_window_accent_policy(
+        hwnd,
+        if enable {
+            ACCENT_ENABLE_HOSTBACKDROP
+        } else {
+            ACCENT_DISABLED
+        },
+        0,
+        0,
+    )
+}
+
+/// Enables or disables Windows 10 native Acrylic blur via `user32!SetWindowCompositionAttribute`.
+pub fn set_win10_swca_acrylic(hwnd: HWND, enable: bool, tint_abgr: u32) -> bool {
+    // Win10 DWM ignores ACCENT_ENABLE_ACRYLICBLURBEHIND when the alpha byte is 0x00.
+    let safe_tint = if enable && (tint_abgr & 0xFF00_0000) == 0 {
+        tint_abgr | 0x0100_0000
+    } else {
+        tint_abgr
+    };
+    set_window_accent_policy(
+        hwnd,
+        if enable {
+            ACCENT_ENABLE_ACRYLICBLURBEHIND
+        } else {
+            ACCENT_DISABLED
+        },
+        if enable { 2 } else { 0 },
+        if enable { safe_tint } else { 0 },
+    )
+}
+
+/// Checks whether Windows "Transparency effects" (`EnableTransparency`) is enabled.
+fn system_transparency_enabled() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    unsafe {
+        let mut val: u32 = 1;
+        let mut cb: u32 = std::mem::size_of::<u32>() as u32;
+        let err = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut _ as *mut _),
+            Some(&mut cb),
+        );
+        !err.is_ok() || val != 0
     }
 }
 
@@ -295,6 +352,7 @@ pub struct IslandCompositionSurface {
     last_visible: Option<bool>,
     backdrop_unavailable: bool,
     use_win10_swca_fallback: bool,
+    win10_host_backdrop_active: bool,
 }
 
 impl IslandCompositionSurface {
@@ -307,8 +365,11 @@ impl IslandCompositionSurface {
     ) -> Result<Self> {
         let compositor = host.compositor.clone();
         let os = windows_version();
+        let mut backdrop_unavailable = false;
+        let mut use_win10_swca_fallback = false;
+        let mut win10_host_backdrop_active = false;
 
-        // Ask DWM to supply live host backdrop behind this Win32 HWND on both Win11 & Win10
+        // Ask DWM to supply live host backdrop behind this Win32 HWND on both Win11 & Win10.
         unsafe {
             if os.is_win11() {
                 let enable = BOOL(1);
@@ -326,8 +387,9 @@ impl IslandCompositionSurface {
                     std::mem::size_of_val(&preference) as u32,
                 );
             } else {
-                // On Windows 10 (1809–22H2), extending DWM frame into client area enables
-                // live desktop backdrop behind WS_EX_NOREDIRECTIONBITMAP Composition HWNDs.
+                // On Windows 10 (1809–22H2, e.g. Build 19045), DWMWA_USE_HOSTBACKDROPBRUSH does
+                // not exist. Without ACCENT_ENABLE_HOSTBACKDROP, CreateHostBackdropBrush() returns
+                // S_OK but samples an empty/transparent surface on Win32 HWNDs.
                 let margins = MARGINS {
                     cxLeftWidth: -1,
                     cxRightWidth: -1,
@@ -335,6 +397,23 @@ impl IslandCompositionSurface {
                     cyBottomHeight: -1,
                 };
                 let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                if set_win10_host_backdrop(hwnd, true) {
+                    win10_host_backdrop_active = true;
+                    logger::info(
+                        "GFX",
+                        &format!("Win10 ACCENT_ENABLE_HOSTBACKDROP enabled on {}", os.os_label()),
+                    );
+                } else {
+                    backdrop_unavailable = true;
+                    use_win10_swca_fallback = true;
+                    logger::warn(
+                        "GFX",
+                        &format!(
+                            "Win10 ACCENT_ENABLE_HOSTBACKDROP failed on {}; falling back to SWCA Acrylic",
+                            os.os_label()
+                        ),
+                    );
+                }
             }
         }
 
@@ -355,9 +434,10 @@ impl IslandCompositionSurface {
         let pill_clip = compositor.CreateGeometricClipWithGeometry(&pill_clip_geom)?;
         // Composite the background and foreground first, then apply one soft edge.
         // The SWCA compatibility material is outside the visual tree.
-        let clips_pill = root.SetBorderMode(CompositionBorderMode::Soft).is_ok()
+        let clips_pill = !use_win10_swca_fallback
+            && root.SetBorderMode(CompositionBorderMode::Soft).is_ok()
             && root.SetClip(&pill_clip).is_ok();
-        if !clips_pill {
+        if !clips_pill && !use_win10_swca_fallback {
             let _ = backdrop_visual.SetBorderMode(CompositionBorderMode::Soft);
             backdrop_visual.SetClip(&pill_clip)?;
         }
@@ -391,8 +471,9 @@ impl IslandCompositionSurface {
             last_blur: 22.0,
             last_rect: (-1.0, -1.0, -1.0, -1.0, -1.0),
             last_visible: None,
-            backdrop_unavailable: false,
-            use_win10_swca_fallback: false,
+            backdrop_unavailable,
+            use_win10_swca_fallback,
+            win10_host_backdrop_active,
         })
     }
 
@@ -445,6 +526,7 @@ impl IslandCompositionSurface {
             }
         }
         let visible = material == GlassMaterial::Acrylic;
+        let os = windows_version();
         if !visible {
             if self.use_win10_swca_fallback && self.last_visible == Some(true) {
                 if set_win10_swca_acrylic(self.hwnd, false, 0) {
@@ -458,7 +540,32 @@ impl IslandCompositionSurface {
                     self.last_visible = Some(false);
                 }
             }
+            if !os.is_win11() && self.win10_host_backdrop_active {
+                if set_win10_host_backdrop(self.hwnd, false) {
+                    self.win10_host_backdrop_active = false;
+                }
+            }
             return;
+        }
+
+        if !os.is_win11() && !self.backdrop_unavailable && !self.win10_host_backdrop_active {
+            if set_win10_host_backdrop(self.hwnd, true) {
+                self.win10_host_backdrop_active = true;
+            } else {
+                self.backdrop_unavailable = true;
+                self.use_win10_swca_fallback = true;
+                if self.clips_pill {
+                    let _ = self._root.SetClip(None);
+                    self.clips_pill = false;
+                }
+                logger::warn(
+                    "GFX",
+                    &format!(
+                        "Win10 ACCENT_ENABLE_HOSTBACKDROP failed on {}; switching to SWCA Acrylic",
+                        os.os_label()
+                    ),
+                );
+            }
         }
 
         let blur = blur_strength.clamp(4.0, 36.0);
@@ -471,7 +578,22 @@ impl IslandCompositionSurface {
                 }) {
                 Ok(brush) => {
                     if self.backdrop_brush.is_none() {
-                        logger::info("GFX", &format!("Host backdrop attached on {}", windows_version().os_label()));
+                        let transparency_on = system_transparency_enabled();
+                        logger::info(
+                            "GFX",
+                            &format!(
+                                "Host backdrop attached on {} (blur={:.1}, transparency={})",
+                                os.os_label(),
+                                blur,
+                                transparency_on
+                            ),
+                        );
+                        if !transparency_on {
+                            logger::warn(
+                                "GFX",
+                                "Windows transparency effects are disabled in system settings; Acrylic may appear solid",
+                            );
+                        }
                     }
                     self.backdrop_brush = Some(brush);
                     self.last_blur = blur;
@@ -479,8 +601,9 @@ impl IslandCompositionSurface {
                 }
                 Err(err) if self.backdrop_brush.is_none() => {
                     self.backdrop_unavailable = true;
-                    if !windows_version().is_win11() {
+                    if !os.is_win11() {
                         self.use_win10_swca_fallback = true;
+                        self.win10_host_backdrop_active = false;
                         // The HWND material is outside this tree. The foreground
                         // supplies its own antialiased clip on this path.
                         if self.clips_pill {
@@ -488,15 +611,24 @@ impl IslandCompositionSurface {
                             self.clips_pill = false;
                         }
                     }
-                    logger::warn("GFX", &format!("Host backdrop unavailable: {err}"));
+                    logger::warn("GFX", &format!("Host backdrop unavailable on {}: {err}", os.os_label()));
                 }
                 Err(_) => {}
             }
         }
-        if self.use_win10_swca_fallback && self.last_visible != Some(true)
-            && set_win10_swca_acrylic(self.hwnd, true, 0x5518_110E)
-        {
-            self.last_visible = Some(true);
+        if self.use_win10_swca_fallback && self.last_visible != Some(true) {
+            if set_win10_swca_acrylic(self.hwnd, true, 0x0110_1012) {
+                self.last_visible = Some(true);
+                logger::info(
+                    "GFX",
+                    &format!("Win10 SWCA Acrylic fallback attached on {}", os.os_label()),
+                );
+            } else {
+                logger::warn(
+                    "GFX",
+                    &format!("Win10 SWCA Acrylic fallback failed on {}", os.os_label()),
+                );
+            }
         }
     }
 }
@@ -524,6 +656,7 @@ impl WindowSwapChainComposition {
     ) -> Result<Self> {
         let compositor = &host.compositor;
         let os = windows_version();
+        let mut host_backdrop_supported = os.is_win11();
         unsafe {
             if os.is_win11() {
                 let enable = BOOL(1);
@@ -541,6 +674,7 @@ impl WindowSwapChainComposition {
                     cyBottomHeight: -1,
                 };
                 let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                host_backdrop_supported = set_win10_host_backdrop(hwnd, true);
             }
         }
 
@@ -570,13 +704,15 @@ impl WindowSwapChainComposition {
 
         let mut backdrop = None;
         let mut has_host_backdrop = false;
-        if let Ok(brush) = build_host_backdrop_brush(compositor, 26.0, 1.35) {
-            let bv = compositor.CreateSpriteVisual()?;
-            bv.SetSize(Vector2::new(width_px, height_px))?;
-            bv.SetBrush(&brush)?;
-            let _ = root.Children()?.InsertAtBottom(&bv);
-            backdrop = Some(bv);
-            has_host_backdrop = true;
+        if host_backdrop_supported {
+            if let Ok(brush) = build_host_backdrop_brush(compositor, 26.0, 1.35) {
+                let bv = compositor.CreateSpriteVisual()?;
+                bv.SetSize(Vector2::new(width_px, height_px))?;
+                bv.SetBrush(&brush)?;
+                let _ = root.Children()?.InsertAtBottom(&bv);
+                backdrop = Some(bv);
+                has_host_backdrop = true;
+            }
         }
 
         let comp_interop: ICompositorInterop = compositor.cast()?;
@@ -650,4 +786,21 @@ fn build_host_backdrop_brush(
     let host_backdrop = compositor.CreateHostBackdropBrush()?;
     effect_brush.SetSourceParameter(&HSTRING::from("Backdrop"), &host_backdrop)?;
     Ok(effect_brush)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swca_structs_match_win32_abi() {
+        assert_eq!(std::mem::size_of::<AccentPolicy>(), 16);
+        assert_eq!(
+            std::mem::size_of::<WindowCompositionAttribData>(),
+            if cfg!(target_pointer_width = "64") { 24 } else { 12 }
+        );
+        assert_eq!(WCA_ACCENT_POLICY, 19);
+        assert_eq!(ACCENT_ENABLE_ACRYLICBLURBEHIND, 4);
+        assert_eq!(ACCENT_ENABLE_HOSTBACKDROP, 5);
+    }
 }
