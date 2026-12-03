@@ -32,8 +32,12 @@ use crate::audio::SPECTRUM_BANDS;
 use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition};
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
-use crate::island::renderer::{HitTarget, IslandRenderer, Rect, CANVAS_H_DIP, MIN_CANVAS_W_DIP};
+use crate::island::renderer::{
+    HitTarget, IslandRenderer, LyricRenderState, Rect, CANVAS_H_DIP, MAX_LYRIC_CANVAS_W_DIP,
+    MIN_CANVAS_W_DIP,
+};
 use crate::logger;
+use crate::lyrics::{LyricTimeline, LyricTrack};
 use crate::physics::{clamp01, Spring};
 use crate::smtc::{MediaCommand, MediaSnapshot};
 use crate::toast::ToastNotification;
@@ -41,6 +45,7 @@ use region::PillRegion;
 
 pub const TIMER_CURSOR_POLL_ID: usize = 2;
 pub const TIMER_PERF_FRAME_ID: usize = 3;
+const LYRIC_TRANSITION_SECS: f32 = 0.34;
 
 #[derive(Debug, Clone, Copy)]
 pub enum IslandEvent {
@@ -271,6 +276,13 @@ pub struct IslandWindow {
     last_position: IslandPosition,
     active_toast: Option<ToastNotification>,
     toast_expires_at: Option<Instant>,
+
+    // Real-time synced lyrics timeline & compact transition state
+    lyric_timeline: LyricTimeline,
+    lyric_track_rev: u64,
+    lyric_current_text: String,
+    lyric_outgoing_text: String,
+    lyric_transition_t: f32,
 }
 
 impl IslandWindow {
@@ -420,6 +432,11 @@ impl IslandWindow {
                 last_position: cfg.island_position,
                 active_toast: None,
                 toast_expires_at: None,
+                lyric_timeline: LyricTimeline::new(),
+                lyric_track_rev: 0,
+                lyric_current_text: String::new(),
+                lyric_outgoing_text: String::new(),
+                lyric_transition_t: 1.0,
             })
         }
     }
@@ -623,6 +640,7 @@ impl IslandWindow {
             || self.pager.is_active()
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
+            || self.lyric_transition_t < 1.0
     }
 
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
@@ -901,6 +919,7 @@ impl IslandWindow {
             if let Some(r) = ratio {
                 if media.can_seek && media.has_timeline() {
                     let target_s = (r as f64) * media.duration_secs;
+                    self.lyric_timeline.notify_user_seek(target_s);
                     logger::info("UI", &format!("Seek bar dragged to {:.1}s", target_s));
                     return IslandEvent::MediaCmd(MediaCommand::SeekSeconds(target_s));
                 }
@@ -981,6 +1000,7 @@ impl IslandWindow {
         cfg: &AppConfig,
         media: &MediaSnapshot,
         spectrum_levels: [f32; SPECTRUM_BANDS],
+        lyric_track: Option<&LyricTrack>,
     ) {
         self.refresh_fullscreen(cfg);
         self.apply_scale(gpu, cfg);
@@ -1038,6 +1058,57 @@ impl IslandWindow {
         };
         self.dirty |= art_changed || previous_transition != self.cover_transition;
 
+        let matched_lyric_track = lyric_track
+            .filter(|t| cfg.lyrics_enabled && displayed_media.has_session && t.track_revision == displayed_media.track_revision);
+        let lyric_pos_secs = self.lyric_timeline.advance(displayed_media, matched_lyric_track);
+        let next_lyric_line = matched_lyric_track.and_then(|t| {
+            let eff = (lyric_pos_secs + cfg.lyrics_offset_secs as f64).max(0.0);
+            t.line_index_at(eff).map(|idx| t.lines[idx].text.as_str())
+        });
+
+        if !displayed_media.has_session || !cfg.lyrics_enabled {
+            if !self.lyric_current_text.is_empty()
+                || !self.lyric_outgoing_text.is_empty()
+                || self.lyric_transition_t < 1.0
+            {
+                self.lyric_current_text.clear();
+                self.lyric_outgoing_text.clear();
+                self.lyric_transition_t = 1.0;
+                self.dirty = true;
+            }
+            self.lyric_track_rev = displayed_media.track_revision;
+        } else if displayed_media.track_revision != self.lyric_track_rev {
+            self.lyric_track_rev = displayed_media.track_revision;
+            self.lyric_outgoing_text.clear();
+            self.lyric_current_text.clear();
+            if let Some(line) = next_lyric_line {
+                self.lyric_current_text.push_str(line);
+            }
+            self.lyric_transition_t = 1.0;
+            self.dirty = true;
+        } else {
+            let next_str = next_lyric_line.unwrap_or("");
+            if next_str != self.lyric_current_text {
+                let prev = std::mem::replace(&mut self.lyric_current_text, next_str.to_string());
+                if !self.expanded && self.motion_enabled && (!prev.is_empty() || !next_str.is_empty()) {
+                    self.lyric_outgoing_text = prev;
+                    self.lyric_transition_t = 0.0;
+                } else {
+                    self.lyric_outgoing_text.clear();
+                    self.lyric_transition_t = 1.0;
+                }
+                self.dirty = true;
+            }
+        }
+
+        if self.lyric_transition_t < 1.0 {
+            self.lyric_transition_t = (self.lyric_transition_t + dt / LYRIC_TRANSITION_SECS).min(1.0);
+            if self.lyric_transition_t >= 1.0 {
+                self.lyric_outgoing_text.clear();
+            }
+            self.dirty = true;
+        }
+
         if self.last_position != cfg.island_position {
             self.last_position = cfg.island_position;
             self.recenter_on_primary();
@@ -1045,8 +1116,17 @@ impl IslandWindow {
         }
         let (_, _, mon_w_px, _) = primary_monitor_bounds();
         let mon_w_dip = (mon_w_px as f32 / (self.dpi / 96.0)).max(MIN_CANVAS_W_DIP);
+        let has_active_lyric_text = cfg.lyrics_enabled && !self.lyric_current_text.is_empty();
         let (compact_width, compact_height, compact_radius) = if media.has_session {
-            let width = if cfg.show_compact_title && !media.title.trim().is_empty() {
+            let width = if has_active_lyric_text {
+                let lyric_w = self
+                    .renderer
+                    .measure_compact_lyric_width(gpu, &self.lyric_current_text);
+                let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
+                let natural_width = 6.0 + 18.0 + 7.0 + lyric_w + 6.0 + right_block;
+                // No monitor-width clamp for lyrics: allow full single-line expansion without truncation.
+                natural_width.clamp(100.0, MAX_LYRIC_CANVAS_W_DIP - 32.0)
+            } else if cfg.show_compact_title && !media.title.trim().is_empty() {
                 let title_w = self.renderer.measure_compact_title_width(gpu, &media.title);
                 let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
                 let natural_width = 6.0 + 18.0 + 7.0 + title_w + 6.0 + right_block;
@@ -1095,6 +1175,7 @@ impl IslandWindow {
         let fast_animating = morph_active
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
+            || self.lyric_transition_t < 1.0
             || self.dragging_seek;
         let ambient_playing = media.has_session
             && media.is_playing
@@ -1109,9 +1190,14 @@ impl IslandWindow {
         self.dirty = false;
 
         // Grow or shrink dynamic canvas width smoothly so arbitrarily long titles/lyrics never clip
+        let max_canvas_w = if has_active_lyric_text {
+            MAX_LYRIC_CANVAS_W_DIP
+        } else {
+            mon_w_dip
+        };
         let needed_w = target_w.max(self.width_spring.value) + 24.0;
-        if needed_w > self.canvas_w_dip && self.canvas_w_dip < mon_w_dip {
-            let next_cw = (needed_w + 48.0).min(mon_w_dip);
+        if needed_w > self.canvas_w_dip && self.canvas_w_dip < max_canvas_w {
+            let next_cw = (needed_w + 48.0).min(max_canvas_w);
             self.resize_surface(gpu, self.dpi, next_cw);
         } else if !morph_active
             && !self.dragging_seek
@@ -1172,6 +1258,13 @@ impl IslandWindow {
             corner_r * scale,
         );
 
+        let lyric_render = LyricRenderState {
+            current: (!self.lyric_current_text.is_empty()).then_some(self.lyric_current_text.as_str()),
+            outgoing: (!self.lyric_outgoing_text.is_empty()).then_some(self.lyric_outgoing_text.as_str()),
+            transition_progress: self.lyric_transition_t,
+            transition_mode: cfg.effective_lyric_transition(),
+        };
+
         // 2. Render Direct2D GPU foreground + real WASAPI spectrum + blur morph transitions
         self.renderer.render(
             gpu,
@@ -1195,6 +1288,7 @@ impl IslandWindow {
             self.pager.slide_spring.value,
             self.pager.opacity,
             self.pager.blur_pulse,
+            lyric_render,
         );
 
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:

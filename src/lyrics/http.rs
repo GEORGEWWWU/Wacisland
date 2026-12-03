@@ -1,0 +1,300 @@
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::ERROR_IO_PENDING;
+use windows::Win32::Networking::WinHttp::*;
+
+const BUFFER_SIZE: usize = 16 * 1024;
+const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+
+struct InternetHandle(*mut c_void);
+
+impl InternetHandle {
+    fn new(handle: *mut c_void) -> Option<Self> {
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+}
+
+impl Drop for InternetHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = WinHttpCloseHandle(self.0);
+        }
+    }
+}
+
+enum Notification {
+    Sent,
+    Headers,
+    Read(Vec<u8>),
+    Failed,
+}
+
+struct CallbackState {
+    notify: Sender<Notification>,
+    buffer: *mut [u8; BUFFER_SIZE],
+}
+
+impl Drop for CallbackState {
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.buffer));
+        }
+    }
+}
+
+unsafe extern "system" fn callback(
+    _: *mut c_void,
+    context: usize,
+    status: u32,
+    info: *mut c_void,
+    length: u32,
+) {
+    if context == 0 {
+        return;
+    }
+    let state = context as *mut CallbackState;
+    if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
+        drop(Box::from_raw(state));
+        return;
+    }
+    let notification = match status {
+        WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => Notification::Sent,
+        WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => Notification::Headers,
+        WINHTTP_CALLBACK_STATUS_READ_COMPLETE if length == 0 => Notification::Read(Vec::new()),
+        WINHTTP_CALLBACK_STATUS_READ_COMPLETE if length as usize <= BUFFER_SIZE => {
+            Notification::Read(
+                std::slice::from_raw_parts(info.cast::<u8>(), length as usize).to_vec(),
+            )
+        }
+        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => Notification::Failed,
+        _ => return,
+    };
+    let _ = (*state).notify.send(notification);
+}
+
+fn pending(result: windows::core::Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(err) => err.code() == windows::core::HRESULT::from_win32(ERROR_IO_PENDING.0),
+    }
+}
+
+fn wait_event(
+    rx: &Receiver<Notification>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<Notification> {
+    loop {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return None;
+        }
+        let remain = deadline.saturating_duration_since(Instant::now());
+        let step = remain.min(Duration::from_millis(35));
+        match rx.recv_timeout(step) {
+            Ok(Notification::Failed) => return None,
+            Ok(event) => return Some(event),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+pub fn http_get(
+    host: &str,
+    path: &str,
+    headers: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<(u32, Vec<u8>)> {
+    http_request("GET", host, path, headers, None, cancel, deadline)
+}
+
+pub fn http_post(
+    host: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<(u32, Vec<u8>)> {
+    http_request("POST", host, path, headers, Some(body), cancel, deadline)
+}
+
+fn http_request(
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &str,
+    body: Option<&[u8]>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<(u32, Vec<u8>)> {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return None;
+    }
+    let remain_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .clamp(250, 2900) as i32;
+
+    unsafe {
+        let session = InternetHandle::new(WinHttpOpen(
+            &HSTRING::from(USER_AGENT),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            WINHTTP_FLAG_ASYNC,
+        ))?;
+        let _ = WinHttpSetTimeouts(session.0, remain_ms, remain_ms, remain_ms, remain_ms);
+        let server = InternetHandle::new(WinHttpConnect(
+            session.0,
+            &HSTRING::from(host),
+            443,
+            0,
+        ))?;
+        let verb = if method == "POST" { w!("POST") } else { w!("GET") };
+        let request = InternetHandle::new(WinHttpOpenRequest(
+            server.0,
+            verb,
+            &HSTRING::from(path),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        ))?;
+
+        let (tx, rx) = mpsc::channel();
+        let mut state = Box::new(CallbackState {
+            notify: tx,
+            buffer: Box::into_raw(Box::new([0u8; BUFFER_SIZE])),
+        });
+        let buffer = state.buffer.cast::<c_void>();
+        let context = std::ptr::from_mut(&mut *state) as usize;
+        if WinHttpSetOption(
+            Some(request.0),
+            WINHTTP_OPTION_CONTEXT_VALUE,
+            Some(&context.to_ne_bytes()),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let previous = WinHttpSetStatusCallback(
+            request.0,
+            Some(callback),
+            WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE
+                | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE
+                | WINHTTP_CALLBACK_STATUS_READ_COMPLETE
+                | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
+                | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+            0,
+        );
+        if previous.is_some_and(|f| f as usize == usize::MAX) {
+            return None;
+        }
+        // Ownership of CallbackState transfers to HANDLE_CLOSING callback.
+        let _ = Box::into_raw(state);
+
+        let header_wide: Vec<u16> = headers.encode_utf16().collect();
+        let header_slice = (!header_wide.is_empty()).then_some(header_wide.as_slice());
+        let (body_ptr, body_len) = match body {
+            Some(b) if !b.is_empty() => (Some(b.as_ptr().cast::<c_void>()), b.len() as u32),
+            _ => (None, 0),
+        };
+        if !pending(WinHttpSendRequest(
+            request.0,
+            header_slice,
+            body_ptr,
+            body_len,
+            body_len,
+            context,
+        )) {
+            return None;
+        }
+        if !matches!(wait_event(&rx, cancel, deadline)?, Notification::Sent) {
+            return None;
+        }
+        if !pending(WinHttpReceiveResponse(request.0, null_mut())) {
+            return None;
+        }
+        if !matches!(wait_event(&rx, cancel, deadline)?, Notification::Headers) {
+            return None;
+        }
+        let mut status = 0u32;
+        if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(std::ptr::from_mut(&mut status).cast()),
+            &mut 4,
+            null_mut(),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if status == 200 {
+            loop {
+                if !pending(WinHttpReadData(
+                    request.0,
+                    buffer,
+                    BUFFER_SIZE as u32,
+                    null_mut(),
+                )) {
+                    return None;
+                }
+                let Notification::Read(chunk) = wait_event(&rx, cancel, deadline)? else {
+                    return None;
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        Some((status, bytes))
+    }
+}
+
+/// RFC 3986 percent-encoding for URL query parameters (zero external crates).
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_encode;
+
+    #[test]
+    fn url_encodes_utf8_and_reserved_chars() {
+        assert_eq!(url_encode("晴天"), "%E6%99%B4%E5%A4%A9");
+        assert_eq!(url_encode("a b&c=d"), "a%20b%26c%3Dd");
+        assert_eq!(url_encode("Hello_World-1.0~"), "Hello_World-1.0~");
+    }
+}

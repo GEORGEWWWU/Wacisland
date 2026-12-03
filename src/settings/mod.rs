@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext5, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -36,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
-    ThemeMode, ToastSound, MAX_SPRING_BOUNCE,
+    LyricSource, LyricSourceMode, LyricTransition, ThemeMode, ToastSound, MAX_SPRING_BOUNCE,
 };
 use crate::gfx::backdrop::{
     set_win10_swca_acrylic, CompositionHost, WindowSwapChainComposition,
@@ -47,9 +48,10 @@ use crate::island::renderer::Rect;
 use crate::logger;
 use crate::physics::clamp01;
 use crate::settings::components::{
-    draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_popup,
-    draw_material_card, draw_reset_icon_btn, draw_rounded_bitmap, draw_setting_row_header,
-    draw_slider, draw_text_s, draw_toggle, fill_rr, stroke_rr, Theme,
+    draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
+    draw_dropdown_popup, draw_material_card, draw_reset_icon_btn, draw_rounded_bitmap,
+    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle, fill_rr,
+    stroke_rr, Theme,
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
 
@@ -78,6 +80,9 @@ pub enum DropdownKind {
     ToastVolume,
     IslandPosition,
     SmtcSession,
+    LyricSourceMode,
+    LyricManualSource,
+    LyricTransition,
 }
 
 impl DropdownKind {
@@ -93,6 +98,9 @@ impl DropdownKind {
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
             Self::IslandPosition => &["顶部", "底部"],
             Self::SmtcSession => &["暂无活跃会话"],
+            Self::LyricSourceMode => &["自动选择", "手动选择"],
+            Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB"],
+            Self::LyricTransition => &["向上滑入滑出 + 模糊", "向上位移滑入滑出", "模糊过渡"],
         }
     }
 
@@ -141,6 +149,19 @@ impl DropdownKind {
                 if cfg.island_position == IslandPosition::Top { 0 } else { 1 }
             }
             Self::SmtcSession => 0,
+            Self::LyricSourceMode => {
+                if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
+            }
+            Self::LyricManualSource => match cfg.lyrics_manual_source {
+                LyricSource::QqMusic => 0,
+                LyricSource::Netease => 1,
+                LyricSource::LrcLib => 2,
+            },
+            Self::LyricTransition => match cfg.effective_lyric_transition() {
+                LyricTransition::SlideBlur => 0,
+                LyricTransition::Slide => 1,
+                LyricTransition::Blur => 2,
+            },
         }
     }
 
@@ -223,6 +244,42 @@ impl DropdownKind {
                 }
             }
             Self::SmtcSession => {}
+            Self::LyricSourceMode => {
+                let v = if idx == 0 {
+                    LyricSourceMode::Auto
+                } else {
+                    LyricSourceMode::Manual
+                };
+                if cfg.lyrics_source_mode != v {
+                    cfg.lyrics_source_mode = v;
+                    return true;
+                }
+            }
+            Self::LyricManualSource => {
+                let v = match idx {
+                    1 => LyricSource::Netease,
+                    2 => LyricSource::LrcLib,
+                    _ => LyricSource::QqMusic,
+                };
+                if cfg.lyrics_manual_source != v {
+                    cfg.lyrics_manual_source = v;
+                    return true;
+                }
+            }
+            Self::LyricTransition => {
+                if cfg.performance_mode {
+                    return false;
+                }
+                let v = match idx {
+                    1 => LyricTransition::Slide,
+                    2 => LyricTransition::Blur,
+                    _ => LyricTransition::SlideBlur,
+                };
+                if cfg.lyric_transition != v {
+                    cfg.lyric_transition = v;
+                    return true;
+                }
+            }
         }
         false
     }
@@ -252,6 +309,11 @@ pub enum ResetField {
     Visualizer,
     ShowIdle,
     IdleContent,
+    LyricsEnabled,
+    LyricsOffset,
+    LyricSourceMode,
+    LyricManualSource,
+    LyricTransition,
     ExpandTrigger,
     CollapseTrigger,
     ExpandDelay,
@@ -291,6 +353,13 @@ impl ResetField {
             Self::ShowIdle => cfg.show_when_idle != def.show_when_idle,
             Self::IdleContent => {
                 cfg.idle_content != def.idle_content || cfg.use_24h_time != def.use_24h_time
+            }
+            Self::LyricsEnabled => cfg.lyrics_enabled != def.lyrics_enabled,
+            Self::LyricsOffset => (cfg.lyrics_offset_secs - def.lyrics_offset_secs).abs() > 0.01,
+            Self::LyricSourceMode => cfg.lyrics_source_mode != def.lyrics_source_mode,
+            Self::LyricManualSource => cfg.lyrics_manual_source != def.lyrics_manual_source,
+            Self::LyricTransition => {
+                !cfg.performance_mode && cfg.lyric_transition != def.lyric_transition
             }
             Self::ExpandTrigger => cfg.expand_trigger != def.expand_trigger,
             Self::CollapseTrigger => cfg.collapse_trigger != def.collapse_trigger,
@@ -335,6 +404,16 @@ impl ResetField {
                 cfg.idle_content = def.idle_content;
                 cfg.use_24h_time = def.use_24h_time;
             }
+            Self::LyricsEnabled => cfg.lyrics_enabled = def.lyrics_enabled,
+            Self::LyricsOffset => cfg.lyrics_offset_secs = def.lyrics_offset_secs,
+            Self::LyricSourceMode => cfg.lyrics_source_mode = def.lyrics_source_mode,
+            Self::LyricManualSource => cfg.lyrics_manual_source = def.lyrics_manual_source,
+            Self::LyricTransition => {
+                if cfg.performance_mode {
+                    return false;
+                }
+                cfg.lyric_transition = def.lyric_transition;
+            }
             Self::ExpandTrigger => cfg.expand_trigger = def.expand_trigger,
             Self::CollapseTrigger => cfg.collapse_trigger = def.collapse_trigger,
             Self::ExpandDelay => cfg.expand_delay_ms = def.expand_delay_ms,
@@ -374,6 +453,9 @@ pub enum ControlId {
     ToggleSmtcAutoSelect,
     ToggleVisualizer,
     ToggleShowIdle,
+    ToggleLyricsEnabled,
+    BtnLyricOffsetMinus,
+    BtnLyricOffsetPlus,
     BtnTestPlayPause,
     BtnTestNext,
     Dropdown(DropdownKind),
@@ -434,6 +516,8 @@ pub struct SettingsWindow {
     fmt_btn: IDWriteTextFormat,
 
     active_tab: SettingsTab,
+    scroll_y: f32,
+    max_scroll_y: f32,
     zones: Vec<HitZone>,
     hovered: Option<ControlId>,
     dragging_slider: Option<ControlId>,
@@ -621,6 +705,8 @@ impl SettingsWindow {
                 fmt_stat_val,
                 fmt_btn,
                 active_tab: SettingsTab::Appearance,
+                scroll_y: 0.0,
+                max_scroll_y: 0.0,
                 zones: Vec::with_capacity(64),
                 hovered: None,
                 dragging_slider: None,
@@ -685,7 +771,24 @@ impl SettingsWindow {
             return true;
         }
         self.dragging_slider.is_none()
+            && self.open_dropdown.is_none()
             && self.last_activity_at.elapsed() >= Duration::from_secs(3)
+    }
+
+    pub fn on_mouse_wheel(&mut self, delta: i16) -> bool {
+        if self.max_scroll_y <= 0.5 {
+            return false;
+        }
+        let step = -(delta as f32 / 120.0) * 44.0;
+        let next = (self.scroll_y + step).clamp(0.0, self.max_scroll_y);
+        if (next - self.scroll_y).abs() > 0.1 {
+            self.scroll_y = next;
+            self.open_dropdown = None;
+            self.last_activity_at = Instant::now();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn needs_media_refresh(&self) -> bool {
@@ -734,6 +837,9 @@ impl SettingsWindow {
                     | ControlId::ToggleSmtcAutoSelect
                     | ControlId::ToggleVisualizer
                     | ControlId::ToggleShowIdle
+                    | ControlId::ToggleLyricsEnabled
+                    | ControlId::BtnLyricOffsetMinus
+                    | ControlId::BtnLyricOffsetPlus
                     | ControlId::BtnTestPlayPause
                     | ControlId::BtnTestNext
                     | ControlId::Dropdown(_)
@@ -885,6 +991,8 @@ impl SettingsWindow {
             ControlId::Nav(tab) => {
                 self.open_dropdown = None;
                 self.active_tab = tab;
+                self.scroll_y = 0.0;
+                self.max_scroll_y = 0.0;
                 self.sync_telemetry_timer();
                 SettingsAction::None
             }
@@ -1022,6 +1130,26 @@ impl SettingsWindow {
             ControlId::ToggleShowIdle => {
                 cfg.show_when_idle = !cfg.show_when_idle;
                 cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleLyricsEnabled => {
+                cfg.lyrics_enabled = !cfg.lyrics_enabled;
+                cfg.save();
+                logger::info("SETTINGS", &format!("Lyrics enabled -> {}", cfg.lyrics_enabled));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnLyricOffsetMinus => {
+                cfg.lyrics_offset_secs -= 0.1;
+                cfg.sanitize();
+                cfg.save();
+                logger::info("SETTINGS", &format!("Lyrics offset -> {:.1}s", cfg.lyrics_offset_secs));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnLyricOffsetPlus => {
+                cfg.lyrics_offset_secs += 0.1;
+                cfg.sanitize();
+                cfg.save();
+                logger::info("SETTINGS", &format!("Lyrics offset -> {:.1}s", cfg.lyrics_offset_secs));
                 SettingsAction::ConfigChanged
             }
             ControlId::BtnTestPlayPause => SettingsAction::MediaCmd(MediaCommand::TogglePlayPause),
@@ -1399,17 +1527,27 @@ impl SettingsWindow {
             let content_w = SETTINGS_W_DIP - content_x - 18.0;
 
             match self.active_tab {
-                SettingsTab::General => self.render_general_tab(content_x, content_w, cfg, &theme),
+                SettingsTab::General => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
+                    self.render_general_tab(content_x, content_w, cfg, &theme);
+                }
                 SettingsTab::Appearance => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
                     self.render_appearance_tab(content_x, content_w, cfg, &theme);
                 }
                 SettingsTab::Media => {
                     self.render_media_tab(content_x, content_w, cfg, media, album_art, &theme);
                 }
                 SettingsTab::Layout => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
                     self.render_layout_tab(content_x, content_w, cfg, &theme);
                 }
                 SettingsTab::About => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
                     self.render_about_tab(
                         content_x,
                         content_w,
@@ -1876,12 +2014,60 @@ impl SettingsWindow {
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         draw_text_s(
-            &self.dc, "原生 WinRT SMTC 媒体监听与待机胶囊显示配置", &self.fmt_row_sub,
+            &self.dc, "原生 WinRT SMTC 媒体监听、待机胶囊与实时同步歌词配置", &self.fmt_row_sub,
             Rect { x: cx, y: 42.0, w: cw, h: 16.0 }, theme.text_muted,
         );
 
+        let row_h = 44.0;
+        let media_rows = 4.0
+            + (if cfg.smtc_auto_select { 0.0 } else { 1.0 })
+            + (if cfg.show_when_idle { 1.0 } else { 0.0 });
+        let lyric_rows = if !cfg.lyrics_enabled {
+            1.0
+        } else if cfg.lyrics_source_mode == LyricSourceMode::Manual {
+            5.0
+        } else {
+            4.0
+        };
+
+        let view_top = 62.0;
+        let view_bottom = SETTINGS_H_DIP - 8.0;
+        let view_h = view_bottom - view_top;
+        let content_total_h = 4.0 + 86.0 + 10.0 + row_h * media_rows + 12.0 + row_h * lyric_rows + 12.0;
+        self.max_scroll_y = (content_total_h - view_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        let clip_rect = D2D_RECT_F {
+            left: cx - 6.0,
+            top: view_top,
+            right: SETTINGS_W_DIP,
+            bottom: SETTINGS_H_DIP,
+        };
+        unsafe {
+            self.dc
+                .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let push_zone_clipped = |zones: &mut Vec<HitZone>, id: ControlId, rect: Rect| {
+            let top = rect.y.max(view_top);
+            let bottom = (rect.y + rect.h).min(SETTINGS_H_DIP);
+            if bottom > top + 1.0 {
+                zones.push(HitZone {
+                    id,
+                    rect: Rect {
+                        x: rect.x,
+                        y: top,
+                        w: rect.w,
+                        h: bottom - top,
+                    },
+                });
+            }
+        };
+
+        let mut cursor_y = 66.0 - self.scroll_y;
+
         // Compact Live SMTC Card
-        let live = Rect { x: cx, y: 66.0, w: cw, h: 86.0 };
+        let live = Rect { x: cx, y: cursor_y, w: cw, h: 86.0 };
         draw_card(&self.dc, live, theme);
         let icon_box = Rect { x: live.x + 14.0, y: live.y + 19.0, w: 48.0, h: 48.0 };
         let drew_cover = media.has_session
@@ -1928,8 +2114,8 @@ impl SettingsWindow {
 
         let btn_pp = Rect { x: live.x + live.w - 132.0, y: live.y + 12.0, w: 118.0, h: 28.0 };
         let btn_next = Rect { x: live.x + live.w - 132.0, y: live.y + 46.0, w: 118.0, h: 28.0 };
-        self.zones.push(HitZone { id: ControlId::BtnTestPlayPause, rect: btn_pp });
-        self.zones.push(HitZone { id: ControlId::BtnTestNext, rect: btn_next });
+        push_zone_clipped(&mut self.zones, ControlId::BtnTestPlayPause, btn_pp);
+        push_zone_clipped(&mut self.zones, ControlId::BtnTestNext, btn_next);
         draw_action_button(
             &self.dc, &mut self.svg, btn_pp,
             if media.is_playing { IconKind::Pause } else { IconKind::Play },
@@ -1949,12 +2135,10 @@ impl SettingsWindow {
                 .push((s.source_id.clone(), format!("{} · {}", s.display_name, suffix)));
         }
 
-        // Media & Idle Preferences Card — hide manual session when auto is ON, hide idle content when idle is OFF
-        let row_h = 44.0;
-        let media_rows = 4.0
-            + (if cfg.smtc_auto_select { 0.0 } else { 1.0 })
-            + (if cfg.show_when_idle { 1.0 } else { 0.0 });
-        let card = Rect { x: cx, y: 160.0, w: cw, h: row_h * media_rows };
+        cursor_y += 86.0 + 10.0;
+
+        // Card 1: Media & Idle Preferences
+        let card = Rect { x: cx, y: cursor_y, w: cw, h: row_h * media_rows };
         draw_card(&self.dc, card, theme);
         let mut idx = 0.0;
 
@@ -1966,9 +2150,9 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let ta = Rect { x: ra.x + ra.w - 78.0, y: ra.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        self.zones.push(HitZone { id: ControlId::ToggleSmtcAutoSelect, rect: ta });
+        push_zone_clipped(&mut self.zones, ControlId::ToggleSmtcAutoSelect, ta);
         draw_toggle(&self.dc, ta, cfg.smtc_auto_select, self.hovered == Some(ControlId::ToggleSmtcAutoSelect), theme);
-        self.push_reset_btn(ra, ResetField::SmtcAutoSelect, cfg, theme);
+        self.push_reset_btn_clipped(ra, ResetField::SmtcAutoSelect, cfg, theme, view_top);
         idx += 1.0;
 
         if !cfg.smtc_auto_select {
@@ -1991,7 +2175,7 @@ impl SettingsWindow {
                 } else {
                     "目标会话未运行"
                 });
-            self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::SmtcSession), rect: dd_smtc });
+            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::SmtcSession), dd_smtc);
             draw_dropdown(
                 &self.dc, &mut self.svg, dd_smtc,
                 current_label,
@@ -1999,7 +2183,7 @@ impl SettingsWindow {
                 self.hovered == Some(ControlId::Dropdown(DropdownKind::SmtcSession)),
                 theme, &self.fmt_nav,
             );
-            self.push_reset_btn(rm, ResetField::SmtcManualSession, cfg, theme);
+            self.push_reset_btn_clipped(rm, ResetField::SmtcManualSession, cfg, theme, view_top);
             idx += 1.0;
         }
 
@@ -2012,9 +2196,9 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let t1 = Rect { x: r1.x + r1.w - 78.0, y: r1.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        self.zones.push(HitZone { id: ControlId::ToggleCompactTitle, rect: t1 });
+        push_zone_clipped(&mut self.zones, ControlId::ToggleCompactTitle, t1);
         draw_toggle(&self.dc, t1, cfg.show_compact_title, self.hovered == Some(ControlId::ToggleCompactTitle), theme);
-        self.push_reset_btn(r1, ResetField::CompactTitle, cfg, theme);
+        self.push_reset_btn_clipped(r1, ResetField::CompactTitle, cfg, theme, view_top);
         idx += 1.0;
 
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
@@ -2026,9 +2210,9 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let t2 = Rect { x: r2.x + r2.w - 78.0, y: r2.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        self.zones.push(HitZone { id: ControlId::ToggleVisualizer, rect: t2 });
+        push_zone_clipped(&mut self.zones, ControlId::ToggleVisualizer, t2);
         draw_toggle(&self.dc, t2, cfg.show_visualizer, self.hovered == Some(ControlId::ToggleVisualizer), theme);
-        self.push_reset_btn(r2, ResetField::Visualizer, cfg, theme);
+        self.push_reset_btn_clipped(r2, ResetField::Visualizer, cfg, theme, view_top);
         idx += 1.0;
 
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
@@ -2040,9 +2224,9 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let t3 = Rect { x: r3.x + r3.w - 78.0, y: r3.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        self.zones.push(HitZone { id: ControlId::ToggleShowIdle, rect: t3 });
+        push_zone_clipped(&mut self.zones, ControlId::ToggleShowIdle, t3);
         draw_toggle(&self.dc, t3, cfg.show_when_idle, self.hovered == Some(ControlId::ToggleShowIdle), theme);
-        self.push_reset_btn(r3, ResetField::ShowIdle, cfg, theme);
+        self.push_reset_btn_clipped(r3, ResetField::ShowIdle, cfg, theme, view_top);
         idx += 1.0;
 
         if cfg.show_when_idle {
@@ -2060,7 +2244,7 @@ impl SettingsWindow {
             let dd_idle = Rect { x: r4.x + r4.w - 164.0, y: r4.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
             if show_time_fmt {
                 let dd_time = Rect { x: dd_idle.x - 112.0, y: r4.y + (row_h - 26.0) * 0.5, w: 104.0, h: 26.0 };
-                self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::TimeFormat), rect: dd_time });
+                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::TimeFormat), dd_time);
                 draw_dropdown(
                     &self.dc, &mut self.svg, dd_time,
                     DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
@@ -2069,7 +2253,7 @@ impl SettingsWindow {
                     theme, &self.fmt_nav,
                 );
             }
-            self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::IdleContent), rect: dd_idle });
+            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::IdleContent), dd_idle);
             draw_dropdown(
                 &self.dc, &mut self.svg, dd_idle,
                 DropdownKind::IdleContent.options()[DropdownKind::IdleContent.selected_index(cfg)],
@@ -2077,7 +2261,188 @@ impl SettingsWindow {
                 self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleContent)),
                 theme, &self.fmt_nav,
             );
-            self.push_reset_btn(r4, ResetField::IdleContent, cfg, theme);
+            self.push_reset_btn_clipped(r4, ResetField::IdleContent, cfg, theme, view_top);
+        }
+
+        // Card 2: Dedicated Lyrics System Container Card
+        let lyric_card = Rect {
+            x: cx,
+            y: card.y + card.h + 12.0,
+            w: cw,
+            h: row_h * lyric_rows,
+        };
+        draw_card(&self.dc, lyric_card, theme);
+        let mut lidx = 0.0;
+
+        // 1) Lyrics master switch
+        let lr0 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, lr0, IconKind::Music,
+            "实时同步歌词",
+            "媒体常态单行同步显示实时歌词，展开态不显示歌词",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let lt0 = Rect { x: lr0.x + lr0.w - 78.0, y: lr0.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleLyricsEnabled, lt0);
+        draw_toggle(
+            &self.dc, lt0, cfg.lyrics_enabled,
+            self.hovered == Some(ControlId::ToggleLyricsEnabled), theme,
+        );
+        self.push_reset_btn_clipped(lr0, ResetField::LyricsEnabled, cfg, theme, view_top);
+        lidx += 1.0;
+
+        if cfg.lyrics_enabled {
+            // 2) Lyrics delay offset: [ - ]  0.0s  [ + ]  [ Reset ]
+            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
+            let lr1 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lr1, IconKind::Clock,
+                "歌词延迟调整",
+                "正值提前显示，负值延后显示（每次步进 0.1s）",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
+            );
+            let btn_plus = Rect {
+                x: lr1.x + lr1.w - 64.0,
+                y: lr1.y + (row_h - 24.0) * 0.5,
+                w: 24.0,
+                h: 24.0,
+            };
+            let val_rect = Rect {
+                x: btn_plus.x - 52.0,
+                y: lr1.y + (row_h - 24.0) * 0.5,
+                w: 50.0,
+                h: 24.0,
+            };
+            let btn_minus = Rect {
+                x: val_rect.x - 26.0,
+                y: lr1.y + (row_h - 24.0) * 0.5,
+                w: 24.0,
+                h: 24.0,
+            };
+            push_zone_clipped(&mut self.zones, ControlId::BtnLyricOffsetMinus, btn_minus);
+            push_zone_clipped(&mut self.zones, ControlId::BtnLyricOffsetPlus, btn_plus);
+            draw_stepper_button(
+                &self.dc, btn_minus, "-",
+                self.hovered == Some(ControlId::BtnLyricOffsetMinus), theme, &self.fmt_btn,
+            );
+            let offset_label = format_lyric_offset(cfg.lyrics_offset_secs);
+            draw_text_s(&self.dc, &offset_label, &self.fmt_badge, val_rect, theme.text_primary);
+            draw_stepper_button(
+                &self.dc, btn_plus, "+",
+                self.hovered == Some(ControlId::BtnLyricOffsetPlus), theme, &self.fmt_btn,
+            );
+            self.push_reset_btn_clipped(lr1, ResetField::LyricsOffset, cfg, theme, view_top);
+            lidx += 1.0;
+
+            // 3) Lyric source mode (Auto / Manual)
+            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
+            let lr2 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            let src_sub = if cfg.lyrics_source_mode == LyricSourceMode::Auto {
+                "自动并发检索三源并择优打分，默认优先 QQ 音乐"
+            } else {
+                "手动指定下方单一歌词源进行检索与同步"
+            };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lr2, IconKind::Layers,
+                "歌词源选择",
+                src_sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
+            );
+            let dd_mode = Rect { x: lr2.x + lr2.w - 164.0, y: lr2.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
+            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::LyricSourceMode), dd_mode);
+            draw_dropdown(
+                &self.dc, &mut self.svg, dd_mode,
+                DropdownKind::LyricSourceMode.options()[DropdownKind::LyricSourceMode.selected_index(cfg)],
+                matches!(self.open_dropdown, Some((DropdownKind::LyricSourceMode, _))),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::LyricSourceMode)),
+                theme, &self.fmt_nav,
+            );
+            self.push_reset_btn_clipped(lr2, ResetField::LyricSourceMode, cfg, theme, view_top);
+            lidx += 1.0;
+
+            // Conditional sub-row: Manual lyric source list (only shown in Manual mode)
+            if cfg.lyrics_source_mode == LyricSourceMode::Manual {
+                self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
+                let lr2b = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+                draw_setting_row_header(
+                    &self.dc, &mut self.svg, lr2b, IconKind::Sliders,
+                    "手动歌词源",
+                    "选择 QQ 音乐、网易云音乐或 LRCLIB 作为当前歌词源",
+                    theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
+                );
+                let dd_src = Rect { x: lr2b.x + lr2b.w - 164.0, y: lr2b.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
+                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::LyricManualSource), dd_src);
+                draw_dropdown(
+                    &self.dc, &mut self.svg, dd_src,
+                    DropdownKind::LyricManualSource.options()[DropdownKind::LyricManualSource.selected_index(cfg)],
+                    matches!(self.open_dropdown, Some((DropdownKind::LyricManualSource, _))),
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::LyricManualSource)),
+                    theme, &self.fmt_nav,
+                );
+                self.push_reset_btn_clipped(lr2b, ResetField::LyricManualSource, cfg, theme, view_top);
+                lidx += 1.0;
+            }
+
+            // 4) Lyric transition effect (locked to Slide-only in Performance Mode)
+            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
+            let lr3 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            let trans_sub = if cfg.performance_mode {
+                "性能模式已自动锁定为向上位移滑入滑出，关闭性能模式后可选"
+            } else {
+                "媒体常态逐句切换时的位移与柔和模糊过渡动画"
+            };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lr3, IconKind::Sparkles,
+                "歌词过渡效果",
+                trans_sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            );
+            let dd_trans = Rect { x: lr3.x + lr3.w - 196.0, y: lr3.y + (row_h - 26.0) * 0.5, w: 156.0, h: 26.0 };
+            let trans_label = DropdownKind::LyricTransition.options()
+                [DropdownKind::LyricTransition.selected_index(cfg)];
+            if cfg.performance_mode {
+                draw_dropdown_disabled(&self.dc, &mut self.svg, dd_trans, trans_label, theme, &self.fmt_nav);
+                let rb = Rect {
+                    x: lr3.x + lr3.w - 30.0,
+                    y: lr3.y + (lr3.h - 22.0) * 0.5,
+                    w: 22.0,
+                    h: 22.0,
+                };
+                draw_reset_icon_btn(&self.dc, &mut self.svg, rb, false, false, theme);
+            } else {
+                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::LyricTransition), dd_trans);
+                draw_dropdown(
+                    &self.dc, &mut self.svg, dd_trans,
+                    trans_label,
+                    matches!(self.open_dropdown, Some((DropdownKind::LyricTransition, _))),
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::LyricTransition)),
+                    theme, &self.fmt_nav,
+                );
+                self.push_reset_btn_clipped(lr3, ResetField::LyricTransition, cfg, theme, view_top);
+            }
+        }
+
+        unsafe {
+            self.dc.PopAxisAlignedClip();
+        }
+
+        // Subtle scrollbar thumb when scrollable
+        if self.max_scroll_y > 0.5 {
+            let track_h = view_h - 8.0;
+            let thumb_h = (track_h * (view_h / content_total_h)).clamp(28.0, track_h);
+            let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
+            let thumb_y = view_top + 4.0 + (track_h - thumb_h) * frac;
+            fill_rr(
+                &self.dc,
+                Rect {
+                    x: SETTINGS_W_DIP - 7.0,
+                    y: thumb_y,
+                    w: 3.5,
+                    h: thumb_h,
+                },
+                1.75,
+                theme.card_border,
+            );
         }
     }
 
@@ -2491,6 +2856,17 @@ impl SettingsWindow {
     }
 
     fn push_reset_btn(&mut self, row: Rect, field: ResetField, cfg: &AppConfig, theme: &Theme) {
+        self.push_reset_btn_clipped(row, field, cfg, theme, 0.0);
+    }
+
+    fn push_reset_btn_clipped(
+        &mut self,
+        row: Rect,
+        field: ResetField,
+        cfg: &AppConfig,
+        theme: &Theme,
+        clip_top: f32,
+    ) {
         let rb = Rect {
             x: row.x + row.w - 30.0,
             y: row.y + (row.h - 22.0) * 0.5,
@@ -2498,7 +2874,19 @@ impl SettingsWindow {
             h: 22.0,
         };
         let id = ControlId::ResetParam(field);
-        self.zones.push(HitZone { id, rect: rb });
+        let top = rb.y.max(clip_top);
+        let bottom = (rb.y + rb.h).min(SETTINGS_H_DIP);
+        if bottom > top + 1.0 {
+            self.zones.push(HitZone {
+                id,
+                rect: Rect {
+                    x: rb.x,
+                    y: top,
+                    w: rb.w,
+                    h: bottom - top,
+                },
+            });
+        }
         draw_reset_icon_btn(
             &self.dc,
             &mut self.svg,
@@ -2664,6 +3052,16 @@ fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {
             let tint = if dark { 0x6616_1210 } else { 0x66F4_F2F0 };
             set_win10_swca_acrylic(hwnd, true, tint);
         }
+    }
+}
+
+fn format_lyric_offset(secs: f32) -> String {
+    if secs.abs() < 0.05 {
+        "0.0s".to_string()
+    } else if secs > 0.0 {
+        format!("+{:.1}s", secs)
+    } else {
+        format!("{:.1}s", secs)
     }
 }
 

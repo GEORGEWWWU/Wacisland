@@ -6,6 +6,7 @@ mod desktop;
 mod gfx;
 mod island;
 mod logger;
+mod lyrics;
 mod physics;
 mod settings;
 mod smtc;
@@ -39,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION, MSG,
     MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL,
     SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
-    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::audio::AudioSpectrum;
@@ -48,6 +49,7 @@ use crate::config::{AppConfig, GlassMaterial};
 use crate::gfx::backdrop::CompositionHost;
 use crate::gfx::GpuContext;
 use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_FRAME_ID};
+use crate::lyrics::{LyricController, LyricTrack, WM_APP_LYRICS_UPDATED};
 use crate::settings::{SettingsAction, SettingsWindow, SETTINGS_TELEMETRY_TIMER_ID};
 use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
@@ -61,6 +63,8 @@ struct AppState {
     comp_host: CompositionHost,
     cfg: AppConfig,
     smtc: SmtcController,
+    lyrics: LyricController,
+    active_lyric: Option<std::sync::Arc<LyricTrack>>,
     toast: ToastController,
     audio: AudioSpectrum,
     island: IslandWindow,
@@ -255,6 +259,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     );
     let comp_host = CompositionHost::new()?;
     let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_id.clone());
+    let lyrics = LyricController::start();
     let toast = ToastController::start(cfg.toast_enabled);
     let audio = AudioSpectrum::start();
     let island = IslandWindow::create(&gpu, &comp_host, &cfg, island_wndproc)?;
@@ -263,6 +268,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         let _ = ChangeWindowMessageFilterEx(island.hwnd, activate_msg, MSGFLT_ALLOW, None);
     }
     smtc.set_notify_hwnd(island.hwnd);
+    lyrics.set_notify_hwnd(island.hwnd);
     toast.set_notify_hwnd(island.hwnd);
     let tray = TrayIcon::new(island.hwnd);
 
@@ -273,6 +279,8 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         comp_host,
         cfg,
         smtc,
+        lyrics,
+        active_lyric: None,
         toast,
         audio,
         island,
@@ -286,7 +294,16 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     };
 
     let snap = state.smtc.snapshot();
-    render_island(&mut state.island, &state.gpu, &state.cfg, &snap, &state.audio);
+    state.lyrics.sync_media(&snap, &state.cfg);
+    state.active_lyric = state.lyrics.current_track();
+    render_island(
+        &mut state.island,
+        &state.gpu,
+        &state.cfg,
+        &snap,
+        &state.audio,
+        state.active_lyric.as_deref(),
+    );
 
     if open_settings_on_start {
         open_or_focus_settings(&mut state);
@@ -356,7 +373,14 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     if let Ok(mut opt) = cell.try_borrow_mut() {
                         if let Some(app) = opt.as_mut() {
                             let snap = app.smtc.snapshot();
-                            render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                            render_island(
+                                &mut app.island,
+                                &app.gpu,
+                                &app.cfg,
+                                &snap,
+                                &app.audio,
+                                app.active_lyric.as_deref(),
+                            );
                         }
                     }
                 });
@@ -393,10 +417,14 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
 }
 
 fn render_island(
-    island: &mut IslandWindow, gpu: &GpuContext, cfg: &AppConfig,
-    snap: &crate::smtc::MediaSnapshot, audio: &AudioSpectrum,
+    island: &mut IslandWindow,
+    gpu: &GpuContext,
+    cfg: &AppConfig,
+    snap: &crate::smtc::MediaSnapshot,
+    audio: &AudioSpectrum,
+    lyric_track: Option<&LyricTrack>,
 ) {
-    island.tick_and_render(gpu, cfg, snap, audio.levels());
+    island.tick_and_render(gpu, cfg, snap, audio.levels(), lyric_track);
     audio.set_active(island.wants_audio(cfg, snap));
 }
 
@@ -409,12 +437,20 @@ fn recover_gpu_pipeline(app: &mut AppState) {
             match IslandWindow::create(&new_gpu, &app.comp_host, &app.cfg, island_wndproc) {
                 Ok(new_island) => {
                     app.smtc.set_notify_hwnd(new_island.hwnd);
+                    app.lyrics.set_notify_hwnd(new_island.hwnd);
                     app.toast.set_notify_hwnd(new_island.hwnd);
                     app._tray = TrayIcon::new(new_island.hwnd);
                     app.gpu = new_gpu;
                     app.island = new_island;
                     let snap = app.smtc.snapshot();
-                    render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
                     logger::info("GFX", "GPU / SwapChain recovery succeeded");
                 }
                 Err(err) => {
@@ -542,7 +578,14 @@ unsafe extern "system" fn island_wndproc(
             app.island.raise_topmost();
             app.island.mark_dirty();
             let snap = app.smtc.snapshot();
-            render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+            render_island(
+                &mut app.island,
+                &app.gpu,
+                &app.cfg,
+                &snap,
+                &app.audio,
+                app.active_lyric.as_deref(),
+            );
             open_or_focus_settings(app);
             handled = true;
             return;
@@ -556,12 +599,26 @@ unsafe extern "system" fn island_wndproc(
                     let snap = app.smtc.snapshot();
                     app.maybe_trim_memory(snap.has_session && snap.is_playing);
                     if app.island.should_render_on_cursor_timer(&app.cfg) {
-                        render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
                     }
                     handled = true;
                 } else if wparam.0 == TIMER_PERF_FRAME_ID {
                     let snap = app.smtc.snapshot();
-                    render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
                     handled = true;
                 }
             }
@@ -574,7 +631,14 @@ unsafe extern "system" fn island_wndproc(
                         );
                         app.island.show_toast(notif);
                         let snap = app.smtc.snapshot();
-                        render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
                         app.schedule_memory_trim(8);
                     }
                 }
@@ -582,14 +646,37 @@ unsafe extern "system" fn island_wndproc(
             }
             WM_APP_SMTC_UPDATED => {
                 let snap = app.smtc.snapshot();
+                app.lyrics.sync_media(&snap, &app.cfg);
+                app.active_lyric = app.lyrics.current_track();
                 app.island.mark_dirty();
-                render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                render_island(
+                    &mut app.island,
+                    &app.gpu,
+                    &app.cfg,
+                    &snap,
+                    &app.audio,
+                    app.active_lyric.as_deref(),
+                );
                 if let Some(ref mut sw) = app.settings {
                     if sw.needs_media_refresh() {
                         render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     }
                 }
                 app.schedule_memory_trim(6);
+                handled = true;
+            }
+            WM_APP_LYRICS_UPDATED => {
+                app.active_lyric = app.lyrics.current_track();
+                let snap = app.smtc.snapshot();
+                app.island.mark_dirty();
+                render_island(
+                    &mut app.island,
+                    &app.gpu,
+                    &app.cfg,
+                    &snap,
+                    &app.audio,
+                    app.active_lyric.as_deref(),
+                );
                 handled = true;
             }
             WM_MOUSEMOVE => {
@@ -605,7 +692,14 @@ unsafe extern "system" fn island_wndproc(
                 crate::gfx::refresh_system_theme();
                 app.island.refresh_system_animation();
                 let snap = app.smtc.snapshot();
-                render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                render_island(
+                    &mut app.island,
+                    &app.gpu,
+                    &app.cfg,
+                    &snap,
+                    &app.audio,
+                    app.active_lyric.as_deref(),
+                );
                 if let Some(ref mut sw) = app.settings {
                     render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                 }
@@ -693,8 +787,17 @@ unsafe extern "system" fn island_wndproc(
                 if cfg_dirty {
                     app.cfg.save();
                     let snap = app.smtc.snapshot();
+                    app.lyrics.sync_media(&snap, &app.cfg);
+                    app.active_lyric = app.lyrics.current_track();
                     app.island.mark_dirty();
-                    render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
                     if let Some(ref mut sw) = app.settings {
                         render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     }
@@ -860,8 +963,17 @@ unsafe extern "system" fn settings_wndproc(
                     let snap = app.smtc.snapshot();
                     render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     if matches!(act, SettingsAction::ConfigChanged) {
+                        app.lyrics.sync_media(&snap, &app.cfg);
+                        app.active_lyric = app.lyrics.current_track();
                         app.island.mark_dirty();
-                        render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
                     }
                     app.schedule_memory_trim(4);
                 }
@@ -897,8 +1009,17 @@ unsafe extern "system" fn settings_wndproc(
                             app.cfg.smtc_manual_source_id.clone(),
                         );
                         let snap = app.smtc.snapshot();
+                        app.lyrics.sync_media(&snap, &app.cfg);
+                        app.active_lyric = app.lyrics.current_track();
                         app.island.mark_dirty();
-                        render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio);
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
                         render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     }
                     SettingsAction::None => {
@@ -907,6 +1028,15 @@ unsafe extern "system" fn settings_wndproc(
                     }
                 }
                 if !should_close {
+                    app.schedule_memory_trim(4);
+                }
+                handled = true;
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                if sw.on_mouse_wheel(delta) {
+                    let snap = app.smtc.snapshot();
+                    render_settings_window(sw, &app.gpu, &app.cfg, &snap, &mut app.island);
                     app.schedule_memory_trim(4);
                 }
                 handled = true;

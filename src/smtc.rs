@@ -380,6 +380,9 @@ fn is_dedicated_music_player(aumid: &str) -> bool {
         "tidal",
         "groove",
         "zune",
+        "soda",
+        "qishui",
+        "汽水",
     ]
     .iter()
     .any(|k| lower.contains(k))
@@ -738,7 +741,7 @@ fn publish_media(
         || current.art_revision != next.art_revision
         || current.duration_secs != next.duration_secs
         || current.available_sessions != next.available_sessions
-        || (current.live_position_secs() - next.position_secs).abs() > 1.3;
+        || (current.live_position_secs() - next.position_secs).abs() > 0.8;
     *Arc::make_mut(&mut *current) = next;
     drop(current);
     if changed {
@@ -841,6 +844,8 @@ fn friendly_app_name(aumid: &str) -> String {
         "酷狗音乐".into()
     } else if lower.contains("kuwo") {
         "酷我音乐".into()
+    } else if lower.contains("soda") || lower.contains("qishui") || lower.contains("汽水") {
+        "汽水音乐".into()
     } else if lower.contains("spotify") {
         "Spotify".into()
     } else if lower.contains("applemusic") || lower.contains("itunes") {

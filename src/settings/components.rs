@@ -304,6 +304,70 @@ pub fn draw_dropdown(
     );
 }
 
+/// Disabled/locked dropdown button (e.g., lyric transition locked by Performance Mode).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_dropdown_disabled(
+    dc: &ID2D1DeviceContext5,
+    svg: &mut SvgIconCache,
+    rect: Rect,
+    selected_label: &str,
+    theme: &Theme,
+    fmt: &IDWriteTextFormat,
+) {
+    fill_rr(dc, rect, 5.0, theme.pill_bg);
+    stroke_rr(dc, rect, 5.0, 1.0, theme.divider);
+    draw_text_s(
+        dc,
+        selected_label,
+        fmt,
+        Rect {
+            x: rect.x + 10.0,
+            y: rect.y,
+            w: (rect.w - 28.0).max(20.0),
+            h: rect.h,
+        },
+        theme.text_muted,
+    );
+    svg.draw(
+        dc,
+        IconKind::ChevronDown,
+        rect.x + rect.w - 13.0,
+        rect.y + rect.h * 0.5,
+        12.0,
+        theme.icon_muted,
+        0.4,
+    );
+}
+
+/// Compact flat stepper button (`-` / `+`) used for numeric adjustments like lyric delay offset.
+pub fn draw_stepper_button(
+    dc: &ID2D1DeviceContext5,
+    rect: Rect,
+    symbol: &str,
+    hovered: bool,
+    theme: &Theme,
+    fmt: &IDWriteTextFormat,
+) {
+    fill_rr(
+        dc,
+        rect,
+        5.0,
+        if hovered { theme.hover_bg } else { theme.pill_bg },
+    );
+    stroke_rr(
+        dc,
+        rect,
+        5.0,
+        1.0,
+        if hovered {
+            theme.text_secondary
+        } else {
+            theme.card_border
+        },
+    );
+    draw_text_s(dc, symbol, fmt, rect, theme.text_primary);
+}
+
 /// Floating crisp dropdown popup menu (6dp radius, 28dp compact items).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dropdown_popup(

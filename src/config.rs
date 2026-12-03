@@ -71,6 +71,36 @@ pub enum IslandPosition {
     Bottom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LyricSourceMode {
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LyricSource {
+    QqMusic,
+    Netease,
+    LrcLib,
+}
+
+impl LyricSource {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::QqMusic => "QQ 音乐",
+            Self::Netease => "网易云音乐",
+            Self::LrcLib => "LRCLIB",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LyricTransition {
+    SlideBlur,
+    Slide,
+    Blur,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -108,6 +138,11 @@ pub struct AppConfig {
     pub toast_enabled: bool,
     pub toast_sound: ToastSound,
     pub toast_volume_percent: u32,
+    pub lyrics_enabled: bool,
+    pub lyrics_offset_secs: f32,
+    pub lyrics_source_mode: LyricSourceMode,
+    pub lyrics_manual_source: LyricSource,
+    pub lyric_transition: LyricTransition,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -150,12 +185,26 @@ impl Default for AppConfig {
             toast_enabled: true,
             toast_sound: ToastSound::Telegram,
             toast_volume_percent: 50,
+            lyrics_enabled: true,
+            lyrics_offset_secs: 0.0,
+            lyrics_source_mode: LyricSourceMode::Auto,
+            lyrics_manual_source: LyricSource::QqMusic,
+            lyric_transition: LyricTransition::SlideBlur,
             extra: BTreeMap::new(),
         }
     }
 }
 
 impl AppConfig {
+    /// Effective lyric transition mode: Performance Mode forces Slide-only (no blur).
+    pub fn effective_lyric_transition(&self) -> LyricTransition {
+        if self.performance_mode {
+            LyricTransition::Slide
+        } else {
+            self.lyric_transition
+        }
+    }
+
     /// Resolves whether Dark theme is currently active (following Windows system theme when Auto).
     pub fn is_dark_effective(&self) -> bool {
         match self.theme_mode {
@@ -239,5 +288,55 @@ impl AppConfig {
         self.collapse_delay_ms = self.collapse_delay_ms.min(1500);
         self.spring_stiffness = self.spring_stiffness.clamp(160.0, 460.0);
         self.spring_bounce = self.spring_bounce.min(MAX_SPRING_BOUNCE);
+        let offset = if self.lyrics_offset_secs.is_finite() {
+            (self.lyrics_offset_secs.clamp(-10.0, 10.0) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lyrics_defaults_and_performance_mode_override() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.lyrics_enabled);
+        assert_eq!(cfg.lyrics_offset_secs, 0.0);
+        assert_eq!(cfg.lyrics_source_mode, LyricSourceMode::Auto);
+        assert_eq!(cfg.lyrics_manual_source, LyricSource::QqMusic);
+        assert_eq!(cfg.lyric_transition, LyricTransition::SlideBlur);
+        assert_eq!(cfg.effective_lyric_transition(), LyricTransition::SlideBlur);
+
+        cfg.lyric_transition = LyricTransition::Blur;
+        assert_eq!(cfg.effective_lyric_transition(), LyricTransition::Blur);
+
+        cfg.performance_mode = true;
+        assert_eq!(cfg.effective_lyric_transition(), LyricTransition::Slide);
+    }
+
+    #[test]
+    fn lyrics_offset_sanitizes_and_deserializes_legacy_json() {
+        let mut cfg: AppConfig = serde_json::from_str("{}").expect("legacy empty json");
+        assert!(cfg.lyrics_enabled);
+        assert_eq!(cfg.lyrics_source_mode, LyricSourceMode::Auto);
+        assert_eq!(cfg.lyrics_manual_source, LyricSource::QqMusic);
+        assert_eq!(cfg.lyric_transition, LyricTransition::SlideBlur);
+
+        cfg.lyrics_offset_secs = 14.27;
+        cfg.sanitize();
+        assert_eq!(cfg.lyrics_offset_secs, 10.0);
+
+        cfg.lyrics_offset_secs = -0.02;
+        cfg.sanitize();
+        assert_eq!(cfg.lyrics_offset_secs, 0.0);
+        assert!(cfg.lyrics_offset_secs.is_sign_positive());
+
+        cfg.lyrics_offset_secs = f32::NAN;
+        cfg.sanitize();
+        assert_eq!(cfg.lyrics_offset_secs, 0.0);
     }
 }
