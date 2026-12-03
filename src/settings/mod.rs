@@ -100,7 +100,12 @@ impl DropdownKind {
             Self::SmtcSession => &["暂无活跃会话"],
             Self::LyricSourceMode => &["自动选择", "手动选择"],
             Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB"],
-            Self::LyricTransition => &["向上滑入滑出 + 模糊", "向上位移滑入滑出", "模糊过渡"],
+            Self::LyricTransition => &[
+                "向上滑入滑出 + 模糊",
+                "向上位移滑入滑出",
+                "模糊过渡",
+                "上滑位移 + 逐字滑入滑出",
+            ],
         }
     }
 
@@ -161,6 +166,7 @@ impl DropdownKind {
                 LyricTransition::SlideBlur => 0,
                 LyricTransition::Slide => 1,
                 LyricTransition::Blur => 2,
+                LyricTransition::SlideWave => 3,
             },
         }
     }
@@ -273,6 +279,7 @@ impl DropdownKind {
                 let v = match idx {
                     1 => LyricTransition::Slide,
                     2 => LyricTransition::Blur,
+                    3 => LyricTransition::SlideWave,
                     _ => LyricTransition::SlideBlur,
                 };
                 if cfg.lyric_transition != v {
@@ -2395,9 +2402,9 @@ impl SettingsWindow {
                 &self.dc, &mut self.svg, lr3, IconKind::Sparkles,
                 "歌词过渡效果",
                 trans_sub,
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 226.0,
             );
-            let dd_trans = Rect { x: lr3.x + lr3.w - 196.0, y: lr3.y + (row_h - 26.0) * 0.5, w: 156.0, h: 26.0 };
+            let dd_trans = Rect { x: lr3.x + lr3.w - 216.0, y: lr3.y + (row_h - 26.0) * 0.5, w: 176.0, h: 26.0 };
             let trans_label = DropdownKind::LyricTransition.options()
                 [DropdownKind::LyricTransition.selected_index(cfg)];
             if cfg.performance_mode {

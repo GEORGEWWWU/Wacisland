@@ -36,9 +36,9 @@ use crate::config::{
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
-    HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect, CANVAS_H_DIP,
-    LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT, LYRIC_GAP_RIGHT_PLAIN, LYRIC_GAP_RIGHT_VIZ,
-    MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
+    wave_transition_duration_secs, HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect,
+    CANVAS_H_DIP, LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT, LYRIC_GAP_RIGHT_PLAIN,
+    LYRIC_GAP_RIGHT_VIZ, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
 };
 use crate::logger;
 use crate::lyrics::{LyricDisplayCue, LyricTimeline, LyricTrack};
@@ -70,6 +70,14 @@ impl LyricSlotOwned {
 
     fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
+    }
+
+    fn char_count(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Text(s) => s.chars().count(),
+            Self::Countdown => 3,
+        }
     }
 }
 
@@ -311,6 +319,7 @@ pub struct IslandWindow {
     lyric_outgoing: LyricSlotOwned,
     lyric_slide_spring: Spring,
     lyric_elapsed: f32,
+    lyric_transition_min_secs: f32,
     lyric_transitioning: bool,
     lyric_countdown_remaining: f32,
     canvas_shrink_eligible_at: Option<Instant>,
@@ -470,6 +479,7 @@ impl IslandWindow {
                 lyric_outgoing: LyricSlotOwned::Empty,
                 lyric_slide_spring: Spring::new(1.0, 210.0, 0.14),
                 lyric_elapsed: 1.0,
+                lyric_transition_min_secs: LYRIC_TRANSITION_MIN_SECS,
                 lyric_transitioning: false,
                 lyric_countdown_remaining: 0.0,
                 canvas_shrink_eligible_at: None,
@@ -1149,7 +1159,17 @@ impl IslandWindow {
                     self.lyric_outgoing = prev;
                     let (stiffness, bounce) = match effective_transition {
                         LyricTransition::Blur => (180.0, 0.0),
-                        LyricTransition::Slide | LyricTransition::SlideBlur => (210.0, 0.14),
+                        LyricTransition::Slide
+                        | LyricTransition::SlideBlur
+                        | LyricTransition::SlideWave => (210.0, 0.14),
+                    };
+                    self.lyric_transition_min_secs = if effective_transition == LyricTransition::SlideWave {
+                        wave_transition_duration_secs(
+                            self.lyric_outgoing.char_count(),
+                            self.lyric_current.char_count(),
+                        )
+                    } else {
+                        LYRIC_TRANSITION_MIN_SECS
                     };
                     self.lyric_slide_spring = Spring::new(0.0, stiffness, bounce);
                     self.lyric_slide_spring.set_target(1.0);
@@ -1171,7 +1191,7 @@ impl IslandWindow {
             let step_dt = if lyric_just_started { dt.min(0.008) } else { dt };
             let spring_active = self.lyric_slide_spring.update(step_dt, 0.0015);
             self.lyric_elapsed += step_dt;
-            if !spring_active && self.lyric_elapsed >= LYRIC_TRANSITION_MIN_SECS {
+            if !spring_active && self.lyric_elapsed >= self.lyric_transition_min_secs {
                 self.lyric_transitioning = false;
                 self.lyric_outgoing = LyricSlotOwned::Empty;
                 self.lyric_slide_spring.snap_to_target();

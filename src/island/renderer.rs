@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+    IDWriteTextFormat, DWRITE_CLUSTER_METRICS, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -44,6 +44,158 @@ const LYRIC_BLUR_LANE_H: f32 = 28.0;
 const LYRIC_SLIDE_DISTANCE: f32 = 13.0;
 const LYRIC_SLIDE_BLUR_SIGMA: f32 = 3.2;
 const LYRIC_PURE_BLUR_SIGMA: f32 = 3.6;
+const WAVE_SLIDE_DISTANCE: f32 = 13.5;
+const WAVE_INCOMING_LEAD_SECS: f32 = 0.055;
+const WAVE_OUT_PER_CHAR_SECS: f32 = 0.015;
+const WAVE_OUT_MAX_SPREAD_SECS: f32 = 0.18;
+const WAVE_IN_PER_CHAR_SECS: f32 = 0.018;
+const WAVE_IN_MAX_SPREAD_SECS: f32 = 0.24;
+
+#[derive(Debug, Clone, Copy)]
+struct WaveCluster {
+    utf16_start: usize,
+    utf16_end: usize,
+    x_offset: f32,
+    width: f32,
+}
+
+#[derive(Debug, Default)]
+struct CachedWaveLayout {
+    text: String,
+    wide: Vec<u16>,
+    clusters: Vec<WaveCluster>,
+    total_width: f32,
+}
+
+impl CachedWaveLayout {
+    fn sync(&mut self, gpu: &GpuContext, fmt_leading: &IDWriteTextFormat, text: &str) {
+        if self.text == text {
+            return;
+        }
+        self.text.clear();
+        self.text.push_str(text);
+        self.wide.clear();
+        self.wide.extend(text.encode_utf16());
+        self.clusters.clear();
+        self.total_width = 0.0;
+        if self.wide.is_empty() {
+            return;
+        }
+        unsafe {
+            let Ok(layout) =
+                gpu.dwrite_factory
+                    .CreateTextLayout(&self.wide, fmt_leading, 20000.0, 28.0)
+            else {
+                return;
+            };
+            let mut metrics =
+                windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                self.total_width = metrics.widthIncludingTrailingWhitespace;
+            }
+            let mut count = 0u32;
+            let _ = layout.GetClusterMetrics(None, &mut count);
+            if count == 0 {
+                return;
+            }
+            let mut raw = vec![DWRITE_CLUSTER_METRICS::default(); count as usize];
+            if layout.GetClusterMetrics(Some(&mut raw), &mut count).is_ok() {
+                let mut x = 0.0_f32;
+                let mut u16_pos = 0usize;
+                for c in raw.into_iter().take(count as usize) {
+                    let len = c.length as usize;
+                    let end = (u16_pos + len).min(self.wide.len());
+                    if end > u16_pos {
+                        self.clusters.push(WaveCluster {
+                            utf16_start: u16_pos,
+                            utf16_end: end,
+                            x_offset: x,
+                            width: c.width,
+                        });
+                    }
+                    x += c.width;
+                    u16_pos = end;
+                }
+                if self.total_width <= 0.0 {
+                    self.total_width = x;
+                }
+            }
+        }
+    }
+}
+
+/// Exact closed-form unit damped harmonic spring response (0 -> 1) at time `t >= 0`.
+/// Gives every staggered character genuine nonlinear spring physics with zero per-char state.
+fn eval_unit_spring(t: f32, stiffness: f32, bounce: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let freq = stiffness.sqrt();
+    let damping_ratio = (1.0 - bounce).clamp(0.01, 1.0);
+    let decay = freq * damping_ratio;
+    let osc = freq * (1.0 - damping_ratio * damping_ratio).sqrt();
+    let env = (-decay * t).exp();
+    let (s, c) = if osc > 1e-4 {
+        let (sin, cos) = (osc * t).sin_cos();
+        (sin / osc, cos)
+    } else {
+        (t, 1.0)
+    };
+    1.0 - env * (c + decay * s)
+}
+
+#[inline]
+fn wave_stagger_secs(count: usize, max_spread: f32, per_char: f32) -> f32 {
+    if count <= 1 {
+        0.0
+    } else {
+        (max_spread / (count - 1) as f32).min(per_char)
+    }
+}
+
+/// Computes exact completion duration for `SlideWave` so the last character's spring fully settles.
+pub fn wave_transition_duration_secs(out_chars: usize, in_chars: usize) -> f32 {
+    let out_spread = if out_chars > 1 {
+        wave_stagger_secs(out_chars, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS)
+            * (out_chars - 1) as f32
+    } else {
+        0.0
+    };
+    let in_spread = if in_chars > 1 {
+        wave_stagger_secs(in_chars, WAVE_IN_MAX_SPREAD_SECS, WAVE_IN_PER_CHAR_SECS)
+            * (in_chars - 1) as f32
+    } else {
+        0.0
+    };
+    (WAVE_INCOMING_LEAD_SECS + in_spread + 0.36).max(out_spread + 0.24)
+}
+
+/// Returns `(dy, alpha)` for outgoing character `idx` in `SlideWave` ribbon peel-up.
+fn wave_char_outgoing(elapsed: f32, idx: usize, count: usize) -> (f32, f32) {
+    let stagger = wave_stagger_secs(count, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS);
+    let u = (elapsed - idx as f32 * stagger).max(0.0);
+    if u <= 0.0 {
+        return (0.0, 1.0);
+    }
+    let p = clamp01(u / 0.21);
+    let curve = p * p * (3.0 - 2.0 * p);
+    let dy = -WAVE_SLIDE_DISTANCE * curve;
+    let alpha = 1.0 - smoothstep(0.03, 0.20, u);
+    (dy, alpha)
+}
+
+/// Returns `(dy, alpha)` for incoming character `idx` in `SlideWave` spring ribbon glide-in.
+fn wave_char_incoming(elapsed: f32, idx: usize, count: usize) -> (f32, f32) {
+    let stagger = wave_stagger_secs(count, WAVE_IN_MAX_SPREAD_SECS, WAVE_IN_PER_CHAR_SECS);
+    let u = elapsed - (WAVE_INCOMING_LEAD_SECS + idx as f32 * stagger);
+    if u <= 0.0 {
+        return (WAVE_SLIDE_DISTANCE, 0.0);
+    }
+    let spring = eval_unit_spring(u, 240.0, 0.14);
+    let dy = WAVE_SLIDE_DISTANCE * (1.0 - spring);
+    let alpha = smoothstep(0.0, 0.13, u);
+    (dy, alpha)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LyricContent<'a> {
@@ -121,7 +273,7 @@ fn lyric_transition_kinematics(
             1.0 - smoothstep(0.0, 0.24, t),
             smoothstep(0.09, 0.34, t),
         ),
-        LyricTransition::Slide => (
+        LyricTransition::Slide | LyricTransition::SlideWave => (
             1.0 - smoothstep(0.0, 0.22, t),
             smoothstep(0.05, 0.26, t),
         ),
@@ -461,11 +613,37 @@ mod tests {
         assert!(out_blur.blur_sigma > 2.5);
         assert!(in_blur.blur_sigma > 2.0);
     }
+
+    #[test]
+    fn wave_slide_staggers_characters_in_a_continuous_spring_ribbon() {
+        use super::{wave_char_incoming, wave_char_outgoing, wave_transition_duration_secs};
+        let n = 10;
+        // Outgoing: earlier characters peel upward ahead of later characters
+        let (dy0, a0) = wave_char_outgoing(0.10, 0, n);
+        let (dy4, a4) = wave_char_outgoing(0.10, 4, n);
+        let (dy9, a9) = wave_char_outgoing(0.10, 9, n);
+        assert!(dy0 < dy4 && dy4 < dy9);
+        assert!(a0 < a4 && a9 == 1.0);
+
+        // Incoming: earlier characters rise ahead of later characters and spring-settle smoothly
+        let (idy0, ia0) = wave_char_incoming(0.16, 0, n);
+        let (idy4, ia4) = wave_char_incoming(0.16, 4, n);
+        let (_, ia9) = wave_char_incoming(0.16, 9, n);
+        assert!(idy0 < idy4);
+        assert!(ia0 > ia4 && ia9 == 0.0);
+
+        // After computed transition duration, last character has cleanly settled at dy ~ 0, alpha = 1
+        let dur = wave_transition_duration_secs(n, n);
+        let (end_dy, end_a) = wave_char_incoming(dur, n - 1, n);
+        assert!(end_dy.abs() < 0.25);
+        assert_eq!(end_a, 1.0);
+    }
 }
 
 pub struct IslandRenderer {
     fmt_compact_title: IDWriteTextFormat,
     fmt_compact_lyric: IDWriteTextFormat,
+    fmt_compact_lyric_leading: IDWriteTextFormat,
     fmt_idle_time: IDWriteTextFormat,
     fmt_idle_sub: IDWriteTextFormat,
     fmt_exp_title: IDWriteTextFormat,
@@ -507,6 +685,8 @@ pub struct IslandRenderer {
     cached_title_width: f32,
     cached_lyric_text: String,
     cached_lyric_width: f32,
+    wave_out_cache: CachedWaveLayout,
+    wave_in_cache: CachedWaveLayout,
 
     pub layout: IslandLayout,
 }
@@ -532,6 +712,14 @@ impl IslandRenderer {
             11.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_compact_lyric_leading = gpu.create_text_format(
+            font,
+            11.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
@@ -629,6 +817,7 @@ impl IslandRenderer {
         Ok(Self {
             fmt_compact_title,
             fmt_compact_lyric,
+            fmt_compact_lyric_leading,
             fmt_idle_time,
             fmt_idle_sub,
             fmt_exp_title,
@@ -668,6 +857,8 @@ impl IslandRenderer {
             cached_title_width: 0.0,
             cached_lyric_text: String::new(),
             cached_lyric_width: 0.0,
+            wave_out_cache: CachedWaveLayout::default(),
+            wave_in_cache: CachedWaveLayout::default(),
             layout: IslandLayout::default(),
         })
     }
@@ -1375,6 +1566,21 @@ impl IslandRenderer {
             }
         }
 
+        // Pre-sync cached per-character DirectWrite cluster metrics for SlideWave (zero per-frame alloc)
+        if lyrics.transitioning
+            && lyrics.transition_mode == LyricTransition::SlideWave
+            && compact_lyric_alpha > 0.01
+        {
+            if let LyricContent::Text(out_txt) = lyrics.outgoing {
+                self.wave_out_cache
+                    .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
+            }
+            if let LyricContent::Text(in_txt) = lyrics.current {
+                self.wave_in_cache
+                    .sync(gpu, &self.fmt_compact_lyric_leading, in_txt);
+            }
+        }
+
         // Draw the same layout in both modes. Only the enabled mode sends the content through
         // the blur effect, so it keeps the shared header and stable title measurement.
         let paint_content = |renderer: &mut Self| {
@@ -1796,6 +2002,110 @@ impl IslandRenderer {
         }
     }
 
+    /// Renders a staggered per-character spring ribbon (SlideWave) for outgoing or incoming lyrics/dots.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lyric_wave_slot(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        slot: LyricContent<'_>,
+        cache: &CachedWaveLayout,
+        is_outgoing: bool,
+        elapsed: f32,
+        tone: f32,
+        base_alpha: f32,
+        center_x: f32,
+        center_y: f32,
+        countdown_remaining: f32,
+    ) {
+        if base_alpha <= 0.005 {
+            return;
+        }
+        match slot {
+            LyricContent::Empty => {}
+            LyricContent::Text(_) => {
+                let count = cache.clusters.len();
+                if count == 0 {
+                    return;
+                }
+                let start_x = center_x - cache.total_width * 0.5;
+                let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
+                for (i, cluster) in cache.clusters.iter().enumerate() {
+                    let (dy, char_alpha) = if is_outgoing {
+                        wave_char_outgoing(elapsed, i, count)
+                    } else {
+                        wave_char_incoming(elapsed, i, count)
+                    };
+                    let final_a = base_alpha * char_alpha;
+                    if final_a <= 0.006 {
+                        continue;
+                    }
+                    let slice = &cache.wide[cluster.utf16_start..cluster.utf16_end];
+                    // Skip whitespace-only clusters (no visible ink)
+                    if slice.iter().all(|&u| u == b' ' as u16 || u == 0x3000) {
+                        continue;
+                    }
+                    unsafe {
+                        self.solid_brush.SetColor(&rgba(tone, tone, tone, final_a));
+                    }
+                    draw_text_utf16(
+                        dc,
+                        slice,
+                        &self.fmt_compact_lyric_leading,
+                        D2D_RECT_F {
+                            left: start_x + cluster.x_offset,
+                            top: text_cy - 8.5 + dy,
+                            right: start_x + cluster.x_offset + cluster.width + 8.0,
+                            bottom: text_cy + 8.5 + dy,
+                        },
+                        &self.solid_brush,
+                    );
+                }
+            }
+            LyricContent::Countdown => {
+                let window = crate::lyrics::COUNTDOWN_WINDOW_SECS as f32;
+                let beat = (window / 3.0).max(0.1);
+                let spacing = 10.5_f32;
+                let base_r = 2.6_f32;
+                for i in 0..3 {
+                    let (dy, dot_wave_a) = if is_outgoing {
+                        wave_char_outgoing(elapsed, i, 3)
+                    } else {
+                        wave_char_incoming(elapsed, i, 3)
+                    };
+                    let dot_end = (i as f32) * beat;
+                    let dot_start = dot_end + beat;
+                    let (dot_alpha, scale) = if countdown_remaining >= dot_start {
+                        (0.92, 1.0)
+                    } else if countdown_remaining > dot_end {
+                        let local_p = clamp01((dot_start - countdown_remaining) / beat);
+                        let pulse = 1.0 + 0.16 * (1.0 - local_p).powi(2);
+                        let fade = lerp(0.96, 0.24, smoothstep(0.60, 1.0, local_p));
+                        (fade, pulse)
+                    } else {
+                        (0.22, 0.86)
+                    };
+                    let final_a = base_alpha * dot_wave_a * dot_alpha;
+                    if final_a <= 0.006 {
+                        continue;
+                    }
+                    let x = center_x + ((i as f32) - 1.0) * spacing;
+                    let r = base_r * scale;
+                    unsafe {
+                        self.solid_brush.SetColor(&rgba(tone, tone, tone, final_a));
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x, y: center_y + dy },
+                                radiusX: r,
+                                radiusY: r,
+                            },
+                            &self.solid_brush,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn composite_lyric_blurred(
         effect: Option<&ID2D1Effect>,
         dc: &ID2D1DeviceContext5,
@@ -1915,7 +2225,36 @@ impl IslandRenderer {
                     dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 }
 
-                if lyrics.transitioning {
+                if lyrics.transitioning && lyrics.transition_mode == LyricTransition::SlideWave {
+                    if !lyrics.outgoing.is_empty() {
+                        self.draw_lyric_wave_slot(
+                            dc,
+                            lyrics.outgoing,
+                            &self.wave_out_cache,
+                            true,
+                            lyrics.elapsed_secs,
+                            tone,
+                            0.97 * compact_lyric_alpha,
+                            lane_center_x,
+                            lane_center_y,
+                            lyrics.countdown_remaining,
+                        );
+                    }
+                    if !lyrics.current.is_empty() {
+                        self.draw_lyric_wave_slot(
+                            dc,
+                            lyrics.current,
+                            &self.wave_in_cache,
+                            false,
+                            lyrics.elapsed_secs,
+                            tone,
+                            0.97 * compact_lyric_alpha,
+                            lane_center_x,
+                            lane_center_y,
+                            lyrics.countdown_remaining,
+                        );
+                    }
+                } else if lyrics.transitioning {
                     if !lyrics.outgoing.is_empty() && kin_out.alpha > 0.008 {
                         let drew_blur = blurred_lyric_out.is_some_and(|(bmp, s)| {
                             Self::composite_lyric_blurred(
@@ -2663,6 +3002,26 @@ fn current_local_time_strings(use_24h: bool) -> (String, String) {
     };
     let date = format!("{}月{}日 {}", st.wMonth, st.wDay, week);
     (compact, date)
+}
+
+fn draw_text_utf16(
+    dc: &ID2D1DeviceContext5,
+    wide: &[u16],
+    fmt: &IDWriteTextFormat,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        let rt: &ID2D1RenderTarget = dc;
+        rt.DrawText(
+            wide,
+            fmt,
+            &rect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
 }
 
 fn draw_text(
