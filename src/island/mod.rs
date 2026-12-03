@@ -291,6 +291,14 @@ pub struct IslandWindow {
     pointer_inside_pill: bool,
     hover_enter_at: Option<Instant>,
     hover_leave_at: Option<Instant>,
+    /// Screen-space bounding rect of the compact pill at the instant of expansion.
+    /// When compact width > expanded width (e.g. long synced lyrics), keeps `Leave`-collapse
+    /// from firing while the cursor remains on the compact wing that triggered expansion.
+    expand_hover_bridge: Option<RECT>,
+    /// Screen-space cursor position recorded when collapsing, preventing a wider compact pill
+    /// growing back over a stationary cursor from re-triggering hover-expand.
+    collapse_cursor_anchor: Option<(i32, i32)>,
+    last_cursor_screen: Option<(i32, i32)>,
     outside_mouse_down: bool,
     last_idle_minute: u16,
     dragging_seek: bool,
@@ -455,6 +463,9 @@ impl IslandWindow {
                 pointer_inside_pill: false,
                 hover_enter_at: None,
                 hover_leave_at: None,
+                expand_hover_bridge: None,
+                collapse_cursor_anchor: None,
+                last_cursor_screen: None,
                 outside_mouse_down: false,
                 last_idle_minute: current_minute_stamp(),
                 dragging_seek: false,
@@ -496,6 +507,7 @@ impl IslandWindow {
         self.active_toast = Some(notif);
         self.toast_expires_at = Some(Instant::now() + Duration::from_secs(5));
         self.expanded = false;
+        self.expand_hover_bridge = None;
         self.dirty = true;
     }
 
@@ -512,11 +524,39 @@ impl IslandWindow {
         self.dirty = true;
     }
 
+    fn current_pill_screen_rect(&self) -> Option<RECT> {
+        let mut wr = RECT::default();
+        unsafe {
+            GetWindowRect(self.hwnd, &mut wr).ok()?;
+        }
+        let scale = self.dpi / 96.0;
+        let p = self.renderer.layout.pill;
+        if p.w <= 1.0 || p.h <= 1.0 {
+            return None;
+        }
+        Some(RECT {
+            left: wr.left + (p.x * scale).round() as i32,
+            top: wr.top + (p.y * scale).round() as i32,
+            right: wr.left + ((p.x + p.w) * scale).round() as i32,
+            bottom: wr.top + ((p.y + p.h) * scale).round() as i32,
+        })
+    }
+
     pub fn set_expanded(&mut self, exp: bool) {
         if self.expanded != exp {
             self.expanded = exp;
             self.hover_enter_at = None;
             self.hover_leave_at = None;
+            if exp {
+                self.expand_hover_bridge = self.current_pill_screen_rect();
+                self.collapse_cursor_anchor = None;
+            } else {
+                self.expand_hover_bridge = None;
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                    self.collapse_cursor_anchor = Some((pt.x, pt.y));
+                }
+            }
             self.dirty = true;
             logger::info("ISLAND", if exp { "Expanded" } else { "Collapsed" });
         }
@@ -575,6 +615,9 @@ impl IslandWindow {
                 self.set_expanded(false);
                 self.hover_enter_at = None;
                 self.hover_leave_at = None;
+                self.expand_hover_bridge = None;
+                self.collapse_cursor_anchor = None;
+                self.last_cursor_screen = None;
                 self.renderer.release_hidden_surfaces();
             }
             unsafe {
@@ -803,6 +846,15 @@ impl IslandWindow {
                 return;
             }
         }
+        let prev_cursor = self.last_cursor_screen;
+        self.last_cursor_screen = Some((pt.x, pt.y));
+
+        if let Some(anchor) = self.collapse_cursor_anchor {
+            if cursor_moved_beyond(anchor, (pt.x, pt.y), 4) {
+                self.collapse_cursor_anchor = None;
+            }
+        }
+
         let scale = self.dpi / 96.0;
         let lx = (pt.x - wr.left) as f32 / scale;
         let ly = (pt.y - wr.top) as f32 / scale;
@@ -815,13 +867,47 @@ impl IslandWindow {
             if self.pointer_inside_pill { 3.0 } else { 0.0 },
         );
 
+        // Once the pointer enters the expanded pill's final horizontal span, retire the
+        // pre-expand compact-wing bridge so later leaves collapse normally.
+        if self.expanded && inside && self.morph_spring.target > 0.5 {
+            let pill_center_x = layout.pill.x + layout.pill.w * 0.5;
+            let expanded_half_w = self.width_spring.target * 0.5;
+            if (lx - pill_center_x).abs() <= (expanded_half_w - 2.0).max(0.0) {
+                self.expand_hover_bridge = None;
+            }
+        }
+
+        let in_expand_bridge = if self.expanded && cfg.collapse_trigger == CollapseTrigger::Leave {
+            if let Some(bridge) = self.expand_hover_bridge {
+                let pad = (3.0 * scale).round() as i32;
+                let hit = point_in_screen_rect(pt.x, pt.y, bridge, pad);
+                if !hit {
+                    self.expand_hover_bridge = None;
+                }
+                hit
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         if inside || self.dragging_seek {
             self.outside_mouse_down = false;
             if !self.pointer_inside_pill {
                 self.pointer_inside_pill = true;
                 self.hover_leave_at = None;
                 if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
-                    self.hover_enter_at = Some(Instant::now());
+                    let pill_growing_into_cursor = (self.width_spring.value
+                        < self.width_spring.target - 0.5
+                        || self.width_spring.velocity > 2.0)
+                        && prev_cursor
+                            .is_some_and(|prev| !cursor_moved_beyond(prev, (pt.x, pt.y), 3));
+                    let suppressed =
+                        self.collapse_cursor_anchor.is_some() || pill_growing_into_cursor;
+                    if !suppressed {
+                        self.hover_enter_at = Some(Instant::now());
+                    }
                 }
             }
             if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
@@ -842,13 +928,20 @@ impl IslandWindow {
                 self.hover_target = HitTarget::None;
                 self.pressed_target = HitTarget::None;
                 self.hover_enter_at = None;
-                self.hover_leave_at = Some(Instant::now());
+                self.hover_leave_at = if in_expand_bridge {
+                    None
+                } else {
+                    Some(Instant::now())
+                };
                 self.dirty = true;
             }
             if self.expanded {
                 match cfg.collapse_trigger {
                     CollapseTrigger::Leave => {
-                        if let Some(t_leave) = self.hover_leave_at {
+                        if in_expand_bridge {
+                            self.hover_leave_at = None;
+                        } else {
+                            let t_leave = *self.hover_leave_at.get_or_insert_with(Instant::now);
                             if t_leave.elapsed().as_millis() >= cfg.collapse_delay_ms as u128 {
                                 self.set_expanded(false);
                             }
@@ -1702,4 +1795,31 @@ mod pager_tests {
         assert_eq!(pager.slide_spring.value, 0.0);
         assert_eq!(pager.blur_pulse, 0.0);
     }
+
+    #[test]
+    fn hover_bridge_and_cursor_movement_helpers_prevent_wing_oscillation() {
+        let compact_wing = RECT {
+            left: 740,
+            top: 8,
+            right: 1180,
+            bottom: 36,
+        };
+        // Stationary cursor on right wing stays inside bridge (with 3px pad)
+        assert!(point_in_screen_rect(1170, 20, compact_wing, 3));
+        // Moving down below the compact wing exits the bridge cleanly
+        assert!(!point_in_screen_rect(1170, 50, compact_wing, 3));
+        // Micro-jitter <= 3px does not clear collapse anchor, deliberate move >= 4px does
+        assert!(!cursor_moved_beyond((1170, 20), (1172, 21), 4));
+        assert!(cursor_moved_beyond((1170, 20), (1174, 20), 4));
+    }
+}
+
+#[inline]
+fn point_in_screen_rect(x: i32, y: i32, r: RECT, pad: i32) -> bool {
+    x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
+}
+
+#[inline]
+fn cursor_moved_beyond(a: (i32, i32), b: (i32, i32), threshold_px: i32) -> bool {
+    (b.0 - a.0).abs() >= threshold_px || (b.1 - a.1).abs() >= threshold_px
 }
