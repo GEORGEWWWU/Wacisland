@@ -577,8 +577,10 @@ impl CoverState {
         let Some((prior, prior_app, prior_album)) = &self.previous else {
             return true;
         };
-        *prior != fingerprint || app_id != prior_app || (!album.is_empty() && album == prior_album
-            && self.track_changed_at.elapsed() >= Duration::from_millis(1500))
+        *prior != fingerprint
+            || app_id != prior_app
+            || (album == prior_album
+                && self.track_changed_at.elapsed() >= Duration::from_millis(1200))
     }
 
     fn fetch(&mut self, thumb_ref: Option<windows::Storage::Streams::IRandomAccessStreamReference>,
@@ -767,6 +769,14 @@ mod cover_tests {
         assert!(!cover.accepts_thumbnail(7, "player", ""));
         assert!(cover.accepts_thumbnail(7, "another player", "album A"));
         assert!(!cover.accepts_thumbnail(7, "player", "album B"));
+
+        // Players that omit SMTC AlbumTitle (e.g. NetEase playing a full album) still accept
+        // the shared album artwork once the brief stale-thumbnail grace window elapses.
+        cover.previous = Some((9, "cloudmusic.exe".into(), String::new()));
+        cover.begin_track();
+        assert!(!cover.accepts_thumbnail(9, "cloudmusic.exe", ""));
+        cover.track_changed_at -= Duration::from_millis(1300);
+        assert!(cover.accepts_thumbnail(9, "cloudmusic.exe", ""));
     }
 }
 
