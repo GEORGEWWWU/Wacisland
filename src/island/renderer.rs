@@ -1,15 +1,16 @@
 use std::time::Instant;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_BORDER_MODE_SOFT, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D_POINT_2F,
-    D2D_RECT_F,
+    D2D1_BORDER_MODE_HARD, D2D1_BORDER_MODE_SOFT, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1RadialGradientBrush,
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -180,6 +181,31 @@ enum WaveBlurPass {
     CrispOnly,
     /// Draw soft blurred portion `blur_weight` into offscreen blur bitmap (used by `SlideWaveBlur`).
     BlurOnly,
+}
+
+/// Fast O(1) check whether any character/dot in a wave pass currently has non-zero blur weight,
+/// avoiding wasted offscreen render-target switches & GPU blur dispatches on fully crisp/invisible frames.
+fn wave_has_any_blur(elapsed: f32, count: usize, is_outgoing: bool) -> bool {
+    if count == 0 {
+        return false;
+    }
+    if is_outgoing {
+        let spread = if count > 1 {
+            wave_stagger_secs(count, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS)
+                * (count - 1) as f32
+        } else {
+            0.0
+        };
+        elapsed > 0.015 && elapsed < spread + 0.205
+    } else {
+        let spread = if count > 1 {
+            wave_stagger_secs(count, WAVE_IN_MAX_SPREAD_SECS, WAVE_IN_PER_CHAR_SECS)
+                * (count - 1) as f32
+        } else {
+            0.0
+        };
+        elapsed > WAVE_INCOMING_LEAD_SECS && elapsed < WAVE_INCOMING_LEAD_SECS + spread + 0.245
+    }
 }
 
 /// Returns `(dy, alpha, blur_weight)` for outgoing character `idx` in `SlideWave` / `SlideWaveBlur`.
@@ -1515,13 +1541,23 @@ impl IslandRenderer {
 
         let wave_blur_active =
             lyrics.transition_mode == LyricTransition::SlideWaveBlur && lyric_allow_blur;
+        let wave_out_count = match lyrics.outgoing {
+            LyricContent::Text(_) => self.wave_out_cache.clusters.len(),
+            LyricContent::Countdown => 3,
+            LyricContent::Empty => 0,
+        };
+        let wave_in_count = match lyrics.current {
+            LyricContent::Text(_) => self.wave_in_cache.clusters.len(),
+            LyricContent::Countdown => 3,
+            LyricContent::Empty => 0,
+        };
         let pre_blur_out = sigma == 0.0
             && has_compact_lyric
             && compact_lyric_alpha > 0.01
             && lyrics.transitioning
             && !lyrics.outgoing.is_empty()
             && if wave_blur_active {
-                true
+                wave_has_any_blur(lyrics.elapsed_secs, wave_out_count, true)
             } else {
                 kin_out.alpha > 0.01 && kin_out.blur_sigma > 0.06
             };
@@ -1531,13 +1567,13 @@ impl IslandRenderer {
             && lyrics.transitioning
             && !lyrics.current.is_empty()
             && if wave_blur_active {
-                true
+                wave_has_any_blur(lyrics.elapsed_secs, wave_in_count, false)
             } else {
                 kin_in.alpha > 0.01 && kin_in.blur_sigma > 0.06
             };
 
-        let mut prepared_lyric_out: Option<(ID2D1Bitmap1, f32)> = None;
-        let mut prepared_lyric_in: Option<(ID2D1Bitmap1, f32)> = None;
+        let mut prepared_lyric_out: Option<(ID2D1Bitmap1, f32, f32)> = None;
+        let mut prepared_lyric_in: Option<(ID2D1Bitmap1, f32, f32)> = None;
 
         if (pre_blur_out || pre_blur_in) && header.is_some() {
             let hdr = header.as_ref().unwrap();
@@ -1594,7 +1630,7 @@ impl IslandRenderer {
                                 LYRIC_BLUR_LANE_H * 0.5,
                                 lyrics.countdown_remaining,
                             ) {
-                                prepared_lyric_out = Some((bmp, WAVE_BLUR_SIGMA));
+                                prepared_lyric_out = Some((bmp, WAVE_BLUR_SIGMA, lyric_bmp_w_dip));
                             }
                         } else if self.render_lyric_slot_to_offscreen(
                             dc,
@@ -1606,7 +1642,7 @@ impl IslandRenderer {
                             LYRIC_BLUR_LANE_H * 0.5 + kin_out.dy,
                             lyrics.countdown_remaining,
                         ) {
-                            prepared_lyric_out = Some((bmp, kin_out.blur_sigma));
+                            prepared_lyric_out = Some((bmp, kin_out.blur_sigma, lyric_bmp_w_dip));
                         }
                     }
                 }
@@ -1626,7 +1662,7 @@ impl IslandRenderer {
                                 LYRIC_BLUR_LANE_H * 0.5,
                                 lyrics.countdown_remaining,
                             ) {
-                                prepared_lyric_in = Some((bmp, WAVE_BLUR_SIGMA));
+                                prepared_lyric_in = Some((bmp, WAVE_BLUR_SIGMA, lyric_bmp_w_dip));
                             }
                         } else if self.render_lyric_slot_to_offscreen(
                             dc,
@@ -1638,7 +1674,7 @@ impl IslandRenderer {
                             LYRIC_BLUR_LANE_H * 0.5 + kin_in.dy,
                             lyrics.countdown_remaining,
                         ) {
-                            prepared_lyric_in = Some((bmp, kin_in.blur_sigma));
+                            prepared_lyric_in = Some((bmp, kin_in.blur_sigma, lyric_bmp_w_dip));
                         }
                     }
                 }
@@ -2230,6 +2266,7 @@ impl IslandRenderer {
         dc: &ID2D1DeviceContext5,
         source: &ID2D1Bitmap1,
         sigma: f32,
+        src_w_dip: f32,
         dest_x: f32,
         dest_y: f32,
     ) -> bool {
@@ -2244,21 +2281,29 @@ impl IslandRenderer {
             let _ = set_effect_u32(
                 effect,
                 D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32,
+                D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32,
             );
             let _ = set_effect_u32(
                 effect,
                 D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
-                D2D1_BORDER_MODE_SOFT.0 as u32,
+                D2D1_BORDER_MODE_HARD.0 as u32,
             );
             let Ok(output) = effect.GetOutput() else {
                 return false;
+            };
+            // Restrict Gaussian blur shader dispatch strictly to the active lyric width
+            // instead of blurring the entire power-of-two backing bitmap.
+            let src_rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: src_w_dip,
+                bottom: LYRIC_BLUR_LANE_H,
             };
             let target_pt = D2D_POINT_2F { x: dest_x, y: dest_y };
             dc.DrawImage(
                 &output,
                 Some(&target_pt),
-                None,
+                Some(&src_rect),
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );
@@ -2280,8 +2325,8 @@ impl IslandRenderer {
         lyrics: LyricRenderState<'_>,
         kin_out: LyricLayerKinematics,
         kin_in: LyricLayerKinematics,
-        blurred_lyric_out: Option<&(ID2D1Bitmap1, f32)>,
-        blurred_lyric_in: Option<&(ID2D1Bitmap1, f32)>,
+        blurred_lyric_out: Option<&(ID2D1Bitmap1, f32, f32)>,
+        blurred_lyric_in: Option<&(ID2D1Bitmap1, f32, f32)>,
     ) {
         let is_dark = cfg.is_dark_effective();
         let t = header.progress;
@@ -2352,12 +2397,13 @@ impl IslandRenderer {
                 {
                     if !lyrics.outgoing.is_empty() {
                         let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
-                            && blurred_lyric_out.is_some_and(|(bmp, s)| {
+                            && blurred_lyric_out.is_some_and(|(bmp, s, src_w)| {
                                 Self::composite_lyric_blurred(
                                     self.lyric_blur_effect_out.as_ref(),
                                     dc,
                                     bmp,
                                     *s,
+                                    *src_w,
                                     lane_left - LYRIC_BLUR_PAD_X,
                                     pill.y,
                                 )
@@ -2383,12 +2429,13 @@ impl IslandRenderer {
                     }
                     if !lyrics.current.is_empty() {
                         let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
-                            && blurred_lyric_in.is_some_and(|(bmp, s)| {
+                            && blurred_lyric_in.is_some_and(|(bmp, s, src_w)| {
                                 Self::composite_lyric_blurred(
                                     self.lyric_blur_effect_in.as_ref(),
                                     dc,
                                     bmp,
                                     *s,
+                                    *src_w,
                                     lane_left - LYRIC_BLUR_PAD_X,
                                     pill.y,
                                 )
@@ -2414,12 +2461,13 @@ impl IslandRenderer {
                     }
                 } else if lyrics.transitioning {
                     if !lyrics.outgoing.is_empty() && kin_out.alpha > 0.008 {
-                        let drew_blur = blurred_lyric_out.is_some_and(|(bmp, s)| {
+                        let drew_blur = blurred_lyric_out.is_some_and(|(bmp, s, src_w)| {
                             Self::composite_lyric_blurred(
                                 self.lyric_blur_effect_out.as_ref(),
                                 dc,
                                 bmp,
                                 *s,
+                                *src_w,
                                 lane_left - LYRIC_BLUR_PAD_X,
                                 pill.y,
                             )
@@ -2437,12 +2485,13 @@ impl IslandRenderer {
                         }
                     }
                     if !lyrics.current.is_empty() && kin_in.alpha > 0.008 {
-                        let drew_blur = blurred_lyric_in.is_some_and(|(bmp, s)| {
+                        let drew_blur = blurred_lyric_in.is_some_and(|(bmp, s, src_w)| {
                             Self::composite_lyric_blurred(
                                 self.lyric_blur_effect_in.as_ref(),
                                 dc,
                                 bmp,
                                 *s,
+                                *src_w,
                                 lane_left - LYRIC_BLUR_PAD_X,
                                 pill.y,
                             )
