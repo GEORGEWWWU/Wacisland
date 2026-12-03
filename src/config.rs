@@ -48,6 +48,7 @@ pub enum CollapseTrigger {
 pub enum IdleContent {
     Time,
     Blank,
+    Xiaoyu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,5 +351,15 @@ mod tests {
         cfg.lyrics_offset_secs = f32::NAN;
         cfg.sanitize();
         assert_eq!(cfg.lyrics_offset_secs, 0.0);
+    }
+
+    #[test]
+    fn idle_content_xiaoyu_roundtrips_json() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.idle_content, IdleContent::Time);
+        cfg.idle_content = IdleContent::Xiaoyu;
+        let json = serde_json::to_string(&cfg).expect("serialize xiaoyu config");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize xiaoyu config");
+        assert_eq!(parsed.idle_content, IdleContent::Xiaoyu);
     }
 }

@@ -246,6 +246,44 @@ pub fn draw_setting_row_header(
     );
 }
 
+/// Crisp pill-shaped feature highlight tag rendered beside a setting row title (e.g., "小雨助手").
+pub fn draw_feature_tag(
+    dc: &ID2D1DeviceContext5,
+    rect: Rect,
+    label: &str,
+    theme: &Theme,
+    fmt: &IDWriteTextFormat,
+) {
+    let (bg, border, fg) = if theme.dark {
+        (
+            rgba(0.56, 0.78, 1.0, 0.16),
+            rgba(0.62, 0.82, 1.0, 0.36),
+            rgba(0.84, 0.93, 1.0, 0.98),
+        )
+    } else {
+        (
+            rgba(0.16, 0.48, 0.86, 0.11),
+            rgba(0.16, 0.48, 0.86, 0.28),
+            rgba(0.10, 0.36, 0.72, 0.96),
+        )
+    };
+    let radius = (rect.h * 0.5).min(8.5);
+    fill_rr(dc, rect, radius, bg);
+    stroke_rr(dc, rect, radius, 1.0, border);
+    draw_text_s(
+        dc,
+        label,
+        fmt,
+        Rect {
+            x: rect.x,
+            y: rect.y - 0.4,
+            w: rect.w,
+            h: rect.h,
+        },
+        fg,
+    );
+}
+
 /// Minimalist flat dropdown selector button (5dp radius).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dropdown(

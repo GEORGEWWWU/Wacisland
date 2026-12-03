@@ -49,9 +49,9 @@ use crate::logger;
 use crate::physics::clamp01;
 use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
-    draw_dropdown_popup, draw_material_card, draw_reset_icon_btn, draw_rounded_bitmap,
-    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle, fill_rr,
-    stroke_rr, Theme,
+    draw_dropdown_popup, draw_feature_tag, draw_material_card, draw_reset_icon_btn,
+    draw_rounded_bitmap, draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s,
+    draw_toggle, fill_rr, stroke_rr, Theme,
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
 
@@ -92,7 +92,7 @@ impl DropdownKind {
             Self::ManualScale => &["100%", "125%", "150%", "175%", "200%", "225%", "250%"],
             Self::ExpandTrigger => &["悬停展开", "点击展开"],
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
-            Self::IdleContent => &["日期与时间", "纯空白胶囊"],
+            Self::IdleContent => &["日期与时间", "纯空白胶囊", "小雨助手"],
             Self::TimeFormat => &["24 小时制", "12 小时制"],
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
@@ -132,9 +132,11 @@ impl DropdownKind {
             Self::CollapseTrigger => {
                 if cfg.collapse_trigger == CollapseTrigger::Leave { 0 } else { 1 }
             }
-            Self::IdleContent => {
-                if cfg.idle_content == IdleContent::Time { 0 } else { 1 }
-            }
+            Self::IdleContent => match cfg.idle_content {
+                IdleContent::Time => 0,
+                IdleContent::Blank => 1,
+                IdleContent::Xiaoyu => 2,
+            },
             Self::TimeFormat => {
                 if cfg.use_24h_time { 0 } else { 1 }
             }
@@ -211,7 +213,11 @@ impl DropdownKind {
                 }
             }
             Self::IdleContent => {
-                let v = if idx == 0 { IdleContent::Time } else { IdleContent::Blank };
+                let v = match idx {
+                    0 => IdleContent::Time,
+                    1 => IdleContent::Blank,
+                    _ => IdleContent::Xiaoyu,
+                };
                 if cfg.idle_content != v {
                     cfg.idle_content = v;
                     return true;
@@ -526,6 +532,7 @@ pub struct SettingsWindow {
     fmt_row_sub: IDWriteTextFormat,
     fmt_nav: IDWriteTextFormat,
     fmt_badge: IDWriteTextFormat,
+    fmt_tag: IDWriteTextFormat,
     fmt_stat_val: IDWriteTextFormat,
     fmt_btn: IDWriteTextFormat,
 
@@ -678,6 +685,14 @@ impl SettingsWindow {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
+            let fmt_tag = gpu.create_text_format(
+                font,
+                10.2,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?;
             let fmt_stat_val = gpu.create_text_format(
                 display_font,
                 18.0,
@@ -716,6 +731,7 @@ impl SettingsWindow {
                 fmt_row_sub,
                 fmt_nav,
                 fmt_badge,
+                fmt_tag,
                 fmt_stat_val,
                 fmt_btn,
                 active_tab: SettingsTab::Appearance,
@@ -2415,8 +2431,21 @@ impl SettingsWindow {
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r4, IconKind::Clock,
                 "待机显示内容",
-                "选择无媒体时显示日期时间或纯空白胶囊",
+                "选择无媒体时显示日期时间、纯空白胶囊或小雨助手",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, right_reserve,
+            );
+            let title_y = r4.y + (r4.h - 34.0).max(8.0) * 0.5;
+            draw_feature_tag(
+                &self.dc,
+                Rect {
+                    x: r4.x + 38.0 + 82.0,
+                    y: title_y + 0.5,
+                    w: 54.0,
+                    h: 17.0,
+                },
+                "小雨助手",
+                theme,
+                &self.fmt_tag,
             );
             let dd_idle = Rect { x: r4.x + r4.w - 164.0, y: r4.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
             if show_time_fmt {

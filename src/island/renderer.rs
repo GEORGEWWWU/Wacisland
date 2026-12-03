@@ -30,6 +30,7 @@ use crate::gfx::{rgba, GpuContext};
 use crate::physics::{clamp01, lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
 use crate::toast::ToastNotification;
+use crate::xiaoyu::{XiaoyuFrame, XiaoyuRenderer};
 
 pub const MIN_CANVAS_W_DIP: f32 = 680.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
@@ -734,6 +735,9 @@ pub struct IslandRenderer {
     cached_title_width: f32,
     cached_lyric_text: String,
     cached_lyric_width: f32,
+    cached_xiaoyu_greeting: &'static str,
+    cached_xiaoyu_greeting_width: f32,
+    xiaoyu_renderer: XiaoyuRenderer,
     wave_out_cache: CachedWaveLayout,
     wave_in_cache: CachedWaveLayout,
 
@@ -906,6 +910,9 @@ impl IslandRenderer {
             cached_title_width: 0.0,
             cached_lyric_text: String::new(),
             cached_lyric_width: 0.0,
+            cached_xiaoyu_greeting: "",
+            cached_xiaoyu_greeting_width: 0.0,
+            xiaoyu_renderer: XiaoyuRenderer::new(),
             wave_out_cache: CachedWaveLayout::default(),
             wave_in_cache: CachedWaveLayout::default(),
             layout: IslandLayout::default(),
@@ -1228,6 +1235,38 @@ impl IslandRenderer {
         w
     }
 
+    /// Measures and caches the horizontal width (in DIPs) of a Xiaoyu greeting phrase.
+    pub fn measure_xiaoyu_greeting_width(&mut self, gpu: &GpuContext, text: &'static str) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        if self.cached_xiaoyu_greeting == text {
+            return self.cached_xiaoyu_greeting_width;
+        }
+        let w = unsafe {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            if let Ok(layout) = gpu.dwrite_factory.CreateTextLayout(
+                &wide,
+                &self.fmt_compact_lyric_leading,
+                500.0,
+                28.0,
+            ) {
+                let mut metrics =
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    metrics.widthIncludingTrailingWhitespace.ceil()
+                } else {
+                    (text.chars().count() as f32) * 11.5
+                }
+            } else {
+                (text.chars().count() as f32) * 11.5
+            }
+        };
+        self.cached_xiaoyu_greeting = text;
+        self.cached_xiaoyu_greeting_width = w;
+        w
+    }
+
     pub fn cached_album_art(&self, media: &MediaSnapshot) -> Option<&ID2D1Bitmap1> {
         let art_key = media
             .art
@@ -1337,6 +1376,7 @@ impl IslandRenderer {
 
     pub fn release_hidden_surfaces(&mut self) {
         self.release_transient_blur_surfaces();
+        self.xiaoyu_renderer.clear();
         self.album_art = None;
         self.album_art_key = None;
     }
@@ -1366,6 +1406,8 @@ impl IslandRenderer {
         page_opacity: f32,
         page_blur_pulse: f32,
         lyrics: LyricRenderState<'_>,
+        xiaoyu_compact: Option<&XiaoyuFrame<'_>>,
+        xiaoyu_expanded: Option<&XiaoyuFrame<'_>>,
     ) {
         self.sync_toast_bitmaps(dc, toast);
         self.cover_glow_transition = cover_transition;
@@ -1706,8 +1748,12 @@ impl IslandRenderer {
                 );
             } else {
                 let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
-                if compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
-                    renderer.draw_idle_clock(dc, cfg, pill, compact_alpha);
+                if compact_alpha > 0.01 {
+                    if let Some(xy) = xiaoyu_compact {
+                        renderer.draw_xiaoyu_compact(dc, cfg, pill, xy, compact_alpha);
+                    } else if cfg.idle_content == IdleContent::Time {
+                        renderer.draw_idle_clock(dc, cfg, pill, compact_alpha);
+                    }
                 }
             }
             if panel_opacity > 0.01 {
@@ -1720,6 +1766,7 @@ impl IslandRenderer {
                     hover_target,
                     pressed_target,
                     seek_preview,
+                    xiaoyu_expanded,
                 );
                 if media.has_session {
                     renderer.draw_session_pager_bars(
@@ -1739,6 +1786,7 @@ impl IslandRenderer {
             if sigma > 0.0
                 && (media.has_session
                     || cfg.idle_content == IdleContent::Time
+                    || xiaoyu_compact.is_some()
                     || panel_opacity > 0.01)
             {
                 if self.blur_effect.is_none() {
@@ -1986,6 +2034,43 @@ impl IslandRenderer {
             },
             &self.solid_brush,
         );
+    }
+
+    fn draw_xiaoyu_compact(
+        &mut self,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        pill: Rect,
+        frame: &XiaoyuFrame<'_>,
+        alpha: f32,
+    ) {
+        let is_dark = cfg.is_dark_effective();
+        self.xiaoyu_renderer
+            .draw(dc, &self.solid_brush, frame, is_dark, alpha);
+
+        if let Some(greeting) = frame.greeting {
+            let text_alpha = (frame.greeting_alpha * alpha).clamp(0.0, 1.0);
+            if text_alpha > 0.01 {
+                let tone = if is_dark { 0.96 } else { 0.09 };
+                unsafe {
+                    self.solid_brush
+                        .SetColor(&rgba(tone, tone, tone, 0.95 * text_alpha));
+                }
+                let text_rect = D2D_RECT_F {
+                    left: pill.x + 41.0 + frame.greeting_slide_x,
+                    top: pill.y + LYRIC_TEXT_OPTICAL_Y_OFFSET,
+                    right: (pill.x + pill.w - 10.0).max(pill.x + 42.0),
+                    bottom: pill.y + pill.h + LYRIC_TEXT_OPTICAL_Y_OFFSET,
+                };
+                draw_text_no_snap(
+                    dc,
+                    greeting,
+                    &self.fmt_compact_lyric_leading,
+                    text_rect,
+                    &self.solid_brush,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2746,6 +2831,7 @@ impl IslandRenderer {
         hover: HitTarget,
         pressed: HitTarget,
         seek_preview: Option<f32>,
+        xiaoyu_expanded: Option<&XiaoyuFrame<'_>>,
     ) {
         let is_dark = cfg.is_dark_effective();
         let fg_primary = if is_dark {
@@ -2763,31 +2849,71 @@ impl IslandRenderer {
         if !media.has_session {
             // --- Expanded Idle Quick Card (compact 264x66 with icon-only settings button) ---
             let (time_str, date_str) = current_local_time_strings(cfg.use_24h_time);
+            if let Some(xy) = xiaoyu_expanded {
+                self.xiaoyu_renderer
+                    .draw(dc, &self.solid_brush, xy, is_dark, alpha);
+                let headline = xy
+                    .greeting
+                    .map(std::borrow::Cow::Borrowed)
+                    .unwrap_or_else(|| {
+                        std::borrow::Cow::Owned(format!(
+                            "小雨助手 · {}",
+                            xy.expression.mood_label_zh()
+                        ))
+                    });
+                unsafe {
+                    self.solid_brush.SetColor(&fg_primary);
+                    let r1 = D2D_RECT_F {
+                        left: pill.x + 68.0,
+                        top: pill.y + 13.0,
+                        right: pill.x + pill.w - 48.0,
+                        bottom: pill.y + 34.0,
+                    };
+                    draw_text(dc, &headline, &self.fmt_exp_title, r1, &self.solid_brush);
+
+                    self.solid_brush.SetColor(&fg_secondary);
+                    let r2 = D2D_RECT_F {
+                        left: pill.x + 68.0,
+                        top: pill.y + 35.0,
+                        right: pill.x + pill.w - 48.0,
+                        bottom: pill.y + 53.0,
+                    };
+                    draw_text(
+                        dc,
+                        &format!("{} · {}", time_str, date_str),
+                        &self.fmt_idle_sub,
+                        r2,
+                        &self.solid_brush,
+                    );
+                }
+            } else {
+                unsafe {
+                    self.solid_brush.SetColor(&fg_primary);
+                    let r1 = D2D_RECT_F {
+                        left: pill.x + 18.0,
+                        top: pill.y + 13.0,
+                        right: pill.x + pill.w - 48.0,
+                        bottom: pill.y + 34.0,
+                    };
+                    draw_text(dc, &time_str, &self.fmt_exp_title, r1, &self.solid_brush);
+
+                    self.solid_brush.SetColor(&fg_secondary);
+                    let r2 = D2D_RECT_F {
+                        left: pill.x + 18.0,
+                        top: pill.y + 35.0,
+                        right: pill.x + pill.w - 48.0,
+                        bottom: pill.y + 53.0,
+                    };
+                    draw_text(
+                        dc,
+                        &format!("{} · 等待媒体播放", date_str),
+                        &self.fmt_idle_sub,
+                        r2,
+                        &self.solid_brush,
+                    );
+                }
+            }
             unsafe {
-                self.solid_brush.SetColor(&fg_primary);
-                let r1 = D2D_RECT_F {
-                    left: pill.x + 18.0,
-                    top: pill.y + 13.0,
-                    right: pill.x + pill.w - 48.0,
-                    bottom: pill.y + 34.0,
-                };
-                draw_text(dc, &time_str, &self.fmt_exp_title, r1, &self.solid_brush);
-
-                self.solid_brush.SetColor(&fg_secondary);
-                let r2 = D2D_RECT_F {
-                    left: pill.x + 18.0,
-                    top: pill.y + 35.0,
-                    right: pill.x + pill.w - 48.0,
-                    bottom: pill.y + 53.0,
-                };
-                draw_text(
-                    dc,
-                    &format!("{} · 等待媒体播放", date_str),
-                    &self.fmt_idle_sub,
-                    r2,
-                    &self.solid_brush,
-                );
-
                 // Icon-only circular settings button on right
                 let sb = self.layout.btn_settings;
                 let bg_a = match (

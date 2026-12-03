@@ -43,6 +43,10 @@ use crate::island::renderer::{
 use crate::logger;
 use crate::lyrics::{LyricDisplayCue, LyricTimeline, LyricTrack};
 use crate::physics::{clamp01, Spring};
+use crate::xiaoyu::{
+    XiaoyuController, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W, XIAOYU_COMPACT_UNIT_DIP,
+    XIAOYU_EXPANDED_UNIT_DIP,
+};
 use crate::smtc::{MediaCommand, MediaSnapshot};
 use crate::toast::ToastNotification;
 use region::PillRegion;
@@ -332,6 +336,7 @@ pub struct IslandWindow {
     lyric_transitioning: bool,
     lyric_countdown_remaining: f32,
     canvas_shrink_eligible_at: Option<Instant>,
+    xiaoyu: XiaoyuController,
 }
 
 impl IslandWindow {
@@ -432,6 +437,14 @@ impl IslandWindow {
             let k = cfg.spring_stiffness;
             let bounce = cfg.spring_bounce as f32 / 100.0;
             let now = Instant::now();
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x5EED_CAFE_u64);
+            let mut xiaoyu = XiaoyuController::new(seed);
+            if cfg.idle_content == IdleContent::Xiaoyu {
+                xiaoyu.start_enter(XIAOYU_COMPACT_REST_W);
+            }
 
             Ok(Self {
                 hwnd,
@@ -496,6 +509,7 @@ impl IslandWindow {
                 lyric_transitioning: false,
                 lyric_countdown_remaining: 0.0,
                 canvas_shrink_eligible_at: None,
+                xiaoyu,
             })
         }
     }
@@ -733,6 +747,7 @@ impl IslandWindow {
             || self.track_blur_pulse > 0.0
             || self.lyric_transitioning
             || (!self.expanded && matches!(self.lyric_current, LyricSlotOwned::Countdown))
+            || self.xiaoyu.wants_high_refresh()
     }
 
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
@@ -1340,6 +1355,31 @@ impl IslandWindow {
         if media.has_session && !media.title.trim().is_empty() {
             let _ = self.renderer.measure_compact_title_width(gpu, &media.title);
         }
+        // Manage Xiaoyu Assistant lifecycle (enter on idle Xiaoyu, playful exit when switching to Time/Blank)
+        if media.has_session || self.active_toast.is_some() {
+            if self.xiaoyu.is_visible() {
+                self.xiaoyu.hide_immediately();
+                self.dirty = true;
+            }
+        } else if cfg.idle_content == IdleContent::Xiaoyu {
+            if !self.xiaoyu.is_visible() || self.xiaoyu.is_exiting() {
+                self.xiaoyu
+                    .start_enter(self.width_spring.value.max(XIAOYU_COMPACT_REST_W));
+                self.dirty = true;
+            }
+        } else if self.xiaoyu.is_visible() && !self.xiaoyu.is_exiting() {
+            self.xiaoyu.start_exit();
+            self.dirty = true;
+        }
+
+        if self.xiaoyu.is_visible() {
+            let st = unsafe { GetLocalTime() };
+            let stage_w = self.width_spring.value.max(XIAOYU_COMPACT_REST_W);
+            self.xiaoyu
+                .tick(dt, stage_w, st.wHour, st.wMinute, self.expanded);
+            self.dirty = true;
+        }
+
         let (compact_width, compact_height, compact_radius) = if media.has_session {
             let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
             let lyric_right_edge = if cfg.show_visualizer {
@@ -1367,6 +1407,18 @@ impl IslandWindow {
                 _ => 72.0,
             };
             (width, 28.0, 14.0)
+        } else if self.xiaoyu.is_visible() {
+            let w = if !self.xiaoyu.is_exiting() {
+                if let Some(greeting) = self.xiaoyu.active_greeting() {
+                    let gw = self.renderer.measure_xiaoyu_greeting_width(gpu, greeting);
+                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 240.0)
+                } else {
+                    XIAOYU_COMPACT_REST_W
+                }
+            } else {
+                XIAOYU_COMPACT_REST_W
+            };
+            (w, XIAOYU_COMPACT_H, XIAOYU_COMPACT_H * 0.5)
         } else {
             idle_pill_dimensions(cfg)
         };
@@ -1410,10 +1462,12 @@ impl IslandWindow {
             || self.track_blur_pulse > 0.0
             || self.lyric_transitioning
             || (!self.expanded && matches!(self.lyric_current, LyricSlotOwned::Countdown))
+            || self.xiaoyu.wants_high_refresh()
             || self.dragging_seek;
-        let ambient_playing = media.has_session
+        let ambient_playing = (media.has_session
             && media.is_playing
-            && (cfg.show_visualizer || (self.expanded && media.has_timeline()));
+            && (cfg.show_visualizer || (self.expanded && media.has_timeline())))
+            || (self.xiaoyu.is_visible() && !self.xiaoyu.wants_high_refresh());
 
         if !self.dirty && !fast_animating && !ambient_playing {
             self.set_frame_timer(0);
@@ -1514,6 +1568,34 @@ impl IslandWindow {
             countdown_remaining: self.lyric_countdown_remaining,
         };
 
+        let xiaoyu_compact = if !media.has_session
+            && self.active_toast.is_none()
+            && self.xiaoyu.is_visible()
+        {
+            Some(self.xiaoyu.frame_for_stage(
+                pill.x + pill.w * 0.5,
+                pill.y + pill.h * 0.5 + 0.5,
+                XIAOYU_COMPACT_UNIT_DIP,
+                1.0,
+            ))
+        } else {
+            None
+        };
+        let xiaoyu_expanded = if !media.has_session
+            && self.active_toast.is_none()
+            && self.xiaoyu.is_visible()
+            && morph_t > 0.05
+        {
+            Some(self.xiaoyu.frame_for_stage(
+                pill.x + 36.0,
+                pill.y + pill.h * 0.5 + 1.0,
+                XIAOYU_EXPANDED_UNIT_DIP,
+                0.16,
+            ))
+        } else {
+            None
+        };
+
         // 2. Render Direct2D GPU foreground + real WASAPI spectrum + blur morph transitions
         self.renderer.render(
             gpu,
@@ -1538,6 +1620,8 @@ impl IslandWindow {
             self.pager.opacity,
             self.pager.blur_pulse,
             lyric_render,
+            xiaoyu_compact.as_ref(),
+            xiaoyu_expanded.as_ref(),
         );
 
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:
@@ -1663,6 +1747,13 @@ fn effective_dpi(system_dpi: f32, cfg: &AppConfig) -> f32 {
 
 fn idle_pill_dimensions(cfg: &AppConfig) -> (f32, f32, f32) {
     // Apple iOS Dynamic Island resting pill ratio is 126:37 (~3.41:1), scaled sleekly for desktop (26dp height)
+    if cfg.idle_content == IdleContent::Xiaoyu {
+        return (
+            XIAOYU_COMPACT_REST_W,
+            XIAOYU_COMPACT_H,
+            XIAOYU_COMPACT_H * 0.5,
+        );
+    }
     let h = 26.0;
     let r = h * 0.5;
     let w = match cfg.idle_content {
@@ -1674,6 +1765,7 @@ fn idle_pill_dimensions(cfg: &AppConfig) -> (f32, f32, f32) {
                 134.0 // e.g. "12月2日 12:42 AM" (-20px vs old 154px)
             }
         }
+        IdleContent::Xiaoyu => XIAOYU_COMPACT_REST_W,
     };
     (w, h, r)
 }

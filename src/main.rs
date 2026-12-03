@@ -13,6 +13,7 @@ mod smtc;
 mod toast;
 mod tray;
 mod update;
+mod xiaoyu;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
