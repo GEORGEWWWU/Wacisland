@@ -82,6 +82,8 @@ pub enum LyricSource {
     QqMusic,
     Netease,
     LrcLib,
+    Kugou,
+    Kuwo,
 }
 
 impl LyricSource {
@@ -90,6 +92,8 @@ impl LyricSource {
             Self::QqMusic => "QQ 音乐",
             Self::Netease => "网易云音乐",
             Self::LrcLib => "LRCLIB",
+            Self::Kugou => "酷狗音乐",
+            Self::Kuwo => "酷我音乐",
         }
     }
 }

@@ -99,7 +99,7 @@ impl DropdownKind {
             Self::IslandPosition => &["顶部", "底部"],
             Self::SmtcSession => &["暂无活跃会话"],
             Self::LyricSourceMode => &["自动选择", "手动选择"],
-            Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB"],
+            Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB", "酷狗音乐", "酷我音乐"],
             Self::LyricTransition => &[
                 "向上滑入滑出 + 模糊",
                 "向上位移滑入滑出",
@@ -162,6 +162,8 @@ impl DropdownKind {
                 LyricSource::QqMusic => 0,
                 LyricSource::Netease => 1,
                 LyricSource::LrcLib => 2,
+                LyricSource::Kugou => 3,
+                LyricSource::Kuwo => 4,
             },
             Self::LyricTransition => match cfg.effective_lyric_transition() {
                 LyricTransition::SlideBlur => 0,
@@ -267,6 +269,8 @@ impl DropdownKind {
                 let v = match idx {
                     1 => LyricSource::Netease,
                     2 => LyricSource::LrcLib,
+                    3 => LyricSource::Kugou,
+                    4 => LyricSource::Kuwo,
                     _ => LyricSource::QqMusic,
                 };
                 if cfg.lyrics_manual_source != v {
@@ -2250,7 +2254,7 @@ impl SettingsWindow {
                 draw_setting_row_header(
                     &self.dc, &mut self.svg, lr2b, IconKind::Sliders,
                     "手动歌词源",
-                    "选择 QQ 音乐、网易云音乐或 LRCLIB 作为当前歌词源",
+                    "选择 QQ 音乐、网易云音乐、LRCLIB、酷狗音乐或酷我音乐",
                     theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
                 );
                 let dd_src = Rect { x: lr2b.x + lr2b.w - 164.0, y: lr2b.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };

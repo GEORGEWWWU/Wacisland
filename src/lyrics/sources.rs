@@ -31,6 +31,8 @@ pub fn fetch_from_source(
         LyricSource::QqMusic => fetch_qq_music(query, cancel, deadline),
         LyricSource::Netease => fetch_netease(query, cancel, deadline),
         LyricSource::LrcLib => fetch_lrclib(query, cancel, deadline),
+        LyricSource::Kugou => fetch_kugou(query, cancel, deadline),
+        LyricSource::Kuwo => fetch_kuwo(query, cancel, deadline),
     }
 }
 
@@ -467,4 +469,393 @@ fn fetch_lrclib(
     }
 
     best
+}
+
+// ---------------------------------------------------------------------------
+// Source 4 (Manual-only): KuGou Music (songsearch.kugou.com + lyrics.kugou.com)
+// ---------------------------------------------------------------------------
+fn fetch_kugou(
+    query: &TrackQuery,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<SourceMatch> {
+    let word = url_encode(&search_keyword(query));
+    let search_path = format!(
+        "/song_search_v2?keyword={word}&page=1&pagesize=10&platform=WebFilter"
+    );
+    let (200, body) = http_get("songsearch.kugou.com", &search_path, "", cancel, deadline)? else {
+        return None;
+    };
+    let json = serde_json::from_slice::<Value>(&body).ok()?;
+    let list = json.pointer("/data/lists").and_then(|v| v.as_array())?;
+
+    let mut ranked: Vec<(i32, String, Option<f64>, String, String)> = Vec::new();
+    for item in list.iter().take(10) {
+        let hash = item
+            .get("FileHash")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if hash.is_empty() {
+            continue;
+        }
+        let title = strip_em_tags(item.get("SongName").and_then(|v| v.as_str()).unwrap_or(""));
+        let artist = strip_em_tags(item.get("SingerName").and_then(|v| v.as_str()).unwrap_or(""));
+        let album = strip_em_tags(item.get("AlbumName").and_then(|v| v.as_str()).unwrap_or(""));
+        let duration_secs = item
+            .get("Duration")
+            .and_then(|v| v.as_f64())
+            .filter(|&d| d > 1.0);
+        let meta = CandidateMeta {
+            title: title.clone(),
+            artist: artist.clone(),
+            album,
+            duration_secs,
+        };
+        let Some(score) = score_candidate(query, &meta) else {
+            continue;
+        };
+        ranked.push((score, hash.to_string(), duration_secs, title, artist));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (meta_score, hash, duration_secs, title, artist) in ranked.into_iter().take(3) {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return None;
+        }
+        let dur_ms = duration_secs.map(|d| (d * 1000.0).round() as u64).unwrap_or(0);
+        let cand_path = format!(
+            "/search?ver=1&man=yes&client=pc&hash={}&duration={}",
+            url_encode(&hash),
+            dur_ms
+        );
+        let Some((200, cand_body)) =
+            http_get("lyrics.kugou.com", &cand_path, "", cancel, deadline)
+        else {
+            continue;
+        };
+        let Ok(cand_json) = serde_json::from_slice::<Value>(&cand_body) else {
+            continue;
+        };
+        let Some(first_cand) = cand_json
+            .get("candidates")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+        else {
+            continue;
+        };
+        let id = first_cand
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let accesskey = first_cand
+            .get("accesskey")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if id.is_empty() || accesskey.is_empty() {
+            continue;
+        }
+        let dl_path = format!(
+            "/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8",
+            url_encode(id),
+            url_encode(accesskey)
+        );
+        let Some((200, dl_body)) = http_get("lyrics.kugou.com", &dl_path, "", cancel, deadline)
+        else {
+            continue;
+        };
+        let Ok(dl_json) = serde_json::from_slice::<Value>(&dl_body) else {
+            continue;
+        };
+        let Some(b64) = dl_json.get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(raw_lrc) = decode_base64_utf8(b64) else {
+            continue;
+        };
+        if let Some(matched) = finish_match(
+            LyricSource::Kugou,
+            meta_score,
+            &raw_lrc,
+            duration_secs,
+            title,
+            artist,
+        ) {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Source 5 (Manual-only): KuWo Music (search.kuwo.cn + m.kuwo.cn)
+// ---------------------------------------------------------------------------
+fn fetch_kuwo(
+    query: &TrackQuery,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<SourceMatch> {
+    let word = url_encode(&search_keyword(query));
+    let search_path = format!(
+        "/r.s?all={word}&ft=music&client=kt&pn=0&rn=10&rformat=json&encoding=utf8&vipver=1&show_copyright_off=1&mobi=1"
+    );
+    let (200, body) = http_get("search.kuwo.cn", &search_path, "", cancel, deadline)? else {
+        return None;
+    };
+    let normalized = normalize_single_quoted_json(&String::from_utf8_lossy(&body));
+    let json = serde_json::from_str::<Value>(&normalized).ok()?;
+    let list = json.get("abslist").and_then(|v| v.as_array())?;
+
+    let mut ranked: Vec<(i32, String, Option<f64>, String, String)> = Vec::new();
+    for item in list.iter().take(10) {
+        let raw_rid = item
+            .get("MUSICRID")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let rid = raw_rid.strip_prefix("MUSIC_").unwrap_or(raw_rid).trim();
+        if rid.is_empty() || !rid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let title = decode_basic_entities(
+            item.get("SONGNAME")
+                .or_else(|| item.get("NAME"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
+        let artist = decode_basic_entities(
+            item.get("ARTIST")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('&', " / ")
+                .as_str(),
+        );
+        let album = decode_basic_entities(
+            item.get("ALBUM").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        let duration_secs = item
+            .get("DURATION")
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .filter(|&d| d > 1.0);
+        let meta = CandidateMeta {
+            title: title.clone(),
+            artist: artist.clone(),
+            album,
+            duration_secs,
+        };
+        let Some(score) = score_candidate(query, &meta) else {
+            continue;
+        };
+        ranked.push((score, rid.to_string(), duration_secs, title, artist));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (meta_score, rid, duration_secs, title, artist) in ranked.into_iter().take(3) {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return None;
+        }
+        let lrc_path = format!("/newh5/singles/songinfoandlrc?musicId={rid}&httpsStatus=1");
+        let Some((200, lrc_body)) = http_get("m.kuwo.cn", &lrc_path, "", cancel, deadline) else {
+            continue;
+        };
+        let Ok(lrc_json) = serde_json::from_slice::<Value>(&lrc_body) else {
+            continue;
+        };
+        let Some(lrclist) = lrc_json.pointer("/data/lrclist").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut lines: Vec<LyricLine> = Vec::with_capacity(lrclist.len());
+        let mut pending_empty_gap = false;
+        for row in lrclist {
+            let Some(t_secs) = row
+                .get("time")
+                .and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                })
+                .filter(|t| t.is_finite() && *t >= 0.0)
+            else {
+                continue;
+            };
+            let text = decode_basic_entities(
+                row.get("lineLyric")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            );
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                if let Some(prev) = lines.last_mut() {
+                    if t_secs - prev.time_secs >= 4.5 {
+                        prev.explicit_interlude_after = true;
+                    }
+                }
+                pending_empty_gap = true;
+                continue;
+            }
+            if pending_empty_gap {
+                if let Some(prev) = lines.last_mut() {
+                    if t_secs - prev.time_secs >= 4.5 {
+                        prev.explicit_interlude_after = true;
+                    }
+                }
+                pending_empty_gap = false;
+            }
+            lines.push(LyricLine {
+                time_secs: t_secs,
+                text: trimmed.to_string(),
+                explicit_interlude_after: false,
+            });
+        }
+        lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        let Some(quality) = evaluate_lyric_quality(&lines) else {
+            continue;
+        };
+        let api_dur = lrc_json
+            .pointer("/data/songinfo/duration")
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .filter(|&d| d > 1.0);
+        let fallback_dur = lines.last().map(|l| l.time_secs + 5.0);
+        return Some(SourceMatch {
+            source: LyricSource::Kuwo,
+            score: meta_score + quality,
+            lines,
+            duration_secs: duration_secs.or(api_dur).or(fallback_dur),
+            matched_title: title,
+            matched_artist: artist,
+        });
+    }
+    None
+}
+
+fn strip_em_tags(s: &str) -> String {
+    s.replace("<em>", "")
+        .replace("</em>", "")
+        .replace("<EM>", "")
+        .replace("</EM>", "")
+        .trim()
+        .to_string()
+}
+
+fn decode_basic_entities(s: &str) -> String {
+    s.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .trim()
+        .to_string()
+}
+
+/// Converts KuWo's single-quoted JS-object response into valid RFC 8259 JSON.
+fn normalize_single_quoted_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if in_single {
+            if escaped {
+                match ch {
+                    '\'' => out.push('\''),
+                    '"' => out.push_str("\\\""),
+                    '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u' => {
+                        out.push('\\');
+                        out.push(ch);
+                    }
+                    other => out.push(other),
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                in_single = false;
+                out.push('"');
+            } else if ch == '"' {
+                out.push_str("\\\"");
+            } else if (ch as u32) < 0x20 {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        } else if ch == '\'' {
+            in_single = true;
+            out.push('"');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Minimal zero-dependency Base64 -> UTF-8 decoder (for KuGou LRC payloads).
+fn decode_base64_utf8(input: &str) -> Option<String> {
+    let mut buf = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push((acc >> bits) as u8);
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    Some(text.trim_start_matches('\u{feff}').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_base64_utf8_and_normalizes_kuwo_json() {
+        assert_eq!(decode_base64_utf8("5Y2B5bm0").as_deref(), Some("十年"));
+        let raw = "{'abslist':[{'MUSICRID':'MUSIC_123','NAME':'Rock \"N\" Roll','ARTIST':'A'}]}";
+        let v: Value = serde_json::from_str(&normalize_single_quoted_json(raw)).unwrap();
+        assert_eq!(v["abslist"][0]["MUSICRID"], "MUSIC_123");
+        assert_eq!(v["abslist"][0]["NAME"], "Rock \"N\" Roll");
+    }
+
+    #[test]
+    #[ignore = "live network check for manual-only KuGou and KuWo sources"]
+    fn live_kugou_and_kuwo_manual_sources() {
+        use std::time::Duration;
+        let cancel = AtomicBool::new(false);
+        let q = crate::lyrics::scoring::build_track_query("十年", "陈奕迅", "黑白灰", 205.0);
+        for src in [LyricSource::Kugou, LyricSource::Kuwo] {
+            let t0 = Instant::now();
+            let res = fetch_from_source(src, &q, &cancel, t0 + Duration::from_millis(2800));
+            let ms = t0.elapsed().as_millis();
+            let m = res.unwrap_or_else(|| panic!("{src:?} returned no synced lyrics ({ms}ms)"));
+            eprintln!(
+                "[LIVE] {} -> score={} lines={} dur={:?} elapsed={}ms matched='{} - {}' first='{}'",
+                src.label_zh(),
+                m.score,
+                m.lines.len(),
+                m.duration_secs,
+                ms,
+                m.matched_title,
+                m.matched_artist,
+                m.lines[0].text
+            );
+            assert!(m.lines.len() >= 10, "{src:?} too few lines");
+            assert!(ms < 3000, "{src:?} too slow: {ms}ms");
+        }
+    }
 }
