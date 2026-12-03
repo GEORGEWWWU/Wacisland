@@ -35,6 +35,9 @@
 
 <img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/812e967e-b0c8-4f57-93b0-4c9cfabc251a" />
 
+<img width="1920" height="1080" alt="Wacisland-0 3 0-Lyric-Transitions" src="https://github.com/user-attachments/assets/9bdfdfee-94fe-4642-baa6-57095d65608f" />
+
+
 
 </div>
 
