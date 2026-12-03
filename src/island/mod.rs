@@ -1161,9 +1161,13 @@ impl IslandWindow {
                         LyricTransition::Blur => (180.0, 0.0),
                         LyricTransition::Slide
                         | LyricTransition::SlideBlur
-                        | LyricTransition::SlideWave => (210.0, 0.14),
+                        | LyricTransition::SlideWave
+                        | LyricTransition::SlideWaveBlur => (210.0, 0.14),
                     };
-                    self.lyric_transition_min_secs = if effective_transition == LyricTransition::SlideWave {
+                    self.lyric_transition_min_secs = if matches!(
+                        effective_transition,
+                        LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
+                    ) {
                         wave_transition_duration_secs(
                             self.lyric_outgoing.char_count(),
                             self.lyric_current.char_count(),

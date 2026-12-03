@@ -45,6 +45,7 @@ const LYRIC_SLIDE_DISTANCE: f32 = 13.0;
 const LYRIC_SLIDE_BLUR_SIGMA: f32 = 3.2;
 const LYRIC_PURE_BLUR_SIGMA: f32 = 3.6;
 const WAVE_SLIDE_DISTANCE: f32 = 13.5;
+const WAVE_BLUR_SIGMA: f32 = 3.0;
 const WAVE_INCOMING_LEAD_SECS: f32 = 0.055;
 const WAVE_OUT_PER_CHAR_SECS: f32 = 0.015;
 const WAVE_OUT_MAX_SPREAD_SECS: f32 = 0.18;
@@ -170,31 +171,43 @@ pub fn wave_transition_duration_secs(out_chars: usize, in_chars: usize) -> f32 {
     (WAVE_INCOMING_LEAD_SECS + in_spread + 0.36).max(out_spread + 0.24)
 }
 
-/// Returns `(dy, alpha)` for outgoing character `idx` in `SlideWave` ribbon peel-up.
-fn wave_char_outgoing(elapsed: f32, idx: usize, count: usize) -> (f32, f32) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaveBlurPass {
+    /// Draw full alpha directly (used by `SlideWave`).
+    All,
+    /// Draw crisp portion `(1 - blur_weight)` directly on main target (used by `SlideWaveBlur`).
+    CrispOnly,
+    /// Draw soft blurred portion `blur_weight` into offscreen blur bitmap (used by `SlideWaveBlur`).
+    BlurOnly,
+}
+
+/// Returns `(dy, alpha, blur_weight)` for outgoing character `idx` in `SlideWave` / `SlideWaveBlur`.
+fn wave_char_outgoing(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32) {
     let stagger = wave_stagger_secs(count, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS);
     let u = (elapsed - idx as f32 * stagger).max(0.0);
     if u <= 0.0 {
-        return (0.0, 1.0);
+        return (0.0, 1.0, 0.0);
     }
     let p = clamp01(u / 0.21);
     let curve = p * p * (3.0 - 2.0 * p);
     let dy = -WAVE_SLIDE_DISTANCE * curve;
     let alpha = 1.0 - smoothstep(0.03, 0.20, u);
-    (dy, alpha)
+    let blur_w = smoothstep(0.015, 0.10, u);
+    (dy, alpha, blur_w)
 }
 
-/// Returns `(dy, alpha)` for incoming character `idx` in `SlideWave` spring ribbon glide-in.
-fn wave_char_incoming(elapsed: f32, idx: usize, count: usize) -> (f32, f32) {
+/// Returns `(dy, alpha, blur_weight)` for incoming character `idx` in `SlideWave` / `SlideWaveBlur`.
+fn wave_char_incoming(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32) {
     let stagger = wave_stagger_secs(count, WAVE_IN_MAX_SPREAD_SECS, WAVE_IN_PER_CHAR_SECS);
     let u = elapsed - (WAVE_INCOMING_LEAD_SECS + idx as f32 * stagger);
     if u <= 0.0 {
-        return (WAVE_SLIDE_DISTANCE, 0.0);
+        return (WAVE_SLIDE_DISTANCE, 0.0, 1.0);
     }
     let spring = eval_unit_spring(u, 240.0, 0.14);
     let dy = WAVE_SLIDE_DISTANCE * (1.0 - spring);
     let alpha = smoothstep(0.0, 0.13, u);
-    (dy, alpha)
+    let blur_w = 1.0 - smoothstep(0.07, 0.24, u);
+    (dy, alpha, blur_w)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,7 +286,7 @@ fn lyric_transition_kinematics(
             1.0 - smoothstep(0.0, 0.24, t),
             smoothstep(0.09, 0.34, t),
         ),
-        LyricTransition::Slide | LyricTransition::SlideWave => (
+        LyricTransition::Slide | LyricTransition::SlideWave | LyricTransition::SlideWaveBlur => (
             1.0 - smoothstep(0.0, 0.22, t),
             smoothstep(0.05, 0.26, t),
         ),
@@ -618,25 +631,28 @@ mod tests {
     fn wave_slide_staggers_characters_in_a_continuous_spring_ribbon() {
         use super::{wave_char_incoming, wave_char_outgoing, wave_transition_duration_secs};
         let n = 10;
-        // Outgoing: earlier characters peel upward ahead of later characters
-        let (dy0, a0) = wave_char_outgoing(0.10, 0, n);
-        let (dy4, a4) = wave_char_outgoing(0.10, 4, n);
-        let (dy9, a9) = wave_char_outgoing(0.10, 9, n);
+        // Outgoing: earlier characters peel upward and soften into blur ahead of later characters
+        let (dy0, a0, bw0) = wave_char_outgoing(0.10, 0, n);
+        let (dy4, a4, bw4) = wave_char_outgoing(0.10, 4, n);
+        let (dy9, a9, bw9) = wave_char_outgoing(0.10, 9, n);
         assert!(dy0 < dy4 && dy4 < dy9);
         assert!(a0 < a4 && a9 == 1.0);
+        assert!(bw0 > bw4 && bw9 == 0.0);
 
-        // Incoming: earlier characters rise ahead of later characters and spring-settle smoothly
-        let (idy0, ia0) = wave_char_incoming(0.16, 0, n);
-        let (idy4, ia4) = wave_char_incoming(0.16, 4, n);
-        let (_, ia9) = wave_char_incoming(0.16, 9, n);
+        // Incoming: earlier characters rise and sharpen into focus ahead of later characters
+        let (idy0, ia0, ibw0) = wave_char_incoming(0.18, 0, n);
+        let (idy4, ia4, ibw4) = wave_char_incoming(0.18, 4, n);
+        let (_, ia9, _) = wave_char_incoming(0.18, 9, n);
         assert!(idy0 < idy4);
         assert!(ia0 > ia4 && ia9 == 0.0);
+        assert!(ibw0 < ibw4);
 
-        // After computed transition duration, last character has cleanly settled at dy ~ 0, alpha = 1
+        // After computed transition duration, last character has cleanly settled crisp at dy ~ 0, alpha = 1
         let dur = wave_transition_duration_secs(n, n);
-        let (end_dy, end_a) = wave_char_incoming(dur, n - 1, n);
+        let (end_dy, end_a, end_bw) = wave_char_incoming(dur, n - 1, n);
         assert!(end_dy.abs() < 0.25);
         assert_eq!(end_a, 1.0);
+        assert_eq!(end_bw, 0.0);
     }
 }
 
@@ -1474,20 +1490,44 @@ impl IslandRenderer {
         let compact_lyric_alpha = header
             .as_ref()
             .map_or(0.0, |h| 1.0 - smoothstep(0.04, 0.36, h.progress));
+        let is_wave_mode = matches!(
+            lyrics.transition_mode,
+            LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
+        );
+        // Pre-sync cached per-character DirectWrite cluster metrics for wave modes (zero per-frame alloc)
+        if lyrics.transitioning && is_wave_mode && compact_lyric_alpha > 0.01 {
+            if let LyricContent::Text(out_txt) = lyrics.outgoing {
+                self.wave_out_cache
+                    .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
+            }
+            if let LyricContent::Text(in_txt) = lyrics.current {
+                self.wave_in_cache
+                    .sync(gpu, &self.fmt_compact_lyric_leading, in_txt);
+            }
+        }
+
+        let wave_blur_active =
+            lyrics.transition_mode == LyricTransition::SlideWaveBlur && lyric_allow_blur;
         let pre_blur_out = sigma == 0.0
             && has_compact_lyric
             && compact_lyric_alpha > 0.01
             && lyrics.transitioning
             && !lyrics.outgoing.is_empty()
-            && kin_out.alpha > 0.01
-            && kin_out.blur_sigma > 0.06;
+            && if wave_blur_active {
+                true
+            } else {
+                kin_out.alpha > 0.01 && kin_out.blur_sigma > 0.06
+            };
         let pre_blur_in = sigma == 0.0
             && has_compact_lyric
             && compact_lyric_alpha > 0.01
             && lyrics.transitioning
             && !lyrics.current.is_empty()
-            && kin_in.alpha > 0.01
-            && kin_in.blur_sigma > 0.06;
+            && if wave_blur_active {
+                true
+            } else {
+                kin_in.alpha > 0.01 && kin_in.blur_sigma > 0.06
+            };
 
         let mut prepared_lyric_out: Option<(ID2D1Bitmap1, f32)> = None;
         let mut prepared_lyric_in: Option<(ID2D1Bitmap1, f32)> = None;
@@ -1533,7 +1573,23 @@ impl IslandRenderer {
                 let center_x = lyric_bmp_w_dip * 0.5;
                 if pre_blur_out {
                     if let Some(bmp) = self.lyric_blur_out.clone() {
-                        if self.render_lyric_slot_to_offscreen(
+                        if wave_blur_active {
+                            if self.render_lyric_wave_to_offscreen(
+                                dc,
+                                &bmp,
+                                lyrics.outgoing,
+                                &self.wave_out_cache,
+                                true,
+                                lyrics.elapsed_secs,
+                                tone,
+                                0.97 * compact_lyric_alpha,
+                                center_x,
+                                LYRIC_BLUR_LANE_H * 0.5,
+                                lyrics.countdown_remaining,
+                            ) {
+                                prepared_lyric_out = Some((bmp, WAVE_BLUR_SIGMA));
+                            }
+                        } else if self.render_lyric_slot_to_offscreen(
                             dc,
                             &bmp,
                             lyrics.outgoing,
@@ -1549,7 +1605,23 @@ impl IslandRenderer {
                 }
                 if pre_blur_in {
                     if let Some(bmp) = self.lyric_blur_in.clone() {
-                        if self.render_lyric_slot_to_offscreen(
+                        if wave_blur_active {
+                            if self.render_lyric_wave_to_offscreen(
+                                dc,
+                                &bmp,
+                                lyrics.current,
+                                &self.wave_in_cache,
+                                false,
+                                lyrics.elapsed_secs,
+                                tone,
+                                0.97 * compact_lyric_alpha,
+                                center_x,
+                                LYRIC_BLUR_LANE_H * 0.5,
+                                lyrics.countdown_remaining,
+                            ) {
+                                prepared_lyric_in = Some((bmp, WAVE_BLUR_SIGMA));
+                            }
+                        } else if self.render_lyric_slot_to_offscreen(
                             dc,
                             &bmp,
                             lyrics.current,
@@ -1563,21 +1635,6 @@ impl IslandRenderer {
                         }
                     }
                 }
-            }
-        }
-
-        // Pre-sync cached per-character DirectWrite cluster metrics for SlideWave (zero per-frame alloc)
-        if lyrics.transitioning
-            && lyrics.transition_mode == LyricTransition::SlideWave
-            && compact_lyric_alpha > 0.01
-        {
-            if let LyricContent::Text(out_txt) = lyrics.outgoing {
-                self.wave_out_cache
-                    .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
-            }
-            if let LyricContent::Text(in_txt) = lyrics.current {
-                self.wave_in_cache
-                    .sync(gpu, &self.fmt_compact_lyric_leading, in_txt);
             }
         }
 
@@ -2002,7 +2059,47 @@ impl IslandRenderer {
         }
     }
 
-    /// Renders a staggered per-character spring ribbon (SlideWave) for outgoing or incoming lyrics/dots.
+    /// Pre-renders the blurred portion of a per-character wave onto a dedicated offscreen bitmap.
+    #[allow(clippy::too_many_arguments)]
+    fn render_lyric_wave_to_offscreen(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        target: &ID2D1Bitmap1,
+        slot: LyricContent<'_>,
+        cache: &CachedWaveLayout,
+        is_outgoing: bool,
+        elapsed: f32,
+        tone: f32,
+        base_alpha: f32,
+        center_x: f32,
+        center_y: f32,
+        countdown_remaining: f32,
+    ) -> bool {
+        unsafe {
+            dc.SetTarget(target);
+            dc.BeginDraw();
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+            let drew_any = self.draw_lyric_wave_slot(
+                dc,
+                slot,
+                cache,
+                is_outgoing,
+                elapsed,
+                tone,
+                base_alpha,
+                center_x,
+                center_y,
+                countdown_remaining,
+                WaveBlurPass::BlurOnly,
+            );
+            dc.EndDraw(None, None).is_ok() && drew_any
+        }
+    }
+
+    /// Renders a staggered per-character spring ribbon (SlideWave / SlideWaveBlur) for outgoing or incoming lyrics/dots.
+    /// Returns true if at least one character or dot was drawn.
     #[allow(clippy::too_many_arguments)]
     fn draw_lyric_wave_slot(
         &self,
@@ -2016,26 +2113,33 @@ impl IslandRenderer {
         center_x: f32,
         center_y: f32,
         countdown_remaining: f32,
-    ) {
+        pass: WaveBlurPass,
+    ) -> bool {
         if base_alpha <= 0.005 {
-            return;
+            return false;
         }
+        let mut drew_any = false;
         match slot {
             LyricContent::Empty => {}
             LyricContent::Text(_) => {
                 let count = cache.clusters.len();
                 if count == 0 {
-                    return;
+                    return false;
                 }
                 let start_x = center_x - cache.total_width * 0.5;
                 let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
                 for (i, cluster) in cache.clusters.iter().enumerate() {
-                    let (dy, char_alpha) = if is_outgoing {
+                    let (dy, char_alpha, blur_w) = if is_outgoing {
                         wave_char_outgoing(elapsed, i, count)
                     } else {
                         wave_char_incoming(elapsed, i, count)
                     };
-                    let final_a = base_alpha * char_alpha;
+                    let pass_w = match pass {
+                        WaveBlurPass::All => 1.0,
+                        WaveBlurPass::CrispOnly => 1.0 - blur_w,
+                        WaveBlurPass::BlurOnly => blur_w,
+                    };
+                    let final_a = base_alpha * char_alpha * pass_w;
                     if final_a <= 0.006 {
                         continue;
                     }
@@ -2059,6 +2163,7 @@ impl IslandRenderer {
                         },
                         &self.solid_brush,
                     );
+                    drew_any = true;
                 }
             }
             LyricContent::Countdown => {
@@ -2067,10 +2172,15 @@ impl IslandRenderer {
                 let spacing = 10.5_f32;
                 let base_r = 2.6_f32;
                 for i in 0..3 {
-                    let (dy, dot_wave_a) = if is_outgoing {
+                    let (dy, dot_wave_a, blur_w) = if is_outgoing {
                         wave_char_outgoing(elapsed, i, 3)
                     } else {
                         wave_char_incoming(elapsed, i, 3)
+                    };
+                    let pass_w = match pass {
+                        WaveBlurPass::All => 1.0,
+                        WaveBlurPass::CrispOnly => 1.0 - blur_w,
+                        WaveBlurPass::BlurOnly => blur_w,
                     };
                     let dot_end = (i as f32) * beat;
                     let dot_start = dot_end + beat;
@@ -2084,7 +2194,7 @@ impl IslandRenderer {
                     } else {
                         (0.22, 0.86)
                     };
-                    let final_a = base_alpha * dot_wave_a * dot_alpha;
+                    let final_a = base_alpha * dot_wave_a * dot_alpha * pass_w;
                     if final_a <= 0.006 {
                         continue;
                     }
@@ -2101,9 +2211,11 @@ impl IslandRenderer {
                             &self.solid_brush,
                         );
                     }
+                    drew_any = true;
                 }
             }
         }
+        drew_any
     }
 
     fn composite_lyric_blurred(
@@ -2225,8 +2337,29 @@ impl IslandRenderer {
                     dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 }
 
-                if lyrics.transitioning && lyrics.transition_mode == LyricTransition::SlideWave {
+                if lyrics.transitioning
+                    && matches!(
+                        lyrics.transition_mode,
+                        LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
+                    )
+                {
                     if !lyrics.outgoing.is_empty() {
+                        let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
+                            && blurred_lyric_out.is_some_and(|(bmp, s)| {
+                                Self::composite_lyric_blurred(
+                                    self.lyric_blur_effect_out.as_ref(),
+                                    dc,
+                                    bmp,
+                                    *s,
+                                    lane_left - LYRIC_BLUR_PAD_X,
+                                    pill.y,
+                                )
+                            });
+                        let pass = if drew_blur {
+                            WaveBlurPass::CrispOnly
+                        } else {
+                            WaveBlurPass::All
+                        };
                         self.draw_lyric_wave_slot(
                             dc,
                             lyrics.outgoing,
@@ -2238,9 +2371,26 @@ impl IslandRenderer {
                             lane_center_x,
                             lane_center_y,
                             lyrics.countdown_remaining,
+                            pass,
                         );
                     }
                     if !lyrics.current.is_empty() {
+                        let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
+                            && blurred_lyric_in.is_some_and(|(bmp, s)| {
+                                Self::composite_lyric_blurred(
+                                    self.lyric_blur_effect_in.as_ref(),
+                                    dc,
+                                    bmp,
+                                    *s,
+                                    lane_left - LYRIC_BLUR_PAD_X,
+                                    pill.y,
+                                )
+                            });
+                        let pass = if drew_blur {
+                            WaveBlurPass::CrispOnly
+                        } else {
+                            WaveBlurPass::All
+                        };
                         self.draw_lyric_wave_slot(
                             dc,
                             lyrics.current,
@@ -2252,6 +2402,7 @@ impl IslandRenderer {
                             lane_center_x,
                             lane_center_y,
                             lyrics.countdown_remaining,
+                            pass,
                         );
                     }
                 } else if lyrics.transitioning {

@@ -105,6 +105,7 @@ impl DropdownKind {
                 "向上位移滑入滑出",
                 "模糊过渡",
                 "上滑位移 + 逐字滑入滑出",
+                "上滑位移 + 逐字 + 模糊",
             ],
         }
     }
@@ -167,6 +168,7 @@ impl DropdownKind {
                 LyricTransition::Slide => 1,
                 LyricTransition::Blur => 2,
                 LyricTransition::SlideWave => 3,
+                LyricTransition::SlideWaveBlur => 4,
             },
         }
     }
@@ -280,6 +282,7 @@ impl DropdownKind {
                     1 => LyricTransition::Slide,
                     2 => LyricTransition::Blur,
                     3 => LyricTransition::SlideWave,
+                    4 => LyricTransition::SlideWaveBlur,
                     _ => LyricTransition::SlideBlur,
                 };
                 if cfg.lyric_transition != v {
