@@ -53,14 +53,14 @@ pub enum XiaoyuLifecycle {
 
 /// Snapshot passed to `IslandRenderer` for zero-allocation GPU drawing.
 #[derive(Debug, Clone, Copy)]
-pub struct XiaoyuFrame<'a> {
+pub struct XiaoyuFrame {
     pub visible: bool,
     pub rig: SolvedRig,
     pub expression: Expression,
     pub eye_openness: f32,
     pub vfx_time: f32,
     pub vfx_pop: f32,
-    pub greeting: Option<&'a str>,
+    pub greeting: Option<&'static str>,
     pub greeting_alpha: f32,
     pub greeting_slide_x: f32,
 }
@@ -176,19 +176,14 @@ impl XiaoyuController {
         self.greeting_text
     }
 
-    /// True during snappy movement (enter/exit leap, jumps, wandering, waving) that benefit from native VSync.
+    /// True only during snappy enter/exit leaps so high-refresh monitors (120-280 Hz) stay
+    /// razor-smooth on transitions while settled active behaviors run on a low-CPU 60/30 FPS timer
+    /// (and allow `AppState::maybe_trim_memory` to reclaim cold pages periodically).
     pub fn wants_high_refresh(&self) -> bool {
-        match self.lifecycle {
-            XiaoyuLifecycle::Hidden => false,
-            XiaoyuLifecycle::Entering(_) | XiaoyuLifecycle::Exiting(_) => true,
-            XiaoyuLifecycle::Active => matches!(
-                self.action,
-                ActionKind::Wander { .. }
-                    | ActionKind::WaveGreet { .. }
-                    | ActionKind::JoyJump
-                    | ActionKind::AngryStomp
-            ),
-        }
+        matches!(
+            self.lifecycle,
+            XiaoyuLifecycle::Entering(_) | XiaoyuLifecycle::Exiting(_)
+        )
     }
 
     /// Immediately hides Xiaoyu without an exit animation (e.g. when media playback takes over the island).
@@ -354,7 +349,7 @@ impl XiaoyuController {
         stage_origin_y: f32,
         unit_dip: f32,
         x_motion_scale: f32,
-    ) -> XiaoyuFrame<'_> {
+    ) -> XiaoyuFrame {
         let y_scale = unit_dip / XIAOYU_COMPACT_UNIT_DIP;
         let solved = self.rig.solve_current(
             stage_origin_x,

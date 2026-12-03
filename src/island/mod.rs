@@ -1356,9 +1356,11 @@ impl IslandWindow {
             let _ = self.renderer.measure_compact_title_width(gpu, &media.title);
         }
         // Manage Xiaoyu Assistant lifecycle (enter on idle Xiaoyu, playful exit when switching to Time/Blank)
+        let was_xiaoyu_visible = self.xiaoyu.is_visible();
         if media.has_session || self.active_toast.is_some() {
             if self.xiaoyu.is_visible() {
                 self.xiaoyu.hide_immediately();
+                self.renderer.release_xiaoyu_resources();
                 self.dirty = true;
             }
         } else if cfg.idle_content == IdleContent::Xiaoyu {
@@ -1377,6 +1379,9 @@ impl IslandWindow {
             let stage_w = self.width_spring.value.max(XIAOYU_COMPACT_REST_W);
             self.xiaoyu
                 .tick(dt, stage_w, st.wHour, st.wMinute, self.expanded);
+            if !self.xiaoyu.is_visible() && was_xiaoyu_visible {
+                self.renderer.release_xiaoyu_resources();
+            }
             self.dirty = true;
         }
 

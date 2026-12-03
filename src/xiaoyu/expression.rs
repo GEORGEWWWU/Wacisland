@@ -90,23 +90,23 @@ impl Expression {
         )
     }
 
-    /// Short cozy status text shown in the expanded idle card when Xiaoyu is active.
-    pub fn mood_label_zh(self) -> &'static str {
+    /// Short cozy status title shown in the expanded idle card when Xiaoyu is active (zero allocation).
+    pub fn expanded_title_zh(self) -> &'static str {
         match self {
-            Self::Neutral => "静静发呆中",
-            Self::Happy => "心情不错呀",
-            Self::BigSmile => "超级开心！",
-            Self::Smug => "有点小得意",
-            Self::Sparkle => "两眼放光中",
-            Self::Angry => "哼，有点生气",
-            Self::Sad => "下起小雨啦",
-            Self::Speechless => "无语住了...",
-            Self::Surprised => "吓你一跳！",
-            Self::Sleepy => "迷糊打盹中",
-            Self::Shy => "有点小害羞",
-            Self::Curious => "好奇观察中",
-            Self::Love => "给你比个心",
-            Self::Playful => "俏皮蹦跶中",
+            Self::Neutral => "小雨助手 · 静静发呆中",
+            Self::Happy => "小雨助手 · 心情不错呀",
+            Self::BigSmile => "小雨助手 · 超级开心！",
+            Self::Smug => "小雨助手 · 有点小得意",
+            Self::Sparkle => "小雨助手 · 两眼放光中",
+            Self::Angry => "小雨助手 · 哼，有点生气",
+            Self::Sad => "小雨助手 · 下起小雨啦",
+            Self::Speechless => "小雨助手 · 无语住了...",
+            Self::Surprised => "小雨助手 · 吓你一跳！",
+            Self::Sleepy => "小雨助手 · 迷糊打盹中",
+            Self::Shy => "小雨助手 · 有点小害羞",
+            Self::Curious => "小雨助手 · 好奇观察中",
+            Self::Love => "小雨助手 · 给你比个心",
+            Self::Playful => "小雨助手 · 俏皮蹦跶中",
         }
     }
 }

@@ -16,8 +16,11 @@ use crate::xiaoyu::rig::{
     Affine2D, EYE_HALF_H, EYE_HALF_W, EYE_REST_X, EYE_REST_Y, HAND_RADIUS_X, HAND_RADIUS_Y,
 };
 
-/// Lazily-initialized, zero-per-frame-allocation Direct2D 1.3 vector renderer for Xiaoyu Assistant.
-/// All path geometries and stroke styles are created once and reused across frames.
+/// Lazily-initialized, zero-per-frame-allocation Direct2D 1.3 vector path cache.
+/// Uses Direct2D's shared internal vertex buffer instead of 11 separate WDDM-aligned
+/// `GeometryRealization` GPU buffers, and replaces all runtime `DrawLine`/`DrawEllipse`
+/// calls with analytic `FillRoundedRectangle`/`FillEllipse` capsules to avoid extra
+/// driver stroke-widening pools.
 struct CachedXiaoyuGeos {
     body: ID2D1PathGeometry,
     sparkle: ID2D1PathGeometry,
@@ -42,7 +45,7 @@ impl XiaoyuRenderer {
         Self { geos: None }
     }
 
-    /// Releases cached GPU path geometries when Xiaoyu is unused or GPU recovers.
+    /// Releases cached GPU path geometries immediately when Xiaoyu is dormant or hidden.
     pub fn clear(&mut self) {
         self.geos = None;
     }
@@ -55,12 +58,12 @@ impl XiaoyuRenderer {
     }
 
     /// Renders all 3 skeletal nodes (`LeftHand`, `RightHand`, `Body`), dynamic facial expression,
-    /// and external accent VFX in GPU vector quality with zero per-frame allocations.
+    /// and external accent VFX with zero per-frame allocations.
     pub fn draw(
         &mut self,
         dc: &ID2D1DeviceContext5,
         brush: &ID2D1SolidColorBrush,
-        frame: &XiaoyuFrame<'_>,
+        frame: &XiaoyuFrame,
         is_dark: bool,
         alpha: f32,
     ) {
@@ -91,31 +94,46 @@ impl XiaoyuRenderer {
                 radiusX: HAND_RADIUS_X,
                 radiusY: HAND_RADIUS_Y,
             };
+            let hand_outline_ellipse = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                radiusX: HAND_RADIUS_X + 0.048,
+                radiusY: HAND_RADIUS_Y + 0.048,
+            };
             for hand_tf in [frame.rig.left_hand, frame.rig.right_hand] {
                 let m = to_d2d(hand_tf) * prev;
                 dc.SetTransform(&m);
-                brush.SetColor(&body_fill);
-                dc.FillEllipse(&hand_ellipse, brush);
                 if !is_dark {
                     brush.SetColor(&light_outline);
-                    dc.DrawEllipse(&hand_ellipse, brush, 0.085, Some(&geos.stroke_round));
+                    dc.FillEllipse(&hand_outline_ellipse, brush);
                 }
+                brush.SetColor(&body_fill);
+                dc.FillEllipse(&hand_ellipse, brush);
             }
 
             // --- Node 0: Body Silhouette + Locked Facial Expression ---
             let body_m = to_d2d(frame.rig.body) * prev;
+            if !is_dark {
+                let outline_scale = Matrix3x2 {
+                    M11: 1.055,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.055,
+                    M31: 0.0,
+                    M32: 0.0,
+                };
+                dc.SetTransform(&(outline_scale * body_m));
+                brush.SetColor(&light_outline);
+                dc.FillGeometry(&geos.body, brush, None);
+            }
             dc.SetTransform(&body_m);
             brush.SetColor(&body_fill);
             dc.FillGeometry(&geos.body, brush, None);
-            if !is_dark {
-                brush.SetColor(&light_outline);
-                dc.DrawGeometry(&geos.body, brush, 0.085, Some(&geos.stroke_round));
-            }
 
             draw_face(
                 dc,
                 brush,
                 geos,
+                &body_m,
                 frame.expression,
                 frame.eye_openness,
                 frame.rig.gaze,
@@ -138,6 +156,7 @@ unsafe fn draw_face(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
     geos: &CachedXiaoyuGeos,
+    body_m: &Matrix3x2,
     expr: Expression,
     eye_openness: f32,
     gaze: (f32, f32),
@@ -146,7 +165,6 @@ unsafe fn draw_face(
     blush_pink: D2D1_COLOR_F,
     body_fill: D2D1_COLOR_F,
 ) {
-    // Subtle pseudo-3D gaze offset inside the body dome
     let gx = gaze.0 * 0.145;
     let gy = gaze.1 * 0.095;
     let lx = -EYE_REST_X + gx;
@@ -154,7 +172,6 @@ unsafe fn draw_face(
     let ey = EYE_REST_Y + gy;
     let open = eye_openness.clamp(0.08, 1.0);
 
-    // Optional soft rosy cheek blushes
     if expr.has_cheek_blush() {
         let blush_a = if matches!(expr, Expression::Shy | Expression::Love) {
             0.66
@@ -183,28 +200,23 @@ unsafe fn draw_face(
 
     match expr {
         Expression::Neutral => {
-            // Exact prototype vertical capsule eyes (no mouth)
             draw_pill_eye(dc, brush, lx, ey, EYE_HALF_W, EYE_HALF_H * open);
             draw_pill_eye(dc, brush, rx, ey, EYE_HALF_W, EYE_HALF_H * open);
         }
         Expression::Happy => {
-            // Ref #2: cute friendly pill eyes + tiny curved smile
             draw_pill_eye(dc, brush, lx, ey - 0.02, 0.125, 0.215 * open);
             draw_pill_eye(dc, brush, rx, ey - 0.02, 0.125, 0.215 * open);
-            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, gx, ey + 0.28, 1.0, 0.095);
+            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, body_m, gx, ey + 0.28, 1.0, 0.095);
         }
         Expression::BigSmile => {
-            // Ref #3: lively eyes + wide beaming happy smile
             draw_pill_eye(dc, brush, lx, ey - 0.05, 0.125, 0.210 * open);
             draw_pill_eye(dc, brush, rx, ey - 0.05, 0.125, 0.210 * open);
-            draw_geom_at(dc, brush, &geos.smile_wide, &geos.stroke_round, gx, ey + 0.25, 1.0, 0.10);
+            draw_geom_at(dc, brush, &geos.smile_wide, &geos.stroke_round, body_m, gx, ey + 0.25, 1.0, 0.10);
         }
         Expression::Smug => {
-            // Ref #1 & #4: half-lidded flat-top relaxed/smug eyes + tiny smile
             for ex in [lx, rx] {
                 let h = 0.215 * open;
                 draw_pill_eye(dc, brush, ex, ey + 0.03, 0.138, h);
-                // Crisp flat eyelid top bar masks top of pill cleanly (uses body_fill)
                 if open > 0.28 {
                     brush.SetColor(&body_fill);
                     dc.FillRectangle(
@@ -217,20 +229,21 @@ unsafe fn draw_face(
                         brush,
                     );
                     brush.SetColor(&feature_dark);
-                    // Crisp top eyelid crease line
-                    dc.DrawLine(
-                        D2D_POINT_2F { x: ex - 0.155, y: ey + 0.03 - h * 0.28 },
-                        D2D_POINT_2F { x: ex + 0.155, y: ey + 0.03 - h * 0.28 },
+                    draw_capsule_segment(
+                        dc,
                         brush,
+                        body_m,
+                        ex - 0.155,
+                        ey + 0.03 - h * 0.28,
+                        ex + 0.155,
+                        ey + 0.03 - h * 0.28,
                         0.065,
-                        Some(&geos.stroke_round),
                     );
                 }
             }
-            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, gx, ey + 0.30, 0.92, 0.09);
+            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, body_m, gx, ey + 0.30, 0.92, 0.09);
         }
         Expression::Sparkle => {
-            // Ref #6: big glossy gleaming eyes with crisp white inner highlight ring + tiny smile
             for ex in [lx, rx] {
                 let ry = 0.235 * open;
                 dc.FillEllipse(
@@ -243,7 +256,6 @@ unsafe fn draw_face(
                 );
                 if open > 0.42 {
                     brush.SetColor(&specular_white);
-                    // Main upper-left catchlight dot
                     dc.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: D2D_POINT_2F { x: ex - 0.055, y: ey - 0.065 * open },
@@ -252,7 +264,6 @@ unsafe fn draw_face(
                         },
                         brush,
                     );
-                    // Secondary tiny lower-right twinkle dot
                     dc.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: D2D_POINT_2F { x: ex + 0.058, y: ey + 0.065 * open },
@@ -264,32 +275,17 @@ unsafe fn draw_face(
                     brush.SetColor(&feature_dark);
                 }
             }
-            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, gx, ey + 0.31, 0.92, 0.09);
+            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, body_m, gx, ey + 0.31, 0.92, 0.09);
         }
         Expression::Angry => {
-            // Narrowed stern eyes + crisp inward-slanted eyebrows + small frown
             for ex in [lx, rx] {
                 draw_pill_eye(dc, brush, ex, ey + 0.04, 0.125, 0.175 * open);
             }
-            // Left brow slopes down-right; right brow slopes down-left
-            dc.DrawLine(
-                D2D_POINT_2F { x: lx - 0.16, y: ey - 0.22 },
-                D2D_POINT_2F { x: lx + 0.15, y: ey - 0.10 },
-                brush,
-                0.09,
-                Some(&geos.stroke_round),
-            );
-            dc.DrawLine(
-                D2D_POINT_2F { x: rx + 0.16, y: ey - 0.22 },
-                D2D_POINT_2F { x: rx - 0.15, y: ey - 0.10 },
-                brush,
-                0.09,
-                Some(&geos.stroke_round),
-            );
-            draw_geom_at(dc, brush, &geos.frown, &geos.stroke_round, gx, ey + 0.33, 0.95, 0.09);
+            draw_capsule_segment(dc, brush, body_m, lx - 0.16, ey - 0.22, lx + 0.15, ey - 0.10, 0.09);
+            draw_capsule_segment(dc, brush, body_m, rx + 0.16, ey - 0.22, rx - 0.15, ey - 0.10, 0.09);
+            draw_geom_at(dc, brush, &geos.frown, &geos.stroke_round, body_m, gx, ey + 0.33, 0.95, 0.09);
         }
         Expression::Sad => {
-            // Ref #5: droopy downcast half-lidded eyes + small inverted frown arc
             for (idx, ex) in [lx, rx].iter().enumerate() {
                 let h = 0.20 * open;
                 draw_pill_eye(dc, brush, *ex, ey + 0.05, 0.132, h);
@@ -305,44 +301,23 @@ unsafe fn draw_face(
                         brush,
                     );
                     brush.SetColor(&feature_dark);
-                    // Gently drooping outer brows
                     let (y0, y1) = if idx == 0 {
                         (ey - 0.04, ey - 0.12)
                     } else {
                         (ey - 0.12, ey - 0.04)
                     };
-                    dc.DrawLine(
-                        D2D_POINT_2F { x: ex - 0.145, y: y0 },
-                        D2D_POINT_2F { x: ex + 0.145, y: y1 },
-                        brush,
-                        0.07,
-                        Some(&geos.stroke_round),
-                    );
+                    draw_capsule_segment(dc, brush, body_m, ex - 0.145, y0, ex + 0.145, y1, 0.07);
                 }
             }
-            draw_geom_at(dc, brush, &geos.frown, &geos.stroke_round, gx, ey + 0.34, 1.0, 0.09);
+            draw_geom_at(dc, brush, &geos.frown, &geos.stroke_round, body_m, gx, ey + 0.34, 1.0, 0.09);
         }
         Expression::Speechless => {
-            // Deadpan flat horizontal bar eyes + tiny flat straight mouth
             for ex in [lx, rx] {
-                dc.DrawLine(
-                    D2D_POINT_2F { x: ex - 0.14, y: ey + 0.01 },
-                    D2D_POINT_2F { x: ex + 0.14, y: ey + 0.01 },
-                    brush,
-                    0.095,
-                    Some(&geos.stroke_round),
-                );
+                draw_pill_eye(dc, brush, ex, ey + 0.01, 0.16, 0.048);
             }
-            dc.DrawLine(
-                D2D_POINT_2F { x: gx - 0.11, y: ey + 0.31 },
-                D2D_POINT_2F { x: gx + 0.11, y: ey + 0.31 },
-                brush,
-                0.085,
-                Some(&geos.stroke_round),
-            );
+            draw_pill_eye(dc, brush, gx, ey + 0.31, 0.13, 0.043);
         }
         Expression::Surprised => {
-            // Tall wide O-eyes + tiny surprised `o` mouth
             for ex in [lx, rx] {
                 dc.FillEllipse(
                     &D2D1_ELLIPSE {
@@ -363,9 +338,8 @@ unsafe fn draw_face(
             );
         }
         Expression::Sleepy => {
-            // Gently closed drooping curved eyelids (`︶ ︶`) + tiny peaceful dot
-            draw_geom_at(dc, brush, &geos.arc_sleepy_eye, &geos.stroke_round, lx, ey + 0.04, 1.0, 0.095);
-            draw_geom_at(dc, brush, &geos.arc_sleepy_eye, &geos.stroke_round, rx, ey + 0.04, 1.0, 0.095);
+            draw_geom_at(dc, brush, &geos.arc_sleepy_eye, &geos.stroke_round, body_m, lx, ey + 0.04, 1.0, 0.095);
+            draw_geom_at(dc, brush, &geos.arc_sleepy_eye, &geos.stroke_round, body_m, rx, ey + 0.04, 1.0, 0.095);
             dc.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: gx, y: ey + 0.32 },
@@ -376,13 +350,11 @@ unsafe fn draw_face(
             );
         }
         Expression::Shy => {
-            // Soft squinted eyes glancing aside + tiny cute smile
             draw_pill_eye(dc, brush, lx, ey + 0.01, 0.115, 0.175 * open);
             draw_pill_eye(dc, brush, rx, ey + 0.01, 0.115, 0.175 * open);
-            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, gx, ey + 0.29, 0.85, 0.085);
+            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, body_m, gx, ey + 0.29, 0.85, 0.085);
         }
         Expression::Curious => {
-            // Asymmetric curious eyes (right eye wider + raised brow) + tiny curious `o`
             draw_pill_eye(dc, brush, lx, ey + 0.02, 0.118, 0.205 * open);
             draw_pill_eye(dc, brush, rx, ey - 0.03, 0.142, 0.265 * open);
             dc.FillEllipse(
@@ -395,46 +367,76 @@ unsafe fn draw_face(
             );
         }
         Expression::Love => {
-            // Beaming happy crescent eyes (`◠ ◠`) + cute smile
-            draw_geom_at(dc, brush, &geos.arc_happy_eye, &geos.stroke_round, lx, ey + 0.04, 1.0, 0.10);
-            draw_geom_at(dc, brush, &geos.arc_happy_eye, &geos.stroke_round, rx, ey + 0.04, 1.0, 0.10);
-            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, gx, ey + 0.29, 1.0, 0.095);
+            draw_geom_at(dc, brush, &geos.arc_happy_eye, &geos.stroke_round, body_m, lx, ey + 0.04, 1.0, 0.10);
+            draw_geom_at(dc, brush, &geos.arc_happy_eye, &geos.stroke_round, body_m, rx, ey + 0.04, 1.0, 0.10);
+            draw_geom_at(dc, brush, &geos.smile_small, &geos.stroke_round, body_m, gx, ey + 0.29, 1.0, 0.095);
         }
         Expression::Playful => {
-            // Energetic `> <` squeezed playful eyes + wide grin
-            // Left eye `>`
-            dc.DrawLine(
-                D2D_POINT_2F { x: lx - 0.12, y: ey - 0.12 },
-                D2D_POINT_2F { x: lx + 0.11, y: ey },
-                brush,
-                0.095,
-                Some(&geos.stroke_round),
-            );
-            dc.DrawLine(
-                D2D_POINT_2F { x: lx + 0.11, y: ey },
-                D2D_POINT_2F { x: lx - 0.12, y: ey + 0.12 },
-                brush,
-                0.095,
-                Some(&geos.stroke_round),
-            );
-            // Right eye `<`
-            dc.DrawLine(
-                D2D_POINT_2F { x: rx + 0.12, y: ey - 0.12 },
-                D2D_POINT_2F { x: rx - 0.11, y: ey },
-                brush,
-                0.095,
-                Some(&geos.stroke_round),
-            );
-            dc.DrawLine(
-                D2D_POINT_2F { x: rx - 0.11, y: ey },
-                D2D_POINT_2F { x: rx + 0.12, y: ey + 0.12 },
-                brush,
-                0.095,
-                Some(&geos.stroke_round),
-            );
-            draw_geom_at(dc, brush, &geos.smile_wide, &geos.stroke_round, gx, ey + 0.25, 0.92, 0.095);
+            draw_capsule_segment(dc, brush, body_m, lx - 0.12, ey - 0.12, lx + 0.11, ey, 0.095);
+            draw_capsule_segment(dc, brush, body_m, lx + 0.11, ey, lx - 0.12, ey + 0.12, 0.095);
+            draw_capsule_segment(dc, brush, body_m, rx + 0.12, ey - 0.12, rx - 0.11, ey, 0.095);
+            draw_capsule_segment(dc, brush, body_m, rx - 0.11, ey, rx + 0.12, ey + 0.12, 0.095);
+            draw_geom_at(dc, brush, &geos.smile_wide, &geos.stroke_round, body_m, gx, ey + 0.25, 0.92, 0.095);
         }
     }
+}
+
+/// Draws an exact round-capped line segment using analytic `FillRoundedRectangle`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn draw_capsule_segment(
+    dc: &ID2D1DeviceContext5,
+    brush: &ID2D1SolidColorBrush,
+    parent_tf: &Matrix3x2,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt();
+    let r = thickness * 0.5;
+    if len <= 1e-4 {
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: x0, y: y0 },
+                radiusX: r,
+                radiusY: r,
+            },
+            brush,
+        );
+        return;
+    }
+    let c = dx / len;
+    let s = dy / len;
+    let mx = (x0 + x1) * 0.5;
+    let my = (y0 + y1) * 0.5;
+    let half_l = len * 0.5 + r;
+    let local = Matrix3x2 {
+        M11: c,
+        M12: s,
+        M21: -s,
+        M22: c,
+        M31: mx,
+        M32: my,
+    };
+    dc.SetTransform(&(local * (*parent_tf)));
+    dc.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: -half_l,
+                top: -r,
+                right: half_l,
+                bottom: r,
+            },
+            radiusX: r,
+            radiusY: r,
+        },
+        brush,
+    );
+    dc.SetTransform(parent_tf);
 }
 
 #[inline]
@@ -463,19 +465,19 @@ unsafe fn draw_pill_eye(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn draw_geom_at(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
     geo: &ID2D1PathGeometry,
     stroke: &ID2D1StrokeStyle,
+    parent_tf: &Matrix3x2,
     tx: f32,
     ty: f32,
     scale: f32,
     stroke_w: f32,
 ) {
-    let mut cur = Matrix3x2::default();
-    dc.GetTransform(&mut cur);
     let local = Matrix3x2 {
         M11: scale,
         M12: 0.0,
@@ -484,18 +486,16 @@ unsafe fn draw_geom_at(
         M31: tx,
         M32: ty,
     };
-    dc.SetTransform(&(local * cur));
+    dc.SetTransform(&(local * (*parent_tf)));
     dc.DrawGeometry(geo, brush, stroke_w / scale.max(0.1), Some(stroke));
-    dc.SetTransform(&cur);
+    dc.SetTransform(parent_tf);
 }
 
-/// Draws expressive external accent props (anger vein, raindrops, sparkles, sweat drop, `!`, `?`, `Zzz`, hearts)
-/// cleanly around Xiaoyu's head without touching or modifying the core body/hands.
 unsafe fn draw_accent_vfx(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
     geos: &CachedXiaoyuGeos,
-    frame: &XiaoyuFrame<'_>,
+    frame: &XiaoyuFrame,
     is_dark: bool,
     alpha: f32,
     base_tf: &Matrix3x2,
@@ -514,7 +514,6 @@ unsafe fn draw_accent_vfx(
     match vfx {
         AccentVfx::None => {}
         AccentVfx::AngerVein => {
-            // Pulsing classic coral-red anime anger vein mark at upper-right of Xiaoyu's head
             let pulse = 1.0 + (t * 8.5).sin() * 0.14;
             let s = u * 0.34 * pop * pulse;
             let m = to_d2d(Affine2D::srt(s, s, 0.18, rx, ry)) * (*base_tf);
@@ -523,13 +522,13 @@ unsafe fn draw_accent_vfx(
             dc.DrawGeometry(&geos.anger_vein, brush, 0.28, Some(&geos.stroke_round));
         }
         AccentVfx::Raindrops => {
-            // 3 staggered translucent sky-blue raindrops falling from above inside the island!
             let drop_color = if is_dark {
                 rgba(0.46, 0.78, 1.0, 0.85 * alpha)
             } else {
                 rgba(0.18, 0.56, 0.92, 0.82 * alpha)
             };
-            let specs: [(f32, f32, f32); 3] = [(-1.25, 0.0, 0.22), (0.05, 0.36, 0.20), (1.20, 0.68, 0.22)];
+            let specs: [(f32, f32, f32); 3] =
+                [(-1.25, 0.0, 0.22), (0.05, 0.36, 0.20), (1.20, 0.68, 0.22)];
             for (x_off, phase_off, sz) in specs {
                 let p = (t * 0.88 + phase_off).fract();
                 let fade = (p * 4.5).min(1.0) * ((1.0 - p) * 3.2).min(1.0);
@@ -541,12 +540,16 @@ unsafe fn draw_accent_vfx(
                 let s = u * sz * pop;
                 let m = to_d2d(Affine2D::srt(s, s, 0.0, dx, dy)) * (*base_tf);
                 dc.SetTransform(&m);
-                brush.SetColor(&rgba(drop_color.r, drop_color.g, drop_color.b, drop_color.a * fade));
+                brush.SetColor(&rgba(
+                    drop_color.r,
+                    drop_color.g,
+                    drop_color.b,
+                    drop_color.a * fade,
+                ));
                 dc.FillGeometry(&geos.drop, brush, None);
             }
         }
         AccentVfx::Sparkles => {
-            // Twinkling golden-white 4-point sparkles around upper-right & upper-left
             let gold = if is_dark {
                 rgba(1.0, 0.91, 0.56, 0.95 * alpha)
             } else {
@@ -567,7 +570,6 @@ unsafe fn draw_accent_vfx(
             }
         }
         AccentVfx::SweatDrop => {
-            // Translucent cyan sweat drop sliding gently downward near upper-right temple
             let p = (t * 0.52).fract();
             let slide = p * u * 0.42;
             let fade = (p * 5.0).min(1.0) * ((1.0 - p) * 3.0).min(1.0);
@@ -581,7 +583,6 @@ unsafe fn draw_accent_vfx(
             };
             brush.SetColor(&sweat);
             dc.FillGeometry(&geos.drop, brush, None);
-            // Tiny crisp specular dot inside the sweat drop
             brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.80 * alpha * fade));
             dc.FillEllipse(
                 &D2D1_ELLIPSE {
@@ -593,7 +594,6 @@ unsafe fn draw_accent_vfx(
             );
         }
         AccentVfx::Exclamation => {
-            // Crisp popping `!` at upper-right
             let bob = (t * 9.0).sin() * u * 0.05;
             let s = u * 0.36 * pop;
             let m = to_d2d(Affine2D::srt(s, s, 0.16, rx, ry + bob)) * (*base_tf);
@@ -604,13 +604,7 @@ unsafe fn draw_accent_vfx(
                 rgba(0.90, 0.46, 0.10, 0.96 * alpha)
             };
             brush.SetColor(&col);
-            dc.DrawLine(
-                D2D_POINT_2F { x: 0.0, y: -0.82 },
-                D2D_POINT_2F { x: 0.0, y: 0.18 },
-                brush,
-                0.34,
-                Some(&geos.stroke_round),
-            );
+            draw_pill_eye(dc, brush, 0.0, -0.32, 0.17, 0.56);
             dc.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: 0.0, y: 0.72 },
@@ -621,7 +615,6 @@ unsafe fn draw_accent_vfx(
             );
         }
         AccentVfx::QuestionMark => {
-            // Curious bobbing `?` at upper-right
             let bob = (t * 4.2).sin() * u * 0.08;
             let s = u * 0.36 * pop;
             let m = to_d2d(Affine2D::srt(s, s, 0.14, rx, ry + bob)) * (*base_tf);
@@ -643,7 +636,6 @@ unsafe fn draw_accent_vfx(
             );
         }
         AccentVfx::SleepyZzz => {
-            // Two staggered tiny vector `Z` marks drifting gently upward-right
             let col = if is_dark {
                 rgba(0.76, 0.86, 1.0, 0.90 * alpha)
             } else {
@@ -661,31 +653,12 @@ unsafe fn draw_accent_vfx(
                 let m = to_d2d(Affine2D::srt(sz, sz, 0.08, zx, zy)) * (*base_tf);
                 dc.SetTransform(&m);
                 brush.SetColor(&rgba(col.r, col.g, col.b, col.a * fade));
-                dc.DrawLine(
-                    D2D_POINT_2F { x: -0.65, y: -0.65 },
-                    D2D_POINT_2F { x: 0.65, y: -0.65 },
-                    brush,
-                    0.26,
-                    Some(&geos.stroke_round),
-                );
-                dc.DrawLine(
-                    D2D_POINT_2F { x: 0.65, y: -0.65 },
-                    D2D_POINT_2F { x: -0.65, y: 0.65 },
-                    brush,
-                    0.26,
-                    Some(&geos.stroke_round),
-                );
-                dc.DrawLine(
-                    D2D_POINT_2F { x: -0.65, y: 0.65 },
-                    D2D_POINT_2F { x: 0.65, y: 0.65 },
-                    brush,
-                    0.26,
-                    Some(&geos.stroke_round),
-                );
+                draw_capsule_segment(dc, brush, &m, -0.65, -0.65, 0.65, -0.65, 0.26);
+                draw_capsule_segment(dc, brush, &m, 0.65, -0.65, -0.65, 0.65, 0.26);
+                draw_capsule_segment(dc, brush, &m, -0.65, 0.65, 0.65, 0.65, 0.26);
             }
         }
         AccentVfx::FloatingHearts => {
-            // Soft coral-pink floating mini hearts rising gently beside head
             let pink = rgba(1.0, 0.48, 0.64, 0.94 * alpha);
             let count = if frame.expression == Expression::Love { 2 } else { 1 };
             for i in 0..count {
@@ -727,12 +700,10 @@ fn build_cached_geos(dc: &ID2D1DeviceContext5) -> windows::core::Result<CachedXi
     unsafe {
         let factory: ID2D1Factory = dc.GetFactory()?;
 
-        // 1. Xiaoyu body silhouette (exact smooth cubic Bezier dome with gentle concave bottom arch)
         let body = factory.CreatePathGeometry()?;
         {
             let sink = body.Open()?;
             sink.BeginFigure(D2D_POINT_2F { x: 0.0, y: -1.00 }, D2D1_FIGURE_BEGIN_FILLED);
-            // Right dome -> cheek -> right bottom lobe -> concave bottom center
             sink.AddBezier(&D2D1_BEZIER_SEGMENT {
                 point1: D2D_POINT_2F { x: 0.56, y: -1.00 },
                 point2: D2D_POINT_2F { x: 0.96, y: -0.62 },
@@ -753,7 +724,6 @@ fn build_cached_geos(dc: &ID2D1DeviceContext5) -> windows::core::Result<CachedXi
                 point2: D2D_POINT_2F { x: 0.06, y: 0.908 },
                 point3: D2D_POINT_2F { x: 0.0, y: 0.908 },
             });
-            // Mirror left side symmetrically back to top peak
             sink.AddBezier(&D2D1_BEZIER_SEGMENT {
                 point1: D2D_POINT_2F { x: -0.06, y: 0.908 },
                 point2: D2D_POINT_2F { x: -0.12, y: 0.912 },
@@ -778,7 +748,6 @@ fn build_cached_geos(dc: &ID2D1DeviceContext5) -> windows::core::Result<CachedXi
             sink.Close()?;
         }
 
-        // 2. 4-point sparkle star (`✦`)
         let sparkle = factory.CreatePathGeometry()?;
         {
             let sink = sparkle.Open()?;
@@ -807,7 +776,6 @@ fn build_cached_geos(dc: &ID2D1DeviceContext5) -> windows::core::Result<CachedXi
             sink.Close()?;
         }
 
-        // 3. Cute mini heart (`♥`)
         let heart = factory.CreatePathGeometry()?;
         {
             let sink = heart.Open()?;
@@ -836,7 +804,6 @@ fn build_cached_geos(dc: &ID2D1DeviceContext5) -> windows::core::Result<CachedXi
             sink.Close()?;
         }
 
-        // 4. Sleek raindrop / sweat drop (`💧`)
         let drop = factory.CreatePathGeometry()?;
         {
             let sink = drop.Open()?;
@@ -860,22 +827,12 @@ fn build_cached_geos(dc: &ID2D1DeviceContext5) -> windows::core::Result<CachedXi
             sink.Close()?;
         }
 
-        // 5. Tiny curved smile (`◡`, Ref #1, #2, #4, #6)
         let smile_small = build_open_curve(&factory, (-0.125, -0.02), (-0.05, 0.09), (0.05, 0.09), (0.125, -0.02))?;
-
-        // 6. Wide beaming smile (Ref #3)
         let smile_wide = build_open_curve(&factory, (-0.34, -0.04), (-0.16, 0.19), (0.16, 0.19), (0.34, -0.04))?;
-
-        // 7. Cute sad / grumpy frown (`∩`, Ref #5)
         let frown = build_open_curve(&factory, (-0.125, 0.05), (-0.05, -0.06), (0.05, -0.06), (0.125, 0.05))?;
-
-        // 8. Happy crescent eye (`◠`)
         let arc_happy_eye = build_open_curve(&factory, (-0.15, 0.04), (-0.07, -0.14), (0.07, -0.14), (0.15, 0.04))?;
-
-        // 9. Sleepy curved eye (`︶`)
         let arc_sleepy_eye = build_open_curve(&factory, (-0.145, -0.04), (-0.06, 0.11), (0.06, 0.11), (0.145, -0.04))?;
 
-        // 10. Classic anime anger vein (`💢` - 4 crisp inward-curved corner marks)
         let anger_vein = factory.CreatePathGeometry()?;
         {
             let sink = anger_vein.Open()?;
@@ -897,7 +854,6 @@ fn build_cached_geos(dc: &ID2D1DeviceContext5) -> windows::core::Result<CachedXi
             sink.Close()?;
         }
 
-        // 11. Question mark hook (`?`)
         let question_mark = factory.CreatePathGeometry()?;
         {
             let sink = question_mark.Open()?;
@@ -916,7 +872,6 @@ fn build_cached_geos(dc: &ID2D1DeviceContext5) -> windows::core::Result<CachedXi
             sink.Close()?;
         }
 
-        // 12. Shared round cap/join stroke style
         let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
             startCap: D2D1_CAP_STYLE_ROUND,
             endCap: D2D1_CAP_STYLE_ROUND,

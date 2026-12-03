@@ -736,6 +736,7 @@ pub struct IslandRenderer {
     cached_lyric_text: String,
     cached_lyric_width: f32,
     cached_xiaoyu_greeting: &'static str,
+    cached_xiaoyu_greeting_utf16: Vec<u16>,
     cached_xiaoyu_greeting_width: f32,
     xiaoyu_renderer: XiaoyuRenderer,
     wave_out_cache: CachedWaveLayout,
@@ -911,6 +912,7 @@ impl IslandRenderer {
             cached_lyric_text: String::new(),
             cached_lyric_width: 0.0,
             cached_xiaoyu_greeting: "",
+            cached_xiaoyu_greeting_utf16: Vec::new(),
             cached_xiaoyu_greeting_width: 0.0,
             xiaoyu_renderer: XiaoyuRenderer::new(),
             wave_out_cache: CachedWaveLayout::default(),
@@ -1235,7 +1237,7 @@ impl IslandRenderer {
         w
     }
 
-    /// Measures and caches the horizontal width (in DIPs) of a Xiaoyu greeting phrase.
+    /// Measures and caches the horizontal width (in DIPs) and UTF-16 buffer of a Xiaoyu greeting phrase.
     pub fn measure_xiaoyu_greeting_width(&mut self, gpu: &GpuContext, text: &'static str) -> f32 {
         if text.is_empty() {
             return 0.0;
@@ -1243,10 +1245,11 @@ impl IslandRenderer {
         if self.cached_xiaoyu_greeting == text {
             return self.cached_xiaoyu_greeting_width;
         }
+        self.cached_xiaoyu_greeting_utf16.clear();
+        self.cached_xiaoyu_greeting_utf16.extend(text.encode_utf16());
         let w = unsafe {
-            let wide: Vec<u16> = text.encode_utf16().collect();
             if let Ok(layout) = gpu.dwrite_factory.CreateTextLayout(
-                &wide,
+                &self.cached_xiaoyu_greeting_utf16,
                 &self.fmt_compact_lyric_leading,
                 500.0,
                 28.0,
@@ -1265,6 +1268,15 @@ impl IslandRenderer {
         self.cached_xiaoyu_greeting = text;
         self.cached_xiaoyu_greeting_width = w;
         w
+    }
+
+    /// Releases cached Xiaoyu vector geometries & buffers immediately when Xiaoyu becomes dormant.
+    pub fn release_xiaoyu_resources(&mut self) {
+        self.xiaoyu_renderer.clear();
+        self.cached_xiaoyu_greeting = "";
+        self.cached_xiaoyu_greeting_utf16.clear();
+        self.cached_xiaoyu_greeting_utf16.shrink_to_fit();
+        self.cached_xiaoyu_greeting_width = 0.0;
     }
 
     pub fn cached_album_art(&self, media: &MediaSnapshot) -> Option<&ID2D1Bitmap1> {
@@ -1376,7 +1388,7 @@ impl IslandRenderer {
 
     pub fn release_hidden_surfaces(&mut self) {
         self.release_transient_blur_surfaces();
-        self.xiaoyu_renderer.clear();
+        self.release_xiaoyu_resources();
         self.album_art = None;
         self.album_art_key = None;
     }
@@ -1406,8 +1418,8 @@ impl IslandRenderer {
         page_opacity: f32,
         page_blur_pulse: f32,
         lyrics: LyricRenderState<'_>,
-        xiaoyu_compact: Option<&XiaoyuFrame<'_>>,
-        xiaoyu_expanded: Option<&XiaoyuFrame<'_>>,
+        xiaoyu_compact: Option<&XiaoyuFrame>,
+        xiaoyu_expanded: Option<&XiaoyuFrame>,
     ) {
         self.sync_toast_bitmaps(dc, toast);
         self.cover_glow_transition = cover_transition;
@@ -2041,7 +2053,7 @@ impl IslandRenderer {
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
         pill: Rect,
-        frame: &XiaoyuFrame<'_>,
+        frame: &XiaoyuFrame,
         alpha: f32,
     ) {
         let is_dark = cfg.is_dark_effective();
@@ -2062,9 +2074,15 @@ impl IslandRenderer {
                     right: (pill.x + pill.w - 10.0).max(pill.x + 42.0),
                     bottom: pill.y + pill.h + LYRIC_TEXT_OPTICAL_Y_OFFSET,
                 };
-                draw_text_no_snap(
+                if self.cached_xiaoyu_greeting != greeting {
+                    self.cached_xiaoyu_greeting = greeting;
+                    self.cached_xiaoyu_greeting_utf16.clear();
+                    self.cached_xiaoyu_greeting_utf16
+                        .extend(greeting.encode_utf16());
+                }
+                draw_text_utf16_no_snap(
                     dc,
-                    greeting,
+                    &self.cached_xiaoyu_greeting_utf16,
                     &self.fmt_compact_lyric_leading,
                     text_rect,
                     &self.solid_brush,
@@ -2831,7 +2849,7 @@ impl IslandRenderer {
         hover: HitTarget,
         pressed: HitTarget,
         seek_preview: Option<f32>,
-        xiaoyu_expanded: Option<&XiaoyuFrame<'_>>,
+        xiaoyu_expanded: Option<&XiaoyuFrame>,
     ) {
         let is_dark = cfg.is_dark_effective();
         let fg_primary = if is_dark {
@@ -2854,13 +2872,7 @@ impl IslandRenderer {
                     .draw(dc, &self.solid_brush, xy, is_dark, alpha);
                 let headline = xy
                     .greeting
-                    .map(std::borrow::Cow::Borrowed)
-                    .unwrap_or_else(|| {
-                        std::borrow::Cow::Owned(format!(
-                            "小雨助手 · {}",
-                            xy.expression.mood_label_zh()
-                        ))
-                    });
+                    .unwrap_or_else(|| xy.expression.expanded_title_zh());
                 unsafe {
                     self.solid_brush.SetColor(&fg_primary);
                     let r1 = D2D_RECT_F {
@@ -2869,7 +2881,7 @@ impl IslandRenderer {
                         right: pill.x + pill.w - 48.0,
                         bottom: pill.y + 34.0,
                     };
-                    draw_text(dc, &headline, &self.fmt_exp_title, r1, &self.solid_brush);
+                    draw_text(dc, headline, &self.fmt_exp_title, r1, &self.solid_brush);
 
                     self.solid_brush.SetColor(&fg_secondary);
                     let r2 = D2D_RECT_F {
