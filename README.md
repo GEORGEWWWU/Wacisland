@@ -33,7 +33,8 @@
   <a href="#credits">开发者</a>
 </p>
 
-<a href="assets/Wacisland-0.2.0-Poster.png"><img src="assets/Wacisland-0.2.0-Poster.png" width="960" alt="Wacisland v0.2.0 海报，展示汽水音乐实播的常态、展开态和媒体会话翻页按钮" /></a>
+<img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/812e967e-b0c8-4f57-93b0-4c9cfabc251a" />
+
 
 </div>
 
