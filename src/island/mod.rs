@@ -488,7 +488,7 @@ impl IslandWindow {
                 lyric_track_rev: 0,
                 lyric_current: LyricSlotOwned::Empty,
                 lyric_outgoing: LyricSlotOwned::Empty,
-                lyric_slide_spring: Spring::new(1.0, 210.0, 0.14),
+                lyric_slide_spring: Spring::new(1.0, 210.0, 0.0),
                 lyric_elapsed: 1.0,
                 lyric_transition_min_secs: LYRIC_TRANSITION_MIN_SECS,
                 lyric_transitioning: false,
@@ -1240,7 +1240,7 @@ impl IslandWindow {
                 self.lyric_outgoing = LyricSlotOwned::Empty;
                 self.lyric_current = next_slot;
                 self.lyric_transitioning = false;
-                self.lyric_slide_spring = Spring::new(1.0, 210.0, 0.14);
+                self.lyric_slide_spring = Spring::new(1.0, 210.0, 0.0);
                 self.lyric_elapsed = 1.0;
                 self.dirty = true;
             } else if next_slot != self.lyric_current {
@@ -1255,7 +1255,7 @@ impl IslandWindow {
                         LyricTransition::Slide
                         | LyricTransition::SlideBlur
                         | LyricTransition::SlideWave
-                        | LyricTransition::SlideWaveBlur => (210.0, 0.14),
+                        | LyricTransition::SlideWaveBlur => (210.0, 0.0),
                     };
                     self.lyric_transition_min_secs = if matches!(
                         effective_transition,

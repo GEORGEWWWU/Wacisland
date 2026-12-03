@@ -7,7 +7,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1RadialGradientBrush,
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
     D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
@@ -168,7 +169,7 @@ pub fn wave_transition_duration_secs(out_chars: usize, in_chars: usize) -> f32 {
     } else {
         0.0
     };
-    (WAVE_INCOMING_LEAD_SECS + in_spread + 0.36).max(out_spread + 0.24)
+    (WAVE_INCOMING_LEAD_SECS + in_spread + 0.45).max(out_spread + 0.24)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +204,7 @@ fn wave_char_incoming(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32)
     if u <= 0.0 {
         return (WAVE_SLIDE_DISTANCE, 0.0, 1.0);
     }
-    let spring = eval_unit_spring(u, 240.0, 0.14);
+    let spring = eval_unit_spring(u, 260.0, 0.0);
     let dy = WAVE_SLIDE_DISTANCE * (1.0 - spring);
     let alpha = smoothstep(0.0, 0.13, u);
     let blur_w = 1.0 - smoothstep(0.07, 0.24, u);
@@ -648,7 +649,13 @@ mod tests {
         assert!(ibw0 < ibw4);
 
         // After computed transition duration, last character has cleanly settled crisp at dy ~ 0, alpha = 1
+        // and critically-damped spring never overshoots upward (dy >= 0 throughout).
         let dur = wave_transition_duration_secs(n, n);
+        for step in 0..=40 {
+            let t = dur * (step as f32 / 40.0);
+            let (dy, _, _) = wave_char_incoming(t, 0, n);
+            assert!(dy >= -0.01, "unexpected upward overshoot dy={dy} at t={t}");
+        }
         let (end_dy, end_a, end_bw) = wave_char_incoming(dur, n - 1, n);
         assert!(end_dy.abs() < 0.25);
         assert_eq!(end_a, 1.0);
@@ -1989,7 +1996,7 @@ impl IslandRenderer {
                     self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
                 }
                 let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
-                draw_text(
+                draw_text_no_snap(
                     dc,
                     text,
                     &self.fmt_compact_lyric,
@@ -2151,7 +2158,7 @@ impl IslandRenderer {
                     unsafe {
                         self.solid_brush.SetColor(&rgba(tone, tone, tone, final_a));
                     }
-                    draw_text_utf16(
+                    draw_text_utf16_no_snap(
                         dc,
                         slice,
                         &self.fmt_compact_lyric_leading,
@@ -3155,7 +3162,7 @@ fn current_local_time_strings(use_24h: bool) -> (String, String) {
     (compact, date)
 }
 
-fn draw_text_utf16(
+fn draw_text_utf16_no_snap(
     dc: &ID2D1DeviceContext5,
     wide: &[u16],
     fmt: &IDWriteTextFormat,
@@ -3169,10 +3176,33 @@ fn draw_text_utf16(
             fmt,
             &rect,
             brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
     }
+}
+
+fn draw_text_no_snap(
+    dc: &ID2D1DeviceContext5,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let mut inline = [0u16; 128];
+    let long;
+    let wide = if text.len() > inline.len() {
+        long = text.encode_utf16().collect::<Vec<_>>();
+        long.as_slice()
+    } else {
+        let mut len = 0;
+        for unit in text.encode_utf16() {
+            inline[len] = unit;
+            len += 1;
+        }
+        &inline[..len]
+    };
+    draw_text_utf16_no_snap(dc, wide, fmt, rect, brush);
 }
 
 fn draw_text(

@@ -2147,137 +2147,10 @@ impl SettingsWindow {
 
         cursor_y += 86.0 + 10.0;
 
-        // Card 1: Media & Idle Preferences
-        let card = Rect { x: cx, y: cursor_y, w: cw, h: row_h * media_rows };
-        draw_card(&self.dc, card, theme);
-        let mut idx = 0.0;
-
-        let ra = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, ra, IconKind::Cpu,
-            "自动选择媒体会话",
-            "自动优先跟踪正在播放的音乐与媒体会话",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-        );
-        let ta = Rect { x: ra.x + ra.w - 78.0, y: ra.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        push_zone_clipped(&mut self.zones, ControlId::ToggleSmtcAutoSelect, ta);
-        draw_toggle(&self.dc, ta, cfg.smtc_auto_select, self.hovered == Some(ControlId::ToggleSmtcAutoSelect), theme);
-        self.push_reset_btn_clipped(ra, ResetField::SmtcAutoSelect, cfg, theme, view_top);
-        idx += 1.0;
-
-        if !cfg.smtc_auto_select {
-            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
-            let rm = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, rm, IconKind::Music,
-                "手动选择媒体会话",
-                "锁定指定播放器的 SMTC 媒体控制会话",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
-            );
-            let dd_smtc = Rect { x: rm.x + rm.w - 196.0, y: rm.y + (row_h - 26.0) * 0.5, w: 156.0, h: 26.0 };
-            let current_label = self
-                .smtc_session_choices
-                .iter()
-                .find(|(id, _)| id.eq_ignore_ascii_case(&cfg.smtc_manual_source_id))
-                .map(|(_, label)| label.as_str())
-                .unwrap_or(if cfg.smtc_manual_source_id.is_empty() {
-                    if self.smtc_session_choices.is_empty() { "暂无活跃会话" } else { "请选择会话" }
-                } else {
-                    "目标会话未运行"
-                });
-            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::SmtcSession), dd_smtc);
-            draw_dropdown(
-                &self.dc, &mut self.svg, dd_smtc,
-                current_label,
-                matches!(self.open_dropdown, Some((DropdownKind::SmtcSession, _))),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::SmtcSession)),
-                theme, &self.fmt_nav,
-            );
-            self.push_reset_btn_clipped(rm, ResetField::SmtcManualSession, cfg, theme, view_top);
-            idx += 1.0;
-        }
-
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
-        let r1 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r1, IconKind::Music,
-            "胶囊态显示歌曲标题",
-            "关闭后呈现紧凑的纯封面与频谱胶囊",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-        );
-        let t1 = Rect { x: r1.x + r1.w - 78.0, y: r1.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        push_zone_clipped(&mut self.zones, ControlId::ToggleCompactTitle, t1);
-        draw_toggle(&self.dc, t1, cfg.show_compact_title, self.hovered == Some(ControlId::ToggleCompactTitle), theme);
-        self.push_reset_btn_clipped(r1, ResetField::CompactTitle, cfg, theme, view_top);
-        idx += 1.0;
-
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
-        let r2 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r2, IconKind::Sparkles,
-            "WASAPI 实时音频频谱",
-            "系统音频回环零分配 FFT 实时采样频段律动",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-        );
-        let t2 = Rect { x: r2.x + r2.w - 78.0, y: r2.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        push_zone_clipped(&mut self.zones, ControlId::ToggleVisualizer, t2);
-        draw_toggle(&self.dc, t2, cfg.show_visualizer, self.hovered == Some(ControlId::ToggleVisualizer), theme);
-        self.push_reset_btn_clipped(r2, ResetField::Visualizer, cfg, theme, view_top);
-        idx += 1.0;
-
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
-        let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r3, IconKind::Eye,
-            "无媒体时保留待机胶囊",
-            "关闭后在无音频播放时自动完全隐藏灵动岛",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-        );
-        let t3 = Rect { x: r3.x + r3.w - 78.0, y: r3.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        push_zone_clipped(&mut self.zones, ControlId::ToggleShowIdle, t3);
-        draw_toggle(&self.dc, t3, cfg.show_when_idle, self.hovered == Some(ControlId::ToggleShowIdle), theme);
-        self.push_reset_btn_clipped(r3, ResetField::ShowIdle, cfg, theme, view_top);
-        idx += 1.0;
-
-        if cfg.show_when_idle {
-            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
-
-            let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-            let show_time_fmt = cfg.idle_content == IdleContent::Time;
-            let right_reserve = if show_time_fmt { 286.0 } else { 174.0 };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, r4, IconKind::Clock,
-                "待机显示内容",
-                "选择无媒体时显示日期时间或纯空白胶囊",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, right_reserve,
-            );
-            let dd_idle = Rect { x: r4.x + r4.w - 164.0, y: r4.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
-            if show_time_fmt {
-                let dd_time = Rect { x: dd_idle.x - 112.0, y: r4.y + (row_h - 26.0) * 0.5, w: 104.0, h: 26.0 };
-                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::TimeFormat), dd_time);
-                draw_dropdown(
-                    &self.dc, &mut self.svg, dd_time,
-                    DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
-                    matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
-                    theme, &self.fmt_nav,
-                );
-            }
-            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::IdleContent), dd_idle);
-            draw_dropdown(
-                &self.dc, &mut self.svg, dd_idle,
-                DropdownKind::IdleContent.options()[DropdownKind::IdleContent.selected_index(cfg)],
-                matches!(self.open_dropdown, Some((DropdownKind::IdleContent, _))),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleContent)),
-                theme, &self.fmt_nav,
-            );
-            self.push_reset_btn_clipped(r4, ResetField::IdleContent, cfg, theme, view_top);
-        }
-
-        // Card 2: Dedicated Lyrics System Container Card
+        // Card 1: Dedicated Lyrics System Container Card (top priority on Media & Idle page)
         let lyric_card = Rect {
             x: cx,
-            y: card.y + card.h + 12.0,
+            y: cursor_y,
             w: cw,
             h: row_h * lyric_rows,
         };
@@ -2430,6 +2303,138 @@ impl SettingsWindow {
                 );
                 self.push_reset_btn_clipped(lr3, ResetField::LyricTransition, cfg, theme, view_top);
             }
+        }
+
+        // Card 2: Media & Idle Preferences
+        let card = Rect {
+            x: cx,
+            y: lyric_card.y + lyric_card.h + 12.0,
+            w: cw,
+            h: row_h * media_rows,
+        };
+        draw_card(&self.dc, card, theme);
+        let mut idx = 0.0;
+
+        let ra = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, ra, IconKind::Cpu,
+            "自动选择媒体会话",
+            "自动优先跟踪正在播放的音乐与媒体会话",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let ta = Rect { x: ra.x + ra.w - 78.0, y: ra.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleSmtcAutoSelect, ta);
+        draw_toggle(&self.dc, ta, cfg.smtc_auto_select, self.hovered == Some(ControlId::ToggleSmtcAutoSelect), theme);
+        self.push_reset_btn_clipped(ra, ResetField::SmtcAutoSelect, cfg, theme, view_top);
+        idx += 1.0;
+
+        if !cfg.smtc_auto_select {
+            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+            let rm = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, rm, IconKind::Music,
+                "手动选择媒体会话",
+                "锁定指定播放器的 SMTC 媒体控制会话",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
+            );
+            let dd_smtc = Rect { x: rm.x + rm.w - 196.0, y: rm.y + (row_h - 26.0) * 0.5, w: 156.0, h: 26.0 };
+            let current_label = self
+                .smtc_session_choices
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(&cfg.smtc_manual_source_id))
+                .map(|(_, label)| label.as_str())
+                .unwrap_or(if cfg.smtc_manual_source_id.is_empty() {
+                    if self.smtc_session_choices.is_empty() { "暂无活跃会话" } else { "请选择会话" }
+                } else {
+                    "目标会话未运行"
+                });
+            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::SmtcSession), dd_smtc);
+            draw_dropdown(
+                &self.dc, &mut self.svg, dd_smtc,
+                current_label,
+                matches!(self.open_dropdown, Some((DropdownKind::SmtcSession, _))),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::SmtcSession)),
+                theme, &self.fmt_nav,
+            );
+            self.push_reset_btn_clipped(rm, ResetField::SmtcManualSession, cfg, theme, view_top);
+            idx += 1.0;
+        }
+
+        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+        let r1 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r1, IconKind::Music,
+            "胶囊态显示歌曲标题",
+            "关闭后呈现紧凑的纯封面与频谱胶囊",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let t1 = Rect { x: r1.x + r1.w - 78.0, y: r1.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleCompactTitle, t1);
+        draw_toggle(&self.dc, t1, cfg.show_compact_title, self.hovered == Some(ControlId::ToggleCompactTitle), theme);
+        self.push_reset_btn_clipped(r1, ResetField::CompactTitle, cfg, theme, view_top);
+        idx += 1.0;
+
+        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+        let r2 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r2, IconKind::Sparkles,
+            "WASAPI 实时音频频谱",
+            "系统音频回环零分配 FFT 实时采样频段律动",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let t2 = Rect { x: r2.x + r2.w - 78.0, y: r2.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleVisualizer, t2);
+        draw_toggle(&self.dc, t2, cfg.show_visualizer, self.hovered == Some(ControlId::ToggleVisualizer), theme);
+        self.push_reset_btn_clipped(r2, ResetField::Visualizer, cfg, theme, view_top);
+        idx += 1.0;
+
+        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+        let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r3, IconKind::Eye,
+            "无媒体时保留待机胶囊",
+            "关闭后在无音频播放时自动完全隐藏灵动岛",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let t3 = Rect { x: r3.x + r3.w - 78.0, y: r3.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleShowIdle, t3);
+        draw_toggle(&self.dc, t3, cfg.show_when_idle, self.hovered == Some(ControlId::ToggleShowIdle), theme);
+        self.push_reset_btn_clipped(r3, ResetField::ShowIdle, cfg, theme, view_top);
+        idx += 1.0;
+
+        if cfg.show_when_idle {
+            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+
+            let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+            let show_time_fmt = cfg.idle_content == IdleContent::Time;
+            let right_reserve = if show_time_fmt { 286.0 } else { 174.0 };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, r4, IconKind::Clock,
+                "待机显示内容",
+                "选择无媒体时显示日期时间或纯空白胶囊",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, right_reserve,
+            );
+            let dd_idle = Rect { x: r4.x + r4.w - 164.0, y: r4.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
+            if show_time_fmt {
+                let dd_time = Rect { x: dd_idle.x - 112.0, y: r4.y + (row_h - 26.0) * 0.5, w: 104.0, h: 26.0 };
+                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::TimeFormat), dd_time);
+                draw_dropdown(
+                    &self.dc, &mut self.svg, dd_time,
+                    DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
+                    matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
+                    theme, &self.fmt_nav,
+                );
+            }
+            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::IdleContent), dd_idle);
+            draw_dropdown(
+                &self.dc, &mut self.svg, dd_idle,
+                DropdownKind::IdleContent.options()[DropdownKind::IdleContent.selected_index(cfg)],
+                matches!(self.open_dropdown, Some((DropdownKind::IdleContent, _))),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleContent)),
+                theme, &self.fmt_nav,
+            );
+            self.push_reset_btn_clipped(r4, ResetField::IdleContent, cfg, theme, view_top);
         }
 
         unsafe {
