@@ -53,9 +53,20 @@ pub enum LyricDisplayCue<'a> {
     Countdown { remaining_secs: f32 },
 }
 
+/// Maximum number of concurrent SMTC sessions tracked for multi-session timeline keep-alive.
+const MAX_TRACKED_SESSIONS: usize = 8;
+/// Grace window before evicting a vanished SMTC session (absorbs transient WinRT hiccups).
+const SESSION_EVICT_GRACE: Duration = Duration::from_secs(3);
+
+/// Canonical per-session track identity key used to prevent cross-track / cross-session residue.
+pub fn make_track_key(app_id: &str, title: &str, artist: &str) -> String {
+    format!("{}\0{}\0{}", app_id.to_ascii_lowercase(), title.trim(), artist.trim())
+}
+
 #[derive(Debug, Clone)]
 pub struct LyricTrack {
     pub track_revision: u64,
+    pub track_key: String,
     pub source: LyricSource,
     pub score: i32,
     pub lines: Vec<LyricLine>,
@@ -117,6 +128,19 @@ impl LyricTrack {
             }
         }
 
+        // End-of-song residue guard: once playback reaches the end of the track past the final
+        // lyric line, clear the finished song's last line instead of leaving it stuck on screen.
+        if i + 1 == self.lines.len() {
+            if let Some(dur) = self.duration_secs {
+                if dur > 10.0
+                    && effective_secs >= (dur - 0.35).max(0.0)
+                    && effective_secs >= self.lines[i].time_secs + 4.0
+                {
+                    return LyricDisplayCue::None;
+                }
+            }
+        }
+
         // Hold current line cleanly until the next line starts
         LyricDisplayCue::Line(self.lines[i].text.as_str())
     }
@@ -150,6 +174,7 @@ impl CacheKey {
 struct FetchJob {
     generation: u64,
     track_revision: u64,
+    track_key: String,
     query: TrackQuery,
     mode: LyricSourceMode,
     manual_source: LyricSource,
@@ -165,12 +190,16 @@ enum WorkerMsg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RequestSignature {
     track_revision: u64,
+    track_key: String,
     mode: LyricSourceMode,
     manual_source: LyricSource,
 }
 
+type SharedLyricCache = Arc<Mutex<VecDeque<(CacheKey, Arc<LyricTrack>)>>>;
+
 pub struct LyricController {
     current: Arc<Mutex<Option<Arc<LyricTrack>>>>,
+    cache: SharedLyricCache,
     generation: Arc<AtomicU64>,
     active_cancel: Mutex<Arc<AtomicBool>>,
     last_sig: Mutex<Option<RequestSignature>>,
@@ -181,11 +210,13 @@ pub struct LyricController {
 impl LyricController {
     pub fn start() -> Self {
         let current = Arc::new(Mutex::new(None));
+        let cache: SharedLyricCache = Arc::new(Mutex::new(VecDeque::with_capacity(CACHE_CAPACITY)));
         let generation = Arc::new(AtomicU64::new(0));
         let notify_hwnd = Arc::new(Mutex::new(0isize));
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerMsg>();
 
         let cur_clone = Arc::clone(&current);
+        let cache_clone = Arc::clone(&cache);
         let gen_clone = Arc::clone(&generation);
         let hwnd_clone = Arc::clone(&notify_hwnd);
 
@@ -193,11 +224,12 @@ impl LyricController {
             .name("wacisland-lyrics".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                lyrics_worker_loop(cmd_rx, cur_clone, gen_clone, hwnd_clone);
+                lyrics_worker_loop(cmd_rx, cur_clone, cache_clone, gen_clone, hwnd_clone);
             });
 
         Self {
             current,
+            cache,
             generation,
             active_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             last_sig: Mutex::new(None),
@@ -218,7 +250,12 @@ impl LyricController {
 
     /// Cancels in-flight fetches and clears current lyrics (e.g., session ended or lyrics disabled).
     pub fn clear(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut cur) = self.current.lock() {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            *cur = None;
+        } else {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
         if let Ok(mut c) = self.active_cancel.lock() {
             c.store(true, Ordering::Relaxed);
             *c = Arc::new(AtomicBool::new(false));
@@ -226,14 +263,12 @@ impl LyricController {
         if let Ok(mut sig) = self.last_sig.lock() {
             *sig = None;
         }
-        if let Ok(mut cur) = self.current.lock() {
-            *cur = None;
-        }
         let _ = self.cmd_tx.send(WorkerMsg::Clear);
     }
 
     /// Synchronizes lyric fetching with the latest SMTC snapshot and user config.
-    /// Triggers a new fetch only when track identity or lyric source settings actually change.
+    /// Serves cached tracks synchronously in 0ms (zero flash on multi-session switch-back),
+    /// and atomically clears stale lyrics on cache miss or ineligible tracks.
     pub fn sync_media(&self, media: &MediaSnapshot, cfg: &AppConfig) {
         if !cfg.lyrics_enabled || !media.has_session {
             let had_any = self.last_sig.lock().is_ok_and(|g| g.is_some())
@@ -244,8 +279,10 @@ impl LyricController {
             return;
         }
 
+        let track_key = make_track_key(&media.app_id, &media.title, &media.artist);
         let sig = RequestSignature {
             track_revision: media.track_revision,
+            track_key: track_key.clone(),
             mode: cfg.lyrics_source_mode,
             manual_source: cfg.lyrics_manual_source,
         };
@@ -259,15 +296,19 @@ impl LyricController {
             *last = Some(sig);
         }
 
-        // Cancel any previous in-flight fetch & clear stale lyrics immediately on track change!
-        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Cancel any previous in-flight fetch; bump generation under `current` lock so a
+        // finishing background worker can NEVER race past us and write stale lyrics!
+        let next_gen = if let Ok(mut cur) = self.current.lock() {
+            let g = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            *cur = None;
+            g
+        } else {
+            self.generation.fetch_add(1, Ordering::SeqCst) + 1
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut active) = self.active_cancel.lock() {
             active.store(true, Ordering::Relaxed);
             *active = Arc::clone(&cancel);
-        }
-        if let Ok(mut cur) = self.current.lock() {
-            *cur = None;
         }
 
         if !is_eligible_for_lyrics(&media.app_id, &media.title, &media.artist) {
@@ -284,9 +325,35 @@ impl LyricController {
             return;
         }
 
+        // 0ms synchronous LRU cache lookup: instant keep-alive when switching back to a
+        // previously fetched session (eliminates 60ms blank flash & unnecessary worker hops).
+        let cache_key = CacheKey::from_request(cfg.lyrics_source_mode, cfg.lyrics_manual_source, &query);
+        if let Ok(mut cache) = self.cache.lock() {
+            if let Some(pos) = cache.iter().position(|(k, _)| k == &cache_key) {
+                if let Some((_, cached)) = cache.remove(pos) {
+                    let retagged = Arc::new(LyricTrack {
+                        track_revision: media.track_revision,
+                        track_key: track_key.clone(),
+                        source: cached.source,
+                        score: cached.score,
+                        lines: cached.lines.clone(),
+                        duration_secs: cached.duration_secs,
+                    });
+                    cache.push_front((cache_key, cached));
+                    if let Ok(mut cur) = self.current.lock() {
+                        if self.generation.load(Ordering::SeqCst) == next_gen {
+                            *cur = Some(retagged);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
         let _ = self.cmd_tx.send(WorkerMsg::Fetch(FetchJob {
             generation: next_gen,
             track_revision: media.track_revision,
+            track_key,
             query,
             mode: cfg.lyrics_source_mode,
             manual_source: cfg.lyrics_manual_source,
@@ -324,6 +391,7 @@ fn post_lyrics_updated(notify_hwnd: &Arc<Mutex<isize>>) {
 fn lyrics_worker_loop(
     rx: Receiver<WorkerMsg>,
     current: Arc<Mutex<Option<Arc<LyricTrack>>>>,
+    shared_cache: SharedLyricCache,
     generation: Arc<AtomicU64>,
     notify_hwnd: Arc<Mutex<isize>>,
 ) {
@@ -338,9 +406,6 @@ fn lyrics_worker_loop(
             std::mem::size_of_val(&priority) as u32,
         );
     }
-
-    let mut cache: VecDeque<(CacheKey, Option<Arc<LyricTrack>>)> =
-        VecDeque::with_capacity(CACHE_CAPACITY);
 
     loop {
         let first = match rx.recv() {
@@ -389,26 +454,41 @@ fn lyrics_worker_loop(
         );
 
         // Cache hit (zero network latency!)
-        if let Some(pos) = cache.iter().position(|(k, _)| k == &cache_key) {
-            if let Some((_, cached)) = cache.remove(pos) {
-                let retagged = cached.as_ref().map(|t| {
-                    Arc::new(LyricTrack {
+        let cached_hit = if let Ok(mut cache) = shared_cache.lock() {
+            if let Some(pos) = cache.iter().position(|(k, _)| k == &cache_key) {
+                cache.remove(pos).map(|(_, cached)| {
+                    let retagged = Arc::new(LyricTrack {
                         track_revision: pending_job.track_revision,
-                        source: t.source,
-                        score: t.score,
-                        lines: t.lines.clone(),
-                        duration_secs: t.duration_secs,
-                    })
-                });
-                cache.push_front((cache_key, cached));
-                if generation.load(Ordering::SeqCst) == pending_job.generation {
-                    if let Ok(mut cur) = current.lock() {
-                        *cur = retagged;
-                    }
-                    post_lyrics_updated(&notify_hwnd);
-                }
-                continue;
+                        track_key: pending_job.track_key.clone(),
+                        source: cached.source,
+                        score: cached.score,
+                        lines: cached.lines.clone(),
+                        duration_secs: cached.duration_secs,
+                    });
+                    cache.push_front((cache_key.clone(), cached));
+                    retagged
+                })
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(retagged) = cached_hit {
+            let committed = if let Ok(mut cur) = current.lock() {
+                if generation.load(Ordering::SeqCst) == pending_job.generation {
+                    *cur = Some(retagged);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if committed {
+                post_lyrics_updated(&notify_hwnd);
+            }
+            continue;
         }
 
         let t0 = Instant::now();
@@ -446,6 +526,7 @@ fn lyrics_worker_loop(
             );
             Arc::new(LyricTrack {
                 track_revision: pending_job.track_revision,
+                track_key: pending_job.track_key.clone(),
                 source: m.source,
                 score: m.score,
                 lines: m.lines,
@@ -467,17 +548,28 @@ fn lyrics_worker_loop(
         }
 
         // Cache successful matches (skip caching pure timeouts/misses so transient failures can recover)
-        if result_arc.is_some() {
-            if cache.len() >= CACHE_CAPACITY {
-                cache.pop_back();
+        if let Some(ref arc) = result_arc {
+            if let Ok(mut cache) = shared_cache.lock() {
+                cache.retain(|(k, _)| k != &cache_key);
+                if cache.len() >= CACHE_CAPACITY {
+                    cache.pop_back();
+                }
+                cache.push_front((cache_key, Arc::clone(arc)));
             }
-            cache.push_front((cache_key, result_arc.clone()));
         }
 
-        if generation.load(Ordering::SeqCst) == pending_job.generation {
-            if let Ok(mut cur) = current.lock() {
+        // Check generation INSIDE `current.lock()` so a stale worker can NEVER overwrite a newer track!
+        let committed = if let Ok(mut cur) = current.lock() {
+            if generation.load(Ordering::SeqCst) == pending_job.generation {
                 *cur = result_arc;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if committed {
             post_lyrics_updated(&notify_hwnd);
         }
     }
@@ -578,18 +670,12 @@ pub fn pick_best_auto_match(results: Vec<SourceMatch>) -> Option<SourceMatch> {
 }
 
 // ---------------------------------------------------------------------------
-// Unified Timeline Engine: Real SMTC Timeline + Virtual Stopwatch Timeline
+// Multi-Session Unified Timeline Engine: Real SMTC Timeline + Virtual Keep-Alive
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct RecentSlot {
-    track_key: String,
-    position_secs: f64,
-    saved_at: Instant,
-}
-
-pub struct LyricTimeline {
-    track_revision: u64,
+struct SessionTimelineState {
+    app_id: String,
     track_key: String,
     using_real_timeline: bool,
     /// Monotonic smoothed position for real SMTC timelines (prevents backwards jitter).
@@ -597,12 +683,49 @@ pub struct LyricTimeline {
     mono_valid: bool,
     /// Virtual stopwatch state for players without SMTC timeline (NetEase, KuGou, etc.).
     virtual_pos_secs: f64,
-    last_tick_at: Instant,
+    virtual_duration_secs: f64,
     was_playing: bool,
     /// Post-seek settle window so stale SMTC polls right after user drag don't snap back.
     seek_settle_until: Option<Instant>,
-    /// 4-slot recent track ring buffer so quick session switches preserve virtual position.
-    recent_slots: VecDeque<RecentSlot>,
+    last_seen_at: Instant,
+}
+
+impl SessionTimelineState {
+    fn new(app_id: String, track_key: String, using_real_timeline: bool, is_playing: bool, now: Instant) -> Self {
+        Self {
+            app_id,
+            track_key,
+            using_real_timeline,
+            mono_pos_secs: 0.0,
+            mono_valid: false,
+            virtual_pos_secs: 0.0,
+            virtual_duration_secs: 0.0,
+            was_playing: is_playing,
+            seek_settle_until: None,
+            last_seen_at: now,
+        }
+    }
+
+    fn apply_virtual_bounds(&mut self, is_playing: bool) {
+        if self.virtual_duration_secs > 10.0 {
+            if self.virtual_pos_secs >= self.virtual_duration_secs + 1.0 && is_playing {
+                // Single-track repeat wraparound
+                self.virtual_pos_secs = 0.0;
+            } else if self.virtual_pos_secs > self.virtual_duration_secs {
+                self.virtual_pos_secs = self.virtual_duration_secs;
+            }
+        }
+        if self.virtual_pos_secs < 0.0 {
+            self.virtual_pos_secs = 0.0;
+        }
+    }
+}
+
+pub struct LyricTimeline {
+    active_app_id: String,
+    last_tick_at: Instant,
+    /// Per-session timeline states kept alive across multi-session switches (bounded to 8).
+    sessions: Vec<SessionTimelineState>,
 }
 
 impl Default for LyricTimeline {
@@ -614,131 +737,181 @@ impl Default for LyricTimeline {
 impl LyricTimeline {
     pub fn new() -> Self {
         Self {
-            track_revision: 0,
-            track_key: String::new(),
-            using_real_timeline: false,
-            mono_pos_secs: 0.0,
-            mono_valid: false,
-            virtual_pos_secs: 0.0,
+            active_app_id: String::new(),
             last_tick_at: Instant::now(),
-            was_playing: false,
-            seek_settle_until: None,
-            recent_slots: VecDeque::with_capacity(4),
+            sessions: Vec::with_capacity(MAX_TRACKED_SESSIONS),
         }
     }
 
     /// Called immediately when the user drags the expanded progress bar in Wacisland.
     pub fn notify_user_seek(&mut self, target_secs: f64) {
+        let now = Instant::now();
         let clamped = target_secs.max(0.0);
-        self.mono_pos_secs = clamped;
-        self.mono_valid = true;
-        self.virtual_pos_secs = clamped;
-        self.last_tick_at = Instant::now();
-        self.seek_settle_until = Some(Instant::now() + Duration::from_millis(1200));
+        if let Some(s) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.app_id.eq_ignore_ascii_case(&self.active_app_id))
+        {
+            s.mono_pos_secs = clamped;
+            s.mono_valid = true;
+            s.virtual_pos_secs = clamped;
+            s.seek_settle_until = Some(now + Duration::from_millis(1200));
+        }
+        self.last_tick_at = now;
     }
 
-    /// Advances the timeline and returns the current playback position in seconds.
+    /// Advances the active session AND all background sessions in `media.available_sessions`,
+    /// returning the active session's current playback position in seconds.
     pub fn advance(&mut self, media: &MediaSnapshot, track: Option<&LyricTrack>) -> f64 {
-        let now = Instant::now();
+        self.advance_at(media, track, Instant::now())
+    }
+
+    fn advance_at(&mut self, media: &MediaSnapshot, track: Option<&LyricTrack>, now: Instant) -> f64 {
         let dt = now
             .saturating_duration_since(self.last_tick_at)
             .as_secs_f64()
-            .clamp(0.0, 1.0);
+            .clamp(0.0, 3600.0);
         self.last_tick_at = now;
 
+        // 1) Multi-session keep-alive: keep background virtual sessions ticking if playing,
+        //    frozen if paused, and invalidate background real-timeline monotonic clamps so
+        //    switching back syncs immediately to fresh SMTC position.
+        for entry in &media.available_sessions {
+            if media.has_session && entry.source_id.eq_ignore_ascii_case(&media.app_id) {
+                continue;
+            }
+            if let Some(s) = self
+                .sessions
+                .iter_mut()
+                .find(|s| s.app_id.eq_ignore_ascii_case(&entry.source_id))
+            {
+                s.last_seen_at = now;
+                if !s.using_real_timeline {
+                    if entry.is_playing && s.was_playing {
+                        s.virtual_pos_secs += dt;
+                    }
+                    s.was_playing = entry.is_playing;
+                    s.apply_virtual_bounds(entry.is_playing);
+                } else {
+                    s.mono_valid = false;
+                    s.seek_settle_until = None;
+                    s.was_playing = entry.is_playing;
+                }
+            }
+        }
+
+        // 2) Evict closed sessions (zero stale residue when a player is closed & reopened).
+        if !media.has_session && media.available_sessions.is_empty() {
+            self.sessions.clear();
+            self.active_app_id.clear();
+            return 0.0;
+        }
+        self.sessions.retain(|s| {
+            let is_active = media.has_session && s.app_id.eq_ignore_ascii_case(&media.app_id);
+            let in_available = media
+                .available_sessions
+                .iter()
+                .any(|e| e.source_id.eq_ignore_ascii_case(&s.app_id));
+            is_active
+                || in_available
+                || now.saturating_duration_since(s.last_seen_at) < SESSION_EVICT_GRACE
+        });
+
         if !media.has_session {
-            self.track_revision = 0;
-            self.track_key.clear();
-            self.mono_valid = false;
-            self.virtual_pos_secs = 0.0;
-            self.was_playing = false;
+            self.active_app_id.clear();
             return 0.0;
         }
 
-        // Track change detection
-        let mut just_changed = false;
-        if media.track_revision != self.track_revision {
-            just_changed = true;
-            // Save outgoing virtual slot for possible quick switch-back
-            if !self.track_key.is_empty() && !self.using_real_timeline {
-                self.save_recent_slot(self.track_key.clone(), self.virtual_pos_secs, now);
+        // 3) Active session lookup / switch detection
+        let switched_session = !self.active_app_id.eq_ignore_ascii_case(&media.app_id);
+        self.active_app_id = media.app_id.clone();
+
+        let new_key = make_track_key(&media.app_id, &media.title, &media.artist);
+        let mut just_changed_track = false;
+        let idx = if let Some(i) = self
+            .sessions
+            .iter()
+            .position(|s| s.app_id.eq_ignore_ascii_case(&media.app_id))
+        {
+            i
+        } else {
+            just_changed_track = true;
+            if self.sessions.len() >= MAX_TRACKED_SESSIONS {
+                if let Some((oldest_idx, _)) = self
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.last_seen_at)
+                {
+                    self.sessions.remove(oldest_idx);
+                }
             }
+            self.sessions.push(SessionTimelineState::new(
+                media.app_id.clone(),
+                new_key.clone(),
+                media.has_timeline(),
+                media.is_playing,
+                now,
+            ));
+            self.sessions.len() - 1
+        };
 
-            let new_key = format!("{}\0{}\0{}", media.app_id, media.title, media.artist);
-            let restored = self.take_fresh_recent_slot(&new_key, now);
+        let s = &mut self.sessions[idx];
+        s.last_seen_at = now;
 
-            self.track_revision = media.track_revision;
-            self.track_key = new_key;
-            self.using_real_timeline = media.has_timeline();
-            self.mono_valid = false;
-            self.seek_settle_until = None;
-            self.virtual_pos_secs = restored.unwrap_or(0.0);
-            self.was_playing = media.is_playing;
+        if s.track_key != new_key {
+            just_changed_track = true;
+            s.track_key = new_key;
+            s.using_real_timeline = media.has_timeline();
+            s.mono_valid = false;
+            s.seek_settle_until = None;
+            s.virtual_pos_secs = 0.0;
+            s.virtual_duration_secs = 0.0;
+            s.was_playing = media.is_playing;
+        } else if switched_session && media.has_timeline() {
+            // Re-entering a real-timeline session: accept fresh SMTC position immediately
+            s.mono_valid = false;
+            s.seek_settle_until = None;
         }
 
-        // Case 1: SMTC provides a real timeline (best case: millisecond-accurate + seek-aware!)
+        if let Some(dur) = track.and_then(|t| t.duration_secs) {
+            if dur > 10.0 {
+                s.virtual_duration_secs = dur;
+            }
+        }
+
+        // Case 1: SMTC provides a real timeline (millisecond-accurate + seek-aware)
         if media.has_timeline() {
-            self.using_real_timeline = true;
-            if let Some(until) = self.seek_settle_until {
+            s.using_real_timeline = true;
+            if let Some(until) = s.seek_settle_until {
                 if now < until {
                     if media.is_playing {
-                        self.mono_pos_secs =
-                            (self.mono_pos_secs + dt).clamp(0.0, media.duration_secs);
+                        s.mono_pos_secs =
+                            (s.mono_pos_secs + dt.min(1.0)).clamp(0.0, media.duration_secs);
                     }
-                    self.was_playing = media.is_playing;
-                    return self.mono_pos_secs;
+                    s.was_playing = media.is_playing;
+                    return s.mono_pos_secs;
                 }
-                self.seek_settle_until = None;
+                s.seek_settle_until = None;
             }
 
             let raw = media.live_position_secs();
-            if !self.mono_valid || raw >= self.mono_pos_secs || (self.mono_pos_secs - raw) > 1.0 {
-                // Normal forward progress OR genuine backward seek (> 1.0s)
-                self.mono_pos_secs = raw;
-                self.mono_valid = true;
+            if !s.mono_valid || raw >= s.mono_pos_secs || (s.mono_pos_secs - raw) > 1.0 {
+                s.mono_pos_secs = raw;
+                s.mono_valid = true;
             }
-            self.was_playing = media.is_playing;
-            return self.mono_pos_secs;
+            s.was_playing = media.is_playing;
+            return s.mono_pos_secs;
         }
 
         // Case 2: SMTC does NOT provide a timeline (NetEase Cloud Music, KuGou, etc.)
-        // Run virtual stopwatch starting from track change, bounded by fetched track/lyric duration.
-        self.using_real_timeline = false;
-        if !just_changed && media.is_playing && self.was_playing {
-            self.virtual_pos_secs += dt;
+        s.using_real_timeline = false;
+        if !just_changed_track && media.is_playing && s.was_playing {
+            s.virtual_pos_secs += dt;
         }
-        self.was_playing = media.is_playing;
-
-        let virtual_duration = track.and_then(|t| t.duration_secs).unwrap_or(0.0);
-        if virtual_duration > 10.0 {
-            if self.virtual_pos_secs >= virtual_duration + 1.0 && media.is_playing {
-                // Single-track repeat wraparound
-                self.virtual_pos_secs = 0.0;
-            } else if self.virtual_pos_secs > virtual_duration {
-                self.virtual_pos_secs = virtual_duration;
-            }
-        }
-
-        self.virtual_pos_secs.max(0.0)
-    }
-
-    fn save_recent_slot(&mut self, track_key: String, position_secs: f64, now: Instant) {
-        self.recent_slots.retain(|s| s.track_key != track_key);
-        if self.recent_slots.len() >= 4 {
-            self.recent_slots.pop_back();
-        }
-        self.recent_slots.push_front(RecentSlot {
-            track_key,
-            position_secs,
-            saved_at: now,
-        });
-    }
-
-    fn take_fresh_recent_slot(&mut self, track_key: &str, now: Instant) -> Option<f64> {
-        let pos = self.recent_slots.iter().position(|s| {
-            s.track_key == track_key && now.saturating_duration_since(s.saved_at) < Duration::from_secs(30)
-        })?;
-        self.recent_slots.remove(pos).map(|s| s.position_secs)
+        s.was_playing = media.is_playing;
+        s.apply_virtual_bounds(media.is_playing);
+        s.virtual_pos_secs
     }
 }
 
@@ -838,6 +1011,7 @@ mod tests {
     fn binary_search_respects_delay_offset() {
         let track = LyricTrack {
             track_revision: 1,
+            track_key: make_track_key("qqmusic.exe", "Song", "Artist"),
             source: LyricSource::QqMusic,
             score: 90,
             lines: vec![
@@ -857,6 +1031,7 @@ mod tests {
     fn holds_current_line_and_triggers_ktv_countdown_on_intro_and_interlude() {
         let track = LyricTrack {
             track_revision: 1,
+            track_key: make_track_key("qqmusic.exe", "晴天", "周杰伦"),
             source: LyricSource::QqMusic,
             score: 100,
             lines: vec![
@@ -877,6 +1052,84 @@ mod tests {
         assert_eq!(track.display_cue_at(45.0), LyricDisplayCue::Line("从出生那年就飘着"));
         assert!(matches!(track.display_cue_at(48.0), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.0).abs() < 0.01));
         assert_eq!(track.display_cue_at(50.0), LyricDisplayCue::Line("刮风这天我试过握着你手"));
+        // End-of-song outro residue guard: clears final lyric once track reaches end
+        assert_eq!(track.display_cue_at(268.8), LyricDisplayCue::None);
+    }
+
+    #[test]
+    fn multi_session_keeps_background_virtual_timeline_alive_and_evicts_closed() {
+        use crate::smtc::SmtcSessionEntry;
+
+        let t0 = Instant::now();
+        let mut tl = LyricTimeline::new();
+        tl.last_tick_at = t0;
+
+        let netease_entry = |playing: bool| SmtcSessionEntry {
+            source_id: "cloudmusic.exe".into(),
+            display_name: "网易云音乐".into(),
+            is_playing: playing,
+        };
+        let edge_entry = |playing: bool| SmtcSessionEntry {
+            source_id: "msedge.exe".into(),
+            display_name: "Edge".into(),
+            is_playing: playing,
+        };
+
+        // 1) NetEase (no SMTC timeline) starts playing Song A
+        let netease_snap = |playing: bool, rev: u64, title: &str, sessions: Vec<SmtcSessionEntry>| MediaSnapshot {
+            has_session: true,
+            is_playing: playing,
+            app_id: "cloudmusic.exe".into(),
+            title: title.into(),
+            artist: "Singer".into(),
+            duration_secs: 0.0,
+            track_revision: rev,
+            available_sessions: sessions,
+            captured_at: t0,
+            ..MediaSnapshot::default()
+        };
+
+        let s1 = netease_snap(true, 1, "Song A", vec![netease_entry(true), edge_entry(false)]);
+        assert_eq!(tl.advance_at(&s1, None, t0), 0.0);
+
+        // Advance 10s on NetEase -> 10.0s
+        let t1 = t0 + Duration::from_secs(10);
+        assert!((tl.advance_at(&s1, None, t1) - 10.0).abs() < 0.01);
+
+        // 2) Switch to Edge for 15s while NetEase KEEPS PLAYING in background
+        let edge_snap = |netease_playing: bool| MediaSnapshot {
+            has_session: true,
+            is_playing: true,
+            app_id: "msedge.exe".into(),
+            title: "Video".into(),
+            artist: "".into(),
+            position_secs: 5.0,
+            duration_secs: 300.0,
+            track_revision: 2,
+            available_sessions: vec![edge_entry(true), netease_entry(netease_playing)],
+            captured_at: t1,
+            ..MediaSnapshot::default()
+        };
+        let t2 = t1 + Duration::from_secs(15);
+        let _ = tl.advance_at(&edge_snap(true), None, t2);
+
+        // 3) NetEase pauses in background for 60s (far beyond old 30s timeout!)
+        let t3 = t2 + Duration::from_secs(60);
+        let _ = tl.advance_at(&edge_snap(false), None, t3);
+
+        // 4) Switch BACK to NetEase (same Song A): position MUST be preserved at ~25.0s (10 + 15), NOT 0!
+        let s_back = netease_snap(false, 3, "Song A", vec![netease_entry(false), edge_entry(true)]);
+        let pos_back = tl.advance_at(&s_back, None, t3);
+        assert!((pos_back - 25.0).abs() < 0.05, "expected ~25.0s, got {pos_back}");
+
+        // 5) Track changes on NetEase to Song B -> immediately resets to 0.0 (zero residue!)
+        let s_next = netease_snap(true, 4, "Song B", vec![netease_entry(true)]);
+        assert_eq!(tl.advance_at(&s_next, None, t3 + Duration::from_millis(50)), 0.0);
+
+        // 6) All sessions close -> internal session table evicted completely
+        let empty = MediaSnapshot::default();
+        assert_eq!(tl.advance_at(&empty, None, t3 + Duration::from_secs(5)), 0.0);
+        assert!(tl.sessions.is_empty());
     }
 
     #[test]

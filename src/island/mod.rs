@@ -323,6 +323,7 @@ pub struct IslandWindow {
     // Real-time synced lyrics timeline & nonlinear spring transition state
     lyric_timeline: LyricTimeline,
     lyric_track_rev: u64,
+    lyric_track_key: String,
     lyric_current: LyricSlotOwned,
     lyric_outgoing: LyricSlotOwned,
     lyric_slide_spring: Spring,
@@ -486,6 +487,7 @@ impl IslandWindow {
                 toast_expires_at: None,
                 lyric_timeline: LyricTimeline::new(),
                 lyric_track_rev: 0,
+                lyric_track_key: String::new(),
                 lyric_current: LyricSlotOwned::Empty,
                 lyric_outgoing: LyricSlotOwned::Empty,
                 lyric_slide_spring: Spring::new(1.0, 210.0, 0.0),
@@ -1198,9 +1200,35 @@ impl IslandWindow {
         };
         self.dirty |= art_changed || previous_transition != self.cover_transition;
 
-        let matched_lyric_track = lyric_track
-            .filter(|t| cfg.lyrics_enabled && displayed_media.has_session && t.track_revision == displayed_media.track_revision);
-        let lyric_pos_secs = self.lyric_timeline.advance(displayed_media, matched_lyric_track);
+        let live_track_key = if media.has_session {
+            crate::lyrics::make_track_key(&media.app_id, &media.title, &media.artist)
+        } else {
+            String::new()
+        };
+        let displayed_track_key = if displayed_media.has_session {
+            crate::lyrics::make_track_key(
+                &displayed_media.app_id,
+                &displayed_media.title,
+                &displayed_media.artist,
+            )
+        } else {
+            String::new()
+        };
+        let live_matched_lyric = lyric_track.filter(|t| {
+            cfg.lyrics_enabled
+                && media.has_session
+                && t.track_revision == media.track_revision
+                && t.track_key == live_track_key
+        });
+        // Always advance timeline with the real live SMTC snapshot (never frozen pager outgoing)
+        // so active & background sessions stay accurately synchronized across session switches.
+        let lyric_pos_secs = self.lyric_timeline.advance(media, live_matched_lyric);
+        let matched_lyric_track = lyric_track.filter(|t| {
+            cfg.lyrics_enabled
+                && displayed_media.has_session
+                && t.track_revision == displayed_media.track_revision
+                && t.track_key == displayed_track_key
+        });
         let next_cue = matched_lyric_track.map_or(LyricDisplayCue::None, |t| {
             let eff = (lyric_pos_secs + cfg.lyrics_offset_secs as f64).max(0.0);
             t.display_cue_at(eff)
@@ -1209,7 +1237,7 @@ impl IslandWindow {
         let mut lyric_just_started = false;
         let effective_transition = cfg.effective_lyric_transition();
 
-        if !displayed_media.has_session || !cfg.lyrics_enabled {
+        if !displayed_media.has_session || !cfg.lyrics_enabled || matched_lyric_track.is_none() {
             if !self.lyric_current.is_empty()
                 || !self.lyric_outgoing.is_empty()
                 || self.lyric_transitioning
@@ -1223,6 +1251,7 @@ impl IslandWindow {
                 self.dirty = true;
             }
             self.lyric_track_rev = displayed_media.track_revision;
+            self.lyric_track_key = displayed_track_key;
         } else {
             let (next_slot, next_rem) = match next_cue {
                 LyricDisplayCue::None => (LyricSlotOwned::Empty, 0.0),
@@ -1235,8 +1264,11 @@ impl IslandWindow {
                 self.lyric_countdown_remaining = next_rem;
             }
 
-            if displayed_media.track_revision != self.lyric_track_rev {
+            if displayed_media.track_revision != self.lyric_track_rev
+                || displayed_track_key != self.lyric_track_key
+            {
                 self.lyric_track_rev = displayed_media.track_revision;
+                self.lyric_track_key = displayed_track_key;
                 self.lyric_outgoing = LyricSlotOwned::Empty;
                 self.lyric_current = next_slot;
                 self.lyric_transitioning = false;
