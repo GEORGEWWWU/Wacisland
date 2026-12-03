@@ -29,31 +29,54 @@ use crate::physics::{clamp01, lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
 use crate::toast::ToastNotification;
 
-pub const MIN_CANVAS_W_DIP: f32 = 500.0;
+pub const MIN_CANVAS_W_DIP: f32 = 680.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
 pub const CANVAS_H_DIP: f32 = 224.0;
+pub const LYRIC_COUNTDOWN_CONTENT_W: f32 = 44.0;
 const NEUTRAL_ACCENT: [f32; 3] = [0.34, 0.74, 1.0];
-const LYRIC_BLUR_PAD_X: f32 = 6.0;
+const LYRIC_BLUR_PAD_X: f32 = 10.0;
 const LYRIC_BLUR_LANE_H: f32 = 28.0;
-const LYRIC_SLIDE_DISTANCE: f32 = 10.5;
-const LYRIC_PEAK_BLUR_SIGMA: f32 = 1.9;
+const LYRIC_SLIDE_DISTANCE: f32 = 13.0;
+const LYRIC_SLIDE_BLUR_SIGMA: f32 = 3.2;
+const LYRIC_PURE_BLUR_SIGMA: f32 = 3.6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricContent<'a> {
+    Empty,
+    Text(&'a str),
+    Countdown,
+}
+
+impl LyricContent<'_> {
+    pub fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct LyricRenderState<'a> {
-    pub current: Option<&'a str>,
-    pub outgoing: Option<&'a str>,
-    /// 0.0..=1.0 transition progress (`1.0` = settled).
-    pub transition_progress: f32,
+    pub current: LyricContent<'a>,
+    pub outgoing: LyricContent<'a>,
+    pub transitioning: bool,
+    /// Nonlinear damped spring value (starts at 0.0, springs organically to 1.0).
+    pub spring_value: f32,
+    /// Monotonic transition elapsed seconds (for strictly non-reversing opacity & blur).
+    pub elapsed_secs: f32,
     pub transition_mode: LyricTransition,
+    /// Countdown remaining seconds in `(0.0, COUNTDOWN_WINDOW_SECS]` when showing KTV dots.
+    pub countdown_remaining: f32,
 }
 
 impl Default for LyricRenderState<'_> {
     fn default() -> Self {
         Self {
-            current: None,
-            outgoing: None,
-            transition_progress: 1.0,
+            current: LyricContent::Empty,
+            outgoing: LyricContent::Empty,
+            transitioning: false,
+            spring_value: 1.0,
+            elapsed_secs: 1.0,
             transition_mode: LyricTransition::SlideBlur,
+            countdown_remaining: 0.0,
         }
     }
 }
@@ -65,42 +88,55 @@ struct LyricLayerKinematics {
     blur_sigma: f32,
 }
 
-/// Fast-out, smooth-in (急出缓入) cubic ease-out curve.
-#[inline]
-fn ease_out_cubic(p: f32) -> f32 {
-    let inv = 1.0 - clamp01(p);
-    1.0 - inv * inv * inv
-}
-
 fn lyric_transition_kinematics(
-    progress: f32,
+    spring_val: f32,
+    elapsed: f32,
     mode: LyricTransition,
     allow_blur: bool,
 ) -> (LyricLayerKinematics, LyricLayerKinematics) {
-    let p = clamp01(progress);
-    let e = ease_out_cubic(p);
+    let t = elapsed.max(0.0);
     let use_slide = matches!(mode, LyricTransition::SlideBlur | LyricTransition::Slide);
     let use_blur = allow_blur && matches!(mode, LyricTransition::SlideBlur | LyricTransition::Blur);
 
-    let (out_alpha, in_alpha) = if mode == LyricTransition::Blur {
-        (1.0 - smoothstep(0.0, 0.56, p), smoothstep(0.24, 0.88, p))
+    // Outgoing glides upward along a crisp nonlinear exponential curve (never reverses).
+    let out_dy = if use_slide {
+        -LYRIC_SLIDE_DISTANCE * (1.0 - (-8.5 * t).exp())
     } else {
-        (1.0 - smoothstep(0.0, 0.62, p), smoothstep(0.14, 0.84, p))
+        0.0
+    };
+    // Incoming rises along the real nonlinear damped harmonic spring (organic velocity + subtle settle).
+    let in_dy = if use_slide {
+        LYRIC_SLIDE_DISTANCE * (1.0 - spring_val)
+    } else {
+        0.0
     };
 
-    let out_dy = if use_slide { -LYRIC_SLIDE_DISTANCE * e } else { 0.0 };
-    let in_dy = if use_slide { LYRIC_SLIDE_DISTANCE * (1.0 - e) } else { 0.0 };
+    let (out_alpha, in_alpha) = match mode {
+        LyricTransition::Blur => (
+            1.0 - smoothstep(0.0, 0.24, t),
+            smoothstep(0.09, 0.34, t),
+        ),
+        LyricTransition::Slide => (
+            1.0 - smoothstep(0.0, 0.22, t),
+            smoothstep(0.05, 0.26, t),
+        ),
+        LyricTransition::SlideBlur => (
+            1.0 - smoothstep(0.0, 0.23, t),
+            smoothstep(0.05, 0.28, t),
+        ),
+    };
 
-    let (out_sigma, in_sigma) = if use_blur && p < 0.999 {
-        let s_out = if mode == LyricTransition::Blur {
-            LYRIC_PEAK_BLUR_SIGMA * smoothstep(0.0, 0.56, p)
+    let (out_sigma, in_sigma) = if use_blur {
+        let peak = if mode == LyricTransition::Blur {
+            LYRIC_PURE_BLUR_SIGMA
         } else {
-            LYRIC_PEAK_BLUR_SIGMA * smoothstep(0.0, 0.62, p)
+            LYRIC_SLIDE_BLUR_SIGMA
         };
+        let s_out = peak * (1.0 - (-10.5 * t).exp());
         let s_in = if mode == LyricTransition::Blur {
-            LYRIC_PEAK_BLUR_SIGMA * (1.0 - smoothstep(0.24, 0.94, p))
+            peak * (1.0 - smoothstep(0.09, 0.40, t))
         } else {
-            LYRIC_PEAK_BLUR_SIGMA * (1.0 - smoothstep(0.14, 0.92, p))
+            peak * (1.0 - smoothstep(0.05, 0.36, t))
         };
         (s_out, s_in)
     } else {
@@ -195,15 +231,30 @@ struct MediaHeader {
     art: Rect,
     title: Rect,
     title_scale: f32,
+    /// Constant final DirectWrite width for expanded title & artist (immune to spring overshoot!).
+    expanded_title_lane: f32,
     visualizer: Rect,
     progress: f32,
 }
 
 impl MediaHeader {
-    fn new(pill: Rect, compact_width: f32, show_visualizer: bool, has_metadata: bool) -> Self {
+    fn new(
+        pill: Rect,
+        compact_width: f32,
+        expanded_width: f32,
+        show_visualizer: bool,
+        has_metadata: bool,
+    ) -> Self {
         // Keep the compact layout fixed around the spring's final crossing.
         let t = smoothstep(32.0, 142.0, pill.h);
-        let inset = (compact_width - pill.w).clamp(0.0, 5.0) * 0.5 * (1.0 - t);
+        // Only apply gentle rebound inset on small collapse undershoots (<= 6dp),
+        // never on large compact-to-compact lyric width changes.
+        let undershoot = compact_width - pill.w;
+        let inset = if undershoot > 0.0 && undershoot <= 6.0 {
+            undershoot * 0.5 * (1.0 - t)
+        } else {
+            0.0
+        };
         let art_size = lerp(18.0, 50.0, t);
         let art = Rect {
             x: pill.x + lerp(6.0, 16.0, t) - inset,
@@ -216,7 +267,8 @@ impl MediaHeader {
         let title_h = 17.0 * title_scale;
         let compact_reserve = if show_visualizer { 32.0 } else { 8.0 };
         let reserve = lerp(compact_reserve, 44.0, t) - inset;
-        let compact_lane = compact_width - 31.0 - compact_reserve;
+        let compact_lane = (compact_width - 31.0 - compact_reserve).max(1.0);
+        let expanded_title_lane = (expanded_width - 78.0 - 44.0).max(40.0);
         let title_lane = lerp(compact_lane, pill.w.max(compact_lane), t) * title_scale;
         // Anchor compact vertical center to the fixed 28dp compact height (14dp)
         // so height-spring rebound never jitters the title or cover vertically.
@@ -239,6 +291,7 @@ impl MediaHeader {
             art,
             title,
             title_scale,
+            expanded_title_lane,
             visualizer,
             progress: t,
         }
@@ -309,6 +362,7 @@ mod tests {
                             h: 28.0,
                         },
                         compact,
+                        326.0,
                         visualizer,
                         true,
                     );
@@ -326,12 +380,15 @@ mod tests {
                                 h,
                             },
                             compact,
+                            326.0,
                             visualizer,
                             true,
                         );
                         if height.value <= 28.0 && compact <= 326.0 {
                             assert!((header.title.w - settled.title.w).abs() < 0.001);
                         }
+                        // Expanded title layout lane stays strictly invariant to pill.w spring bounce
+                        assert_eq!(header.expanded_title_lane, settled.expanded_title_lane);
                         assert!(header.art.y >= 10.0);
                         assert!(header.art.y + header.art.h <= 10.0 + h);
                     }
@@ -369,29 +426,35 @@ mod tests {
     }
 
     #[test]
-    fn lyric_kinematics_use_ease_out_and_low_radius_blur() {
-        use super::{lyric_transition_kinematics, LyricTransition, LYRIC_PEAK_BLUR_SIGMA};
+    fn lyric_kinematics_use_nonlinear_spring_and_visible_blur() {
+        use super::{lyric_transition_kinematics, LyricTransition, LYRIC_SLIDE_BLUR_SIGMA};
+        // Mid-transition with nonlinear spring rising cleanly
         let (out_mid, in_mid) =
-            lyric_transition_kinematics(0.5, LyricTransition::SlideBlur, true);
-        // Cubic ease-out at p=0.5 has moved 87.5% of travel distance (fast out, smooth settle)
-        assert!(out_mid.dy < -9.0 && out_mid.dy > -10.0);
-        assert!(in_mid.dy > 1.0 && in_mid.dy < 1.5);
-        assert!(out_mid.blur_sigma <= LYRIC_PEAK_BLUR_SIGMA && out_mid.blur_sigma > 0.5);
-        assert!(in_mid.blur_sigma <= LYRIC_PEAK_BLUR_SIGMA && in_mid.blur_sigma > 0.3);
+            lyric_transition_kinematics(0.75, 0.14, LyricTransition::SlideBlur, true);
+        assert!(out_mid.dy < -8.0);
+        assert!(in_mid.dy > 2.0 && in_mid.dy < 4.5);
+        assert!(out_mid.blur_sigma > 2.2 && out_mid.blur_sigma <= LYRIC_SLIDE_BLUR_SIGMA);
+        assert!(in_mid.blur_sigma > 1.8 && in_mid.blur_sigma <= LYRIC_SLIDE_BLUR_SIGMA);
+
+        // Nonlinear spring overshoot moves incoming slightly past 0 then settles cleanly
+        let (_, in_over) =
+            lyric_transition_kinematics(1.04, 0.28, LyricTransition::SlideBlur, true);
+        assert!(in_over.dy < 0.0);
 
         // Slide-only / performance mode disables blur completely
         let (out_slide, in_slide) =
-            lyric_transition_kinematics(0.4, LyricTransition::Slide, true);
+            lyric_transition_kinematics(0.6, 0.12, LyricTransition::Slide, true);
         assert_eq!(out_slide.blur_sigma, 0.0);
         assert_eq!(in_slide.blur_sigma, 0.0);
         assert!(out_slide.dy < 0.0 && in_slide.dy > 0.0);
 
-        // Blur-only disables vertical slide
+        // Blur-only disables vertical slide and provides visible optical blur
         let (out_blur, in_blur) =
-            lyric_transition_kinematics(0.4, LyricTransition::Blur, true);
+            lyric_transition_kinematics(0.5, 0.16, LyricTransition::Blur, true);
         assert_eq!(out_blur.dy, 0.0);
         assert_eq!(in_blur.dy, 0.0);
-        assert!(out_blur.blur_sigma > 0.0);
+        assert!(out_blur.blur_sigma > 2.5);
+        assert!(in_blur.blur_sigma > 2.0);
     }
 }
 
@@ -412,6 +475,8 @@ pub struct IslandRenderer {
 
     dpi: f32,
     blur_effect: Option<ID2D1Effect>,
+    lyric_blur_effect_out: Option<ID2D1Effect>,
+    lyric_blur_effect_in: Option<ID2D1Effect>,
     offscreen_content: Option<ID2D1Bitmap1>,
     lyric_blur_out: Option<ID2D1Bitmap1>,
     lyric_blur_in: Option<ID2D1Bitmap1>,
@@ -461,7 +526,7 @@ impl IslandRenderer {
             font,
             11.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
@@ -572,6 +637,8 @@ impl IslandRenderer {
             fmt_toast_time,
             dpi,
             blur_effect: None,
+            lyric_blur_effect_out: None,
+            lyric_blur_effect_in: None,
             offscreen_content: None,
             lyric_blur_out: None,
             lyric_blur_in: None,
@@ -992,9 +1059,17 @@ impl IslandRenderer {
         if self.offscreen_content.is_some()
             || self.lyric_blur_out.is_some()
             || self.lyric_blur_in.is_some()
+            || self.lyric_blur_effect_out.is_some()
+            || self.lyric_blur_effect_in.is_some()
         {
             unsafe {
                 if let Some(effect) = self.blur_effect.take() {
+                    effect.SetInput(0, None, true);
+                }
+                if let Some(effect) = self.lyric_blur_effect_out.take() {
+                    effect.SetInput(0, None, true);
+                }
+                if let Some(effect) = self.lyric_blur_effect_in.take() {
                     effect.SetInput(0, None, true);
                 }
             }
@@ -1175,6 +1250,7 @@ impl IslandRenderer {
             MediaHeader::new(
                 slide_pill,
                 compact_width,
+                cfg.expanded_width,
                 cfg.show_visualizer,
                 !metadata.is_empty(),
             )
@@ -1186,46 +1262,61 @@ impl IslandRenderer {
             Rect::default()
         };
 
-        // Pre-render subtle low-radius lyric blur surfaces BEFORE main SwapChain BeginDraw
-        // so album cover & visualizer remain 100% crisp and zero SetTarget switches happen mid-pass.
+        // Pre-render subtle lyric blur surfaces onto TWO independent ID2D1Effects BEFORE main SwapChain BeginDraw
+        // so outgoing & incoming never overwrite each other in Direct2D's deferred command buffer,
+        // and album cover & visualizer remain 100% crisp.
         let lyric_allow_blur = allow_blur && !cfg.performance_mode;
-        let (kin_out, kin_in) =
-            lyric_transition_kinematics(lyrics.transition_progress, lyrics.transition_mode, lyric_allow_blur);
+        let (kin_out, kin_in) = lyric_transition_kinematics(
+            lyrics.spring_value,
+            lyrics.elapsed_secs,
+            lyrics.transition_mode,
+            lyric_allow_blur,
+        );
         let has_compact_lyric = toast.is_none()
             && media.has_session
-            && (lyrics.current.is_some() || (lyrics.transition_progress < 0.999 && lyrics.outgoing.is_some()));
+            && (!lyrics.current.is_empty() || (lyrics.transitioning && !lyrics.outgoing.is_empty()));
         let compact_lyric_alpha = header
             .as_ref()
             .map_or(0.0, |h| 1.0 - smoothstep(0.04, 0.36, h.progress));
         let pre_blur_out = sigma == 0.0
             && has_compact_lyric
             && compact_lyric_alpha > 0.01
-            && lyrics.transition_progress < 0.999
-            && lyrics.outgoing.is_some()
+            && lyrics.transitioning
+            && !lyrics.outgoing.is_empty()
             && kin_out.alpha > 0.01
-            && kin_out.blur_sigma > 0.15;
+            && kin_out.blur_sigma > 0.06;
         let pre_blur_in = sigma == 0.0
             && has_compact_lyric
             && compact_lyric_alpha > 0.01
-            && lyrics.transition_progress < 0.999
-            && lyrics.current.is_some()
+            && lyrics.transitioning
+            && !lyrics.current.is_empty()
             && kin_in.alpha > 0.01
-            && kin_in.blur_sigma > 0.15;
+            && kin_in.blur_sigma > 0.06;
 
         let mut prepared_lyric_out: Option<(ID2D1Bitmap1, f32)> = None;
         let mut prepared_lyric_in: Option<(ID2D1Bitmap1, f32)> = None;
 
         if (pre_blur_out || pre_blur_in) && header.is_some() {
             let hdr = header.as_ref().unwrap();
-            let lane_w_dip = (hdr.title.w + LYRIC_BLUR_PAD_X * 2.0).max(32.0);
+            let lane_left = hdr.art.x + hdr.art.w + 8.0;
+            let lane_right = if cfg.show_visualizer {
+                hdr.visualizer.x - 7.0
+            } else {
+                slide_pill.x + slide_pill.w - 8.0
+            };
+            let live_lane_w = (lane_right - lane_left).max(32.0);
+            let lyric_bmp_w_dip = live_lane_w + LYRIC_BLUR_PAD_X * 2.0;
             let scale = self.dpi / 96.0;
-            let px_w = ((lane_w_dip * scale).ceil() as u32).clamp(32, 12288);
+            let px_w = ((lyric_bmp_w_dip * scale).ceil() as u32).clamp(32, 12288);
             let px_h = ((LYRIC_BLUR_LANE_H * scale).ceil() as u32).clamp(16, 256);
 
-            if self.blur_effect.is_none() {
-                self.blur_effect = gpu.create_gaussian_blur_effect(dc).ok();
+            if self.lyric_blur_effect_out.is_none() {
+                self.lyric_blur_effect_out = gpu.create_gaussian_blur_effect(dc).ok();
             }
-            if self.blur_effect.is_some() {
+            if self.lyric_blur_effect_in.is_none() {
+                self.lyric_blur_effect_in = gpu.create_gaussian_blur_effect(dc).ok();
+            }
+            if self.lyric_blur_effect_out.is_some() && self.lyric_blur_effect_in.is_some() {
                 // Reuse existing tiny lyric bitmaps if large enough; grow only when needed.
                 let need_realloc = self.lyric_blur_out.is_none()
                     || self.lyric_blur_in.is_none()
@@ -1243,34 +1334,34 @@ impl IslandRenderer {
                 }
 
                 let tone = if cfg.is_dark_effective() { 0.97 } else { 0.09 };
-                let text_top = (LYRIC_BLUR_LANE_H - 17.0) * 0.5;
+                let center_x = lyric_bmp_w_dip * 0.5;
                 if pre_blur_out {
-                    if let (Some(text), Some(bmp)) = (lyrics.outgoing, self.lyric_blur_out.clone()) {
-                        if self.render_lyric_to_offscreen(
+                    if let Some(bmp) = self.lyric_blur_out.clone() {
+                        if self.render_lyric_slot_to_offscreen(
                             dc,
                             &bmp,
-                            text,
+                            lyrics.outgoing,
                             tone,
                             0.97 * compact_lyric_alpha * kin_out.alpha,
-                            LYRIC_BLUR_PAD_X,
-                            text_top + kin_out.dy,
-                            lane_w_dip - LYRIC_BLUR_PAD_X,
+                            center_x,
+                            LYRIC_BLUR_LANE_H * 0.5 + kin_out.dy,
+                            lyrics.countdown_remaining,
                         ) {
                             prepared_lyric_out = Some((bmp, kin_out.blur_sigma));
                         }
                     }
                 }
                 if pre_blur_in {
-                    if let (Some(text), Some(bmp)) = (lyrics.current, self.lyric_blur_in.clone()) {
-                        if self.render_lyric_to_offscreen(
+                    if let Some(bmp) = self.lyric_blur_in.clone() {
+                        if self.render_lyric_slot_to_offscreen(
                             dc,
                             &bmp,
-                            text,
+                            lyrics.current,
                             tone,
                             0.97 * compact_lyric_alpha * kin_in.alpha,
-                            LYRIC_BLUR_PAD_X,
-                            text_top + kin_in.dy,
-                            lane_w_dip - LYRIC_BLUR_PAD_X,
+                            center_x,
+                            LYRIC_BLUR_LANE_H * 0.5 + kin_in.dy,
+                            lyrics.countdown_remaining,
                         ) {
                             prepared_lyric_in = Some((bmp, kin_in.blur_sigma));
                         }
@@ -1587,16 +1678,16 @@ impl IslandRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_lyric_to_offscreen(
+    fn render_lyric_slot_to_offscreen(
         &self,
         dc: &ID2D1DeviceContext5,
         target: &ID2D1Bitmap1,
-        text: &str,
+        slot: LyricContent<'_>,
         tone: f32,
         alpha: f32,
-        left: f32,
-        top: f32,
-        right: f32,
+        center_x: f32,
+        center_y: f32,
+        countdown_remaining: f32,
     ) -> bool {
         unsafe {
             dc.SetTarget(target);
@@ -1604,25 +1695,103 @@ impl IslandRenderer {
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
-            draw_text(
-                dc,
-                text,
-                &self.fmt_compact_lyric,
-                D2D_RECT_F {
-                    left,
-                    top,
-                    right: right.max(left + 1.0),
-                    bottom: top + 17.0,
-                },
-                &self.solid_brush,
-            );
+            self.draw_lyric_slot_direct(dc, slot, tone, alpha, center_x, center_y, countdown_remaining);
             dc.EndDraw(None, None).is_ok()
         }
     }
 
-    fn composite_blurred_bitmap_at(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lyric_slot_direct(
         &self,
+        dc: &ID2D1DeviceContext5,
+        slot: LyricContent<'_>,
+        tone: f32,
+        alpha: f32,
+        center_x: f32,
+        center_y: f32,
+        countdown_remaining: f32,
+    ) {
+        if alpha <= 0.005 {
+            return;
+        }
+        match slot {
+            LyricContent::Empty => {}
+            LyricContent::Text(text) => {
+                unsafe {
+                    self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
+                }
+                draw_text(
+                    dc,
+                    text,
+                    &self.fmt_compact_lyric,
+                    D2D_RECT_F {
+                        left: center_x - 3000.0,
+                        top: center_y - 8.5,
+                        right: center_x + 3000.0,
+                        bottom: center_y + 8.5,
+                    },
+                    &self.solid_brush,
+                );
+            }
+            LyricContent::Countdown => {
+                self.draw_ktv_countdown_dots(dc, tone, alpha, center_x, center_y, countdown_remaining);
+            }
+        }
+    }
+
+    /// Draws KTV-style 3-dot vocal entry countdown (`● ● ●` -> `● ● ○` -> `● ○ ○`).
+    fn draw_ktv_countdown_dots(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        tone: f32,
+        alpha: f32,
+        center_x: f32,
+        center_y: f32,
+        remaining_secs: f32,
+    ) {
+        let window = crate::lyrics::COUNTDOWN_WINDOW_SECS as f32;
+        let beat = (window / 3.0).max(0.1);
+        let spacing = 10.5_f32;
+        let base_r = 2.6_f32;
+
+        // Dots 0, 1, 2 represent 1s, 2s, 3s remaining (extinguishing smoothly right-to-left: 3 -> 2 -> 1 -> SING)
+        for i in 0..3 {
+            let dot_end = (i as f32) * beat;
+            let dot_start = dot_end + beat;
+            // Lit while remaining_secs > dot_end; smoothly dims during its beat or stays bright until its turn
+            let (dot_alpha, scale) = if remaining_secs >= dot_start {
+                // Waiting beat (still fully lit)
+                (0.92, 1.0)
+            } else if remaining_secs > dot_end {
+                // Active countdown beat: gentle rhythmic pulse then smooth fade
+                let local_p = clamp01((dot_start - remaining_secs) / beat);
+                let pulse = 1.0 + 0.16 * (1.0 - local_p).powi(2);
+                let fade = lerp(0.96, 0.24, smoothstep(0.60, 1.0, local_p));
+                (fade, pulse)
+            } else {
+                // Already counted down (soft dimmed dot)
+                (0.22, 0.86)
+            };
+
+            let x = center_x + ((i as f32) - 1.0) * spacing;
+            let r = base_r * scale;
+            unsafe {
+                self.solid_brush
+                    .SetColor(&rgba(tone, tone, tone, alpha * dot_alpha));
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x, y: center_y },
+                        radiusX: r,
+                        radiusY: r,
+                    },
+                    &self.solid_brush,
+                );
+            }
+        }
+    }
+
+    fn composite_lyric_blurred(
+        effect: Option<&ID2D1Effect>,
         dc: &ID2D1DeviceContext5,
         source: &ID2D1Bitmap1,
         sigma: f32,
@@ -1630,7 +1799,7 @@ impl IslandRenderer {
         dest_y: f32,
     ) -> bool {
         unsafe {
-            let Some(effect) = &self.blur_effect else { return false };
+            let Some(effect) = effect else { return false };
             effect.SetInput(0, source, true);
             let _ = set_effect_f32(
                 effect,
@@ -1704,188 +1873,261 @@ impl IslandRenderer {
         }
 
         let tone = if is_dark { 0.97 } else { 0.09 };
-        let lyric_active = lyrics.current.is_some()
-            || (lyrics.transition_progress < 0.999 && lyrics.outgoing.is_some());
+        let lyric_active =
+            !lyrics.current.is_empty() || (lyrics.transitioning && !lyrics.outgoing.is_empty());
         let compact_lyric_alpha = if lyric_active {
             1.0 - smoothstep(0.04, 0.36, t)
         } else {
             0.0
         };
 
-        // Compact-only real-time synced lyric (NEVER shown in expanded state!)
-        if compact_lyric_alpha > 0.01 && header.title.w > 0.0 {
-            let clip_left = (header.art.x + header.art.w + 1.5).min(header.title.x);
-            let clip_right = if cfg.show_visualizer {
-                (header.visualizer.x - 1.5).max(header.title.x + header.title.w)
+        // Compact-only real-time synced lyric / KTV countdown (NEVER shown in expanded state!)
+        if compact_lyric_alpha > 0.01 {
+            let lane_left = header.art.x + header.art.w + 8.0;
+            let lane_right = if cfg.show_visualizer {
+                header.visualizer.x - 7.0
             } else {
-                pill.x + pill.w - 2.0
+                pill.x + pill.w - 8.0
             };
-            let clip_rect = D2D_RECT_F {
-                left: clip_left,
-                top: pill.y + 1.0,
-                right: clip_right,
-                bottom: pill.y + pill.h - 1.0,
-            };
-            unsafe {
-                dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            }
-
-            if lyrics.transition_progress < 0.999 {
-                // Outgoing line
-                if let Some(out_text) = lyrics.outgoing {
-                    if kin_out.alpha > 0.01 {
-                        let drew_blur = blurred_lyric_out.is_some_and(|(bmp, s)| {
-                            self.composite_blurred_bitmap_at(
-                                dc,
-                                bmp,
-                                *s,
-                                header.title.x - LYRIC_BLUR_PAD_X,
-                                pill.y,
-                            )
-                        });
-                        if !drew_blur {
-                            unsafe {
-                                self.solid_brush.SetColor(&rgba(
-                                    tone,
-                                    tone,
-                                    tone,
-                                    0.97 * compact_lyric_alpha * kin_out.alpha,
-                                ));
-                            }
-                            draw_text(
-                                dc,
-                                out_text,
-                                &self.fmt_compact_lyric,
-                                D2D_RECT_F {
-                                    left: header.title.x,
-                                    top: header.title.y + kin_out.dy,
-                                    right: header.title.x + header.title.w + 4.0,
-                                    bottom: header.title.y + kin_out.dy + 17.0,
-                                },
-                                &self.solid_brush,
-                            );
-                        }
-                    }
-                }
-                // Incoming line
-                if let Some(in_text) = lyrics.current {
-                    if kin_in.alpha > 0.01 {
-                        let drew_blur = blurred_lyric_in.is_some_and(|(bmp, s)| {
-                            self.composite_blurred_bitmap_at(
-                                dc,
-                                bmp,
-                                *s,
-                                header.title.x - LYRIC_BLUR_PAD_X,
-                                pill.y,
-                            )
-                        });
-                        if !drew_blur {
-                            unsafe {
-                                self.solid_brush.SetColor(&rgba(
-                                    tone,
-                                    tone,
-                                    tone,
-                                    0.97 * compact_lyric_alpha * kin_in.alpha,
-                                ));
-                            }
-                            draw_text(
-                                dc,
-                                in_text,
-                                &self.fmt_compact_lyric,
-                                D2D_RECT_F {
-                                    left: header.title.x,
-                                    top: header.title.y + kin_in.dy,
-                                    right: header.title.x + header.title.w + 4.0,
-                                    bottom: header.title.y + kin_in.dy + 17.0,
-                                },
-                                &self.solid_brush,
-                            );
-                        }
-                    }
-                }
-            } else if let Some(cur_text) = lyrics.current {
+            if lane_right > lane_left + 1.0 {
+                let lane_center_x = (lane_left + lane_right) * 0.5;
+                let lane_center_y = pill.y + 14.0;
+                // Keep soft blur halo strictly between album art and visualizer
+                let clip_left = header.art.x + header.art.w + 2.0;
+                let clip_right = if cfg.show_visualizer {
+                    header.visualizer.x - 2.0
+                } else {
+                    pill.x + pill.w - 2.0
+                };
+                let clip_rect = D2D_RECT_F {
+                    left: clip_left,
+                    top: pill.y + 1.0,
+                    right: clip_right.max(clip_left + 1.0),
+                    bottom: pill.y + pill.h - 1.0,
+                };
                 unsafe {
-                    self.solid_brush
-                        .SetColor(&rgba(tone, tone, tone, 0.97 * compact_lyric_alpha));
+                    dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 }
-                draw_text(
-                    dc,
-                    cur_text,
-                    &self.fmt_compact_lyric,
-                    D2D_RECT_F {
-                        left: header.title.x,
-                        top: header.title.y,
-                        right: header.title.x + header.title.w + 4.0,
-                        bottom: header.title.y + 17.0,
-                    },
-                    &self.solid_brush,
-                );
-            }
 
-            unsafe {
-                dc.PopAxisAlignedClip();
+                if lyrics.transitioning {
+                    if !lyrics.outgoing.is_empty() && kin_out.alpha > 0.008 {
+                        let drew_blur = blurred_lyric_out.is_some_and(|(bmp, s)| {
+                            Self::composite_lyric_blurred(
+                                self.lyric_blur_effect_out.as_ref(),
+                                dc,
+                                bmp,
+                                *s,
+                                lane_left - LYRIC_BLUR_PAD_X,
+                                pill.y,
+                            )
+                        });
+                        if !drew_blur {
+                            self.draw_lyric_slot_direct(
+                                dc,
+                                lyrics.outgoing,
+                                tone,
+                                0.97 * compact_lyric_alpha * kin_out.alpha,
+                                lane_center_x,
+                                lane_center_y + kin_out.dy,
+                                lyrics.countdown_remaining,
+                            );
+                        }
+                    }
+                    if !lyrics.current.is_empty() && kin_in.alpha > 0.008 {
+                        let drew_blur = blurred_lyric_in.is_some_and(|(bmp, s)| {
+                            Self::composite_lyric_blurred(
+                                self.lyric_blur_effect_in.as_ref(),
+                                dc,
+                                bmp,
+                                *s,
+                                lane_left - LYRIC_BLUR_PAD_X,
+                                pill.y,
+                            )
+                        });
+                        if !drew_blur {
+                            self.draw_lyric_slot_direct(
+                                dc,
+                                lyrics.current,
+                                tone,
+                                0.97 * compact_lyric_alpha * kin_in.alpha,
+                                lane_center_x,
+                                lane_center_y + kin_in.dy,
+                                lyrics.countdown_remaining,
+                            );
+                        }
+                    }
+                } else if !lyrics.current.is_empty() {
+                    self.draw_lyric_slot_direct(
+                        dc,
+                        lyrics.current,
+                        tone,
+                        0.97 * compact_lyric_alpha,
+                        lane_center_x,
+                        lane_center_y,
+                        lyrics.countdown_remaining,
+                    );
+                }
+
+                unsafe {
+                    dc.PopAxisAlignedClip();
+                }
             }
         }
 
-        // Song title: in expanded state always shown; in compact state shown only when no lyric is active
-        let title_opacity = if lyric_active {
-            smoothstep(0.18, 0.56, t)
-        } else if cfg.show_compact_title {
-            1.0
-        } else {
-            smoothstep(0.18, 0.70, t)
-        };
-        if title_opacity > 0.01 && header.title.w > 0.0 {
-            let scale = header.title_scale;
-            unsafe {
-                self.solid_brush
-                    .SetColor(&rgba(tone, tone, tone, 0.97 * title_opacity));
-                let transform = Matrix3x2 {
-                    M11: scale,
-                    M22: scale,
-                    M31: header.title.x,
-                    M32: header.title.y,
-                    ..Matrix3x2::identity()
-                };
-                dc.SetTransform(&transform);
-                draw_text(
-                    dc,
-                    media.title.trim(),
-                    &self.fmt_compact_title,
-                    D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: header.title.w / scale,
-                        bottom: header.title.h / scale,
-                    },
-                    &self.solid_brush,
-                );
-                dc.SetTransform(&identity_matrix());
+        // Song title:
+        // Lock expanded title's DirectWrite layout box to the CONSTANT settled `expanded_title_lane`
+        // so spring bounce/overshoot NEVER flip-flops "..." truncation ("一二三四" <-> "一二三...").
+        let title_str = media.title.trim();
+        if !title_str.is_empty() && header.title.w > 0.0 {
+            let expanded_layout_w = header.expanded_title_lane / 1.2;
+            let title_clip = D2D_RECT_F {
+                left: header.title.x,
+                top: pill.y + 1.0,
+                right: header.title.x + header.title.w,
+                bottom: pill.y + pill.h - 1.0,
+            };
+            if lyric_active {
+                let exp_alpha = smoothstep(0.18, 0.56, t);
+                if exp_alpha > 0.01 {
+                    let scale = header.title_scale;
+                    unsafe {
+                        dc.PushAxisAlignedClip(&title_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        self.solid_brush
+                            .SetColor(&rgba(tone, tone, tone, 0.97 * exp_alpha));
+                        let transform = Matrix3x2 {
+                            M11: scale,
+                            M22: scale,
+                            M31: header.title.x,
+                            M32: header.title.y,
+                            ..Matrix3x2::identity()
+                        };
+                        dc.SetTransform(&transform);
+                        draw_text(
+                            dc,
+                            title_str,
+                            &self.fmt_compact_title,
+                            D2D_RECT_F {
+                                left: 0.0,
+                                top: 0.0,
+                                right: expanded_layout_w,
+                                bottom: 17.0,
+                            },
+                            &self.solid_brush,
+                        );
+                        dc.SetTransform(&identity_matrix());
+                        dc.PopAxisAlignedClip();
+                    }
+                }
+            } else {
+                // Non-lyric mode: crossfade compact full title <-> fixed-width expanded title if title
+                // overflows expanded lane, eliminating any mid-morph ellipsis flip-flop.
+                let will_ellipsize_in_expanded = self.cached_title_text == title_str
+                    && self.cached_title_width * 1.2 > header.expanded_title_lane - 1.0;
+                let scale = header.title_scale;
+                unsafe {
+                    dc.PushAxisAlignedClip(&title_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let transform = Matrix3x2 {
+                        M11: scale,
+                        M22: scale,
+                        M31: header.title.x,
+                        M32: header.title.y,
+                        ..Matrix3x2::identity()
+                    };
+                    dc.SetTransform(&transform);
+                    if will_ellipsize_in_expanded && cfg.show_compact_title {
+                        let compact_alpha = 1.0 - smoothstep(0.06, 0.36, t);
+                        let exp_alpha = smoothstep(0.16, 0.48, t);
+                        if compact_alpha > 0.01 {
+                            self.solid_brush
+                                .SetColor(&rgba(tone, tone, tone, 0.97 * compact_alpha));
+                            draw_text(
+                                dc,
+                                title_str,
+                                &self.fmt_compact_title,
+                                D2D_RECT_F {
+                                    left: 0.0,
+                                    top: 0.0,
+                                    right: (self.cached_title_width + 4.0).max(expanded_layout_w),
+                                    bottom: 17.0,
+                                },
+                                &self.solid_brush,
+                            );
+                        }
+                        if exp_alpha > 0.01 {
+                            self.solid_brush
+                                .SetColor(&rgba(tone, tone, tone, 0.97 * exp_alpha));
+                            draw_text(
+                                dc,
+                                title_str,
+                                &self.fmt_compact_title,
+                                D2D_RECT_F {
+                                    left: 0.0,
+                                    top: 0.0,
+                                    right: expanded_layout_w,
+                                    bottom: 17.0,
+                                },
+                                &self.solid_brush,
+                            );
+                        }
+                    } else {
+                        let title_opacity = if cfg.show_compact_title {
+                            1.0
+                        } else {
+                            smoothstep(0.18, 0.70, t)
+                        };
+                        if title_opacity > 0.01 {
+                            self.solid_brush
+                                .SetColor(&rgba(tone, tone, tone, 0.97 * title_opacity));
+                            draw_text(
+                                dc,
+                                title_str,
+                                &self.fmt_compact_title,
+                                D2D_RECT_F {
+                                    left: 0.0,
+                                    top: 0.0,
+                                    right: expanded_layout_w.max(header.title.w / scale),
+                                    bottom: 17.0,
+                                },
+                                &self.solid_brush,
+                            );
+                        }
+                    }
+                    dc.SetTransform(&identity_matrix());
+                    dc.PopAxisAlignedClip();
+                }
             }
         }
 
         let artist_alpha = smoothstep(0.48, 0.92, t);
-        if artist_alpha > 0.01 && !metadata.is_empty() {
+        if artist_alpha > 0.01 && !metadata.is_empty() && header.title.w > 0.0 {
             let color = if is_dark {
                 rgba(0.76, 0.78, 0.84, 0.90 * artist_alpha)
             } else {
                 rgba(0.34, 0.36, 0.42, 0.94 * artist_alpha)
             };
+            let artist_clip = D2D_RECT_F {
+                left: header.title.x,
+                top: header.title.y + header.title.h,
+                right: header.title.x + header.title.w,
+                bottom: header.title.y + header.title.h + 16.0,
+            };
             unsafe {
+                dc.PushAxisAlignedClip(&artist_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 self.solid_brush.SetColor(&color);
+                draw_text(
+                    dc,
+                    metadata,
+                    &self.fmt_exp_artist,
+                    D2D_RECT_F {
+                        left: header.title.x,
+                        top: header.title.y + header.title.h,
+                        right: header.title.x + header.expanded_title_lane,
+                        bottom: header.title.y + header.title.h + 16.0,
+                    },
+                    &self.solid_brush,
+                );
+                dc.PopAxisAlignedClip();
             }
-            draw_text(
-                dc,
-                metadata,
-                &self.fmt_exp_artist,
-                D2D_RECT_F {
-                    left: header.title.x,
-                    top: header.title.y + header.title.h,
-                    right: header.title.x + header.title.w,
-                    bottom: header.title.y + header.title.h + 16.0,
-                },
-                &self.solid_brush,
-            );
         }
     }
 

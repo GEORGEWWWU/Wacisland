@@ -2,6 +2,8 @@
 pub struct LyricLine {
     pub time_secs: f64,
     pub text: String,
+    /// True when the LRC explicitly marked an empty instrumental gap (>=4.5s) before the next line.
+    pub explicit_interlude_after: bool,
 }
 
 /// Unescapes HTML numeric/named entities commonly returned by QQ Music LRC endpoints.
@@ -32,7 +34,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     }
     let text = unescape_lrc_entities(raw);
     let mut global_offset_secs = 0.0_f64;
-    let mut lines: Vec<LyricLine> = Vec::new();
+    let mut raw_entries: Vec<(f64, String)> = Vec::new();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -67,25 +69,42 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         }
 
         let body = clean_lyric_body(cursor);
-        if body.is_empty() {
-            continue;
-        }
-
         for ts in timestamps {
-            lines.push(LyricLine {
-                time_secs: ts,
-                text: body.clone(),
-            });
+            raw_entries.push((ts, body.clone()));
         }
     }
 
     if global_offset_secs.abs() > 0.0001 {
-        for l in &mut lines {
-            l.time_secs = (l.time_secs + global_offset_secs).max(0.0);
+        for (ts, _) in &mut raw_entries {
+            *ts = (*ts + global_offset_secs).max(0.0);
         }
     }
 
-    lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+    raw_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut lines: Vec<LyricLine> = Vec::with_capacity(raw_entries.len());
+    let mut pending_empty_ts: Option<f64> = None;
+
+    for (ts, body) in raw_entries {
+        if body.is_empty() {
+            if pending_empty_ts.is_none() && !lines.is_empty() {
+                pending_empty_ts = Some(ts);
+            }
+            continue;
+        }
+        if let Some(empty_ts) = pending_empty_ts.take() {
+            if ts - empty_ts >= 4.5 {
+                if let Some(prev) = lines.last_mut() {
+                    prev.explicit_interlude_after = true;
+                }
+            }
+        }
+        lines.push(LyricLine {
+            time_secs: ts,
+            text: body,
+            explicit_interlude_after: false,
+        });
+    }
 
     // Deduplicate identical consecutive timestamps keeping the first non-empty text
     lines.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 0.005 && a.text == b.text);
@@ -192,7 +211,7 @@ fn is_instrumental_notice(text: &str) -> bool {
         || t.eq_ignore_ascii_case("instrumental")
 }
 
-fn is_credit_line(text: &str) -> bool {
+pub fn is_credit_line(text: &str) -> bool {
     let t = text.trim();
     if t.contains("未经") || t.contains("著作权") || t.contains("不得翻唱") || t.contains("版权所有") {
         return true;

@@ -29,15 +29,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::audio::SPECTRUM_BANDS;
-use crate::config::{AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition};
+use crate::config::{
+    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
+    LyricTransition,
+};
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
-    HitTarget, IslandRenderer, LyricRenderState, Rect, CANVAS_H_DIP, MAX_LYRIC_CANVAS_W_DIP,
-    MIN_CANVAS_W_DIP,
+    HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect, CANVAS_H_DIP,
+    LYRIC_COUNTDOWN_CONTENT_W, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
 };
 use crate::logger;
-use crate::lyrics::{LyricTimeline, LyricTrack};
+use crate::lyrics::{LyricDisplayCue, LyricTimeline, LyricTrack};
 use crate::physics::{clamp01, Spring};
 use crate::smtc::{MediaCommand, MediaSnapshot};
 use crate::toast::ToastNotification;
@@ -45,7 +48,29 @@ use region::PillRegion;
 
 pub const TIMER_CURSOR_POLL_ID: usize = 2;
 pub const TIMER_PERF_FRAME_ID: usize = 3;
-const LYRIC_TRANSITION_SECS: f32 = 0.34;
+const LYRIC_TRANSITION_MIN_SECS: f32 = 0.44;
+const CANVAS_SHRINK_COOLDOWN_SECS: u64 = 15;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LyricSlotOwned {
+    Empty,
+    Text(String),
+    Countdown,
+}
+
+impl LyricSlotOwned {
+    fn as_content(&self) -> LyricContent<'_> {
+        match self {
+            Self::Empty => LyricContent::Empty,
+            Self::Text(s) => LyricContent::Text(s.as_str()),
+            Self::Countdown => LyricContent::Countdown,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum IslandEvent {
@@ -237,6 +262,7 @@ pub struct IslandWindow {
 
     // Spring physics state
     width_spring: Spring,
+    width_approaching_from_above: bool,
     height_spring: Spring,
     radius_spring: Spring,
     morph_spring: Spring,
@@ -277,12 +303,16 @@ pub struct IslandWindow {
     active_toast: Option<ToastNotification>,
     toast_expires_at: Option<Instant>,
 
-    // Real-time synced lyrics timeline & compact transition state
+    // Real-time synced lyrics timeline & nonlinear spring transition state
     lyric_timeline: LyricTimeline,
     lyric_track_rev: u64,
-    lyric_current_text: String,
-    lyric_outgoing_text: String,
-    lyric_transition_t: f32,
+    lyric_current: LyricSlotOwned,
+    lyric_outgoing: LyricSlotOwned,
+    lyric_slide_spring: Spring,
+    lyric_elapsed: f32,
+    lyric_transitioning: bool,
+    lyric_countdown_remaining: f32,
+    canvas_shrink_eligible_at: Option<Instant>,
 }
 
 impl IslandWindow {
@@ -397,6 +427,7 @@ impl IslandWindow {
                 composition,
                 renderer,
                 width_spring: Spring::new(init_w, k, bounce),
+                width_approaching_from_above: false,
                 height_spring: Spring::new(init_h, k, bounce),
                 radius_spring: Spring::new(init_r, k, bounce),
                 morph_spring: Spring::new(0.0, k * 1.05, 0.0),
@@ -434,9 +465,13 @@ impl IslandWindow {
                 toast_expires_at: None,
                 lyric_timeline: LyricTimeline::new(),
                 lyric_track_rev: 0,
-                lyric_current_text: String::new(),
-                lyric_outgoing_text: String::new(),
-                lyric_transition_t: 1.0,
+                lyric_current: LyricSlotOwned::Empty,
+                lyric_outgoing: LyricSlotOwned::Empty,
+                lyric_slide_spring: Spring::new(1.0, 210.0, 0.14),
+                lyric_elapsed: 1.0,
+                lyric_transitioning: false,
+                lyric_countdown_remaining: 0.0,
+                canvas_shrink_eligible_at: None,
             })
         }
     }
@@ -640,7 +675,8 @@ impl IslandWindow {
             || self.pager.is_active()
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
-            || self.lyric_transition_t < 1.0
+            || self.lyric_transitioning
+            || (!self.expanded && matches!(self.lyric_current, LyricSlotOwned::Countdown))
     }
 
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
@@ -1061,50 +1097,83 @@ impl IslandWindow {
         let matched_lyric_track = lyric_track
             .filter(|t| cfg.lyrics_enabled && displayed_media.has_session && t.track_revision == displayed_media.track_revision);
         let lyric_pos_secs = self.lyric_timeline.advance(displayed_media, matched_lyric_track);
-        let next_lyric_line = matched_lyric_track.and_then(|t| {
+        let next_cue = matched_lyric_track.map_or(LyricDisplayCue::None, |t| {
             let eff = (lyric_pos_secs + cfg.lyrics_offset_secs as f64).max(0.0);
-            t.line_index_at(eff).map(|idx| t.lines[idx].text.as_str())
+            t.display_cue_at(eff)
         });
 
+        let mut lyric_just_started = false;
+        let effective_transition = cfg.effective_lyric_transition();
+
         if !displayed_media.has_session || !cfg.lyrics_enabled {
-            if !self.lyric_current_text.is_empty()
-                || !self.lyric_outgoing_text.is_empty()
-                || self.lyric_transition_t < 1.0
+            if !self.lyric_current.is_empty()
+                || !self.lyric_outgoing.is_empty()
+                || self.lyric_transitioning
             {
-                self.lyric_current_text.clear();
-                self.lyric_outgoing_text.clear();
-                self.lyric_transition_t = 1.0;
+                self.lyric_current = LyricSlotOwned::Empty;
+                self.lyric_outgoing = LyricSlotOwned::Empty;
+                self.lyric_transitioning = false;
+                self.lyric_slide_spring.snap_to_target();
+                self.lyric_elapsed = 1.0;
+                self.lyric_countdown_remaining = 0.0;
                 self.dirty = true;
             }
             self.lyric_track_rev = displayed_media.track_revision;
-        } else if displayed_media.track_revision != self.lyric_track_rev {
-            self.lyric_track_rev = displayed_media.track_revision;
-            self.lyric_outgoing_text.clear();
-            self.lyric_current_text.clear();
-            if let Some(line) = next_lyric_line {
-                self.lyric_current_text.push_str(line);
-            }
-            self.lyric_transition_t = 1.0;
-            self.dirty = true;
         } else {
-            let next_str = next_lyric_line.unwrap_or("");
-            if next_str != self.lyric_current_text {
-                let prev = std::mem::replace(&mut self.lyric_current_text, next_str.to_string());
-                if !self.expanded && self.motion_enabled && (!prev.is_empty() || !next_str.is_empty()) {
-                    self.lyric_outgoing_text = prev;
-                    self.lyric_transition_t = 0.0;
+            let (next_slot, next_rem) = match next_cue {
+                LyricDisplayCue::None => (LyricSlotOwned::Empty, 0.0),
+                LyricDisplayCue::Line(text) => (LyricSlotOwned::Text(text.to_string()), 0.0),
+                LyricDisplayCue::Countdown { remaining_secs } => {
+                    (LyricSlotOwned::Countdown, remaining_secs)
+                }
+            };
+            if matches!(next_slot, LyricSlotOwned::Countdown) {
+                self.lyric_countdown_remaining = next_rem;
+            }
+
+            if displayed_media.track_revision != self.lyric_track_rev {
+                self.lyric_track_rev = displayed_media.track_revision;
+                self.lyric_outgoing = LyricSlotOwned::Empty;
+                self.lyric_current = next_slot;
+                self.lyric_transitioning = false;
+                self.lyric_slide_spring = Spring::new(1.0, 210.0, 0.14);
+                self.lyric_elapsed = 1.0;
+                self.dirty = true;
+            } else if next_slot != self.lyric_current {
+                let prev = std::mem::replace(&mut self.lyric_current, next_slot);
+                if !self.expanded
+                    && self.motion_enabled
+                    && (!prev.is_empty() || !self.lyric_current.is_empty())
+                {
+                    self.lyric_outgoing = prev;
+                    let (stiffness, bounce) = match effective_transition {
+                        LyricTransition::Blur => (180.0, 0.0),
+                        LyricTransition::Slide | LyricTransition::SlideBlur => (210.0, 0.14),
+                    };
+                    self.lyric_slide_spring = Spring::new(0.0, stiffness, bounce);
+                    self.lyric_slide_spring.set_target(1.0);
+                    self.lyric_elapsed = 0.0;
+                    self.lyric_transitioning = true;
+                    lyric_just_started = true;
                 } else {
-                    self.lyric_outgoing_text.clear();
-                    self.lyric_transition_t = 1.0;
+                    self.lyric_outgoing = LyricSlotOwned::Empty;
+                    self.lyric_transitioning = false;
+                    self.lyric_slide_spring.snap_to_target();
+                    self.lyric_elapsed = 1.0;
                 }
                 self.dirty = true;
             }
         }
 
-        if self.lyric_transition_t < 1.0 {
-            self.lyric_transition_t = (self.lyric_transition_t + dt / LYRIC_TRANSITION_SECS).min(1.0);
-            if self.lyric_transition_t >= 1.0 {
-                self.lyric_outgoing_text.clear();
+        if self.lyric_transitioning {
+            // Avoid jumping on frame 0 with stale idle timer dt; start smoothly near 0 and switch into VSync.
+            let step_dt = if lyric_just_started { dt.min(0.008) } else { dt };
+            let spring_active = self.lyric_slide_spring.update(step_dt, 0.0015);
+            self.lyric_elapsed += step_dt;
+            if !spring_active && self.lyric_elapsed >= LYRIC_TRANSITION_MIN_SECS {
+                self.lyric_transitioning = false;
+                self.lyric_outgoing = LyricSlotOwned::Empty;
+                self.lyric_slide_spring.snap_to_target();
             }
             self.dirty = true;
         }
@@ -1116,25 +1185,31 @@ impl IslandWindow {
         }
         let (_, _, mon_w_px, _) = primary_monitor_bounds();
         let mon_w_dip = (mon_w_px as f32 / (self.dpi / 96.0)).max(MIN_CANVAS_W_DIP);
-        let has_active_lyric_text = cfg.lyrics_enabled && !self.lyric_current_text.is_empty();
+        let has_active_lyric_slot = cfg.lyrics_enabled && !self.lyric_current.is_empty();
+        // Always keep title width cached so expanded-state ellipsis stabilization knows if title overflows
+        if media.has_session && !media.title.trim().is_empty() {
+            let _ = self.renderer.measure_compact_title_width(gpu, &media.title);
+        }
         let (compact_width, compact_height, compact_radius) = if media.has_session {
-            let width = if has_active_lyric_text {
-                let lyric_w = self
-                    .renderer
-                    .measure_compact_lyric_width(gpu, &self.lyric_current_text);
-                let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
-                let natural_width = 6.0 + 18.0 + 7.0 + lyric_w + 6.0 + right_block;
-                // No monitor-width clamp for lyrics: allow full single-line expansion without truncation.
-                natural_width.clamp(100.0, MAX_LYRIC_CANVAS_W_DIP - 32.0)
-            } else if cfg.show_compact_title && !media.title.trim().is_empty() {
-                let title_w = self.renderer.measure_compact_title_width(gpu, &media.title);
-                let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
-                let natural_width = 6.0 + 18.0 + 7.0 + title_w + 6.0 + right_block;
-                natural_width.clamp(100.0, (mon_w_dip - 24.0).max(200.0))
-            } else if cfg.show_visualizer {
-                96.0
-            } else {
-                72.0
+            let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
+            let width = match (&self.lyric_current, cfg.lyrics_enabled) {
+                (LyricSlotOwned::Text(text), true) => {
+                    let lyric_w = self.renderer.measure_compact_lyric_width(gpu, text);
+                    // Generous 8dp left + 7dp right breathing room around lyric text so low-radius blur never clips
+                    let natural_width = 6.0 + 18.0 + 8.0 + lyric_w + 7.0 + right_block;
+                    natural_width.clamp(100.0, MAX_LYRIC_CANVAS_W_DIP - 32.0)
+                }
+                (LyricSlotOwned::Countdown, true) => {
+                    let natural_width = 6.0 + 18.0 + 8.0 + LYRIC_COUNTDOWN_CONTENT_W + 7.0 + right_block;
+                    natural_width.max(100.0)
+                }
+                _ if cfg.show_compact_title && !media.title.trim().is_empty() => {
+                    let title_w = self.renderer.measure_compact_title_width(gpu, &media.title);
+                    let natural_width = 6.0 + 18.0 + 7.0 + title_w + 6.0 + right_block;
+                    natural_width.clamp(100.0, (mon_w_dip - 24.0).max(200.0))
+                }
+                _ if cfg.show_visualizer => 96.0,
+                _ => 72.0,
             };
             (width, 28.0, 14.0)
         } else {
@@ -1159,6 +1234,9 @@ impl IslandWindow {
             (compact_width, compact_height, compact_radius, 0.0)
         };
 
+        if (self.width_spring.target - target_w).abs() > 0.25 {
+            self.width_approaching_from_above = self.width_spring.value > target_w;
+        }
         self.width_spring.set_target(target_w);
         self.height_spring.set_target(target_h);
         self.radius_spring.set_target(target_r);
@@ -1175,7 +1253,8 @@ impl IslandWindow {
         let fast_animating = morph_active
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
-            || self.lyric_transition_t < 1.0
+            || self.lyric_transitioning
+            || (!self.expanded && matches!(self.lyric_current, LyricSlotOwned::Countdown))
             || self.dragging_seek;
         let ambient_playing = media.has_session
             && media.is_playing
@@ -1189,35 +1268,47 @@ impl IslandWindow {
         }
         self.dirty = false;
 
-        // Grow or shrink dynamic canvas width smoothly so arbitrarily long titles/lyrics never clip
-        let max_canvas_w = if has_active_lyric_text {
+        // Grow canvas generously when a super-long lyric exceeds current width, and only shrink
+        // back after 15s of settled smaller width so SwapChain ResizeBuffers NEVER flashes mid-song!
+        let max_canvas_w = if has_active_lyric_slot {
             MAX_LYRIC_CANVAS_W_DIP
         } else {
             mon_w_dip
         };
-        let needed_w = target_w.max(self.width_spring.value) + 24.0;
+        let needed_w = target_w.max(self.width_spring.value) + 28.0;
         if needed_w > self.canvas_w_dip && self.canvas_w_dip < max_canvas_w {
-            let next_cw = (needed_w + 48.0).min(max_canvas_w);
+            let next_cw = (needed_w + 120.0).min(max_canvas_w);
+            self.canvas_shrink_eligible_at = None;
             self.resize_surface(gpu, self.dpi, next_cw);
         } else if !morph_active
+            && !self.lyric_transitioning
             && !self.dragging_seek
             && self.canvas_w_dip > MIN_CANVAS_W_DIP
             && target_w <= MIN_CANVAS_W_DIP - 40.0
             && self.width_spring.value <= MIN_CANVAS_W_DIP - 40.0
         {
-            self.resize_surface(gpu, self.dpi, MIN_CANVAS_W_DIP);
+            match self.canvas_shrink_eligible_at {
+                None => {
+                    self.canvas_shrink_eligible_at =
+                        Some(now + Duration::from_secs(CANVAS_SHRINK_COOLDOWN_SECS));
+                }
+                Some(deadline) if now >= deadline || !media.has_session => {
+                    self.canvas_shrink_eligible_at = None;
+                    self.resize_surface(gpu, self.dpi, MIN_CANVAS_W_DIP);
+                }
+                _ => {}
+            }
+        } else {
+            self.canvas_shrink_eligible_at = None;
         }
 
         if self.needs_gpu_recovery {
             return;
         }
         // Shared geometry for the renderer, input region and desktop backdrop.
-        let w = if media.has_session {
-            soften_undershoot(
-                self.width_spring.value,
-                compact_width.min(expanded_width),
-                5.0,
-            )
+        // Only cushion undershoot when shrinking from a larger width; NEVER teleport when growing!
+        let w = if media.has_session && self.width_approaching_from_above {
+            soften_undershoot(self.width_spring.value, target_w, 5.0)
         } else {
             self.width_spring.value
         }
@@ -1259,10 +1350,13 @@ impl IslandWindow {
         );
 
         let lyric_render = LyricRenderState {
-            current: (!self.lyric_current_text.is_empty()).then_some(self.lyric_current_text.as_str()),
-            outgoing: (!self.lyric_outgoing_text.is_empty()).then_some(self.lyric_outgoing_text.as_str()),
-            transition_progress: self.lyric_transition_t,
-            transition_mode: cfg.effective_lyric_transition(),
+            current: self.lyric_current.as_content(),
+            outgoing: self.lyric_outgoing.as_content(),
+            transitioning: self.lyric_transitioning,
+            spring_value: self.lyric_slide_spring.value,
+            elapsed_secs: self.lyric_elapsed,
+            transition_mode: effective_transition,
+            countdown_remaining: self.lyric_countdown_remaining,
         };
 
         // 2. Render Direct2D GPU foreground + real WASAPI spectrum + blur morph transitions

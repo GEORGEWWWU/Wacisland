@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{AppConfig, LyricSource, LyricSourceMode};
 use crate::logger;
-use crate::lyrics::lrc::LyricLine;
+use crate::lyrics::lrc::{is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
     auto_source_priority_bonus, build_track_query, is_eligible_for_lyrics, source_tiebreak_rank,
     TrackQuery,
@@ -39,6 +39,19 @@ const HARD_TIMEOUT: Duration = Duration::from_millis(2800);
 const SKIP_DEBOUNCE: Duration = Duration::from_millis(60);
 /// Bounded in-memory LRU cache capacity (keeps RAM footprint minimal).
 const CACHE_CAPACITY: usize = 16;
+
+/// KTV 3-dot countdown duration before intro/interlude vocal entry (3 beats ~ 3.2s).
+pub const COUNTDOWN_WINDOW_SECS: f64 = 3.2;
+const INTRO_MIN_LEAD_SECS: f64 = 3.5;
+const INTERLUDE_MIN_GAP_SECS: f64 = 10.5;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LyricDisplayCue<'a> {
+    None,
+    Line(&'a str),
+    /// KTV-style 3-dot countdown before intro or interlude vocal entry.
+    Countdown { remaining_secs: f32 },
+}
 
 #[derive(Debug, Clone)]
 pub struct LyricTrack {
@@ -59,6 +72,53 @@ impl LyricTrack {
             .lines
             .partition_point(|l| l.time_secs <= effective_secs);
         idx.checked_sub(1)
+    }
+
+    /// Resolves what the compact island should show at `effective_secs`:
+    /// - Holds the current sung line until the next line arrives (never clears/switches early).
+    /// - Shows a 3-dot KTV countdown during the final `3.2s` before intro or interlude vocals.
+    pub fn display_cue_at(&self, effective_secs: f64) -> LyricDisplayCue<'_> {
+        if self.lines.is_empty() {
+            return LyricDisplayCue::None;
+        }
+
+        let first_vocal_idx = self
+            .lines
+            .iter()
+            .position(|l| !is_credit_line(&l.text))
+            .unwrap_or(0);
+        let cur_idx = self.line_index_at(effective_secs);
+
+        // Intro countdown before the first vocal line
+        if cur_idx.is_none_or(|i| i < first_vocal_idx) {
+            let vocal_time = self.lines[first_vocal_idx].time_secs;
+            let rem = vocal_time - effective_secs;
+            if vocal_time >= INTRO_MIN_LEAD_SECS && rem > 0.0 && rem <= COUNTDOWN_WINDOW_SECS {
+                return LyricDisplayCue::Countdown {
+                    remaining_secs: rem as f32,
+                };
+            }
+            return cur_idx
+                .map(|i| LyricDisplayCue::Line(self.lines[i].text.as_str()))
+                .unwrap_or(LyricDisplayCue::None);
+        }
+
+        let i = cur_idx.unwrap();
+        // Interlude countdown before the next vocal line after a long instrumental break
+        if let Some(next) = self.lines.get(i + 1) {
+            let cur = &self.lines[i];
+            let gap = next.time_secs - cur.time_secs;
+            let rem = next.time_secs - effective_secs;
+            let is_interlude = cur.explicit_interlude_after || gap >= INTERLUDE_MIN_GAP_SECS;
+            if is_interlude && rem > 0.0 && rem <= COUNTDOWN_WINDOW_SECS {
+                return LyricDisplayCue::Countdown {
+                    remaining_secs: rem as f32,
+                };
+            }
+        }
+
+        // Hold current line cleanly until the next line starts
+        LyricDisplayCue::Line(self.lines[i].text.as_str())
     }
 }
 
@@ -691,8 +751,8 @@ mod tests {
             source,
             score,
             lines: vec![
-                LyricLine { time_secs: 1.0, text: "line 1".into() },
-                LyricLine { time_secs: 5.0, text: "line 2".into() },
+                LyricLine { time_secs: 1.0, text: "line 1".into(), explicit_interlude_after: false },
+                LyricLine { time_secs: 5.0, text: "line 2".into(), explicit_interlude_after: false },
             ],
             duration_secs: Some(200.0),
             matched_title: "Song".into(),
@@ -781,9 +841,9 @@ mod tests {
             source: LyricSource::QqMusic,
             score: 90,
             lines: vec![
-                LyricLine { time_secs: 10.0, text: "A".into() },
-                LyricLine { time_secs: 20.0, text: "B".into() },
-                LyricLine { time_secs: 30.0, text: "C".into() },
+                LyricLine { time_secs: 10.0, text: "A".into(), explicit_interlude_after: false },
+                LyricLine { time_secs: 20.0, text: "B".into(), explicit_interlude_after: false },
+                LyricLine { time_secs: 30.0, text: "C".into(), explicit_interlude_after: false },
             ],
             duration_secs: Some(200.0),
         };
@@ -791,6 +851,32 @@ mod tests {
         assert_eq!(track.line_index_at(10.0), Some(0));
         assert_eq!(track.line_index_at(19.9 + 0.2), Some(1));
         assert_eq!(track.line_index_at(35.0), Some(2));
+    }
+
+    #[test]
+    fn holds_current_line_and_triggers_ktv_countdown_on_intro_and_interlude() {
+        let track = LyricTrack {
+            track_revision: 1,
+            source: LyricSource::QqMusic,
+            score: 100,
+            lines: vec![
+                LyricLine { time_secs: 0.0, text: "晴天 - 周杰伦".into(), explicit_interlude_after: false },
+                LyricLine { time_secs: 28.0, text: "故事的小黄花".into(), explicit_interlude_after: false },
+                LyricLine { time_secs: 33.0, text: "从出生那年就飘着".into(), explicit_interlude_after: false },
+                LyricLine { time_secs: 50.0, text: "刮风这天我试过握着你手".into(), explicit_interlude_after: false },
+            ],
+            duration_secs: Some(269.0),
+        };
+        // Early intro shows credit line; final 3.2s triggers KTV countdown
+        assert_eq!(track.display_cue_at(10.0), LyricDisplayCue::Line("晴天 - 周杰伦"));
+        assert!(matches!(track.display_cue_at(25.5), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.5).abs() < 0.01));
+        // Normal singing gap (5s < 10.5s): holds current line all the way until next line arrives
+        assert_eq!(track.display_cue_at(28.0), LyricDisplayCue::Line("故事的小黄花"));
+        assert_eq!(track.display_cue_at(32.9), LyricDisplayCue::Line("故事的小黄花"));
+        // Interlude gap (17s >= 10.5s): holds last sung line until 3.2s before chorus, then countdown
+        assert_eq!(track.display_cue_at(45.0), LyricDisplayCue::Line("从出生那年就飘着"));
+        assert!(matches!(track.display_cue_at(48.0), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.0).abs() < 0.01));
+        assert_eq!(track.display_cue_at(50.0), LyricDisplayCue::Line("刮风这天我试过握着你手"));
     }
 
     #[test]
