@@ -32,7 +32,12 @@ use crate::toast::ToastNotification;
 pub const MIN_CANVAS_W_DIP: f32 = 680.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
 pub const CANVAS_H_DIP: f32 = 224.0;
-pub const LYRIC_COUNTDOWN_CONTENT_W: f32 = 44.0;
+pub const LYRIC_COUNTDOWN_CONTENT_W: f32 = 38.0;
+pub const LYRIC_GAP_LEFT: f32 = 5.5;
+pub const LYRIC_GAP_RIGHT_VIZ: f32 = 6.0;
+pub const LYRIC_GAP_RIGHT_PLAIN: f32 = 8.5;
+/// Visual optical-center compensation for Microsoft YaHei UI CJK/Latin metrics inside 28dp pill.
+const LYRIC_TEXT_OPTICAL_Y_OFFSET: f32 = -0.85;
 const NEUTRAL_ACCENT: [f32; 3] = [0.34, 0.74, 1.0];
 const LYRIC_BLUR_PAD_X: f32 = 10.0;
 const LYRIC_BLUR_LANE_H: f32 = 28.0;
@@ -1298,11 +1303,11 @@ impl IslandRenderer {
 
         if (pre_blur_out || pre_blur_in) && header.is_some() {
             let hdr = header.as_ref().unwrap();
-            let lane_left = hdr.art.x + hdr.art.w + 8.0;
+            let lane_left = hdr.art.x + hdr.art.w + LYRIC_GAP_LEFT;
             let lane_right = if cfg.show_visualizer {
-                hdr.visualizer.x - 7.0
+                hdr.visualizer.x - LYRIC_GAP_RIGHT_VIZ
             } else {
-                slide_pill.x + slide_pill.w - 8.0
+                slide_pill.x + slide_pill.w - LYRIC_GAP_RIGHT_PLAIN
             };
             let live_lane_w = (lane_right - lane_left).max(32.0);
             let lyric_bmp_w_dip = live_lane_w + LYRIC_BLUR_PAD_X * 2.0;
@@ -1720,15 +1725,16 @@ impl IslandRenderer {
                 unsafe {
                     self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
                 }
+                let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
                 draw_text(
                     dc,
                     text,
                     &self.fmt_compact_lyric,
                     D2D_RECT_F {
                         left: center_x - 3000.0,
-                        top: center_y - 8.5,
+                        top: text_cy - 8.5,
                         right: center_x + 3000.0,
-                        bottom: center_y + 8.5,
+                        bottom: text_cy + 8.5,
                     },
                     &self.solid_brush,
                 );
@@ -1883,19 +1889,19 @@ impl IslandRenderer {
 
         // Compact-only real-time synced lyric / KTV countdown (NEVER shown in expanded state!)
         if compact_lyric_alpha > 0.01 {
-            let lane_left = header.art.x + header.art.w + 8.0;
+            let lane_left = header.art.x + header.art.w + LYRIC_GAP_LEFT;
             let lane_right = if cfg.show_visualizer {
-                header.visualizer.x - 7.0
+                header.visualizer.x - LYRIC_GAP_RIGHT_VIZ
             } else {
-                pill.x + pill.w - 8.0
+                pill.x + pill.w - LYRIC_GAP_RIGHT_PLAIN
             };
             if lane_right > lane_left + 1.0 {
                 let lane_center_x = (lane_left + lane_right) * 0.5;
                 let lane_center_y = pill.y + 14.0;
                 // Keep soft blur halo strictly between album art and visualizer
-                let clip_left = header.art.x + header.art.w + 2.0;
+                let clip_left = header.art.x + header.art.w + 1.5;
                 let clip_right = if cfg.show_visualizer {
-                    header.visualizer.x - 2.0
+                    header.visualizer.x - 1.5
                 } else {
                     pill.x + pill.w - 2.0
                 };

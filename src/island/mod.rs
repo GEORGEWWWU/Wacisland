@@ -37,7 +37,8 @@ use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
     HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect, CANVAS_H_DIP,
-    LYRIC_COUNTDOWN_CONTENT_W, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
+    LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT, LYRIC_GAP_RIGHT_PLAIN, LYRIC_GAP_RIGHT_VIZ,
+    MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
 };
 use crate::logger;
 use crate::lyrics::{LyricDisplayCue, LyricTimeline, LyricTrack};
@@ -1192,15 +1193,20 @@ impl IslandWindow {
         }
         let (compact_width, compact_height, compact_radius) = if media.has_session {
             let right_block = if cfg.show_visualizer { 32.0 } else { 8.0 };
+            let lyric_right_edge = if cfg.show_visualizer {
+                27.0 + LYRIC_GAP_RIGHT_VIZ
+            } else {
+                LYRIC_GAP_RIGHT_PLAIN
+            };
             let width = match (&self.lyric_current, cfg.lyrics_enabled) {
                 (LyricSlotOwned::Text(text), true) => {
                     let lyric_w = self.renderer.measure_compact_lyric_width(gpu, text);
-                    // Generous 8dp left + 7dp right breathing room around lyric text so low-radius blur never clips
-                    let natural_width = 6.0 + 18.0 + 8.0 + lyric_w + 7.0 + right_block;
+                    // Exact match to MediaHeader art_right (6+18=24) + LYRIC_GAP_LEFT and visualizer left (pill.w - 27)
+                    let natural_width = 24.0 + LYRIC_GAP_LEFT + lyric_w + lyric_right_edge;
                     natural_width.clamp(100.0, MAX_LYRIC_CANVAS_W_DIP - 32.0)
                 }
                 (LyricSlotOwned::Countdown, true) => {
-                    let natural_width = 6.0 + 18.0 + 8.0 + LYRIC_COUNTDOWN_CONTENT_W + 7.0 + right_block;
+                    let natural_width = 24.0 + LYRIC_GAP_LEFT + LYRIC_COUNTDOWN_CONTENT_W + lyric_right_edge;
                     natural_width.max(100.0)
                 }
                 _ if cfg.show_compact_title && !media.title.trim().is_empty() => {
