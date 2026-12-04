@@ -2527,10 +2527,15 @@ impl IslandRenderer {
                 }
                 GlassMaterial::LiquidGlass => {
                     if !liquid_glass_prepass {
-                        if is_dark {
-                            self.solid_brush.SetColor(&rgba(0.18, 0.20, 0.24, 0.56));
+                        let a = if cfg.liquid_glass_bg_enabled {
+                            cfg.liquid_glass_bg_opacity.max(0.24)
                         } else {
-                            self.solid_brush.SetColor(&rgba(0.94, 0.96, 0.99, 0.56));
+                            0.18
+                        };
+                        if is_dark {
+                            self.solid_brush.SetColor(&rgba(0.04, 0.045, 0.055, a));
+                        } else {
+                            self.solid_brush.SetColor(&rgba(0.96, 0.97, 0.99, a));
                         }
                         fill_shell(&self.solid_brush);
                     }

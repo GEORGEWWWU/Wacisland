@@ -699,23 +699,37 @@ pub fn draw_material_card(
         GlassMaterial::Solid => fill_rr(dc, mp, 11.0, rgba(0.05, 0.05, 0.06, 0.99)),
         GlassMaterial::Acrylic => fill_rr(dc, mp, 11.0, rgba(0.08, 0.09, 0.11, 0.68)),
         GlassMaterial::LiquidGlass => {
-            // Light clear liquid-glass pill with refracted inner edge & bright specular rim
+            // Ultra-sheer theme-matched glass body with top-bright / bottom-soft vertical specular
             let body = if theme.dark {
-                rgba(0.92, 0.96, 1.0, 0.26)
+                rgba(0.05, 0.055, 0.07, 0.26)
             } else {
-                rgba(1.0, 1.0, 1.0, 0.42)
+                rgba(1.0, 1.0, 1.0, 0.32)
             };
             fill_rr(dc, mp, 11.0, body);
-            // Inner refracted bevel shimmer
-            let inner = Rect {
-                x: mp.x + 1.5,
-                y: mp.y + 1.5,
-                w: mp.w - 3.0,
-                h: mp.h - 3.0,
-            };
-            stroke_rr(dc, inner, 9.5, 1.5, rgba(0.82, 0.92, 1.0, 0.34));
-            // Outer crisp specular rim highlight
-            stroke_rr(dc, mp, 11.0, 1.2, rgba(1.0, 1.0, 1.0, 0.88));
+            // Bright top specular highlight (no left/right border)
+            fill_rr(
+                dc,
+                Rect {
+                    x: mp.x + 10.0,
+                    y: mp.y + 0.6,
+                    w: (mp.w - 20.0).max(8.0),
+                    h: 1.4,
+                },
+                0.7,
+                rgba(1.0, 1.0, 1.0, 0.92),
+            );
+            // Softer bottom secondary specular highlight
+            fill_rr(
+                dc,
+                Rect {
+                    x: mp.x + 12.0,
+                    y: mp.y + mp.h - 1.8,
+                    w: (mp.w - 24.0).max(8.0),
+                    h: 1.0,
+                },
+                0.5,
+                rgba(1.0, 1.0, 1.0, 0.38),
+            );
         }
     }
     // Minimal monochrome dot + 3 bars inside preview pill

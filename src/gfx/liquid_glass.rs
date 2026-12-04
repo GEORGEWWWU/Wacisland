@@ -40,6 +40,11 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
+use crate::config::{
+    AppConfig, LIQUID_GLASS_BG_OPACITY_MAX, LIQUID_GLASS_BG_OPACITY_MIN,
+    LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX,
+    LIQUID_GLASS_SPECULAR_MIN,
+};
 use crate::gfx::GpuContext;
 use crate::island::renderer::Rect;
 use crate::logger;
@@ -50,12 +55,57 @@ const PS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liquid_glas
 /// Minimum retry interval after DXGI Desktop Duplication loses access (UAC, lock screen, fullscreen).
 const DDA_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
-/// Extra margin (in DIP) captured around the island canvas so edge bevel refraction outside the
-/// pill silhouette always samples genuine desktop pixels without clamping artifacts.
-const CAPTURE_REACH_DIP: f32 = 36.0;
+/// Extra margin (in DIP) captured around the active pill so strong edge bevel refraction (up to 100%)
+/// outside the pill silhouette always samples genuine desktop pixels without clamping artifacts.
+const CAPTURE_REACH_DIP: f32 = 48.0;
 
-/// Classic Apple top-left diagonal key light (-38 deg) illuminating top-left and opposite bottom-right.
-const LIGHT_ANGLE_DEG: f32 = -38.0;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiquidGlassStyle {
+    pub is_dark: bool,
+    pub bg_overlay_alpha: f32,
+    pub specular_strength: f32,
+    pub refraction_strength: f32,
+}
+
+impl LiquidGlassStyle {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            is_dark: cfg.is_dark_effective(),
+            bg_overlay_alpha: if cfg.liquid_glass_bg_enabled {
+                cfg.liquid_glass_bg_opacity
+                    .clamp(LIQUID_GLASS_BG_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX)
+            } else {
+                0.0
+            },
+            specular_strength: if cfg.liquid_glass_specular_enabled {
+                cfg.liquid_glass_specular_strength
+                    .clamp(LIQUID_GLASS_SPECULAR_MIN, LIQUID_GLASS_SPECULAR_MAX)
+            } else {
+                0.0
+            },
+            refraction_strength: if cfg.liquid_glass_refraction_enabled {
+                cfg.liquid_glass_refraction_strength
+                    .clamp(LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_REFRACTION_MAX)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn default_for_theme(is_dark: bool) -> Self {
+        use crate::config::{
+            LIQUID_GLASS_BG_OPACITY_DEFAULT, LIQUID_GLASS_REFRACTION_DEFAULT,
+            LIQUID_GLASS_SPECULAR_DEFAULT,
+        };
+        Self {
+            is_dark,
+            bg_overlay_alpha: LIQUID_GLASS_BG_OPACITY_DEFAULT,
+            specular_strength: LIQUID_GLASS_SPECULAR_DEFAULT,
+            refraction_strength: LIQUID_GLASS_REFRACTION_DEFAULT,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
@@ -594,7 +644,7 @@ impl LiquidGlassEngine {
         dpi: f32,
         pill_dip: Rect,
         corner_r_dip: f32,
-        is_dark: bool,
+        style: LiquidGlassStyle,
     ) -> bool {
         if canvas_w_px == 0 || canvas_h_px == 0 {
             return false;
@@ -617,7 +667,7 @@ impl LiquidGlassEngine {
             dpi,
             pill_dip,
             corner_r_dip,
-            is_dark,
+            style,
         )
     }
 
@@ -632,7 +682,7 @@ impl LiquidGlassEngine {
         dpi: f32,
         pill_dip: Rect,
         corner_r_dip: f32,
-        is_dark: bool,
+        style: LiquidGlassStyle,
     ) -> bool {
         if !self.ensure_pipeline(gpu) {
             return false;
@@ -653,12 +703,8 @@ impl LiquidGlassEngine {
         let half_h = pill_h * 0.5;
         let corner_r = (corner_r_dip * scale).min(half_w).min(half_h).max(0.0);
         // liquid-rust: depth clamped to half the shorter side so 28dp compact pills curve smoothly
-        // while expanded 142dp cards keep a calm flat interior with a crisp 24dp refractive bevel.
-        let depth_px = (24.0 * scale).min(half_w.min(half_h)).max(1.0);
-
-        let angle = LIGHT_ANGLE_DEG.to_radians();
-        let to_light_x = angle.sin();
-        let to_light_y = -angle.cos();
+        // while expanded 142dp cards keep a calm flat interior with a crisp 26dp refractive bevel.
+        let depth_px = (26.0 * scale).min(half_w.min(half_h)).max(1.0);
 
         let has_bg = self.has_valid_bg && self.bg_srv.is_some() && self.bg_tex_size.0 > 0;
         let (inv_bg_w, inv_bg_h) = if has_bg {
@@ -672,6 +718,10 @@ impl LiquidGlassEngine {
         let canvas_to_bg_x = (win_origin.0 - self.bg_origin.0) as f32;
         let canvas_to_bg_y = (win_origin.1 - self.bg_origin.1) as f32;
 
+        let refract_s = style.refraction_strength.clamp(0.0, 1.0);
+        let spec_s = style.specular_strength.clamp(0.0, 1.0);
+        let bg_alpha = style.bg_overlay_alpha.clamp(0.0, 1.0);
+
         let constants = GlassConstants {
             viewport: [
                 canvas_w_px as f32,
@@ -681,16 +731,16 @@ impl LiquidGlassEngine {
             ],
             pill_rect: [pill_x + half_w, pill_y + half_h, half_w, half_h],
             shape_params: [corner_r, depth_px, scale, 2.0],
-            // liquid-rust Material::clear() optical knobs: refraction=0.72, dispersion=0.20
+            // Default 80% -> 1.16 refraction (noticeably richer than 0.72), 0% when toggle is off.
             optics: [
-                0.72,
-                0.20,
+                refract_s * 1.45,
+                refract_s * 0.28,
                 if has_bg { 1.0 } else { 0.0 },
-                if is_dark { 1.0 } else { 0.0 },
+                if style.is_dark { 1.0 } else { 0.0 },
             ],
-            // liquid-rust specular + inner rim + crisp 1.25pt hairline
-            lighting: [0.22, 0.42, 0.145, 0.14],
-            light_offset: [to_light_x, to_light_y, canvas_to_bg_x, canvas_to_bg_y],
+            // bg_overlay_alpha, specular_strength, top/bottom inner rim, top/bottom crisp hairline
+            lighting: [bg_alpha, spec_s, spec_s * 0.20, spec_s * 0.22],
+            light_offset: [0.0, -1.0, canvas_to_bg_x, canvas_to_bg_y],
             bg_metrics: [
                 inv_bg_w,
                 inv_bg_h,
@@ -1016,51 +1066,92 @@ mod tests {
         };
 
         let pill = Rect { x: 60.0, y: 20.0, w: 200.0, h: 80.0 };
-        assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 24.0, false));
-
         let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
-        let pixels = unsafe {
-            ctx.CopyResource(&stage_tex, &rt_tex);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&stage_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
-            let mut out = vec![0u8; (w * h * 4) as usize];
-            let src = std::slice::from_raw_parts(
-                mapped.pData.cast::<u8>(),
-                (mapped.RowPitch * h) as usize,
-            );
-            for y in 0..h as usize {
-                let row = &src[y * mapped.RowPitch as usize..y * mapped.RowPitch as usize + (w as usize) * 4];
-                out[y * (w as usize) * 4..(y + 1) * (w as usize) * 4].copy_from_slice(row);
+        let readback = |engine: &mut LiquidGlassEngine, style: LiquidGlassStyle| -> Vec<u8> {
+            assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 24.0, style));
+            unsafe {
+                ctx.CopyResource(&stage_tex, &rt_tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&stage_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                let mut out = vec![0u8; (w * h * 4) as usize];
+                let src = std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>(),
+                    (mapped.RowPitch * h) as usize,
+                );
+                for y in 0..h as usize {
+                    let row = &src[y * mapped.RowPitch as usize
+                        ..y * mapped.RowPitch as usize + (w as usize) * 4];
+                    out[y * (w as usize) * 4..(y + 1) * (w as usize) * 4].copy_from_slice(row);
+                }
+                ctx.Unmap(&stage_tex, 0);
+                out
             }
-            ctx.Unmap(&stage_tex, 0);
-            out
         };
-
-        let px = |x: u32, y: u32| -> [u8; 4] {
+        let px_of = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
             let i = ((y * w + x) * 4) as usize;
-            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
         };
+        let lum_of = |c: [u8; 4]| -> u32 { (c[0] as u32) + (c[1] as u32) + (c[2] as u32) };
 
-        // 1. Outside the pill must be completely transparent (zero black halo / zero drop shadow).
-        assert_eq!(px(10, 10), [0, 0, 0, 0]);
-        assert_eq!(px(55, 60), [0, 0, 0, 0]);
-
-        // 2. Interior of the pill is opaque premultiplied light glass.
-        let center = px(160, 60);
-        assert_eq!(center[3], 255);
-
-        // 3. Top-left lit rim is brighter than the center (authentic directional specular highlight).
-        let top_rim = px(160, 21);
-        let rim_lum = (top_rim[2] as u32) + (top_rim[1] as u32) + (top_rim[0] as u32);
-        let ctr_lum = (center[2] as u32) + (center[1] as u32) + (center[0] as u32);
-        assert!(
-            rim_lum > ctr_lum,
-            "expected specular rim ({top_rim:?}) brighter than interior ({center:?})"
+        // 1. Dark mode default: outside transparent, dark overlay darkens center vs bg_overlay=0,
+        //    top rim strictly brighter than bottom rim, and left/right edges get ZERO specular glare.
+        let dark_default = readback(&mut engine, LiquidGlassStyle::default_for_theme(true));
+        let dark_no_bg = readback(
+            &mut engine,
+            LiquidGlassStyle { bg_overlay_alpha: 0.0, ..LiquidGlassStyle::default_for_theme(true) },
+        );
+        let dark_no_spec = readback(
+            &mut engine,
+            LiquidGlassStyle { specular_strength: 0.0, ..LiquidGlassStyle::default_for_theme(true) },
         );
 
-        // 4. Inner bevel refracts pixels: compare a bevel pixel against unrefracted raw backdrop.
-        let bevel = px(66, 60);
-        assert_eq!(bevel[3], 255);
+        assert_eq!(px_of(&dark_default, 10, 10), [0, 0, 0, 0]);
+        assert_eq!(px_of(&dark_default, 55, 60), [0, 0, 0, 0]);
+        assert_eq!(px_of(&dark_default, 160, 60)[3], 255);
+
+        // Dark mode overlay must darken (NOT whiten!) the interior compared to bg_overlay_alpha=0.
+        assert!(
+            lum_of(px_of(&dark_default, 160, 60)) < lum_of(px_of(&dark_no_bg, 160, 60)),
+            "dark overlay must darken interior: default={:?} vs no_bg={:?}",
+            px_of(&dark_default, 160, 60),
+            px_of(&dark_no_bg, 160, 60),
+        );
+
+        // Top specular contribution must be strictly brighter than bottom specular contribution.
+        let top_delta = lum_of(px_of(&dark_default, 160, 20))
+            .saturating_sub(lum_of(px_of(&dark_no_spec, 160, 20)));
+        let bot_delta = lum_of(px_of(&dark_default, 160, 99))
+            .saturating_sub(lum_of(px_of(&dark_no_spec, 160, 99)));
+        assert!(
+            top_delta > bot_delta && bot_delta > 0,
+            "expected top_delta ({top_delta}) > bot_delta ({bot_delta}) > 0",
+        );
+
+        // Left & right mid-edges must have ZERO specular glare (identical with specular ON vs OFF).
+        assert_eq!(
+            px_of(&dark_default, 61, 60),
+            px_of(&dark_no_spec, 61, 60),
+            "left edge must not receive specular border highlight",
+        );
+        assert_eq!(
+            px_of(&dark_default, 258, 60),
+            px_of(&dark_no_spec, 258, 60),
+            "right edge must not receive specular border highlight",
+        );
+
+        // Refraction 80% vs 0% must measurably bend the inner bevel across stripe boundaries.
+        let no_refract = readback(
+            &mut engine,
+            LiquidGlassStyle { refraction_strength: 0.0, ..LiquidGlassStyle::default_for_theme(true) },
+        );
+        let displaced_pixels = (61..76u32)
+            .filter(|&x| px_of(&dark_default, x, 60) != px_of(&no_refract, x, 60))
+            .count();
+        assert!(
+            displaced_pixels > 0,
+            "inner bevel refraction must displace background sampling across the bevel",
+        );
+
         engine.release_resources();
         assert!(!engine.is_active());
     }
@@ -1180,7 +1271,17 @@ mod tests {
         };
         let m_first = {
             let pill = Rect { x: 240.0, y: 10.0, w: 200.0, h: 28.0 };
-            assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 14.0, false));
+            assert!(engine.render_to_rtv(
+                &gpu,
+                &rtv,
+                (0, 0),
+                w,
+                h,
+                96.0,
+                pill,
+                14.0,
+                LiquidGlassStyle::default_for_theme(false),
+            ));
             unsafe { ctx.Flush() };
             get_process_memory_mb()
         };
@@ -1215,7 +1316,7 @@ mod tests {
                 96.0,
                 pill,
                 14.0 + t * 18.0,
-                frame % 2 == 0,
+                LiquidGlassStyle::default_for_theme(frame % 2 == 0),
             ));
             unsafe { ctx.Flush() };
             samples_us.push(t0.elapsed().as_secs_f64() * 1e6);

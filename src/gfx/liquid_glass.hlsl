@@ -15,7 +15,7 @@ cbuffer GlassParams : register(b0) {
     float4 pill_rect;     // (center_x_px, center_y_px, half_w_px, half_h_px)
     float4 shape_params;  // (corner_r_px, depth_px, scale_pt, corner_exponent)
     float4 optics;        // (refraction, dispersion, has_backdrop, is_dark)
-    float4 lighting;      // (splay, specular, rim, hairline)
+    float4 lighting;      // (bg_overlay_alpha, specular_strength, rim_strength, hairline_strength)
     float4 light_offset;  // (to_light.x, to_light.y, canvas_to_bg_x_px, canvas_to_bg_y_px)
     float4 bg_metrics;    // (1/bg_tex_w, 1/bg_tex_h, bg_valid_w_px, bg_valid_h_px)
 };
@@ -23,7 +23,7 @@ cbuffer GlassParams : register(b0) {
 Texture2D<float4> bg_tex : register(t0);
 SamplerState bg_samp : register(s0);
 
-static const float ETA = 1.5;
+static const float ETA = 1.56;
 static const float KIT_OFFSET = 40.0;
 
 float4 vs_glass(uint vi : SV_VertexID) : SV_Position {
@@ -131,7 +131,7 @@ float3 sample_bg(float2 canvas_px, float is_dark) {
     // Graceful fallback if desktop duplication is temporarily unavailable.
     float vy = saturate(canvas_px.y * viewport.w);
     return (is_dark > 0.5)
-        ? lerp(float3(0.24, 0.27, 0.32), float3(0.18, 0.20, 0.25), vy)
+        ? lerp(float3(0.06, 0.065, 0.08), float3(0.035, 0.04, 0.055), vy)
         : lerp(float3(0.95, 0.97, 1.00), float3(0.86, 0.90, 0.95), vy);
 }
 
@@ -184,50 +184,55 @@ float4 fs_glass(float4 pos : SV_Position) : SV_Target {
         col = sample_bg(p, is_dark);
     }
 
-    // 2. Light translucent crystal glass base tone (already in sRGB-encoded B8G8R8A8_UNORM space).
+    // 2. Theme-matched ultra-low-opacity background overlay tint (user-adjustable).
+    //    Dark theme uses an ultra-sheer dark obsidian overlay; light theme uses pure white.
     float3 g = col;
-    if (is_dark > 0.5) {
-        // Luminous clear glass tuned so white foreground text remains crisp while keeping
-        // a bright, airy translucent glass look (not heavy dark acrylic).
-        g = tone(g, float4(0.06, 0.78, 0.08, 0.11), float4(0.56, 0.14, 0.0, 0.0));
-    } else {
-        // Crystal-clear light glass wash for light theme dark text.
-        g = tone(g, float4(0.05, 0.96, 0.22, 0.20), float4(1.0, 0.0, 0.0, 0.0));
+    float bg_overlay_alpha = saturate(lighting.x);
+    if (bg_overlay_alpha > 0.0001) {
+        float3 overlay_rgb = (is_dark > 0.5)
+            ? float3(0.035, 0.038, 0.048)
+            : float3(0.985, 0.990, 1.000);
+        g = lerp(g, overlay_rgb, bg_overlay_alpha);
     }
 
-    // 3. Specular highlight: crisp luminous line just inside the edge, strongest facing the
-    //    key light and secondary on the opposite side, picking up vivid backdrop colour.
-    float2 to_light = light_offset.xy;
-    float facing = dot(n, to_light);
-    float splay = lighting.x;
-    float lit = splay + (1.0 - splay) * pow(max(facing, 0.0), 2.0);
-    float back = splay + (0.45 - splay) * pow(max(-facing, 0.0), 2.0);
-    float dir = (facing > 0.0) ? lit : back;
-    float line_w = exp(d / (0.35 * pt * (1.0 + splay)));
-    float lum_g = blend_lum(g);
-    float3 vivid = float3(lum_g, lum_g, lum_g) + (g - float3(lum_g, lum_g, lum_g)) * 2.2;
-    float3 highlight = saturate(vivid * 1.45 + float3(0.24, 0.26, 0.30));
-    g = lerp(g, highlight, saturate(line_w * dir * lighting.y * 2.5));
+    // 3. Authentic vertical glass specular highlight:
+    //    Top edge catches the brightest specular reflection, bottom edge catches a softer
+    //    secondary reflection, and left/right edges remain completely free of border glare.
+    float spec_strength = max(lighting.y, 0.0);
+    if (spec_strength > 0.0001) {
+        float top_w = pow(max(-n.y, 0.0), 2.4);
+        float bot_w = pow(max(n.y, 0.0), 2.4);
+        float dir = top_w + bot_w * 0.42;
 
-    // 4. Dual-sided inner bevel rim & crisp 1.25pt inner hairline (liquid-rust kit).
-    if (-d < 45.0 * pt) {
-        float o = min(KIT_OFFSET * pt, min(half_sz.x, half_sz.y) * 1.6);
-        float2 away = -to_light * o;
-        if (lighting.z > 0.0) {
-            float rim_sigma = 4.5 * pt;
-            float rims = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, away, o, rim_sigma)
-                       + inner_shadow_rrect(rel, half_sz, r, corner_n, soft, -away, o, rim_sigma);
-            g += lighting.z * rims;
-        }
-        if (lighting.w > 0.0) {
-            float2 h = -to_light * 1.25 * pt;
-            float lines = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, h, 0.0, 0.22 * pt)
-                        + inner_shadow_rrect(rel, half_sz, r, corner_n, soft, -h, 0.0, 0.22 * pt);
-            g += lighting.w * lines;
+        if (dir > 0.0005) {
+            float line_w = exp(d / (1.15 * pt));
+            float lum_g = blend_lum(g);
+            float3 vivid = float3(lum_g, lum_g, lum_g) + (g - float3(lum_g, lum_g, lum_g)) * 1.8;
+            float3 highlight = saturate(lerp(vivid * 1.35 + float3(0.32, 0.34, 0.38), float3(1.0, 1.0, 1.0), 0.56));
+            g = lerp(g, highlight, saturate(line_w * dir * spec_strength * 1.15));
+
+            // 4. Dual-sided vertical inner bevel rim & crisp 1.25pt inner hairline (top brighter than bottom, zero on left/right).
+            if (-d < 45.0 * pt) {
+                float o = min(KIT_OFFSET * pt, min(half_sz.x, half_sz.y) * 1.6);
+                float2 away = float2(0.0, o);
+                if (lighting.z > 0.0) {
+                    float rim_sigma = 4.2 * pt;
+                    float rim_top = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, away, o, rim_sigma) * top_w;
+                    float rim_bot = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, -away, o, rim_sigma) * bot_w * 0.40;
+                    g += lighting.z * (rim_top + rim_bot);
+                }
+                if (lighting.w > 0.0) {
+                    float2 h = float2(0.0, 1.25 * pt);
+                    float line_top = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, h, 0.0, 0.24 * pt) * top_w;
+                    float line_bot = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, -h, 0.0, 0.24 * pt) * bot_w * 0.40;
+                    g += lighting.w * (line_top + line_bot);
+                }
+            }
         }
     }
 
-    float out_a = cov * (has_backdrop > 0.5 ? 1.0 : 0.54);
+    float fallback_a = max(0.38, bg_overlay_alpha);
+    float out_a = cov * (has_backdrop > 0.5 ? 1.0 : fallback_a);
     float3 out_rgb = saturate(g);
     return float4(out_rgb * out_a, out_a);
 }

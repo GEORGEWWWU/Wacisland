@@ -36,7 +36,7 @@ use crate::config::{
     LyricTransition,
 };
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
-use crate::gfx::liquid_glass::{BackdropUpdate, LiquidGlassEngine};
+use crate::gfx::liquid_glass::{BackdropUpdate, LiquidGlassEngine, LiquidGlassStyle};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
     current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
@@ -1856,7 +1856,7 @@ impl IslandWindow {
                 self.dpi,
                 pill,
                 corner_r,
-                cfg.is_dark_effective(),
+                LiquidGlassStyle::from_config(cfg),
             );
             unsafe { self.dc.SetTarget(&self.target_bitmap) };
             drew
