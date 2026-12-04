@@ -33,7 +33,7 @@
   <a href="#credits">开发者</a>
 </p>
 
-<img width="1672" height="941" alt="image" src="https://github.com/user-attachments/assets/812e967e-b0c8-4f57-93b0-4c9cfabc251a" />
+<img width="1672" height="941" alt="0 4 0小雨助手" src="https://github.com/user-attachments/assets/750d2533-6f2f-44fe-8818-16b751f5d471" />
 
 <img width="1920" height="1080" alt="Wacisland-0 3 0-Lyric-Transitions" src="https://github.com/user-attachments/assets/9bdfdfee-94fe-4642-baa6-57095d65608f" />
 
