@@ -81,24 +81,64 @@ const VERSION_MARKERS: &[&str] = &[
     "dj",
 ];
 
-/// Returns false for obvious non-music video sessions (e.g., Bilibili / browser videos with no artist).
-pub fn is_eligible_for_lyrics(app_id: &str, title: &str, artist: &str) -> bool {
+/// Dedicated music player AUMID / executable fragments allowed to fetch & display lyrics.
+/// Browsers (Edge/Chrome/Firefox/etc.) and video players (Bilibili/PotPlayer/VLC/mpv/etc.)
+/// are strictly excluded so watching videos never triggers false lyric matches.
+const MUSIC_PLAYER_ALLOWLIST: &[&str] = &[
+    "cloudmusic",
+    "netease",
+    "163music",
+    "qqmusic",
+    "kugou",
+    "kuwo",
+    "soda",
+    "qishui",
+    "汽水",
+    "migu",
+    "spotify",
+    "applemusic",
+    "apple.music",
+    "itunes",
+    "cider",
+    "youtubemusic",
+    "youtube music",
+    "ytmusic",
+    "lx-music",
+    "lxmusic",
+    "yesplaymusic",
+    "saltplayer",
+    "musicfree",
+    "listen1",
+    "alger",
+    "moekoe",
+    "foobar",
+    "musicbee",
+    "aimp",
+    "winamp",
+    "dopamine",
+    "mediamonkey",
+    "tidal",
+    "deezer",
+    "qobuz",
+    "amazonmusic",
+    "soundcloud",
+    "groove",
+    "zunemusic",
+    "roon",
+];
+
+/// Returns true ONLY for recognized dedicated music players with a valid track title.
+/// All browsers and video apps are rejected so watching videos never shows lyrics.
+pub fn is_eligible_for_lyrics(app_id: &str, title: &str, _artist: &str) -> bool {
     let t = title.trim();
     if t.is_empty() || t == "正在播放" {
         return false;
     }
     let app_lower = app_id.to_ascii_lowercase();
-    let artist_clean = clean_artist(artist);
-    if app_lower.contains("bilibili") && artist_clean.is_empty() {
+    if app_lower.is_empty() {
         return false;
     }
-    if (app_lower.contains("msedge") || app_lower.contains("chrome") || app_lower.contains("firefox"))
-        && artist_clean.is_empty()
-        && BROWSER_VIDEO_SUFFIXES.iter().any(|s| t.ends_with(s))
-    {
-        return false;
-    }
-    true
+    MUSIC_PLAYER_ALLOWLIST.iter().any(|k| app_lower.contains(k))
 }
 
 /// Cleans raw SMTC metadata into a normalized search query (Title + Artist + Album + Duration).
@@ -493,5 +533,24 @@ mod tests {
     fn parses_chinese_interval_format() {
         assert_eq!(parse_cn_interval_secs("4分29秒"), Some(269.0));
         assert_eq!(parse_cn_interval_secs("0分45秒"), Some(45.0));
+    }
+
+    #[test]
+    fn rejects_browsers_and_video_players_for_lyrics() {
+        // Browsers watching videos (even when UP/Channel is populated as artist!) -> MUST reject
+        assert!(!is_eligible_for_lyrics("msedge.exe", "晴天", "某UP主"));
+        assert!(!is_eligible_for_lyrics("chrome.exe", "十年", "YouTube Channel"));
+        assert!(!is_eligible_for_lyrics("firefox.exe", "稻香", "B站UP"));
+        assert!(!is_eligible_for_lyrics("bilibili.exe", "晴天", "周杰伦"));
+        assert!(!is_eligible_for_lyrics("PotPlayerMini64.exe", "Movie.mkv", ""));
+        assert!(!is_eligible_for_lyrics("vlc.exe", "Video", ""));
+
+        // Dedicated music players -> allowed
+        assert!(is_eligible_for_lyrics("cloudmusic.exe", "十年", "陈奕迅"));
+        assert!(is_eligible_for_lyrics("QQMusic.exe", "晴天", "周杰伦"));
+        assert!(is_eligible_for_lyrics("KuGou.exe", "稻香", "周杰伦"));
+        assert!(is_eligible_for_lyrics("Spotify.exe", "Blinding Lights", "The Weeknd"));
+        assert!(is_eligible_for_lyrics("SodaMusic.exe", "晴天", "周杰伦"));
+        assert!(is_eligible_for_lyrics("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", "晴天", "周杰伦"));
     }
 }
