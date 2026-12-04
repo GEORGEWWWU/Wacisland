@@ -980,7 +980,8 @@ impl IslandWindow {
             let pill_center_x = layout.pill.x + layout.pill.w * 0.5;
             let expanded_half_w = self.width_spring.target * 0.5;
             let in_final_shape = if cfg.island_position.is_side() {
-                (ly - (layout.pill.y + layout.pill.h * 0.5)).abs() <= MINI_SIZE * 0.5 - 2.0
+                (ly - (layout.pill.y + layout.pill.h * 0.5)).abs()
+                    <= (self.height_spring.target * 0.5 - 2.0).max(0.0)
             } else {
                 (lx - pill_center_x).abs() <= (expanded_half_w - 2.0).max(0.0)
             };
@@ -1572,7 +1573,12 @@ impl IslandWindow {
             } else {
                 MINI_BLANK_EXPANDED_W
             };
-            (width, MINI_SIZE, MINI_SIZE * 0.5)
+            let height = if side_media_expanded {
+                side::MINI_MEDIA_H
+            } else {
+                MINI_SIZE
+            };
+            (width, height, MINI_SIZE * 0.5)
         } else if media.has_session {
             (cfg.expanded_width, 142.0, 28.0)
         } else if self.xiaoyu.is_visible() {
@@ -1714,7 +1720,7 @@ impl IslandWindow {
             },
         );
         let h = if side_mode {
-            // Both rows need their full height even at the spring's lower rebound.
+            // Keep the shell at least as tall as the base unit while its height settles.
             self.height_spring.value.max(MINI_SIZE)
         } else if media.has_session {
             soften_undershoot(self.height_spring.value, compact_height, 3.0)

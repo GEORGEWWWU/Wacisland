@@ -12,6 +12,7 @@ use super::renderer::Rect;
 use crate::config::IslandPosition;
 
 pub(super) const MINI_SIZE: f32 = super::COMPACT_PILL_H;
+pub(super) const MINI_MEDIA_H: f32 = MINI_SIZE * 2.0;
 pub(super) const MINI_RADIUS: f32 = 8.0;
 pub(super) const MINI_BLANK_EXPANDED_W: f32 = 56.0;
 pub(super) const SIDE_CANVAS_W: f32 = 460.0;
@@ -20,7 +21,7 @@ pub(super) const SEAM_FILLET: f32 = 4.0;
 
 pub(super) fn compact_height(show_spectrum: bool) -> f32 {
     if show_spectrum {
-        MINI_SIZE * 2.0
+        MINI_MEDIA_H
     } else {
         MINI_SIZE
     }
@@ -150,7 +151,7 @@ mod tests {
     #[test]
     fn compact_height_uses_the_horizontal_island_unit() {
         assert_eq!(MINI_SIZE, super::super::COMPACT_PILL_H);
-        assert_eq!(compact_height(true), MINI_SIZE * 2.0);
+        assert_eq!(compact_height(true), MINI_MEDIA_H);
         assert_eq!(compact_height(false), MINI_SIZE);
     }
 
@@ -162,7 +163,7 @@ mod tests {
             for (w, h, radius) in [
                 (MINI_SIZE, MINI_SIZE, MINI_RADIUS),
                 (MINI_SIZE, compact_height(true), MINI_RADIUS),
-                (600.0, MINI_SIZE, MINI_SIZE * 0.5),
+                (600.0, MINI_MEDIA_H, MINI_SIZE * 0.5),
             ] {
                 let shape = SideShape {
                     rect: Rect {

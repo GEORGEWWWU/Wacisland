@@ -32,7 +32,7 @@ use crate::smtc::MediaSnapshot;
 use crate::toast::ToastNotification;
 use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
 
-use super::side::{Side, SideShape, MINI_SIZE};
+use super::side::{Side, SideShape, MINI_MEDIA_H, MINI_SIZE};
 use super::COMPACT_PILL_H;
 
 pub const MIN_CANVAS_W_DIP: f32 = 680.0;
@@ -52,10 +52,11 @@ const COMPACT_ART_RADIUS: f32 = 6.5;
 const COMPACT_VIZ_W: f32 = 19.0;
 const COMPACT_VIZ_H: f32 = 12.0;
 const SIDE_ITEM_INSET: f32 = 12.0;
-const SIDE_ROW_H: f32 = MINI_SIZE * 0.5;
-const SIDE_ART_SIZE: f32 = 12.5;
-const SIDE_MEDIA_MIN_W: f32 = 184.0;
-const SIDE_TIME_LANE: f32 = 34.0;
+const SIDE_ROW_H: f32 = MINI_MEDIA_H * 0.5;
+const SIDE_BUTTON_W: f32 = 24.0;
+const SIDE_TIME_LANE: f32 = 40.0;
+const SIDE_MEDIA_MIN_W: f32 =
+    2.0 * (SIDE_ITEM_INSET + SIDE_TIME_LANE) + 4.0 * SIDE_BUTTON_W + 40.0;
 const LYRIC_SLIDE_DISTANCE: f32 = 13.0;
 const LYRIC_SLIDE_BLUR_SIGMA: f32 = 3.2;
 const LYRIC_PURE_BLUR_SIGMA: f32 = 3.6;
@@ -464,7 +465,7 @@ struct SideMediaHeader {
 }
 
 pub(super) fn side_content_reserve(show_visualizer: bool) -> f32 {
-    let left = SIDE_ITEM_INSET + SIDE_ART_SIZE + LYRIC_GAP_LEFT;
+    let left = SIDE_ITEM_INSET + COMPACT_ART_SIZE + LYRIC_GAP_LEFT;
     let right = if show_visualizer {
         SIDE_ITEM_INSET + COMPACT_VIZ_W + LYRIC_GAP_RIGHT_VIZ
     } else {
@@ -490,7 +491,6 @@ impl SideMediaHeader {
             Side::Left => pill.x + mini_half,
             Side::Right => pill.x + pill.w - mini_half,
         };
-        let art_size = lerp(COMPACT_ART_SIZE, SIDE_ART_SIZE, progress);
         let compact_art_cy = if show_visualizer {
             pill.y + pill.h * 0.25
         } else {
@@ -502,9 +502,9 @@ impl SideMediaHeader {
                 pill.x + SIDE_ITEM_INSET,
                 progress,
             ),
-            y: lerp(compact_art_cy, first_row_cy, progress) - art_size * 0.5,
-            w: art_size,
-            h: art_size,
+            y: lerp(compact_art_cy, first_row_cy, progress) - COMPACT_ART_SIZE * 0.5,
+            w: COMPACT_ART_SIZE,
+            h: COMPACT_ART_SIZE,
         };
         let viz = Rect {
             x: lerp(
@@ -514,7 +514,7 @@ impl SideMediaHeader {
             ),
             y: lerp(pill.y + pill.h * 0.75, first_row_cy, progress),
             w: COMPACT_VIZ_W,
-            h: lerp(COMPACT_VIZ_H, 9.0, progress),
+            h: COMPACT_VIZ_H,
         };
         let lane_left = art.x + art.w + LYRIC_GAP_LEFT;
         let lane_right = if show_visualizer {
@@ -649,7 +649,7 @@ fn square_crop(width: f32, height: f32) -> D2D_RECT_F {
 mod tests {
     use super::{
         side_media_width, square_crop, transition_blur_sigma, MediaHeader, Rect, Side,
-        SideMediaHeader, MINI_SIZE, SIDE_ROW_H,
+        SideMediaHeader, MINI_MEDIA_H, MINI_SIZE, SIDE_ROW_H,
     };
     use crate::island::soften_undershoot;
     use crate::physics::Spring;
@@ -663,13 +663,14 @@ mod tests {
                     x: 8.0,
                     y: 11.0,
                     w,
-                    h: MINI_SIZE,
+                    h: MINI_MEDIA_H,
                 };
                 for side in [Side::Left, Side::Right] {
                     let header = SideMediaHeader::new(pill, side, 1.0, show_visualizer);
                     assert!(header.lyric.w >= width);
                     assert_eq!(header.lyric_clip.y, pill.y);
                     assert_eq!(header.lyric_clip.h, SIDE_ROW_H);
+                    assert_eq!(SIDE_ROW_H, MINI_SIZE);
                     assert!(header.art.y + header.art.h <= pill.y + SIDE_ROW_H);
                     if show_visualizer {
                         assert!(header.viz.x > header.lyric.x + header.lyric.w);
@@ -1723,16 +1724,16 @@ impl IslandRenderer {
         if side_mode && media.has_session {
             let row_y = pill.y + pill.h * 0.5;
             let right = pill.x + pill.w - SIDE_ITEM_INSET;
-            let button = |offset| Rect {
-                x: right - offset,
+            let button = |columns| Rect {
+                x: right - columns * SIDE_BUTTON_W,
                 y: row_y,
-                w: 17.0,
+                w: SIDE_BUTTON_W,
                 h: SIDE_ROW_H,
             };
-            self.layout.btn_prev = button(68.0);
-            self.layout.btn_play = button(51.0);
-            self.layout.btn_next = button(34.0);
-            self.layout.btn_settings = button(17.0);
+            self.layout.btn_prev = button(4.0);
+            self.layout.btn_play = button(3.0);
+            self.layout.btn_next = button(2.0);
+            self.layout.btn_settings = button(1.0);
             let timeline_left = pill.x + SIDE_ITEM_INSET;
             let left_label = if media.has_timeline() {
                 SIDE_TIME_LANE
@@ -1748,9 +1749,9 @@ impl IslandRenderer {
             let bar_w = (self.layout.btn_prev.x - right_label - bar_x).max(0.0);
             self.layout.progress_bar = Rect {
                 x: bar_x,
-                y: row_y + (SIDE_ROW_H - 3.0) * 0.5,
+                y: row_y + (SIDE_ROW_H - 4.0) * 0.5,
                 w: bar_w,
-                h: 3.0,
+                h: 4.0,
             };
             self.layout.progress_hit = if media.has_timeline() && media.can_seek {
                 Rect {
@@ -1777,7 +1778,8 @@ impl IslandRenderer {
             } else if !media.has_session {
                 smoothstep(74.0, 104.0, pill.w)
             } else {
-                smoothstep(114.0, 166.0, pill.w)
+                smoothstep(SIDE_MEDIA_MIN_W - 54.0, SIDE_MEDIA_MIN_W - 12.0, pill.w)
+                    * smoothstep(MINI_MEDIA_H - 12.0, MINI_MEDIA_H - 2.0, pill.h)
             };
             smoothstep(0.46, 0.92, morph_t) * min_width_fade
         } else if media.has_session {
@@ -3197,7 +3199,7 @@ impl IslandRenderer {
         self.draw_album_art(
             dc,
             header.art,
-            COMPACT_ART_RADIUS * header.art.w / COMPACT_ART_SIZE,
+            COMPACT_ART_RADIUS,
             lerp(
                 if media.is_playing { 1.0 } else { 0.65 },
                 1.0,
@@ -3623,8 +3625,8 @@ impl IslandRenderer {
                         x: sb.x + sb.w * 0.5,
                         y: sb.y + sb.h * 0.5,
                     },
-                    radiusX: sb.h * 0.5,
-                    radiusY: sb.h * 0.5,
+                    radiusX: sb.w.min(sb.h) * 0.5,
+                    radiusY: sb.w.min(sb.h) * 0.5,
                 },
                 &self.solid_brush,
             );
@@ -3634,7 +3636,7 @@ impl IslandRenderer {
             IconKind::Settings,
             sb.x + sb.w * 0.5,
             sb.y + sb.h * 0.5,
-            if side_mode { 9.0 } else { 13.5 },
+            13.5,
             icon_hex,
             if hover == HitTarget::BtnSettings {
                 0.98 * alpha
@@ -3649,17 +3651,7 @@ impl IslandRenderer {
         let can_seek = has_timeline && media.can_seek;
         let seek_preview = seek_preview.filter(|_| can_seek);
         let is_prog_hover = can_seek && (hover == HitTarget::ProgressBar || seek_preview.is_some());
-        let bar_h = if side_mode {
-            if is_prog_hover {
-                3.0
-            } else {
-                2.0
-            }
-        } else if is_prog_hover {
-            5.5
-        } else {
-            3.8
-        };
+        let bar_h = if is_prog_hover { 5.5 } else { 3.8 };
         let bar_y = pb.y + (pb.h - bar_h) * 0.5;
         let ratio = seek_preview.unwrap_or_else(|| media.progress_ratio());
         let fill_w = (pb.w * ratio).clamp(0.0, pb.w);
@@ -3709,8 +3701,8 @@ impl IslandRenderer {
                 dc.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: kx, y: ky },
-                        radiusX: if side_mode { 2.7 } else { 4.8 },
-                        radiusY: if side_mode { 2.7 } else { 4.8 },
+                        radiusX: 4.8,
+                        radiusY: 4.8,
                     },
                     &self.solid_brush,
                 );
@@ -3788,7 +3780,7 @@ impl IslandRenderer {
             dc,
             shift(self.layout.btn_prev),
             IconKind::SkipPrev,
-            if side_mode { 9.0 } else { 22.0 },
+            if side_mode { 15.5 } else { 22.0 },
             hover == HitTarget::BtnPrev,
             pressed == HitTarget::BtnPrev,
             alpha,
@@ -3802,7 +3794,7 @@ impl IslandRenderer {
             } else {
                 IconKind::Play
             },
-            if side_mode { 11.5 } else { 28.0 },
+            if side_mode { 20.0 } else { 28.0 },
             hover == HitTarget::BtnPlayPause,
             pressed == HitTarget::BtnPlayPause,
             alpha,
@@ -3812,7 +3804,7 @@ impl IslandRenderer {
             dc,
             shift(self.layout.btn_next),
             IconKind::SkipNext,
-            if side_mode { 9.0 } else { 22.0 },
+            if side_mode { 15.5 } else { 22.0 },
             hover == HitTarget::BtnNext,
             pressed == HitTarget::BtnNext,
             alpha,
