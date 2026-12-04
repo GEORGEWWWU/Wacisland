@@ -4,7 +4,8 @@ pub mod render;
 pub mod rig;
 
 pub use motion::{
-    XiaoyuController, XiaoyuFrame, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W, XIAOYU_EXPANDED_H,
+    XiaoyuChatWave, XiaoyuController, XiaoyuFrame, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W,
+    XIAOYU_EXPANDED_H,
 };
 pub use render::XiaoyuRenderer;
 

@@ -73,6 +73,17 @@ pub enum XiaoyuLifecycle {
     Exiting(ExitStyle),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XiaoyuChatWave {
+    None,
+    /// Per-character spring wave rising in (`elapsed` in seconds from wave start).
+    Entering,
+    /// Fully settled crisp reading hold.
+    Holding,
+    /// Per-character C1 wave peeling upward out (`elapsed` in seconds from exit start).
+    Exiting,
+}
+
 /// Snapshot passed to `IslandRenderer` for zero-allocation GPU drawing.
 /// Represents ONE single continuous Xiaoyu across compact, morphing, and expanded states.
 #[derive(Debug, Clone, Copy)]
@@ -84,8 +95,8 @@ pub struct XiaoyuFrame {
     pub vfx_time: f32,
     pub vfx_pop: f32,
     pub greeting: Option<&'static str>,
-    pub greeting_alpha: f32,
-    pub greeting_slide_x: f32,
+    pub chat_wave: XiaoyuChatWave,
+    pub chat_wave_elapsed: f32,
 }
 
 /// Deterministic zero-dependency xorshift64 PRNG for rich autonomous behaviors.
@@ -154,10 +165,12 @@ pub struct XiaoyuController {
     wake_follow_up: WakeFollowUp,
     woke_from_sleep_chat: bool,
 
-    // Greeting & continuous chat state
+    // Greeting & continuous chat state (synchronized with pill width & per-character wave)
     greeting_text: Option<&'static str>,
-    greeting_alpha: f32,
-    greeting_slide_x: f32,
+    chat_wave: XiaoyuChatWave,
+    chat_wave_elapsed: f32,
+    pill_wants_chat_width: bool,
+    chat_left_pin: f32,
     chat_cooldown: f32,
     greeted_since_enter: bool,
     last_chat_hash: u64,
@@ -187,8 +200,10 @@ impl XiaoyuController {
             wake_follow_up: WakeFollowUp::None,
             woke_from_sleep_chat: false,
             greeting_text: None,
-            greeting_alpha: 0.0,
-            greeting_slide_x: 0.0,
+            chat_wave: XiaoyuChatWave::None,
+            chat_wave_elapsed: 0.0,
+            pill_wants_chat_width: false,
+            chat_left_pin: 0.0,
             chat_cooldown: 1.2,
             greeted_since_enter: false,
             last_chat_hash: 0,
@@ -221,14 +236,30 @@ impl XiaoyuController {
         self.greeting_text
     }
 
-    /// True only during snappy enter/exit leaps so high-refresh monitors (120-280 Hz) stay
-    /// razor-smooth on transitions while settled active behaviors run on a low-CPU 60/30 FPS timer
-    /// (and allow `AppState::maybe_trim_memory` to reclaim cold pages periodically).
+    /// Greeting phrase that should currently hold the compact pill widened.
+    /// Releases slightly after wave-out begins so pill contraction and character peel stay in sync.
+    pub fn compact_width_greeting(&self) -> Option<&'static str> {
+        if self.pill_wants_chat_width {
+            self.greeting_text
+        } else {
+            None
+        }
+    }
+
+    /// True during snappy enter/exit leaps, brief per-character subtitle wave transitions,
+    /// and left-rim pin glides so high-refresh monitors stay butter-smooth while settled
+    /// states run on low-CPU 60/30 FPS timers.
     pub fn wants_high_refresh(&self) -> bool {
-        matches!(
-            self.lifecycle,
-            XiaoyuLifecycle::Entering(_) | XiaoyuLifecycle::Exiting(_)
-        )
+        match self.lifecycle {
+            XiaoyuLifecycle::Entering(_) | XiaoyuLifecycle::Exiting(_) => true,
+            XiaoyuLifecycle::Active => {
+                matches!(
+                    self.chat_wave,
+                    XiaoyuChatWave::Entering | XiaoyuChatWave::Exiting
+                ) || (self.chat_left_pin > 0.005 && self.chat_left_pin < 0.995)
+            }
+            XiaoyuLifecycle::Hidden => false,
+        }
     }
 
     /// Notifies Xiaoyu that the user interacted with the island (hover, click, expand, collapse).
@@ -249,8 +280,10 @@ impl XiaoyuController {
     pub fn hide_immediately(&mut self) {
         self.lifecycle = XiaoyuLifecycle::Hidden;
         self.greeting_text = None;
-        self.greeting_alpha = 0.0;
-        self.greeting_slide_x = 0.0;
+        self.chat_wave = XiaoyuChatWave::None;
+        self.chat_wave_elapsed = 0.0;
+        self.pill_wants_chat_width = false;
+        self.chat_left_pin = 0.0;
         self.greeted_since_enter = false;
         self.wake_follow_up = WakeFollowUp::None;
         self.woke_from_sleep_chat = false;
@@ -275,8 +308,10 @@ impl XiaoyuController {
         self.lifecycle = XiaoyuLifecycle::Entering(style);
         self.phase_elapsed = 0.0;
         self.greeting_text = None;
-        self.greeting_alpha = 0.0;
-        self.greeting_slide_x = 0.0;
+        self.chat_wave = XiaoyuChatWave::None;
+        self.chat_wave_elapsed = 0.0;
+        self.pill_wants_chat_width = false;
+        self.chat_left_pin = 0.0;
         self.greeted_since_enter = false;
         self.chat_cooldown = 1.0;
         self.no_interaction_secs = 0.0;
@@ -360,8 +395,10 @@ impl XiaoyuController {
         );
         self.phase_elapsed = 0.0;
         self.greeting_text = None;
-        self.greeting_alpha = 0.0;
-        self.greeting_slide_x = 0.0;
+        self.chat_wave = XiaoyuChatWave::None;
+        self.chat_wave_elapsed = 0.0;
+        self.pill_wants_chat_width = false;
+        self.chat_left_pin = 0.0;
         self.wake_follow_up = WakeFollowUp::None;
         match style {
             ExitStyle::LeapOut { .. } => {
@@ -449,11 +486,15 @@ impl XiaoyuController {
             self.body_x
         };
 
-        let cx_compact = pill_x + pill_w * 0.5 + compact_x;
+        let cx_roam = pill_x + pill_w * 0.5 + compact_x;
+        // During chat, smoothly pin Xiaoyu to the live left rim (`pill_x + 22.5`) so it rides
+        // the pill width spring with zero jitter or edge-clamp fighting on entry and exit!
+        let cx_left_pin = pill_x + 22.5;
+        let cx_compact = lerp(cx_roam, cx_left_pin, clamp01(self.chat_left_pin));
         let cy_compact = pill_y + pill_h * 0.5 + 0.5;
 
         // Expanded showcase stage on left of expanded idle card (40dp from left edge, generous room for hands+VFX)
-        let cx_expanded = pill_x + 40.0 + compact_x * 0.08;
+        let cx_expanded = pill_x + 40.0 + compact_x * 0.08 * (1.0 - clamp01(self.chat_left_pin));
         let cy_expanded = pill_y + pill_h * 0.5 + 1.0;
 
         let origin_x = lerp(cx_compact, cx_expanded, p);
@@ -475,8 +516,8 @@ impl XiaoyuController {
             vfx_time: self.expr.vfx_time,
             vfx_pop: self.expr.vfx_pop(),
             greeting: self.greeting_text,
-            greeting_alpha: self.greeting_alpha,
-            greeting_slide_x: self.greeting_slide_x,
+            chat_wave: self.chat_wave,
+            chat_wave_elapsed: self.chat_wave_elapsed,
         }
     }
 
@@ -505,8 +546,8 @@ impl XiaoyuController {
             vfx_time: self.expr.vfx_time,
             vfx_pop: self.expr.vfx_pop(),
             greeting: self.greeting_text,
-            greeting_alpha: self.greeting_alpha,
-            greeting_slide_x: self.greeting_slide_x,
+            chat_wave: self.chat_wave,
+            chat_wave_elapsed: self.chat_wave_elapsed,
         }
     }
 
@@ -737,7 +778,7 @@ impl XiaoyuController {
     fn eval_active(
         &mut self,
         dt: f32,
-        compact_pill_w: f32,
+        _compact_pill_w: f32,
         local_hour: u16,
         local_minute: u16,
         expanded: bool,
@@ -782,7 +823,7 @@ impl XiaoyuController {
         {
             self.enter_deep_sleep();
         } else if self.phase_elapsed >= self.phase_duration {
-            self.pick_next_action(compact_pill_w, local_hour, local_minute, expanded);
+            self.pick_next_action(_compact_pill_w, local_hour, local_minute, expanded);
         }
 
         let t = clamp01(self.phase_elapsed / self.phase_duration.max(0.01));
@@ -792,8 +833,10 @@ impl XiaoyuController {
 
         if !matches!(self.action, ActionKind::WaveGreet { .. }) {
             self.greeting_text = None;
-            self.greeting_alpha = 0.0;
-            self.greeting_slide_x = 0.0;
+            self.chat_wave = XiaoyuChatWave::None;
+            self.chat_wave_elapsed = 0.0;
+            self.pill_wants_chat_width = false;
+            self.chat_left_pin = 0.0;
         }
 
         match self.action {
@@ -850,18 +893,55 @@ impl XiaoyuController {
                 };
             }
             ActionKind::WaveGreet { from_x } => {
-                // Always target the compact chat left slot (strictly bounded by compact_pill_w!)
-                let move_u = smoothstep(0.0, 0.18, t);
-                let chat_left_x = -(compact_pill_w * 0.5 - 22.0).max(0.0);
-                pose.body_x = lerp(from_x, chat_left_x, move_u);
-                // Keep anchor_x within resting compact limit so when chat finishes, return is seamless
-                self.anchor_x = pose.body_x.clamp(-rest_limit, rest_limit);
+                // Choreographed timeline (total ~4.65s):
+                // 0.00..0.28s: pill springs open & Xiaoyu glides onto left rim (`chat_left_pin: 0 -> 1`)
+                // 0.08..0.82s: per-character spring wave rises in left-to-right (`XiaoyuChatWave::Entering`)
+                // 0.82..3.75s: crisp reading hold (`XiaoyuChatWave::Holding`) while Xiaoyu waves
+                // 3.75..4.20s: per-character wave peels upward out (`XiaoyuChatWave::Exiting`)
+                // 3.92..4.65s: pill contracts smoothly back to 124dp in sync while `chat_left_pin: 1 -> 0`
+                //              glides Xiaoyu cleanly into its resting `anchor_x` (ZERO jump or stutter!)
+                let e = self.phase_elapsed;
+                let dur = self.phase_duration;
+                let exit_start = (dur - 0.90).max(2.4);
+                let shrink_start = exit_start + 0.16;
 
-                let wave_env = smoothstep(0.08, 0.20, t) * (1.0 - smoothstep(0.84, 0.96, t));
-                let wave = (self.phase_elapsed * 9.5).sin();
-                let bounce = (self.phase_elapsed * 4.75).sin().abs();
+                let pin_in = smoothstep(0.0, 0.42, e);
+                let pin_out = 1.0 - smoothstep(shrink_start, dur, e);
+                self.chat_left_pin = (pin_in * pin_out).clamp(0.0, 1.0);
+                self.pill_wants_chat_width = e < shrink_start;
 
-                pose.body_y = -bounce * 1.25 * wave_env + (clk * 2.0).sin() * 0.45;
+                // Keep resting `body_x` gently moving from `from_x` to a cozy centered return spot
+                let return_x = (from_x * 0.45).clamp(-rest_limit * 0.65, rest_limit * 0.65);
+                pose.body_x = lerp(from_x, return_x, smoothstep(0.0, dur, e));
+                self.anchor_x = pose.body_x;
+
+                // Drive per-character wave phase cleanly
+                const WAVE_IN_START: f32 = 0.08;
+                const WAVE_IN_SETTLE: f32 = 0.84;
+                const WAVE_OUT_DUR: f32 = 0.44;
+                if e < WAVE_IN_START {
+                    self.chat_wave = XiaoyuChatWave::Entering;
+                    self.chat_wave_elapsed = 0.0;
+                } else if e < WAVE_IN_SETTLE {
+                    self.chat_wave = XiaoyuChatWave::Entering;
+                    self.chat_wave_elapsed = e - WAVE_IN_START;
+                } else if e < exit_start {
+                    self.chat_wave = XiaoyuChatWave::Holding;
+                    self.chat_wave_elapsed = 1.0;
+                } else if e < exit_start + WAVE_OUT_DUR {
+                    self.chat_wave = XiaoyuChatWave::Exiting;
+                    self.chat_wave_elapsed = e - exit_start;
+                } else {
+                    self.chat_wave = XiaoyuChatWave::None;
+                    self.chat_wave_elapsed = WAVE_OUT_DUR;
+                    self.greeting_text = None;
+                }
+
+                let wave_env = smoothstep(0.10, 0.26, e) * (1.0 - smoothstep(exit_start, shrink_start + 0.25, e));
+                let wave = (e * 9.5).sin();
+                let bounce = (e * 4.75).sin().abs();
+
+                pose.body_y = -bounce * 1.20 * wave_env + (clk * 2.0).sin() * 0.45;
                 pose.body_rot = -0.07 * wave_env + wave * 0.025 * wave_env;
                 pose.body_sx = 1.0 - 0.025 * bounce * wave_env;
                 pose.body_sy = 1.0 + 0.035 * bounce * wave_env;
@@ -877,11 +957,6 @@ impl XiaoyuController {
                     rot: (0.34 + wave * 0.38) * wave_env,
                     ..Default::default()
                 };
-
-                let fade_in = smoothstep(0.09, 0.22, t);
-                let fade_out = 1.0 - smoothstep(0.86, 0.98, t);
-                self.greeting_alpha = (fade_in * fade_out).clamp(0.0, 1.0);
-                self.greeting_slide_x = (1.0 - fade_in) * 5.0;
             }
             ActionKind::DeepSleep => {
                 // Cozy deep breathing sleep after 1 minute of inactivity
@@ -1067,18 +1142,23 @@ impl XiaoyuController {
         self.phase_elapsed = 0.0;
         self.phase_duration = self.rng.range(42.0, 75.0);
         self.greeting_text = None;
-        self.greeting_alpha = 0.0;
+        self.chat_wave = XiaoyuChatWave::None;
+        self.chat_wave_elapsed = 0.0;
+        self.pill_wants_chat_width = false;
+        self.chat_left_pin = 0.0;
         self.wake_follow_up = WakeFollowUp::None;
         self.expr.set(Expression::Sleepy);
     }
 
     fn start_chat(&mut self, text: &'static str, expr: Expression) {
         self.greeting_text = Some(text);
-        self.greeting_alpha = 0.0;
-        self.greeting_slide_x = 5.0;
+        self.chat_wave = XiaoyuChatWave::Entering;
+        self.chat_wave_elapsed = 0.0;
+        self.pill_wants_chat_width = true;
+        self.chat_left_pin = 0.0;
         self.action = ActionKind::WaveGreet { from_x: self.anchor_x };
         self.phase_elapsed = 0.0;
-        self.phase_duration = 4.4;
+        self.phase_duration = 4.65;
         self.expr.set(expr);
     }
 
@@ -1515,5 +1595,67 @@ mod tests {
                 pill_x + pill_w
             );
         }
+    }
+
+    #[test]
+    fn speech_wave_exits_and_contracts_pill_smoothly_without_position_jump() {
+        let mut ctrl = XiaoyuController::new(20261204);
+        ctrl.start_enter_with_style(EnterStyle::JumpScare, XIAOYU_COMPACT_REST_W);
+        // Advance until first WaveGreet begins
+        let mut started = false;
+        for _ in 0..300 {
+            ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 12, 0, false);
+            if matches!(ctrl.current_action(), ActionKind::WaveGreet { .. }) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "expected WaveGreet to start after entering");
+
+        let mut saw_entering = false;
+        let mut saw_holding = false;
+        let mut saw_exiting = false;
+        let mut saw_shrink_during_exit = false;
+        let mut prev_local_x: Option<f32> = None;
+        let mut max_local_dx = 0.0_f32;
+        let mut pill_w_spring = crate::physics::Spring::new(XIAOYU_COMPACT_REST_W, 290.0, 0.28);
+
+        for _ in 0..340 {
+            let target_w = if ctrl.compact_width_greeting().is_some() {
+                200.0
+            } else {
+                XIAOYU_COMPACT_REST_W
+            };
+            pill_w_spring.set_target(target_w);
+            pill_w_spring.update(1.0 / 60.0, 0.05);
+            let pill_w = pill_w_spring.value;
+            let pill_x = (680.0 - pill_w) * 0.5;
+
+            ctrl.tick(1.0 / 60.0, target_w, 12, 0, false);
+            let frame = ctrl.frame_for_unified_morph(pill_x, 10.0, pill_w, XIAOYU_COMPACT_H, 0.0);
+            match frame.chat_wave {
+                XiaoyuChatWave::Entering => saw_entering = true,
+                XiaoyuChatWave::Holding => saw_holding = true,
+                XiaoyuChatWave::Exiting => {
+                    saw_exiting = true;
+                    if ctrl.compact_width_greeting().is_none() {
+                        saw_shrink_during_exit = true;
+                    }
+                }
+                XiaoyuChatWave::None => {}
+            }
+            let local_x = frame.rig.body_center.0 - pill_x;
+            if let Some(prev) = prev_local_x {
+                max_local_dx = max_local_dx.max((local_x - prev).abs());
+            }
+            prev_local_x = Some(local_x);
+        }
+
+        assert!(saw_entering && saw_holding && saw_exiting, "expected full Entering -> Holding -> Exiting wave cycle");
+        assert!(saw_shrink_during_exit, "pill should start contracting cleanly during wave exit");
+        assert!(
+            max_local_dx < 4.5,
+            "Xiaoyu should glide smoothly relative to pill rim with zero jump on chat enter/exit, max_local_dx={max_local_dx:.2}"
+        );
     }
 }

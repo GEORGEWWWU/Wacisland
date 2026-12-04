@@ -1379,9 +1379,9 @@ impl IslandWindow {
             let st = unsafe { GetLocalTime() };
             // Always feed COMPACT width (never expanded width!) so Xiaoyu never roams past compact pill edges
             let compact_stage_w = if !self.xiaoyu.is_exiting() {
-                if let Some(greeting) = self.xiaoyu.active_greeting() {
+                if let Some(greeting) = self.xiaoyu.compact_width_greeting() {
                     let gw = self.renderer.measure_xiaoyu_greeting_width(gpu, greeting);
-                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 256.0)
+                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 260.0)
                 } else {
                     XIAOYU_COMPACT_REST_W
                 }
@@ -1425,9 +1425,9 @@ impl IslandWindow {
             (width, 28.0, 14.0)
         } else if self.xiaoyu.is_visible() {
             let w = if !self.xiaoyu.is_exiting() {
-                if let Some(greeting) = self.xiaoyu.active_greeting() {
+                if let Some(greeting) = self.xiaoyu.compact_width_greeting() {
                     let gw = self.renderer.measure_xiaoyu_greeting_width(gpu, greeting);
-                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 256.0)
+                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 260.0)
                 } else {
                     XIAOYU_COMPACT_REST_W
                 }

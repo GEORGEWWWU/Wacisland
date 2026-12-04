@@ -30,7 +30,7 @@ use crate::gfx::{rgba, GpuContext};
 use crate::physics::{clamp01, lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
 use crate::toast::ToastNotification;
-use crate::xiaoyu::{XiaoyuFrame, XiaoyuRenderer};
+use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
 
 pub const MIN_CANVAS_W_DIP: f32 = 680.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
@@ -741,6 +741,7 @@ pub struct IslandRenderer {
     cached_xiaoyu_exp_headline: &'static str,
     cached_xiaoyu_exp_subline: String,
     cached_xiaoyu_exp_width: f32,
+    xiaoyu_wave_cache: CachedWaveLayout,
     xiaoyu_renderer: XiaoyuRenderer,
     wave_out_cache: CachedWaveLayout,
     wave_in_cache: CachedWaveLayout,
@@ -920,6 +921,7 @@ impl IslandRenderer {
             cached_xiaoyu_exp_headline: "",
             cached_xiaoyu_exp_subline: String::new(),
             cached_xiaoyu_exp_width: 312.0,
+            xiaoyu_wave_cache: CachedWaveLayout::default(),
             xiaoyu_renderer: XiaoyuRenderer::new(),
             wave_out_cache: CachedWaveLayout::default(),
             wave_in_cache: CachedWaveLayout::default(),
@@ -1324,6 +1326,7 @@ impl IslandRenderer {
         self.cached_xiaoyu_exp_subline.clear();
         self.cached_xiaoyu_exp_subline.shrink_to_fit();
         self.cached_xiaoyu_exp_width = 312.0;
+        self.xiaoyu_wave_cache = CachedWaveLayout::default();
     }
 
     pub fn cached_album_art(&self, media: &MediaSnapshot) -> Option<&ID2D1Bitmap1> {
@@ -1782,6 +1785,75 @@ impl IslandRenderer {
             }
         }
 
+        // Pre-render soft blur layer for Xiaoyu's per-character speech wave (reuses lyric_blur_in
+        // which is completely idle when no media is playing — zero extra VRAM, auto-expires after 5s).
+        let mut prepared_xiaoyu_blur: Option<(ID2D1Bitmap1, f32, f32)> = None;
+        let xiaoyu_compact_text_alpha = 1.0 - smoothstep(0.05, 0.34, morph_t);
+        if toast.is_none() && !media.has_session && xiaoyu_compact_text_alpha > 0.01 {
+            if let Some(xy) = xiaoyu {
+                if let Some(greeting) = xy.greeting {
+                    self.xiaoyu_wave_cache
+                        .sync(gpu, &self.fmt_compact_lyric_leading, greeting);
+                    let is_wave_anim = matches!(
+                        xy.chat_wave,
+                        XiaoyuChatWave::Entering | XiaoyuChatWave::Exiting
+                    );
+                    let is_outgoing = xy.chat_wave == XiaoyuChatWave::Exiting;
+                    let char_count = self.xiaoyu_wave_cache.clusters.len();
+                    if sigma == 0.0
+                        && allow_blur
+                        && !cfg.performance_mode
+                        && is_wave_anim
+                        && wave_has_any_blur(xy.chat_wave_elapsed, char_count, is_outgoing)
+                    {
+                        let bmp_w_dip =
+                            self.xiaoyu_wave_cache.total_width.max(32.0) + LYRIC_BLUR_PAD_X * 2.0;
+                        let scale = self.dpi / 96.0;
+                        let px_w = ((bmp_w_dip * scale).ceil() as u32).clamp(32, 4096);
+                        let px_h = ((LYRIC_BLUR_LANE_H * scale).ceil() as u32).clamp(16, 256);
+                        if self.lyric_blur_effect_in.is_none() {
+                            self.lyric_blur_effect_in = gpu.create_gaussian_blur_effect(dc).ok();
+                        }
+                        if self.lyric_blur_effect_in.is_some() {
+                            let need_realloc = self.lyric_blur_in.is_none()
+                                || px_w > self.lyric_blur_px_size.0
+                                || px_h != self.lyric_blur_px_size.1;
+                            if need_realloc {
+                                let alloc_w =
+                                    px_w.max(self.lyric_blur_px_size.0).next_power_of_two().min(4096);
+                                self.lyric_blur_in =
+                                    gpu.create_offscreen_bitmap(dc, alloc_w, px_h, self.dpi).ok();
+                                if self.lyric_blur_in.is_some() {
+                                    self.lyric_blur_px_size = (alloc_w, px_h);
+                                }
+                            }
+                            if let Some(bmp) = self.lyric_blur_in.clone() {
+                                let tone = if cfg.is_dark_effective() { 0.96 } else { 0.09 };
+                                let center_x =
+                                    LYRIC_BLUR_PAD_X + self.xiaoyu_wave_cache.total_width * 0.5;
+                                if self.render_lyric_wave_to_offscreen(
+                                    dc,
+                                    &bmp,
+                                    LyricContent::Text(greeting),
+                                    &self.xiaoyu_wave_cache,
+                                    is_outgoing,
+                                    xy.chat_wave_elapsed,
+                                    tone,
+                                    0.95 * xiaoyu_compact_text_alpha,
+                                    center_x,
+                                    LYRIC_BLUR_LANE_H * 0.5,
+                                    0.0,
+                                ) {
+                                    prepared_xiaoyu_blur =
+                                        Some((bmp, WAVE_BLUR_SIGMA, bmp_w_dip));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Draw the same layout in both modes. Only the enabled mode sends the content through
         // the blur effect, so it keeps the shared header and stable title measurement.
         let paint_content = |renderer: &mut Self| {
@@ -1812,9 +1884,16 @@ impl IslandRenderer {
                 renderer
                     .xiaoyu_renderer
                     .draw(dc, &renderer.solid_brush, xy, is_dark, 1.0);
-                let compact_text_alpha = 1.0 - smoothstep(0.05, 0.34, morph_t);
+                let compact_text_alpha = xiaoyu_compact_text_alpha;
                 if compact_text_alpha > 0.01 {
-                    renderer.draw_xiaoyu_compact_greeting(dc, cfg, pill, xy, compact_text_alpha);
+                    renderer.draw_xiaoyu_compact_greeting(
+                        dc,
+                        cfg,
+                        pill,
+                        xy,
+                        compact_text_alpha,
+                        prepared_xiaoyu_blur.as_ref(),
+                    );
                 }
             } else {
                 let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
@@ -1944,7 +2023,11 @@ impl IslandRenderer {
                 if pushed_opacity {
                     dc.PopLayer();
                 }
-                if drew_blur || prepared_lyric_out.is_some() || prepared_lyric_in.is_some() {
+                if drew_blur
+                    || prepared_lyric_out.is_some()
+                    || prepared_lyric_in.is_some()
+                    || prepared_xiaoyu_blur.is_some()
+                {
                     self.blur_last_used_at = Instant::now();
                 }
             }
@@ -2103,6 +2186,7 @@ impl IslandRenderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_xiaoyu_compact_greeting(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -2110,22 +2194,39 @@ impl IslandRenderer {
         pill: Rect,
         frame: &XiaoyuFrame,
         alpha: f32,
+        prepared_blur: Option<&(ID2D1Bitmap1, f32, f32)>,
     ) {
-        if let Some(greeting) = frame.greeting {
-            let text_alpha = (frame.greeting_alpha * alpha).clamp(0.0, 1.0);
-            if text_alpha > 0.01 {
-                let is_dark = cfg.is_dark_effective();
-                let tone = if is_dark { 0.96 } else { 0.09 };
+        let Some(greeting) = frame.greeting else {
+            return;
+        };
+        if frame.chat_wave == XiaoyuChatWave::None || alpha <= 0.01 {
+            return;
+        }
+        let is_dark = cfg.is_dark_effective();
+        let tone = if is_dark { 0.96 } else { 0.09 };
+        let start_x = pill.x + 42.0;
+        let lane_right = (pill.x + pill.w - 8.0).max(start_x + 1.0);
+        let center_y = pill.y + pill.h * 0.5;
+
+        unsafe {
+            dc.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: pill.x + 36.0,
+                    top: pill.y,
+                    right: lane_right,
+                    bottom: pill.y + pill.h,
+                },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        match frame.chat_wave {
+            XiaoyuChatWave::None => {}
+            XiaoyuChatWave::Holding => {
                 unsafe {
                     self.solid_brush
-                        .SetColor(&rgba(tone, tone, tone, 0.95 * text_alpha));
+                        .SetColor(&rgba(tone, tone, tone, 0.95 * alpha));
                 }
-                let text_rect = D2D_RECT_F {
-                    left: pill.x + 41.0 + frame.greeting_slide_x,
-                    top: pill.y + LYRIC_TEXT_OPTICAL_Y_OFFSET,
-                    right: (pill.x + pill.w - 10.0).max(pill.x + 42.0),
-                    bottom: pill.y + pill.h + LYRIC_TEXT_OPTICAL_Y_OFFSET,
-                };
                 if self.cached_xiaoyu_greeting != greeting {
                     self.cached_xiaoyu_greeting = greeting;
                     self.cached_xiaoyu_greeting_utf16.clear();
@@ -2136,10 +2237,54 @@ impl IslandRenderer {
                     dc,
                     &self.cached_xiaoyu_greeting_utf16,
                     &self.fmt_compact_lyric_leading,
-                    text_rect,
+                    D2D_RECT_F {
+                        left: start_x,
+                        top: pill.y + LYRIC_TEXT_OPTICAL_Y_OFFSET,
+                        right: lane_right,
+                        bottom: pill.y + pill.h + LYRIC_TEXT_OPTICAL_Y_OFFSET,
+                    },
                     &self.solid_brush,
                 );
             }
+            XiaoyuChatWave::Entering | XiaoyuChatWave::Exiting => {
+                let is_outgoing = frame.chat_wave == XiaoyuChatWave::Exiting;
+                let center_x = start_x + self.xiaoyu_wave_cache.total_width * 0.5;
+                let drew_blur = if let Some((bmp, blur_sigma, bmp_w_dip)) = prepared_blur {
+                    Self::composite_lyric_blurred(
+                        self.lyric_blur_effect_in.as_ref(),
+                        dc,
+                        bmp,
+                        *blur_sigma,
+                        *bmp_w_dip,
+                        start_x - LYRIC_BLUR_PAD_X,
+                        center_y - LYRIC_BLUR_LANE_H * 0.5,
+                    )
+                } else {
+                    false
+                };
+                let pass = if drew_blur {
+                    WaveBlurPass::CrispOnly
+                } else {
+                    WaveBlurPass::All
+                };
+                self.draw_lyric_wave_slot(
+                    dc,
+                    LyricContent::Text(greeting),
+                    &self.xiaoyu_wave_cache,
+                    is_outgoing,
+                    frame.chat_wave_elapsed,
+                    tone,
+                    0.95 * alpha,
+                    center_x,
+                    center_y,
+                    0.0,
+                    pass,
+                );
+            }
+        }
+
+        unsafe {
+            dc.PopAxisAlignedClip();
         }
     }
 
