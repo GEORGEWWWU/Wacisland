@@ -35,7 +35,7 @@ use windows::UI::Composition::{
     SpriteVisual,
 };
 
-use crate::config::GlassMaterial;
+use crate::config::{GlassMaterial, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN};
 use crate::gfx::windows_version;
 use crate::logger;
 
@@ -568,8 +568,10 @@ impl IslandCompositionSurface {
             }
         }
 
-        let blur = blur_strength.clamp(4.0, 36.0);
-        if !self.backdrop_unavailable && (self.backdrop_brush.is_none() || (blur - self.last_blur).abs() > 0.75) {
+        let blur = blur_strength.clamp(ACRYLIC_BLUR_MIN, ACRYLIC_BLUR_MAX);
+        let blur_changed = (blur - self.last_blur).abs() > 0.75
+            || (blur == ACRYLIC_BLUR_MIN && blur != self.last_blur);
+        if !self.backdrop_unavailable && (self.backdrop_brush.is_none() || blur_changed) {
             match build_host_backdrop_brush(&self.compositor, blur, 1.35)
                 .and_then(|brush| {
                     self.backdrop_visual.SetOpacity(1.0)?;

@@ -7,6 +7,10 @@ use std::path::PathBuf;
 use crate::logger;
 
 pub const MAX_SPRING_BOUNCE: u32 = 40;
+pub const ACRYLIC_BLUR_MIN: f32 = 4.0;
+pub const ACRYLIC_BLUR_MAX: f32 = 36.0;
+pub const ACRYLIC_TINT_OPACITY_MIN: f32 = 0.35;
+pub const ACRYLIC_TINT_OPACITY_MAX: f32 = 0.96;
 pub const ACRYLIC_BORDER_OPACITY_STEP: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,8 +166,8 @@ impl Default for AppConfig {
         Self {
             material: GlassMaterial::Acrylic,
             performance_mode: false,
-            blur_strength: 22.0,
-            glass_opacity: 0.72,
+            blur_strength: ACRYLIC_BLUR_MIN,
+            glass_opacity: ACRYLIC_TINT_OPACITY_MIN,
             acrylic_border: true,
             acrylic_border_opacity_percent: 50,
             solid_opacity: 1.0,
@@ -279,8 +283,10 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
-        self.blur_strength = self.blur_strength.clamp(4.0, 36.0);
-        self.glass_opacity = self.glass_opacity.clamp(0.35, 0.96);
+        self.blur_strength = self.blur_strength.clamp(ACRYLIC_BLUR_MIN, ACRYLIC_BLUR_MAX);
+        self.glass_opacity = self
+            .glass_opacity
+            .clamp(ACRYLIC_TINT_OPACITY_MIN, ACRYLIC_TINT_OPACITY_MAX);
         let step = ACRYLIC_BORDER_OPACITY_STEP;
         self.acrylic_border_opacity_percent =
             (self.acrylic_border_opacity_percent.min(100) + step / 2) / step * step;

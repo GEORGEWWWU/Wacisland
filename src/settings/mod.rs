@@ -36,7 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
-    LyricSource, LyricSourceMode, LyricTransition, ThemeMode, ToastSound, ACRYLIC_BORDER_OPACITY_STEP,
+    LyricSource, LyricSourceMode, LyricTransition, ThemeMode, ToastSound, ACRYLIC_BLUR_MAX,
+    ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP, ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN,
     MAX_SPRING_BOUNCE,
 };
 use crate::gfx::backdrop::{
@@ -376,8 +377,8 @@ impl ResetField {
             Self::ToastSound => cfg.toast_sound != def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent != def.toast_volume_percent,
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
-            Self::BlurStrength => (cfg.blur_strength - def.blur_strength).abs() > 0.1,
-            Self::GlassOpacity => (cfg.glass_opacity - def.glass_opacity).abs() > 0.005,
+            Self::BlurStrength => cfg.blur_strength != def.blur_strength,
+            Self::GlassOpacity => cfg.glass_opacity != def.glass_opacity,
             Self::AcrylicBorder => {
                 cfg.acrylic_border != def.acrylic_border
                     || cfg.acrylic_border_opacity_percent != def.acrylic_border_opacity_percent
@@ -1932,7 +1933,8 @@ impl SettingsWindow {
             let s1 = Rect { x: r1.x + r1.w - 226.0, y: r1.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
             self.zones.push(HitZone { id: ControlId::SliderBlur, rect: s1 });
             draw_slider(
-                &self.dc, s1, (cfg.blur_strength - 4.0) / 32.0,
+                &self.dc, s1,
+                (cfg.blur_strength - ACRYLIC_BLUR_MIN) / (ACRYLIC_BLUR_MAX - ACRYLIC_BLUR_MIN),
                 &format!("{:.0} px", cfg.blur_strength),
                 self.hovered == Some(ControlId::SliderBlur),
                 self.dragging_slider == Some(ControlId::SliderBlur),
@@ -1952,7 +1954,9 @@ impl SettingsWindow {
             let s2 = Rect { x: r2.x + r2.w - 226.0, y: r2.y + (row_h - 24.0) * 0.5, w: 128.0, h: 24.0 };
             self.zones.push(HitZone { id: ControlId::SliderOpacity, rect: s2 });
             draw_slider(
-                &self.dc, s2, (cfg.glass_opacity - 0.35) / 0.61,
+                &self.dc, s2,
+                (cfg.glass_opacity - ACRYLIC_TINT_OPACITY_MIN)
+                    / (ACRYLIC_TINT_OPACITY_MAX - ACRYLIC_TINT_OPACITY_MIN),
                 &format!("{:.0}%", cfg.glass_opacity * 100.0),
                 self.hovered == Some(ControlId::SliderOpacity),
                 self.dragging_slider == Some(ControlId::SliderOpacity),
@@ -2999,15 +3003,17 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
     let r = clamp01(ratio);
     match id {
         ControlId::SliderBlur => {
-            let v = (4.0 + r * 32.0).round();
-            if (cfg.blur_strength - v).abs() > 0.1 {
+            let v = (ACRYLIC_BLUR_MIN + r * (ACRYLIC_BLUR_MAX - ACRYLIC_BLUR_MIN)).round();
+            if cfg.blur_strength != v {
                 cfg.blur_strength = v;
                 return true;
             }
         }
         ControlId::SliderOpacity => {
-            let v = ((0.35 + r * 0.61) * 100.0).round() / 100.0;
-            if (cfg.glass_opacity - v).abs() > 0.005 {
+            let opacity =
+                ACRYLIC_TINT_OPACITY_MIN + r * (ACRYLIC_TINT_OPACITY_MAX - ACRYLIC_TINT_OPACITY_MIN);
+            let v = (opacity * 100.0).round() / 100.0;
+            if cfg.glass_opacity != v {
                 cfg.glass_opacity = v;
                 return true;
             }
@@ -3147,6 +3153,35 @@ fn format_lyric_offset(secs: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acrylic_defaults_and_resets_match_the_slider_minimums() {
+        let defaults = AppConfig::default();
+        assert_eq!(defaults.blur_strength, 4.0);
+        assert_eq!(defaults.glass_opacity, 0.35);
+
+        let missing: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.blur_strength, defaults.blur_strength);
+        assert_eq!(missing.glass_opacity, defaults.glass_opacity);
+
+        let mut cfg: AppConfig =
+            serde_json::from_str(r#"{"blur_strength":22.0,"glass_opacity":0.72}"#).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.blur_strength, 22.0);
+        assert_eq!(cfg.glass_opacity, 0.72);
+        assert!(apply_slider_ratio(ControlId::SliderBlur, 0.0, &mut cfg));
+        assert!(apply_slider_ratio(ControlId::SliderOpacity, 0.0, &mut cfg));
+        assert_eq!(cfg.blur_strength, defaults.blur_strength);
+        assert_eq!(cfg.glass_opacity, defaults.glass_opacity);
+
+        // Saved values close to the minimum still reset to its exact value.
+        cfg.blur_strength = 4.05;
+        cfg.glass_opacity = 0.353;
+        assert!(ResetField::BlurStrength.reset(&mut cfg));
+        assert!(ResetField::GlassOpacity.reset(&mut cfg));
+        assert_eq!(cfg.blur_strength, defaults.blur_strength);
+        assert_eq!(cfg.glass_opacity, defaults.glass_opacity);
+    }
 
     #[test]
     fn acrylic_border_opacity_options_match_saved_values_and_reset() {
