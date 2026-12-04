@@ -448,24 +448,24 @@ impl IslandLayout {
         let row_y = self.pill.y + self.pill.h * 0.5;
         let left = self.pill.x + SIDE_ITEM_INSET;
         let right = self.pill.x + self.pill.w - SIDE_ITEM_INSET;
-        let (timeline_left, timeline_right) = match side {
-            Side::Left => (left + SIDE_BUTTON_GROUP_W, right),
-            Side::Right => (left, right - SIDE_BUTTON_GROUP_W),
+        let (settings_x, transport_x, timeline_left, timeline_right) = match side {
+            Side::Left => (left, left + SIDE_BUTTON_W, left + SIDE_BUTTON_GROUP_W, right),
+            Side::Right => {
+                let transport_x = right - SIDE_BUTTON_GROUP_W;
+                (right - SIDE_BUTTON_W, transport_x, left, transport_x)
+            }
         };
-        // Count buttons from the screen edge so lyric growth leaves the controls in place.
-        let button = |column: f32| Rect {
-            x: match side {
-                Side::Left => left + column * SIDE_BUTTON_W,
-                Side::Right => right - (column + 1.0) * SIDE_BUTTON_W,
-            },
+        let button = |x| Rect {
+            x,
             y: row_y,
             w: SIDE_BUTTON_W,
             h: SIDE_ROW_H,
         };
-        self.btn_settings = button(0.0);
-        self.btn_next = button(1.0);
-        self.btn_play = button(2.0);
-        self.btn_prev = button(3.0);
+        // Settings hugs the screen edge. Transport always reads previous, play, next.
+        self.btn_settings = button(settings_x);
+        self.btn_prev = button(transport_x);
+        self.btn_play = button(transport_x + SIDE_BUTTON_W);
+        self.btn_next = button(transport_x + 2.0 * SIDE_BUTTON_W);
 
         let has_timeline = media.has_timeline();
         let (left_label, right_label) = if has_timeline {
@@ -734,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn side_media_buttons_mirror_and_stay_at_the_seam_when_lyrics_grow() {
+    fn side_media_controls_stay_at_the_seam_and_keep_transport_order() {
         for duration_secs in [0.0, 180.0] {
             let media = MediaSnapshot {
                 has_session: true,
@@ -761,22 +761,17 @@ mod tests {
                     pill.x + pill.w - (right.btn_settings.x + right.btn_settings.w),
                     SIDE_ITEM_INSET
                 );
-                for (l, r) in [
-                    (left.btn_settings, right.btn_settings),
-                    (left.btn_next, right.btn_next),
-                    (left.btn_play, right.btn_play),
-                    (left.btn_prev, right.btn_prev),
-                ] {
-                    assert_eq!(r.x, 2.0 * pill.x + pill.w - (l.x + l.w));
+                assert_eq!(left.btn_prev.x, left.btn_settings.x + left.btn_settings.w);
+                assert_eq!(right.btn_settings.x, right.btn_next.x + right.btn_next.w);
+                for layout in [&left, &right] {
+                    assert_eq!(layout.btn_play.x, layout.btn_prev.x + layout.btn_prev.w);
+                    assert_eq!(layout.btn_next.x, layout.btn_play.x + layout.btn_play.w);
                 }
-                assert!(left.btn_settings.x < left.btn_next.x);
-                assert!(left.btn_next.x < left.btn_play.x);
-                assert!(left.btn_play.x < left.btn_prev.x);
-                assert!(left.progress_bar.x >= left.btn_prev.x + left.btn_prev.w);
+                assert!(left.progress_bar.x >= left.btn_next.x + left.btn_next.w);
                 assert!(right.progress_bar.x + right.progress_bar.w <= right.btn_prev.x);
                 assert_eq!(left.progress_bar.w, right.progress_bar.w);
                 if media.has_timeline() {
-                    assert!(left.progress_hit.x >= left.btn_prev.x + left.btn_prev.w);
+                    assert!(left.progress_hit.x >= left.btn_next.x + left.btn_next.w);
                     assert!(right.progress_hit.x + right.progress_hit.w <= right.btn_prev.x);
                 } else {
                     assert_eq!(left.progress_hit, Rect::default());
