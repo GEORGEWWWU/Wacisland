@@ -2764,7 +2764,7 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, g3, IconKind::Layers,
             "展开面板宽度",
-            "调整完整媒体控制卡片的展开宽度",
+            if side { "用于顶部和底部，侧边宽度随歌词伸缩" } else { "调整完整媒体控制卡片的展开宽度" },
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s4 = Rect { x: g3.x + g3.w - 226.0, y: g3.y + 12.0, w: 128.0, h: 24.0 };

@@ -11,12 +11,20 @@ use windows::Win32::Graphics::Direct2D::{
 use super::renderer::Rect;
 use crate::config::IslandPosition;
 
-pub(super) const MINI_SIZE: f32 = 52.0;
-pub(super) const MINI_RADIUS: f32 = 13.0;
-pub(super) const MINI_BLANK_EXPANDED_W: f32 = 112.0;
-pub(super) const SIDE_CANVAS_W: f32 = 508.0;
-pub(super) const SIDE_CANVAS_H: f32 = 176.0;
-pub(super) const SEAM_FILLET: f32 = 8.0;
+pub(super) const MINI_SIZE: f32 = super::COMPACT_PILL_H;
+pub(super) const MINI_RADIUS: f32 = 8.0;
+pub(super) const MINI_BLANK_EXPANDED_W: f32 = 56.0;
+pub(super) const SIDE_CANVAS_W: f32 = 460.0;
+pub(super) const SIDE_CANVAS_H: f32 = 96.0;
+pub(super) const SEAM_FILLET: f32 = 4.0;
+
+pub(super) fn compact_height(show_spectrum: bool) -> f32 {
+    if show_spectrum {
+        MINI_SIZE * 2.0
+    } else {
+        MINI_SIZE
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Side {
@@ -140,11 +148,22 @@ mod tests {
     };
 
     #[test]
+    fn compact_height_uses_the_horizontal_island_unit() {
+        assert_eq!(MINI_SIZE, super::super::COMPACT_PILL_H);
+        assert_eq!(compact_height(true), MINI_SIZE * 2.0);
+        assert_eq!(compact_height(false), MINI_SIZE);
+    }
+
+    #[test]
     fn mirrored_paths_and_hit_testing_follow_both_reverse_fillets() {
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap() };
         for side in [Side::Left, Side::Right] {
-            for (w, h, radius) in [(52.0, 52.0, 13.0), (52.0, 104.0, 13.0), (326.0, 52.0, 17.0)] {
+            for (w, h, radius) in [
+                (MINI_SIZE, MINI_SIZE, MINI_RADIUS),
+                (MINI_SIZE, compact_height(true), MINI_RADIUS),
+                (600.0, MINI_SIZE, MINI_SIZE * 0.5),
+            ] {
                 let shape = SideShape {
                     rect: Rect {
                         x: 2.0,
@@ -158,10 +177,10 @@ mod tests {
                 let geometry = shape.geometry(&factory).unwrap();
                 let x_at = |u| shape.rect.x + if side == Side::Left { u } else { w - u };
                 for (u, v, expected) in [
-                    (0.3, -4.0, true),
-                    (2.0, -4.0, false),
-                    (0.3, h + 4.0, true),
-                    (2.0, h + 4.0, false),
+                    (0.2, -SEAM_FILLET * 0.5, true),
+                    (1.5, -SEAM_FILLET * 0.5, false),
+                    (0.2, h + SEAM_FILLET * 0.5, true),
+                    (1.5, h + SEAM_FILLET * 0.5, false),
                     (0.5, h / 2.0, true),
                     (w - 1.0, 1.0, false),
                     (w - 0.5, h / 2.0, true),

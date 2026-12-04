@@ -33,6 +33,7 @@ use crate::toast::ToastNotification;
 use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
 
 use super::side::{Side, SideShape, MINI_SIZE};
+use super::COMPACT_PILL_H;
 
 pub const MIN_CANVAS_W_DIP: f32 = 680.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
@@ -45,7 +46,16 @@ pub const LYRIC_GAP_RIGHT_PLAIN: f32 = 8.5;
 const LYRIC_TEXT_OPTICAL_Y_OFFSET: f32 = -0.85;
 const NEUTRAL_ACCENT: [f32; 3] = [0.34, 0.74, 1.0];
 const LYRIC_BLUR_PAD_X: f32 = 10.0;
-const LYRIC_BLUR_LANE_H: f32 = 28.0;
+const LYRIC_BLUR_LANE_H: f32 = COMPACT_PILL_H;
+const COMPACT_ART_SIZE: f32 = 18.0;
+const COMPACT_ART_RADIUS: f32 = 6.5;
+const COMPACT_VIZ_W: f32 = 19.0;
+const COMPACT_VIZ_H: f32 = 12.0;
+const SIDE_ITEM_INSET: f32 = 12.0;
+const SIDE_ROW_H: f32 = MINI_SIZE * 0.5;
+const SIDE_ART_SIZE: f32 = 12.5;
+const SIDE_MEDIA_MIN_W: f32 = 184.0;
+const SIDE_TIME_LANE: f32 = 34.0;
 const LYRIC_SLIDE_DISTANCE: f32 = 13.0;
 const LYRIC_SLIDE_BLUR_SIGMA: f32 = 3.2;
 const LYRIC_PURE_BLUR_SIGMA: f32 = 3.6;
@@ -128,13 +138,6 @@ impl CachedWaveLayout {
             }
         }
     }
-}
-
-#[derive(Default)]
-pub(super) struct SideLyricFit {
-    layout: CachedWaveLayout,
-    width: f32,
-    shortened: Option<String>,
 }
 
 /// Exact closed-form unit damped harmonic spring response (0 -> 1) at time `t >= 0`.
@@ -272,6 +275,7 @@ pub struct LyricRenderState<'a> {
     pub transition_mode: LyricTransition,
     /// Countdown remaining seconds in `(0.0, COUNTDOWN_WINDOW_SECS]` when showing KTV dots.
     pub countdown_remaining: f32,
+    pub horizontal_offset: f32,
 }
 
 impl Default for LyricRenderState<'_> {
@@ -284,6 +288,7 @@ impl Default for LyricRenderState<'_> {
             elapsed_secs: 1.0,
             transition_mode: LyricTransition::SlideBlur,
             countdown_remaining: 0.0,
+            horizontal_offset: 0.0,
         }
     }
 }
@@ -453,81 +458,86 @@ impl IslandLayout {
 struct SideMediaHeader {
     art: Rect,
     viz: Rect,
-    text: Rect,
     lyric: Rect,
+    lyric_clip: Rect,
     progress: f32,
 }
 
+pub(super) fn side_content_reserve(show_visualizer: bool) -> f32 {
+    let left = SIDE_ITEM_INSET + SIDE_ART_SIZE + LYRIC_GAP_LEFT;
+    let right = if show_visualizer {
+        SIDE_ITEM_INSET + COMPACT_VIZ_W + LYRIC_GAP_RIGHT_VIZ
+    } else {
+        SIDE_ITEM_INSET
+    };
+    left + right
+}
+
+pub(super) fn side_media_width(content_width: f32, show_visualizer: bool) -> f32 {
+    // Leave a small optical margin for glyph overhangs, just as on the horizontal island.
+    (content_width + side_content_reserve(show_visualizer) + 2.0).max(SIDE_MEDIA_MIN_W)
+}
+
 impl SideMediaHeader {
-    const TEXT_LEFT: f32 = 55.0;
-    const LYRIC_RIGHT_RESERVE: f32 = 111.0;
-
-    fn right_reserve(show_visualizer: bool) -> f32 {
-        if show_visualizer {
-            140.0
-        } else {
-            Self::LYRIC_RIGHT_RESERVE
-        }
-    }
-
-    fn new(pill: Rect, side: Side, morph: f32, width: f32, show_visualizer: bool) -> Self {
+    fn new(pill: Rect, side: Side, morph: f32, show_visualizer: bool) -> Self {
         let progress = smoothstep(0.08, 0.93, morph);
         let cy = pill.y + pill.h * 0.5;
-        let seam = if side == Side::Left {
-            pill.x
-        } else {
-            pill.x + pill.w
+        // Keep both rows centered as one group while the height spring settles.
+        let first_row_y = cy - SIDE_ROW_H;
+        let first_row_cy = first_row_y + SIDE_ROW_H * 0.5;
+        let mini_half = MINI_SIZE * 0.5;
+        let compact_cx = match side {
+            Side::Left => pill.x + mini_half,
+            Side::Right => pill.x + pill.w - mini_half,
         };
-        let compact_cx = seam
-            + if side == Side::Left {
-                MINI_SIZE * 0.5
-            } else {
-                -MINI_SIZE * 0.5
-            };
+        let art_size = lerp(COMPACT_ART_SIZE, SIDE_ART_SIZE, progress);
+        let compact_art_cy = if show_visualizer {
+            pill.y + pill.h * 0.25
+        } else {
+            cy
+        };
         let art = Rect {
-            x: lerp(compact_cx - 16.0, pill.x + 16.0, progress),
-            y: lerp(
-                pill.y
-                    + if show_visualizer {
-                        17.0
-                    } else {
-                        (pill.h - 32.0) * 0.5
-                    },
-                cy - 16.0,
+            x: lerp(
+                compact_cx - COMPACT_ART_SIZE * 0.5,
+                pill.x + SIDE_ITEM_INSET,
                 progress,
             ),
-            w: 32.0,
-            h: 32.0,
+            y: lerp(compact_art_cy, first_row_cy, progress) - art_size * 0.5,
+            w: art_size,
+            h: art_size,
         };
-        let viz_left = pill.x + pill.w - 134.0;
         let viz = Rect {
-            x: lerp(compact_cx - 14.0, viz_left, progress),
-            y: lerp(pill.y + pill.h * 0.70, cy - 9.0, progress),
-            w: lerp(28.0, 22.0, progress),
-            h: lerp(23.0, 14.0, progress),
+            x: lerp(
+                compact_cx - COMPACT_VIZ_W * 0.5,
+                pill.x + pill.w - SIDE_ITEM_INSET - COMPACT_VIZ_W,
+                progress,
+            ),
+            y: lerp(pill.y + pill.h * 0.75, first_row_cy, progress),
+            w: COMPACT_VIZ_W,
+            h: lerp(COMPACT_VIZ_H, 9.0, progress),
         };
-        let reserve = Self::right_reserve(show_visualizer);
-        let text_right = pill.x + pill.w - reserve;
-        let locked_width = (width - reserve - Self::TEXT_LEFT).max(1.0);
-        let text_left = pill.x + Self::TEXT_LEFT;
-        let text = Rect {
-            x: text_left,
-            y: cy - 18.0,
-            w: (text_right - text_left).clamp(0.0, locked_width),
-            h: 36.0,
+        let lane_left = art.x + art.w + LYRIC_GAP_LEFT;
+        let lane_right = if show_visualizer {
+            viz.x - LYRIC_GAP_RIGHT_VIZ
+        } else {
+            pill.x + pill.w - SIDE_ITEM_INSET
         };
-        // The upper spectrum lane leaves its width available for the lyrics below.
         let lyric = Rect {
-            x: text_left,
-            y: cy - 4.0,
-            w: (pill.w.min(width) - Self::LYRIC_RIGHT_RESERVE - Self::TEXT_LEFT).max(0.0),
+            x: lane_left,
+            y: first_row_cy - LYRIC_BLUR_LANE_H * 0.5,
+            w: (lane_right - lane_left).max(0.0),
             h: LYRIC_BLUR_LANE_H,
+        };
+        let lyric_clip = Rect {
+            y: first_row_y,
+            h: SIDE_ROW_H,
+            ..lyric
         };
         Self {
             art,
             viz,
-            text,
             lyric,
+            lyric_clip,
             progress,
         }
     }
@@ -561,7 +571,7 @@ impl MediaHeader {
         } else {
             0.0
         };
-        let art_size = lerp(18.0, 50.0, t);
+        let art_size = lerp(COMPACT_ART_SIZE, 50.0, t);
         let art = Rect {
             x: pill.x + lerp(6.0, 16.0, t) - inset,
             y: pill.y + lerp(5.0, 15.0, t),
@@ -590,7 +600,7 @@ impl MediaHeader {
         let visualizer = Rect {
             x: pill.x + pill.w - lerp(27.0, 36.0, t) + inset,
             y: pill.y + lerp(14.0, 56.0, t),
-            w: lerp(19.0, 22.0, t),
+            w: lerp(COMPACT_VIZ_W, 22.0, t),
             h: 0.0,
         };
         Self {
@@ -637,9 +647,38 @@ fn square_crop(width: f32, height: f32) -> D2D_RECT_F {
 
 #[cfg(test)]
 mod tests {
-    use super::{square_crop, transition_blur_sigma, MediaHeader, Rect};
+    use super::{
+        side_media_width, square_crop, transition_blur_sigma, MediaHeader, Rect, Side,
+        SideMediaHeader, MINI_SIZE, SIDE_ROW_H,
+    };
     use crate::island::soften_undershoot;
     use crate::physics::Spring;
+
+    #[test]
+    fn side_header_reserves_the_whole_lyric_in_one_row() {
+        for show_visualizer in [false, true] {
+            for width in [30.0, 400.0, 1200.0, 3200.0] {
+                let w = side_media_width(width, show_visualizer);
+                let pill = Rect {
+                    x: 8.0,
+                    y: 11.0,
+                    w,
+                    h: MINI_SIZE,
+                };
+                for side in [Side::Left, Side::Right] {
+                    let header = SideMediaHeader::new(pill, side, 1.0, show_visualizer);
+                    assert!(header.lyric.w >= width);
+                    assert_eq!(header.lyric_clip.y, pill.y);
+                    assert_eq!(header.lyric_clip.h, SIDE_ROW_H);
+                    assert!(header.art.y + header.art.h <= pill.y + SIDE_ROW_H);
+                    if show_visualizer {
+                        assert!(header.viz.x > header.lyric.x + header.lyric.w);
+                        assert!(header.viz.y + header.viz.h * 0.5 <= pill.y + SIDE_ROW_H);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn blur_applies_only_to_enabled_transitions() {
@@ -842,6 +881,7 @@ pub struct IslandRenderer {
     cached_title_text: String,
     cached_title_width: f32,
     cached_lyric_text: String,
+    cached_lyric_utf16: Vec<u16>,
     cached_lyric_width: f32,
     cached_xiaoyu_greeting: &'static str,
     cached_xiaoyu_greeting_utf16: Vec<u16>,
@@ -858,44 +898,6 @@ pub struct IslandRenderer {
 }
 
 impl IslandRenderer {
-    pub(super) fn fit_side_lyric<'a>(
-        &self,
-        gpu: &GpuContext,
-        cfg: &AppConfig,
-        cache: &'a mut SideLyricFit,
-        source: LyricContent<'a>,
-    ) -> LyricContent<'a> {
-        let LyricContent::Text(text) = source else {
-            return source;
-        };
-        let width = cfg.expanded_width - SideMediaHeader::LYRIC_RIGHT_RESERVE
-            - SideMediaHeader::TEXT_LEFT - 2.0;
-        if cache.layout.text != text || cache.width != width {
-            cache
-                .layout
-                .sync(gpu, &self.fmt_compact_lyric_leading, text);
-            cache.width = width;
-            cache.shortened = if cache.layout.total_width > width {
-                // Leave space for the ellipsis and stop at a DirectWrite cluster
-                // boundary so combining marks and surrogate pairs stay intact.
-                let end = cache
-                    .layout
-                    .clusters
-                    .iter()
-                    .take_while(|cluster| cluster.x_offset + cluster.width <= width - 12.0)
-                    .last()
-                    .map_or(0, |cluster| cluster.utf16_end);
-                let mut fitted = String::from_utf16_lossy(&cache.layout.wide[..end]);
-                fitted.truncate(fitted.trim_end().len());
-                fitted.push('…');
-                Some(fitted)
-            } else {
-                None
-            };
-        }
-        LyricContent::Text(cache.shortened.as_deref().unwrap_or(text))
-    }
-
     pub fn new(
         gpu: &GpuContext,
         dc: &ID2D1DeviceContext5,
@@ -1060,6 +1062,7 @@ impl IslandRenderer {
             cached_title_text: String::new(),
             cached_title_width: 0.0,
             cached_lyric_text: String::new(),
+            cached_lyric_utf16: Vec::new(),
             cached_lyric_width: 0.0,
             cached_xiaoyu_greeting: "",
             cached_xiaoyu_greeting_utf16: Vec::new(),
@@ -1368,11 +1371,12 @@ impl IslandRenderer {
         if self.cached_lyric_text == trimmed {
             return self.cached_lyric_width;
         }
+        self.cached_lyric_utf16.clear();
+        self.cached_lyric_utf16.extend(trimmed.encode_utf16());
         let w = unsafe {
-            let wide: Vec<u16> = trimmed.encode_utf16().collect();
             if let Ok(layout) =
                 gpu.dwrite_factory
-                    .CreateTextLayout(&wide, &self.fmt_compact_lyric, 20000.0, 28.0)
+                    .CreateTextLayout(&self.cached_lyric_utf16, &self.fmt_compact_lyric, 20000.0, 28.0)
             {
                 let mut metrics =
                     windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
@@ -1672,14 +1676,26 @@ impl IslandRenderer {
                     .unwrap_or(0);
                 let show_prev = sess_count >= 3 || cur_idx > 0;
                 let show_next = sess_count >= 3 || cur_idx == 0;
-                let hit_y = pill.y + (pill.h - 34.0) * 0.5;
+                let hit_h = if side_mode { pill.h } else { 34.0 };
+                let tab_w = if side_mode { 10.0 } else { 14.0 };
+                let hit_y = pill.y + (pill.h - hit_h) * 0.5;
                 self.layout.btn_page_prev = if show_prev {
-                    Rect { x: pill.x + 1.0, y: hit_y, w: 14.0, h: 34.0 }
+                    Rect {
+                        x: pill.x + 1.0,
+                        y: hit_y,
+                        w: tab_w,
+                        h: hit_h,
+                    }
                 } else {
                     Rect::default()
                 };
                 self.layout.btn_page_next = if show_next {
-                    Rect { x: pill.x + pill.w - 15.0, y: hit_y, w: 14.0, h: 34.0 }
+                    Rect {
+                        x: pill.x + pill.w - 1.0 - tab_w,
+                        y: hit_y,
+                        w: tab_w,
+                        h: hit_h,
+                    }
                 } else {
                     Rect::default()
                 };
@@ -1705,41 +1721,63 @@ impl IslandRenderer {
         }
 
         if side_mode && media.has_session {
-            let cy = pill.y + pill.h * 0.5;
-            let right = pill.x + pill.w - 16.0;
+            let row_y = pill.y + pill.h * 0.5;
+            let right = pill.x + pill.w - SIDE_ITEM_INSET;
             let button = |offset| Rect {
                 x: right - offset,
-                y: cy - 22.0,
-                w: 23.0,
-                h: 22.0,
+                y: row_y,
+                w: 17.0,
+                h: SIDE_ROW_H,
             };
-            self.layout.btn_prev = button(92.0);
-            self.layout.btn_play = button(69.0);
-            self.layout.btn_next = button(46.0);
-            self.layout.btn_settings = button(23.0);
+            self.layout.btn_prev = button(68.0);
+            self.layout.btn_play = button(51.0);
+            self.layout.btn_next = button(34.0);
+            self.layout.btn_settings = button(17.0);
+            let timeline_left = pill.x + SIDE_ITEM_INSET;
+            let left_label = if media.has_timeline() {
+                SIDE_TIME_LANE
+            } else {
+                65.0
+            };
+            let right_label = if media.has_timeline() {
+                SIDE_TIME_LANE
+            } else {
+                4.0
+            };
+            let bar_x = timeline_left + left_label;
+            let bar_w = (self.layout.btn_prev.x - right_label - bar_x).max(0.0);
             self.layout.progress_bar = Rect {
-                x: right - 90.0,
-                y: cy + 3.0,
-                w: 88.0,
-                h: 4.0,
+                x: bar_x,
+                y: row_y + (SIDE_ROW_H - 3.0) * 0.5,
+                w: bar_w,
+                h: 3.0,
             };
             self.layout.progress_hit = if media.has_timeline() && media.can_seek {
                 Rect {
-                    x: right - 92.0,
-                    y: cy,
-                    w: 92.0,
-                    h: 22.0,
+                    x: bar_x - 4.0,
+                    y: row_y,
+                    w: bar_w + 8.0,
+                    h: SIDE_ROW_H,
                 }
             } else {
                 Rect::default()
+            };
+        } else if side_mode {
+            self.layout.btn_settings = Rect {
+                x: pill.x + pill.w - 32.0,
+                y: pill.y + (pill.h - 18.0) * 0.5,
+                w: 18.0,
+                h: 18.0,
             };
         }
 
         let panel_opacity = if side_mode {
             let min_width_fade = if !media.has_session && xiaoyu.is_none() {
-                smoothstep(82.0, 105.0, pill.w)
+                smoothstep(38.0, 52.0, pill.w)
+            } else if !media.has_session {
+                smoothstep(74.0, 104.0, pill.w)
             } else {
-                smoothstep(195.0, 252.0, pill.w)
+                smoothstep(114.0, 166.0, pill.w)
             };
             smoothstep(0.46, 0.92, morph_t) * min_width_fade
         } else if media.has_session {
@@ -1781,7 +1819,6 @@ impl IslandRenderer {
                 slide_pill,
                 shape.side,
                 morph_t,
-                cfg.expanded_width,
                 cfg.show_visualizer,
             )
         });
@@ -1958,7 +1995,7 @@ impl IslandRenderer {
                                 lyrics.elapsed_secs,
                                 tone,
                                 0.97 * lyric_alpha,
-                                center_x,
+                                center_x + lyrics.horizontal_offset,
                                 LYRIC_BLUR_LANE_H * 0.5,
                                 lyrics.countdown_remaining,
                             ) {
@@ -1970,7 +2007,7 @@ impl IslandRenderer {
                             lyrics.current,
                             tone,
                             0.97 * lyric_alpha * kin_in.alpha,
-                            center_x,
+                            center_x + lyrics.horizontal_offset,
                             LYRIC_BLUR_LANE_H * 0.5 + kin_in.dy,
                             lyrics.countdown_remaining,
                         ) {
@@ -2070,19 +2107,13 @@ impl IslandRenderer {
                     header,
                     panel_opacity,
                     cover_transition,
-                    metadata,
                     has_lyric,
                 );
                 if let Some(lane) =
                     side_lyric_lane.filter(|lane| lane.w >= 32.0 && has_lyric && lyric_alpha > 0.01)
                 {
                     let tone = if cfg.is_dark_effective() { 0.97 } else { 0.09 };
-                    let clip = D2D_RECT_F {
-                        left: lane.x,
-                        top: lane.y + 3.0,
-                        right: lane.x + lane.w,
-                        bottom: lane.y + 24.0,
-                    };
+                    let clip = header.lyric_clip.d2d();
                     renderer.draw_lyric_lane(
                         dc,
                         lyrics,
@@ -2242,6 +2273,10 @@ impl IslandRenderer {
                 fill,
                 clip.is_some() || compositor_clips_pill,
                 media.has_session,
+                side_header.as_ref().map(|header| D2D_POINT_2F {
+                    x: header.art.x + header.art.w * 0.5,
+                    y: header.art.y + header.art.h * 0.5,
+                }),
             );
 
             if page_opacity > 0.005 {
@@ -2360,6 +2395,7 @@ impl IslandRenderer {
         fill: D2D_RECT_F,
         clipped: bool,
         has_media: bool,
+        side_cover_center: Option<D2D_POINT_2F>,
     ) {
         let is_dark = cfg.is_dark_effective();
         unsafe {
@@ -2424,7 +2460,10 @@ impl IslandRenderer {
                 }
                 if let Some((_, brush)) = &self.background_glow {
                     brush.SetOpacity(1.0 - self.cover_glow_transition);
-                    brush.SetCenter(D2D_POINT_2F { x: pill.x + 48.0, y: pill.y + pill.h * 0.45 });
+                    brush.SetCenter(side_cover_center.unwrap_or(D2D_POINT_2F {
+                        x: pill.x + 48.0,
+                        y: pill.y + pill.h * 0.45,
+                    }));
                     brush.SetRadiusX(pill.w * 0.50);
                     brush.SetRadiusY(pill.h * 0.90);
                     fill_shell(brush);
@@ -2602,18 +2641,29 @@ impl IslandRenderer {
                     self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
                 }
                 let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
-                draw_text_no_snap(
-                    dc,
-                    text,
-                    &self.fmt_compact_lyric,
-                    D2D_RECT_F {
-                        left: center_x - 3000.0,
-                        top: text_cy - 8.5,
-                        right: center_x + 3000.0,
-                        bottom: text_cy + 8.5,
-                    },
-                    &self.solid_brush,
-                );
+                let cached = self.cached_lyric_text == text;
+                let half_width = if cached {
+                    (self.cached_lyric_width * 0.5 + 2.0).max(3000.0)
+                } else {
+                    3000.0
+                };
+                let rect = D2D_RECT_F {
+                    left: center_x - half_width,
+                    top: text_cy - 8.5,
+                    right: center_x + half_width,
+                    bottom: text_cy + 8.5,
+                };
+                if cached {
+                    draw_text_utf16_no_snap(
+                        dc,
+                        &self.cached_lyric_utf16,
+                        &self.fmt_compact_lyric,
+                        rect,
+                        &self.solid_brush,
+                    );
+                } else {
+                    draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                }
             }
             LyricContent::Countdown => {
                 self.draw_ktv_countdown_dots(dc, tone, alpha, center_x, center_y, countdown_remaining);
@@ -2903,7 +2953,7 @@ impl IslandRenderer {
         self.draw_album_art(
             dc,
             header.art,
-            lerp(6.5, 16.0, t),
+            lerp(COMPACT_ART_RADIUS, 16.0, t),
             header.cover_opacity(media.is_playing, cover_transition),
             is_dark,
         );
@@ -2914,7 +2964,7 @@ impl IslandRenderer {
                 header.visualizer.x,
                 header.visualizer.y,
                 header.visualizer.w,
-                lerp(12.0, 14.0, t),
+                lerp(COMPACT_VIZ_H, 14.0, t),
                 media.is_playing,
                 spectrum_levels,
                 1.0,
@@ -3141,14 +3191,13 @@ impl IslandRenderer {
         header: &SideMediaHeader,
         alpha: f32,
         cover_transition: f32,
-        metadata: &str,
         has_lyric: bool,
     ) {
         let dark = cfg.is_dark_effective();
         self.draw_album_art(
             dc,
             header.art,
-            8.0,
+            COMPACT_ART_RADIUS * header.art.w / COMPACT_ART_SIZE,
             lerp(
                 if media.is_playing { 1.0 } else { 0.65 },
                 1.0,
@@ -3169,42 +3218,17 @@ impl IslandRenderer {
                 dark,
             );
         }
-        let text = header.text;
-        if alpha <= 0.01 || text.w < 16.0 {
-            return;
-        }
-        let tone = if dark { 0.97 } else { 0.09 };
-        let two_rows = has_lyric || !metadata.is_empty();
-        unsafe {
-            self.solid_brush
-                .SetColor(&rgba(tone, tone, tone, 0.97 * alpha));
-        }
-        draw_text_no_snap(
-            dc,
-            &media.title,
-            &self.fmt_compact_title,
-            Rect {
-                h: if two_rows { 17.0 } else { 36.0 },
-                ..text
-            }
-            .d2d(),
-            &self.solid_brush,
-        );
-        if !has_lyric && !metadata.is_empty() {
+        if !has_lyric && alpha > 0.01 && header.lyric_clip.w >= 12.0 {
+            let tone = if dark { 0.97 } else { 0.09 };
             unsafe {
                 self.solid_brush
-                    .SetColor(&rgba(tone, tone, tone, 0.68 * alpha));
+                    .SetColor(&rgba(tone, tone, tone, 0.97 * alpha));
             }
             draw_text_no_snap(
                 dc,
-                metadata,
-                &self.fmt_exp_artist,
-                Rect {
-                    y: text.y + 19.0,
-                    h: 17.0,
-                    ..text
-                }
-                .d2d(),
+                media.title.trim(),
+                &self.fmt_compact_lyric,
+                header.lyric_clip.d2d(),
                 &self.solid_brush,
             );
         }
@@ -3226,6 +3250,7 @@ impl IslandRenderer {
     ) {
         let lane_left = lane.x;
         let lane_center_x = lane.x + lane.w * 0.5;
+        let incoming_x = lane_center_x + lyrics.horizontal_offset;
         let lane_center_y = lane.y + lane.h * 0.5;
         unsafe {
             dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -3295,7 +3320,7 @@ impl IslandRenderer {
                     lyrics.elapsed_secs,
                     tone,
                     0.97 * alpha,
-                    lane_center_x,
+                    incoming_x,
                     lane_center_y,
                     lyrics.countdown_remaining,
                     pass,
@@ -3344,7 +3369,7 @@ impl IslandRenderer {
                         lyrics.current,
                         tone,
                         0.97 * alpha * kin_in.alpha,
-                        lane_center_x,
+                        incoming_x,
                         lane_center_y + kin_in.dy,
                         lyrics.countdown_remaining,
                     );
@@ -3356,7 +3381,7 @@ impl IslandRenderer {
                 lyrics.current,
                 tone,
                 0.97 * alpha,
-                lane_center_x,
+                incoming_x,
                 lane_center_y,
                 lyrics.countdown_remaining,
             );
@@ -3455,30 +3480,48 @@ impl IslandRenderer {
                     .expanded_greeting
                     .or(xy.greeting)
                     .unwrap_or_else(|| xy.expression.expanded_title_zh());
-                let subline = current_xiaoyu_subline(cfg.use_24h_time);
-                // Lock text layout lane to target expanded width so spring bounce never triggers `...`
-                let locked_lane_w = (idle_expanded_width - 78.0 - 52.0).max(170.0);
-                let text_left = pill.x + 78.0;
-                let text_right = text_left + locked_lane_w;
-                let mid_y = pill.y + pill.h * 0.5;
-                unsafe {
-                    self.solid_brush.SetColor(&fg_primary);
-                    let r1 = D2D_RECT_F {
-                        left: text_left,
-                        top: mid_y - 21.0,
-                        right: text_right,
-                        bottom: mid_y + 1.0,
-                    };
-                    draw_text(dc, headline, &self.fmt_exp_title, r1, &self.solid_brush);
+                if side_mode {
+                    unsafe {
+                        self.solid_brush.SetColor(&fg_primary);
+                    }
+                    draw_text_no_snap(
+                        dc,
+                        headline,
+                        &self.fmt_compact_title,
+                        D2D_RECT_F {
+                            left: pill.x + 43.0,
+                            top: pill.y,
+                            right: self.layout.btn_settings.x - 5.0,
+                            bottom: pill.y + pill.h,
+                        },
+                        &self.solid_brush,
+                    );
+                } else {
+                    let subline = current_xiaoyu_subline(cfg.use_24h_time);
+                    // Lock text layout lane to target expanded width so spring bounce never triggers `...`
+                    let locked_lane_w = (idle_expanded_width - 78.0 - 52.0).max(170.0);
+                    let text_left = pill.x + 78.0;
+                    let text_right = text_left + locked_lane_w;
+                    let mid_y = pill.y + pill.h * 0.5;
+                    unsafe {
+                        self.solid_brush.SetColor(&fg_primary);
+                        let r1 = D2D_RECT_F {
+                            left: text_left,
+                            top: mid_y - 21.0,
+                            right: text_right,
+                            bottom: mid_y + 1.0,
+                        };
+                        draw_text(dc, headline, &self.fmt_exp_title, r1, &self.solid_brush);
 
-                    self.solid_brush.SetColor(&fg_secondary);
-                    let r2 = D2D_RECT_F {
-                        left: text_left,
-                        top: mid_y + 3.0,
-                        right: text_right,
-                        bottom: mid_y + 21.0,
-                    };
-                    draw_text(dc, &subline, &self.fmt_idle_sub, r2, &self.solid_brush);
+                        self.solid_brush.SetColor(&fg_secondary);
+                        let r2 = D2D_RECT_F {
+                            left: text_left,
+                            top: mid_y + 3.0,
+                            right: text_right,
+                            bottom: mid_y + 21.0,
+                        };
+                        draw_text(dc, &subline, &self.fmt_idle_sub, r2, &self.solid_brush);
+                    }
                 }
             } else if !side_mode {
                 let (time_str, date_str) = current_local_time_strings(cfg.use_24h_time);
@@ -3531,8 +3574,8 @@ impl IslandRenderer {
                             x: sb.x + sb.w * 0.5,
                             y: sb.y + sb.h * 0.5,
                         },
-                        radiusX: 14.0,
-                        radiusY: 14.0,
+                        radiusX: sb.h * 0.5,
+                        radiusY: sb.h * 0.5,
                     },
                     &self.solid_brush,
                 );
@@ -3543,7 +3586,7 @@ impl IslandRenderer {
                 IconKind::Settings,
                 sb.x + sb.w * 0.5,
                 sb.y + sb.h * 0.5,
-                14.5,
+                if side_mode { 11.0 } else { 14.5 },
                 icon_hex,
                 if hover == HitTarget::BtnSettings {
                     0.98 * alpha
@@ -3580,8 +3623,8 @@ impl IslandRenderer {
                         x: sb.x + sb.w * 0.5,
                         y: sb.y + sb.h * 0.5,
                     },
-                    radiusX: 12.0,
-                    radiusY: 12.0,
+                    radiusX: sb.h * 0.5,
+                    radiusY: sb.h * 0.5,
                 },
                 &self.solid_brush,
             );
@@ -3591,7 +3634,7 @@ impl IslandRenderer {
             IconKind::Settings,
             sb.x + sb.w * 0.5,
             sb.y + sb.h * 0.5,
-            13.5,
+            if side_mode { 9.0 } else { 13.5 },
             icon_hex,
             if hover == HitTarget::BtnSettings {
                 0.98 * alpha
@@ -3608,9 +3651,9 @@ impl IslandRenderer {
         let is_prog_hover = can_seek && (hover == HitTarget::ProgressBar || seek_preview.is_some());
         let bar_h = if side_mode {
             if is_prog_hover {
-                4.0
+                3.0
             } else {
-                2.6
+                2.0
             }
         } else if is_prog_hover {
             5.5
@@ -3666,8 +3709,8 @@ impl IslandRenderer {
                 dc.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: kx, y: ky },
-                        radiusX: 4.8,
-                        radiusY: 4.8,
+                        radiusX: if side_mode { 2.7 } else { 4.8 },
+                        radiusY: if side_mode { 2.7 } else { 4.8 },
                     },
                     &self.solid_brush,
                 );
@@ -3691,39 +3734,53 @@ impl IslandRenderer {
                 rgba(0.27, 0.29, 0.33, 0.99 * alpha)
             };
             self.solid_brush.SetColor(&time_color);
-            let split = pb.x + if side_mode { pb.w * 0.5 } else { 56.0 };
-            let text_top = pb.y + if side_mode { 4.0 } else { 6.0 };
-            let text_bottom = pb.y + if side_mode { 16.0 } else { 20.0 };
+            let row_y = pill.y + pill.h * 0.5;
+            let (left_label, right_label) = if side_mode {
+                let left = D2D_RECT_F {
+                    left: pb.x - SIDE_TIME_LANE,
+                    top: row_y,
+                    right: pb.x - 4.0,
+                    bottom: row_y + SIDE_ROW_H,
+                };
+                let right = if has_timeline {
+                    let right_x = pb.x + pb.w;
+                    D2D_RECT_F {
+                        left: right_x + 4.0,
+                        right: right_x + SIDE_TIME_LANE - 4.0,
+                        ..left
+                    }
+                } else {
+                    D2D_RECT_F {
+                        left: pill.x + SIDE_ITEM_INSET,
+                        right: pb.x - 5.0,
+                        ..left
+                    }
+                };
+                (left, right)
+            } else {
+                let left = D2D_RECT_F {
+                    left: pb.x,
+                    top: pb.y + 6.0,
+                    right: pb.x + 56.0,
+                    bottom: pb.y + 20.0,
+                };
+                let right = D2D_RECT_F {
+                    left: left.right,
+                    right: pb.x + pb.w,
+                    ..left
+                };
+                (left, right)
+            };
             if !side_mode || has_timeline {
                 draw_text(
                     dc,
                     &format_mmss(cur_secs),
                     &self.fmt_time_left,
-                    D2D_RECT_F {
-                        left: pb.x,
-                        top: text_top,
-                        right: split,
-                        bottom: text_bottom,
-                    },
+                    left_label,
                     &self.solid_brush,
                 );
             }
-            draw_text(
-                dc,
-                right_s,
-                right_format,
-                D2D_RECT_F {
-                    left: if side_mode && !has_timeline {
-                        pb.x
-                    } else {
-                        split
-                    },
-                    top: text_top,
-                    right: pb.x + pb.w,
-                    bottom: text_bottom,
-                },
-                &self.solid_brush,
-            );
+            draw_text(dc, right_s, right_format, right_label, &self.solid_brush);
         }
 
         // 5. Transport Buttons: Previous | Play/Pause | Next
@@ -3731,7 +3788,7 @@ impl IslandRenderer {
             dc,
             shift(self.layout.btn_prev),
             IconKind::SkipPrev,
-            if side_mode { 14.0 } else { 22.0 },
+            if side_mode { 9.0 } else { 22.0 },
             hover == HitTarget::BtnPrev,
             pressed == HitTarget::BtnPrev,
             alpha,
@@ -3745,7 +3802,7 @@ impl IslandRenderer {
             } else {
                 IconKind::Play
             },
-            if side_mode { 19.0 } else { 28.0 },
+            if side_mode { 11.5 } else { 28.0 },
             hover == HitTarget::BtnPlayPause,
             pressed == HitTarget::BtnPlayPause,
             alpha,
@@ -3755,7 +3812,7 @@ impl IslandRenderer {
             dc,
             shift(self.layout.btn_next),
             IconKind::SkipNext,
-            if side_mode { 14.0 } else { 22.0 },
+            if side_mode { 9.0 } else { 22.0 },
             hover == HitTarget::BtnNext,
             pressed == HitTarget::BtnNext,
             alpha,

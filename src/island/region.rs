@@ -127,6 +127,7 @@ impl PillRegion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::island::side::{compact_height, MINI_RADIUS, MINI_SIZE, SEAM_FILLET};
     use windows::Win32::Graphics::Gdi::{DeleteObject, PtInRegion};
 
     #[test]
@@ -135,7 +136,7 @@ mod tests {
         for scale in [1.0, 1.25, 1.5, 1.75, 2.5] {
             for side in [Side::Left, Side::Right] {
                 let edge = (508.0_f32 * scale).round() as i32;
-                let w = 52.0 * scale;
+                let w = MINI_SIZE * scale;
                 let pill = Rect {
                     x: if side == Side::Left {
                         0.0
@@ -144,24 +145,24 @@ mod tests {
                     },
                     y: 38.37 * scale,
                     w,
-                    h: 104.0 * scale,
+                    h: compact_height(true) * scale,
                 };
                 let seam = if side == Side::Left { 0 } else { edge };
-                let region = PillRegion::new(pill, 13.0 * scale, 0.5)
-                    .with_side(side, 8.0 * scale, seam as f32)
+                let region = PillRegion::new(pill, MINI_RADIUS * scale, 0.0)
+                    .with_side(side, SEAM_FILLET * scale, seam as f32)
                     .create(&mut buffer);
                 assert!(!region.is_invalid());
                 let seam_x = if side == Side::Left { 0 } else { edge - 1 };
                 let away_x = if side == Side::Left { 10 } else { edge - 11 };
                 unsafe {
-                    for y in [pill.y - 3.0 * scale, pill.y + pill.h + 3.0 * scale] {
+                    for y in [pill.y - 1.25 * scale, pill.y + pill.h + 1.25 * scale] {
                         assert!(PtInRegion(region, seam_x, y.floor() as i32).as_bool());
                         assert!(!PtInRegion(region, away_x, y.floor() as i32).as_bool());
                     }
                     assert!(!PtInRegion(
                         region,
                         seam_x,
-                        (pill.y - 9.0 * scale - 1.0).floor() as i32
+                        (pill.y - (SEAM_FILLET + 1.0) * scale - 1.0).floor() as i32
                     )
                     .as_bool());
                     assert!(!PtInRegion(

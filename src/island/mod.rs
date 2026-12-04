@@ -38,8 +38,9 @@ use crate::config::{
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
-    current_xiaoyu_subline, wave_transition_duration_secs, HitTarget, IslandRenderer, LyricContent,
-    LyricRenderState, Rect, SideLyricFit, CANVAS_H_DIP, LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT,
+    current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
+    HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect, CANVAS_H_DIP,
+    LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT,
     LYRIC_GAP_RIGHT_PLAIN, LYRIC_GAP_RIGHT_VIZ, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
 };
 use crate::logger;
@@ -58,6 +59,7 @@ use side::{
 
 pub const TIMER_CURSOR_POLL_ID: usize = 2;
 pub const TIMER_PERF_FRAME_ID: usize = 3;
+pub(crate) const COMPACT_PILL_H: f32 = 28.0;
 const LYRIC_TRANSITION_MIN_SECS: f32 = 0.44;
 const CANVAS_SHRINK_COOLDOWN_SECS: u64 = 15;
 
@@ -280,6 +282,8 @@ pub struct IslandWindow {
     dpi: f32,
     canvas_w_dip: f32,
     canvas_h_dip: f32,
+    monitor_w_px: i32,
+    max_bitmap_px: u32,
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
     swap_chain: IDXGISwapChain1,
@@ -347,8 +351,7 @@ pub struct IslandWindow {
     lyric_track_key: String,
     lyric_current: LyricSlotOwned,
     lyric_outgoing: LyricSlotOwned,
-    side_lyric_current: SideLyricFit,
-    side_lyric_outgoing: SideLyricFit,
+    side_lyric_scroll_since: Option<Instant>,
     lyric_slide_spring: Spring,
     lyric_elapsed: f32,
     lyric_transition_min_secs: f32,
@@ -417,6 +420,7 @@ impl IslandWindow {
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
             let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
             let dc = gpu.create_device_context(dpi)?;
+            let max_bitmap_px = dc.GetMaximumBitmapSize();
             let target_bitmap = gpu.bind_swap_chain_target(&dc, &swap_chain, dpi)?;
             let composition = IslandCompositionSurface::new(
                 comp_host,
@@ -432,13 +436,14 @@ impl IslandWindow {
                 init_w,
                 init_h,
             );
-            let edge_padding = region_padding(&composition, cfg.material);
+            let side = Side::from_position(cfg.island_position);
+            let edge_padding = if side.is_some() { 0.0 } else { region_padding(&composition, cfg.material) };
             let region = pixel_region(
                 initial,
                 init_r,
                 scale,
                 edge_padding,
-                Side::from_position(cfg.island_position),
+                side,
             );
             let mut region_buffer = Vec::new();
             let last_region = apply_window_region(
@@ -491,6 +496,8 @@ impl IslandWindow {
                 dpi,
                 canvas_w_dip,
                 canvas_h_dip,
+                monitor_w_px: monitor.width(),
+                max_bitmap_px,
                 cursor_arrow,
                 cursor_hand,
                 swap_chain,
@@ -545,8 +552,7 @@ impl IslandWindow {
                 lyric_track_key: String::new(),
                 lyric_current: LyricSlotOwned::Empty,
                 lyric_outgoing: LyricSlotOwned::Empty,
-                side_lyric_current: SideLyricFit::default(),
-                side_lyric_outgoing: SideLyricFit::default(),
+                side_lyric_scroll_since: None,
                 lyric_slide_spring: Spring::new(1.0, 210.0, 0.0),
                 lyric_elapsed: 1.0,
                 lyric_transition_min_secs: LYRIC_TRANSITION_MIN_SECS,
@@ -703,8 +709,10 @@ impl IslandWindow {
         self.pager.set_tuning(k, bounce);
     }
 
-    pub fn recenter_on_primary(&self) {
+    pub fn recenter_on_primary(&mut self) {
         let monitor = primary_monitor_bounds();
+        self.monitor_w_px = monitor.width();
+        self.dirty = true;
         let scale = self.dpi / 96.0;
         let w_px = (self.canvas_w_dip * scale).round() as i32;
         let h_px = (self.canvas_h_dip * scale).round() as i32;
@@ -810,6 +818,13 @@ impl IslandWindow {
             && matches!(self.lyric_current, LyricSlotOwned::Countdown)
     }
 
+    fn xiaoyu_headline(&self) -> &'static str {
+        self.xiaoyu
+            .expanded_greeting()
+            .or_else(|| self.xiaoyu.active_greeting())
+            .unwrap_or_else(|| self.xiaoyu.current_expression().expanded_title_zh())
+    }
+
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
     pub fn apply_scale(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         self.apply_system_dpi(gpu, cfg, unsafe { GetDpiForWindow(self.hwnd) });
@@ -902,7 +917,14 @@ impl IslandWindow {
         material: GlassMaterial,
         side: Option<Side>,
     ) {
-        let padding = region_padding(&self.composition, material);
+        // The side scan already rounds its full silhouette outward, including
+        // the two concave fillets. Inflating the body here would admit empty
+        // corner pixels into the HWND during fractional-DPI morphs.
+        let padding = if side.is_some() {
+            0.0
+        } else {
+            region_padding(&self.composition, material)
+        };
         let region = pixel_region(pill, radius, self.dpi / 96.0, padding, side);
         let redraw = self.composition.uses_hwnd_acrylic();
         if self.last_region != Some(region)
@@ -1246,6 +1268,7 @@ impl IslandWindow {
             self.collapse_cursor_anchor = None;
             self.pointer_inside_pill = false;
             self.hover_target = HitTarget::None;
+            self.side_lyric_scroll_since = None;
             if changed_layout {
                 let (w, h) = canvas_dimensions(cfg.island_position);
                 self.resize_surface(gpu, self.dpi, w, h);
@@ -1342,6 +1365,7 @@ impl IslandWindow {
             let changed_track = displayed_media.track_revision != self.lyric_track_rev
                 || self.lyric_track_key != track.track_key;
             if changed_track || !self.lyric_current.matches_cue(&next_cue) {
+                self.side_lyric_scroll_since = None;
                 let next_slot = match next_cue {
                     LyricDisplayCue::None => LyricSlotOwned::Empty,
                     LyricDisplayCue::Line(text) => LyricSlotOwned::Text(text.to_owned()),
@@ -1422,11 +1446,8 @@ impl IslandWindow {
             self.dirty = true;
         }
 
-        let mon_w_dip = if side_mode {
-            self.canvas_w_dip
-        } else {
-            (primary_monitor_bounds().width() as f32 / (self.dpi / 96.0)).max(MIN_CANVAS_W_DIP)
-        };
+        let monitor_width = self.monitor_w_px as f32 / (self.dpi / 96.0);
+        let mon_w_dip = monitor_width.max(MIN_CANVAS_W_DIP);
         let has_active_lyric_slot = cfg.lyrics_enabled && !self.lyric_current.is_empty();
         // Always keep title width cached so expanded-state ellipsis stabilization knows if title overflows
         if !side_mode && media.has_session && !media.title.trim().is_empty() {
@@ -1474,11 +1495,7 @@ impl IslandWindow {
         let (compact_width, compact_height, compact_radius) = if side_mode {
             (
                 MINI_SIZE,
-                if media.has_session {
-                    MINI_SIZE * 2.0
-                } else {
-                    MINI_SIZE
-                },
+                side::compact_height(media.has_session && cfg.show_visualizer),
                 MINI_RADIUS,
             )
         } else if media.has_session {
@@ -1507,7 +1524,7 @@ impl IslandWindow {
                 _ if cfg.show_visualizer => 96.0,
                 _ => 72.0,
             };
-            (width, 28.0, 14.0)
+            (width, COMPACT_PILL_H, COMPACT_PILL_H * 0.5)
         } else if self.xiaoyu.is_visible() {
             let w = if !self.xiaoyu.is_exiting() {
                 if let Some(greeting) = self.xiaoyu.compact_width_greeting() {
@@ -1523,30 +1540,64 @@ impl IslandWindow {
         } else {
             idle_pill_dimensions(cfg)
         };
-        let (expanded_width, mut expanded_h, mut expanded_r) = if media.has_session {
+        let side_media_expanded =
+            side_mode && self.expanded && media.has_session && self.active_toast.is_none();
+        let side_canvas_limit = if side_mode {
+            let render_limit = self.max_bitmap_px as f32 / (self.dpi / 96.0);
+            monitor_width.min(render_limit)
+        } else {
+            0.0
+        };
+        let mut side_lyric_overflow = 0.0;
+        let (expanded_width, expanded_h, expanded_r) = if side_mode {
+            let width = if side_media_expanded {
+                let content_w = match &self.lyric_current {
+                    LyricSlotOwned::Text(text) => {
+                        let w = self.renderer.measure_compact_lyric_width(gpu, text);
+                        let visible_width =
+                            side_canvas_limit - side_content_reserve(cfg.show_visualizer) - 4.0;
+                        side_lyric_overflow = (w - visible_width).max(0.0);
+                        w
+                    }
+                    LyricSlotOwned::Countdown => LYRIC_COUNTDOWN_CONTENT_W,
+                    LyricSlotOwned::Empty => {
+                        self.renderer.measure_compact_title_width(gpu, &media.title)
+                    }
+                };
+                side_media_width(content_w, cfg.show_visualizer)
+                    .min((side_canvas_limit - 2.0).max(MINI_SIZE))
+            } else if let Some(headline) = self.xiaoyu.is_visible().then(|| self.xiaoyu_headline())
+            {
+                82.0 + self.renderer.measure_xiaoyu_greeting_width(gpu, headline)
+            } else {
+                MINI_BLANK_EXPANDED_W
+            };
+            (width, MINI_SIZE, MINI_SIZE * 0.5)
+        } else if media.has_session {
             (cfg.expanded_width, 142.0, 28.0)
-        } else if self.xiaoyu.is_visible() && (!side_mode || self.expanded) {
-            let headline = self
-                .xiaoyu
-                .expanded_greeting()
-                .or_else(|| self.xiaoyu.active_greeting())
-                .unwrap_or_else(|| self.xiaoyu.current_expression().expanded_title_zh());
+        } else if self.xiaoyu.is_visible() {
+            let headline = self.xiaoyu_headline();
             let subline = current_xiaoyu_subline(cfg.use_24h_time);
             let ew = self
                 .renderer
                 .measure_xiaoyu_expanded_width(gpu, headline, &subline);
             (ew, XIAOYU_EXPANDED_H, 24.0)
-        } else if side_mode {
-            (MINI_BLANK_EXPANDED_W, MINI_SIZE, MINI_RADIUS)
         } else {
             (264.0, 66.0, 22.0)
         };
-        if side_mode {
-            expanded_h = MINI_SIZE;
-            expanded_r = 17.0;
-        }
-        let (target_w, target_h, target_r, target_morph) = if let Some(ref notif) = self.active_toast {
-            let max_toast_w = if side_mode { self.canvas_w_dip - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
+        let (side_lyric_offset, side_scroll_active) = if side_lyric_overflow > 0.0 {
+            let start = *self.side_lyric_scroll_since.get_or_insert(now);
+            let travel = ((now - start).as_secs_f32() - 0.65).max(0.0) * 56.0;
+            (
+                side_lyric_overflow * 0.5 - travel.min(side_lyric_overflow),
+                travel <= side_lyric_overflow + 2.0,
+            )
+        } else {
+            self.side_lyric_scroll_since = None;
+            (0.0, false)
+        };
+        let (mut target_w, target_h, target_r, target_morph) = if let Some(ref notif) = self.active_toast {
+            let max_toast_w = if side_mode { SIDE_CANVAS_W - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
             let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
             (tw, 54.0, 27.0, 0.0)
         } else if self.expanded {
@@ -1554,6 +1605,10 @@ impl IslandWindow {
         } else {
             (compact_width, compact_height, compact_radius, 0.0)
         };
+        if side_media_expanded && self.dragging_seek {
+            // A changing lyric must not move the endpoints under the captured pointer.
+            target_w = self.width_spring.target;
+        }
 
         if (self.width_spring.target - target_w).abs() > 0.25 {
             self.width_approaching_from_above = self.width_spring.value > target_w;
@@ -1581,9 +1636,13 @@ impl IslandWindow {
         let ambient_playing = (media.has_session
             && media.is_playing
             && (cfg.show_visualizer || (self.expanded && media.has_timeline())))
-            || self.xiaoyu.is_visible();
+            || self.xiaoyu.is_visible()
+            || side_scroll_active;
 
-        if !self.dirty && !fast_animating && !ambient_playing {
+        let canvas_shrink_due = self
+            .canvas_shrink_eligible_at
+            .is_some_and(|when| now >= when);
+        if !self.dirty && !fast_animating && !ambient_playing && !canvas_shrink_due {
             self.set_frame_timer(0);
             self.current_fps = 0.0;
             self.trim_if_idle(gpu);
@@ -1593,24 +1652,29 @@ impl IslandWindow {
 
         // Grow canvas generously when a super-long lyric exceeds current width, and only shrink
         // back after 15s of settled smaller width so SwapChain ResizeBuffers NEVER flashes mid-song!
-        let max_canvas_w = if has_active_lyric_slot {
+        let max_canvas_w = if side_mode {
+            side_canvas_limit.max(SIDE_CANVAS_W)
+        } else if has_active_lyric_slot {
             MAX_LYRIC_CANVAS_W_DIP
         } else {
             mon_w_dip
         };
         let needed_w = target_w.max(self.width_spring.value) + 28.0;
-        if side_mode {
-            self.canvas_shrink_eligible_at = None;
-        } else if needed_w > self.canvas_w_dip && self.canvas_w_dip < max_canvas_w {
+        let base_w = if side_mode {
+            SIDE_CANVAS_W
+        } else {
+            MIN_CANVAS_W_DIP
+        };
+        if needed_w > self.canvas_w_dip && self.canvas_w_dip < max_canvas_w {
             let next_cw = (needed_w + 120.0).min(max_canvas_w);
             self.canvas_shrink_eligible_at = None;
             self.resize_surface(gpu, self.dpi, next_cw, self.canvas_h_dip);
         } else if !morph_active
             && !self.lyric_transitioning
             && !self.dragging_seek
-            && self.canvas_w_dip > MIN_CANVAS_W_DIP
-            && target_w <= MIN_CANVAS_W_DIP - 40.0
-            && self.width_spring.value <= MIN_CANVAS_W_DIP - 40.0
+            && self.canvas_w_dip > base_w
+            && target_w <= base_w - 40.0
+            && self.width_spring.value <= base_w - 40.0
         {
             match self.canvas_shrink_eligible_at {
                 None => {
@@ -1619,7 +1683,7 @@ impl IslandWindow {
                 }
                 Some(deadline) if now >= deadline || !media.has_session => {
                     self.canvas_shrink_eligible_at = None;
-                    self.resize_surface(gpu, self.dpi, MIN_CANVAS_W_DIP, self.canvas_h_dip);
+                    self.resize_surface(gpu, self.dpi, base_w, self.canvas_h_dip);
                 }
                 _ => {}
             }
@@ -1633,23 +1697,35 @@ impl IslandWindow {
         // Shared geometry for the renderer, input region and desktop backdrop.
         // Only cushion undershoot when shrinking from a larger width; NEVER teleport when growing!
         let w = if self.width_approaching_from_above {
-            soften_undershoot(self.width_spring.value, target_w, 5.0)
+            soften_undershoot(
+                self.width_spring.value,
+                target_w,
+                if side_media_expanded { 1.5 } else { 5.0 },
+            )
         } else {
             self.width_spring.value
         }
         .clamp(
             if side_mode { MINI_SIZE } else { 72.0 },
-            self.canvas_w_dip - 8.0,
+            if side_mode {
+                (self.canvas_w_dip - 2.0).min((side_canvas_limit - 2.0).max(MINI_SIZE))
+            } else {
+                self.canvas_w_dip - 8.0
+            },
         );
         let h = if side_mode {
-            soften_undershoot(self.height_spring.value, MINI_SIZE, 4.0)
+            // Both rows need their full height even at the spring's lower rebound.
+            self.height_spring.value.max(MINI_SIZE)
         } else if media.has_session {
             soften_undershoot(self.height_spring.value, compact_height, 3.0)
         } else {
             self.height_spring.value
         }
         .clamp(18.0, self.canvas_h_dip - 18.0);
-        let corner_r = self.radius_spring.value.clamp(9.0, (w * 0.5).min(h * 0.5));
+        let corner_r = self.radius_spring.value.clamp(
+            if side_mode { MINI_RADIUS } else { 9.0 },
+            (w * 0.5).min(h * 0.5),
+        );
         let morph_t = clamp01(self.morph_spring.value);
         let scale = self.dpi / 96.0;
         let canvas = if side_mode {
@@ -1701,7 +1777,7 @@ impl IslandWindow {
         );
         self.sync_window_rgn(pill, corner_r, cfg.material, side);
 
-        let mut lyric_render = LyricRenderState {
+        let lyric_render = LyricRenderState {
             current: self.lyric_current.as_content(),
             outgoing: self.lyric_outgoing.as_content(),
             transitioning: self.lyric_transitioning,
@@ -1709,21 +1785,8 @@ impl IslandWindow {
             elapsed_secs: self.lyric_elapsed,
             transition_mode: effective_transition,
             countdown_remaining: self.lyric_countdown_remaining,
+            horizontal_offset: side_lyric_offset,
         };
-        if side_mode && morph_t > 0.42 && self.active_toast.is_none() {
-            lyric_render.current = self.renderer.fit_side_lyric(
-                gpu,
-                cfg,
-                &mut self.side_lyric_current,
-                lyric_render.current,
-            );
-            lyric_render.outgoing = self.renderer.fit_side_lyric(
-                gpu,
-                cfg,
-                &mut self.side_lyric_outgoing,
-                lyric_render.outgoing,
-            );
-        }
 
         let xiaoyu_frame = if !media.has_session
             && self.active_toast.is_none()

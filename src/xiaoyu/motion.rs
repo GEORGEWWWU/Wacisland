@@ -6,7 +6,7 @@ use crate::xiaoyu::rig::{HandTarget, RigPoseTarget, SolvedRig, XiaoyuRig};
 
 /// Compact resting pill dimensions for Xiaoyu Assistant (sleek 28dp height matching media compact).
 pub const XIAOYU_COMPACT_REST_W: f32 = 124.0;
-pub const XIAOYU_COMPACT_H: f32 = 28.0;
+pub const XIAOYU_COMPACT_H: f32 = crate::island::COMPACT_PILL_H;
 pub const XIAOYU_EXPANDED_H: f32 = 72.0;
 pub const XIAOYU_COMPACT_UNIT_DIP: f32 = 8.4;
 pub const XIAOYU_EXPANDED_UNIT_DIP: f32 = 13.4;
@@ -522,7 +522,11 @@ impl XiaoyuController {
         side_stage: Option<(f32, bool)>,
     ) -> XiaoyuFrame {
         let p = smoothstep(0.0, 1.0, clamp01(morph_t));
-        let unit_dip = lerp(XIAOYU_COMPACT_UNIT_DIP, XIAOYU_EXPANDED_UNIT_DIP, p);
+        let unit_dip = if side_stage.is_some() {
+            XIAOYU_COMPACT_UNIT_DIP
+        } else {
+            lerp(XIAOYU_COMPACT_UNIT_DIP, XIAOYU_EXPANDED_UNIT_DIP, p)
+        };
         let y_scale = unit_dip / XIAOYU_COMPACT_UNIT_DIP;
 
         // Compact X strictly clamped to the live pill width during `Active` (Entering/Exiting
@@ -564,7 +568,9 @@ impl XiaoyuController {
         let cy_compact = pill_y + pill_h * 0.5 + 0.5;
 
         // Expanded showcase stage on left of expanded idle card (40dp from left edge, generous room for hands+VFX)
-        let cx_expanded = pill_x + 40.0 + compact_x * 0.08 * (1.0 - clamp01(self.chat_left_pin));
+        let stage_center = if side_stage.is_some() { 23.0 } else { 40.0 };
+        let cx_expanded =
+            pill_x + stage_center + compact_x * 0.08 * (1.0 - clamp01(self.chat_left_pin));
         let cy_expanded = pill_y + pill_h * 0.5 + 1.0;
 
         let origin_x = lerp(cx_compact, cx_expanded, p);
