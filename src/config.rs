@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use crate::logger;
 
 pub const MAX_SPRING_BOUNCE: u32 = 40;
+pub const ACRYLIC_BORDER_OPACITY_STEP: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassMaterial {
@@ -116,6 +117,7 @@ pub struct AppConfig {
     pub blur_strength: f32,
     pub glass_opacity: f32,
     pub acrylic_border: bool,
+    pub acrylic_border_opacity_percent: u32,
     pub solid_opacity: f32,
     pub accent_from_cover: bool,
     pub transition_blur: bool,
@@ -163,6 +165,7 @@ impl Default for AppConfig {
             blur_strength: 22.0,
             glass_opacity: 0.72,
             acrylic_border: true,
+            acrylic_border_opacity_percent: 50,
             solid_opacity: 1.0,
             accent_from_cover: true,
             transition_blur: true,
@@ -278,6 +281,9 @@ impl AppConfig {
     pub fn sanitize(&mut self) {
         self.blur_strength = self.blur_strength.clamp(4.0, 36.0);
         self.glass_opacity = self.glass_opacity.clamp(0.35, 0.96);
+        let step = ACRYLIC_BORDER_OPACITY_STEP;
+        self.acrylic_border_opacity_percent =
+            (self.acrylic_border_opacity_percent.min(100) + step / 2) / step * step;
         self.solid_opacity = self.solid_opacity.clamp(0.05, 1.0);
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
         self.bottom_offset = self.bottom_offset.clamp(0.0, 48.0);
@@ -371,16 +377,22 @@ mod tests {
     }
 
     #[test]
-    fn acrylic_border_defaults_on_and_preserves_saved_off() {
-        assert!(AppConfig::default().acrylic_border);
-
+    fn acrylic_border_uses_defaults_for_legacy_config_and_preserves_saved_settings() {
         let mut cfg: AppConfig = serde_json::from_str(r#"{"material":"Acrylic"}"#).unwrap();
         assert!(cfg.acrylic_border);
+        assert_eq!(cfg.acrylic_border_opacity_percent, 50);
 
         cfg.acrylic_border = false;
+        cfg.acrylic_border_opacity_percent = 70;
         cfg.material = GlassMaterial::Solid;
         let json = serde_json::to_string(&cfg).unwrap();
-        let saved: AppConfig = serde_json::from_str(&json).unwrap();
+        let mut saved: AppConfig = serde_json::from_str(&json).unwrap();
+        saved.sanitize();
         assert!(!saved.acrylic_border);
+        assert_eq!(saved.acrylic_border_opacity_percent, 70);
+
+        saved.acrylic_border_opacity_percent = u32::MAX;
+        saved.sanitize();
+        assert_eq!(saved.acrylic_border_opacity_percent, 100);
     }
 }

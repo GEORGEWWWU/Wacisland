@@ -357,13 +357,14 @@ pub fn draw_stepper_button(
     draw_text_s(dc, symbol, fmt, rect, theme.text_primary);
 }
 
-/// Floating crisp dropdown popup menu (6dp radius, 28dp compact items).
+/// Floating dropdown popup menu with rounded corners.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dropdown_popup(
     dc: &ID2D1DeviceContext5,
     svg: &mut SvgIconCache,
     popup_rect: Rect,
     options: &[&str],
+    item_h: f32,
     selected_idx: usize,
     hovered_idx: Option<usize>,
     theme: &Theme,
@@ -378,7 +379,6 @@ pub fn draw_dropdown_popup(
     stroke_rr(dc, popup_rect, 6.0, 1.0, theme.card_border);
 
     let pad = 3.0;
-    let item_h = 28.0;
     for (i, label) in options.iter().enumerate() {
         let ir = Rect {
             x: popup_rect.x + pad,

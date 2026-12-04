@@ -36,7 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
-    LyricSource, LyricSourceMode, LyricTransition, ThemeMode, ToastSound, MAX_SPRING_BOUNCE,
+    LyricSource, LyricSourceMode, LyricTransition, ThemeMode, ToastSound, ACRYLIC_BORDER_OPACITY_STEP,
+    MAX_SPRING_BOUNCE,
 };
 use crate::gfx::backdrop::{
     set_win10_swca_acrylic, CompositionHost, WindowSwapChainComposition,
@@ -70,6 +71,7 @@ pub enum SettingsTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropdownKind {
     ThemeMode,
+    AcrylicBorderOpacity,
     ManualScale,
     ExpandTrigger,
     CollapseTrigger,
@@ -88,6 +90,9 @@ impl DropdownKind {
     fn options(self) -> &'static [&'static str] {
         match self {
             Self::ThemeMode => &["自动跟随系统", "深色", "浅色"],
+            Self::AcrylicBorderOpacity => &[
+                "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%",
+            ],
             Self::ManualScale => &["100%", "125%", "150%", "175%", "200%", "225%", "250%"],
             Self::ExpandTrigger => &["悬停展开", "点击展开"],
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
@@ -116,6 +121,9 @@ impl DropdownKind {
                 ThemeMode::Dark => 1,
                 ThemeMode::Light => 2,
             },
+            Self::AcrylicBorderOpacity => {
+                (cfg.acrylic_border_opacity_percent / ACRYLIC_BORDER_OPACITY_STEP) as usize
+            }
             Self::ManualScale => match cfg.manual_scale_percent {
                 125 => 1,
                 150 => 2,
@@ -186,6 +194,16 @@ impl DropdownKind {
                 };
                 if cfg.theme_mode != v {
                     cfg.theme_mode = v;
+                    return true;
+                }
+            }
+            Self::AcrylicBorderOpacity => {
+                if cfg.material != GlassMaterial::Acrylic || idx >= self.options().len() {
+                    return false;
+                }
+                let percent = idx as u32 * ACRYLIC_BORDER_OPACITY_STEP;
+                if cfg.acrylic_border_opacity_percent != percent {
+                    cfg.acrylic_border_opacity_percent = percent;
                     return true;
                 }
             }
@@ -360,7 +378,10 @@ impl ResetField {
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
             Self::BlurStrength => (cfg.blur_strength - def.blur_strength).abs() > 0.1,
             Self::GlassOpacity => (cfg.glass_opacity - def.glass_opacity).abs() > 0.005,
-            Self::AcrylicBorder => cfg.acrylic_border != def.acrylic_border,
+            Self::AcrylicBorder => {
+                cfg.acrylic_border != def.acrylic_border
+                    || cfg.acrylic_border_opacity_percent != def.acrylic_border_opacity_percent
+            }
             Self::SolidOpacity => (cfg.solid_opacity - def.solid_opacity).abs() > 0.005,
             Self::TransitionBlur => cfg.transition_blur != def.transition_blur,
             Self::CoverAccent => cfg.accent_from_cover != def.accent_from_cover,
@@ -410,7 +431,10 @@ impl ResetField {
             Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
             Self::BlurStrength => cfg.blur_strength = def.blur_strength,
             Self::GlassOpacity => cfg.glass_opacity = def.glass_opacity,
-            Self::AcrylicBorder => cfg.acrylic_border = def.acrylic_border,
+            Self::AcrylicBorder => {
+                cfg.acrylic_border = def.acrylic_border;
+                cfg.acrylic_border_opacity_percent = def.acrylic_border_opacity_percent;
+            }
             Self::SolidOpacity => cfg.solid_opacity = def.solid_opacity,
             Self::TransitionBlur => cfg.transition_blur = def.transition_blur,
             Self::CoverAccent => cfg.accent_from_cover = def.accent_from_cover,
@@ -1619,7 +1643,12 @@ impl SettingsWindow {
                 } else {
                     kind.selected_index(cfg)
                 };
-                let item_h = 28.0;
+                let item_h = if kind == DropdownKind::AcrylicBorderOpacity {
+                    // Fit all eleven values above the appearance row without covering its trigger.
+                    23.0
+                } else {
+                    28.0
+                };
                 let popup_h = options.len() as f32 * item_h + 6.0;
                 let py = if anchor.y + anchor.h + 4.0 + popup_h <= SETTINGS_H_DIP - 8.0 {
                     anchor.y + anchor.h + 4.0
@@ -1641,6 +1670,7 @@ impl SettingsWindow {
                     &mut self.svg,
                     popup_rect,
                     options,
+                    item_h,
                     selected_idx,
                     hov_idx,
                     &theme,
@@ -1874,6 +1904,10 @@ impl SettingsWindow {
 
         // Material controls, theme and island scaling.
         let is_acrylic = cfg.material == GlassMaterial::Acrylic;
+        let border_opacity_kind = DropdownKind::AcrylicBorderOpacity;
+        if !is_acrylic && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
+            self.open_dropdown = None;
+        }
         let row_h = 44.0;
         let material_rows = if is_acrylic { 3.0 } else { 1.0 };
         let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
@@ -1940,11 +1974,11 @@ impl SettingsWindow {
                 border_row,
                 IconKind::Layers,
                 "亚克力边框",
-                "沿灵动岛轮廓显示半透明白色描边",
+                "调节灵动岛白色描边的透明度",
                 theme,
                 &self.fmt_row_title,
                 &self.fmt_row_sub,
-                88.0,
+                168.0,
             );
             let border_toggle = Rect {
                 x: border_row.x + border_row.w - 78.0,
@@ -1952,6 +1986,27 @@ impl SettingsWindow {
                 w: 38.0,
                 h: 20.0,
             };
+            let opacity_dropdown = Rect {
+                x: border_toggle.x - 8.0 - 72.0,
+                y: border_row.y + (row_h - 26.0) * 0.5,
+                w: 72.0,
+                h: 26.0,
+            };
+            let opacity_control = ControlId::Dropdown(border_opacity_kind);
+            self.zones.push(HitZone {
+                id: opacity_control,
+                rect: opacity_dropdown,
+            });
+            draw_dropdown(
+                &self.dc,
+                &mut self.svg,
+                opacity_dropdown,
+                border_opacity_kind.options()[border_opacity_kind.selected_index(cfg)],
+                matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind),
+                self.hovered == Some(opacity_control),
+                theme,
+                &self.fmt_nav,
+            );
             self.zones.push(HitZone {
                 id: ControlId::ToggleAcrylicBorder,
                 rect: border_toggle,
@@ -3086,5 +3141,29 @@ fn format_lyric_offset(secs: f32) -> String {
         format!("+{:.1}s", secs)
     } else {
         format!("{:.1}s", secs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acrylic_border_opacity_options_match_saved_values_and_reset() {
+        let mut cfg = AppConfig::default();
+        let kind = DropdownKind::AcrylicBorderOpacity;
+        assert_eq!(kind.options()[kind.selected_index(&cfg)], "50%");
+
+        for (idx, &label) in kind.options().iter().enumerate() {
+            assert!(kind.apply_index(idx, &mut cfg));
+            assert_eq!(kind.selected_index(&cfg), idx);
+            assert_eq!(format!("{}%", cfg.acrylic_border_opacity_percent), label);
+        }
+        assert!(!kind.apply_index(kind.options().len(), &mut cfg));
+        assert!(ResetField::AcrylicBorder.reset(&mut cfg));
+        assert_eq!(cfg.acrylic_border_opacity_percent, 50);
+
+        cfg.material = GlassMaterial::Solid;
+        assert!(!kind.apply_index(0, &mut cfg));
     }
 }

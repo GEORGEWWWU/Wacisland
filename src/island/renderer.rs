@@ -2019,7 +2019,10 @@ impl IslandRenderer {
                 }
             }
 
-            if cfg.material == GlassMaterial::Acrylic && cfg.acrylic_border {
+            if cfg.material == GlassMaterial::Acrylic
+                && cfg.acrylic_border
+                && cfg.acrylic_border_opacity_percent > 0
+            {
                 // Direct2D centers the stroke on its path. Keep its outer edge on
                 // the pill silhouette shared by the compositor and HWND region.
                 let width = 1.25 * 96.0 / self.dpi;
@@ -2035,7 +2038,8 @@ impl IslandRenderer {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.45));
+                let opacity = cfg.acrylic_border_opacity_percent as f32 / 100.0;
+                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, opacity));
                 dc.DrawRoundedRectangle(&outline, &self.solid_brush, width, None);
             }
 
