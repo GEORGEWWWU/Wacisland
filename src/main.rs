@@ -38,15 +38,18 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
-    RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION, MSG,
-    MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL,
-    SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS, WM_ACTIVATE, WM_CLOSE,
+    WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WINDOWPOSCHANGING,
 };
 
 use crate::audio::AudioSpectrum;
 use crate::config::{AppConfig, GlassMaterial};
+use crate::desktop::{TopmostEventGuard, WM_APP_ZORDER_SYNC};
 use crate::gfx::backdrop::CompositionHost;
 use crate::gfx::GpuContext;
 use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_FRAME_ID};
@@ -72,7 +75,9 @@ struct AppState {
     settings: Option<SettingsWindow>,
     tray_menu: Option<TrayMenuWindow>,
     _tray: TrayIcon,
+    _zorder_guard: TopmostEventGuard,
     activate_msg: u32,
+    taskbar_created_msg: u32,
     release_cold_pages_at: Option<Instant>,
     last_memory_trim_at: Instant,
     was_expanded: bool,
@@ -272,6 +277,8 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     lyrics.set_notify_hwnd(island.hwnd);
     toast.set_notify_hwnd(island.hwnd);
     let tray = TrayIcon::new(island.hwnd);
+    let zorder_guard = TopmostEventGuard::install(island.hwnd);
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
     let open_settings_on_start = std::env::args().any(|a| a == "--settings");
 
@@ -288,7 +295,9 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         settings: None,
         tray_menu: None,
         _tray: tray,
+        _zorder_guard: zorder_guard,
         activate_msg,
+        taskbar_created_msg,
         release_cold_pages_at: Some(Instant::now() + Duration::from_secs(5)),
         last_memory_trim_at: Instant::now() - Duration::from_secs(30),
         was_expanded: false,
@@ -441,6 +450,7 @@ fn recover_gpu_pipeline(app: &mut AppState) {
                     app.lyrics.set_notify_hwnd(new_island.hwnd);
                     app.toast.set_notify_hwnd(new_island.hwnd);
                     app._tray = TrayIcon::new(new_island.hwnd);
+                    app._zorder_guard.update_target(new_island.hwnd);
                     app.gpu = new_gpu;
                     app.island = new_island;
                     let snap = app.smtc.snapshot();
@@ -559,6 +569,10 @@ unsafe extern "system" fn island_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+
     let mut handled = false;
     let mut pending_menu: Option<Option<(i32, i32)>> = None;
 
@@ -592,7 +606,34 @@ unsafe extern "system" fn island_wndproc(
             return;
         }
 
+        if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
+            logger::info("SHELL", "Explorer TaskbarCreated received -> restoring tray icon & island topmost");
+            app._tray = TrayIcon::new(app.island.hwnd);
+            let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
+            app.island.ensure_topmost_if_needed(own_overlay);
+            handled = true;
+            return;
+        }
+
         match msg {
+            WM_APP_ZORDER_SYNC => {
+                let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
+                app.island.ensure_topmost_if_needed(own_overlay);
+                handled = true;
+            }
+            WM_WINDOWPOSCHANGING => {
+                if lparam.0 != 0 {
+                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                    if (wp.flags & SWP_NOZORDER).0 == 0
+                        && wp.hwndInsertAfter != HWND_TOPMOST
+                        && app.island.is_visible
+                        && app.tray_menu.is_none()
+                        && !crate::desktop::fullscreen_on_island_monitor(hwnd)
+                    {
+                        wp.hwndInsertAfter = HWND_TOPMOST;
+                    }
+                }
+            }
             WM_TIMER => {
                 if wparam.0 == TIMER_CURSOR_POLL_ID {
                     app.island.refresh_fullscreen(&app.cfg);

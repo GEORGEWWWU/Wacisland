@@ -21,11 +21,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW, RegisterClassExW,
-    SetCursor, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, HCURSOR, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW, RegisterClassExW, SetCursor,
+    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, HCURSOR, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::audio::SPECTRUM_BANDS;
@@ -364,7 +365,7 @@ impl IslandWindow {
             let ex_style =
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
-            let hwnd = CreateWindowExW(
+            let (hwnd, window_band) = crate::desktop::create_island_window_with_band(
                 ex_style,
                 class_name,
                 w!("Wacisland"),
@@ -373,10 +374,7 @@ impl IslandWindow {
                 mon_y,
                 MIN_CANVAS_W_DIP as i32,
                 CANVAS_H_DIP as i32,
-                None,
-                None,
-                hinst,
-                None,
+                hinst.into(),
             )?;
 
             let system_dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
@@ -391,7 +389,15 @@ impl IslandWindow {
                 IslandPosition::Bottom => work_bottom - h_px,
             };
 
-            SetWindowPos(hwnd, HWND_TOPMOST, win_x, win_y, w_px, h_px, SWP_NOACTIVATE)?;
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                win_x,
+                win_y,
+                w_px,
+                h_px,
+                SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOOWNERZORDER,
+            )?;
 
             let (init_w, init_h, init_r) = idle_pill_dimensions(cfg);
             let swap_chain = gpu.create_composition_swap_chain(w_px as u32, h_px as u32)?;
@@ -428,8 +434,15 @@ impl IslandWindow {
             logger::info(
                 "ISLAND",
                 &format!(
-                    "Main island window created: {}x{}px @ {:.0} DPI (sys={:.0}, auto_scale={}, mon_w={}px)",
-                    w_px, h_px, dpi, system_dpi, cfg.auto_scale, mon_w
+                    "Main island window created: {}x{}px @ {:.0} DPI (sys={:.0}, auto_scale={}, mon_w={}px, band={} [{}])",
+                    w_px,
+                    h_px,
+                    dpi,
+                    system_dpi,
+                    cfg.auto_scale,
+                    mon_w,
+                    window_band,
+                    crate::desktop::window_band_name(window_band)
                 ),
             );
 
@@ -646,6 +659,9 @@ impl IslandWindow {
                     },
                 );
             }
+            if should_show {
+                self.ensure_topmost_if_needed(None);
+            }
             logger::info(
                 "ISLAND",
                 if should_show {
@@ -685,10 +701,27 @@ impl IslandWindow {
                 SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
             );
         }
+        self.ensure_topmost_if_needed(None);
         logger::info(
             "ISLAND",
             &format!("Recentered on display (mon_w={}px)", mon_w),
         );
+    }
+
+    /// Event-driven, fullscreen-safe topmost check & repair (zero polling, zero redundant DWM churn).
+    pub fn ensure_topmost_if_needed(&self, own_overlay: Option<HWND>) {
+        if !self.is_visible {
+            return;
+        }
+        match crate::desktop::ensure_window_topmost_if_needed(self.hwnd, own_overlay) {
+            crate::desktop::TopmostCheckResult::Restored => {
+                logger::info("ZORDER", "Restored island topmost Z-order after shell/window transition");
+            }
+            crate::desktop::TopmostCheckResult::ResetStuckBit => {
+                logger::info("ZORDER", "Reset stuck WS_EX_TOPMOST bit and restored island above desktop/window");
+            }
+            _ => {}
+        }
     }
 
     pub fn raise_topmost(&self) {
@@ -1031,6 +1064,7 @@ impl IslandWindow {
     }
 
     pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32) {
+        self.ensure_topmost_if_needed(None);
         self.xiaoyu.notify_user_activity();
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
