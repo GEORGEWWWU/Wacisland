@@ -1538,7 +1538,7 @@ impl IslandWindow {
         }
         // Shared geometry for the renderer, input region and desktop backdrop.
         // Only cushion undershoot when shrinking from a larger width; NEVER teleport when growing!
-        let w = if media.has_session && self.width_approaching_from_above {
+        let w = if self.width_approaching_from_above {
             soften_undershoot(self.width_spring.value, target_w, 5.0)
         } else {
             self.width_spring.value

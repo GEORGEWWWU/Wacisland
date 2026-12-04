@@ -2168,6 +2168,7 @@ impl IslandRenderer {
     fn draw_idle_clock(&self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, pill: Rect, alpha: f32) {
         let (clock, _) = current_local_time_strings(cfg.use_24h_time);
         let tone = if cfg.is_dark_effective() { 0.96 } else { 0.09 };
+        let center_x = pill.x + pill.w * 0.5;
         unsafe {
             self.solid_brush
                 .SetColor(&rgba(tone, tone, tone, 0.95 * alpha));
@@ -2177,9 +2178,9 @@ impl IslandRenderer {
             &clock,
             &self.fmt_idle_time,
             D2D_RECT_F {
-                left: pill.x + 8.0,
+                left: center_x - 500.0,
                 top: pill.y,
-                right: pill.x + pill.w - 8.0,
+                right: center_x + 500.0,
                 bottom: pill.y + pill.h,
             },
             &self.solid_brush,
@@ -2240,7 +2241,7 @@ impl IslandRenderer {
                     D2D_RECT_F {
                         left: start_x,
                         top: pill.y + LYRIC_TEXT_OPTICAL_Y_OFFSET,
-                        right: lane_right,
+                        right: start_x + 2000.0,
                         bottom: pill.y + pill.h + LYRIC_TEXT_OPTICAL_Y_OFFSET,
                     },
                     &self.solid_brush,

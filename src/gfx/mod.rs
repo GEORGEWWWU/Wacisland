@@ -242,8 +242,8 @@ impl GpuContext {
             )?;
             fmt.SetTextAlignment(h_align)?;
             fmt.SetParagraphAlignment(v_align)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             if ellipsis {
-                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 let sign = self.dwrite_factory.CreateEllipsisTrimmingSign(&fmt)?;
                 let trimming = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
