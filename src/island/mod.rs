@@ -577,6 +577,10 @@ impl IslandWindow {
         self.dirty = true;
     }
 
+    pub fn has_active_toast(&self) -> bool {
+        self.active_toast.is_some()
+    }
+
     pub fn dismiss_toast(&mut self) -> Option<ToastNotification> {
         let taken = self.active_toast.take();
         if taken.is_some() {

@@ -3107,6 +3107,8 @@ impl Drop for SettingsWindow {
     fn drop(&mut self) {
         self.svg.clear();
         unsafe {
+            self.dc.SetTarget(None);
+            let _ = self.dc.Flush(None, None);
             let _ = DestroyWindow(self.hwnd);
         }
     }

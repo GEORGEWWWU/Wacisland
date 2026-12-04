@@ -7,9 +7,10 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, HICON, ICONINFO};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -95,7 +96,30 @@ impl AlbumArt {
         }
     }
 
-    /// Converts a Windows Shell `HBITMAP` (32-bit BGRA icon from `IShellItemImageFactory`)
+    /// Converts a Win32 `HICON` (e.g. from `PrivateExtractIconsW`) into a premultiplied square `AlbumArt`.
+    /// Caller still owns `hicon` and must call `DestroyIcon`.
+    pub fn from_hicon(hicon: HICON) -> Option<Self> {
+        unsafe {
+            let mut info = ICONINFO::default();
+            if GetIconInfo(hicon, &mut info).is_err() {
+                return None;
+            }
+            let art = if !info.hbmColor.is_invalid() {
+                Self::from_hbitmap(info.hbmColor)
+            } else {
+                None
+            };
+            if !info.hbmColor.is_invalid() {
+                let _ = DeleteObject(info.hbmColor);
+            }
+            if !info.hbmMask.is_invalid() {
+                let _ = DeleteObject(info.hbmMask);
+            }
+            art
+        }
+    }
+
+    /// Converts a Windows `HBITMAP` (32-bit BGRA icon)
     /// into a premultiplied square `AlbumArt` GPU-ready buffer. Caller still owns `hbitmap`.
     pub fn from_hbitmap(hbitmap: HBITMAP) -> Option<Self> {
         unsafe {

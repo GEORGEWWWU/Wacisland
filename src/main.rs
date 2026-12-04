@@ -81,6 +81,7 @@ struct AppState {
     release_cold_pages_at: Option<Instant>,
     last_memory_trim_at: Instant,
     was_expanded: bool,
+    was_toast_active: bool,
 }
 
 impl AppState {
@@ -95,10 +96,17 @@ impl AppState {
     fn maybe_trim_memory(&mut self, is_playing: bool) {
         let expanded = self.island.expanded;
         if self.was_expanded && !expanded {
-            // Reclaim blur surface & expanded layout pages right after the 5s blur cache expires.
-            self.schedule_memory_trim(6);
+            // Reclaim morph blur surface & expanded layout pages right after the 3s morph blur cache expires.
+            self.schedule_memory_trim(4);
         }
         self.was_expanded = expanded;
+
+        let toast_active = self.island.has_active_toast();
+        if self.was_toast_active && !toast_active {
+            // Reclaim Toast bitmap & audio pages shortly after the notification finishes.
+            self.schedule_memory_trim(2);
+        }
+        self.was_toast_active = toast_active;
 
         let settings_busy = self
             .settings
@@ -114,7 +122,7 @@ impl AppState {
 
         let now = Instant::now();
         let since_last = now.saturating_duration_since(self.last_memory_trim_at);
-        if since_last < Duration::from_secs(10) {
+        if since_last < Duration::from_secs(8) {
             return;
         }
 
@@ -122,9 +130,9 @@ impl AppState {
             .release_cold_pages_at
             .is_some_and(|deadline| now >= deadline);
         let periodic_interval = if is_playing {
-            Duration::from_secs(75)
+            Duration::from_secs(20)
         } else {
-            Duration::from_secs(45)
+            Duration::from_secs(25)
         };
         let periodic_due = since_last >= periodic_interval && {
             let (ws_mb, _) = crate::gfx::get_process_memory_mb();
@@ -301,6 +309,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         release_cold_pages_at: Some(Instant::now() + Duration::from_secs(5)),
         last_memory_trim_at: Instant::now() - Duration::from_secs(30),
         was_expanded: false,
+        was_toast_active: false,
     };
 
     let snap = state.smtc.snapshot();
@@ -499,6 +508,10 @@ fn close_settings(app: &mut AppState) {
     if app.settings.take().is_some() {
         app.island.release_hidden_surfaces_if_hidden();
         app.gpu.trim_gpu_memory();
+        unsafe {
+            let _ = EmptyWorkingSet(GetCurrentProcess());
+        }
+        app.last_memory_trim_at = Instant::now();
         app.schedule_memory_trim(3);
         let (ws, priv_mb) = crate::gfx::get_process_memory_mb();
         logger::info(

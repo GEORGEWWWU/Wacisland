@@ -9,18 +9,16 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
     CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
 };
-use windows::Win32::Media::Multimedia::mciSendStringW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
     COINIT_MULTITHREADED,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
 };
@@ -30,10 +28,11 @@ use windows::Win32::System::Threading::{
     MEMORY_PRIORITY_INFORMATION,
 };
 use windows::Win32::UI::Shell::{
-    ApplicationActivationManager, IApplicationActivationManager, IShellItemImageFactory,
-    SHCreateItemFromParsingName, ShellExecuteW, AO_NONE, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW, AO_NONE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, PostMessageW, PrivateExtractIconsW, HICON, SW_SHOWNORMAL, WM_APP,
+};
 
 use crate::config::ToastSound;
 use crate::gfx::album_art::AlbumArt;
@@ -448,44 +447,251 @@ fn decode_local_image(uri: &str) -> Option<Arc<AlbumArt>> {
     AlbumArt::decode(&bytes).ok().map(Arc::new)
 }
 
-fn decode_shell_item_icon(parsing_name: &str) -> Option<Arc<AlbumArt>> {
-    let wide = windows::core::HSTRING::from(parsing_name);
+fn extract_exe_icon(path: &str) -> Option<Arc<AlbumArt>> {
+    let utf16: Vec<u16> = path.encode_utf16().collect();
+    if utf16.is_empty() || utf16.len() >= 260 {
+        return None;
+    }
+    let mut path_buf = [0u16; 260];
+    path_buf[..utf16.len()].copy_from_slice(&utf16);
     unsafe {
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(&wide, None).ok()?;
-        let hbmp = factory
-            .GetImage(
-                SIZE { cx: 64, cy: 64 },
-                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-            )
-            .ok()?;
-        let art = AlbumArt::from_hbitmap(hbmp);
-        let _ = DeleteObject(hbmp);
-        art.map(Arc::new)
+        let mut hicons = [HICON::default()];
+        let mut icon_id = 0u32;
+        let count = PrivateExtractIconsW(
+            &path_buf,
+            0,
+            64,
+            64,
+            Some(&mut hicons),
+            Some(&mut icon_id),
+            0,
+        );
+        if count == 0 || count == u32::MAX || hicons[0].is_invalid() {
+            return None;
+        }
+        let art = AlbumArt::from_hicon(hicons[0]).map(Arc::new);
+        let _ = DestroyIcon(hicons[0]);
+        art
     }
 }
 
-/// Resolves an application's real icon by AUMID / IconUri:
-/// 1. Direct local image file in `IconUri`
-/// 2. Official Windows Shell `shell:AppsFolder\<aumid>` via `IShellItemImageFactory`
-///    (works for UWP, MSIX, Win32 Start Menu apps like QQ / WeChat / NetEase, and GUID AUMIDs)
-/// 3. Direct executable/file path via `IShellItemImageFactory`
+/// Resolves a UWP/MSIX PackageFamilyName to its install directory using kernel32's
+/// `GetPackagesByPackageFamily` + `GetPackagePathByFullName` (0 extra DLLs loaded).
+fn resolve_package_install_dir(package_family_name: &str) -> Option<PathBuf> {
+    type GetPackagesByFamilyFn = unsafe extern "system" fn(
+        *const u16,
+        *mut u32,
+        *mut *mut u16,
+        *mut u32,
+        *mut u16,
+    ) -> i32;
+    type GetPackagePathFn = unsafe extern "system" fn(*const u16, *mut u32, *mut u16) -> i32;
+
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const ERROR_SUCCESS: i32 = 0;
+
+    let fallback = || -> Option<PathBuf> {
+        let windir = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"))?;
+        let dir = PathBuf::from(windir)
+            .join("SystemApps")
+            .join(package_family_name);
+        dir.is_dir().then_some(dir)
+    };
+
+    unsafe {
+        let Some(k32) = GetModuleHandleW(windows::core::w!("kernel32.dll")).ok() else {
+            return fallback();
+        };
+        let Some(get_pkgs_sym) = GetProcAddress(k32, windows::core::s!("GetPackagesByPackageFamily")) else {
+            return fallback();
+        };
+        let Some(get_path_sym) = GetProcAddress(k32, windows::core::s!("GetPackagePathByFullName")) else {
+            return fallback();
+        };
+        let get_pkgs: GetPackagesByFamilyFn = std::mem::transmute(get_pkgs_sym);
+        let get_path: GetPackagePathFn = std::mem::transmute(get_path_sym);
+
+        let family_w: Vec<u16> = package_family_name.encode_utf16().chain(Some(0)).collect();
+        let mut count = 0u32;
+        let mut buf_len = 0u32;
+        let rc = get_pkgs(
+            family_w.as_ptr(),
+            &mut count,
+            std::ptr::null_mut(),
+            &mut buf_len,
+            std::ptr::null_mut(),
+        );
+        if rc != ERROR_INSUFFICIENT_BUFFER || count == 0 || buf_len == 0 {
+            return fallback();
+        }
+        let mut ptrs = vec![std::ptr::null_mut::<u16>(); count as usize];
+        let mut buf = vec![0u16; buf_len as usize];
+        if get_pkgs(
+            family_w.as_ptr(),
+            &mut count,
+            ptrs.as_mut_ptr(),
+            &mut buf_len,
+            buf.as_mut_ptr(),
+        ) != ERROR_SUCCESS
+            || count == 0
+            || ptrs[0].is_null()
+        {
+            return fallback();
+        }
+
+        let full_name = ptrs[0];
+        let mut path_len = 0u32;
+        let rc2 = get_path(full_name, &mut path_len, std::ptr::null_mut());
+        if rc2 != ERROR_INSUFFICIENT_BUFFER || path_len == 0 {
+            return fallback();
+        }
+        let mut path_buf = vec![0u16; path_len as usize];
+        if get_path(full_name, &mut path_len, path_buf.as_mut_ptr()) != ERROR_SUCCESS {
+            return fallback();
+        }
+        let nul = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+        let dir = PathBuf::from(String::from_utf16_lossy(&path_buf[..nul]));
+        dir.is_dir().then_some(dir).or_else(fallback)
+    }
+}
+
+/// Finds the best matching scaled PNG/ICO asset for an AppxManifest relative logo path.
+fn resolve_scaled_asset(install_dir: &Path, rel_logo: &str) -> Option<PathBuf> {
+    let rel_clean = rel_logo.trim().replace('/', "\\");
+    let rel_path = Path::new(&rel_clean);
+    let direct = install_dir.join(rel_path);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let parent = direct.parent()?;
+    let stem = direct.file_stem()?.to_str()?;
+    let ext = direct.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    const SUFFIXES: &[&str] = &[
+        "targetsize-48",
+        "targetsize-64",
+        "targetsize-48_altform-unplated",
+        "targetsize-32",
+        "scale-200",
+        "scale-150",
+        "scale-125",
+        "scale-100",
+        "scale-400",
+    ];
+    for suffix in SUFFIXES {
+        let candidate = parent.join(format!("{}.{}.{}", stem, suffix, ext));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let prefix = format!("{}.", stem.to_ascii_lowercase());
+    let ext_lower = ext.to_ascii_lowercase();
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(&prefix) && lower.ends_with(&ext_lower) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn extract_uwp_package_icon(aumid: &str) -> Option<Arc<AlbumArt>> {
+    let (family, app_id) = aumid.split_once('!')?;
+    let install_dir = resolve_package_install_dir(family)?;
+    let manifest_path = install_dir.join("AppxManifest.xml");
+    let manifest = std::fs::read_to_string(&manifest_path).ok()?;
+
+    // Prefer VisualElements Square44x44Logo inside matching <Application Id="...">
+    let mut logo_rel: Option<String> = None;
+    let id_needle = format!("Id=\"{}\"", app_id);
+    if let Some(pos) = manifest.find(&id_needle) {
+        let section = &manifest[pos..];
+        let end = section.find("</Application>").unwrap_or(section.len());
+        let app_block = &section[..end];
+        for attr in ["Square44x44Logo", "Square150x150Logo", "Logo"] {
+            if let Some(val) = extract_xml_attr(app_block, attr) {
+                logo_rel = Some(val);
+                break;
+            }
+        }
+    }
+    if logo_rel.is_none() {
+        if let Some(s) = manifest.find("<Logo>") {
+            let rest = &manifest[s + 6..];
+            if let Some(e) = rest.find("</Logo>") {
+                let v = rest[..e].trim();
+                if !v.is_empty() {
+                    logo_rel = Some(v.to_string());
+                }
+            }
+        }
+    }
+    let rel = logo_rel?;
+    let asset_path = resolve_scaled_asset(&install_dir, &rel)?;
+    let bytes = std::fs::read(&asset_path).ok()?;
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    AlbumArt::decode(&bytes).ok().map(Arc::new)
+}
+
+/// Resolves an application's real icon by AUMID / IconUri WITHOUT loading Windows Shell
+/// `shell:AppsFolder` (`Windows.UI.Xaml.dll` / `StartTileData.dll` / `StateRepository`):
+/// 1. Direct local image file in `IconUri` (decoded via WIC)
+/// 2. Direct `.exe` / `.ico` path (via lightweight `user32!PrivateExtractIconsW`)
+/// 3. UWP/MSIX `PackageFamilyName!AppId` (via `kernel32!GetPackagesByPackageFamily` + `AppxManifest.xml`)
+/// 4. Win32 `App Paths\<name>.exe` registry fallback (via `PrivateExtractIconsW`)
 pub fn extract_app_icon_by_aumid(aumid: &str, icon_uri: Option<&str>) -> Option<Arc<AlbumArt>> {
     if let Some(uri) = icon_uri {
         if let Some(art) = decode_local_image(uri) {
             return Some(art);
+        }
+        if let Some(p) = normalize_local_image_path(uri) {
+            if let Some(s) = p.to_str() {
+                if let Some(art) = extract_exe_icon(s) {
+                    return Some(art);
+                }
+            }
         }
     }
     let clean = aumid.trim();
     if clean.is_empty() {
         return None;
     }
-    if let Some(art) = decode_shell_item_icon(&format!("shell:AppsFolder\\{}", clean)) {
-        return Some(art);
-    }
-    if Path::new(clean).exists() {
-        if let Some(art) = decode_shell_item_icon(clean) {
+    if Path::new(clean).is_file() {
+        if let Some(art) = extract_exe_icon(clean) {
             return Some(art);
+        }
+    }
+    if clean.contains('!') {
+        if let Some(art) = extract_uwp_package_icon(clean) {
+            return Some(art);
+        }
+    }
+    let exe_name = if clean.to_ascii_lowercase().ends_with(".exe") {
+        clean.to_string()
+    } else {
+        format!("{}.exe", clean)
+    };
+    let app_path_key = format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{}",
+        exe_name
+    );
+    if let Some(exe_path) = read_registry_string(HKEY_CURRENT_USER, &app_path_key, "")
+        .or_else(|| read_registry_string(HKEY_LOCAL_MACHINE, &app_path_key, ""))
+    {
+        let trimmed = exe_path.trim().trim_matches('"');
+        if Path::new(trimmed).is_file() {
+            if let Some(art) = extract_exe_icon(trimmed) {
+                return Some(art);
+            }
         }
     }
     None
@@ -778,9 +984,10 @@ pub fn activate_aumid(aumid: &str, launch: &str, activation_type: &str, app_name
         });
 }
 
-const TELEGRAM_MP3: &[u8] = include_bytes!("../assets/telegram_msg_incoming.mp3");
+const TELEGRAM_IMA: &[u8] = include_bytes!("../assets/telegram_msg_incoming.ima");
 
-/// Plays the selected notification sound (official Telegram Desktop MP3 or built-in PCM) in a detached thread.
+/// Plays the selected notification sound (pre-encoded Telegram IMA-ADPCM or built-in PCM)
+/// directly via `waveOutWrite`, avoiding `mciSendStringW` / DirectShow / Media Foundation DLL bloat.
 pub fn play_toast_sound(sound: ToastSound, volume_percent: u32) {
     if sound == ToastSound::Mute || volume_percent == 0 {
         return;
@@ -791,58 +998,69 @@ pub fn play_toast_sound(sound: ToastSound, volume_percent: u32) {
         .stack_size(128 * 1024)
         .spawn(move || {
             if sound == ToastSound::Telegram {
-                if play_embedded_telegram_mp3(vol) {
+                if let Some((sample_rate, pcm)) = decode_ima_adpcm(TELEGRAM_IMA, vol as f32 / 100.0) {
+                    play_pcm_mono(&pcm, sample_rate);
                     return;
                 }
             }
             let gain = (vol as f32 / 100.0) * 0.42;
             let pcm = synthesize_chime_pcm(sound, gain);
-            play_pcm_44100_mono(&pcm);
+            play_pcm_mono(&pcm, 44100);
         });
 }
 
-fn play_embedded_telegram_mp3(volume_percent: u32) -> bool {
-    let path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("logs").join("telegram_notify.mp3")));
-    let Some(mp3_path) = path else {
-        return false;
-    };
-    if let Some(parent) = mp3_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn decode_ima_adpcm(data: &[u8], gain: f32) -> Option<(u32, Vec<i16>)> {
+    const INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+    const STEP_TABLE: [i32; 89] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
+        66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371,
+        408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707,
+        1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132,
+        7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
+        27086, 29794, 32767,
+    ];
+    if data.len() < 11 {
+        return None;
     }
-    let need_write = std::fs::metadata(&mp3_path)
-        .map(|m| m.len() != TELEGRAM_MP3.len() as u64)
-        .unwrap_or(true);
-    if need_write && std::fs::write(&mp3_path, TELEGRAM_MP3).is_err() {
-        return false;
+    let sample_rate = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    let total_samples = i32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
+    let mut predictor = i16::from_le_bytes(data[8..10].try_into().ok()?) as i32;
+    let mut index = (data[10] as i32).clamp(0, 88);
+    if sample_rate == 0 || total_samples == 0 || total_samples > 220_500 {
+        return None;
     }
+    let gain = gain.clamp(0.0, 1.0);
+    let mut out = Vec::with_capacity(total_samples);
+    out.push((predictor as f32 * gain).clamp(-32768.0, 32767.0) as i16);
 
-    let path_str = mp3_path.to_string_lossy();
-    let mci_vol = volume_percent.clamp(0, 100) * 10;
-    let alias = "wac_tg_notify";
-    unsafe {
-        let close_cmd = windows::core::HSTRING::from(format!("close {}", alias));
-        let _ = mciSendStringW(&close_cmd, None, HWND::default());
-
-        let open_cmd = windows::core::HSTRING::from(format!(
-            "open \"{}\" type mpegvideo alias {}",
-            path_str, alias
-        ));
-        if mciSendStringW(&open_cmd, None, HWND::default()) != 0 {
-            return false;
+    for &byte in &data[11..] {
+        for shift in [0u8, 4u8] {
+            if out.len() >= total_samples {
+                break;
+            }
+            let code = ((byte >> shift) & 0x0F) as usize;
+            let step = STEP_TABLE[index as usize];
+            let mut diff = step >> 3;
+            if (code & 4) != 0 {
+                diff += step;
+            }
+            if (code & 2) != 0 {
+                diff += step >> 1;
+            }
+            if (code & 1) != 0 {
+                diff += step >> 2;
+            }
+            if (code & 8) != 0 {
+                predictor -= diff;
+            } else {
+                predictor += diff;
+            }
+            predictor = predictor.clamp(-32768, 32767);
+            index = (index + INDEX_TABLE[code]).clamp(0, 88);
+            out.push((predictor as f32 * gain).clamp(-32768.0, 32767.0) as i16);
         }
-        let vol_cmd = windows::core::HSTRING::from(format!(
-            "setaudio {} volume to {}",
-            alias, mci_vol
-        ));
-        let _ = mciSendStringW(&vol_cmd, None, HWND::default());
-
-        let play_cmd = windows::core::HSTRING::from(format!("play {} wait", alias));
-        let ok = mciSendStringW(&play_cmd, None, HWND::default()) == 0;
-        let _ = mciSendStringW(&close_cmd, None, HWND::default());
-        ok
     }
+    Some((sample_rate, out))
 }
 
 fn synthesize_chime_pcm(sound: ToastSound, gain: f32) -> Vec<i16> {
@@ -875,16 +1093,16 @@ fn synthesize_chime_pcm(sound: ToastSound, gain: f32) -> Vec<i16> {
     out
 }
 
-fn play_pcm_44100_mono(samples: &[i16]) {
-    if samples.is_empty() {
+fn play_pcm_mono(samples: &[i16], sample_rate: u32) {
+    if samples.is_empty() || sample_rate == 0 {
         return;
     }
     unsafe {
         let fmt = WAVEFORMATEX {
             wFormatTag: 1,
             nChannels: 1,
-            nSamplesPerSec: 44100,
-            nAvgBytesPerSec: 44100 * 2,
+            nSamplesPerSec: sample_rate,
+            nAvgBytesPerSec: sample_rate * 2,
             nBlockAlign: 2,
             wBitsPerSample: 16,
             cbSize: 0,
@@ -900,7 +1118,7 @@ fn play_pcm_44100_mono(samples: &[i16]) {
         };
         if waveOutPrepareHeader(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
             if waveOutWrite(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
-                let ms = (samples.len() as u64 * 1000 / 44100) + 40;
+                let ms = (samples.len() as u64 * 1000 / sample_rate as u64) + 40;
                 thread::sleep(Duration::from_millis(ms));
             }
             let _ = waveOutUnprepareHeader(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32);
@@ -915,28 +1133,54 @@ mod toast_icon_tests {
     use super::*;
 
     #[test]
-    fn extracts_real_app_icon_from_windows_shell() {
+    fn extracts_real_app_icon_without_loading_shell_xaml_or_mci_dlls() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        // Verify real Windows Shell icon extraction works on standard Windows executables & AppsFolder AUMIDs
+        // Verify Win32 executable icon extraction works via lightweight PrivateExtractIconsW
         let explorer = extract_app_icon_by_aumid(r"C:\Windows\explorer.exe", None);
         assert!(explorer.is_some(), "should extract real icon from explorer.exe");
 
-        // Also test QQ if installed on this machine (non-fatal if absent, logged for verification)
-        let qq = extract_app_icon_by_aumid("QQ", None);
-        eprintln!("[TEST] QQ app_icon extracted = {}", qq.is_some());
-
-        // Test Windows Security AUMID
-        let sec = extract_app_icon_by_aumid(
+        // Verify UWP/MSIX package icon extraction works via kernel32 + AppxManifest.xml
+        let uwp_candidates = [
+            "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
             "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy!SecHealthUI",
-            None,
-        );
-        eprintln!("[TEST] SecHealthUI app_icon extracted = {}", sec.is_some());
+        ];
+        let mut extracted_uwp = None;
+        for aumid in uwp_candidates {
+            if extract_app_icon_by_aumid(aumid, None).is_some() {
+                extracted_uwp = Some(aumid);
+                break;
+            }
+        }
+        eprintln!("[TEST] UWP app_icon extracted = {:?}", extracted_uwp);
         assert!(
-            qq.is_some() || sec.is_some(),
-            "should extract at least one real AppsFolder AUMID icon"
+            extracted_uwp.is_some(),
+            "should extract at least one UWP/MSIX package icon via kernel32 + AppxManifest.xml"
         );
+
+        // Verify Telegram IMA-ADPCM chime decodes cleanly without MCI/DirectShow
+        let decoded = decode_ima_adpcm(TELEGRAM_IMA, 0.5).expect("should decode TELEGRAM_IMA");
+        assert_eq!(decoded.0, 22050);
+        assert!(decoded.1.len() > 20_000);
+
+        // Ensure NONE of the heavy Windows Shell / XAML / DirectShow / MF DLLs were pulled in
+        for forbidden in [
+            windows::core::w!("Windows.UI.Xaml.dll"),
+            windows::core::w!("StartTileData.dll"),
+            windows::core::w!("Windows.StateRepository.dll"),
+            windows::core::w!("QUARTZ.dll"),
+            windows::core::w!("mfplat.DLL"),
+        ] {
+            let loaded = unsafe { GetModuleHandleW(forbidden).is_ok() };
+            assert!(
+                !loaded,
+                "forbidden heavy DLL {:?} must NOT be loaded by Toast subsystem",
+                forbidden
+            );
+        }
+
         unsafe {
             CoUninitialize();
         }

@@ -962,7 +962,8 @@ pub struct IslandRenderer {
     lyric_blur_out: Option<ID2D1Bitmap1>,
     lyric_blur_in: Option<ID2D1Bitmap1>,
     lyric_blur_px_size: (u32, u32),
-    blur_last_used_at: Instant,
+    morph_blur_last_used_at: Instant,
+    lyric_blur_last_used_at: Instant,
     solid_brush: ID2D1SolidColorBrush,
     cached_clip_key: (u32, u32, u32, u32, u32),
     cached_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
@@ -1144,7 +1145,8 @@ impl IslandRenderer {
             lyric_blur_out: None,
             lyric_blur_in: None,
             lyric_blur_px_size: (0, 0),
-            blur_last_used_at: Instant::now(),
+            morph_blur_last_used_at: Instant::now(),
+            lyric_blur_last_used_at: Instant::now(),
             solid_brush,
             cached_clip_key: (0, 0, 0, 0, 0),
             cached_clip_geo: None,
@@ -1636,17 +1638,24 @@ impl IslandRenderer {
         HitTarget::PillBody
     }
 
-    pub fn release_transient_blur_surfaces(&mut self) {
-        if self.offscreen_content.is_some()
-            || self.lyric_blur_out.is_some()
+    pub fn release_morph_blur_surface(&mut self) {
+        if self.offscreen_content.is_some() || self.blur_effect.is_some() {
+            unsafe {
+                if let Some(effect) = self.blur_effect.take() {
+                    effect.SetInput(0, None, true);
+                }
+            }
+            self.offscreen_content = None;
+        }
+    }
+
+    pub fn release_lyric_blur_surfaces(&mut self) {
+        if self.lyric_blur_out.is_some()
             || self.lyric_blur_in.is_some()
             || self.lyric_blur_effect_out.is_some()
             || self.lyric_blur_effect_in.is_some()
         {
             unsafe {
-                if let Some(effect) = self.blur_effect.take() {
-                    effect.SetInput(0, None, true);
-                }
                 if let Some(effect) = self.lyric_blur_effect_out.take() {
                     effect.SetInput(0, None, true);
                 }
@@ -1654,20 +1663,30 @@ impl IslandRenderer {
                     effect.SetInput(0, None, true);
                 }
             }
-            self.offscreen_content = None;
             self.lyric_blur_out = None;
             self.lyric_blur_in = None;
             self.lyric_blur_px_size = (0, 0);
         }
     }
 
+    pub fn release_transient_blur_surfaces(&mut self) {
+        self.release_morph_blur_surface();
+        self.release_lyric_blur_surfaces();
+    }
+
     pub fn expire_blur_surface(&mut self) {
-        if (self.offscreen_content.is_some()
-            || self.lyric_blur_out.is_some()
-            || self.lyric_blur_in.is_some())
-            && self.blur_last_used_at.elapsed().as_secs() >= 5
+        if (self.offscreen_content.is_some() || self.blur_effect.is_some())
+            && self.morph_blur_last_used_at.elapsed().as_secs() >= 3
         {
-            self.release_transient_blur_surfaces();
+            self.release_morph_blur_surface();
+        }
+        if (self.lyric_blur_out.is_some()
+            || self.lyric_blur_in.is_some()
+            || self.lyric_blur_effect_out.is_some()
+            || self.lyric_blur_effect_in.is_some())
+            && self.lyric_blur_last_used_at.elapsed().as_secs() >= 5
+        {
+            self.release_lyric_blur_surfaces();
         }
     }
 
@@ -2001,7 +2020,8 @@ impl IslandRenderer {
                     || px_w > self.lyric_blur_px_size.0
                     || px_h != self.lyric_blur_px_size.1;
                 if need_realloc {
-                    let alloc_w = px_w.max(self.lyric_blur_px_size.0).next_power_of_two().min(12288);
+                    let alloc_w = ((px_w.max(self.lyric_blur_px_size.0) + 255) & !255)
+                        .clamp(256, 12288);
                     self.lyric_blur_out = gpu.create_offscreen_bitmap(dc, alloc_w, px_h, self.dpi).ok();
                     self.lyric_blur_in = gpu.create_offscreen_bitmap(dc, alloc_w, px_h, self.dpi).ok();
                     if self.lyric_blur_out.is_some() && self.lyric_blur_in.is_some() {
@@ -2118,8 +2138,8 @@ impl IslandRenderer {
                                 || px_w > self.lyric_blur_px_size.0
                                 || px_h != self.lyric_blur_px_size.1;
                             if need_realloc {
-                                let alloc_w =
-                                    px_w.max(self.lyric_blur_px_size.0).next_power_of_two().min(4096);
+                                let alloc_w = ((px_w.max(self.lyric_blur_px_size.0) + 127) & !127)
+                                    .clamp(128, 4096);
                                 self.lyric_blur_in =
                                     gpu.create_offscreen_bitmap(dc, alloc_w, px_h, self.dpi).ok();
                                 if self.lyric_blur_in.is_some() {
@@ -2360,12 +2380,14 @@ impl IslandRenderer {
                 if pushed_opacity {
                     dc.PopLayer();
                 }
-                if drew_blur
-                    || prepared_lyric_out.is_some()
+                if drew_blur {
+                    self.morph_blur_last_used_at = Instant::now();
+                }
+                if prepared_lyric_out.is_some()
                     || prepared_lyric_in.is_some()
                     || prepared_xiaoyu_blur.is_some()
                 {
-                    self.blur_last_used_at = Instant::now();
+                    self.lyric_blur_last_used_at = Instant::now();
                 }
             }
 
