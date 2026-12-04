@@ -12,13 +12,22 @@ pub const ACRYLIC_BLUR_MAX: f32 = 36.0;
 pub const ACRYLIC_TINT_OPACITY_MIN: f32 = 0.35;
 pub const ACRYLIC_TINT_OPACITY_MAX: f32 = 0.96;
 pub const ACRYLIC_BORDER_OPACITY_STEP: u32 = 10;
+pub const LIQUID_GLASS_BG_OPACITY_MIN: f32 = 0.0;
+pub const LIQUID_GLASS_BG_OPACITY_MAX: f32 = 0.80;
+pub const LIQUID_GLASS_BG_OPACITY_DEFAULT: f32 = 0.15;
+pub const LIQUID_GLASS_SPECULAR_MIN: f32 = 0.05;
+pub const LIQUID_GLASS_SPECULAR_MAX: f32 = 1.0;
+pub const LIQUID_GLASS_SPECULAR_DEFAULT: f32 = 0.70;
+pub const LIQUID_GLASS_REFRACTION_MIN: f32 = 0.05;
+pub const LIQUID_GLASS_REFRACTION_MAX: f32 = 1.0;
+pub const LIQUID_GLASS_REFRACTION_DEFAULT: f32 = 0.80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassMaterial {
     #[serde(alias = "Obsidian")]
     Solid,
-    #[serde(alias = "LiquidGlass")]
     Acrylic,
+    LiquidGlass,
 }
 
 impl GlassMaterial {
@@ -26,13 +35,15 @@ impl GlassMaterial {
         match self {
             Self::Solid => "实体纯色",
             Self::Acrylic => "亚克力磨砂",
+            Self::LiquidGlass => "液态玻璃",
         }
     }
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Solid => "纯净无边框纯黑填充，零背景合成开销",
-            Self::Acrylic => "Win10 / Win11 实时桌面高斯模糊磨砂融合",
+            Self::Solid => "纯色填充，零合成开销",
+            Self::Acrylic => "Win10/11 实时磨砂模糊",
+            Self::LiquidGlass => "真实边缘折射与高光",
         }
     }
 }
@@ -138,6 +149,12 @@ pub struct AppConfig {
     pub glass_opacity: f32,
     pub acrylic_border: bool,
     pub acrylic_border_opacity_percent: u32,
+    pub liquid_glass_bg_enabled: bool,
+    pub liquid_glass_bg_opacity: f32,
+    pub liquid_glass_specular_enabled: bool,
+    pub liquid_glass_specular_strength: f32,
+    pub liquid_glass_refraction_enabled: bool,
+    pub liquid_glass_refraction_strength: f32,
     pub solid_opacity: f32,
     pub accent_from_cover: bool,
     pub transition_blur: bool,
@@ -187,6 +204,12 @@ impl Default for AppConfig {
             glass_opacity: ACRYLIC_TINT_OPACITY_MIN,
             acrylic_border: true,
             acrylic_border_opacity_percent: 50,
+            liquid_glass_bg_enabled: true,
+            liquid_glass_bg_opacity: LIQUID_GLASS_BG_OPACITY_DEFAULT,
+            liquid_glass_specular_enabled: true,
+            liquid_glass_specular_strength: LIQUID_GLASS_SPECULAR_DEFAULT,
+            liquid_glass_refraction_enabled: true,
+            liquid_glass_refraction_strength: LIQUID_GLASS_REFRACTION_DEFAULT,
             solid_opacity: 1.0,
             accent_from_cover: true,
             transition_blur: true,
@@ -316,6 +339,37 @@ impl AppConfig {
         let step = ACRYLIC_BORDER_OPACITY_STEP;
         self.acrylic_border_opacity_percent =
             (self.acrylic_border_opacity_percent.min(100) + step / 2) / step * step;
+        self.liquid_glass_bg_opacity = if self.liquid_glass_bg_opacity.is_finite() {
+            (self
+                .liquid_glass_bg_opacity
+                .clamp(LIQUID_GLASS_BG_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX)
+                * 100.0)
+                .round()
+                / 100.0
+        } else {
+            LIQUID_GLASS_BG_OPACITY_DEFAULT
+        };
+        self.liquid_glass_specular_strength = if self.liquid_glass_specular_strength.is_finite() {
+            (self
+                .liquid_glass_specular_strength
+                .clamp(LIQUID_GLASS_SPECULAR_MIN, LIQUID_GLASS_SPECULAR_MAX)
+                * 100.0)
+                .round()
+                / 100.0
+        } else {
+            LIQUID_GLASS_SPECULAR_DEFAULT
+        };
+        self.liquid_glass_refraction_strength = if self.liquid_glass_refraction_strength.is_finite()
+        {
+            (self
+                .liquid_glass_refraction_strength
+                .clamp(LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_REFRACTION_MAX)
+                * 100.0)
+                .round()
+                / 100.0
+        } else {
+            LIQUID_GLASS_REFRACTION_DEFAULT
+        };
         self.solid_opacity = self.solid_opacity.clamp(0.05, 1.0);
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
         self.bottom_offset = self.bottom_offset.clamp(0.0, 48.0);
@@ -426,5 +480,32 @@ mod tests {
         saved.acrylic_border_opacity_percent = u32::MAX;
         saved.sanitize();
         assert_eq!(saved.acrylic_border_opacity_percent, 100);
+    }
+
+    #[test]
+    fn liquid_glass_material_roundtrips_json_and_labels() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.liquid_glass_bg_enabled);
+        assert_eq!(cfg.liquid_glass_bg_opacity, 0.15);
+        assert!(cfg.liquid_glass_specular_enabled);
+        assert_eq!(cfg.liquid_glass_specular_strength, 0.70);
+        assert!(cfg.liquid_glass_refraction_enabled);
+        assert_eq!(cfg.liquid_glass_refraction_strength, 0.80);
+
+        cfg.material = GlassMaterial::LiquidGlass;
+        cfg.liquid_glass_bg_enabled = false;
+        cfg.liquid_glass_bg_opacity = 0.25;
+        cfg.liquid_glass_specular_strength = 0.55;
+        cfg.liquid_glass_refraction_strength = 0.95;
+        assert_eq!(cfg.material.label_zh(), "液态玻璃");
+        let json = serde_json::to_string(&cfg).expect("serialize liquid glass");
+        assert!(json.contains("\"LiquidGlass\""));
+        let mut parsed: AppConfig = serde_json::from_str(&json).expect("deserialize liquid glass");
+        parsed.sanitize();
+        assert_eq!(parsed.material, GlassMaterial::LiquidGlass);
+        assert!(!parsed.liquid_glass_bg_enabled);
+        assert_eq!(parsed.liquid_glass_bg_opacity, 0.25);
+        assert_eq!(parsed.liquid_glass_specular_strength, 0.55);
+        assert_eq!(parsed.liquid_glass_refraction_strength, 0.95);
     }
 }

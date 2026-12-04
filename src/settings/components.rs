@@ -642,11 +642,24 @@ pub fn draw_material_card(
                 rgba(0.82, 0.84, 0.87, 0.95)
             }
         }
+        GlassMaterial::LiquidGlass => {
+            if theme.dark {
+                rgba(0.26, 0.30, 0.36, 0.95)
+            } else {
+                rgba(0.84, 0.88, 0.94, 0.95)
+            }
+        }
     };
     fill_rr(dc, pv, 4.0, pv_bg);
 
-    // Subtle geometric desktop blocks behind the pill to showcase Acrylic translucency vs Solid opacity
-    let block_col = if theme.dark {
+    // Subtle geometric desktop blocks behind the pill to showcase translucency & edge refraction
+    let block_col = if material == GlassMaterial::LiquidGlass {
+        if theme.dark {
+            rgba(0.76, 0.86, 1.0, 0.28)
+        } else {
+            rgba(0.30, 0.48, 0.78, 0.22)
+        }
+    } else if theme.dark {
         rgba(1.0, 1.0, 1.0, 0.14)
     } else {
         rgba(0.0, 0.0, 0.0, 0.10)
@@ -654,9 +667,9 @@ pub fn draw_material_card(
     fill_rr(
         dc,
         Rect {
-            x: pv.x + pv.w * 0.22,
+            x: pv.x + pv.w * 0.18,
             y: pv.y + 8.0,
-            w: 44.0,
+            w: 36.0,
             h: 32.0,
         },
         3.0,
@@ -667,7 +680,7 @@ pub fn draw_material_card(
         Rect {
             x: pv.x + pv.w * 0.56,
             y: pv.y + 12.0,
-            w: 52.0,
+            w: 44.0,
             h: 26.0,
         },
         3.0,
@@ -675,17 +688,56 @@ pub fn draw_material_card(
     );
 
     // Mini Dynamic Island pill (authentic 3.5:1 ratio)
+    let mp_w = (pv.w - 28.0).clamp(72.0, 92.0);
     let mp = Rect {
-        x: pv.x + (pv.w - 92.0) * 0.5,
+        x: pv.x + (pv.w - mp_w) * 0.5,
         y: pv.y + 13.0,
-        w: 92.0,
+        w: mp_w,
         h: 22.0,
     };
     match material {
         GlassMaterial::Solid => fill_rr(dc, mp, 11.0, rgba(0.05, 0.05, 0.06, 0.99)),
         GlassMaterial::Acrylic => fill_rr(dc, mp, 11.0, rgba(0.08, 0.09, 0.11, 0.68)),
+        GlassMaterial::LiquidGlass => {
+            // Ultra-sheer theme-matched glass body with top-bright / bottom-soft vertical specular
+            let body = if theme.dark {
+                rgba(0.05, 0.055, 0.07, 0.26)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.32)
+            };
+            fill_rr(dc, mp, 11.0, body);
+            // Bright top specular highlight (no left/right border)
+            fill_rr(
+                dc,
+                Rect {
+                    x: mp.x + 10.0,
+                    y: mp.y + 0.6,
+                    w: (mp.w - 20.0).max(8.0),
+                    h: 1.4,
+                },
+                0.7,
+                rgba(1.0, 1.0, 1.0, 0.92),
+            );
+            // Softer bottom secondary specular highlight
+            fill_rr(
+                dc,
+                Rect {
+                    x: mp.x + 12.0,
+                    y: mp.y + mp.h - 1.8,
+                    w: (mp.w - 24.0).max(8.0),
+                    h: 1.0,
+                },
+                0.5,
+                rgba(1.0, 1.0, 1.0, 0.38),
+            );
+        }
     }
     // Minimal monochrome dot + 3 bars inside preview pill
+    let fg_pill = if material == GlassMaterial::LiquidGlass && !theme.dark {
+        rgba(0.10, 0.12, 0.16, 0.88)
+    } else {
+        rgba(0.95, 0.95, 0.96, 0.92)
+    };
     fill_rr(
         dc,
         Rect {
@@ -695,7 +747,7 @@ pub fn draw_material_card(
             h: 8.0,
         },
         4.0,
-        rgba(0.95, 0.95, 0.96, 0.92),
+        fg_pill,
     );
     for (i, h) in [6.0f32, 11.0, 5.0].iter().enumerate() {
         fill_rr(
@@ -707,7 +759,7 @@ pub fn draw_material_card(
                 h: *h,
             },
             1.1,
-            rgba(0.95, 0.95, 0.96, 0.88),
+            fg_pill,
         );
     }
 

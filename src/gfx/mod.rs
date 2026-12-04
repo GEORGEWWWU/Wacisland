@@ -1,5 +1,6 @@
 pub mod album_art;
 pub mod backdrop;
+pub mod liquid_glass;
 pub mod svg;
 
 use std::mem::size_of;

@@ -36,10 +36,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
-    SideIdleContent,
-    LyricSource, LyricSourceMode, LyricTransition, ThemeMode, ToastSound, ACRYLIC_BLUR_MAX,
-    ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP, ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN,
-    MAX_SPRING_BOUNCE,
+    LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode, ToastSound,
+    ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP, ACRYLIC_TINT_OPACITY_MAX,
+    ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX, LIQUID_GLASS_BG_OPACITY_MIN,
+    LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX,
+    LIQUID_GLASS_SPECULAR_MIN, MAX_SPRING_BOUNCE,
 };
 use crate::gfx::backdrop::{
     set_win10_swca_acrylic, CompositionHost, WindowSwapChainComposition,
@@ -354,6 +355,9 @@ pub enum ResetField {
     BlurStrength,
     GlassOpacity,
     AcrylicBorder,
+    LiquidGlassBg,
+    LiquidGlassSpecular,
+    LiquidGlassRefraction,
     SolidOpacity,
     TransitionBlur,
     CoverAccent,
@@ -400,6 +404,23 @@ impl ResetField {
             Self::AcrylicBorder => {
                 cfg.acrylic_border != def.acrylic_border
                     || cfg.acrylic_border_opacity_percent != def.acrylic_border_opacity_percent
+            }
+            Self::LiquidGlassBg => {
+                cfg.liquid_glass_bg_enabled != def.liquid_glass_bg_enabled
+                    || (cfg.liquid_glass_bg_opacity - def.liquid_glass_bg_opacity).abs() > 0.005
+            }
+            Self::LiquidGlassSpecular => {
+                cfg.liquid_glass_specular_enabled != def.liquid_glass_specular_enabled
+                    || (cfg.liquid_glass_specular_strength - def.liquid_glass_specular_strength)
+                        .abs()
+                        > 0.005
+            }
+            Self::LiquidGlassRefraction => {
+                cfg.liquid_glass_refraction_enabled != def.liquid_glass_refraction_enabled
+                    || (cfg.liquid_glass_refraction_strength
+                        - def.liquid_glass_refraction_strength)
+                        .abs()
+                        > 0.005
             }
             Self::SolidOpacity => (cfg.solid_opacity - def.solid_opacity).abs() > 0.005,
             Self::TransitionBlur => cfg.transition_blur != def.transition_blur,
@@ -457,6 +478,18 @@ impl ResetField {
             Self::AcrylicBorder => {
                 cfg.acrylic_border = def.acrylic_border;
                 cfg.acrylic_border_opacity_percent = def.acrylic_border_opacity_percent;
+            }
+            Self::LiquidGlassBg => {
+                cfg.liquid_glass_bg_enabled = def.liquid_glass_bg_enabled;
+                cfg.liquid_glass_bg_opacity = def.liquid_glass_bg_opacity;
+            }
+            Self::LiquidGlassSpecular => {
+                cfg.liquid_glass_specular_enabled = def.liquid_glass_specular_enabled;
+                cfg.liquid_glass_specular_strength = def.liquid_glass_specular_strength;
+            }
+            Self::LiquidGlassRefraction => {
+                cfg.liquid_glass_refraction_enabled = def.liquid_glass_refraction_enabled;
+                cfg.liquid_glass_refraction_strength = def.liquid_glass_refraction_strength;
             }
             Self::SolidOpacity => cfg.solid_opacity = def.solid_opacity,
             Self::TransitionBlur => cfg.transition_blur = def.transition_blur,
@@ -519,7 +552,13 @@ pub enum ControlId {
     SliderBlur,
     SliderOpacity,
     SliderSolidOpacity,
+    SliderLiquidGlassBgOpacity,
+    SliderLiquidGlassSpecular,
+    SliderLiquidGlassRefraction,
     ToggleAcrylicBorder,
+    ToggleLiquidGlassBg,
+    ToggleLiquidGlassSpecular,
+    ToggleLiquidGlassRefraction,
     ToggleTransitionBlur,
     ToggleCoverAccent,
     ToggleAutoScale,
@@ -913,6 +952,9 @@ impl SettingsWindow {
                     | ControlId::BtnCheckUpdates
                     | ControlId::ToggleTransitionBlur
                     | ControlId::ToggleAcrylicBorder
+                    | ControlId::ToggleLiquidGlassBg
+                    | ControlId::ToggleLiquidGlassSpecular
+                    | ControlId::ToggleLiquidGlassRefraction
                     | ControlId::ToggleCoverAccent
                     | ControlId::ToggleAutoScale
                     | ControlId::ToggleCompactTitle
@@ -928,6 +970,9 @@ impl SettingsWindow {
                     | ControlId::SliderBlur
                     | ControlId::SliderOpacity
                     | ControlId::SliderSolidOpacity
+                    | ControlId::SliderLiquidGlassBgOpacity
+                    | ControlId::SliderLiquidGlassSpecular
+                    | ControlId::SliderLiquidGlassRefraction
                     | ControlId::SliderExpandDelay
                     | ControlId::SliderCollapseDelay
                     | ControlId::SliderTopOffset
@@ -1108,7 +1153,8 @@ impl SettingsWindow {
             }
             ControlId::ToggleHideFromCapture | ControlId::ResetParam(ResetField::HideFromCapture) => {
                 let enabled = hit == ControlId::ToggleHideFromCapture && !cfg.hide_from_capture;
-                if let Err(err) = crate::desktop::exclude_from_capture(island, enabled) {
+                let effective = enabled || cfg.material == GlassMaterial::LiquidGlass;
+                if let Err(err) = crate::desktop::exclude_from_capture(island, effective) {
                     logger::warn("SETTINGS", &format!("Could not update capture exclusion: {err}"));
                     self.general_error = Some(if crate::desktop::supports_capture_exclusion() {
                         "无法更新截图隐藏，Windows 未能更改此窗口的捕获设置。"
@@ -1141,7 +1187,10 @@ impl SettingsWindow {
             }
             ControlId::SliderBlur
             | ControlId::SliderOpacity
-                    | ControlId::SliderSolidOpacity
+            | ControlId::SliderSolidOpacity
+            | ControlId::SliderLiquidGlassBgOpacity
+            | ControlId::SliderLiquidGlassSpecular
+            | ControlId::SliderLiquidGlassRefraction
             | ControlId::SliderExpandDelay
             | ControlId::SliderCollapseDelay
             | ControlId::SliderTopOffset
@@ -1162,6 +1211,21 @@ impl SettingsWindow {
             }
             ControlId::ToggleAcrylicBorder => {
                 cfg.acrylic_border = !cfg.acrylic_border;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleLiquidGlassBg => {
+                cfg.liquid_glass_bg_enabled = !cfg.liquid_glass_bg_enabled;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleLiquidGlassSpecular => {
+                cfg.liquid_glass_specular_enabled = !cfg.liquid_glass_specular_enabled;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleLiquidGlassRefraction => {
+                cfg.liquid_glass_refraction_enabled = !cfg.liquid_glass_refraction_enabled;
                 cfg.save();
                 SettingsAction::ConfigChanged
             }
@@ -1282,7 +1346,7 @@ impl SettingsWindow {
                         return SettingsAction::None;
                     }
                 }
-                if cfg.hide_from_capture {
+                if cfg.hide_from_capture || cfg.material == GlassMaterial::LiquidGlass {
                     if let Err(err) = crate::desktop::exclude_from_capture(island, false) {
                         logger::warn("SETTINGS", &format!("Could not reset capture exclusion: {err}"));
                         self.general_error = Some("无法恢复截图隐藏，Windows 未能更改此窗口的捕获设置。");
@@ -1901,10 +1965,14 @@ impl SettingsWindow {
             theme.text_muted,
         );
 
-        // 2 Compact Material Preview Cards
+        // 3 Compact Material Preview Cards: Solid | Acrylic | LiquidGlass
         let gap = 10.0;
-        let card_w = (cw - gap) / 2.0;
-        let mats = [GlassMaterial::Solid, GlassMaterial::Acrylic];
+        let card_w = (cw - gap * 2.0) / 3.0;
+        let mats = [
+            GlassMaterial::Solid,
+            GlassMaterial::Acrylic,
+            GlassMaterial::LiquidGlass,
+        ];
         for (i, mat) in mats.iter().enumerate() {
             let r = Rect {
                 x: cx + (i as f32) * (card_w + gap),
@@ -1931,12 +1999,18 @@ impl SettingsWindow {
 
         // Material controls, theme and island scaling.
         let is_acrylic = cfg.material == GlassMaterial::Acrylic;
+        let is_liquid_glass = cfg.material == GlassMaterial::LiquidGlass;
+        let is_solid = cfg.material == GlassMaterial::Solid;
         let border_opacity_kind = DropdownKind::AcrylicBorderOpacity;
         if !is_acrylic && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
             self.open_dropdown = None;
         }
         let row_h = 44.0;
-        let material_rows = if is_acrylic { 3.0 } else { 1.0 };
+        let material_rows = match cfg.material {
+            GlassMaterial::Acrylic => 3.0,
+            GlassMaterial::LiquidGlass => 3.0,
+            GlassMaterial::Solid => 1.0,
+        };
         let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
         let row_count = material_rows + 4.0 + scale_rows;
         let card = Rect {
@@ -2050,7 +2124,113 @@ impl SettingsWindow {
             );
             self.push_reset_btn(border_row, ResetField::AcrylicBorder, cfg, theme);
             idx += 1.0;
-        } else {
+        } else if is_liquid_glass {
+            let lg_rows = [
+                (
+                    IconKind::Eye,
+                    "背景叠层",
+                    "调节暗/浅色背景叠层透明度",
+                    cfg.liquid_glass_bg_enabled,
+                    (cfg.liquid_glass_bg_opacity - LIQUID_GLASS_BG_OPACITY_MIN)
+                        / (LIQUID_GLASS_BG_OPACITY_MAX - LIQUID_GLASS_BG_OPACITY_MIN),
+                    format!("{:.0}%", cfg.liquid_glass_bg_opacity * 100.0),
+                    ControlId::SliderLiquidGlassBgOpacity,
+                    ControlId::ToggleLiquidGlassBg,
+                    ResetField::LiquidGlassBg,
+                ),
+                (
+                    IconKind::Sparkles,
+                    "上下高光",
+                    "开启并调节顶部主高光与底部次高光",
+                    cfg.liquid_glass_specular_enabled,
+                    (cfg.liquid_glass_specular_strength - LIQUID_GLASS_SPECULAR_MIN)
+                        / (LIQUID_GLASS_SPECULAR_MAX - LIQUID_GLASS_SPECULAR_MIN),
+                    format!("{:.0}%", cfg.liquid_glass_specular_strength * 100.0),
+                    ControlId::SliderLiquidGlassSpecular,
+                    ControlId::ToggleLiquidGlassSpecular,
+                    ResetField::LiquidGlassSpecular,
+                ),
+                (
+                    IconKind::Layers,
+                    "内边缘折射",
+                    "开启并调节胶囊内边缘真实折射强度",
+                    cfg.liquid_glass_refraction_enabled,
+                    (cfg.liquid_glass_refraction_strength - LIQUID_GLASS_REFRACTION_MIN)
+                        / (LIQUID_GLASS_REFRACTION_MAX - LIQUID_GLASS_REFRACTION_MIN),
+                    format!("{:.0}%", cfg.liquid_glass_refraction_strength * 100.0),
+                    ControlId::SliderLiquidGlassRefraction,
+                    ControlId::ToggleLiquidGlassRefraction,
+                    ResetField::LiquidGlassRefraction,
+                ),
+            ];
+            for (i, (icon, title, sub, enabled, ratio, badge, slider_id, toggle_id, reset_field)) in
+                lg_rows.into_iter().enumerate()
+            {
+                if i > 0 {
+                    self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+                }
+                let row = Rect {
+                    x: card.x,
+                    y: card.y + row_h * idx,
+                    w: card.w,
+                    h: row_h,
+                };
+                let right_reserve = if enabled { 258.0 } else { 88.0 };
+                draw_setting_row_header(
+                    &self.dc,
+                    &mut self.svg,
+                    row,
+                    icon,
+                    title,
+                    sub,
+                    theme,
+                    &self.fmt_row_title,
+                    &self.fmt_row_sub,
+                    right_reserve,
+                );
+                if enabled {
+                    let sr = Rect {
+                        x: row.x + row.w - 250.0,
+                        y: row.y + (row_h - 24.0) * 0.5,
+                        w: 104.0,
+                        h: 24.0,
+                    };
+                    self.zones.push(HitZone {
+                        id: slider_id,
+                        rect: sr,
+                    });
+                    draw_slider(
+                        &self.dc,
+                        sr,
+                        ratio,
+                        &badge,
+                        self.hovered == Some(slider_id),
+                        self.dragging_slider == Some(slider_id),
+                        theme,
+                        &self.fmt_badge,
+                    );
+                }
+                let tr = Rect {
+                    x: row.x + row.w - 78.0,
+                    y: row.y + (row_h - 20.0) * 0.5,
+                    w: 38.0,
+                    h: 20.0,
+                };
+                self.zones.push(HitZone {
+                    id: toggle_id,
+                    rect: tr,
+                });
+                draw_toggle(
+                    &self.dc,
+                    tr,
+                    enabled,
+                    self.hovered == Some(toggle_id),
+                    theme,
+                );
+                self.push_reset_btn(row, reset_field, cfg, theme);
+                idx += 1.0;
+            }
+        } else if is_solid {
             let rs = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, rs, IconKind::Eye,
@@ -3140,6 +3320,33 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
                 return true;
             }
         }
+        ControlId::SliderLiquidGlassBgOpacity => {
+            let raw = LIQUID_GLASS_BG_OPACITY_MIN
+                + r * (LIQUID_GLASS_BG_OPACITY_MAX - LIQUID_GLASS_BG_OPACITY_MIN);
+            let v = (raw * 100.0).round() / 100.0;
+            if (cfg.liquid_glass_bg_opacity - v).abs() > 0.005 {
+                cfg.liquid_glass_bg_opacity = v;
+                return true;
+            }
+        }
+        ControlId::SliderLiquidGlassSpecular => {
+            let raw = LIQUID_GLASS_SPECULAR_MIN
+                + r * (LIQUID_GLASS_SPECULAR_MAX - LIQUID_GLASS_SPECULAR_MIN);
+            let v = (raw * 100.0).round() / 100.0;
+            if (cfg.liquid_glass_specular_strength - v).abs() > 0.005 {
+                cfg.liquid_glass_specular_strength = v;
+                return true;
+            }
+        }
+        ControlId::SliderLiquidGlassRefraction => {
+            let raw = LIQUID_GLASS_REFRACTION_MIN
+                + r * (LIQUID_GLASS_REFRACTION_MAX - LIQUID_GLASS_REFRACTION_MIN);
+            let v = (raw * 100.0).round() / 100.0;
+            if (cfg.liquid_glass_refraction_strength - v).abs() > 0.005 {
+                cfg.liquid_glass_refraction_strength = v;
+                return true;
+            }
+        }
         ControlId::SliderExpandDelay => {
             let v = ((r * 800.0) / 10.0).round() as u32 * 10;
             if cfg.expand_delay_ms != v {
@@ -3339,5 +3546,50 @@ mod tests {
 
         cfg.material = GlassMaterial::Solid;
         assert!(!kind.apply_index(0, &mut cfg));
+
+        cfg.material = GlassMaterial::LiquidGlass;
+        assert!(!kind.apply_index(0, &mut cfg));
+    }
+
+    #[test]
+    fn appearance_material_strip_places_liquid_glass_to_the_right_of_acrylic() {
+        let cw = 552.0f32;
+        let gap = 10.0f32;
+        let card_w = (cw - gap * 2.0) / 3.0;
+        let mats = [
+            GlassMaterial::Solid,
+            GlassMaterial::Acrylic,
+            GlassMaterial::LiquidGlass,
+        ];
+        assert_eq!(mats[0].label_zh(), "实体纯色");
+        assert_eq!(mats[1].label_zh(), "亚克力磨砂");
+        assert_eq!(mats[2].label_zh(), "液态玻璃");
+        assert!((card_w * 3.0 + gap * 2.0 - cw).abs() < 1e-4);
+        assert!(card_w - 20.0 > 150.0, "3-column card text lane must fit concise subtitles");
+    }
+
+    #[test]
+    fn liquid_glass_sliders_and_resets_apply_and_restore_defaults() {
+        let mut cfg = AppConfig::default();
+        let def = AppConfig::default();
+        assert_eq!(cfg.liquid_glass_bg_opacity, 0.15);
+        assert_eq!(cfg.liquid_glass_refraction_strength, 0.80);
+
+        assert!(apply_slider_ratio(ControlId::SliderLiquidGlassBgOpacity, 0.5, &mut cfg));
+        assert_eq!(cfg.liquid_glass_bg_opacity, 0.40);
+        cfg.liquid_glass_bg_enabled = false;
+        assert!(ResetField::LiquidGlassBg.reset(&mut cfg));
+        assert!(cfg.liquid_glass_bg_enabled);
+        assert_eq!(cfg.liquid_glass_bg_opacity, def.liquid_glass_bg_opacity);
+
+        assert!(apply_slider_ratio(ControlId::SliderLiquidGlassSpecular, 1.0, &mut cfg));
+        assert_eq!(cfg.liquid_glass_specular_strength, 1.0);
+        assert!(ResetField::LiquidGlassSpecular.reset(&mut cfg));
+        assert_eq!(cfg.liquid_glass_specular_strength, def.liquid_glass_specular_strength);
+
+        assert!(apply_slider_ratio(ControlId::SliderLiquidGlassRefraction, 1.0, &mut cfg));
+        assert_eq!(cfg.liquid_glass_refraction_strength, 1.0);
+        assert!(ResetField::LiquidGlassRefraction.reset(&mut cfg));
+        assert_eq!(cfg.liquid_glass_refraction_strength, def.liquid_glass_refraction_strength);
     }
 }
