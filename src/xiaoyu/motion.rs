@@ -293,14 +293,14 @@ impl XiaoyuController {
     /// True during snappy enter/exit leaps, brief per-character subtitle wave transitions,
     /// and left-rim pin glides so high-refresh monitors stay butter-smooth while settled
     /// states run on low-CPU 60/30 FPS timers.
-    pub fn wants_high_refresh(&self) -> bool {
+    pub fn wants_high_refresh(&self, compact_speech_visible: bool) -> bool {
         match self.lifecycle {
             XiaoyuLifecycle::Entering(_) | XiaoyuLifecycle::Exiting(_) => true,
             XiaoyuLifecycle::Active => {
-                matches!(
+                compact_speech_visible && (matches!(
                     self.chat_wave,
                     XiaoyuChatWave::Entering | XiaoyuChatWave::Exiting
-                ) || (self.chat_left_pin > 0.005 && self.chat_left_pin < 0.995)
+                ) || (self.chat_left_pin > 0.005 && self.chat_left_pin < 0.995))
             }
             XiaoyuLifecycle::Hidden => false,
         }
@@ -519,6 +519,7 @@ impl XiaoyuController {
         pill_w: f32,
         pill_h: f32,
         morph_t: f32,
+        side_stage: Option<(f32, bool)>,
     ) -> XiaoyuFrame {
         let p = smoothstep(0.0, 1.0, clamp01(morph_t));
         let unit_dip = lerp(XIAOYU_COMPACT_UNIT_DIP, XIAOYU_EXPANDED_UNIT_DIP, p);
@@ -527,17 +528,39 @@ impl XiaoyuController {
         // Compact X strictly clamped to the live pill width during `Active` (Entering/Exiting
         // intentionally cross the clipped outer edge!).
         let compact_x = if self.lifecycle == XiaoyuLifecycle::Active {
-            let live_limit = roam_half_limit(pill_w);
+            let live_limit = roam_half_limit(if side_stage.is_some() {
+                XIAOYU_COMPACT_REST_W
+            } else {
+                pill_w
+            });
             self.body_x.clamp(-live_limit, live_limit)
         } else {
             self.body_x
         };
 
-        let cx_roam = pill_x + pill_w * 0.5 + compact_x;
+        let (compact_center, compact_x) = if let Some((size, right)) = side_stage {
+            let half = size.min(pill_w) * 0.5;
+            let center = pill_x + if right { pill_w - half } else { half };
+            // Map the compact stage into the square, preserving the distance
+            // traveled offstage so entrances and exits still clear the clip.
+            let rest_half = XIAOYU_COMPACT_REST_W * 0.5;
+            let distance = compact_x.abs();
+            let x = compact_x.signum()
+                * (distance.min(rest_half) * (half / rest_half) + (distance - rest_half).max(0.0));
+            (center, x)
+        } else {
+            (pill_x + pill_w * 0.5, compact_x)
+        };
+        let cx_roam = compact_center + compact_x;
         // During chat, smoothly pin Xiaoyu to the live left rim (`pill_x + 22.5`) so it rides
         // the pill width spring with zero jitter or edge-clamp fighting on entry and exit!
         let cx_left_pin = pill_x + 22.5;
-        let cx_compact = lerp(cx_roam, cx_left_pin, clamp01(self.chat_left_pin));
+        let chat_pin = if side_stage.is_some() {
+            0.0
+        } else {
+            clamp01(self.chat_left_pin)
+        };
+        let cx_compact = lerp(cx_roam, cx_left_pin, chat_pin);
         let cy_compact = pill_y + pill_h * 0.5 + 0.5;
 
         // Expanded showcase stage on left of expanded idle card (40dp from left edge, generous room for hands+VFX)
@@ -1669,7 +1692,7 @@ mod tests {
             let pill_w = if expanded { 320.0 } else { XIAOYU_COMPACT_REST_W };
             let pill_h = if expanded { XIAOYU_EXPANDED_H } else { XIAOYU_COMPACT_H };
             ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 11, 0, expanded);
-            let frame = ctrl.frame_for_unified_morph(pill_x, pill_y, pill_w, pill_h, morph_t);
+            let frame = ctrl.frame_for_unified_morph(pill_x, pill_y, pill_w, pill_h, morph_t, None);
             let (cx, _) = frame.rig.body_center;
             assert!(
                 cx >= pill_x + 20.0 && cx <= pill_x + pill_w - 20.0,
@@ -1715,7 +1738,8 @@ mod tests {
             let pill_x = (680.0 - pill_w) * 0.5;
 
             ctrl.tick(1.0 / 60.0, target_w, 12, 0, false);
-            let frame = ctrl.frame_for_unified_morph(pill_x, 10.0, pill_w, XIAOYU_COMPACT_H, 0.0);
+            let frame =
+                ctrl.frame_for_unified_morph(pill_x, 10.0, pill_w, XIAOYU_COMPACT_H, 0.0, None);
             match frame.chat_wave {
                 XiaoyuChatWave::Entering => saw_entering = true,
                 XiaoyuChatWave::Holding => saw_holding = true,

@@ -75,6 +75,22 @@ pub enum ToastSound {
 pub enum IslandPosition {
     Top,
     Bottom,
+    Left,
+    Right,
+}
+
+impl IslandPosition {
+    pub const OPTIONS: [Self; 4] = [Self::Top, Self::Bottom, Self::Left, Self::Right];
+
+    pub fn is_side(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SideIdleContent {
+    Xiaoyu,
+    Blank,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -136,6 +152,7 @@ pub struct AppConfig {
     pub expand_delay_ms: u32,
     pub collapse_delay_ms: u32,
     pub idle_content: IdleContent,
+    pub side_idle_content: SideIdleContent,
     pub use_24h_time: bool,
     pub show_compact_title: bool,
     pub show_when_idle: bool,
@@ -185,6 +202,7 @@ impl Default for AppConfig {
             expand_delay_ms: 100,
             collapse_delay_ms: 300,
             idle_content: IdleContent::Xiaoyu,
+            side_idle_content: SideIdleContent::Xiaoyu,
             use_24h_time: true,
             show_compact_title: true,
             show_when_idle: true,
@@ -212,6 +230,14 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn shows_xiaoyu(&self) -> bool {
+        if self.island_position.is_side() {
+            self.side_idle_content == SideIdleContent::Xiaoyu
+        } else {
+            self.idle_content == IdleContent::Xiaoyu
+        }
+    }
+
     /// Effective lyric transition mode: Performance Mode forces Slide-only (no blur).
     pub fn effective_lyric_transition(&self) -> LyricTransition {
         if self.performance_mode {

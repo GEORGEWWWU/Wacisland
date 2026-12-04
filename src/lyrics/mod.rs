@@ -63,6 +63,16 @@ pub fn make_track_key(app_id: &str, title: &str, artist: &str) -> String {
     format!("{}\0{}\0{}", app_id.to_ascii_lowercase(), title.trim(), artist.trim())
 }
 
+pub(crate) fn track_key_matches(key: &str, media: &MediaSnapshot) -> bool {
+    let Some((app_id, rest)) = key.split_at_checked(media.app_id.len()) else {
+        return false;
+    };
+    app_id.eq_ignore_ascii_case(&media.app_id)
+        && rest.strip_prefix('\0')
+            .and_then(|rest| rest.strip_prefix(media.title.trim()))
+            .and_then(|rest| rest.strip_prefix('\0')) == Some(media.artist.trim())
+}
+
 #[derive(Debug, Clone)]
 pub struct LyricTrack {
     pub track_revision: u64,
@@ -824,9 +834,9 @@ impl LyricTimeline {
 
         // 3) Active session lookup / switch detection
         let switched_session = !self.active_app_id.eq_ignore_ascii_case(&media.app_id);
-        self.active_app_id = media.app_id.clone();
-
-        let new_key = make_track_key(&media.app_id, &media.title, &media.artist);
+        if switched_session {
+            self.active_app_id.clone_from(&media.app_id);
+        }
         let mut just_changed_track = false;
         let idx = if let Some(i) = self
             .sessions
@@ -848,7 +858,7 @@ impl LyricTimeline {
             }
             self.sessions.push(SessionTimelineState::new(
                 media.app_id.clone(),
-                new_key.clone(),
+                make_track_key(&media.app_id, &media.title, &media.artist),
                 media.has_timeline(),
                 media.is_playing,
                 now,
@@ -859,9 +869,9 @@ impl LyricTimeline {
         let s = &mut self.sessions[idx];
         s.last_seen_at = now;
 
-        if s.track_key != new_key {
+        if !track_key_matches(&s.track_key, media) {
             just_changed_track = true;
-            s.track_key = new_key;
+            s.track_key = make_track_key(&media.app_id, &media.title, &media.artist);
             s.using_real_timeline = media.has_timeline();
             s.mono_valid = false;
             s.seek_settle_until = None;

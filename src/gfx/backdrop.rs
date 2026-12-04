@@ -1,15 +1,17 @@
 use std::cell::RefCell;
 use windows::core::{implement, s, IInspectable, Interface, Result, GUID, HSTRING, PCWSTR};
-use windows::Foundation::Numerics::Vector2;
+use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
 };
+use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
 use windows::System::DispatcherQueueController;
-use windows::Win32::Foundation::{BOOL, HWND};
+use windows::Win32::Foundation::{BOOL, E_NOTIMPL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
+    CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, ID2D1Factory, ID2D1Geometry,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_SATURATION_PROP_SATURATION,
 };
@@ -21,6 +23,7 @@ use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    IGeometrySource2DInterop, IGeometrySource2DInterop_Impl,
     IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
     GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
 };
@@ -31,9 +34,25 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBorderMode, CompositionEffectBrush, CompositionEffectSourceParameter,
-    CompositionGeometricClip, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
+    CompositionGeometricClip, CompositionPath, CompositionPathGeometry,
+    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
     SpriteVisual,
 };
+
+#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+struct GeometrySource(ID2D1Geometry);
+
+impl IGeometrySource2D_Impl for GeometrySource_Impl {}
+
+impl IGeometrySource2DInterop_Impl for GeometrySource_Impl {
+    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
+        Ok(self.0.clone())
+    }
+
+    fn TryGetGeometryUsingFactory(&self, _: Option<&ID2D1Factory>) -> Result<ID2D1Geometry> {
+        Err(E_NOTIMPL.into())
+    }
+}
 
 use crate::config::{GlassMaterial, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN};
 use crate::gfx::windows_version;
@@ -342,7 +361,9 @@ pub struct IslandCompositionSurface {
     _root: ContainerVisual,
     backdrop_visual: SpriteVisual,
     pill_clip_geom: CompositionRoundedRectangleGeometry,
-    _pill_clip: CompositionGeometricClip,
+    pill_clip: CompositionGeometricClip,
+    side_clip: Option<(CompositionGeometricClip, CompositionPathGeometry, f32)>,
+    side_clip_failed: bool,
     clips_pill: bool,
     _content_visual: SpriteVisual,
     backdrop_brush: Option<CompositionEffectBrush>,
@@ -463,7 +484,9 @@ impl IslandCompositionSurface {
             _root: root,
             backdrop_visual,
             pill_clip_geom,
-            _pill_clip: pill_clip,
+            pill_clip,
+            side_clip: None,
+            side_clip_failed: false,
             clips_pill,
             _content_visual: content_visual,
             backdrop_brush: None,
@@ -483,6 +506,66 @@ impl IslandCompositionSurface {
 
     pub fn uses_hwnd_acrylic(&self) -> bool {
         self.use_win10_swca_fallback
+    }
+
+    pub fn set_side_outline(&mut self, outline: &ID2D1Geometry, scale: f32) {
+        if self.use_win10_swca_fallback || self.side_clip_failed {
+            return;
+        }
+        let mut update = || -> Result<()> {
+            let source: IGeometrySource2D = GeometrySource(outline.clone()).into();
+            let path = CompositionPath::Create(&source)?;
+            let transform = Matrix3x2 {
+                M11: scale,
+                M22: scale,
+                ..Matrix3x2::identity()
+            };
+            if let Some((clip, geometry, previous_scale)) = &mut self.side_clip {
+                geometry.SetPath(&path)?;
+                if *previous_scale != scale {
+                    clip.SetTransformMatrix(transform)?;
+                    *previous_scale = scale;
+                }
+            } else {
+                let geometry = self.compositor.CreatePathGeometryWithPath(&path)?;
+                let clip = self.compositor.CreateGeometricClipWithGeometry(&geometry)?;
+                clip.SetTransformMatrix(transform)?;
+                if self.clips_pill {
+                    self._root.SetClip(&clip)?;
+                } else {
+                    self.backdrop_visual.SetClip(&clip)?;
+                }
+                self.side_clip = Some((clip, geometry, scale));
+            }
+            Ok(())
+        };
+        if let Err(err) = update() {
+            self.side_clip = None;
+            self.side_clip_failed = true;
+            let _ = self._root.SetClip(None);
+            let _ = self.backdrop_visual.SetClip(None);
+            logger::warn(
+                "GFX",
+                &format!("Side backdrop clip unavailable, using window region: {err}"),
+            );
+        }
+    }
+
+    pub fn clips_side_outline(&self) -> bool {
+        self.clips_pill && self.side_clip.is_some()
+    }
+
+    pub fn clear_side_outline(&mut self) {
+        if (self.side_clip.take().is_some() || self.side_clip_failed)
+            && !self.use_win10_swca_fallback
+        {
+            if self.clips_pill {
+                let _ = self._root.SetClip(&self.pill_clip);
+            } else {
+                let _ = self.backdrop_visual.SetClip(&self.pill_clip);
+            }
+        }
+        self.side_clip_failed = false;
     }
 
     /// Resizes the composition visual tree when the island DPI scale changes.
@@ -505,7 +588,7 @@ impl IslandCompositionSurface {
         pill_h_px: f32,
         corner_r_px: f32,
     ) {
-        if !self.use_win10_swca_fallback {
+        if !self.use_win10_swca_fallback && self.side_clip.is_none() && !self.side_clip_failed {
             let r = corner_r_px.min(pill_w_px * 0.5).min(pill_h_px * 0.5);
             let rect = (pill_x_px, pill_y_px, pill_w_px, pill_h_px, r);
             if self.last_rect != rect

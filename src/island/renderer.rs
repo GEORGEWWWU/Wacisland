@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1RadialGradientBrush,
+    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1Geometry, ID2D1RadialGradientBrush,
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
@@ -31,6 +31,8 @@ use crate::physics::{clamp01, lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
 use crate::toast::ToastNotification;
 use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
+
+use super::side::{Side, SideShape, MINI_SIZE};
 
 pub const MIN_CANVAS_W_DIP: f32 = 680.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
@@ -126,6 +128,13 @@ impl CachedWaveLayout {
             }
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct SideLyricFit {
+    layout: CachedWaveLayout,
+    width: f32,
+    shortened: Option<String>,
 }
 
 /// Exact closed-form unit damped harmonic spring response (0 -> 1) at time `t >= 0`.
@@ -369,7 +378,7 @@ pub enum HitTarget {
     AlbumArt,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -423,6 +432,105 @@ pub struct IslandLayout {
     pub btn_page_next: Rect,
     pub art_hit: Rect,
     panel_opacity: f32,
+    side_shape: Option<SideShape>,
+}
+
+impl IslandLayout {
+    pub(super) fn contains(&self, x: f32, y: f32, padding: f32) -> bool {
+        if let Some(shape) = self.side_shape {
+            shape.contains(x, y, padding)
+        } else {
+            self.pill
+                .contains_rounded(x, y, self.corner_radius, padding)
+        }
+    }
+
+    pub(super) fn outline_bounds(&self) -> Rect {
+        self.side_shape.map_or(self.pill, SideShape::bounds)
+    }
+}
+
+struct SideMediaHeader {
+    art: Rect,
+    viz: Rect,
+    text: Rect,
+    lyric: Rect,
+    progress: f32,
+}
+
+impl SideMediaHeader {
+    const TEXT_LEFT: f32 = 55.0;
+    const LYRIC_RIGHT_RESERVE: f32 = 111.0;
+
+    fn right_reserve(show_visualizer: bool) -> f32 {
+        if show_visualizer {
+            140.0
+        } else {
+            Self::LYRIC_RIGHT_RESERVE
+        }
+    }
+
+    fn new(pill: Rect, side: Side, morph: f32, width: f32, show_visualizer: bool) -> Self {
+        let progress = smoothstep(0.08, 0.93, morph);
+        let cy = pill.y + pill.h * 0.5;
+        let seam = if side == Side::Left {
+            pill.x
+        } else {
+            pill.x + pill.w
+        };
+        let compact_cx = seam
+            + if side == Side::Left {
+                MINI_SIZE * 0.5
+            } else {
+                -MINI_SIZE * 0.5
+            };
+        let art = Rect {
+            x: lerp(compact_cx - 16.0, pill.x + 16.0, progress),
+            y: lerp(
+                pill.y
+                    + if show_visualizer {
+                        17.0
+                    } else {
+                        (pill.h - 32.0) * 0.5
+                    },
+                cy - 16.0,
+                progress,
+            ),
+            w: 32.0,
+            h: 32.0,
+        };
+        let viz_left = pill.x + pill.w - 134.0;
+        let viz = Rect {
+            x: lerp(compact_cx - 14.0, viz_left, progress),
+            y: lerp(pill.y + pill.h * 0.70, cy - 9.0, progress),
+            w: lerp(28.0, 22.0, progress),
+            h: lerp(23.0, 14.0, progress),
+        };
+        let reserve = Self::right_reserve(show_visualizer);
+        let text_right = pill.x + pill.w - reserve;
+        let locked_width = (width - reserve - Self::TEXT_LEFT).max(1.0);
+        let text_left = pill.x + Self::TEXT_LEFT;
+        let text = Rect {
+            x: text_left,
+            y: cy - 18.0,
+            w: (text_right - text_left).clamp(0.0, locked_width),
+            h: 36.0,
+        };
+        // The upper spectrum lane leaves its width available for the lyrics below.
+        let lyric = Rect {
+            x: text_left,
+            y: cy - 4.0,
+            w: (pill.w.min(width) - Self::LYRIC_RIGHT_RESERVE - Self::TEXT_LEFT).max(0.0),
+            h: LYRIC_BLUR_LANE_H,
+        };
+        Self {
+            art,
+            viz,
+            text,
+            lyric,
+            progress,
+        }
+    }
 }
 
 struct MediaHeader {
@@ -750,6 +858,44 @@ pub struct IslandRenderer {
 }
 
 impl IslandRenderer {
+    pub(super) fn fit_side_lyric<'a>(
+        &self,
+        gpu: &GpuContext,
+        cfg: &AppConfig,
+        cache: &'a mut SideLyricFit,
+        source: LyricContent<'a>,
+    ) -> LyricContent<'a> {
+        let LyricContent::Text(text) = source else {
+            return source;
+        };
+        let width = cfg.expanded_width - SideMediaHeader::LYRIC_RIGHT_RESERVE
+            - SideMediaHeader::TEXT_LEFT - 2.0;
+        if cache.layout.text != text || cache.width != width {
+            cache
+                .layout
+                .sync(gpu, &self.fmt_compact_lyric_leading, text);
+            cache.width = width;
+            cache.shortened = if cache.layout.total_width > width {
+                // Leave space for the ellipsis and stop at a DirectWrite cluster
+                // boundary so combining marks and surrogate pairs stay intact.
+                let end = cache
+                    .layout
+                    .clusters
+                    .iter()
+                    .take_while(|cluster| cluster.x_offset + cluster.width <= width - 12.0)
+                    .last()
+                    .map_or(0, |cluster| cluster.utf16_end);
+                let mut fitted = String::from_utf16_lossy(&cache.layout.wide[..end]);
+                fitted.truncate(fitted.trim_end().len());
+                fitted.push('…');
+                Some(fitted)
+            } else {
+                None
+            };
+        }
+        LyricContent::Text(cache.shortened.as_deref().unwrap_or(text))
+    }
+
     pub fn new(
         gpu: &GpuContext,
         dc: &ID2D1DeviceContext5,
@@ -1357,10 +1503,7 @@ impl IslandRenderer {
 
     pub fn hit_test(&self, x: f32, y: f32) -> HitTarget {
         let layout = &self.layout;
-        if !layout
-            .pill
-            .contains_rounded(x, y, layout.corner_radius, 0.0)
-        {
+        if !layout.contains(x, y, 0.0) {
             return HitTarget::None;
         }
         if layout.panel_opacity > 0.01 {
@@ -1431,7 +1574,7 @@ impl IslandRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    pub(super) fn render(
         &mut self,
         gpu: &GpuContext,
         dc: &ID2D1DeviceContext5,
@@ -1457,6 +1600,8 @@ impl IslandRenderer {
         lyrics: LyricRenderState<'_>,
         xiaoyu: Option<&XiaoyuFrame>,
         idle_expanded_width: f32,
+        side_shape: Option<SideShape>,
+        side_geometry: Option<&ID2D1Geometry>,
     ) {
         self.sync_toast_bitmaps(dc, toast);
         self.cover_glow_transition = cover_transition;
@@ -1471,6 +1616,8 @@ impl IslandRenderer {
 
         self.layout.pill = pill;
         self.layout.corner_radius = corner_r;
+        self.layout.side_shape = side_shape;
+        let side_mode = side_shape.is_some();
 
         // Compute interactive hit rects for expanded state (iOS compact-proportioned card)
         if media.has_session {
@@ -1557,7 +1704,45 @@ impl IslandRenderer {
             self.layout.btn_page_next = Rect::default();
         }
 
-        let panel_opacity = if media.has_session {
+        if side_mode && media.has_session {
+            let cy = pill.y + pill.h * 0.5;
+            let right = pill.x + pill.w - 16.0;
+            let button = |offset| Rect {
+                x: right - offset,
+                y: cy - 22.0,
+                w: 23.0,
+                h: 22.0,
+            };
+            self.layout.btn_prev = button(92.0);
+            self.layout.btn_play = button(69.0);
+            self.layout.btn_next = button(46.0);
+            self.layout.btn_settings = button(23.0);
+            self.layout.progress_bar = Rect {
+                x: right - 90.0,
+                y: cy + 3.0,
+                w: 88.0,
+                h: 4.0,
+            };
+            self.layout.progress_hit = if media.has_timeline() && media.can_seek {
+                Rect {
+                    x: right - 92.0,
+                    y: cy,
+                    w: 92.0,
+                    h: 22.0,
+                }
+            } else {
+                Rect::default()
+            };
+        }
+
+        let panel_opacity = if side_mode {
+            let min_width_fade = if !media.has_session && xiaoyu.is_none() {
+                smoothstep(82.0, 105.0, pill.w)
+            } else {
+                smoothstep(195.0, 252.0, pill.w)
+            };
+            smoothstep(0.46, 0.92, morph_t) * min_width_fade
+        } else if media.has_session {
             smoothstep(121.0, 141.0, pill.h) * smoothstep(0.54, 0.92, morph_t)
         } else {
             smoothstep(48.0, 64.0, pill.h) * smoothstep(0.42, 0.90, morph_t)
@@ -1582,7 +1767,7 @@ impl IslandRenderer {
         } else {
             pill
         };
-        let header = media.has_session.then(|| {
+        let header = (media.has_session && !side_mode).then(|| {
             MediaHeader::new(
                 slide_pill,
                 compact_width,
@@ -1591,9 +1776,22 @@ impl IslandRenderer {
                 !metadata.is_empty(),
             )
         });
+        let side_header = side_shape.filter(|_| media.has_session).map(|shape| {
+            SideMediaHeader::new(
+                slide_pill,
+                shape.side,
+                morph_t,
+                cfg.expanded_width,
+                cfg.show_visualizer,
+            )
+        });
         // Bind AlbumArt click zone strictly when a media session with AUMID is displayed (never in idle or Toast)
         self.layout.art_hit = if toast.is_none() && media.has_session && !media.app_id.trim().is_empty() {
-            header.as_ref().map(|h| h.art).unwrap_or_default()
+            if side_mode {
+                side_header.as_ref().filter(|_| interactions_ready).map_or(Rect::default(), |h| h.art)
+            } else {
+                header.as_ref().map_or(Rect::default(), |h| h.art)
+            }
         } else {
             Rect::default()
         };
@@ -1608,18 +1806,23 @@ impl IslandRenderer {
             lyrics.transition_mode,
             lyric_allow_blur,
         );
-        let has_compact_lyric = toast.is_none()
+        let has_lyric = toast.is_none()
             && media.has_session
             && (!lyrics.current.is_empty() || (lyrics.transitioning && !lyrics.outgoing.is_empty()));
-        let compact_lyric_alpha = header
-            .as_ref()
-            .map_or(0.0, |h| 1.0 - smoothstep(0.04, 0.36, h.progress));
+        let lyric_alpha = if side_mode {
+            panel_opacity
+        } else {
+            header
+                .as_ref()
+                .map_or(0.0, |h| 1.0 - smoothstep(0.04, 0.36, h.progress))
+        };
+        let side_lyric_lane = side_header.as_ref().map(|header| header.lyric);
         let is_wave_mode = matches!(
             lyrics.transition_mode,
             LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
         );
         // Pre-sync cached per-character DirectWrite cluster metrics for wave modes (zero per-frame alloc)
-        if lyrics.transitioning && is_wave_mode && compact_lyric_alpha > 0.01 {
+        if has_lyric && lyrics.transitioning && is_wave_mode && lyric_alpha > 0.01 {
             if let LyricContent::Text(out_txt) = lyrics.outgoing {
                 self.wave_out_cache
                     .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
@@ -1643,8 +1846,8 @@ impl IslandRenderer {
             LyricContent::Empty => 0,
         };
         let pre_blur_out = sigma == 0.0
-            && has_compact_lyric
-            && compact_lyric_alpha > 0.01
+            && has_lyric
+            && lyric_alpha > 0.01
             && lyrics.transitioning
             && !lyrics.outgoing.is_empty()
             && if wave_blur_active {
@@ -1653,8 +1856,8 @@ impl IslandRenderer {
                 kin_out.alpha > 0.01 && kin_out.blur_sigma > 0.06
             };
         let pre_blur_in = sigma == 0.0
-            && has_compact_lyric
-            && compact_lyric_alpha > 0.01
+            && has_lyric
+            && lyric_alpha > 0.01
             && lyrics.transitioning
             && !lyrics.current.is_empty()
             && if wave_blur_active {
@@ -1666,15 +1869,21 @@ impl IslandRenderer {
         let mut prepared_lyric_out: Option<(ID2D1Bitmap1, f32, f32)> = None;
         let mut prepared_lyric_in: Option<(ID2D1Bitmap1, f32, f32)> = None;
 
-        if (pre_blur_out || pre_blur_in) && header.is_some() {
-            let hdr = header.as_ref().unwrap();
-            let lane_left = hdr.art.x + hdr.art.w + LYRIC_GAP_LEFT;
-            let lane_right = if cfg.show_visualizer {
-                hdr.visualizer.x - LYRIC_GAP_RIGHT_VIZ
+        if pre_blur_out || pre_blur_in {
+            let live_lane_w = if let Some(lane) = side_lyric_lane {
+                lane.w
+            } else if let Some(hdr) = &header {
+                let lane_left = hdr.art.x + hdr.art.w + LYRIC_GAP_LEFT;
+                let lane_right = if cfg.show_visualizer {
+                    hdr.visualizer.x - LYRIC_GAP_RIGHT_VIZ
+                } else {
+                    slide_pill.x + slide_pill.w - LYRIC_GAP_RIGHT_PLAIN
+                };
+                lane_right - lane_left
             } else {
-                slide_pill.x + slide_pill.w - LYRIC_GAP_RIGHT_PLAIN
-            };
-            let live_lane_w = (lane_right - lane_left).max(32.0);
+                0.0
+            }
+            .max(32.0);
             let lyric_bmp_w_dip = live_lane_w + LYRIC_BLUR_PAD_X * 2.0;
             let scale = self.dpi / 96.0;
             let px_w = ((lyric_bmp_w_dip * scale).ceil() as u32).clamp(32, 12288);
@@ -1716,7 +1925,7 @@ impl IslandRenderer {
                                 true,
                                 lyrics.elapsed_secs,
                                 tone,
-                                0.97 * compact_lyric_alpha,
+                                0.97 * lyric_alpha,
                                 center_x,
                                 LYRIC_BLUR_LANE_H * 0.5,
                                 lyrics.countdown_remaining,
@@ -1728,7 +1937,7 @@ impl IslandRenderer {
                             &bmp,
                             lyrics.outgoing,
                             tone,
-                            0.97 * compact_lyric_alpha * kin_out.alpha,
+                            0.97 * lyric_alpha * kin_out.alpha,
                             center_x,
                             LYRIC_BLUR_LANE_H * 0.5 + kin_out.dy,
                             lyrics.countdown_remaining,
@@ -1748,7 +1957,7 @@ impl IslandRenderer {
                                 false,
                                 lyrics.elapsed_secs,
                                 tone,
-                                0.97 * compact_lyric_alpha,
+                                0.97 * lyric_alpha,
                                 center_x,
                                 LYRIC_BLUR_LANE_H * 0.5,
                                 lyrics.countdown_remaining,
@@ -1760,7 +1969,7 @@ impl IslandRenderer {
                             &bmp,
                             lyrics.current,
                             tone,
-                            0.97 * compact_lyric_alpha * kin_in.alpha,
+                            0.97 * lyric_alpha * kin_in.alpha,
                             center_x,
                             LYRIC_BLUR_LANE_H * 0.5 + kin_in.dy,
                             lyrics.countdown_remaining,
@@ -1775,7 +1984,11 @@ impl IslandRenderer {
         // Pre-render soft blur layer for Xiaoyu's per-character speech wave (reuses lyric_blur_in
         // which is completely idle when no media is playing — zero extra VRAM, auto-expires after 5s).
         let mut prepared_xiaoyu_blur: Option<(ID2D1Bitmap1, f32, f32)> = None;
-        let xiaoyu_compact_text_alpha = 1.0 - smoothstep(0.05, 0.34, morph_t);
+        let xiaoyu_compact_text_alpha = if side_mode {
+            0.0
+        } else {
+            1.0 - smoothstep(0.05, 0.34, morph_t)
+        };
         if toast.is_none() && !media.has_session && xiaoyu_compact_text_alpha > 0.01 {
             if let Some(xy) = xiaoyu {
                 if let Some(greeting) = xy.greeting {
@@ -1848,7 +2061,42 @@ impl IslandRenderer {
                 renderer.draw_toast_content(dc, cfg, notif, pill);
                 return;
             }
-            if let Some(ref header) = header {
+            if let Some(ref header) = side_header {
+                renderer.draw_side_media_header(
+                    dc,
+                    cfg,
+                    media,
+                    spectrum_levels,
+                    header,
+                    panel_opacity,
+                    cover_transition,
+                    metadata,
+                    has_lyric,
+                );
+                if let Some(lane) =
+                    side_lyric_lane.filter(|lane| lane.w >= 32.0 && has_lyric && lyric_alpha > 0.01)
+                {
+                    let tone = if cfg.is_dark_effective() { 0.97 } else { 0.09 };
+                    let clip = D2D_RECT_F {
+                        left: lane.x,
+                        top: lane.y + 3.0,
+                        right: lane.x + lane.w,
+                        bottom: lane.y + 24.0,
+                    };
+                    renderer.draw_lyric_lane(
+                        dc,
+                        lyrics,
+                        kin_out,
+                        kin_in,
+                        prepared_lyric_out.as_ref(),
+                        prepared_lyric_in.as_ref(),
+                        lane,
+                        clip,
+                        tone,
+                        lyric_alpha,
+                    );
+                }
+            } else if let Some(ref header) = header {
                 renderer.draw_media_header(
                     dc,
                     cfg,
@@ -1884,7 +2132,7 @@ impl IslandRenderer {
                 }
             } else {
                 let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
-                if compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
+                if !side_mode && compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
                     renderer.draw_idle_clock(dc, cfg, pill, compact_alpha);
                 }
             }
@@ -1918,7 +2166,7 @@ impl IslandRenderer {
             let mut blurred_source = None;
             if sigma > 0.0
                 && (media.has_session
-                    || cfg.idle_content == IdleContent::Time
+                    || (!side_mode && cfg.idle_content == IdleContent::Time)
                     || xiaoyu.is_some()
                     || panel_opacity > 0.01)
             {
@@ -1954,11 +2202,12 @@ impl IslandRenderer {
             // Let the compositor apply one antialiased silhouette to the completed
             // backdrop and swap chain. The Direct2D fallback uses the same shape.
             let padding = 2.0 * 96.0 / self.dpi;
+            let outline_bounds = self.layout.outline_bounds();
             let fill = D2D_RECT_F {
-                left: pill.x - padding,
-                top: pill.y - padding,
-                right: pill.x + pill.w + padding,
-                bottom: pill.y + pill.h + padding,
+                left: outline_bounds.x - padding,
+                top: outline_bounds.y - padding,
+                right: outline_bounds.x + outline_bounds.w + padding,
+                bottom: outline_bounds.y + outline_bounds.h + padding,
             };
             let mut clip = None;
             if !compositor_clips_pill {
@@ -1969,13 +2218,17 @@ impl IslandRenderer {
                     pill.h.to_bits(),
                     corner_r.to_bits(),
                 );
-                if key != self.cached_clip_key || self.cached_clip_geo.is_none() {
-                    self.cached_clip_geo = build_rounded_rect_geometry(dc, pill, corner_r).ok();
-                    self.cached_clip_key = key;
-                }
-                if let Some(ref geometry) = self.cached_clip_geo {
-                    let mut params = rounded_clip(pill, geometry, 1.0);
-                    params.contentBounds = fill;
+                let geometry = if side_mode {
+                    side_geometry.cloned()
+                } else {
+                    if key != self.cached_clip_key || self.cached_clip_geo.is_none() {
+                        self.cached_clip_geo = build_rounded_rect_geometry(dc, pill, corner_r).ok();
+                        self.cached_clip_key = key;
+                    }
+                    self.cached_clip_geo.clone().map(Into::into)
+                };
+                if let Some(geometry) = geometry {
+                    let params = geometry_clip(fill, geometry, 1.0);
                     dc.PushLayer(&params, None);
                     clip = Some(params);
                 }
@@ -2040,7 +2293,12 @@ impl IslandRenderer {
                 };
                 let opacity = cfg.acrylic_border_opacity_percent as f32 / 100.0;
                 self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, opacity));
-                dc.DrawRoundedRectangle(&outline, &self.solid_brush, width, None);
+                if let Some(geometry) = side_geometry {
+                    // The silhouette clip keeps only the inner half of this stroke.
+                    dc.DrawGeometry(geometry, &self.solid_brush, width * 2.0, None);
+                } else if !side_mode {
+                    dc.DrawRoundedRectangle(&outline, &self.solid_brush, width, None);
+                }
             }
 
             if let Some(mut params) = clip {
@@ -2682,8 +2940,6 @@ impl IslandRenderer {
                 pill.x + pill.w - LYRIC_GAP_RIGHT_PLAIN
             };
             if lane_right > lane_left + 1.0 {
-                let lane_center_x = (lane_left + lane_right) * 0.5;
-                let lane_center_y = pill.y + 14.0;
                 // Keep soft blur halo strictly between album art and visualizer
                 let clip_left = header.art.x + header.art.w + 1.5;
                 let clip_right = if cfg.show_visualizer {
@@ -2697,144 +2953,24 @@ impl IslandRenderer {
                     right: clip_right.max(clip_left + 1.0),
                     bottom: pill.y + pill.h - 1.0,
                 };
-                unsafe {
-                    dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                }
-
-                if lyrics.transitioning
-                    && matches!(
-                        lyrics.transition_mode,
-                        LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
-                    )
-                {
-                    if !lyrics.outgoing.is_empty() {
-                        let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
-                            && blurred_lyric_out.is_some_and(|(bmp, s, src_w)| {
-                                Self::composite_lyric_blurred(
-                                    self.lyric_blur_effect_out.as_ref(),
-                                    dc,
-                                    bmp,
-                                    *s,
-                                    *src_w,
-                                    lane_left - LYRIC_BLUR_PAD_X,
-                                    pill.y,
-                                )
-                            });
-                        let pass = if drew_blur {
-                            WaveBlurPass::CrispOnly
-                        } else {
-                            WaveBlurPass::All
-                        };
-                        self.draw_lyric_wave_slot(
-                            dc,
-                            lyrics.outgoing,
-                            &self.wave_out_cache,
-                            true,
-                            lyrics.elapsed_secs,
-                            tone,
-                            0.97 * compact_lyric_alpha,
-                            lane_center_x,
-                            lane_center_y,
-                            lyrics.countdown_remaining,
-                            pass,
-                        );
-                    }
-                    if !lyrics.current.is_empty() {
-                        let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
-                            && blurred_lyric_in.is_some_and(|(bmp, s, src_w)| {
-                                Self::composite_lyric_blurred(
-                                    self.lyric_blur_effect_in.as_ref(),
-                                    dc,
-                                    bmp,
-                                    *s,
-                                    *src_w,
-                                    lane_left - LYRIC_BLUR_PAD_X,
-                                    pill.y,
-                                )
-                            });
-                        let pass = if drew_blur {
-                            WaveBlurPass::CrispOnly
-                        } else {
-                            WaveBlurPass::All
-                        };
-                        self.draw_lyric_wave_slot(
-                            dc,
-                            lyrics.current,
-                            &self.wave_in_cache,
-                            false,
-                            lyrics.elapsed_secs,
-                            tone,
-                            0.97 * compact_lyric_alpha,
-                            lane_center_x,
-                            lane_center_y,
-                            lyrics.countdown_remaining,
-                            pass,
-                        );
-                    }
-                } else if lyrics.transitioning {
-                    if !lyrics.outgoing.is_empty() && kin_out.alpha > 0.008 {
-                        let drew_blur = blurred_lyric_out.is_some_and(|(bmp, s, src_w)| {
-                            Self::composite_lyric_blurred(
-                                self.lyric_blur_effect_out.as_ref(),
-                                dc,
-                                bmp,
-                                *s,
-                                *src_w,
-                                lane_left - LYRIC_BLUR_PAD_X,
-                                pill.y,
-                            )
-                        });
-                        if !drew_blur {
-                            self.draw_lyric_slot_direct(
-                                dc,
-                                lyrics.outgoing,
-                                tone,
-                                0.97 * compact_lyric_alpha * kin_out.alpha,
-                                lane_center_x,
-                                lane_center_y + kin_out.dy,
-                                lyrics.countdown_remaining,
-                            );
-                        }
-                    }
-                    if !lyrics.current.is_empty() && kin_in.alpha > 0.008 {
-                        let drew_blur = blurred_lyric_in.is_some_and(|(bmp, s, src_w)| {
-                            Self::composite_lyric_blurred(
-                                self.lyric_blur_effect_in.as_ref(),
-                                dc,
-                                bmp,
-                                *s,
-                                *src_w,
-                                lane_left - LYRIC_BLUR_PAD_X,
-                                pill.y,
-                            )
-                        });
-                        if !drew_blur {
-                            self.draw_lyric_slot_direct(
-                                dc,
-                                lyrics.current,
-                                tone,
-                                0.97 * compact_lyric_alpha * kin_in.alpha,
-                                lane_center_x,
-                                lane_center_y + kin_in.dy,
-                                lyrics.countdown_remaining,
-                            );
-                        }
-                    }
-                } else if !lyrics.current.is_empty() {
-                    self.draw_lyric_slot_direct(
-                        dc,
-                        lyrics.current,
-                        tone,
-                        0.97 * compact_lyric_alpha,
-                        lane_center_x,
-                        lane_center_y,
-                        lyrics.countdown_remaining,
-                    );
-                }
-
-                unsafe {
-                    dc.PopAxisAlignedClip();
-                }
+                let lane = Rect {
+                    x: lane_left,
+                    y: pill.y,
+                    w: lane_right - lane_left,
+                    h: 28.0,
+                };
+                self.draw_lyric_lane(
+                    dc,
+                    lyrics,
+                    kin_out,
+                    kin_in,
+                    blurred_lyric_out,
+                    blurred_lyric_in,
+                    lane,
+                    clip_rect,
+                    tone,
+                    compact_lyric_alpha,
+                );
             }
         }
 
@@ -2996,6 +3132,242 @@ impl IslandRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_side_media_header(
+        &mut self,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        media: &MediaSnapshot,
+        levels: [f32; SPECTRUM_BANDS],
+        header: &SideMediaHeader,
+        alpha: f32,
+        cover_transition: f32,
+        metadata: &str,
+        has_lyric: bool,
+    ) {
+        let dark = cfg.is_dark_effective();
+        self.draw_album_art(
+            dc,
+            header.art,
+            8.0,
+            lerp(
+                if media.is_playing { 1.0 } else { 0.65 },
+                1.0,
+                header.progress,
+            ) * (1.0 - 0.25 * cover_transition),
+            dark,
+        );
+        if cfg.show_visualizer {
+            self.draw_visualizer(
+                dc,
+                header.viz.x,
+                header.viz.y,
+                header.viz.w,
+                header.viz.h,
+                media.is_playing,
+                levels,
+                1.0,
+                dark,
+            );
+        }
+        let text = header.text;
+        if alpha <= 0.01 || text.w < 16.0 {
+            return;
+        }
+        let tone = if dark { 0.97 } else { 0.09 };
+        let two_rows = has_lyric || !metadata.is_empty();
+        unsafe {
+            self.solid_brush
+                .SetColor(&rgba(tone, tone, tone, 0.97 * alpha));
+        }
+        draw_text_no_snap(
+            dc,
+            &media.title,
+            &self.fmt_compact_title,
+            Rect {
+                h: if two_rows { 17.0 } else { 36.0 },
+                ..text
+            }
+            .d2d(),
+            &self.solid_brush,
+        );
+        if !has_lyric && !metadata.is_empty() {
+            unsafe {
+                self.solid_brush
+                    .SetColor(&rgba(tone, tone, tone, 0.68 * alpha));
+            }
+            draw_text_no_snap(
+                dc,
+                metadata,
+                &self.fmt_exp_artist,
+                Rect {
+                    y: text.y + 19.0,
+                    h: 17.0,
+                    ..text
+                }
+                .d2d(),
+                &self.solid_brush,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lyric_lane(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        lyrics: LyricRenderState<'_>,
+        kin_out: LyricLayerKinematics,
+        kin_in: LyricLayerKinematics,
+        blurred_lyric_out: Option<&(ID2D1Bitmap1, f32, f32)>,
+        blurred_lyric_in: Option<&(ID2D1Bitmap1, f32, f32)>,
+        lane: Rect,
+        clip_rect: D2D_RECT_F,
+        tone: f32,
+        alpha: f32,
+    ) {
+        let lane_left = lane.x;
+        let lane_center_x = lane.x + lane.w * 0.5;
+        let lane_center_y = lane.y + lane.h * 0.5;
+        unsafe {
+            dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        if lyrics.transitioning
+            && matches!(
+                lyrics.transition_mode,
+                LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
+            )
+        {
+            if !lyrics.outgoing.is_empty() {
+                let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
+                    && blurred_lyric_out.is_some_and(|(bmp, s, src_w)| {
+                        Self::composite_lyric_blurred(
+                            self.lyric_blur_effect_out.as_ref(),
+                            dc,
+                            bmp,
+                            *s,
+                            *src_w,
+                            lane_left - LYRIC_BLUR_PAD_X,
+                            lane.y,
+                        )
+                    });
+                let pass = if drew_blur {
+                    WaveBlurPass::CrispOnly
+                } else {
+                    WaveBlurPass::All
+                };
+                self.draw_lyric_wave_slot(
+                    dc,
+                    lyrics.outgoing,
+                    &self.wave_out_cache,
+                    true,
+                    lyrics.elapsed_secs,
+                    tone,
+                    0.97 * alpha,
+                    lane_center_x,
+                    lane_center_y,
+                    lyrics.countdown_remaining,
+                    pass,
+                );
+            }
+            if !lyrics.current.is_empty() {
+                let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
+                    && blurred_lyric_in.is_some_and(|(bmp, s, src_w)| {
+                        Self::composite_lyric_blurred(
+                            self.lyric_blur_effect_in.as_ref(),
+                            dc,
+                            bmp,
+                            *s,
+                            *src_w,
+                            lane_left - LYRIC_BLUR_PAD_X,
+                            lane.y,
+                        )
+                    });
+                let pass = if drew_blur {
+                    WaveBlurPass::CrispOnly
+                } else {
+                    WaveBlurPass::All
+                };
+                self.draw_lyric_wave_slot(
+                    dc,
+                    lyrics.current,
+                    &self.wave_in_cache,
+                    false,
+                    lyrics.elapsed_secs,
+                    tone,
+                    0.97 * alpha,
+                    lane_center_x,
+                    lane_center_y,
+                    lyrics.countdown_remaining,
+                    pass,
+                );
+            }
+        } else if lyrics.transitioning {
+            if !lyrics.outgoing.is_empty() && kin_out.alpha > 0.008 {
+                let drew_blur = blurred_lyric_out.is_some_and(|(bmp, s, src_w)| {
+                    Self::composite_lyric_blurred(
+                        self.lyric_blur_effect_out.as_ref(),
+                        dc,
+                        bmp,
+                        *s,
+                        *src_w,
+                        lane_left - LYRIC_BLUR_PAD_X,
+                        lane.y,
+                    )
+                });
+                if !drew_blur {
+                    self.draw_lyric_slot_direct(
+                        dc,
+                        lyrics.outgoing,
+                        tone,
+                        0.97 * alpha * kin_out.alpha,
+                        lane_center_x,
+                        lane_center_y + kin_out.dy,
+                        lyrics.countdown_remaining,
+                    );
+                }
+            }
+            if !lyrics.current.is_empty() && kin_in.alpha > 0.008 {
+                let drew_blur = blurred_lyric_in.is_some_and(|(bmp, s, src_w)| {
+                    Self::composite_lyric_blurred(
+                        self.lyric_blur_effect_in.as_ref(),
+                        dc,
+                        bmp,
+                        *s,
+                        *src_w,
+                        lane_left - LYRIC_BLUR_PAD_X,
+                        lane.y,
+                    )
+                });
+                if !drew_blur {
+                    self.draw_lyric_slot_direct(
+                        dc,
+                        lyrics.current,
+                        tone,
+                        0.97 * alpha * kin_in.alpha,
+                        lane_center_x,
+                        lane_center_y + kin_in.dy,
+                        lyrics.countdown_remaining,
+                    );
+                }
+            }
+        } else if !lyrics.current.is_empty() {
+            self.draw_lyric_slot_direct(
+                dc,
+                lyrics.current,
+                tone,
+                0.97 * alpha,
+                lane_center_x,
+                lane_center_y,
+                lyrics.countdown_remaining,
+            );
+        }
+
+        unsafe {
+            dc.PopAxisAlignedClip();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_session_pager_bars(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -3063,6 +3435,7 @@ impl IslandRenderer {
         idle_expanded_width: f32,
     ) {
         let is_dark = cfg.is_dark_effective();
+        let side_mode = self.layout.side_shape.is_some();
         let fg_primary = if is_dark {
             rgba(0.97, 0.97, 0.98, 0.97 * alpha)
         } else {
@@ -3107,7 +3480,7 @@ impl IslandRenderer {
                     };
                     draw_text(dc, &subline, &self.fmt_idle_sub, r2, &self.solid_brush);
                 }
-            } else {
+            } else if !side_mode {
                 let (time_str, date_str) = current_local_time_strings(cfg.use_24h_time);
                 unsafe {
                     self.solid_brush.SetColor(&fg_primary);
@@ -3233,7 +3606,17 @@ impl IslandRenderer {
         let can_seek = has_timeline && media.can_seek;
         let seek_preview = seek_preview.filter(|_| can_seek);
         let is_prog_hover = can_seek && (hover == HitTarget::ProgressBar || seek_preview.is_some());
-        let bar_h = if is_prog_hover { 5.5 } else { 3.8 };
+        let bar_h = if side_mode {
+            if is_prog_hover {
+                4.0
+            } else {
+                2.6
+            }
+        } else if is_prog_hover {
+            5.5
+        } else {
+            3.8
+        };
         let bar_y = pb.y + (pb.h - bar_h) * 0.5;
         let ratio = seek_preview.unwrap_or_else(|| media.progress_ratio());
         let fill_w = (pb.w * ratio).clamp(0.0, pb.w);
@@ -3295,7 +3678,6 @@ impl IslandRenderer {
             } else {
                 media.live_position_secs()
             };
-            let left_s = format_mmss(cur_secs);
             let duration_label;
             let (right_s, right_format) = if has_timeline {
                 duration_label = format_mmss(media.duration_secs);
@@ -3309,27 +3691,36 @@ impl IslandRenderer {
                 rgba(0.27, 0.29, 0.33, 0.99 * alpha)
             };
             self.solid_brush.SetColor(&time_color);
-            draw_text(
-                dc,
-                &left_s,
-                &self.fmt_time_left,
-                D2D_RECT_F {
-                    left: pb.x,
-                    top: pb.y + 6.0,
-                    right: pb.x + 56.0,
-                    bottom: pb.y + 20.0,
-                },
-                &self.solid_brush,
-            );
+            let split = pb.x + if side_mode { pb.w * 0.5 } else { 56.0 };
+            let text_top = pb.y + if side_mode { 4.0 } else { 6.0 };
+            let text_bottom = pb.y + if side_mode { 16.0 } else { 20.0 };
+            if !side_mode || has_timeline {
+                draw_text(
+                    dc,
+                    &format_mmss(cur_secs),
+                    &self.fmt_time_left,
+                    D2D_RECT_F {
+                        left: pb.x,
+                        top: text_top,
+                        right: split,
+                        bottom: text_bottom,
+                    },
+                    &self.solid_brush,
+                );
+            }
             draw_text(
                 dc,
                 right_s,
                 right_format,
                 D2D_RECT_F {
-                    left: pb.x + 56.0,
-                    top: pb.y + 6.0,
+                    left: if side_mode && !has_timeline {
+                        pb.x
+                    } else {
+                        split
+                    },
+                    top: text_top,
                     right: pb.x + pb.w,
-                    bottom: pb.y + 20.0,
+                    bottom: text_bottom,
                 },
                 &self.solid_brush,
             );
@@ -3340,7 +3731,7 @@ impl IslandRenderer {
             dc,
             shift(self.layout.btn_prev),
             IconKind::SkipPrev,
-            22.0,
+            if side_mode { 14.0 } else { 22.0 },
             hover == HitTarget::BtnPrev,
             pressed == HitTarget::BtnPrev,
             alpha,
@@ -3354,7 +3745,7 @@ impl IslandRenderer {
             } else {
                 IconKind::Play
             },
-            28.0,
+            if side_mode { 19.0 } else { 28.0 },
             hover == HitTarget::BtnPlayPause,
             pressed == HitTarget::BtnPlayPause,
             alpha,
@@ -3364,7 +3755,7 @@ impl IslandRenderer {
             dc,
             shift(self.layout.btn_next),
             IconKind::SkipNext,
-            22.0,
+            if side_mode { 14.0 } else { 22.0 },
             hover == HitTarget::BtnNext,
             pressed == HitTarget::BtnNext,
             alpha,
@@ -3686,9 +4077,17 @@ fn rounded_clip(
     geometry: &windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry,
     opacity: f32,
 ) -> D2D1_LAYER_PARAMETERS1 {
+    geometry_clip(rect.d2d(), geometry.clone().into(), opacity)
+}
+
+fn geometry_clip(
+    bounds: D2D_RECT_F,
+    geometry: ID2D1Geometry,
+    opacity: f32,
+) -> D2D1_LAYER_PARAMETERS1 {
     D2D1_LAYER_PARAMETERS1 {
-        contentBounds: rect.d2d(),
-        geometricMask: std::mem::ManuallyDrop::new(Some(geometry.clone().into())),
+        contentBounds: bounds,
+        geometricMask: std::mem::ManuallyDrop::new(Some(geometry)),
         maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         maskTransform: identity_matrix(),
         opacity,

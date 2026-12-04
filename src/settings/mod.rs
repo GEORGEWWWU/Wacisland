@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
+    SideIdleContent,
     LyricSource, LyricSourceMode, LyricTransition, ThemeMode, ToastSound, ACRYLIC_BLUR_MAX,
     ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP, ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN,
     MAX_SPRING_BOUNCE,
@@ -77,6 +78,7 @@ pub enum DropdownKind {
     ExpandTrigger,
     CollapseTrigger,
     IdleContent,
+    SideIdleContent,
     TimeFormat,
     ToastSound,
     ToastVolume,
@@ -98,10 +100,11 @@ impl DropdownKind {
             Self::ExpandTrigger => &["悬停展开", "点击展开"],
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
             Self::IdleContent => &["日期与时间", "纯空白胶囊", "小雨助手"],
+            Self::SideIdleContent => &["小雨助手", "空白"],
             Self::TimeFormat => &["24 小时制", "12 小时制"],
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
-            Self::IslandPosition => &["顶部", "底部"],
+            Self::IslandPosition => &["顶部", "底部", "屏幕左边", "屏幕右边"],
             Self::SmtcSession => &["暂无活跃会话"],
             Self::LyricSourceMode => &["自动选择", "手动选择"],
             Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB", "酷狗音乐", "酷我音乐"],
@@ -145,6 +148,7 @@ impl DropdownKind {
                 IdleContent::Blank => 1,
                 IdleContent::Xiaoyu => 2,
             },
+            Self::SideIdleContent => usize::from(cfg.side_idle_content == SideIdleContent::Blank),
             Self::TimeFormat => {
                 if cfg.use_24h_time { 0 } else { 1 }
             }
@@ -161,9 +165,10 @@ impl DropdownKind {
                 100 => 4,
                 _ => 2,
             },
-            Self::IslandPosition => {
-                if cfg.island_position == IslandPosition::Top { 0 } else { 1 }
-            }
+            Self::IslandPosition => IslandPosition::OPTIONS
+                .iter()
+                .position(|&position| position == cfg.island_position)
+                .unwrap_or(0),
             Self::SmtcSession => 0,
             Self::LyricSourceMode => {
                 if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
@@ -248,6 +253,17 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::SideIdleContent => {
+                let v = match idx {
+                    0 => SideIdleContent::Xiaoyu,
+                    1 => SideIdleContent::Blank,
+                    _ => return false,
+                };
+                if cfg.side_idle_content != v {
+                    cfg.side_idle_content = v;
+                    return true;
+                }
+            }
             Self::ToastSound => {
                 let v = match idx {
                     1 => ToastSound::Crisp,
@@ -271,7 +287,9 @@ impl DropdownKind {
                 }
             }
             Self::IslandPosition => {
-                let v = if idx == 0 { IslandPosition::Top } else { IslandPosition::Bottom };
+                let Some(&v) = IslandPosition::OPTIONS.get(idx) else {
+                    return false;
+                };
                 if cfg.island_position != v {
                     cfg.island_position = v;
                     return true;
@@ -395,7 +413,11 @@ impl ResetField {
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
             Self::ShowIdle => cfg.show_when_idle != def.show_when_idle,
             Self::IdleContent => {
-                cfg.idle_content != def.idle_content || cfg.use_24h_time != def.use_24h_time
+                if cfg.island_position.is_side() {
+                    cfg.side_idle_content != def.side_idle_content
+                } else {
+                    cfg.idle_content != def.idle_content || cfg.use_24h_time != def.use_24h_time
+                }
             }
             Self::LyricsEnabled => cfg.lyrics_enabled != def.lyrics_enabled,
             Self::LyricsOffset => (cfg.lyrics_offset_secs - def.lyrics_offset_secs).abs() > 0.01,
@@ -448,8 +470,12 @@ impl ResetField {
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
             Self::ShowIdle => cfg.show_when_idle = def.show_when_idle,
             Self::IdleContent => {
-                cfg.idle_content = def.idle_content;
-                cfg.use_24h_time = def.use_24h_time;
+                if cfg.island_position.is_side() {
+                    cfg.side_idle_content = def.side_idle_content;
+                } else {
+                    cfg.idle_content = def.idle_content;
+                    cfg.use_24h_time = def.use_24h_time;
+                }
             }
             Self::LyricsEnabled => cfg.lyrics_enabled = def.lyrics_enabled,
             Self::LyricsOffset => cfg.lyrics_offset_secs = def.lyrics_offset_secs,
@@ -2461,12 +2487,18 @@ impl SettingsWindow {
             self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
 
             let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-            let show_time_fmt = cfg.idle_content == IdleContent::Time;
+            let side = cfg.island_position.is_side();
+            let idle_kind = if side {
+                DropdownKind::SideIdleContent
+            } else {
+                DropdownKind::IdleContent
+            };
+            let show_time_fmt = !side && cfg.idle_content == IdleContent::Time;
             let right_reserve = if show_time_fmt { 286.0 } else { 174.0 };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r4, IconKind::Clock,
                 "待机显示内容",
-                "选择无媒体时显示日期时间、纯空白胶囊或小雨助手",
+                if side { "选择侧边待机时显示小雨助手或空白" } else { "选择无媒体时显示日期时间、纯空白胶囊或小雨助手" },
                 theme, &self.fmt_row_title, &self.fmt_row_sub, right_reserve,
             );
             let title_y = r4.y + (r4.h - 34.0).max(8.0) * 0.5;
@@ -2494,12 +2526,12 @@ impl SettingsWindow {
                     theme, &self.fmt_nav,
                 );
             }
-            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::IdleContent), dd_idle);
+            push_zone_clipped(&mut self.zones, ControlId::Dropdown(idle_kind), dd_idle);
             draw_dropdown(
                 &self.dc, &mut self.svg, dd_idle,
-                DropdownKind::IdleContent.options()[DropdownKind::IdleContent.selected_index(cfg)],
-                matches!(self.open_dropdown, Some((DropdownKind::IdleContent, _))),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleContent)),
+                idle_kind.options()[idle_kind.selected_index(cfg)],
+                matches!(self.open_dropdown, Some((kind, _)) if kind == idle_kind),
+                self.hovered == Some(ControlId::Dropdown(idle_kind)),
                 theme, &self.fmt_nav,
             );
             self.push_reset_btn_clipped(r4, ResetField::IdleContent, cfg, theme, view_top);
@@ -2621,15 +2653,21 @@ impl SettingsWindow {
         );
         self.push_reset_btn(r4, ResetField::CollapseDelay, cfg, theme);
 
-        // Card 2: Geometry & Spring Physics (5 rows: Position, Offset, ExpandedWidth, Stiffness, Bounce)
-        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: row_h * 5.0 };
+        let side = cfg.island_position.is_side();
+        let width_row = if side { 1.0 } else { 2.0 };
+        let card2 = Rect {
+            x: cx,
+            y: card1.y + card1.h + 10.0,
+            w: cw,
+            h: row_h * (width_row + 3.0),
+        };
         draw_card(&self.dc, card2, theme);
 
         let g0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g0, IconKind::Layers,
             "灵动岛位置",
-            "选择显示在屏幕顶部或任务栏上方",
+            "选择顶部、底部或贴附在屏幕两侧",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
         let dd_pos = Rect { x: g0.x + g0.w - 172.0, y: g0.y + 10.0, w: 132.0, h: 28.0 };
@@ -2643,31 +2681,86 @@ impl SettingsWindow {
         );
         self.push_reset_btn(g0, ResetField::IslandPosition, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
+        if !side {
+            self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
 
-        let is_bottom = cfg.island_position == IslandPosition::Bottom;
-        let offset_val = if is_bottom { cfg.bottom_offset } else { cfg.top_offset };
-        let g1 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, g1, IconKind::Sliders,
-            if is_bottom { "屏幕底部距离" } else { "屏幕顶部距离" },
-            if is_bottom { "控制灵动岛与任务栏上边缘的悬浮间距" } else { "控制灵动岛与屏幕最上边缘的悬浮间距" },
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
+            let is_bottom = cfg.island_position == IslandPosition::Bottom;
+            let offset_val = if is_bottom {
+                cfg.bottom_offset
+            } else {
+                cfg.top_offset
+            };
+            let g1 = Rect {
+                x: card2.x,
+                y: card2.y + row_h,
+                w: card2.w,
+                h: row_h,
+            };
+            draw_setting_row_header(
+                &self.dc,
+                &mut self.svg,
+                g1,
+                IconKind::Sliders,
+                if is_bottom {
+                    "屏幕底部距离"
+                } else {
+                    "屏幕顶部距离"
+                },
+                if is_bottom {
+                    "控制灵动岛与任务栏上边缘的悬浮间距"
+                } else {
+                    "控制灵动岛与屏幕最上边缘的悬浮间距"
+                },
+                theme,
+                &self.fmt_row_title,
+                &self.fmt_row_sub,
+                232.0,
+            );
+            let s2 = Rect {
+                x: g1.x + g1.w - 226.0,
+                y: g1.y + 12.0,
+                w: 128.0,
+                h: 24.0,
+            };
+            self.zones.push(HitZone {
+                id: ControlId::SliderTopOffset,
+                rect: s2,
+            });
+            draw_slider(
+                &self.dc,
+                s2,
+                offset_val / 48.0,
+                &format!("{:.0} px", offset_val),
+                self.hovered == Some(ControlId::SliderTopOffset),
+                self.dragging_slider == Some(ControlId::SliderTopOffset),
+                theme,
+                &self.fmt_badge,
+            );
+            self.push_reset_btn(
+                g1,
+                if is_bottom {
+                    ResetField::BottomOffset
+                } else {
+                    ResetField::TopOffset
+                },
+                cfg,
+                theme,
+            );
+        }
+
+        self.draw_divider(
+            card2.x + 12.0,
+            card2.y + row_h * width_row,
+            card2.w - 24.0,
+            theme,
         );
-        let s2 = Rect { x: g1.x + g1.w - 226.0, y: g1.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderTopOffset, rect: s2 });
-        draw_slider(
-            &self.dc, s2, offset_val / 48.0,
-            &format!("{:.0} px", offset_val),
-            self.hovered == Some(ControlId::SliderTopOffset),
-            self.dragging_slider == Some(ControlId::SliderTopOffset),
-            theme, &self.fmt_badge,
-        );
-        self.push_reset_btn(g1, if is_bottom { ResetField::BottomOffset } else { ResetField::TopOffset }, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
-
-        let g3 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
+        let g3 = Rect {
+            x: card2.x,
+            y: card2.y + row_h * width_row,
+            w: card2.w,
+            h: row_h,
+        };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g3, IconKind::Layers,
             "展开面板宽度",
@@ -2685,9 +2778,19 @@ impl SettingsWindow {
         );
         self.push_reset_btn(g3, ResetField::ExpandedWidth, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h * 3.0, card2.w - 24.0, theme);
+        self.draw_divider(
+            card2.x + 12.0,
+            card2.y + row_h * (width_row + 1.0),
+            card2.w - 24.0,
+            theme,
+        );
 
-        let g4 = Rect { x: card2.x, y: card2.y + row_h * 3.0, w: card2.w, h: row_h };
+        let g4 = Rect {
+            x: card2.x,
+            y: card2.y + row_h * (width_row + 1.0),
+            w: card2.w,
+            h: row_h,
+        };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g4, IconKind::Sparkles,
             "弹簧动画劲度",
@@ -2705,9 +2808,19 @@ impl SettingsWindow {
         );
         self.push_reset_btn(g4, ResetField::SpringStiffness, cfg, theme);
 
-        self.draw_divider(card2.x + 12.0, card2.y + row_h * 4.0, card2.w - 24.0, theme);
+        self.draw_divider(
+            card2.x + 12.0,
+            card2.y + row_h * (width_row + 2.0),
+            card2.w - 24.0,
+            theme,
+        );
 
-        let g5 = Rect { x: card2.x, y: card2.y + row_h * 4.0, w: card2.w, h: row_h };
+        let g5 = Rect {
+            x: card2.x,
+            y: card2.y + row_h * (width_row + 2.0),
+            w: card2.w,
+            h: row_h,
+        };
         draw_setting_row_header(
             &self.dc, &mut self.svg, g5, IconKind::Sparkles,
             "变形回弹幅度",
@@ -3181,6 +3294,30 @@ mod tests {
         assert!(ResetField::GlassOpacity.reset(&mut cfg));
         assert_eq!(cfg.blur_strength, defaults.blur_strength);
         assert_eq!(cfg.glass_opacity, defaults.glass_opacity);
+    }
+
+    #[test]
+    fn side_position_and_idle_choice_round_trip_independently() {
+        let mut cfg: AppConfig =
+            serde_json::from_str(r#"{"island_position":"Bottom","idle_content":"Time"}"#).unwrap();
+        let position = DropdownKind::IslandPosition;
+        let idle = DropdownKind::SideIdleContent;
+        assert_eq!(position.selected_index(&cfg), 1);
+        assert_eq!(cfg.side_idle_content, SideIdleContent::Xiaoyu);
+        for (index, side) in [(2, IslandPosition::Left), (3, IslandPosition::Right)] {
+            assert!(position.apply_index(index, &mut cfg));
+            assert_eq!(cfg.island_position, side);
+            assert_eq!(position.selected_index(&cfg), index);
+        }
+        assert_eq!(idle.options(), &["小雨助手", "空白"]);
+        assert!(idle.apply_index(1, &mut cfg));
+        let saved: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.island_position, IslandPosition::Right);
+        assert_eq!(saved.side_idle_content, SideIdleContent::Blank);
+        assert_eq!(saved.idle_content, IdleContent::Time);
+        assert!(ResetField::IdleContent.reset(&mut cfg));
+        assert_eq!(cfg.side_idle_content, SideIdleContent::Xiaoyu);
+        assert_eq!(cfg.idle_content, IdleContent::Time);
     }
 
     #[test]

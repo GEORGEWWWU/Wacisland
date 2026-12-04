@@ -3,6 +3,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{ExtCreateRegion, HRGN, RDH_RECTANGLES, RGNDATAHEADER};
 
 use super::renderer::Rect;
+use super::side::{arc_inset, side_reach, Side};
 
 /// A binary window region can only keep or discard whole pixels. Keep every pixel
 /// touched by the rounded visual so the compositor can supply its fractional alpha.
@@ -13,6 +14,8 @@ pub(super) struct PillRegion {
     right: i32,
     bottom: i32,
     radius: i32,
+    side_fillet: i32,
+    side: Option<Side>,
 }
 
 const SUBPIXELS: f32 = 8.0;
@@ -30,10 +33,23 @@ impl PillRegion {
             right: ((pill.x + pill.w + edge_padding) * SUBPIXELS).ceil() as i32,
             bottom: ((pill.y + pill.h + edge_padding) * SUBPIXELS).ceil() as i32,
             radius: ((radius + edge_padding) * SUBPIXELS).floor() as i32,
+            side_fillet: 0,
+            side: None,
         }
     }
 
-    pub(super) fn create(self) -> HRGN {
+    pub(super) fn with_side(mut self, side: Side, fillet: f32, seam_px: f32) -> Self {
+        self.side = Some(side);
+        self.side_fillet = (fillet * SUBPIXELS).ceil() as i32;
+        let seam = (seam_px.round() * SUBPIXELS) as i32;
+        match side {
+            Side::Left => self.left = seam,
+            Side::Right => self.right = seam,
+        }
+        self
+    }
+
+    pub(super) fn create(self, data: &mut Vec<RECT>) -> HRGN {
         let left = self.left as f32 / SUBPIXELS;
         let top = self.top as f32 / SUBPIXELS;
         let right = self.right as f32 / SUBPIXELS;
@@ -41,20 +57,30 @@ impl PillRegion {
         let radius = (self.radius as f32 / SUBPIXELS)
             .min((right - left) * 0.5)
             .min((bottom - top) * 0.5);
-        let radius_squared = radius * radius;
-        let first_row = (top.floor() as i32).max(0);
-        let last_row = bottom.ceil() as i32;
-        let mut data = vec![RECT::default(); HEADER_SLOTS];
+        let fillet = self.side_fillet as f32 / SUBPIXELS;
+        let first_row = ((top - fillet).floor() as i32).max(0);
+        let last_row = (bottom + fillet).ceil() as i32;
+        data.clear();
+        data.resize(HEADER_SLOTS, RECT::default());
 
         for y in first_row..last_row {
             // Use the point in this pixel row closest to the straight part of the
             // pill. The resulting span covers the entire area the curve can touch.
-            let distance = (top + radius - (y + 1) as f32)
-                .max(y as f32 - (bottom - radius))
-                .max(0.0);
-            let inset = radius - (radius_squared - distance * distance).max(0.0).sqrt();
-            let x0 = ((left + inset).floor() as i32).max(0);
-            let x1 = (right - inset).ceil() as i32;
+            let y0 = y as f32 - top;
+            let y1 = y0 + 1.0;
+            let (x0, x1) = if let Some(side) = self.side {
+                let reach = side_reach(right - left, bottom - top, radius, fillet, y0, y1);
+                match side {
+                    Side::Left => (left, left + reach),
+                    Side::Right => (right - reach, right),
+                }
+            } else {
+                let distance = (radius - y1).max(y0 - (bottom - top - radius)).max(0.0);
+                let inset = arc_inset(radius, distance);
+                (left + inset, right - inset)
+            };
+            let x0 = (x0.floor() as i32).max(0);
+            let x1 = x1.ceil() as i32;
             if x1 <= x0 {
                 continue;
             }
@@ -104,6 +130,53 @@ mod tests {
     use windows::Win32::Graphics::Gdi::{DeleteObject, PtInRegion};
 
     #[test]
+    fn side_regions_cover_antialiased_fillet_pixels_at_fractional_dpi() {
+        let mut buffer = Vec::new();
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.5] {
+            for side in [Side::Left, Side::Right] {
+                let edge = (508.0_f32 * scale).round() as i32;
+                let w = 52.0 * scale;
+                let pill = Rect {
+                    x: if side == Side::Left {
+                        0.0
+                    } else {
+                        edge as f32 - w
+                    },
+                    y: 38.37 * scale,
+                    w,
+                    h: 104.0 * scale,
+                };
+                let seam = if side == Side::Left { 0 } else { edge };
+                let region = PillRegion::new(pill, 13.0 * scale, 0.5)
+                    .with_side(side, 8.0 * scale, seam as f32)
+                    .create(&mut buffer);
+                assert!(!region.is_invalid());
+                let seam_x = if side == Side::Left { 0 } else { edge - 1 };
+                let away_x = if side == Side::Left { 10 } else { edge - 11 };
+                unsafe {
+                    for y in [pill.y - 3.0 * scale, pill.y + pill.h + 3.0 * scale] {
+                        assert!(PtInRegion(region, seam_x, y.floor() as i32).as_bool());
+                        assert!(!PtInRegion(region, away_x, y.floor() as i32).as_bool());
+                    }
+                    assert!(!PtInRegion(
+                        region,
+                        seam_x,
+                        (pill.y - 9.0 * scale - 1.0).floor() as i32
+                    )
+                    .as_bool());
+                    assert!(!PtInRegion(
+                        region,
+                        if seam == 0 { -1 } else { seam },
+                        pill.y as i32 + 8
+                    )
+                    .as_bool());
+                    let _ = DeleteObject(region);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn region_keeps_partial_corner_pixels_without_capturing_the_canvas() {
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 4.0] {
             for offset in [0.03, 0.49, 0.91] {
@@ -120,7 +193,7 @@ mod tests {
                     };
                     let radius = r * scale;
                     for padding in [0.0, 0.5] {
-                        let region = PillRegion::new(pill, radius, padding).create();
+                        let region = PillRegion::new(pill, radius, padding).create(&mut Vec::new());
                         assert!(!region.is_invalid());
                         unsafe {
                             assert!(!PtInRegion(region, 10, pill.y as i32).as_bool());
