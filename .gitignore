@@ -1,4 +1,5 @@
 /target
 /dist
+/.workbuddy/
 *.pdb
 wacisland.json

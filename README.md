@@ -155,6 +155,37 @@ cargo build --release --locked
 
 生成文件位于 `target\release\Wacisland.exe`。
 
+### 📦 打包发布
+
+仓库内置 `scripts/package.ps1`，一条命令完成构建、校验与产物整理。前置条件与上面的源码构建相同：Rust MSVC 工具链、Visual Studio Build Tools（C++ 工作负载）和 Windows SDK。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+```
+
+脚本按「预检 → 构建 → PE 与体积校验 → 备份旧产物 → 暂存后原子替换 → 生成校验和与构建清单」执行。编译参数沿用 `Cargo.toml` 与 `.cargo/config.toml`，产物与 `cargo build --release --locked` 一致，不改变运行时行为。
+
+| 产物 | 说明 |
+| --- | --- |
+| `dist\Wacisland.exe` | 便携版，双击运行；`wacisland.json` 与 `logs\` 生成在同目录 |
+| `dist\release\Wacisland-Windows-amd64.exe` | 发布用命名 |
+| `dist\release\SHA256SUMS.txt` · `BUILD_INFO.txt` | 校验和与构建清单（版本、提交、工具链、profile） |
+| `dist\.backup\` | 旧产物回滚副本，默认保留 3 份 |
+
+| 参数 | 作用 |
+| --- | --- |
+| `-Clean` | 先清理本 crate 产物，保留依赖缓存 |
+| `-Zip` | 额外生成 `Wacisland-v<版本>-Windows-amd64.zip` |
+| `-SmokeTest` | 启动 5 秒，校验 GPU 初始化日志并采样私有工作集 |
+| `-SkipBuild` | 跳过编译，只校验与整理已有产物 |
+| `-KeepBackups <n>` | 回滚副本保留数量，默认 3；0 表示全部删除 |
+
+缺少 MSVC 链接器或 Windows SDK 时，脚本在预检阶段直接退出并给出安装命令，不会拖到编译末尾才报错。需要安装时执行：
+
+```powershell
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
 <details>
 <summary>📂 查看源码导航</summary>
 
