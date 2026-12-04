@@ -58,8 +58,9 @@ use crate::settings::{SettingsAction, SettingsWindow, SETTINGS_TELEMETRY_TIMER_I
 use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
 use crate::tray::{
-    TrayIcon, TrayMenuWindow, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_SOLID, MENU_OPEN_LOG,
-    MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PERF, WM_APP_TRAY,
+    TrayIcon, TrayMenuWindow, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_LIQUID_GLASS, MENU_MAT_SOLID,
+    MENU_OPEN_LOG, MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PERF,
+    WM_APP_TRAY,
 };
 
 struct AppState {
@@ -635,6 +636,7 @@ unsafe extern "system" fn island_wndproc(
                 if wparam.0 == TIMER_CURSOR_POLL_ID {
                     app.island.refresh_fullscreen(&app.cfg);
                     app.island.poll_cursor(&app.cfg);
+                    app.island.poll_liquid_glass(&app.gpu, &app.cfg);
                     let snap = app.smtc.snapshot();
                     app.maybe_trim_memory(snap.has_session && snap.is_playing);
                     if app.island.should_render_on_cursor_timer(&app.cfg) {
@@ -801,6 +803,11 @@ unsafe extern "system" fn island_wndproc(
                     MENU_MAT_ACRYLIC => {
                         app.cfg.material = GlassMaterial::Acrylic;
                         logger::info("CONFIG", "Material switched to Acrylic via menu");
+                        cfg_dirty = true;
+                    }
+                    MENU_MAT_LIQUID_GLASS => {
+                        app.cfg.material = GlassMaterial::LiquidGlass;
+                        logger::info("CONFIG", "Material switched to LiquidGlass via menu");
                         cfg_dirty = true;
                     }
                     MENU_TOGGLE_PERF => {

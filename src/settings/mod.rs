@@ -1108,7 +1108,8 @@ impl SettingsWindow {
             }
             ControlId::ToggleHideFromCapture | ControlId::ResetParam(ResetField::HideFromCapture) => {
                 let enabled = hit == ControlId::ToggleHideFromCapture && !cfg.hide_from_capture;
-                if let Err(err) = crate::desktop::exclude_from_capture(island, enabled) {
+                let effective = enabled || cfg.material == GlassMaterial::LiquidGlass;
+                if let Err(err) = crate::desktop::exclude_from_capture(island, effective) {
                     logger::warn("SETTINGS", &format!("Could not update capture exclusion: {err}"));
                     self.general_error = Some(if crate::desktop::supports_capture_exclusion() {
                         "无法更新截图隐藏，Windows 未能更改此窗口的捕获设置。"
@@ -1282,7 +1283,7 @@ impl SettingsWindow {
                         return SettingsAction::None;
                     }
                 }
-                if cfg.hide_from_capture {
+                if cfg.hide_from_capture || cfg.material == GlassMaterial::LiquidGlass {
                     if let Err(err) = crate::desktop::exclude_from_capture(island, false) {
                         logger::warn("SETTINGS", &format!("Could not reset capture exclusion: {err}"));
                         self.general_error = Some("无法恢复截图隐藏，Windows 未能更改此窗口的捕获设置。");
@@ -1901,10 +1902,14 @@ impl SettingsWindow {
             theme.text_muted,
         );
 
-        // 2 Compact Material Preview Cards
+        // 3 Compact Material Preview Cards: Solid | Acrylic | LiquidGlass
         let gap = 10.0;
-        let card_w = (cw - gap) / 2.0;
-        let mats = [GlassMaterial::Solid, GlassMaterial::Acrylic];
+        let card_w = (cw - gap * 2.0) / 3.0;
+        let mats = [
+            GlassMaterial::Solid,
+            GlassMaterial::Acrylic,
+            GlassMaterial::LiquidGlass,
+        ];
         for (i, mat) in mats.iter().enumerate() {
             let r = Rect {
                 x: cx + (i as f32) * (card_w + gap),
@@ -1931,12 +1936,17 @@ impl SettingsWindow {
 
         // Material controls, theme and island scaling.
         let is_acrylic = cfg.material == GlassMaterial::Acrylic;
+        let is_solid = cfg.material == GlassMaterial::Solid;
         let border_opacity_kind = DropdownKind::AcrylicBorderOpacity;
         if !is_acrylic && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
             self.open_dropdown = None;
         }
         let row_h = 44.0;
-        let material_rows = if is_acrylic { 3.0 } else { 1.0 };
+        let material_rows = match cfg.material {
+            GlassMaterial::Acrylic => 3.0,
+            GlassMaterial::Solid => 1.0,
+            GlassMaterial::LiquidGlass => 0.0,
+        };
         let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
         let row_count = material_rows + 4.0 + scale_rows;
         let card = Rect {
@@ -2050,7 +2060,7 @@ impl SettingsWindow {
             );
             self.push_reset_btn(border_row, ResetField::AcrylicBorder, cfg, theme);
             idx += 1.0;
-        } else {
+        } else if is_solid {
             let rs = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, rs, IconKind::Eye,
@@ -3339,5 +3349,25 @@ mod tests {
 
         cfg.material = GlassMaterial::Solid;
         assert!(!kind.apply_index(0, &mut cfg));
+
+        cfg.material = GlassMaterial::LiquidGlass;
+        assert!(!kind.apply_index(0, &mut cfg));
+    }
+
+    #[test]
+    fn appearance_material_strip_places_liquid_glass_to_the_right_of_acrylic() {
+        let cw = 552.0f32;
+        let gap = 10.0f32;
+        let card_w = (cw - gap * 2.0) / 3.0;
+        let mats = [
+            GlassMaterial::Solid,
+            GlassMaterial::Acrylic,
+            GlassMaterial::LiquidGlass,
+        ];
+        assert_eq!(mats[0].label_zh(), "实体纯色");
+        assert_eq!(mats[1].label_zh(), "亚克力磨砂");
+        assert_eq!(mats[2].label_zh(), "液态玻璃");
+        assert!((card_w * 3.0 + gap * 2.0 - cw).abs() < 1e-4);
+        assert!(card_w - 20.0 > 150.0, "3-column card text lane must fit concise subtitles");
     }
 }

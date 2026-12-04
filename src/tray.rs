@@ -43,6 +43,7 @@ pub const MENU_OPEN_SETTINGS: usize = 1001;
 pub const MENU_TOGGLE_EXPAND: usize = 1002;
 pub const MENU_MAT_SOLID: usize = 1010;
 pub const MENU_MAT_ACRYLIC: usize = 1011;
+pub const MENU_MAT_LIQUID_GLASS: usize = 1012;
 pub const MENU_TOGGLE_PERF: usize = 1015;
 pub const MENU_TOGGLE_HIDE: usize = 1020;
 pub const MENU_OPEN_LOG: usize = 1025;
@@ -180,6 +181,13 @@ impl TrayMenuWindow {
                 icon: IconKind::Layers,
                 label: "材质：亚克力磨砂",
                 checked: cfg.material == GlassMaterial::Acrylic,
+                danger: false,
+            },
+            MenuEntry::Item {
+                cmd_id: MENU_MAT_LIQUID_GLASS,
+                icon: IconKind::Sparkles,
+                label: "材质：液态玻璃",
+                checked: cfg.material == GlassMaterial::LiquidGlass,
                 danger: false,
             },
             MenuEntry::Separator,

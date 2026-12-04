@@ -17,8 +17,8 @@ pub const ACRYLIC_BORDER_OPACITY_STEP: u32 = 10;
 pub enum GlassMaterial {
     #[serde(alias = "Obsidian")]
     Solid,
-    #[serde(alias = "LiquidGlass")]
     Acrylic,
+    LiquidGlass,
 }
 
 impl GlassMaterial {
@@ -26,13 +26,15 @@ impl GlassMaterial {
         match self {
             Self::Solid => "实体纯色",
             Self::Acrylic => "亚克力磨砂",
+            Self::LiquidGlass => "液态玻璃",
         }
     }
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Solid => "纯净无边框纯黑填充，零背景合成开销",
-            Self::Acrylic => "Win10 / Win11 实时桌面高斯模糊磨砂融合",
+            Self::Solid => "纯色填充，零合成开销",
+            Self::Acrylic => "Win10/11 实时磨砂模糊",
+            Self::LiquidGlass => "真实边缘折射与高光",
         }
     }
 }
@@ -426,5 +428,16 @@ mod tests {
         saved.acrylic_border_opacity_percent = u32::MAX;
         saved.sanitize();
         assert_eq!(saved.acrylic_border_opacity_percent, 100);
+    }
+
+    #[test]
+    fn liquid_glass_material_roundtrips_json_and_labels() {
+        let mut cfg = AppConfig::default();
+        cfg.material = GlassMaterial::LiquidGlass;
+        assert_eq!(cfg.material.label_zh(), "液态玻璃");
+        let json = serde_json::to_string(&cfg).expect("serialize liquid glass");
+        assert!(json.contains("\"LiquidGlass\""));
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize liquid glass");
+        assert_eq!(parsed.material, GlassMaterial::LiquidGlass);
     }
 }

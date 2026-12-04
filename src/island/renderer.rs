@@ -1726,6 +1726,7 @@ impl IslandRenderer {
         idle_expanded_width: f32,
         side_shape: Option<SideShape>,
         side_geometry: Option<&ID2D1Geometry>,
+        liquid_glass_prepass: bool,
     ) {
         self.sync_toast_bitmaps(dc, toast);
         self.cover_glow_transition = cover_transition;
@@ -2310,7 +2311,9 @@ impl IslandRenderer {
             dc.BeginDraw();
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+            if !liquid_glass_prepass {
+                dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+            }
 
             // Let the compositor apply one antialiased silhouette to the completed
             // backdrop and swap chain. The Direct2D fallback uses the same shape.
@@ -2354,6 +2357,7 @@ impl IslandRenderer {
                 corner_r,
                 fill,
                 clip.is_some() || compositor_clips_pill,
+                liquid_glass_prepass,
                 media.has_session,
                 side_header.as_ref().map(|header| D2D_POINT_2F {
                     x: header.art.x + header.art.w * 0.5,
@@ -2470,6 +2474,7 @@ impl IslandRenderer {
     }
 
     /// Paints the themed pill surface and optional album-cover glow.
+    #[allow(clippy::too_many_arguments)]
     fn draw_pill_shell(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -2478,6 +2483,7 @@ impl IslandRenderer {
         radius: f32,
         fill: D2D_RECT_F,
         clipped: bool,
+        liquid_glass_prepass: bool,
         has_media: bool,
         side_cover_center: Option<D2D_POINT_2F>,
     ) {
@@ -2519,6 +2525,16 @@ impl IslandRenderer {
                     }
                     fill_shell(&self.solid_brush);
                 }
+                GlassMaterial::LiquidGlass => {
+                    if !liquid_glass_prepass {
+                        if is_dark {
+                            self.solid_brush.SetColor(&rgba(0.18, 0.20, 0.24, 0.56));
+                        } else {
+                            self.solid_brush.SetColor(&rgba(0.94, 0.96, 0.99, 0.56));
+                        }
+                        fill_shell(&self.solid_brush);
+                    }
+                }
             }
 
             // Optional subtle album cover ambient glow inside the pill
@@ -2528,6 +2544,7 @@ impl IslandRenderer {
                     match cfg.material {
                         GlassMaterial::Acrylic => 0.16,
                         GlassMaterial::Solid => 0.13,
+                        GlassMaterial::LiquidGlass => 0.11,
                     }
                 } else {
                     0.12

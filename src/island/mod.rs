@@ -36,6 +36,7 @@ use crate::config::{
     LyricTransition,
 };
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
+use crate::gfx::liquid_glass::{BackdropUpdate, LiquidGlassEngine};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
     current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
@@ -291,6 +292,8 @@ pub struct IslandWindow {
     target_bitmap: ID2D1Bitmap1,
     composition: IslandCompositionSurface,
     renderer: IslandRenderer,
+    liquid_glass: LiquidGlassEngine,
+    capture_excluded: bool,
 
     // Spring physics state
     width_spring: Spring,
@@ -454,9 +457,15 @@ impl IslandWindow {
             )
             .then_some(region);
 
-            if cfg.hide_from_capture {
-                if let Err(err) = crate::desktop::exclude_from_capture(hwnd, true) {
-                    logger::warn("CAPTURE", &format!("Could not apply capture exclusion: {err}"));
+            let want_capture_exclude =
+                cfg.hide_from_capture || cfg.material == GlassMaterial::LiquidGlass;
+            let mut capture_excluded = false;
+            if want_capture_exclude {
+                match crate::desktop::exclude_from_capture(hwnd, true) {
+                    Ok(()) => capture_excluded = true,
+                    Err(err) => {
+                        logger::warn("CAPTURE", &format!("Could not apply capture exclusion: {err}"));
+                    }
                 }
             }
 
@@ -505,6 +514,8 @@ impl IslandWindow {
                 target_bitmap,
                 composition,
                 renderer,
+                liquid_glass: LiquidGlassEngine::new(),
+                capture_excluded,
                 width_spring: Spring::new(init_w, k, bounce),
                 width_approaching_from_above: false,
                 height_spring: Spring::new(init_h, k, bounce),
@@ -657,6 +668,47 @@ impl IslandWindow {
     pub fn release_hidden_surfaces_if_hidden(&mut self) {
         if !self.is_visible {
             self.renderer.release_hidden_surfaces();
+            self.liquid_glass.release_resources();
+        }
+    }
+
+    fn sync_capture_exclusion(&mut self, cfg: &AppConfig) {
+        let want = cfg.hide_from_capture || cfg.material == GlassMaterial::LiquidGlass;
+        if want != self.capture_excluded {
+            match crate::desktop::exclude_from_capture(self.hwnd, want) {
+                Ok(()) => {
+                    self.capture_excluded = want;
+                    if want && cfg.material == GlassMaterial::LiquidGlass {
+                        self.liquid_glass.invalidate_backdrop();
+                        self.dirty = true;
+                    }
+                }
+                Err(err) => {
+                    logger::warn("CAPTURE", &format!("Could not sync capture exclusion: {err}"));
+                }
+            }
+        }
+    }
+
+    /// Non-blocking desktop backdrop poll for Liquid Glass: only marks the island dirty when
+    /// pixels behind the active pill actually changed.
+    pub fn poll_liquid_glass(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
+        self.sync_capture_exclusion(cfg);
+        if cfg.material != GlassMaterial::LiquidGlass || !self.is_visible {
+            if self.liquid_glass.is_active() {
+                self.liquid_glass.release_resources();
+                gpu.trim_gpu_memory();
+            }
+            return;
+        }
+        if self.liquid_glass.poll_desktop_backdrop(
+            gpu,
+            self.hwnd,
+            self.dpi,
+            self.renderer.layout.pill,
+        ) == BackdropUpdate::Updated
+        {
+            self.dirty = true;
         }
     }
 
@@ -681,6 +733,7 @@ impl IslandWindow {
                 self.collapse_cursor_anchor = None;
                 self.last_cursor_screen = None;
                 self.renderer.release_hidden_surfaces();
+                self.liquid_glass.release_resources();
             }
             unsafe {
                 let _ = ShowWindow(
@@ -863,6 +916,7 @@ impl IslandWindow {
                 return;
             };
             self.renderer.release_transient_blur_surfaces();
+            self.liquid_glass.release_swap_chain_target();
             self.dc.SetTarget(None);
             self.target_bitmap = dummy;
             let resized = self
@@ -1786,6 +1840,33 @@ impl IslandWindow {
             corner_r * scale,
         );
         self.sync_window_rgn(pill, corner_r, cfg.material, side);
+        self.sync_capture_exclusion(cfg);
+        let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
+            let _ = self
+                .liquid_glass
+                .poll_desktop_backdrop(gpu, self.hwnd, self.dpi, pill);
+            let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+            unsafe { self.dc.SetTarget(None) };
+            let drew = self.liquid_glass.render_to_swap_chain(
+                gpu,
+                &self.swap_chain,
+                self.hwnd,
+                target_px.width,
+                target_px.height,
+                self.dpi,
+                pill,
+                corner_r,
+                cfg.is_dark_effective(),
+            );
+            unsafe { self.dc.SetTarget(&self.target_bitmap) };
+            drew
+        } else {
+            if self.liquid_glass.is_active() {
+                self.liquid_glass.release_resources();
+                gpu.trim_gpu_memory();
+            }
+            false
+        };
 
         let lyric_render = LyricRenderState {
             current: self.lyric_current.as_content(),
@@ -1842,6 +1923,7 @@ impl IslandWindow {
             expanded_width,
             side_shape,
             self.side_outline.as_ref().map(|(_, geometry)| geometry),
+            liquid_glass_prepass,
         );
 
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:
