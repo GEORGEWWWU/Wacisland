@@ -115,6 +115,7 @@ pub struct AppConfig {
     pub performance_mode: bool,
     pub blur_strength: f32,
     pub glass_opacity: f32,
+    pub acrylic_border: bool,
     pub solid_opacity: f32,
     pub accent_from_cover: bool,
     pub transition_blur: bool,
@@ -161,6 +162,7 @@ impl Default for AppConfig {
             performance_mode: false,
             blur_strength: 22.0,
             glass_opacity: 0.72,
+            acrylic_border: true,
             solid_opacity: 1.0,
             accent_from_cover: true,
             transition_blur: true,
@@ -366,5 +368,19 @@ mod tests {
         let parsed_time: AppConfig =
             serde_json::from_str(&json_time).expect("deserialize time config");
         assert_eq!(parsed_time.idle_content, IdleContent::Time);
+    }
+
+    #[test]
+    fn acrylic_border_defaults_on_and_preserves_saved_off() {
+        assert!(AppConfig::default().acrylic_border);
+
+        let mut cfg: AppConfig = serde_json::from_str(r#"{"material":"Acrylic"}"#).unwrap();
+        assert!(cfg.acrylic_border);
+
+        cfg.acrylic_border = false;
+        cfg.material = GlassMaterial::Solid;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let saved: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!saved.acrylic_border);
     }
 }

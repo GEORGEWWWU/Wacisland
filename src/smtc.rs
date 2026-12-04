@@ -83,16 +83,6 @@ impl MediaSnapshot {
         if artist.is_empty() { self.album.trim() } else { artist }
     }
 
-    pub fn artist_or_source(&self) -> &str {
-        if !self.artist.trim().is_empty() {
-            &self.artist
-        } else if !self.album.trim().is_empty() {
-            &self.album
-        } else {
-            &self.source_app
-        }
-    }
-
     pub fn has_timeline(&self) -> bool {
         self.has_session && self.duration_secs > 0.0
     }

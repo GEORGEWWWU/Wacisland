@@ -1,6 +1,5 @@
 pub mod components;
 
-use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
@@ -50,10 +49,10 @@ use crate::physics::clamp01;
 use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
     draw_dropdown_popup, draw_feature_tag, draw_material_card, draw_reset_icon_btn,
-    draw_rounded_bitmap, draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s,
-    draw_toggle, fill_rr, stroke_rr, Theme,
+    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle, fill_rr,
+    stroke_rr, Theme,
 };
-use crate::smtc::{MediaCommand, MediaSnapshot};
+use crate::smtc::MediaSnapshot;
 
 pub const SETTINGS_W_DIP: f32 = 760.0;
 pub const SETTINGS_H_DIP: f32 = 564.0;
@@ -317,6 +316,7 @@ pub enum ResetField {
     PerformanceMode,
     BlurStrength,
     GlassOpacity,
+    AcrylicBorder,
     SolidOpacity,
     TransitionBlur,
     CoverAccent,
@@ -360,6 +360,7 @@ impl ResetField {
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
             Self::BlurStrength => (cfg.blur_strength - def.blur_strength).abs() > 0.1,
             Self::GlassOpacity => (cfg.glass_opacity - def.glass_opacity).abs() > 0.005,
+            Self::AcrylicBorder => cfg.acrylic_border != def.acrylic_border,
             Self::SolidOpacity => (cfg.solid_opacity - def.solid_opacity).abs() > 0.005,
             Self::TransitionBlur => cfg.transition_blur != def.transition_blur,
             Self::CoverAccent => cfg.accent_from_cover != def.accent_from_cover,
@@ -409,6 +410,7 @@ impl ResetField {
             Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
             Self::BlurStrength => cfg.blur_strength = def.blur_strength,
             Self::GlassOpacity => cfg.glass_opacity = def.glass_opacity,
+            Self::AcrylicBorder => cfg.acrylic_border = def.acrylic_border,
             Self::SolidOpacity => cfg.solid_opacity = def.solid_opacity,
             Self::TransitionBlur => cfg.transition_blur = def.transition_blur,
             Self::CoverAccent => cfg.accent_from_cover = def.accent_from_cover,
@@ -466,6 +468,7 @@ pub enum ControlId {
     SliderBlur,
     SliderOpacity,
     SliderSolidOpacity,
+    ToggleAcrylicBorder,
     ToggleTransitionBlur,
     ToggleCoverAccent,
     ToggleAutoScale,
@@ -476,8 +479,6 @@ pub enum ControlId {
     ToggleLyricsEnabled,
     BtnLyricOffsetMinus,
     BtnLyricOffsetPlus,
-    BtnTestPlayPause,
-    BtnTestNext,
     Dropdown(DropdownKind),
     DropdownOption(DropdownKind, usize),
     ResetParam(ResetField),
@@ -505,7 +506,6 @@ struct HitZone {
 pub enum SettingsAction {
     None,
     ConfigChanged,
-    MediaCmd(MediaCommand),
     StartDragTitleBar,
     CloseRequested,
     CheckUpdates,
@@ -861,6 +861,7 @@ impl SettingsWindow {
                     | ControlId::ToggleAutoCheckUpdates
                     | ControlId::BtnCheckUpdates
                     | ControlId::ToggleTransitionBlur
+                    | ControlId::ToggleAcrylicBorder
                     | ControlId::ToggleCoverAccent
                     | ControlId::ToggleAutoScale
                     | ControlId::ToggleCompactTitle
@@ -870,8 +871,6 @@ impl SettingsWindow {
                     | ControlId::ToggleLyricsEnabled
                     | ControlId::BtnLyricOffsetMinus
                     | ControlId::BtnLyricOffsetPlus
-                    | ControlId::BtnTestPlayPause
-                    | ControlId::BtnTestNext
                     | ControlId::Dropdown(_)
                     | ControlId::DropdownOption(_, _)
                     | ControlId::ResetParam(_)
@@ -1110,6 +1109,11 @@ impl SettingsWindow {
                 }
                 SettingsAction::None
             }
+            ControlId::ToggleAcrylicBorder => {
+                cfg.acrylic_border = !cfg.acrylic_border;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
             ControlId::ToggleTransitionBlur => {
                 cfg.transition_blur = !cfg.transition_blur;
                 cfg.save();
@@ -1182,8 +1186,6 @@ impl SettingsWindow {
                 logger::info("SETTINGS", &format!("Lyrics offset -> {:.1}s", cfg.lyrics_offset_secs));
                 SettingsAction::ConfigChanged
             }
-            ControlId::BtnTestPlayPause => SettingsAction::MediaCmd(MediaCommand::TogglePlayPause),
-            ControlId::BtnTestNext => SettingsAction::MediaCmd(MediaCommand::Next),
             ControlId::Dropdown(_) | ControlId::DropdownOption(_, _) => SettingsAction::None,
             ControlId::BtnOpenRepo => {
                 open_url("https://github.com/GEORGEWWWU/Wacisland");
@@ -1264,7 +1266,6 @@ impl SettingsWindow {
         gpu: &GpuContext,
         cfg: &AppConfig,
         media: &MediaSnapshot,
-        album_art: Option<&ID2D1Bitmap1>,
         current_fps: f32,
     ) {
         if unsafe { IsIconic(self.hwnd).as_bool() } {
@@ -1568,7 +1569,7 @@ impl SettingsWindow {
                     self.render_appearance_tab(content_x, content_w, cfg, &theme);
                 }
                 SettingsTab::Media => {
-                    self.render_media_tab(content_x, content_w, cfg, media, album_art, &theme);
+                    self.render_media_tab(content_x, content_w, cfg, media, &theme);
                 }
                 SettingsTab::Layout => {
                     self.max_scroll_y = 0.0;
@@ -1871,10 +1872,12 @@ impl SettingsWindow {
             );
         }
 
-        // Optical Sliders (Acrylic: 2 rows / Solid: 1 row), Theme & Island Scale Card
+        // Material controls, theme and island scaling.
         let is_acrylic = cfg.material == GlassMaterial::Acrylic;
         let row_h = 44.0;
-        let row_count = (if is_acrylic { 2.0 } else { 1.0 }) + 4.0 + (if cfg.auto_scale { 0.0 } else { 1.0 });
+        let material_rows = if is_acrylic { 3.0 } else { 1.0 };
+        let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
+        let row_count = material_rows + 4.0 + scale_rows;
         let card = Rect {
             x: cx,
             y: 176.0,
@@ -1922,6 +1925,45 @@ impl SettingsWindow {
                 theme, &self.fmt_badge,
             );
             self.push_reset_btn(r2, ResetField::GlassOpacity, cfg, theme);
+            idx += 1.0;
+
+            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+            let border_row = Rect {
+                x: card.x,
+                y: card.y + row_h * idx,
+                w: card.w,
+                h: row_h,
+            };
+            draw_setting_row_header(
+                &self.dc,
+                &mut self.svg,
+                border_row,
+                IconKind::Layers,
+                "亚克力边框",
+                "沿灵动岛轮廓显示半透明白色描边",
+                theme,
+                &self.fmt_row_title,
+                &self.fmt_row_sub,
+                88.0,
+            );
+            let border_toggle = Rect {
+                x: border_row.x + border_row.w - 78.0,
+                y: border_row.y + (row_h - 20.0) * 0.5,
+                w: 38.0,
+                h: 20.0,
+            };
+            self.zones.push(HitZone {
+                id: ControlId::ToggleAcrylicBorder,
+                rect: border_toggle,
+            });
+            draw_toggle(
+                &self.dc,
+                border_toggle,
+                cfg.acrylic_border,
+                self.hovered == Some(ControlId::ToggleAcrylicBorder),
+                theme,
+            );
+            self.push_reset_btn(border_row, ResetField::AcrylicBorder, cfg, theme);
             idx += 1.0;
         } else {
             let rs = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
@@ -2036,7 +2078,6 @@ impl SettingsWindow {
         cw: f32,
         cfg: &AppConfig,
         media: &MediaSnapshot,
-        album_art: Option<&ID2D1Bitmap1>,
         theme: &Theme,
     ) {
         draw_text_s(
@@ -2063,7 +2104,7 @@ impl SettingsWindow {
         let view_top = 62.0;
         let view_bottom = SETTINGS_H_DIP - 8.0;
         let view_h = view_bottom - view_top;
-        let content_total_h = 4.0 + 86.0 + 10.0 + row_h * media_rows + 12.0 + row_h * lyric_rows + 12.0;
+        let content_total_h = 4.0 + row_h * lyric_rows + 12.0 + row_h * media_rows + 12.0;
         self.max_scroll_y = (content_total_h - view_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
@@ -2094,69 +2135,6 @@ impl SettingsWindow {
             }
         };
 
-        let mut cursor_y = 66.0 - self.scroll_y;
-
-        // Compact Live SMTC Card
-        let live = Rect { x: cx, y: cursor_y, w: cw, h: 86.0 };
-        draw_card(&self.dc, live, theme);
-        let icon_box = Rect { x: live.x + 14.0, y: live.y + 19.0, w: 48.0, h: 48.0 };
-        let drew_cover = media.has_session
-            && album_art.is_some_and(|bmp| draw_rounded_bitmap(&self.dc, bmp, icon_box, 6.0));
-        if drew_cover {
-            stroke_rr(&self.dc, icon_box, 6.0, 1.0, theme.card_border);
-        } else {
-            fill_rr(&self.dc, icon_box, 6.0, theme.active_bg);
-            stroke_rr(&self.dc, icon_box, 6.0, 1.0, theme.card_border);
-            self.svg.draw(&self.dc, IconKind::Music, icon_box.x + 24.0, icon_box.y + 24.0, 22.0, theme.icon_primary, 0.9);
-        }
-
-        let status_dot = if media.has_session && media.is_playing {
-            rgba(0.18, 0.80, 0.48, 0.96)
-        } else if media.has_session {
-            rgba(0.92, 0.70, 0.20, 0.96)
-        } else {
-            rgba(0.55, 0.56, 0.60, 0.70)
-        };
-        fill_rr(&self.dc, Rect { x: live.x + 74.0, y: live.y + 20.0, w: 6.0, h: 6.0 }, 3.0, status_dot);
-
-        let status_label = if media.has_session {
-            format!(
-                "{} · {}",
-                single_line_text(&media.source_app),
-                if media.is_playing { "正在播放" } else { "已暂停" }
-            )
-        } else {
-            "未检测到活跃媒体会话".to_string()
-        };
-        let title_text = if media.has_session {
-            single_line_text(&media.title)
-        } else {
-            Cow::Borrowed("等待媒体播放...")
-        };
-        let sub_text = if media.has_session {
-            single_line_text(media.artist_or_source())
-        } else {
-            Cow::Borrowed("SMTC 实时监听中")
-        };
-        draw_text_s(&self.dc, &status_label, &self.fmt_section, Rect { x: live.x + 85.0, y: live.y + 15.0, w: live.w - 230.0, h: 16.0 }, theme.text_secondary);
-        draw_text_s(&self.dc, &title_text, &self.fmt_brand, Rect { x: live.x + 74.0, y: live.y + 34.0, w: live.w - 220.0, h: 20.0 }, theme.text_primary);
-        draw_text_s(&self.dc, &sub_text, &self.fmt_row_sub, Rect { x: live.x + 74.0, y: live.y + 56.0, w: live.w - 220.0, h: 16.0 }, theme.text_muted);
-
-        let btn_pp = Rect { x: live.x + live.w - 132.0, y: live.y + 12.0, w: 118.0, h: 28.0 };
-        let btn_next = Rect { x: live.x + live.w - 132.0, y: live.y + 46.0, w: 118.0, h: 28.0 };
-        push_zone_clipped(&mut self.zones, ControlId::BtnTestPlayPause, btn_pp);
-        push_zone_clipped(&mut self.zones, ControlId::BtnTestNext, btn_next);
-        draw_action_button(
-            &self.dc, &mut self.svg, btn_pp,
-            if media.is_playing { IconKind::Pause } else { IconKind::Play },
-            if media.is_playing { "暂停播放" } else { "继续播放" },
-            true, self.hovered == Some(ControlId::BtnTestPlayPause), theme, &self.fmt_btn,
-        );
-        draw_action_button(
-            &self.dc, &mut self.svg, btn_next, IconKind::SkipNext, "切换下一首",
-            false, self.hovered == Some(ControlId::BtnTestNext), theme, &self.fmt_btn,
-        );
-
         // Sync live SMTC session dropdown options from snapshot
         self.smtc_session_choices.clear();
         for s in &media.available_sessions {
@@ -2165,12 +2143,10 @@ impl SettingsWindow {
                 .push((s.source_id.clone(), format!("{} · {}", s.display_name, suffix)));
         }
 
-        cursor_y += 86.0 + 10.0;
-
         // Card 1: Dedicated Lyrics System Container Card (top priority on Media & Idle page)
         let lyric_card = Rect {
             x: cx,
-            y: cursor_y,
+            y: 66.0 - self.scroll_y,
             w: cw,
             h: row_h * lyric_rows,
         };
@@ -3110,37 +3086,5 @@ fn format_lyric_offset(secs: f32) -> String {
         format!("+{:.1}s", secs)
     } else {
         format!("{:.1}s", secs)
-    }
-}
-
-fn single_line_text(text: &str) -> Cow<'_, str> {
-    if !text.contains(['\r', '\n']) {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut prev_space = false;
-    for ch in text.chars() {
-        if ch == '\r' || ch == '\n' {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    Cow::Owned(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::single_line_text;
-    use std::borrow::Cow;
-
-    #[test]
-    fn single_line_text_borrows_clean_strings_and_flattens_newlines() {
-        assert!(matches!(single_line_text("夜曲 - 周杰伦"), Cow::Borrowed("夜曲 - 周杰伦")));
-        assert_eq!(single_line_text("第一行\r\n第二行\n第三行"), "第一行 第二行 第三行");
     }
 }

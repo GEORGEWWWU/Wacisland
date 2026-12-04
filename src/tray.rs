@@ -74,9 +74,11 @@ impl TrayIcon {
                 hIcon: hicon,
                 ..Default::default()
             };
-            let tip: Vec<u16> = "Wacisland · GPU 灵动岛\0".encode_utf16().collect();
-            let len = tip.len().min(nid.szTip.len());
-            nid.szTip[..len].copy_from_slice(&tip[..len]);
+            let tip = concat!("Wacisland v", env!("CARGO_PKG_VERSION"));
+            let max_len = nid.szTip.len() - 1;
+            for (slot, ch) in nid.szTip[..max_len].iter_mut().zip(tip.encode_utf16()) {
+                *slot = ch;
+            }
 
             if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 added = true;

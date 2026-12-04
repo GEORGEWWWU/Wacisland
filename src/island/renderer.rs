@@ -1329,19 +1329,6 @@ impl IslandRenderer {
         self.xiaoyu_wave_cache = CachedWaveLayout::default();
     }
 
-    pub fn cached_album_art(&self, media: &MediaSnapshot) -> Option<&ID2D1Bitmap1> {
-        let art_key = media
-            .art
-            .as_ref()
-            .filter(|_| media.has_session)
-            .map(|_| (media.track_revision, media.art_revision));
-        if art_key.is_some() && art_key == self.album_art_key {
-            self.album_art.as_ref()
-        } else {
-            None
-        }
-    }
-
     pub fn sync_album_art(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -2032,6 +2019,26 @@ impl IslandRenderer {
                 }
             }
 
+            if cfg.material == GlassMaterial::Acrylic && cfg.acrylic_border {
+                // Direct2D centers the stroke on its path. Keep its outer edge on
+                // the pill silhouette shared by the compositor and HWND region.
+                let width = 1.25 * 96.0 / self.dpi;
+                let inset = width * 0.5;
+                let radius = (corner_r.min(pill.w * 0.5).min(pill.h * 0.5) - inset).max(0.0);
+                let outline = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pill.x + inset,
+                        top: pill.y + inset,
+                        right: pill.x + pill.w - inset,
+                        bottom: pill.y + pill.h - inset,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.45));
+                dc.DrawRoundedRectangle(&outline, &self.solid_brush, width, None);
+            }
+
             if let Some(mut params) = clip {
                 dc.PopLayer();
                 std::mem::ManuallyDrop::drop(&mut params.geometricMask);
@@ -2081,7 +2088,7 @@ impl IslandRenderer {
         }
     }
 
-    /// Clean borderless, shadowless pill surface matching shared Dark/Light theme.
+    /// Paints the themed pill surface and optional album-cover glow.
     fn draw_pill_shell(
         &mut self,
         dc: &ID2D1DeviceContext5,
