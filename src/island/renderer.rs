@@ -3068,7 +3068,8 @@ impl IslandRenderer {
             // --- Expanded Idle Quick Card (adaptive width for Xiaoyu so both lines never truncate) ---
             if let Some(xy) = xiaoyu {
                 let headline = xy
-                    .greeting
+                    .expanded_greeting
+                    .or(xy.greeting)
                     .unwrap_or_else(|| xy.expression.expanded_title_zh());
                 let subline = current_xiaoyu_subline(cfg.use_24h_time);
                 // Lock text layout lane to target expanded width so spring bounce never triggers `...`

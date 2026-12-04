@@ -560,7 +560,7 @@ impl IslandWindow {
     pub fn set_expanded(&mut self, exp: bool) {
         if self.expanded != exp {
             self.expanded = exp;
-            self.xiaoyu.notify_user_activity();
+            self.xiaoyu.on_expanded_changed(exp);
             self.hover_enter_at = None;
             self.hover_leave_at = None;
             if exp {
@@ -1443,7 +1443,8 @@ impl IslandWindow {
         } else if self.xiaoyu.is_visible() {
             let headline = self
                 .xiaoyu
-                .active_greeting()
+                .expanded_greeting()
+                .or_else(|| self.xiaoyu.active_greeting())
                 .unwrap_or_else(|| self.xiaoyu.current_expression().expanded_title_zh());
             let subline = current_xiaoyu_subline(cfg.use_24h_time);
             let ew = self

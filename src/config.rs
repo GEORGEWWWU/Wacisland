@@ -175,7 +175,7 @@ impl Default for AppConfig {
             collapse_trigger: CollapseTrigger::Leave,
             expand_delay_ms: 100,
             collapse_delay_ms: 300,
-            idle_content: IdleContent::Time,
+            idle_content: IdleContent::Xiaoyu,
             use_24h_time: true,
             show_compact_title: true,
             show_when_idle: true,
@@ -356,10 +356,15 @@ mod tests {
     #[test]
     fn idle_content_xiaoyu_roundtrips_json() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.idle_content, IdleContent::Time);
-        cfg.idle_content = IdleContent::Xiaoyu;
-        let json = serde_json::to_string(&cfg).expect("serialize xiaoyu config");
+        assert_eq!(cfg.idle_content, IdleContent::Xiaoyu);
+        let json = serde_json::to_string(&cfg).expect("serialize default xiaoyu config");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize xiaoyu config");
         assert_eq!(parsed.idle_content, IdleContent::Xiaoyu);
+
+        cfg.idle_content = IdleContent::Time;
+        let json_time = serde_json::to_string(&cfg).expect("serialize time config");
+        let parsed_time: AppConfig =
+            serde_json::from_str(&json_time).expect("deserialize time config");
+        assert_eq!(parsed_time.idle_content, IdleContent::Time);
     }
 }

@@ -95,6 +95,7 @@ pub struct XiaoyuFrame {
     pub vfx_time: f32,
     pub vfx_pop: f32,
     pub greeting: Option<&'static str>,
+    pub expanded_greeting: Option<&'static str>,
     pub chat_wave: XiaoyuChatWave,
     pub chat_wave_elapsed: f32,
 }
@@ -167,6 +168,8 @@ pub struct XiaoyuController {
 
     // Greeting & continuous chat state (synchronized with pill width & per-character wave)
     greeting_text: Option<&'static str>,
+    expanded_greeting_text: Option<&'static str>,
+    last_expanded_idx: usize,
     chat_wave: XiaoyuChatWave,
     chat_wave_elapsed: f32,
     pill_wants_chat_width: bool,
@@ -200,6 +203,8 @@ impl XiaoyuController {
             wake_follow_up: WakeFollowUp::None,
             woke_from_sleep_chat: false,
             greeting_text: None,
+            expanded_greeting_text: None,
+            last_expanded_idx: usize::MAX,
             chat_wave: XiaoyuChatWave::None,
             chat_wave_elapsed: 0.0,
             pill_wants_chat_width: false,
@@ -234,6 +239,45 @@ impl XiaoyuController {
 
     pub fn active_greeting(&self) -> Option<&'static str> {
         self.greeting_text
+    }
+
+    pub fn expanded_greeting(&self) -> Option<&'static str> {
+        self.expanded_greeting_text
+    }
+
+    /// Called when the user expands or collapses the Dynamic Island while Xiaoyu is active.
+    /// Picks a fresh personal greeting when expanded ("Hi~ 还忙吗？", "你总算来看我啦~", etc.).
+    pub fn on_expanded_changed(&mut self, expanded: bool) {
+        self.notify_user_activity();
+        if !expanded {
+            self.expanded_greeting_text = None;
+            return;
+        }
+        if !self.is_visible() || self.is_exiting() {
+            return;
+        }
+        const EXPANDED_GREET_POOL: &[(&str, Expression)] = &[
+            ("Hi~ 还忙吗？", Expression::Happy),
+            ("你总算来看我啦~", Expression::BigSmile),
+            ("嘿嘿，近距离看看小雨嘛~", Expression::Sparkle),
+            ("嗨呀~ 找小雨有什么事吗？", Expression::Curious),
+            ("终于点开我啦，想你了呢~", Expression::Love),
+            ("Hi~ 累了就歇一会儿吧", Expression::Happy),
+            ("哇，见到你真开心！", Expression::BigSmile),
+            ("小雨一直在等你展开呢~", Expression::Shy),
+            ("嗨~ 今天过得顺心吗？", Expression::Curious),
+            ("来啦来啦，小雨随时待命~", Expression::Playful),
+        ];
+        let mut idx = self.rng.index(EXPANDED_GREET_POOL.len());
+        if idx == self.last_expanded_idx && EXPANDED_GREET_POOL.len() > 1 {
+            idx = (idx + 1) % EXPANDED_GREET_POOL.len();
+        }
+        self.last_expanded_idx = idx;
+        let (msg, expr) = EXPANDED_GREET_POOL[idx];
+        self.expanded_greeting_text = Some(msg);
+        if self.lifecycle == XiaoyuLifecycle::Active && self.action != ActionKind::WakeYawn {
+            self.expr.set(expr);
+        }
     }
 
     /// Greeting phrase that should currently hold the compact pill widened.
@@ -280,6 +324,7 @@ impl XiaoyuController {
     pub fn hide_immediately(&mut self) {
         self.lifecycle = XiaoyuLifecycle::Hidden;
         self.greeting_text = None;
+        self.expanded_greeting_text = None;
         self.chat_wave = XiaoyuChatWave::None;
         self.chat_wave_elapsed = 0.0;
         self.pill_wants_chat_width = false;
@@ -308,6 +353,7 @@ impl XiaoyuController {
         self.lifecycle = XiaoyuLifecycle::Entering(style);
         self.phase_elapsed = 0.0;
         self.greeting_text = None;
+        self.expanded_greeting_text = None;
         self.chat_wave = XiaoyuChatWave::None;
         self.chat_wave_elapsed = 0.0;
         self.pill_wants_chat_width = false;
@@ -395,6 +441,7 @@ impl XiaoyuController {
         );
         self.phase_elapsed = 0.0;
         self.greeting_text = None;
+        self.expanded_greeting_text = None;
         self.chat_wave = XiaoyuChatWave::None;
         self.chat_wave_elapsed = 0.0;
         self.pill_wants_chat_width = false;
@@ -516,6 +563,7 @@ impl XiaoyuController {
             vfx_time: self.expr.vfx_time,
             vfx_pop: self.expr.vfx_pop(),
             greeting: self.greeting_text,
+            expanded_greeting: self.expanded_greeting_text,
             chat_wave: self.chat_wave,
             chat_wave_elapsed: self.chat_wave_elapsed,
         }
@@ -546,6 +594,7 @@ impl XiaoyuController {
             vfx_time: self.expr.vfx_time,
             vfx_pop: self.expr.vfx_pop(),
             greeting: self.greeting_text,
+            expanded_greeting: self.expanded_greeting_text,
             chat_wave: self.chat_wave,
             chat_wave_elapsed: self.chat_wave_elapsed,
         }
@@ -1215,11 +1264,11 @@ impl XiaoyuController {
             return;
         }
 
-        // 3. Startup time-of-day greeting OR periodic companionship chatting (every ~16..28s)!
+        // 3. Startup self-introduction + greeting OR periodic companionship chatting (every ~16..28s)!
         if !self.greeted_since_enter {
             self.greeted_since_enter = true;
             self.chat_cooldown = self.rng.range(16.0, 26.0);
-            let (text, expr) = self.pick_time_greeting(local_hour, local_minute);
+            let (text, expr) = self.pick_startup_intro(local_hour, local_minute);
             self.start_chat(text, expr);
             return;
         }
@@ -1371,6 +1420,40 @@ impl XiaoyuController {
         }
         self.last_chat_hash = hash(pool[idx].0);
         pool[idx]
+    }
+
+    fn pick_startup_intro(&mut self, hour: u16, minute: u16) -> (&'static str, Expression) {
+        let mins = hour * 60 + minute;
+        let pool: &[(&'static str, Expression)] = if (5 * 60..11 * 60 + 30).contains(&mins) {
+            &[
+                ("早安！我是小雨，今天也来陪你啦~", Expression::BigSmile),
+                ("嗨~ 我是小雨助手，新的一天请多关照！", Expression::Happy),
+                ("你好呀，我是你的灵动岛小搭档小雨~", Expression::Sparkle),
+                ("锵锵~ 小雨报到！早起也要元气满满哦", Expression::BigSmile),
+            ]
+        } else if (11 * 60 + 30..18 * 60).contains(&mins) {
+            &[
+                ("嗨~ 我是小雨，初次见面请多关照！", Expression::BigSmile),
+                ("你好呀！我是灵动岛的小雨助手~", Expression::Happy),
+                ("哈喽！我是小雨，今天来陪你摸鱼啦~", Expression::Sparkle),
+                ("你好呀，我是你的桌面小搭档小雨~", Expression::Love),
+            ]
+        } else if (18 * 60..22 * 60).contains(&mins) {
+            &[
+                ("晚上好呀！我是小雨，来陪你放松啦~", Expression::Happy),
+                ("嗨~ 我是灵动岛的小雨助手，辛苦一天啦！", Expression::Love),
+                ("哈喽！我是小雨，晚上也由我陪着你哦~", Expression::BigSmile),
+                ("你好呀，我是小雨，很高兴在岛上见到你~", Expression::Sparkle),
+            ]
+        } else {
+            &[
+                ("嗨~ 我是小雨，夜深了也来陪你守夜哦~", Expression::Sparkle),
+                ("你好呀，我是小雨助手，别熬太晚啦~", Expression::Love),
+                ("哈喽！我是你的灵动岛小搭档小雨~", Expression::Happy),
+                ("小雨报到~ 深夜有我陪着你不会孤单哦", Expression::Shy),
+            ]
+        };
+        self.pick_from_pairs(pool)
     }
 
     fn pick_time_greeting(&mut self, hour: u16, minute: u16) -> (&'static str, Expression) {
