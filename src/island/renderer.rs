@@ -54,9 +54,11 @@ const COMPACT_VIZ_H: f32 = 12.0;
 const SIDE_ITEM_INSET: f32 = 12.0;
 const SIDE_ROW_H: f32 = MINI_MEDIA_H * 0.5;
 const SIDE_BUTTON_W: f32 = 24.0;
+const SIDE_BUTTON_GROUP_W: f32 = 4.0 * SIDE_BUTTON_W;
 const SIDE_TIME_LANE: f32 = 40.0;
+const SIDE_NO_TIMELINE_LANE: f32 = 65.0;
 const SIDE_MEDIA_MIN_W: f32 =
-    2.0 * (SIDE_ITEM_INSET + SIDE_TIME_LANE) + 4.0 * SIDE_BUTTON_W + 40.0;
+    2.0 * (SIDE_ITEM_INSET + SIDE_TIME_LANE) + SIDE_BUTTON_GROUP_W + 40.0;
 const LYRIC_SLIDE_DISTANCE: f32 = 13.0;
 const LYRIC_SLIDE_BLUR_SIGMA: f32 = 3.2;
 const LYRIC_PURE_BLUR_SIGMA: f32 = 3.6;
@@ -442,6 +444,55 @@ pub struct IslandLayout {
 }
 
 impl IslandLayout {
+    fn layout_side_media_controls(&mut self, side: Side, media: &MediaSnapshot) {
+        let row_y = self.pill.y + self.pill.h * 0.5;
+        let left = self.pill.x + SIDE_ITEM_INSET;
+        let right = self.pill.x + self.pill.w - SIDE_ITEM_INSET;
+        let (timeline_left, timeline_right) = match side {
+            Side::Left => (left + SIDE_BUTTON_GROUP_W, right),
+            Side::Right => (left, right - SIDE_BUTTON_GROUP_W),
+        };
+        // Count buttons from the screen edge so lyric growth leaves the controls in place.
+        let button = |column: f32| Rect {
+            x: match side {
+                Side::Left => left + column * SIDE_BUTTON_W,
+                Side::Right => right - (column + 1.0) * SIDE_BUTTON_W,
+            },
+            y: row_y,
+            w: SIDE_BUTTON_W,
+            h: SIDE_ROW_H,
+        };
+        self.btn_settings = button(0.0);
+        self.btn_next = button(1.0);
+        self.btn_play = button(2.0);
+        self.btn_prev = button(3.0);
+
+        let has_timeline = media.has_timeline();
+        let (left_label, right_label) = if has_timeline {
+            (SIDE_TIME_LANE, SIDE_TIME_LANE)
+        } else {
+            (SIDE_NO_TIMELINE_LANE, 4.0)
+        };
+        let bar_x = timeline_left + left_label;
+        let bar_w = (timeline_right - right_label - bar_x).max(0.0);
+        self.progress_bar = Rect {
+            x: bar_x,
+            y: row_y + (SIDE_ROW_H - 4.0) * 0.5,
+            w: bar_w,
+            h: 4.0,
+        };
+        self.progress_hit = if has_timeline && media.can_seek {
+            Rect {
+                x: bar_x - 4.0,
+                y: row_y,
+                w: bar_w + 8.0,
+                h: SIDE_ROW_H,
+            }
+        } else {
+            Rect::default()
+        };
+    }
+
     pub(super) fn contains(&self, x: f32, y: f32, padding: f32) -> bool {
         if let Some(shape) = self.side_shape {
             shape.contains(x, y, padding)
@@ -648,11 +699,12 @@ fn square_crop(width: f32, height: f32) -> D2D_RECT_F {
 #[cfg(test)]
 mod tests {
     use super::{
-        side_media_width, square_crop, transition_blur_sigma, MediaHeader, Rect, Side,
-        SideMediaHeader, MINI_MEDIA_H, MINI_SIZE, SIDE_ROW_H,
+        side_media_width, square_crop, transition_blur_sigma, IslandLayout, MediaHeader, Rect,
+        Side, SideMediaHeader, MINI_MEDIA_H, MINI_SIZE, SIDE_ITEM_INSET, SIDE_ROW_H,
     };
     use crate::island::soften_undershoot;
     use crate::physics::Spring;
+    use crate::smtc::MediaSnapshot;
 
     #[test]
     fn side_header_reserves_the_whole_lyric_in_one_row() {
@@ -676,6 +728,59 @@ mod tests {
                         assert!(header.viz.x > header.lyric.x + header.lyric.w);
                         assert!(header.viz.y + header.viz.h * 0.5 <= pill.y + SIDE_ROW_H);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn side_media_buttons_mirror_and_stay_at_the_seam_when_lyrics_grow() {
+        for duration_secs in [0.0, 180.0] {
+            let media = MediaSnapshot {
+                has_session: true,
+                can_seek: true,
+                duration_secs,
+                ..Default::default()
+            };
+            for content_width in [30.0, 600.0, 1400.0] {
+                let pill = Rect {
+                    x: 24.0,
+                    y: 8.0,
+                    w: side_media_width(content_width, true),
+                    h: MINI_MEDIA_H,
+                };
+                let mut left = IslandLayout {
+                    pill,
+                    ..Default::default()
+                };
+                let mut right = left.clone();
+                left.layout_side_media_controls(Side::Left, &media);
+                right.layout_side_media_controls(Side::Right, &media);
+                assert_eq!(left.btn_settings.x - pill.x, SIDE_ITEM_INSET);
+                assert_eq!(
+                    pill.x + pill.w - (right.btn_settings.x + right.btn_settings.w),
+                    SIDE_ITEM_INSET
+                );
+                for (l, r) in [
+                    (left.btn_settings, right.btn_settings),
+                    (left.btn_next, right.btn_next),
+                    (left.btn_play, right.btn_play),
+                    (left.btn_prev, right.btn_prev),
+                ] {
+                    assert_eq!(r.x, 2.0 * pill.x + pill.w - (l.x + l.w));
+                }
+                assert!(left.btn_settings.x < left.btn_next.x);
+                assert!(left.btn_next.x < left.btn_play.x);
+                assert!(left.btn_play.x < left.btn_prev.x);
+                assert!(left.progress_bar.x >= left.btn_prev.x + left.btn_prev.w);
+                assert!(right.progress_bar.x + right.progress_bar.w <= right.btn_prev.x);
+                assert_eq!(left.progress_bar.w, right.progress_bar.w);
+                if media.has_timeline() {
+                    assert!(left.progress_hit.x >= left.btn_prev.x + left.btn_prev.w);
+                    assert!(right.progress_hit.x + right.progress_hit.w <= right.btn_prev.x);
+                } else {
+                    assert_eq!(left.progress_hit, Rect::default());
+                    assert_eq!(right.progress_hit, Rect::default());
                 }
             }
         }
@@ -1721,48 +1826,8 @@ impl IslandRenderer {
             self.layout.btn_page_next = Rect::default();
         }
 
-        if side_mode && media.has_session {
-            let row_y = pill.y + pill.h * 0.5;
-            let right = pill.x + pill.w - SIDE_ITEM_INSET;
-            let button = |columns| Rect {
-                x: right - columns * SIDE_BUTTON_W,
-                y: row_y,
-                w: SIDE_BUTTON_W,
-                h: SIDE_ROW_H,
-            };
-            self.layout.btn_prev = button(4.0);
-            self.layout.btn_play = button(3.0);
-            self.layout.btn_next = button(2.0);
-            self.layout.btn_settings = button(1.0);
-            let timeline_left = pill.x + SIDE_ITEM_INSET;
-            let left_label = if media.has_timeline() {
-                SIDE_TIME_LANE
-            } else {
-                65.0
-            };
-            let right_label = if media.has_timeline() {
-                SIDE_TIME_LANE
-            } else {
-                4.0
-            };
-            let bar_x = timeline_left + left_label;
-            let bar_w = (self.layout.btn_prev.x - right_label - bar_x).max(0.0);
-            self.layout.progress_bar = Rect {
-                x: bar_x,
-                y: row_y + (SIDE_ROW_H - 4.0) * 0.5,
-                w: bar_w,
-                h: 4.0,
-            };
-            self.layout.progress_hit = if media.has_timeline() && media.can_seek {
-                Rect {
-                    x: bar_x - 4.0,
-                    y: row_y,
-                    w: bar_w + 8.0,
-                    h: SIDE_ROW_H,
-                }
-            } else {
-                Rect::default()
-            };
+        if let Some(shape) = side_shape.filter(|_| media.has_session) {
+            self.layout.layout_side_media_controls(shape.side, media);
         } else if side_mode {
             self.layout.btn_settings = Rect {
                 x: pill.x + pill.w - 32.0,
@@ -3743,7 +3808,7 @@ impl IslandRenderer {
                     }
                 } else {
                     D2D_RECT_F {
-                        left: pill.x + SIDE_ITEM_INSET,
+                        left: pb.x - SIDE_NO_TIMELINE_LANE,
                         right: pb.x - 5.0,
                         ..left
                     }
