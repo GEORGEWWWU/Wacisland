@@ -2,12 +2,26 @@
   <!-- Matte Obsidian Squircle Base -->
   <rect x="16" y="16" width="224" height="224" rx="52" fill="#141417"/>
   <rect x="17.5" y="17.5" width="221" height="221" rx="50.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="3"/>
-  <!-- Crisp Minimalist Dynamic Island Capsule -->
-  <rect x="44" y="98" width="168" height="60" rx="30" fill="#F4F4F5"/>
-  <!-- Minimalist Sensor Dot -->
-  <circle cx="76" cy="128" r="11" fill="#141417"/>
-  <!-- Minimalist 3-Bar Waveform Cutout -->
-  <rect x="148" y="120" width="8" height="16" rx="4" fill="#141417"/>
-  <rect x="164" y="112" width="8" height="32" rx="4" fill="#141417"/>
-  <rect x="180" y="122" width="8" height="12" rx="4" fill="#141417"/>
+
+  <!-- Motion marks follow the diagonal hop. -->
+  <path d="M53 184l11-11m-5 27 13-13" fill="none" stroke="#FFFFFF"
+        stroke-opacity="0.58" stroke-width="5" stroke-linecap="round"/>
+
+  <!-- Xiaoyu's floating hands swing in opposite directions. -->
+  <g fill="#FFFFFF">
+    <ellipse cx="49" cy="137" rx="10" ry="8" transform="rotate(-33 49 137)"/>
+    <ellipse cx="201" cy="75" rx="11" ry="8.5" transform="rotate(-38 201 75)"/>
+  </g>
+
+  <g transform="translate(131 114) rotate(13) scale(59 61)">
+    <path fill="#FFFFFF" d="M 0,-1.00 C 0.56,-1.00 0.96,-0.62 1.02,-0.12 C 1.07,0.34 1.04,0.82 0.78,0.97 C 0.64,1.03 0.44,0.98 0.24,0.935 C 0.12,0.912 0.06,0.908 0,0.908 C -0.06,0.908 -0.12,0.912 -0.24,0.935 C -0.44,0.98 -0.64,1.03 -0.78,0.97 C -1.04,0.82 -1.07,0.34 -1.02,-0.12 C -0.96,-0.62 -0.56,-1.00 0,-1.00 Z"/>
+
+    <!-- BigSmile keeps Xiaoyu's familiar pill-shaped eyes. -->
+    <g fill="#121216">
+      <rect x="-.4" y="-.43" width=".25" height=".45" rx=".125"/>
+      <rect x=".27" y="-.43" width=".25" height=".45" rx=".125"/>
+    </g>
+    <path d="M-.21 .28 C-.07 .46 .19 .46 .33 .28" fill="none"
+          stroke="#121216" stroke-width=".115" stroke-linecap="round"/>
+  </g>
 </svg>
