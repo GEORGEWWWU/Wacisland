@@ -2009,10 +2009,14 @@ impl IslandRenderer {
             lyrics.transition_mode,
             LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
         );
-        // Pre-sync cached per-character DirectWrite cluster metrics for wave modes AND Karaoke scan (zero per-frame alloc)
+        // Pre-sync cached per-character DirectWrite cluster metrics for wave modes AND Karaoke scan (zero per-frame alloc).
+        // When the previous `current` line becomes `outgoing`, swap caches in O(1) to avoid rebuilding its DirectWrite layout on frame 0!
         if has_lyric && lyric_alpha > 0.01 {
             if lyrics.transitioning && is_wave_mode {
                 if let LyricContent::Text(out_txt) = lyrics.outgoing {
+                    if self.wave_out_cache.text != out_txt && self.wave_in_cache.text == out_txt {
+                        std::mem::swap(&mut self.wave_out_cache, &mut self.wave_in_cache);
+                    }
                     self.wave_out_cache
                         .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
                 }
@@ -3028,6 +3032,8 @@ impl IslandRenderer {
                 }
                 let start_x = center_x - cache.total_width * 0.5;
                 let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
+                let scan_dx = karaoke_scan
+                    .map(|(u16_s, u16_e, frac)| cache.x_for_utf16_scan(u16_s, u16_e, frac));
                 for (i, cluster) in cache.clusters.iter().enumerate() {
                     let (dy, char_alpha, blur_w) = if is_outgoing {
                         wave_char_outgoing(elapsed, i, count)
@@ -3039,19 +3045,8 @@ impl IslandRenderer {
                         WaveBlurPass::CrispOnly => 1.0 - blur_w,
                         WaveBlurPass::BlurOnly => blur_w,
                     };
-                    let karaoke_mul = if let Some((u16_s, u16_e, frac)) = karaoke_scan {
-                        if cluster.utf16_end <= u16_s {
-                            1.0
-                        } else if cluster.utf16_start >= u16_e {
-                            0.42
-                        } else {
-                            lerp(0.42, 1.0, frac)
-                        }
-                    } else {
-                        1.0
-                    };
-                    let final_a = base_alpha * char_alpha * pass_w * karaoke_mul;
-                    if final_a <= 0.006 {
+                    let base_char_a = base_alpha * char_alpha * pass_w;
+                    if base_char_a <= 0.006 {
                         continue;
                     }
                     let slice = &cache.wide[cluster.utf16_start..cluster.utf16_end];
@@ -3059,21 +3054,87 @@ impl IslandRenderer {
                     if slice.iter().all(|&u| u == b' ' as u16 || u == 0x3000) {
                         continue;
                     }
-                    unsafe {
-                        self.solid_brush.SetColor(&rgba(tone, tone, tone, final_a));
+                    let char_rect = D2D_RECT_F {
+                        left: start_x + cluster.x_offset,
+                        top: text_cy - 8.5 + dy,
+                        right: start_x + cluster.x_offset + cluster.width + 8.0,
+                        bottom: text_cy + 8.5 + dy,
+                    };
+                    if let Some(sx) = scan_dx {
+                        let c_left = cluster.x_offset;
+                        let c_right = cluster.x_offset + cluster.width;
+                        if sx >= c_right - 0.1 {
+                            // Fully sung character
+                            unsafe {
+                                self.solid_brush.SetColor(&rgba(tone, tone, tone, base_char_a));
+                            }
+                            draw_text_utf16_no_snap(
+                                dc,
+                                slice,
+                                &self.fmt_compact_lyric_leading,
+                                char_rect,
+                                &self.solid_brush,
+                            );
+                        } else if sx <= c_left + 0.1 {
+                            // Fully unsung character
+                            unsafe {
+                                self.solid_brush
+                                    .SetColor(&rgba(tone, tone, tone, base_char_a * 0.42));
+                            }
+                            draw_text_utf16_no_snap(
+                                dc,
+                                slice,
+                                &self.fmt_compact_lyric_leading,
+                                char_rect,
+                                &self.solid_brush,
+                            );
+                        } else {
+                            // Single active character being swept: exact pixel-clipped Karaoke scan
+                            // matching `draw_lyric_slot_direct` 1:1 for zero-hitch transition handoff!
+                            unsafe {
+                                self.solid_brush
+                                    .SetColor(&rgba(tone, tone, tone, base_char_a * 0.42));
+                            }
+                            draw_text_utf16_no_snap(
+                                dc,
+                                slice,
+                                &self.fmt_compact_lyric_leading,
+                                char_rect,
+                                &self.solid_brush,
+                            );
+                            let sung_clip = D2D_RECT_F {
+                                left: start_x + c_left - 1.0,
+                                top: text_cy - 10.0 + dy,
+                                right: start_x + sx,
+                                bottom: text_cy + 10.0 + dy,
+                            };
+                            unsafe {
+                                dc.PushAxisAlignedClip(&sung_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                self.solid_brush.SetColor(&rgba(tone, tone, tone, base_char_a));
+                            }
+                            draw_text_utf16_no_snap(
+                                dc,
+                                slice,
+                                &self.fmt_compact_lyric_leading,
+                                char_rect,
+                                &self.solid_brush,
+                            );
+                            unsafe {
+                                dc.PopAxisAlignedClip();
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            self.solid_brush.SetColor(&rgba(tone, tone, tone, base_char_a));
+                        }
+                        draw_text_utf16_no_snap(
+                            dc,
+                            slice,
+                            &self.fmt_compact_lyric_leading,
+                            char_rect,
+                            &self.solid_brush,
+                        );
                     }
-                    draw_text_utf16_no_snap(
-                        dc,
-                        slice,
-                        &self.fmt_compact_lyric_leading,
-                        D2D_RECT_F {
-                            left: start_x + cluster.x_offset,
-                            top: text_cy - 8.5 + dy,
-                            right: start_x + cluster.x_offset + cluster.width + 8.0,
-                            bottom: text_cy + 8.5 + dy,
-                        },
-                        &self.solid_brush,
-                    );
                     drew_any = true;
                 }
             }
