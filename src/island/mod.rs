@@ -74,7 +74,7 @@ enum LyricSlotOwned {
 impl LyricSlotOwned {
     fn matches_cue(&self, cue: &LyricDisplayCue<'_>) -> bool {
         match (self, cue) {
-            (Self::Text(current), LyricDisplayCue::Line(next)) => current == next,
+            (Self::Text(current), LyricDisplayCue::Line { text: next, .. }) => current == next,
             (Self::Empty, LyricDisplayCue::None)
             | (Self::Countdown, LyricDisplayCue::Countdown { .. }) => true,
             _ => false,
@@ -360,6 +360,7 @@ pub struct IslandWindow {
     lyric_transition_min_secs: f32,
     lyric_transitioning: bool,
     lyric_countdown_remaining: f32,
+    lyric_karaoke_scan: Option<(usize, usize, f32)>,
     canvas_shrink_eligible_at: Option<Instant>,
     xiaoyu: XiaoyuController,
 }
@@ -569,6 +570,7 @@ impl IslandWindow {
                 lyric_transition_min_secs: LYRIC_TRANSITION_MIN_SECS,
                 lyric_transitioning: false,
                 lyric_countdown_remaining: 0.0,
+                lyric_karaoke_scan: None,
                 canvas_shrink_eligible_at: None,
                 xiaoyu,
             })
@@ -1409,7 +1411,7 @@ impl IslandWindow {
         });
         let next_cue = matched_lyric_track.map_or(LyricDisplayCue::None, |t| {
             let eff = (lyric_pos_secs + cfg.lyrics_offset_secs as f64).max(0.0);
-            t.display_cue_at(eff)
+            t.display_cue_at(eff, cfg.word_by_word_lyrics)
         });
 
         let mut lyric_just_started = false;
@@ -1421,13 +1423,17 @@ impl IslandWindow {
                 LyricDisplayCue::Countdown { remaining_secs } => remaining_secs,
                 _ => 0.0,
             };
+            self.lyric_karaoke_scan = match next_cue {
+                LyricDisplayCue::Line { karaoke_scan, .. } => karaoke_scan,
+                _ => None,
+            };
             let changed_track = displayed_media.track_revision != self.lyric_track_rev
                 || self.lyric_track_key != track.track_key;
             if changed_track || !self.lyric_current.matches_cue(&next_cue) {
                 self.side_lyric_scroll_since = None;
                 let next_slot = match next_cue {
                     LyricDisplayCue::None => LyricSlotOwned::Empty,
-                    LyricDisplayCue::Line(text) => LyricSlotOwned::Text(text.to_owned()),
+                    LyricDisplayCue::Line { text, .. } => LyricSlotOwned::Text(text.to_owned()),
                     LyricDisplayCue::Countdown { .. } => LyricSlotOwned::Countdown,
                 };
                 let prev = std::mem::replace(&mut self.lyric_current, next_slot);
@@ -1699,7 +1705,9 @@ impl IslandWindow {
             || self.dragging_seek;
         let ambient_playing = (media.has_session
             && media.is_playing
-            && (cfg.show_visualizer || (self.expanded && media.has_timeline())))
+            && (cfg.show_visualizer
+                || (lyric_lane_visible && self.lyric_karaoke_scan.is_some())
+                || (self.expanded && media.has_timeline())))
             || self.xiaoyu.is_visible()
             || side_scroll_active;
 
@@ -1877,6 +1885,7 @@ impl IslandWindow {
             transition_mode: effective_transition,
             countdown_remaining: self.lyric_countdown_remaining,
             horizontal_offset: side_lyric_offset,
+            karaoke_scan: self.lyric_karaoke_scan,
         };
 
         let xiaoyu_frame = if !media.has_session

@@ -5,7 +5,10 @@ use serde_json::Value;
 
 use crate::config::LyricSource;
 use crate::lyrics::http::{http_get, http_post, url_encode};
-use crate::lyrics::lrc::{evaluate_lyric_quality, parse_lrc, LyricLine};
+use crate::lyrics::lrc::{
+    evaluate_lyric_quality, has_word_by_word_data, parse_lrc, parse_netease_yrc, parse_qq_yrc,
+    LyricLine,
+};
 use crate::lyrics::scoring::{parse_cn_interval_secs, score_candidate, CandidateMeta, TrackQuery};
 
 #[derive(Debug, Clone)]
@@ -21,6 +24,7 @@ pub struct SourceMatch {
 pub fn fetch_from_source(
     source: LyricSource,
     query: &TrackQuery,
+    want_wbw: bool,
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<SourceMatch> {
@@ -28,8 +32,8 @@ pub fn fetch_from_source(
         return None;
     }
     match source {
-        LyricSource::QqMusic => fetch_qq_music(query, cancel, deadline),
-        LyricSource::Netease => fetch_netease(query, cancel, deadline),
+        LyricSource::QqMusic => fetch_qq_music(query, want_wbw, cancel, deadline),
+        LyricSource::Netease => fetch_netease(query, want_wbw, cancel, deadline),
         LyricSource::LrcLib => fetch_lrclib(query, cancel, deadline),
         LyricSource::Kugou => fetch_kugou(query, cancel, deadline),
         LyricSource::Kuwo => fetch_kuwo(query, cancel, deadline),
@@ -44,6 +48,27 @@ fn search_keyword(query: &TrackQuery) -> String {
     }
 }
 
+fn finish_match_lines(
+    source: LyricSource,
+    meta_score: i32,
+    lines: Vec<LyricLine>,
+    duration_secs: Option<f64>,
+    matched_title: String,
+    matched_artist: String,
+) -> Option<SourceMatch> {
+    let quality = evaluate_lyric_quality(&lines)?;
+    let wbw_bonus = if has_word_by_word_data(&lines) { 4 } else { 0 };
+    let fallback_dur = lines.last().map(|l| l.time_secs + 5.0);
+    Some(SourceMatch {
+        source,
+        score: meta_score + quality + wbw_bonus,
+        lines,
+        duration_secs: duration_secs.filter(|&d| d > 1.0).or(fallback_dur),
+        matched_title,
+        matched_artist,
+    })
+}
+
 fn finish_match(
     source: LyricSource,
     meta_score: i32,
@@ -53,24 +78,22 @@ fn finish_match(
     matched_artist: String,
 ) -> Option<SourceMatch> {
     let lines = parse_lrc(raw_lrc);
-    let quality = evaluate_lyric_quality(&lines)?;
-    let fallback_dur = lines.last().map(|l| l.time_secs + 5.0);
-    Some(SourceMatch {
+    finish_match_lines(
         source,
-        score: meta_score + quality,
+        meta_score,
         lines,
-        duration_secs: duration_secs.filter(|&d| d > 1.0).or(fallback_dur),
+        duration_secs,
         matched_title,
         matched_artist,
-    })
+    )
 }
 
 // ---------------------------------------------------------------------------
-// Source 1: QQ Music (vkeys fast metadata search + c.y.qq.com official lyric
-//           with automatic c.y.qq.com smartbox & vkeys lyric fallbacks)
+// Source 1: QQ Music (vkeys fast metadata search + YRC/LRC with c.y.qq.com fallback)
 // ---------------------------------------------------------------------------
 fn fetch_qq_music(
     query: &TrackQuery,
+    want_wbw: bool,
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<SourceMatch> {
@@ -177,7 +200,50 @@ fn fetch_qq_music(
 
     let picked = pick?;
 
-    // 3) Fetch lyric from official c.y.qq.com first (~140ms)
+    // 3) When word-by-word is enabled, fetch vkeys QQ lyric API first (~300ms):
+    //    returns BOTH word-by-word `yrc` and standard `lrc` in a single round-trip!
+    if want_wbw && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+        let vkeys_path = if let Some(ref mid) = picked.mid {
+            Some(format!("/v2/music/tencent/lyric?mid={}", url_encode(mid)))
+        } else {
+            picked.id.map(|id| format!("/v2/music/tencent/lyric?id={id}"))
+        };
+        if let Some(path) = vkeys_path {
+            if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
+                if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                    if let Some(raw_yrc) = json.pointer("/data/yrc").and_then(|v| v.as_str()) {
+                        let yrc_lines = parse_qq_yrc(raw_yrc);
+                        if has_word_by_word_data(&yrc_lines) {
+                            if let Some(res) = finish_match_lines(
+                                LyricSource::QqMusic,
+                                picked.score,
+                                yrc_lines,
+                                picked.meta.duration_secs,
+                                picked.meta.title.clone(),
+                                picked.meta.artist.clone(),
+                            ) {
+                                return Some(res);
+                            }
+                        }
+                    }
+                    if let Some(raw_lrc) = json.pointer("/data/lrc").and_then(|v| v.as_str()) {
+                        if let Some(res) = finish_match(
+                            LyricSource::QqMusic,
+                            picked.score,
+                            raw_lrc,
+                            picked.meta.duration_secs,
+                            picked.meta.title.clone(),
+                            picked.meta.artist.clone(),
+                        ) {
+                            return Some(res);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4) Official c.y.qq.com LRC (~140ms)
     if let Some(ref mid) = picked.mid {
         let lrc_path = format!(
             "/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1",
@@ -207,21 +273,23 @@ fn fetch_qq_music(
         }
     }
 
-    // 4) Fallback lyric fetch via vkeys QQ lyric API
-    if let Some(id) = picked.id {
-        if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
-            let path = format!("/v2/music/tencent/lyric?id={id}");
-            if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
-                if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                    if let Some(raw_lrc) = json.pointer("/data/lrc").and_then(|v| v.as_str()) {
-                        return finish_match(
-                            LyricSource::QqMusic,
-                            picked.score,
-                            raw_lrc,
-                            picked.meta.duration_secs,
-                            picked.meta.title,
-                            picked.meta.artist,
-                        );
+    // 5) Fallback lyric fetch via vkeys QQ lyric API (when want_wbw was false)
+    if !want_wbw {
+        if let Some(id) = picked.id {
+            if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let path = format!("/v2/music/tencent/lyric?id={id}");
+                if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
+                    if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                        if let Some(raw_lrc) = json.pointer("/data/lrc").and_then(|v| v.as_str()) {
+                            return finish_match(
+                                LyricSource::QqMusic,
+                                picked.score,
+                                raw_lrc,
+                                picked.meta.duration_secs,
+                                picked.meta.title,
+                                picked.meta.artist,
+                            );
+                        }
                     }
                 }
             }
@@ -232,10 +300,11 @@ fn fetch_qq_music(
 }
 
 // ---------------------------------------------------------------------------
-// Source 2: NetEase Cloud Music (official search + official lyric, with vkeys fallback)
+// Source 2: NetEase Cloud Music (official search + official YRC/LRC, with vkeys fallback)
 // ---------------------------------------------------------------------------
 fn fetch_netease(
     query: &TrackQuery,
+    want_wbw: bool,
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<SourceMatch> {
@@ -332,11 +401,32 @@ fn fetch_netease(
 
     let picked = pick?;
 
-    // 3) Fetch lyric via official NetEase lyric API (~60ms)
+    // 3) Fetch lyric via official NetEase lyric API (~60ms; yv=1 requests word-by-word YRC inline!)
     let lyric_headers = format!("Referer: https://music.163.com/\r\nX-Real-IP: {fake_ip}\r\n");
-    let lyric_path = format!("/api/song/lyric?id={}&lv=-1&kv=-1&tv=-1", picked.id);
+    let lyric_path = if want_wbw {
+        format!("/api/song/lyric?id={}&lv=-1&kv=-1&tv=-1&yv=1", picked.id)
+    } else {
+        format!("/api/song/lyric?id={}&lv=-1&kv=-1&tv=-1", picked.id)
+    };
     if let Some((200, body)) = http_get("music.163.com", &lyric_path, &lyric_headers, cancel, deadline) {
         if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+            if want_wbw {
+                if let Some(raw_yrc) = json.pointer("/yrc/lyric").and_then(|v| v.as_str()) {
+                    let yrc_lines = parse_netease_yrc(raw_yrc);
+                    if has_word_by_word_data(&yrc_lines) {
+                        if let Some(res) = finish_match_lines(
+                            LyricSource::Netease,
+                            picked.score,
+                            yrc_lines,
+                            picked.meta.duration_secs,
+                            picked.meta.title.clone(),
+                            picked.meta.artist.clone(),
+                        ) {
+                            return Some(res);
+                        }
+                    }
+                }
+            }
             if let Some(raw_lrc) = json.pointer("/lrc/lyric").and_then(|v| v.as_str()) {
                 if let Some(res) = finish_match(
                     LyricSource::Netease,
@@ -357,6 +447,23 @@ fn fetch_netease(
         let path = format!("/v2/music/netease/lyric?id={}", picked.id);
         if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
             if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                if want_wbw {
+                    if let Some(raw_yrc) = json.pointer("/data/yrc").and_then(|v| v.as_str()) {
+                        let yrc_lines = parse_netease_yrc(raw_yrc);
+                        if has_word_by_word_data(&yrc_lines) {
+                            if let Some(res) = finish_match_lines(
+                                LyricSource::Netease,
+                                picked.score,
+                                yrc_lines,
+                                picked.meta.duration_secs,
+                                picked.meta.title.clone(),
+                                picked.meta.artist.clone(),
+                            ) {
+                                return Some(res);
+                            }
+                        }
+                    }
+                }
                 let raw_lrc = json
                     .pointer("/data/lrc")
                     .or_else(|| json.pointer("/data/rc"))
@@ -706,6 +813,7 @@ fn fetch_kuwo(
                 time_secs: t_secs,
                 text: trimmed.to_string(),
                 explicit_interlude_after: false,
+                words: Vec::new(),
             });
         }
         lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
@@ -840,7 +948,7 @@ mod tests {
         let q = crate::lyrics::scoring::build_track_query("十年", "陈奕迅", "黑白灰", 205.0);
         for src in [LyricSource::Kugou, LyricSource::Kuwo] {
             let t0 = Instant::now();
-            let res = fetch_from_source(src, &q, &cancel, t0 + Duration::from_millis(2800));
+            let res = fetch_from_source(src, &q, false, &cancel, t0 + Duration::from_millis(2800));
             let ms = t0.elapsed().as_millis();
             let m = res.unwrap_or_else(|| panic!("{src:?} returned no synced lyrics ({ms}ms)"));
             eprintln!(

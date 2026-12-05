@@ -5,7 +5,7 @@ pub mod sources;
 
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender},
     Arc, Mutex,
 };
@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{AppConfig, LyricSource, LyricSourceMode};
 use crate::logger;
-use crate::lyrics::lrc::{is_credit_line, LyricLine};
+use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
     auto_source_priority_bonus, build_track_query, is_eligible_for_lyrics, source_tiebreak_rank,
     TrackQuery,
@@ -45,10 +45,17 @@ pub const COUNTDOWN_WINDOW_SECS: f64 = 3.2;
 const INTRO_MIN_LEAD_SECS: f64 = 3.5;
 const INTERLUDE_MIN_GAP_SECS: f64 = 10.5;
 
+/// Consecutive word-by-word fetch misses before auto-disabling WBW until next restart.
+const WBW_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LyricDisplayCue<'a> {
     None,
-    Line(&'a str),
+    Line {
+        text: &'a str,
+        /// Optional Karaoke scan cursor `(utf16_start, utf16_end, frac_in_word)` when word-by-word data exists.
+        karaoke_scan: Option<(usize, usize, f32)>,
+    },
     /// KTV-style 3-dot countdown before intro or interlude vocal entry.
     Countdown { remaining_secs: f32 },
 }
@@ -98,7 +105,8 @@ impl LyricTrack {
     /// Resolves what the compact island should show at `effective_secs`:
     /// - Holds the current sung line until the next line arrives (never clears/switches early).
     /// - Shows a 3-dot KTV countdown during the final `3.2s` before intro or interlude vocals.
-    pub fn display_cue_at(&self, effective_secs: f64) -> LyricDisplayCue<'_> {
+    /// - Computes crisp per-word Karaoke scan progress when `allow_wbw` is true and word timings exist.
+    pub fn display_cue_at(&self, effective_secs: f64, allow_wbw: bool) -> LyricDisplayCue<'_> {
         if self.lines.is_empty() {
             return LyricDisplayCue::None;
         }
@@ -120,7 +128,14 @@ impl LyricTrack {
                 };
             }
             return cur_idx
-                .map(|i| LyricDisplayCue::Line(self.lines[i].text.as_str()))
+                .map(|i| LyricDisplayCue::Line {
+                    text: self.lines[i].text.as_str(),
+                    karaoke_scan: if allow_wbw {
+                        self.lines[i].karaoke_scan_at(effective_secs)
+                    } else {
+                        None
+                    },
+                })
                 .unwrap_or(LyricDisplayCue::None);
         }
 
@@ -152,7 +167,14 @@ impl LyricTrack {
         }
 
         // Hold current line cleanly until the next line starts
-        LyricDisplayCue::Line(self.lines[i].text.as_str())
+        LyricDisplayCue::Line {
+            text: self.lines[i].text.as_str(),
+            karaoke_scan: if allow_wbw {
+                self.lines[i].karaoke_scan_at(effective_secs)
+            } else {
+                None
+            },
+        }
     }
 }
 
@@ -160,13 +182,19 @@ impl LyricTrack {
 struct CacheKey {
     mode: LyricSourceMode,
     manual_source: LyricSource,
+    want_wbw: bool,
     title: String,
     artist: String,
     duration_bucket: u32,
 }
 
 impl CacheKey {
-    fn from_request(mode: LyricSourceMode, manual_source: LyricSource, query: &TrackQuery) -> Self {
+    fn from_request(
+        mode: LyricSourceMode,
+        manual_source: LyricSource,
+        want_wbw: bool,
+        query: &TrackQuery,
+    ) -> Self {
         Self {
             mode,
             manual_source: if mode == LyricSourceMode::Auto {
@@ -174,6 +202,7 @@ impl CacheKey {
             } else {
                 manual_source
             },
+            want_wbw,
             title: query.clean_title.to_lowercase(),
             artist: query.clean_artist.to_lowercase(),
             duration_bucket: (query.duration_secs / 2.0).round().max(0.0) as u32,
@@ -188,6 +217,7 @@ struct FetchJob {
     query: TrackQuery,
     mode: LyricSourceMode,
     manual_source: LyricSource,
+    want_wbw: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -203,6 +233,7 @@ struct RequestSignature {
     track_key: String,
     mode: LyricSourceMode,
     manual_source: LyricSource,
+    want_wbw: bool,
 }
 
 type SharedLyricCache = Arc<Mutex<VecDeque<(CacheKey, Arc<LyricTrack>)>>>;
@@ -211,6 +242,8 @@ pub struct LyricController {
     current: Arc<Mutex<Option<Arc<LyricTrack>>>>,
     cache: SharedLyricCache,
     generation: Arc<AtomicU64>,
+    wbw_failures: Arc<AtomicU32>,
+    wbw_circuit_open: Arc<AtomicBool>,
     active_cancel: Mutex<Arc<AtomicBool>>,
     last_sig: Mutex<Option<RequestSignature>>,
     cmd_tx: Sender<WorkerMsg>,
@@ -222,30 +255,54 @@ impl LyricController {
         let current = Arc::new(Mutex::new(None));
         let cache: SharedLyricCache = Arc::new(Mutex::new(VecDeque::with_capacity(CACHE_CAPACITY)));
         let generation = Arc::new(AtomicU64::new(0));
+        let wbw_failures = Arc::new(AtomicU32::new(0));
+        let wbw_circuit_open = Arc::new(AtomicBool::new(false));
         let notify_hwnd = Arc::new(Mutex::new(0isize));
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerMsg>();
 
         let cur_clone = Arc::clone(&current);
         let cache_clone = Arc::clone(&cache);
         let gen_clone = Arc::clone(&generation);
+        let fail_clone = Arc::clone(&wbw_failures);
+        let open_clone = Arc::clone(&wbw_circuit_open);
         let hwnd_clone = Arc::clone(&notify_hwnd);
 
         let _ = thread::Builder::new()
             .name("wacisland-lyrics".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                lyrics_worker_loop(cmd_rx, cur_clone, cache_clone, gen_clone, hwnd_clone);
+                lyrics_worker_loop(
+                    cmd_rx,
+                    cur_clone,
+                    cache_clone,
+                    gen_clone,
+                    fail_clone,
+                    open_clone,
+                    hwnd_clone,
+                );
             });
 
         Self {
             current,
             cache,
             generation,
+            wbw_failures,
+            wbw_circuit_open,
             active_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             last_sig: Mutex::new(None),
             cmd_tx,
             notify_hwnd,
         }
+    }
+
+    pub fn is_wbw_auto_disabled(&self) -> bool {
+        self.wbw_circuit_open.load(Ordering::Relaxed)
+    }
+
+    /// Resets the runtime word-by-word circuit breaker (e.g. when user manually toggles the switch).
+    pub fn reset_wbw_circuit(&self) {
+        self.wbw_failures.store(0, Ordering::Relaxed);
+        self.wbw_circuit_open.store(false, Ordering::Relaxed);
     }
 
     pub fn set_notify_hwnd(&self, hwnd: HWND) {
@@ -290,11 +347,22 @@ impl LyricController {
         }
 
         let track_key = make_track_key(&media.app_id, &media.title, &media.artist);
+        // If the user explicitly toggled word-by-word OFF and then back ON, reset the runtime breaker
+        if cfg.word_by_word_lyrics
+            && self.is_wbw_auto_disabled()
+            && self.last_sig.lock().is_ok_and(|g| {
+                g.as_ref().is_some_and(|prev| !prev.want_wbw && prev.track_key == track_key)
+            })
+        {
+            self.reset_wbw_circuit();
+        }
+        let want_wbw = cfg.word_by_word_lyrics && !self.is_wbw_auto_disabled();
         let sig = RequestSignature {
             track_revision: media.track_revision,
             track_key: track_key.clone(),
             mode: cfg.lyrics_source_mode,
             manual_source: cfg.lyrics_manual_source,
+            want_wbw,
         };
         {
             let Ok(mut last) = self.last_sig.lock() else {
@@ -337,7 +405,12 @@ impl LyricController {
 
         // 0ms synchronous LRU cache lookup: instant keep-alive when switching back to a
         // previously fetched session (eliminates 60ms blank flash & unnecessary worker hops).
-        let cache_key = CacheKey::from_request(cfg.lyrics_source_mode, cfg.lyrics_manual_source, &query);
+        let cache_key = CacheKey::from_request(
+            cfg.lyrics_source_mode,
+            cfg.lyrics_manual_source,
+            want_wbw,
+            &query,
+        );
         if let Ok(mut cache) = self.cache.lock() {
             if let Some(pos) = cache.iter().position(|(k, _)| k == &cache_key) {
                 if let Some((_, cached)) = cache.remove(pos) {
@@ -367,6 +440,7 @@ impl LyricController {
             query,
             mode: cfg.lyrics_source_mode,
             manual_source: cfg.lyrics_manual_source,
+            want_wbw,
             cancel,
         }));
     }
@@ -403,6 +477,8 @@ fn lyrics_worker_loop(
     current: Arc<Mutex<Option<Arc<LyricTrack>>>>,
     shared_cache: SharedLyricCache,
     generation: Arc<AtomicU64>,
+    wbw_failures: Arc<AtomicU32>,
+    wbw_circuit_open: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
 ) {
     unsafe {
@@ -460,6 +536,7 @@ fn lyrics_worker_loop(
         let cache_key = CacheKey::from_request(
             pending_job.mode,
             pending_job.manual_source,
+            pending_job.want_wbw,
             &pending_job.query,
         );
 
@@ -503,10 +580,15 @@ fn lyrics_worker_loop(
 
         let t0 = Instant::now();
         let fetched = match pending_job.mode {
-            LyricSourceMode::Auto => fetch_auto_concurrent(&pending_job.query, &pending_job.cancel),
+            LyricSourceMode::Auto => fetch_auto_concurrent(
+                &pending_job.query,
+                pending_job.want_wbw,
+                &pending_job.cancel,
+            ),
             LyricSourceMode::Manual => fetch_from_source(
                 pending_job.manual_source,
                 &pending_job.query,
+                pending_job.want_wbw,
                 &pending_job.cancel,
                 t0 + HARD_TIMEOUT,
             ),
@@ -517,6 +599,31 @@ fn lyrics_worker_loop(
             || generation.load(Ordering::SeqCst) != pending_job.generation
         {
             continue;
+        }
+
+        // Update runtime word-by-word stability circuit breaker (only on WBW-capable sources)
+        let wbw_capable_mode = pending_job.mode == LyricSourceMode::Auto
+            || matches!(
+                pending_job.manual_source,
+                LyricSource::QqMusic | LyricSource::Netease
+            );
+        if pending_job.want_wbw && wbw_capable_mode {
+            let got_wbw = fetched
+                .as_ref()
+                .is_some_and(|m| has_word_by_word_data(&m.lines));
+            if got_wbw {
+                wbw_failures.store(0, Ordering::Relaxed);
+            } else {
+                let count = wbw_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                if count >= WBW_CIRCUIT_BREAKER_THRESHOLD {
+                    if !wbw_circuit_open.swap(true, Ordering::Relaxed) {
+                        logger::warn(
+                            "LYRICS",
+                            "Word-by-word lyrics unavailable for 5 consecutive tracks; auto-disabled until next restart",
+                        );
+                    }
+                }
+            }
         }
 
         let result_arc = fetched.map(|m| {
@@ -588,7 +695,11 @@ fn lyrics_worker_loop(
 /// Concurrently queries QQ Music, NetEase, and LRCLIB, scores all returning matches,
 /// prioritizes QQ Music on ties/near-ties, decides within <=900ms if >=1 source returned,
 /// and enforces a strict <=2.8s hard timeout.
-pub fn fetch_auto_concurrent(query: &TrackQuery, parent_cancel: &Arc<AtomicBool>) -> Option<SourceMatch> {
+pub fn fetch_auto_concurrent(
+    query: &TrackQuery,
+    want_wbw: bool,
+    parent_cancel: &Arc<AtomicBool>,
+) -> Option<SourceMatch> {
     let start = Instant::now();
     let fast_deadline = start + AUTO_FAST_WINDOW;
     let hard_deadline = start + HARD_TIMEOUT;
@@ -615,7 +726,7 @@ pub fn fetch_auto_concurrent(query: &TrackQuery, parent_cancel: &Arc<AtomicBool>
                 } else {
                     // Use a local AtomicBool bridged via short polling in http_request:
                     // we pass b_cancel directly and the coordinator propagates p_cancel into b_cancel.
-                    fetch_from_source(source, &q, &b_cancel, hard_deadline)
+                    fetch_from_source(source, &q, want_wbw, &b_cancel, hard_deadline)
                 };
                 let _ = tx_c.send(res);
             });
@@ -934,8 +1045,8 @@ mod tests {
             source,
             score,
             lines: vec![
-                LyricLine { time_secs: 1.0, text: "line 1".into(), explicit_interlude_after: false },
-                LyricLine { time_secs: 5.0, text: "line 2".into(), explicit_interlude_after: false },
+                LyricLine { time_secs: 1.0, text: "line 1".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 5.0, text: "line 2".into(), explicit_interlude_after: false, words: Vec::new() },
             ],
             duration_secs: Some(200.0),
             matched_title: "Song".into(),
@@ -1025,9 +1136,9 @@ mod tests {
             source: LyricSource::QqMusic,
             score: 90,
             lines: vec![
-                LyricLine { time_secs: 10.0, text: "A".into(), explicit_interlude_after: false },
-                LyricLine { time_secs: 20.0, text: "B".into(), explicit_interlude_after: false },
-                LyricLine { time_secs: 30.0, text: "C".into(), explicit_interlude_after: false },
+                LyricLine { time_secs: 10.0, text: "A".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 20.0, text: "B".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 30.0, text: "C".into(), explicit_interlude_after: false, words: Vec::new() },
             ],
             duration_secs: Some(200.0),
         };
@@ -1045,25 +1156,25 @@ mod tests {
             source: LyricSource::QqMusic,
             score: 100,
             lines: vec![
-                LyricLine { time_secs: 0.0, text: "晴天 - 周杰伦".into(), explicit_interlude_after: false },
-                LyricLine { time_secs: 28.0, text: "故事的小黄花".into(), explicit_interlude_after: false },
-                LyricLine { time_secs: 33.0, text: "从出生那年就飘着".into(), explicit_interlude_after: false },
-                LyricLine { time_secs: 50.0, text: "刮风这天我试过握着你手".into(), explicit_interlude_after: false },
+                LyricLine { time_secs: 0.0, text: "晴天 - 周杰伦".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 28.0, text: "故事的小黄花".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 33.0, text: "从出生那年就飘着".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 50.0, text: "刮风这天我试过握着你手".into(), explicit_interlude_after: false, words: Vec::new() },
             ],
             duration_secs: Some(269.0),
         };
         // Early intro shows credit line; final 3.2s triggers KTV countdown
-        assert_eq!(track.display_cue_at(10.0), LyricDisplayCue::Line("晴天 - 周杰伦"));
-        assert!(matches!(track.display_cue_at(25.5), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.5).abs() < 0.01));
+        assert_eq!(track.display_cue_at(10.0, true), LyricDisplayCue::Line { text: "晴天 - 周杰伦", karaoke_scan: None });
+        assert!(matches!(track.display_cue_at(25.5, true), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.5).abs() < 0.01));
         // Normal singing gap (5s < 10.5s): holds current line all the way until next line arrives
-        assert_eq!(track.display_cue_at(28.0), LyricDisplayCue::Line("故事的小黄花"));
-        assert_eq!(track.display_cue_at(32.9), LyricDisplayCue::Line("故事的小黄花"));
+        assert_eq!(track.display_cue_at(28.0, true), LyricDisplayCue::Line { text: "故事的小黄花", karaoke_scan: None });
+        assert_eq!(track.display_cue_at(32.9, true), LyricDisplayCue::Line { text: "故事的小黄花", karaoke_scan: None });
         // Interlude gap (17s >= 10.5s): holds last sung line until 3.2s before chorus, then countdown
-        assert_eq!(track.display_cue_at(45.0), LyricDisplayCue::Line("从出生那年就飘着"));
-        assert!(matches!(track.display_cue_at(48.0), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.0).abs() < 0.01));
-        assert_eq!(track.display_cue_at(50.0), LyricDisplayCue::Line("刮风这天我试过握着你手"));
+        assert_eq!(track.display_cue_at(45.0, true), LyricDisplayCue::Line { text: "从出生那年就飘着", karaoke_scan: None });
+        assert!(matches!(track.display_cue_at(48.0, true), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.0).abs() < 0.01));
+        assert_eq!(track.display_cue_at(50.0, true), LyricDisplayCue::Line { text: "刮风这天我试过握着你手", karaoke_scan: None });
         // End-of-song outro residue guard: clears final lyric once track reaches end
-        assert_eq!(track.display_cue_at(268.8), LyricDisplayCue::None);
+        assert_eq!(track.display_cue_at(268.8, true), LyricDisplayCue::None);
     }
 
     #[test]
@@ -1151,7 +1262,7 @@ mod tests {
         let q_all = build_track_query("十年", "陈奕迅", "黑白灰", 205.0);
         for src in [LyricSource::QqMusic, LyricSource::Netease, LyricSource::LrcLib] {
             let t0 = Instant::now();
-            let res = fetch_from_source(src, &q_all, &cancel, t0 + HARD_TIMEOUT);
+            let res = fetch_from_source(src, &q_all, true, &cancel, t0 + HARD_TIMEOUT);
             let ms = t0.elapsed().as_millis();
             let matched = res.unwrap_or_else(|| panic!("{src:?} returned no synced lyrics ({ms}ms)"));
             eprintln!(
@@ -1171,7 +1282,7 @@ mod tests {
 
         // Auto concurrent mode on Track 1 (all 3 sources in parallel, fast decision <= 1000ms)
         let t0 = Instant::now();
-        let auto = fetch_auto_concurrent(&q_all, &cancel).expect("auto concurrent match");
+        let auto = fetch_auto_concurrent(&q_all, true, &cancel).expect("auto concurrent match");
         let auto_ms = t0.elapsed().as_millis();
         eprintln!(
             "[LIVE] AUTO(十年) -> winner={} score={} lines={} elapsed={}ms",
@@ -1186,7 +1297,7 @@ mod tests {
         // Track 2: Jay Chou (NetEase has only covers -> must reject covers; QQ wins fast < 1s)
         let q_jay = build_track_query("晴天", "周杰伦", "叶惠美", 269.0);
         let t1 = Instant::now();
-        let auto_jay = fetch_auto_concurrent(&q_jay, &cancel).expect("auto jay match");
+        let auto_jay = fetch_auto_concurrent(&q_jay, true, &cancel).expect("auto jay match");
         let jay_ms = t1.elapsed().as_millis();
         eprintln!(
             "[LIVE] AUTO(晴天) -> winner={} score={} lines={} elapsed={}ms",

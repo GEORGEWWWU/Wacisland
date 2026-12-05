@@ -141,6 +141,36 @@ impl CachedWaveLayout {
             }
         }
     }
+
+    /// Maps a UTF-16 word scan `(utf16_start, utf16_end, frac)` to an exact pixel X offset
+    /// in `0.0..=self.total_width` using DirectWrite cluster metrics.
+    fn x_for_utf16_scan(&self, utf16_start: usize, utf16_end: usize, frac: f32) -> f32 {
+        if self.clusters.is_empty() || self.total_width <= 0.0 {
+            return 0.0;
+        }
+        let x_at = |u16_idx: usize| -> f32 {
+            if u16_idx == 0 {
+                return 0.0;
+            }
+            for c in &self.clusters {
+                if u16_idx <= c.utf16_start {
+                    return c.x_offset;
+                }
+                if u16_idx < c.utf16_end {
+                    let span = (c.utf16_end - c.utf16_start).max(1) as f32;
+                    let sub = (u16_idx - c.utf16_start) as f32 / span;
+                    return c.x_offset + c.width * sub;
+                }
+            }
+            self.total_width
+        };
+        let x0 = x_at(utf16_start);
+        if utf16_end <= utf16_start {
+            return x0;
+        }
+        let x1 = x_at(utf16_end);
+        lerp(x0, x1, clamp01(frac))
+    }
 }
 
 /// Exact closed-form unit damped harmonic spring response (0 -> 1) at time `t >= 0`.
@@ -279,6 +309,8 @@ pub struct LyricRenderState<'a> {
     /// Countdown remaining seconds in `(0.0, COUNTDOWN_WINDOW_SECS]` when showing KTV dots.
     pub countdown_remaining: f32,
     pub horizontal_offset: f32,
+    /// Optional word-by-word Karaoke scan `(utf16_start, utf16_end, frac)` for `current` line.
+    pub karaoke_scan: Option<(usize, usize, f32)>,
 }
 
 impl Default for LyricRenderState<'_> {
@@ -292,6 +324,7 @@ impl Default for LyricRenderState<'_> {
             transition_mode: LyricTransition::SlideBlur,
             countdown_remaining: 0.0,
             horizontal_offset: 0.0,
+            karaoke_scan: None,
         }
     }
 }
@@ -1976,15 +2009,19 @@ impl IslandRenderer {
             lyrics.transition_mode,
             LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
         );
-        // Pre-sync cached per-character DirectWrite cluster metrics for wave modes (zero per-frame alloc)
-        if has_lyric && lyrics.transitioning && is_wave_mode && lyric_alpha > 0.01 {
-            if let LyricContent::Text(out_txt) = lyrics.outgoing {
-                self.wave_out_cache
-                    .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
+        // Pre-sync cached per-character DirectWrite cluster metrics for wave modes AND Karaoke scan (zero per-frame alloc)
+        if has_lyric && lyric_alpha > 0.01 {
+            if lyrics.transitioning && is_wave_mode {
+                if let LyricContent::Text(out_txt) = lyrics.outgoing {
+                    self.wave_out_cache
+                        .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
+                }
             }
-            if let LyricContent::Text(in_txt) = lyrics.current {
-                self.wave_in_cache
-                    .sync(gpu, &self.fmt_compact_lyric_leading, in_txt);
+            if (lyrics.transitioning && is_wave_mode) || lyrics.karaoke_scan.is_some() {
+                if let LyricContent::Text(in_txt) = lyrics.current {
+                    self.wave_in_cache
+                        .sync(gpu, &self.fmt_compact_lyric_leading, in_txt);
+                }
             }
         }
 
@@ -2085,6 +2122,7 @@ impl IslandRenderer {
                                 center_x,
                                 LYRIC_BLUR_LANE_H * 0.5,
                                 lyrics.countdown_remaining,
+                                None,
                             ) {
                                 prepared_lyric_out = Some((bmp, WAVE_BLUR_SIGMA, lyric_bmp_w_dip));
                             }
@@ -2097,6 +2135,7 @@ impl IslandRenderer {
                             center_x,
                             LYRIC_BLUR_LANE_H * 0.5 + kin_out.dy,
                             lyrics.countdown_remaining,
+                            None,
                         ) {
                             prepared_lyric_out = Some((bmp, kin_out.blur_sigma, lyric_bmp_w_dip));
                         }
@@ -2117,6 +2156,7 @@ impl IslandRenderer {
                                 center_x + lyrics.horizontal_offset,
                                 LYRIC_BLUR_LANE_H * 0.5,
                                 lyrics.countdown_remaining,
+                                lyrics.karaoke_scan,
                             ) {
                                 prepared_lyric_in = Some((bmp, WAVE_BLUR_SIGMA, lyric_bmp_w_dip));
                             }
@@ -2129,6 +2169,7 @@ impl IslandRenderer {
                             center_x + lyrics.horizontal_offset,
                             LYRIC_BLUR_LANE_H * 0.5 + kin_in.dy,
                             lyrics.countdown_remaining,
+                            lyrics.karaoke_scan,
                         ) {
                             prepared_lyric_in = Some((bmp, kin_in.blur_sigma, lyric_bmp_w_dip));
                         }
@@ -2199,6 +2240,7 @@ impl IslandRenderer {
                                     center_x,
                                     LYRIC_BLUR_LANE_H * 0.5,
                                     0.0,
+                                    None,
                                 ) {
                                     prepared_xiaoyu_blur =
                                         Some((bmp, WAVE_BLUR_SIGMA, bmp_w_dip));
@@ -2730,6 +2772,7 @@ impl IslandRenderer {
                     center_y,
                     0.0,
                     pass,
+                    None,
                 );
             }
         }
@@ -2750,6 +2793,7 @@ impl IslandRenderer {
         center_x: f32,
         center_y: f32,
         countdown_remaining: f32,
+        karaoke_scan: Option<(usize, usize, f32)>,
     ) -> bool {
         unsafe {
             dc.SetTarget(target);
@@ -2757,7 +2801,16 @@ impl IslandRenderer {
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            self.draw_lyric_slot_direct(dc, slot, tone, alpha, center_x, center_y, countdown_remaining);
+            self.draw_lyric_slot_direct(
+                dc,
+                slot,
+                tone,
+                alpha,
+                center_x,
+                center_y,
+                countdown_remaining,
+                karaoke_scan,
+            );
             dc.EndDraw(None, None).is_ok()
         }
     }
@@ -2772,6 +2825,7 @@ impl IslandRenderer {
         center_x: f32,
         center_y: f32,
         countdown_remaining: f32,
+        karaoke_scan: Option<(usize, usize, f32)>,
     ) {
         if alpha <= 0.005 {
             return;
@@ -2779,9 +2833,6 @@ impl IslandRenderer {
         match slot {
             LyricContent::Empty => {}
             LyricContent::Text(text) => {
-                unsafe {
-                    self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
-                }
                 let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
                 let cached = self.cached_lyric_text == text;
                 let half_width = if cached {
@@ -2795,6 +2846,47 @@ impl IslandRenderer {
                     right: center_x + half_width,
                     bottom: text_cy + 8.5,
                 };
+                if let Some((u16_s, u16_e, frac)) = karaoke_scan {
+                    if self.wave_in_cache.text == text && self.wave_in_cache.total_width > 0.5 {
+                        let line_left = center_x - self.wave_in_cache.total_width * 0.5;
+                        let scan_dx = self.wave_in_cache.x_for_utf16_scan(u16_s, u16_e, frac);
+                        // Pass 1: dimmed unsung base
+                        unsafe {
+                            self.solid_brush
+                                .SetColor(&rgba(tone, tone, tone, alpha * 0.42));
+                        }
+                        if cached {
+                            draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                        } else {
+                            draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                        }
+                        // Pass 2: crisp bright Karaoke highlight clipped strictly to [line_left .. scan_x]
+                        if scan_dx > 0.25 {
+                            let sung_clip = D2D_RECT_F {
+                                left: line_left - 2.0,
+                                top: text_cy - 10.0,
+                                right: line_left + scan_dx,
+                                bottom: text_cy + 10.0,
+                            };
+                            unsafe {
+                                dc.PushAxisAlignedClip(&sung_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
+                            }
+                            if cached {
+                                draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                            } else {
+                                draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                            }
+                            unsafe {
+                                dc.PopAxisAlignedClip();
+                            }
+                        }
+                        return;
+                    }
+                }
+                unsafe {
+                    self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
+                }
                 if cached {
                     draw_text_utf16_no_snap(
                         dc,
@@ -2879,6 +2971,7 @@ impl IslandRenderer {
         center_x: f32,
         center_y: f32,
         countdown_remaining: f32,
+        karaoke_scan: Option<(usize, usize, f32)>,
     ) -> bool {
         unsafe {
             dc.SetTarget(target);
@@ -2898,6 +2991,7 @@ impl IslandRenderer {
                 center_y,
                 countdown_remaining,
                 WaveBlurPass::BlurOnly,
+                karaoke_scan,
             );
             dc.EndDraw(None, None).is_ok() && drew_any
         }
@@ -2919,6 +3013,7 @@ impl IslandRenderer {
         center_y: f32,
         countdown_remaining: f32,
         pass: WaveBlurPass,
+        karaoke_scan: Option<(usize, usize, f32)>,
     ) -> bool {
         if base_alpha <= 0.005 {
             return false;
@@ -2944,7 +3039,18 @@ impl IslandRenderer {
                         WaveBlurPass::CrispOnly => 1.0 - blur_w,
                         WaveBlurPass::BlurOnly => blur_w,
                     };
-                    let final_a = base_alpha * char_alpha * pass_w;
+                    let karaoke_mul = if let Some((u16_s, u16_e, frac)) = karaoke_scan {
+                        if cluster.utf16_end <= u16_s {
+                            1.0
+                        } else if cluster.utf16_start >= u16_e {
+                            0.42
+                        } else {
+                            lerp(0.42, 1.0, frac)
+                        }
+                    } else {
+                        1.0
+                    };
+                    let final_a = base_alpha * char_alpha * pass_w * karaoke_mul;
                     if final_a <= 0.006 {
                         continue;
                     }
@@ -3434,6 +3540,7 @@ impl IslandRenderer {
                     lane_center_y,
                     lyrics.countdown_remaining,
                     pass,
+                    None,
                 );
             }
             if !lyrics.current.is_empty() {
@@ -3466,6 +3573,7 @@ impl IslandRenderer {
                     lane_center_y,
                     lyrics.countdown_remaining,
                     pass,
+                    lyrics.karaoke_scan,
                 );
             }
         } else if lyrics.transitioning {
@@ -3490,6 +3598,7 @@ impl IslandRenderer {
                         lane_center_x,
                         lane_center_y + kin_out.dy,
                         lyrics.countdown_remaining,
+                        None,
                     );
                 }
             }
@@ -3514,6 +3623,7 @@ impl IslandRenderer {
                         incoming_x,
                         lane_center_y + kin_in.dy,
                         lyrics.countdown_remaining,
+                        lyrics.karaoke_scan,
                     );
                 }
             }
@@ -3526,6 +3636,7 @@ impl IslandRenderer {
                 incoming_x,
                 lane_center_y,
                 lyrics.countdown_remaining,
+                lyrics.karaoke_scan,
             );
         }
 

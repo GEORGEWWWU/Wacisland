@@ -371,6 +371,7 @@ pub enum ResetField {
     ShowIdle,
     IdleContent,
     LyricsEnabled,
+    WordByWordLyrics,
     LyricsOffset,
     LyricSourceMode,
     LyricManualSource,
@@ -441,6 +442,7 @@ impl ResetField {
                 }
             }
             Self::LyricsEnabled => cfg.lyrics_enabled != def.lyrics_enabled,
+            Self::WordByWordLyrics => cfg.word_by_word_lyrics != def.word_by_word_lyrics,
             Self::LyricsOffset => (cfg.lyrics_offset_secs - def.lyrics_offset_secs).abs() > 0.01,
             Self::LyricSourceMode => cfg.lyrics_source_mode != def.lyrics_source_mode,
             Self::LyricManualSource => cfg.lyrics_manual_source != def.lyrics_manual_source,
@@ -511,6 +513,7 @@ impl ResetField {
                 }
             }
             Self::LyricsEnabled => cfg.lyrics_enabled = def.lyrics_enabled,
+            Self::WordByWordLyrics => cfg.word_by_word_lyrics = def.word_by_word_lyrics,
             Self::LyricsOffset => cfg.lyrics_offset_secs = def.lyrics_offset_secs,
             Self::LyricSourceMode => cfg.lyrics_source_mode = def.lyrics_source_mode,
             Self::LyricManualSource => cfg.lyrics_manual_source = def.lyrics_manual_source,
@@ -567,6 +570,7 @@ pub enum ControlId {
     ToggleVisualizer,
     ToggleShowIdle,
     ToggleLyricsEnabled,
+    ToggleWordByWordLyrics,
     BtnLyricOffsetMinus,
     BtnLyricOffsetPlus,
     Dropdown(DropdownKind),
@@ -962,6 +966,7 @@ impl SettingsWindow {
                     | ControlId::ToggleVisualizer
                     | ControlId::ToggleShowIdle
                     | ControlId::ToggleLyricsEnabled
+                    | ControlId::ToggleWordByWordLyrics
                     | ControlId::BtnLyricOffsetMinus
                     | ControlId::BtnLyricOffsetPlus
                     | ControlId::Dropdown(_)
@@ -1285,6 +1290,15 @@ impl SettingsWindow {
                 cfg.lyrics_enabled = !cfg.lyrics_enabled;
                 cfg.save();
                 logger::info("SETTINGS", &format!("Lyrics enabled -> {}", cfg.lyrics_enabled));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleWordByWordLyrics => {
+                cfg.word_by_word_lyrics = !cfg.word_by_word_lyrics;
+                cfg.save();
+                logger::info(
+                    "SETTINGS",
+                    &format!("Word-by-word lyrics -> {}", cfg.word_by_word_lyrics),
+                );
                 SettingsAction::ConfigChanged
             }
             ControlId::BtnLyricOffsetMinus => {
@@ -2361,9 +2375,9 @@ impl SettingsWindow {
         let lyric_rows = if !cfg.lyrics_enabled {
             1.0
         } else if cfg.lyrics_source_mode == LyricSourceMode::Manual {
-            5.0
+            6.0
         } else {
-            4.0
+            5.0
         };
 
         let view_top = 62.0;
@@ -2436,6 +2450,24 @@ impl SettingsWindow {
         lidx += 1.0;
 
         if cfg.lyrics_enabled {
+            // 1b) Word-by-word Karaoke scan highlight switch (default ON)
+            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
+            let lrw = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lrw, IconKind::Sparkles,
+                "逐字歌词",
+                "卡拉OK扫描逐字高亮，与所有歌词过渡效果及延迟调整兼容",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let ltw = Rect { x: lrw.x + lrw.w - 78.0, y: lrw.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+            push_zone_clipped(&mut self.zones, ControlId::ToggleWordByWordLyrics, ltw);
+            draw_toggle(
+                &self.dc, ltw, cfg.word_by_word_lyrics,
+                self.hovered == Some(ControlId::ToggleWordByWordLyrics), theme,
+            );
+            self.push_reset_btn_clipped(lrw, ResetField::WordByWordLyrics, cfg, theme, view_top);
+            lidx += 1.0;
+
             // 2) Lyrics delay offset: [ - ]  0.0s  [ + ]  [ Reset ]
             self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lr1 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
