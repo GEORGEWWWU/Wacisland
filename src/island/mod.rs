@@ -50,6 +50,7 @@ use crate::xiaoyu::{
     XiaoyuController, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W, XIAOYU_EXPANDED_H,
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
+use crate::power::PowerBanner;
 use crate::toast::ToastNotification;
 use region::PillRegion;
 use side::{
@@ -356,6 +357,8 @@ pub struct IslandWindow {
     last_position: IslandPosition,
     active_toast: Option<ToastNotification>,
     toast_expires_at: Option<Instant>,
+    active_power_banner: Option<PowerBanner>,
+    power_banner_expires_at: Option<Instant>,
 
     // Real-time synced lyrics timeline & nonlinear spring transition state
     lyric_timeline: LyricTimeline,
@@ -586,6 +589,8 @@ impl IslandWindow {
                 last_position: cfg.island_position,
                 active_toast: None,
                 toast_expires_at: None,
+                active_power_banner: None,
+                power_banner_expires_at: None,
                 lyric_timeline: LyricTimeline::new(),
                 lyric_track_rev: 0,
                 lyric_track_key: String::new(),
@@ -612,6 +617,15 @@ impl IslandWindow {
     pub fn show_toast(&mut self, notif: ToastNotification) {
         self.active_toast = Some(notif);
         self.toast_expires_at = Some(Instant::now() + Duration::from_secs(5));
+        self.expanded = false;
+        self.expand_hover_bridge = None;
+        self.dirty = true;
+    }
+
+    pub fn show_power_banner(&mut self, banner: PowerBanner) {
+        self.active_power_banner = Some(banner);
+        self.power_banner_expires_at =
+            Some(Instant::now() + Duration::from_millis(banner.duration_ms()));
         self.expanded = false;
         self.expand_hover_bridge = None;
         self.dirty = true;
@@ -1017,6 +1031,7 @@ impl IslandWindow {
 
     fn lyric_countdown_visible(&self) -> bool {
         self.active_toast.is_none()
+            && self.active_power_banner.is_none()
             && self.last_position.is_side() == self.expanded
             && matches!(self.lyric_current, LyricSlotOwned::Countdown)
     }
@@ -1520,7 +1535,17 @@ impl IslandWindow {
                 self.dirty = true;
             }
         }
-        self.apply_config_visibility(cfg, media.has_session || self.active_toast.is_some());
+        if let Some(exp) = self.power_banner_expires_at {
+            if Instant::now() >= exp {
+                self.active_power_banner = None;
+                self.power_banner_expires_at = None;
+                self.dirty = true;
+            }
+        }
+        self.apply_config_visibility(
+            cfg,
+            media.has_session || self.active_toast.is_some() || self.active_power_banner.is_some(),
+        );
         self.renderer.expire_blur_surface();
         if !self.is_visible {
             self.set_frame_timer(0);
@@ -1534,7 +1559,11 @@ impl IslandWindow {
         self.last_frame_at = now;
 
         let allow_blur = self.motion_enabled && cfg.transition_blur && !cfg.performance_mode;
-        if !self.expanded || self.active_toast.is_some() || !media.has_session {
+        if !self.expanded
+            || self.active_toast.is_some()
+            || self.active_power_banner.is_some()
+            || !media.has_session
+        {
             self.pager.cancel();
         }
         let pager_active = self.pager.update(dt, media, allow_blur);
@@ -1585,7 +1614,8 @@ impl IslandWindow {
 
         let mut lyric_just_started = false;
         let effective_transition = cfg.effective_lyric_transition();
-        let lyric_lane_visible = self.active_toast.is_none() && side_mode == self.expanded;
+        let lyric_lane_visible =
+            self.active_toast.is_none() && self.active_power_banner.is_none() && side_mode == self.expanded;
 
         if let Some(track) = matched_lyric_track {
             self.lyric_countdown_remaining = match next_cue {
@@ -1835,7 +1865,9 @@ impl IslandWindow {
             self.side_lyric_scroll_since = None;
             (0.0, false)
         };
-        let (mut target_w, target_h, target_r, target_morph) = if let Some(ref notif) = self.active_toast {
+        let (mut target_w, target_h, target_r, target_morph) = if self.active_power_banner.is_some() {
+            (228.0, 36.0, 18.0, 0.0)
+        } else if let Some(ref notif) = self.active_toast {
             let max_toast_w = if side_mode { SIDE_CANVAS_W - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
             let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
             (tw, 54.0, 27.0, 0.0)
@@ -2077,6 +2109,7 @@ impl IslandWindow {
 
         let xiaoyu_frame = if !media.has_session
             && self.active_toast.is_none()
+            && self.active_power_banner.is_none()
             && self.xiaoyu.is_visible()
         {
             Some(
@@ -2111,6 +2144,7 @@ impl IslandWindow {
             self.pressed_target,
             self.seek_preview,
             self.active_toast.as_ref(),
+            self.active_power_banner,
             self.pager.slide_spring.value,
             self.pager.opacity,
             self.pager.blur_pulse,

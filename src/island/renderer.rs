@@ -1,8 +1,8 @@
 use std::time::Instant;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_BORDER_MODE_HARD, D2D1_BORDER_MODE_SOFT, D2D1_COMPOSITE_MODE_SOURCE_OVER,
-    D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_BORDER_MODE_HARD, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1Geometry, ID2D1RadialGradientBrush,
@@ -29,6 +29,7 @@ use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::gfx::{rgba, GpuContext};
 use crate::physics::{clamp01, lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
+use crate::power::{PowerBanner, PowerBannerKind};
 use crate::toast::ToastNotification;
 use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
 
@@ -1315,6 +1316,400 @@ impl IslandRenderer {
         }
     }
 
+    fn draw_power_banner_content(
+        &mut self,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        banner: PowerBanner,
+        pill: Rect,
+    ) {
+        let is_dark = cfg.is_dark_effective();
+        let primary = if is_dark {
+            rgba(0.98, 0.98, 1.0, 0.98)
+        } else {
+            rgba(0.07, 0.07, 0.10, 0.96)
+        };
+        let (accent, halo, battery_fill, outline) = match banner.kind {
+            PowerBannerKind::Charging => {
+                let green = if is_dark {
+                    rgba(0.188, 0.820, 0.345, 1.0)
+                } else {
+                    rgba(0.141, 0.541, 0.239, 1.0)
+                };
+                (
+                    green,
+                    rgba(0.188, 0.820, 0.345, if is_dark { 0.18 } else { 0.14 }),
+                    green,
+                    if is_dark {
+                        rgba(0.55, 0.95, 0.65, 0.52)
+                    } else {
+                        rgba(0.141, 0.541, 0.239, 0.45)
+                    },
+                )
+            }
+            PowerBannerKind::LowBattery => {
+                let red = if is_dark {
+                    rgba(1.0, 0.271, 0.227, 1.0)
+                } else {
+                    rgba(0.843, 0.0, 0.082, 1.0)
+                };
+                (
+                    red,
+                    rgba(1.0, 0.271, 0.227, if is_dark { 0.18 } else { 0.13 }),
+                    red,
+                    if is_dark {
+                        rgba(1.0, 0.55, 0.52, 0.55)
+                    } else {
+                        rgba(0.843, 0.0, 0.082, 0.45)
+                    },
+                )
+            }
+            PowerBannerKind::Unplugged => {
+                let low = banner.percent <= 20;
+                let col = if low {
+                    if is_dark {
+                        rgba(1.0, 0.624, 0.039, 1.0)
+                    } else {
+                        rgba(0.78, 0.44, 0.0, 1.0)
+                    }
+                } else if is_dark {
+                    rgba(0.92, 0.93, 0.96, 0.92)
+                } else {
+                    rgba(0.15, 0.16, 0.20, 0.90)
+                };
+                (
+                    col,
+                    if is_dark {
+                        rgba(1.0, 1.0, 1.0, 0.10)
+                    } else {
+                        rgba(0.0, 0.0, 0.0, 0.07)
+                    },
+                    col,
+                    if is_dark {
+                        rgba(1.0, 1.0, 1.0, 0.42)
+                    } else {
+                        rgba(0.0, 0.0, 0.0, 0.34)
+                    },
+                )
+            }
+        };
+
+        // Left circular icon badge (iOS Dynamic Island style)
+        let badge_r = 10.5;
+        let badge_cx = pill.x + 12.0 + badge_r;
+        let badge_cy = pill.y + pill.h * 0.5;
+        unsafe {
+            self.solid_brush.SetColor(&halo);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: badge_cx, y: badge_cy },
+                    radiusX: badge_r,
+                    radiusY: badge_r,
+                },
+                &self.solid_brush,
+            );
+        }
+        match banner.kind {
+            PowerBannerKind::Charging => {
+                self.draw_ios_cable_icon(dc, badge_cx, badge_cy, accent, false, is_dark);
+            }
+            PowerBannerKind::Unplugged => {
+                self.draw_ios_cable_icon(dc, badge_cx, badge_cy, accent, true, is_dark);
+            }
+            PowerBannerKind::LowBattery => {
+                // Crisp iOS exclamation glyph inside red soft badge
+                unsafe {
+                    self.solid_brush.SetColor(&accent);
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: badge_cx - 1.05,
+                                top: badge_cy - 5.2,
+                                right: badge_cx + 1.05,
+                                bottom: badge_cy + 1.4,
+                            },
+                            radiusX: 1.05,
+                            radiusY: 1.05,
+                        },
+                        &self.solid_brush,
+                    );
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: badge_cx, y: badge_cy + 4.1 },
+                            radiusX: 1.2,
+                            radiusY: 1.2,
+                        },
+                        &self.solid_brush,
+                    );
+                }
+            }
+        }
+
+        // Right iOS horizontal battery icon
+        let bat_w = 26.0;
+        let bat_h = 12.8;
+        let nub_gap = 1.1;
+        let nub_w = 1.8;
+        let bat_x = pill.x + pill.w - 13.0 - nub_w - nub_gap - bat_w;
+        let bat_y = pill.y + (pill.h - bat_h) * 0.5;
+        self.draw_ios_battery_icon(
+            dc,
+            bat_x,
+            bat_y,
+            bat_w,
+            bat_h,
+            banner.percent,
+            banner.kind == PowerBannerKind::Charging,
+            outline,
+            battery_fill,
+            is_dark,
+        );
+
+        // Percentage text right next to battery
+        let pct_w = 40.0;
+        let pct_x = bat_x - 5.5 - pct_w;
+        let pct_text = format!("{}%", banner.percent);
+        unsafe { self.solid_brush.SetColor(&accent); }
+        draw_text(
+            dc,
+            &pct_text,
+            &self.fmt_toast_app,
+            Rect {
+                x: pct_x,
+                y: pill.y,
+                w: pct_w,
+                h: pill.h,
+            }
+            .d2d(),
+            &self.solid_brush,
+        );
+
+        // Left status label
+        let label_x = badge_cx + badge_r + 7.5;
+        let label_w = (pct_x - label_x - 2.0).max(20.0);
+        unsafe { self.solid_brush.SetColor(&primary); }
+        draw_text(
+            dc,
+            banner.kind.label_zh(),
+            &self.fmt_compact_lyric_leading,
+            Rect {
+                x: label_x,
+                y: pill.y - 0.3,
+                w: label_w,
+                h: pill.h,
+            }
+            .d2d(),
+            &self.solid_brush,
+        );
+    }
+
+    fn draw_ios_cable_icon(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        cx: f32,
+        cy: f32,
+        color: D2D1_COLOR_F,
+        slashed: bool,
+        is_dark: bool,
+    ) {
+        unsafe {
+            self.solid_brush.SetColor(&color);
+            // Two precision prongs at top
+            for dx in [-1.85_f32, 1.85_f32] {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx + dx - 0.65,
+                            top: cy - 6.0,
+                            right: cx + dx + 0.65,
+                            bottom: cy - 2.5,
+                        },
+                        radiusX: 0.65,
+                        radiusY: 0.65,
+                    },
+                    &self.solid_brush,
+                );
+            }
+            // Plug housing (SF Symbols powerplug proportions)
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 3.6,
+                        top: cy - 3.0,
+                        right: cx + 3.6,
+                        bottom: cy + 2.1,
+                    },
+                    radiusX: 1.9,
+                    radiusY: 1.9,
+                },
+                &self.solid_brush,
+            );
+            // Strain-relief collar
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 1.5,
+                        top: cy + 1.5,
+                        right: cx + 1.5,
+                        bottom: cy + 3.6,
+                    },
+                    radiusX: 0.8,
+                    radiusY: 0.8,
+                },
+                &self.solid_brush,
+            );
+            // Cord stem
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 0.75,
+                        top: cy + 3.0,
+                        right: cx + 0.75,
+                        bottom: cy + 6.2,
+                    },
+                    radiusX: 0.75,
+                    radiusY: 0.75,
+                },
+                &self.solid_brush,
+            );
+            if slashed {
+                // Subtle knockout line behind diagonal slash for SF Symbols clarity
+                let cut = if is_dark {
+                    rgba(0.08, 0.08, 0.11, 0.90)
+                } else {
+                    rgba(0.95, 0.96, 0.98, 0.90)
+                };
+                self.solid_brush.SetColor(&cut);
+                dc.DrawLine(
+                    D2D_POINT_2F { x: cx - 5.2, y: cy - 5.2 },
+                    D2D_POINT_2F { x: cx + 5.2, y: cy + 5.2 },
+                    &self.solid_brush,
+                    2.6,
+                    None,
+                );
+                self.solid_brush.SetColor(&color);
+                dc.DrawLine(
+                    D2D_POINT_2F { x: cx - 5.0, y: cy - 5.0 },
+                    D2D_POINT_2F { x: cx + 5.0, y: cy + 5.0 },
+                    &self.solid_brush,
+                    1.35,
+                    None,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ios_battery_icon(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        percent: u8,
+        charging: bool,
+        outline: D2D1_COLOR_F,
+        fill: D2D1_COLOR_F,
+        is_dark: bool,
+    ) {
+        unsafe {
+            // Outer rounded capsule body
+            self.solid_brush.SetColor(&outline);
+            dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + 0.6,
+                        top: y + 0.6,
+                        right: x + w - 0.6,
+                        bottom: y + h - 0.6,
+                    },
+                    radiusX: 3.4,
+                    radiusY: 3.4,
+                },
+                &self.solid_brush,
+                1.2,
+                None,
+            );
+            // Positive terminal nub on right
+            let nub_h = 4.6;
+            let nub_y = y + (h - nub_h) * 0.5;
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + w + 1.1,
+                        top: nub_y,
+                        right: x + w + 2.9,
+                        bottom: nub_y + nub_h,
+                    },
+                    radiusX: 0.9,
+                    radiusY: 0.9,
+                },
+                &self.solid_brush,
+            );
+
+            // Inner charge fill bar
+            let inset = 2.1;
+            let max_fill_w = (w - inset * 2.0).max(2.0);
+            let frac = (percent.min(100) as f32) / 100.0;
+            let fill_w = if percent == 0 {
+                0.0
+            } else {
+                (max_fill_w * frac).max(3.0).min(max_fill_w)
+            };
+            if fill_w > 0.1 {
+                self.solid_brush.SetColor(&fill);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x + inset,
+                            top: y + inset,
+                            right: x + inset + fill_w,
+                            bottom: y + h - inset,
+                        },
+                        radiusX: 1.7,
+                        radiusY: 1.7,
+                    },
+                    &self.solid_brush,
+                );
+            }
+
+            // Crisp Apple SF-Symbols lightning bolt centered on battery when charging
+            if charging {
+                if let Ok(factory) = dc.GetFactory() {
+                    if let Ok(path) = factory.CreatePathGeometry() {
+                        if let Ok(sink) = path.Open() {
+                            let bx = x + w * 0.5;
+                            let by = y + h * 0.5;
+                            let pts = [
+                                D2D_POINT_2F { x: bx + 0.9, y: by - 4.7 },
+                                D2D_POINT_2F { x: bx - 2.7, y: by + 0.45 },
+                                D2D_POINT_2F { x: bx - 0.15, y: by + 0.45 },
+                                D2D_POINT_2F { x: bx - 0.9, y: by + 4.7 },
+                                D2D_POINT_2F { x: bx + 2.7, y: by - 0.45 },
+                                D2D_POINT_2F { x: bx + 0.15, y: by - 0.45 },
+                            ];
+                            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLines(&pts[1..]);
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                let bolt_outline = if is_dark {
+                                    rgba(0.05, 0.08, 0.06, 0.55)
+                                } else {
+                                    rgba(0.06, 0.25, 0.10, 0.45)
+                                };
+                                self.solid_brush.SetColor(&bolt_outline);
+                                dc.DrawGeometry(&path, &self.solid_brush, 1.3, None);
+                                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.99));
+                                dc.FillGeometry(&path, &self.solid_brush, None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn draw_toast_content(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -1787,6 +2182,7 @@ impl IslandRenderer {
         pressed_target: HitTarget,
         seek_preview: Option<f32>,
         toast: Option<&ToastNotification>,
+        power_banner: Option<PowerBanner>,
         page_slide_x: f32,
         page_opacity: f32,
         page_blur_pulse: f32,
@@ -2259,6 +2655,10 @@ impl IslandRenderer {
         // Draw the same layout in both modes. Only the enabled mode sends the content through
         // the blur effect, so it keeps the shared header and stable title measurement.
         let paint_content = |renderer: &mut Self| {
+            if let Some(banner) = power_banner {
+                renderer.draw_power_banner_content(dc, cfg, banner, pill);
+                return;
+            }
             if let Some(notif) = toast {
                 renderer.draw_toast_content(dc, cfg, notif, pill);
                 return;

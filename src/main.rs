@@ -9,6 +9,7 @@ mod island;
 mod logger;
 mod lyrics;
 mod physics;
+mod power;
 mod settings;
 mod smtc;
 mod toast;
@@ -55,6 +56,10 @@ use crate::gfx::backdrop::CompositionHost;
 use crate::gfx::GpuContext;
 use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_FRAME_ID};
 use crate::lyrics::{LyricController, LyricTrack, WM_APP_LYRICS_UPDATED};
+use crate::power::{
+    parse_preview_args, PowerBanner, PowerBannerKind, PowerMonitor, PBT_APMPOWERSTATUSCHANGE,
+    WM_APP_POWER_PREVIEW, WM_POWERBROADCAST,
+};
 use crate::settings::{SettingsAction, SettingsWindow, SETTINGS_TELEMETRY_TIMER_ID};
 use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
@@ -72,6 +77,7 @@ struct AppState {
     lyrics: LyricController,
     active_lyric: Option<std::sync::Arc<LyricTrack>>,
     toast: ToastController,
+    power: PowerMonitor,
     audio: AudioSpectrum,
     island: IslandWindow,
     settings: Option<SettingsWindow>,
@@ -160,6 +166,23 @@ fn main() {
     let Some(update_startup) = update::Startup::from_args() else {
         return;
     };
+    if let Some(preview) = parse_preview_args(std::env::args()) {
+        unsafe {
+            if let Ok(existing_hwnd) = FindWindowW(w!("Wacisland_MainPill_Class"), None) {
+                let mut _res: usize = 0;
+                let _ = SendMessageTimeoutW(
+                    existing_hwnd,
+                    WM_APP_POWER_PREVIEW,
+                    WPARAM(preview.kind.to_wparam()),
+                    LPARAM(preview.percent as isize),
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                    2000,
+                    Some(&mut _res),
+                );
+            }
+        }
+        return;
+    }
     logger::init();
     let started_at_sign_in = std::env::args_os().any(|arg| arg == "--autostart");
 
@@ -277,11 +300,13 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_id.clone());
     let lyrics = LyricController::start();
     let toast = ToastController::start(cfg.toast_enabled);
+    let power = PowerMonitor::new();
     let audio = AudioSpectrum::start();
     let island = IslandWindow::create(&gpu, &comp_host, &cfg, island_wndproc)?;
     unsafe {
         // Allow non-elevated secondary instances to wake an elevated primary instance across UIPI
         let _ = ChangeWindowMessageFilterEx(island.hwnd, activate_msg, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(island.hwnd, WM_APP_POWER_PREVIEW, MSGFLT_ALLOW, None);
     }
     smtc.set_notify_hwnd(island.hwnd);
     lyrics.set_notify_hwnd(island.hwnd);
@@ -300,6 +325,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         lyrics,
         active_lyric: None,
         toast,
+        power,
         audio,
         island,
         settings: None,
@@ -719,6 +745,38 @@ unsafe extern "system" fn island_wndproc(
                         );
                         app.schedule_memory_trim(8);
                     }
+                }
+                handled = true;
+            }
+            WM_POWERBROADCAST => {
+                if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
+                    if let Some(banner) = app.power.on_power_broadcast() {
+                        app.island.show_power_banner(banner);
+                        let snap = app.smtc.snapshot();
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
+                    }
+                }
+            }
+            WM_APP_POWER_PREVIEW => {
+                if let Some(kind) = PowerBannerKind::from_wparam(wparam.0) {
+                    let percent = (lparam.0 as usize).min(100) as u8;
+                    app.island.show_power_banner(PowerBanner { kind, percent });
+                    let snap = app.smtc.snapshot();
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
                 }
                 handled = true;
             }
