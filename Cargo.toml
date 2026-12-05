@@ -69,7 +69,6 @@ windows = { version = "0.58", features = [
 
 [build-dependencies]
 embed-resource = "3"
-png = "0.17"
 
 [profile.release]
 opt-level = "z"
