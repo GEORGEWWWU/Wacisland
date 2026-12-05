@@ -371,6 +371,7 @@ pub struct IslandCompositionSurface {
     last_blur: f32,
     last_rect: (f32, f32, f32, f32, f32),
     last_visible: Option<bool>,
+    last_root_opacity: f32,
     backdrop_unavailable: bool,
     use_win10_swca_fallback: bool,
     win10_host_backdrop_active: bool,
@@ -494,6 +495,7 @@ impl IslandCompositionSurface {
             last_blur: 22.0,
             last_rect: (-1.0, -1.0, -1.0, -1.0, -1.0),
             last_visible: None,
+            last_root_opacity: 1.0,
             backdrop_unavailable,
             use_win10_swca_fallback,
             win10_host_backdrop_active,
@@ -506,6 +508,21 @@ impl IslandCompositionSurface {
 
     pub fn uses_hwnd_acrylic(&self) -> bool {
         self.use_win10_swca_fallback
+    }
+
+    /// Sets the unified opacity of the root composition container (both backdrop and foreground).
+    pub fn set_root_opacity(&mut self, opacity: f32) {
+        let clamped = opacity.clamp(0.0, 1.0);
+        if (clamped - self.last_root_opacity).abs() < 0.001 {
+            return;
+        }
+        if self._root.SetOpacity(clamped).is_ok() {
+            self.last_root_opacity = clamped;
+        }
+        if self.use_win10_swca_fallback {
+            let want_swca = self.last_visible == Some(true) && clamped > 0.01;
+            let _ = set_win10_swca_acrylic(self.hwnd, want_swca, 0x0110_1012);
+        }
     }
 
     pub fn set_side_outline(&mut self, outline: &ID2D1Geometry, scale: f32) {
@@ -702,17 +719,21 @@ impl IslandCompositionSurface {
             }
         }
         if self.use_win10_swca_fallback && self.last_visible != Some(true) {
-            if set_win10_swca_acrylic(self.hwnd, true, 0x0110_1012) {
-                self.last_visible = Some(true);
-                logger::info(
-                    "GFX",
-                    &format!("Win10 SWCA Acrylic fallback attached on {}", os.os_label()),
-                );
+            if self.last_root_opacity > 0.01 {
+                if set_win10_swca_acrylic(self.hwnd, true, 0x0110_1012) {
+                    self.last_visible = Some(true);
+                    logger::info(
+                        "GFX",
+                        &format!("Win10 SWCA Acrylic fallback attached on {}", os.os_label()),
+                    );
+                } else {
+                    logger::warn(
+                        "GFX",
+                        &format!("Win10 SWCA Acrylic fallback failed on {}", os.os_label()),
+                    );
+                }
             } else {
-                logger::warn(
-                    "GFX",
-                    &format!("Win10 SWCA Acrylic fallback failed on {}", os.os_label()),
-                );
+                self.last_visible = Some(true);
             }
         }
     }

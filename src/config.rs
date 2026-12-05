@@ -169,6 +169,7 @@ pub struct AppConfig {
     pub collapse_trigger: CollapseTrigger,
     pub expand_delay_ms: u32,
     pub collapse_delay_ms: u32,
+    pub mouse_passthrough: bool,
     pub idle_content: IdleContent,
     pub side_idle_content: SideIdleContent,
     pub use_24h_time: bool,
@@ -227,6 +228,7 @@ impl Default for AppConfig {
             collapse_trigger: CollapseTrigger::Leave,
             expand_delay_ms: 100,
             collapse_delay_ms: 300,
+            mouse_passthrough: false,
             idle_content: IdleContent::Xiaoyu,
             side_idle_content: SideIdleContent::Xiaoyu,
             use_24h_time: true,
@@ -511,5 +513,15 @@ mod tests {
         assert_eq!(parsed.liquid_glass_bg_opacity, 0.25);
         assert_eq!(parsed.liquid_glass_specular_strength, 0.55);
         assert_eq!(parsed.liquid_glass_refraction_strength, 0.95);
+    }
+
+    #[test]
+    fn mouse_passthrough_defaults_off_and_round_trips() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.mouse_passthrough);
+        cfg.mouse_passthrough = true;
+        let json = serde_json::to_string(&cfg).expect("serialize mouse_passthrough");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize mouse_passthrough");
+        assert!(parsed.mouse_passthrough);
     }
 }

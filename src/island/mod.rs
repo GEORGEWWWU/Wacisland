@@ -19,12 +19,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW, RegisterClassExW, SetCursor,
-    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, HCURSOR, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    DestroyWindow, GetCursorPos, GetWindowLongW, GetWindowRect, LoadCursorW, RegisterClassExW,
+    SetCursor, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    GWL_EXSTYLE, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SPI_GETCLIENTAREAANIMATION,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::audio::SPECTRUM_BANDS;
@@ -61,6 +62,8 @@ pub const TIMER_PERF_FRAME_ID: usize = 3;
 pub(crate) const COMPACT_PILL_H: f32 = 28.0;
 const LYRIC_TRANSITION_MIN_SECS: f32 = 0.44;
 const CANVAS_SHRINK_COOLDOWN_SECS: u64 = 15;
+const PASSTHROUGH_FADE_OUT_SECS: f32 = 0.16;
+const PASSTHROUGH_FADE_IN_SECS: f32 = 0.22;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LyricSlotOwned {
@@ -314,6 +317,10 @@ pub struct IslandWindow {
     pub is_visible: bool,
     fullscreen_blocked: bool,
     fullscreen_last_checked: Option<Instant>,
+    passthrough_ex_style_active: bool,
+    passthrough_hovered: bool,
+    passthrough_fade: f32,
+    passthrough_target: f32,
     hover_target: HitTarget,
     pressed_target: HitTarget,
     pointer_inside_pill: bool,
@@ -392,8 +399,11 @@ impl IslandWindow {
             let resolved = resolve_target_monitor(&cfg.target_monitor_id);
             let monitor = resolved.active;
             let (canvas_w_dip, canvas_h_dip) = canvas_dimensions(cfg.island_position);
-            let ex_style =
+            let mut ex_style =
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            if cfg.mouse_passthrough {
+                ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            }
 
             let (hwnd, window_band) = crate::desktop::create_island_window_with_band(
                 ex_style,
@@ -544,6 +554,10 @@ impl IslandWindow {
                 is_visible: false,
                 fullscreen_blocked: false,
                 fullscreen_last_checked: None,
+                passthrough_ex_style_active: cfg.mouse_passthrough,
+                passthrough_hovered: false,
+                passthrough_fade: 1.0,
+                passthrough_target: 1.0,
                 hover_target: HitTarget::None,
                 pressed_target: HitTarget::None,
                 pointer_inside_pill: false,
@@ -705,6 +719,57 @@ impl IslandWindow {
         }
     }
 
+    fn sync_mouse_passthrough_style(&mut self, enabled: bool) {
+        if self.passthrough_ex_style_active == enabled {
+            return;
+        }
+        unsafe {
+            let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let mask = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+            let next = if enabled { cur | mask } else { cur & !mask };
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND(std::ptr::null_mut()),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        self.passthrough_ex_style_active = enabled;
+        if enabled {
+            if self.dragging_seek {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            self.dragging_seek = false;
+            self.seek_preview = None;
+            self.hover_target = HitTarget::None;
+            self.pressed_target = HitTarget::None;
+            self.pointer_inside_pill = false;
+            self.hover_enter_at = None;
+            self.hover_leave_at = None;
+            self.expand_hover_bridge = None;
+            self.collapse_cursor_anchor = None;
+            self.set_expanded(false);
+        } else {
+            self.passthrough_hovered = false;
+            self.passthrough_target = 1.0;
+        }
+        self.dirty = true;
+        logger::info(
+            "ISLAND",
+            if enabled {
+                "Mouse passthrough enabled (WS_EX_LAYERED | WS_EX_TRANSPARENT)"
+            } else {
+                "Mouse passthrough disabled"
+            },
+        );
+    }
+
     /// Non-blocking desktop backdrop poll for Liquid Glass: only marks the island dirty when
     /// pixels behind the active pill actually changed.
     pub fn poll_liquid_glass(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
@@ -714,6 +779,9 @@ impl IslandWindow {
                 self.liquid_glass.release_resources();
                 gpu.trim_gpu_memory();
             }
+            return;
+        }
+        if self.passthrough_fade <= 0.001 && self.passthrough_target <= 0.001 {
             return;
         }
         if self.liquid_glass.poll_desktop_backdrop(
@@ -741,6 +809,10 @@ impl IslandWindow {
                 self.hover_target = HitTarget::None;
                 self.pressed_target = HitTarget::None;
                 self.pointer_inside_pill = false;
+                self.passthrough_hovered = false;
+                self.passthrough_target = 1.0;
+                self.passthrough_fade = 1.0;
+                self.composition.set_root_opacity(1.0);
                 self.set_expanded(false);
                 self.hover_enter_at = None;
                 self.hover_leave_at = None;
@@ -937,6 +1009,7 @@ impl IslandWindow {
             || self.track_blur_pulse > 0.0
             || self.lyric_transitioning
             || self.lyric_countdown_visible()
+            || (self.passthrough_fade - self.passthrough_target).abs() > 0.001
             || self
                 .xiaoyu
                 .wants_high_refresh(!self.last_position.is_side())
@@ -1073,6 +1146,7 @@ impl IslandWindow {
     /// Polled every 20ms to seamlessly toggle click-through, handle hover/leave delays,
     /// detect outside clicks for ClickOutside collapse, and refresh the idle clock on minute change.
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
+        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
         if !self.is_visible {
             return;
         }
@@ -1108,6 +1182,21 @@ impl IslandWindow {
         let ly = (pt.y - wr.top) as f32 / scale;
 
         let layout = &self.renderer.layout;
+        if cfg.mouse_passthrough {
+            let inside = layout.contains(lx, ly, if self.passthrough_hovered { 3.0 } else { 0.0 });
+            if inside != self.passthrough_hovered {
+                self.passthrough_hovered = inside;
+                self.passthrough_target = if inside { 0.0 } else { 1.0 };
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.passthrough_hovered || self.passthrough_target < 1.0 {
+            self.passthrough_hovered = false;
+            self.passthrough_target = 1.0;
+            self.dirty = true;
+        }
+
         let inside = layout.contains(lx, ly, if self.pointer_inside_pill { 3.0 } else { 0.0 });
 
         // Once the pointer enters the expanded pill's final horizontal span, retire the
@@ -1419,6 +1508,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.refresh_fullscreen(cfg);
+        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
         self.apply_scale(gpu, cfg);
         if self.needs_gpu_recovery {
             return;
@@ -1767,13 +1857,27 @@ impl IslandWindow {
         self.radius_spring.set_target(target_r);
         self.morph_spring.set_target(target_morph);
 
+        self.passthrough_target = if cfg.mouse_passthrough && self.passthrough_hovered {
+            0.0
+        } else {
+            1.0
+        };
+        let (next_fade, passthrough_opacity, passthrough_animating) = step_passthrough_fade(
+            self.passthrough_fade,
+            self.passthrough_target,
+            dt,
+            self.motion_enabled,
+        );
+        self.passthrough_fade = next_fade;
+        self.composition.set_root_opacity(passthrough_opacity);
+
         let was_morph_active = self.is_morph_active();
         // Always animate island size/morph changes with springs so no resize ever snaps.
         let a1 = self.width_spring.update(dt, 0.05);
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
-        let morph_active = a1 || a2 || a3 || a4 || pager_active;
+        let morph_active = a1 || a2 || a3 || a4 || pager_active || passthrough_animating;
         self.dirty |= was_morph_active && !morph_active;
         let fast_animating = morph_active
             || self.cover_transition > 0.0
@@ -1929,24 +2033,28 @@ impl IslandWindow {
         self.sync_window_rgn(pill, corner_r, cfg.material, side);
         self.sync_capture_exclusion(cfg);
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
-            let _ = self
-                .liquid_glass
-                .poll_desktop_backdrop(gpu, self.hwnd, self.dpi, pill);
-            let target_px = unsafe { self.target_bitmap.GetPixelSize() };
-            unsafe { self.dc.SetTarget(None) };
-            let drew = self.liquid_glass.render_to_swap_chain(
-                gpu,
-                &self.swap_chain,
-                self.hwnd,
-                target_px.width,
-                target_px.height,
-                self.dpi,
-                pill,
-                corner_r,
-                LiquidGlassStyle::from_config(cfg),
-            );
-            unsafe { self.dc.SetTarget(&self.target_bitmap) };
-            drew
+            if passthrough_opacity <= 0.001 {
+                false
+            } else {
+                let _ = self
+                    .liquid_glass
+                    .poll_desktop_backdrop(gpu, self.hwnd, self.dpi, pill);
+                let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+                unsafe { self.dc.SetTarget(None) };
+                let drew = self.liquid_glass.render_to_swap_chain(
+                    gpu,
+                    &self.swap_chain,
+                    self.hwnd,
+                    target_px.width,
+                    target_px.height,
+                    self.dpi,
+                    pill,
+                    corner_r,
+                    LiquidGlassStyle::from_config(cfg),
+                );
+                unsafe { self.dc.SetTarget(&self.target_bitmap) };
+                drew
+            }
         } else {
             if self.liquid_glass.is_active() {
                 self.liquid_glass.release_resources();
@@ -2365,11 +2473,62 @@ mod pager_tests {
         assert!(!cursor_moved_beyond((1170, 20), (1172, 21), 4));
         assert!(cursor_moved_beyond((1170, 20), (1174, 20), 4));
     }
+
+    #[test]
+    fn passthrough_fade_smoothly_hides_reverses_and_restores() {
+        let mut fade = 1.0;
+        let mut vis = 1.0;
+        let mut anim = false;
+        for _ in 0..8 {
+            let (f, v, a) = step_passthrough_fade(fade, 0.0, 0.01, true);
+            assert!(f < fade);
+            assert!(v < vis);
+            assert!(a);
+            fade = f;
+            vis = v;
+            anim = a;
+        }
+        assert!(anim && fade > 0.0 && fade < 1.0);
+        let mid = fade;
+        let (f_rev, v_rev, a_rev) = step_passthrough_fade(fade, 1.0, 0.02, true);
+        assert!(f_rev > mid);
+        assert!(v_rev > vis);
+        assert!(a_rev);
+        let mut cur = f_rev;
+        for _ in 0..30 {
+            let (f, _, _) = step_passthrough_fade(cur, 1.0, 0.016, true);
+            cur = f;
+        }
+        let (f_done, v_done, a_done) = step_passthrough_fade(cur, 1.0, 0.016, true);
+        assert_eq!(f_done, 1.0);
+        assert_eq!(v_done, 1.0);
+        assert!(!a_done);
+        let (f_snap, v_snap, _) = step_passthrough_fade(1.0, 0.0, 0.016, false);
+        assert_eq!(f_snap, 0.0);
+        assert_eq!(v_snap, 0.0);
+    }
 }
 
 #[inline]
 fn point_in_screen_rect(x: i32, y: i32, r: RECT, pad: i32) -> bool {
     x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
+}
+
+fn step_passthrough_fade(current: f32, target: f32, dt: f32, motion_enabled: bool) -> (f32, f32, bool) {
+    let cur = clamp01(current);
+    let dst = clamp01(target);
+    let next = if !motion_enabled {
+        dst
+    } else if (cur - dst).abs() <= 0.001 {
+        dst
+    } else if dst < cur {
+        (cur - dt / PASSTHROUGH_FADE_OUT_SECS).max(dst)
+    } else {
+        (cur + dt / PASSTHROUGH_FADE_IN_SECS).min(dst)
+    };
+    let animating = (next - dst).abs() > 0.001 || (next - cur).abs() > 0.001;
+    let visual = next * next * (3.0 - 2.0 * next);
+    (next, visual, animating)
 }
 
 #[inline]
