@@ -2,7 +2,7 @@
 
 <br />
 
-<img src="assets/wacisland.svg" width="96" height="96" alt="Wacisland 图标" />
+<img src="https://github.com/GEORGEWWWU/Wacisland/blob/main/assets/wacisland.svg" width="96" height="96" alt="Wacisland 图标" />
 
 # Wacisland
 
