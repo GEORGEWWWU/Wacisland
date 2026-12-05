@@ -976,6 +976,9 @@ pub struct IslandRenderer {
     toast_art_id: u64,
     toast_avatar: Option<ID2D1Bitmap1>,
     toast_app_icon: Option<ID2D1Bitmap1>,
+    toast_measure_id: u64,
+    toast_measured_w: f32,
+    toast_measured_right_w: f32,
     accent_rgb: [f32; 3],
     cover_glow_transition: f32,
     background_glow: Option<([u32; 4], ID2D1RadialGradientBrush)>,
@@ -1158,6 +1161,9 @@ impl IslandRenderer {
             toast_art_id: 0,
             toast_avatar: None,
             toast_app_icon: None,
+            toast_measure_id: 0,
+            toast_measured_w: 230.0,
+            toast_measured_right_w: 44.0,
             accent_rgb: NEUTRAL_ACCENT,
             cover_glow_transition: 0.0,
             background_glow: None,
@@ -1186,17 +1192,47 @@ impl IslandRenderer {
         self.release_transient_blur_surfaces();
     }
 
-    /// Measures the exact horizontal width (in DIPs) of a compact media title using DirectWrite,
-    /// cached by string content so there is zero per-frame layout allocation.
+    fn measure_text_width_with_format(
+        gpu: &GpuContext,
+        fmt: &IDWriteTextFormat,
+        text: &str,
+    ) -> f32 {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            let wide: Vec<u16> = trimmed.encode_utf16().collect();
+            if let Ok(layout) = gpu.dwrite_factory.CreateTextLayout(&wide, fmt, 10000.0, 28.0) {
+                let mut metrics =
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    return metrics.widthIncludingTrailingWhitespace.ceil();
+                }
+            }
+        }
+        0.0
+    }
+
     pub fn measure_toast_width(&mut self, gpu: &GpuContext, notif: &ToastNotification) -> f32 {
-        let title_w = self.measure_compact_title_width(gpu, &notif.title) * 1.15;
-        let body_w = self.measure_compact_title_width(gpu, &notif.body).min(460.0);
-        let app_w = self.measure_compact_title_width(gpu, &notif.app_name).clamp(36.0, 110.0);
-        let time_w = self.measure_compact_title_width(gpu, &notif.time_label).max(36.0);
-        let right_w = app_w.max(time_w);
+        if self.toast_measure_id == notif.id {
+            return self.toast_measured_w;
+        }
+        let title_w = Self::measure_text_width_with_format(gpu, &self.fmt_toast_title, &notif.title);
+        let body_w = Self::measure_text_width_with_format(gpu, &self.fmt_toast_body, &notif.body).min(460.0);
+        let app_w = Self::measure_text_width_with_format(gpu, &self.fmt_toast_app, &notif.app_name)
+            .clamp(32.0, 110.0);
+        let time_w = Self::measure_text_width_with_format(gpu, &self.fmt_toast_time, &notif.time_label)
+            .max(32.0);
+        // Add a small 2dp safety margin so trailing-aligned text never ellipsizes due to subpixel rounding.
+        let right_w = (app_w.max(time_w) + 2.0).clamp(36.0, 110.0);
         let center_w = title_w.max(body_w).clamp(96.0, 480.0);
-        // Left pad(10) + avatar(36) + gap(11) + center + gap(18) + right + right pad(18)
-        10.0 + 36.0 + 11.0 + center_w + 18.0 + right_w + 18.0
+        // Left pad(10) + avatar(36) + gap(11) + center + gap(14) + right + right pad(18)
+        let total_w = 10.0 + 36.0 + 11.0 + center_w + 14.0 + right_w + 18.0;
+        self.toast_measure_id = notif.id;
+        self.toast_measured_w = total_w;
+        self.toast_measured_right_w = right_w;
+        total_w
     }
 
     fn sync_toast_bitmaps(&mut self, dc: &ID2D1DeviceContext5, toast: Option<&ToastNotification>) {
@@ -1367,10 +1403,10 @@ impl IslandRenderer {
         }
 
         let right_pad = 18.0;
-        let right_w = 104.0_f32.min((pill.w * 0.30).max(54.0));
+        let right_w = self.toast_measured_right_w.clamp(36.0, (pill.w * 0.30).max(36.0));
         let right_x = pill.x + pill.w - right_pad - right_w;
         let center_x = icon_rect.x + icon_rect.w + 11.0;
-        let center_w = (right_x - center_x - 10.0).max(40.0);
+        let center_w = (right_x - center_x - 14.0).max(40.0);
         let top_y = pill.y + (pill.h - 34.0) * 0.5;
 
         // Center top: Bold Sender / Title
