@@ -128,12 +128,33 @@ pub fn supports_capture_exclusion() -> bool {
 
 pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
     unsafe {
+        let island_monitor = MonitorFromWindow(island, MONITOR_DEFAULTTONULL);
+        let foreground = GetForegroundWindow();
+        let fg_monitor = if !foreground.is_invalid() {
+            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL)
+        } else {
+            windows::Win32::Graphics::Gdi::HMONITOR::default()
+        };
+
         if SHQueryUserNotificationState().is_ok_and(|state| {
             state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
         }) {
+            // SHQueryUserNotificationState is system-wide; scope it to the island's monitor so
+            // a fullscreen game on the primary display does not hide an island placed on a secondary.
+            if !island_monitor.is_invalid() && !fg_monitor.is_invalid() {
+                return island_monitor == fg_monitor;
+            }
+            if !island_monitor.is_invalid() {
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(island_monitor, &mut info).as_bool() {
+                    return (info.dwFlags & 1) != 0;
+                }
+            }
             return true;
         }
-        let foreground = GetForegroundWindow();
         if foreground.is_invalid()
             || foreground == GetDesktopWindow()
             || foreground == GetShellWindow()
@@ -164,15 +185,14 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
         {
             return false;
         }
-        let monitor = MonitorFromWindow(island, MONITOR_DEFAULTTONULL);
-        if monitor.is_invalid() || monitor != MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) {
+        if island_monitor.is_invalid() || island_monitor != fg_monitor {
             return false;
         }
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        if !GetMonitorInfoW(island_monitor, &mut info).as_bool() {
             return false;
         }
         let mut frame = RECT::default();

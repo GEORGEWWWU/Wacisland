@@ -3,6 +3,7 @@
 mod audio;
 mod config;
 mod desktop;
+mod display;
 mod gfx;
 mod island;
 mod logger;
@@ -387,8 +388,9 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     break;
                 }
 
-                // Render & pace cleanly on DWM hardware VSync (60/120/144/165/240/280 Hz!)
+                // Render & pace cleanly to the target monitor's refresh rate (60/120/144/165/240/280 Hz!)
                 let frame_t0 = std::time::Instant::now();
+                let mut pacing = (true, 60u32, 60u32);
                 APP.with(|cell| {
                     if let Ok(mut opt) = cell.try_borrow_mut() {
                         if let Some(app) = opt.as_mut() {
@@ -401,20 +403,55 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                                 &app.audio,
                                 app.active_lyric.as_deref(),
                             );
+                            pacing = app.island.refresh_pacing_info();
                         }
                     }
                 });
 
-                // Sync to exact DWM monitor VSync; if DwmFlush fails or returns instantly
-                // (lock screen / RDP / occluded), wait interruptibly so mouse/UI wakes in 0ms!
-                let flush_ok = DwmFlush().is_ok();
-                if !flush_ok || frame_t0.elapsed().as_micros() < 1200 {
-                    let _ = MsgWaitForMultipleObjectsEx(
-                        None,
-                        16,
-                        QS_ALLINPUT,
-                        MWMO_INPUTAVAILABLE,
-                    );
+                let (target_is_primary, target_hz, primary_hz) = pacing;
+                let target_frame_us = (1_000_000u128 / u128::from(target_hz.clamp(24, 500))).max(1200);
+                if target_is_primary || target_hz <= primary_hz {
+                    // Sync to DWM hardware VSync; if target is a lower-Hz secondary monitor,
+                    // wait the remaining target-frame budget interruptibly so we don't overspin.
+                    let flush_ok = DwmFlush().is_ok();
+                    let elapsed_us = frame_t0.elapsed().as_micros();
+                    if !flush_ok {
+                        let wait_ms = ((target_frame_us / 1000) as u32).clamp(4, 33);
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            wait_ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    } else if !target_is_primary && elapsed_us + 1000 < target_frame_us {
+                        let rem_ms = (((target_frame_us - elapsed_us) / 1000) as u32).clamp(1, 33);
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            rem_ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    } else if elapsed_us < 1200 {
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            16,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    }
+                } else {
+                    // Target secondary monitor runs at a higher refresh rate than primary:
+                    // pace directly to target_hz without letting primary's DwmFlush cap it.
+                    let elapsed_us = frame_t0.elapsed().as_micros();
+                    if elapsed_us + 500 < target_frame_us {
+                        let rem_ms = (((target_frame_us - elapsed_us) / 1000) as u32).clamp(1, 33);
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            rem_ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    }
                 }
             } else {
                 let res = GetMessageW(&mut msg, None, 0, 0);
@@ -767,8 +804,12 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_DISPLAYCHANGE => {
-                app.island.recenter_on_primary();
-                app.island.mark_dirty();
+                app.island.on_display_change(&app.gpu, &app.cfg);
+                if let Some(ref mut sw) = app.settings {
+                    sw.refresh_monitors();
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                }
                 handled = true;
             }
             WM_DPICHANGED => {

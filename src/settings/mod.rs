@@ -84,6 +84,7 @@ pub enum DropdownKind {
     ToastSound,
     ToastVolume,
     IslandPosition,
+    TargetMonitor,
     SmtcSession,
     LyricSourceMode,
     LyricManualSource,
@@ -106,6 +107,7 @@ impl DropdownKind {
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
             Self::IslandPosition => &["顶部", "底部", "屏幕左边", "屏幕右边"],
+            Self::TargetMonitor => &["跟随主显示器"],
             Self::SmtcSession => &["暂无活跃会话"],
             Self::LyricSourceMode => &["自动选择", "手动选择"],
             Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB", "酷狗音乐", "酷我音乐"],
@@ -170,6 +172,7 @@ impl DropdownKind {
                 .iter()
                 .position(|&position| position == cfg.island_position)
                 .unwrap_or(0),
+            Self::TargetMonitor => 0,
             Self::SmtcSession => 0,
             Self::LyricSourceMode => {
                 if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
@@ -296,7 +299,7 @@ impl DropdownKind {
                     return true;
                 }
             }
-            Self::SmtcSession => {}
+            Self::TargetMonitor | Self::SmtcSession => {}
             Self::LyricSourceMode => {
                 let v = if idx == 0 {
                     LyricSourceMode::Auto
@@ -380,6 +383,7 @@ pub enum ResetField {
     CollapseTrigger,
     ExpandDelay,
     CollapseDelay,
+    TargetMonitor,
     IslandPosition,
     TopOffset,
     BottomOffset,
@@ -453,6 +457,7 @@ impl ResetField {
             Self::CollapseTrigger => cfg.collapse_trigger != def.collapse_trigger,
             Self::ExpandDelay => cfg.expand_delay_ms != def.expand_delay_ms,
             Self::CollapseDelay => cfg.collapse_delay_ms != def.collapse_delay_ms,
+            Self::TargetMonitor => !cfg.target_monitor_id.is_empty(),
             Self::IslandPosition => cfg.island_position != def.island_position,
             Self::TopOffset => (cfg.top_offset - def.top_offset).abs() > 0.1,
             Self::BottomOffset => (cfg.bottom_offset - def.bottom_offset).abs() > 0.1,
@@ -527,6 +532,7 @@ impl ResetField {
             Self::CollapseTrigger => cfg.collapse_trigger = def.collapse_trigger,
             Self::ExpandDelay => cfg.expand_delay_ms = def.expand_delay_ms,
             Self::CollapseDelay => cfg.collapse_delay_ms = def.collapse_delay_ms,
+            Self::TargetMonitor => cfg.target_monitor_id = def.target_monitor_id,
             Self::IslandPosition => cfg.island_position = def.island_position,
             Self::TopOffset => cfg.top_offset = def.top_offset,
             Self::BottomOffset => cfg.bottom_offset = def.bottom_offset,
@@ -638,6 +644,7 @@ pub struct SettingsWindow {
     dragging_slider: Option<ControlId>,
     open_dropdown: Option<(DropdownKind, Rect)>,
     smtc_session_choices: Vec<(String, String)>,
+    monitor_choices: Vec<(String, String)>,
     reset_confirm_pending: bool,
     last_dark_applied: bool,
     last_activity_at: Instant,
@@ -836,6 +843,7 @@ impl SettingsWindow {
                 dragging_slider: None,
                 open_dropdown: None,
                 smtc_session_choices: Vec::new(),
+                monitor_choices: crate::display::monitor_dropdown_choices(),
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
                 last_activity_at: Instant::now(),
@@ -876,6 +884,10 @@ impl SettingsWindow {
             }
             self.target_bitmap = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, self.dpi).ok();
         }
+    }
+
+    pub fn refresh_monitors(&mut self) {
+        self.monitor_choices = crate::display::monitor_dropdown_choices();
     }
 
     pub fn focus(&mut self) {
@@ -1069,6 +1081,24 @@ impl SettingsWindow {
         // If a dropdown popup is open, handle option selection or dismiss first
         if let ControlId::DropdownOption(kind, idx) = hit {
             self.open_dropdown = None;
+            if kind == DropdownKind::TargetMonitor {
+                if let Some((mon_id, label)) = self.monitor_choices.get(idx) {
+                    if !cfg.target_monitor_id.eq_ignore_ascii_case(mon_id) {
+                        cfg.target_monitor_id = mon_id.clone();
+                        cfg.save();
+                        logger::info(
+                            "SETTINGS",
+                            &format!(
+                                "Target monitor -> {} ({})",
+                                label,
+                                if mon_id.is_empty() { "primary" } else { mon_id }
+                            ),
+                        );
+                        return SettingsAction::ConfigChanged;
+                    }
+                }
+                return SettingsAction::None;
+            }
             if kind == DropdownKind::SmtcSession {
                 if let Some((source_id, label)) = self.smtc_session_choices.get(idx) {
                     if !cfg.smtc_manual_source_id.eq_ignore_ascii_case(source_id) {
@@ -1094,6 +1124,9 @@ impl SettingsWindow {
             if matches!(self.open_dropdown, Some((k, _)) if k == kind) {
                 self.open_dropdown = None;
             } else if let Some(anchor) = self.slider_rect(hit) {
+                if kind == DropdownKind::TargetMonitor {
+                    self.refresh_monitors();
+                }
                 self.open_dropdown = Some((kind, anchor));
             }
             return SettingsAction::None;
@@ -1701,8 +1734,6 @@ impl SettingsWindow {
                     self.render_media_tab(content_x, content_w, cfg, media, &theme);
                 }
                 SettingsTab::Layout => {
-                    self.max_scroll_y = 0.0;
-                    self.scroll_y = 0.0;
                     self.render_layout_tab(content_x, content_w, cfg, &theme);
                 }
                 SettingsTab::About => {
@@ -1732,19 +1763,40 @@ impl SettingsWindow {
                             .map(|(_, label)| label.as_str())
                             .collect()
                     }
+                } else if kind == DropdownKind::TargetMonitor {
+                    if self.monitor_choices.is_empty() {
+                        vec!["跟随主显示器"]
+                    } else {
+                        self.monitor_choices
+                            .iter()
+                            .map(|(_, label)| label.as_str())
+                            .collect()
+                    }
                 } else {
                     Vec::new()
                 };
-                let options: &[&str] = if kind == DropdownKind::SmtcSession {
-                    &dynamic_labels
-                } else {
-                    kind.options()
-                };
+                let options: &[&str] =
+                    if kind == DropdownKind::SmtcSession || kind == DropdownKind::TargetMonitor {
+                        &dynamic_labels
+                    } else {
+                        kind.options()
+                    };
                 let selected_idx = if kind == DropdownKind::SmtcSession {
                     self.smtc_session_choices
                         .iter()
                         .position(|(id, _)| id.eq_ignore_ascii_case(&cfg.smtc_manual_source_id))
                         .unwrap_or(0)
+                } else if kind == DropdownKind::TargetMonitor {
+                    if cfg.target_monitor_id.is_empty() {
+                        0
+                    } else {
+                        self.monitor_choices
+                            .iter()
+                            .position(|(id, _)| {
+                                !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id)
+                            })
+                            .unwrap_or(usize::MAX)
+                    }
                 } else {
                     kind.selected_index(cfg)
                 };
@@ -2779,12 +2831,93 @@ impl SettingsWindow {
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         draw_text_s(
-            &self.dc, "自由组合展开/收缩方式与延迟，精细调节尺寸与弹簧动效", &self.fmt_row_sub,
+            &self.dc, "自由选择目标显示器、展开/收缩方式与延迟，精细调节尺寸与弹簧动效", &self.fmt_row_sub,
             Rect { x: cx, y: 42.0, w: cw, h: 16.0 }, theme.text_muted,
         );
 
         let row_h = 48.0;
-        let card1 = Rect { x: cx, y: 66.0, w: cw, h: row_h * 4.0 };
+        let side = cfg.island_position.is_side();
+        let width_row = if side { 1.0 } else { 2.0 };
+        let card_mon_h = row_h;
+        let card1_h = row_h * 4.0;
+        let card2_h = row_h * (width_row + 3.0);
+
+        let view_top = 62.0;
+        let view_bottom = SETTINGS_H_DIP - 8.0;
+        let view_h = view_bottom - view_top;
+        let content_total_h = 4.0 + card_mon_h + 10.0 + card1_h + 10.0 + card2_h + 12.0;
+        self.max_scroll_y = (content_total_h - view_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        let clip_rect = D2D_RECT_F {
+            left: cx - 6.0,
+            top: view_top,
+            right: SETTINGS_W_DIP,
+            bottom: SETTINGS_H_DIP,
+        };
+        unsafe {
+            self.dc
+                .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let push_zone_clipped = |zones: &mut Vec<HitZone>, id: ControlId, rect: Rect| {
+            let top = rect.y.max(view_top);
+            let bottom = (rect.y + rect.h).min(SETTINGS_H_DIP);
+            if bottom > top + 1.0 {
+                zones.push(HitZone {
+                    id,
+                    rect: Rect {
+                        x: rect.x,
+                        y: top,
+                        w: rect.w,
+                        h: bottom - top,
+                    },
+                });
+            }
+        };
+
+        // Standalone top card: Target Monitor selector
+        let card_mon = Rect {
+            x: cx,
+            y: view_top + 4.0 - self.scroll_y,
+            w: cw,
+            h: card_mon_h,
+        };
+        draw_card(&self.dc, card_mon, theme);
+        let r_mon = Rect { x: card_mon.x, y: card_mon.y, w: card_mon.w, h: row_h };
+        let mon_match = if cfg.target_monitor_id.is_empty() {
+            Some("跟随主显示器")
+        } else {
+            self.monitor_choices
+                .iter()
+                .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id))
+                .map(|(_, label)| label.as_str())
+        };
+        let mon_disconnected = !cfg.target_monitor_id.is_empty() && mon_match.is_none();
+        let mon_label = mon_match.unwrap_or("原屏已断开 (已回退主屏)");
+        let mon_sub = if mon_disconnected {
+            "原选显示器已断开，已回退主屏（重新接入后自动恢复）"
+        } else {
+            "自动识别可用显示器，断开后自动回退主屏并记住原屏"
+        };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r_mon, IconKind::Monitor,
+            "目标显示器",
+            mon_sub,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 274.0,
+        );
+        let dd_mon = Rect { x: r_mon.x + r_mon.w - 264.0, y: r_mon.y + 10.0, w: 224.0, h: 28.0 };
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::TargetMonitor), dd_mon);
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd_mon,
+            mon_label,
+            matches!(self.open_dropdown, Some((DropdownKind::TargetMonitor, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::TargetMonitor)),
+            theme, &self.fmt_nav,
+        );
+        self.push_reset_btn_clipped(r_mon, ResetField::TargetMonitor, cfg, theme, view_top);
+
+        let card1 = Rect { x: cx, y: card_mon.y + card_mon.h + 10.0, w: cw, h: card1_h };
         draw_card(&self.dc, card1, theme);
 
         let r1 = Rect { x: card1.x, y: card1.y, w: card1.w, h: row_h };
@@ -2795,7 +2928,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
         let dd_exp = Rect { x: r1.x + r1.w - 172.0, y: r1.y + 10.0, w: 132.0, h: 28.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ExpandTrigger), rect: dd_exp });
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::ExpandTrigger), dd_exp);
         draw_dropdown(
             &self.dc, &mut self.svg, dd_exp,
             DropdownKind::ExpandTrigger.options()[DropdownKind::ExpandTrigger.selected_index(cfg)],
@@ -2803,7 +2936,7 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::ExpandTrigger)),
             theme, &self.fmt_nav,
         );
-        self.push_reset_btn(r1, ResetField::ExpandTrigger, cfg, theme);
+        self.push_reset_btn_clipped(r1, ResetField::ExpandTrigger, cfg, theme, view_top);
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h, card1.w - 24.0, theme);
 
@@ -2815,7 +2948,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
         let dd_col = Rect { x: r2.x + r2.w - 172.0, y: r2.y + 10.0, w: 132.0, h: 28.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::CollapseTrigger), rect: dd_col });
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::CollapseTrigger), dd_col);
         draw_dropdown(
             &self.dc, &mut self.svg, dd_col,
             DropdownKind::CollapseTrigger.options()[DropdownKind::CollapseTrigger.selected_index(cfg)],
@@ -2823,7 +2956,7 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::CollapseTrigger)),
             theme, &self.fmt_nav,
         );
-        self.push_reset_btn(r2, ResetField::CollapseTrigger, cfg, theme);
+        self.push_reset_btn_clipped(r2, ResetField::CollapseTrigger, cfg, theme, view_top);
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
 
@@ -2835,7 +2968,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let sd1 = Rect { x: r3.x + r3.w - 226.0, y: r3.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderExpandDelay, rect: sd1 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderExpandDelay, sd1);
         draw_slider(
             &self.dc, sd1, (cfg.expand_delay_ms as f32) / 800.0,
             &format!("{} ms", cfg.expand_delay_ms),
@@ -2843,7 +2976,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderExpandDelay),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(r3, ResetField::ExpandDelay, cfg, theme);
+        self.push_reset_btn_clipped(r3, ResetField::ExpandDelay, cfg, theme, view_top);
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
 
@@ -2855,7 +2988,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let sd2 = Rect { x: r4.x + r4.w - 226.0, y: r4.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderCollapseDelay, rect: sd2 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderCollapseDelay, sd2);
         draw_slider(
             &self.dc, sd2, (cfg.collapse_delay_ms as f32) / 1500.0,
             &format!("{} ms", cfg.collapse_delay_ms),
@@ -2863,15 +2996,13 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderCollapseDelay),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(r4, ResetField::CollapseDelay, cfg, theme);
+        self.push_reset_btn_clipped(r4, ResetField::CollapseDelay, cfg, theme, view_top);
 
-        let side = cfg.island_position.is_side();
-        let width_row = if side { 1.0 } else { 2.0 };
         let card2 = Rect {
             x: cx,
             y: card1.y + card1.h + 10.0,
             w: cw,
-            h: row_h * (width_row + 3.0),
+            h: card2_h,
         };
         draw_card(&self.dc, card2, theme);
 
@@ -2883,7 +3014,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
         let dd_pos = Rect { x: g0.x + g0.w - 172.0, y: g0.y + 10.0, w: 132.0, h: 28.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::IslandPosition), rect: dd_pos });
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::IslandPosition), dd_pos);
         draw_dropdown(
             &self.dc, &mut self.svg, dd_pos,
             DropdownKind::IslandPosition.options()[DropdownKind::IslandPosition.selected_index(cfg)],
@@ -2891,7 +3022,7 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::IslandPosition)),
             theme, &self.fmt_nav,
         );
-        self.push_reset_btn(g0, ResetField::IslandPosition, cfg, theme);
+        self.push_reset_btn_clipped(g0, ResetField::IslandPosition, cfg, theme, view_top);
 
         if !side {
             self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
@@ -2934,10 +3065,7 @@ impl SettingsWindow {
                 w: 128.0,
                 h: 24.0,
             };
-            self.zones.push(HitZone {
-                id: ControlId::SliderTopOffset,
-                rect: s2,
-            });
+            push_zone_clipped(&mut self.zones, ControlId::SliderTopOffset, s2);
             draw_slider(
                 &self.dc,
                 s2,
@@ -2948,7 +3076,7 @@ impl SettingsWindow {
                 theme,
                 &self.fmt_badge,
             );
-            self.push_reset_btn(
+            self.push_reset_btn_clipped(
                 g1,
                 if is_bottom {
                     ResetField::BottomOffset
@@ -2957,6 +3085,7 @@ impl SettingsWindow {
                 },
                 cfg,
                 theme,
+                view_top,
             );
         }
 
@@ -2980,7 +3109,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s4 = Rect { x: g3.x + g3.w - 226.0, y: g3.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderExpandedWidth, rect: s4 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderExpandedWidth, s4);
         draw_slider(
             &self.dc, s4, (cfg.expanded_width - 280.0) / 140.0,
             &format!("{:.0} px", cfg.expanded_width),
@@ -2988,7 +3117,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderExpandedWidth),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(g3, ResetField::ExpandedWidth, cfg, theme);
+        self.push_reset_btn_clipped(g3, ResetField::ExpandedWidth, cfg, theme, view_top);
 
         self.draw_divider(
             card2.x + 12.0,
@@ -3010,7 +3139,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s5 = Rect { x: g4.x + g4.w - 226.0, y: g4.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderStiffness, rect: s5 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderStiffness, s5);
         draw_slider(
             &self.dc, s5, (cfg.spring_stiffness - 160.0) / 300.0,
             &format!("{:.0}", cfg.spring_stiffness),
@@ -3018,7 +3147,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderStiffness),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(g4, ResetField::SpringStiffness, cfg, theme);
+        self.push_reset_btn_clipped(g4, ResetField::SpringStiffness, cfg, theme, view_top);
 
         self.draw_divider(
             card2.x + 12.0,
@@ -3040,7 +3169,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s6 = Rect { x: g5.x + g5.w - 226.0, y: g5.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderBounce, rect: s6 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderBounce, s6);
         draw_slider(
             &self.dc, s6, cfg.spring_bounce as f32 / MAX_SPRING_BOUNCE as f32,
             &format!("{}%", cfg.spring_bounce),
@@ -3048,7 +3177,29 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderBounce),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(g5, ResetField::SpringBounce, cfg, theme);
+        self.push_reset_btn_clipped(g5, ResetField::SpringBounce, cfg, theme, view_top);
+
+        unsafe {
+            self.dc.PopAxisAlignedClip();
+        }
+
+        if self.max_scroll_y > 0.5 {
+            let track_h = view_h - 8.0;
+            let thumb_h = (track_h * (view_h / content_total_h)).clamp(28.0, track_h);
+            let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
+            let thumb_y = view_top + 4.0 + (track_h - thumb_h) * frac;
+            fill_rr(
+                &self.dc,
+                Rect {
+                    x: SETTINGS_W_DIP - 7.0,
+                    y: thumb_y,
+                    w: 3.5,
+                    h: thumb_h,
+                },
+                1.75,
+                theme.card_border,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

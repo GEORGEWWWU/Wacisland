@@ -11,10 +11,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
 };
-use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY,
-};
+use windows::Win32::Graphics::Gdi::{DeleteObject, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -31,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::audio::SPECTRUM_BANDS;
+use crate::display::{resolve_target_monitor, DisplayInfo};
 use crate::config::{
     AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
     LyricTransition,
@@ -283,6 +281,10 @@ pub struct IslandWindow {
     dpi: f32,
     canvas_w_dip: f32,
     canvas_h_dip: f32,
+    active_monitor: DisplayInfo,
+    primary_refresh_hz: u32,
+    monitor_fallback_active: bool,
+    last_target_monitor_id: String,
     monitor_w_px: i32,
     max_bitmap_px: u32,
     cursor_arrow: HCURSOR,
@@ -387,7 +389,8 @@ impl IslandWindow {
             };
             RegisterClassExW(&wc);
 
-            let monitor = primary_monitor_bounds();
+            let resolved = resolve_target_monitor(&cfg.target_monitor_id);
+            let monitor = resolved.active;
             let (canvas_w_dip, canvas_h_dip) = canvas_dimensions(cfg.island_position);
             let ex_style =
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -404,7 +407,11 @@ impl IslandWindow {
                 hinst.into(),
             )?;
 
-            let system_dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+            let system_dpi = if monitor.hmon_raw != 0 {
+                monitor.dpi.max(96.0)
+            } else {
+                (GetDpiForWindow(hwnd) as f32).max(96.0)
+            };
             let dpi = effective_dpi(system_dpi, cfg);
             let scale = dpi / 96.0;
             let w_px = (canvas_w_dip * scale).round() as i32;
@@ -476,13 +483,15 @@ impl IslandWindow {
             logger::info(
                 "ISLAND",
                 &format!(
-                    "Main island window created: {}x{}px @ {:.0} DPI (sys={:.0}, auto_scale={}, mon_w={}px, band={} [{}])",
+                    "Main island window created: {}x{}px @ {:.0} DPI (sys={:.0}, auto_scale={}, display='{}' {}Hz, fallback={}, band={} [{}])",
                     w_px,
                     h_px,
                     dpi,
                     system_dpi,
                     cfg.auto_scale,
-                    monitor.width(),
+                    monitor.label,
+                    monitor.refresh_hz,
+                    resolved.fell_back_to_primary,
                     window_band,
                     crate::desktop::window_band_name(window_band)
                 ),
@@ -507,6 +516,10 @@ impl IslandWindow {
                 canvas_w_dip,
                 canvas_h_dip,
                 monitor_w_px: monitor.width(),
+                active_monitor: monitor,
+                primary_refresh_hz: resolved.primary_refresh_hz,
+                monitor_fallback_active: resolved.fell_back_to_primary,
+                last_target_monitor_id: cfg.target_monitor_id.clone(),
                 max_bitmap_px,
                 cursor_arrow,
                 cursor_hand,
@@ -768,14 +781,76 @@ impl IslandWindow {
         self.pager.set_tuning(k, bounce);
     }
 
-    pub fn recenter_on_primary(&mut self) {
-        let monitor = primary_monitor_bounds();
-        self.monitor_w_px = monitor.width();
+    pub fn refresh_pacing_info(&self) -> (bool, u32, u32) {
+        (
+            self.active_monitor.is_primary,
+            self.active_monitor.refresh_hz,
+            self.primary_refresh_hz,
+        )
+    }
+
+    pub fn on_display_change(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
+        self.sync_target_monitor(gpu, cfg, true);
+    }
+
+    pub fn sync_target_monitor(
+        &mut self,
+        gpu: &GpuContext,
+        cfg: &AppConfig,
+        force_reposition: bool,
+    ) {
+        let resolved = resolve_target_monitor(&cfg.target_monitor_id);
+        let new_mon = resolved.active;
+        let monitor_changed = self.active_monitor.id != new_mon.id
+            || self.active_monitor.screen != new_mon.screen
+            || self.active_monitor.work != new_mon.work
+            || self.active_monitor.is_primary != new_mon.is_primary
+            || self.active_monitor.refresh_hz != new_mon.refresh_hz
+            || self.monitor_fallback_active != resolved.fell_back_to_primary;
+
+        self.last_target_monitor_id = cfg.target_monitor_id.clone();
+        self.primary_refresh_hz = resolved.primary_refresh_hz;
+        self.monitor_fallback_active = resolved.fell_back_to_primary;
+        self.active_monitor = new_mon;
+        self.monitor_w_px = self.active_monitor.width();
+
+        let mon_dpi = self.active_monitor.dpi.max(96.0);
+        self.system_dpi = mon_dpi;
+        let target_dpi = effective_dpi(self.system_dpi, cfg);
+        let dpi_changed = (target_dpi - self.dpi).abs() >= 0.5;
+
+        if dpi_changed {
+            self.resize_surface(gpu, target_dpi, self.canvas_w_dip, self.canvas_h_dip);
+        } else if monitor_changed || force_reposition {
+            self.reposition_on_active_monitor();
+        }
+
+        if monitor_changed || dpi_changed || force_reposition {
+            self.liquid_glass.invalidate_backdrop();
+            self.fullscreen_last_checked = None;
+            self.dirty = true;
+            logger::info(
+                "ISLAND",
+                &format!(
+                    "Target display synced: '{}' ({}x{}, {}Hz, sys_dpi={:.0}, fallback={})",
+                    self.active_monitor.label,
+                    self.active_monitor.width(),
+                    self.active_monitor.height(),
+                    self.active_monitor.refresh_hz,
+                    self.system_dpi,
+                    self.monitor_fallback_active
+                ),
+            );
+        }
+    }
+
+    fn reposition_on_active_monitor(&mut self) {
+        self.monitor_w_px = self.active_monitor.width();
         self.dirty = true;
         let scale = self.dpi / 96.0;
         let w_px = (self.canvas_w_dip * scale).round() as i32;
         let h_px = (self.canvas_h_dip * scale).round() as i32;
-        let (win_x, win_y) = monitor.anchor(self.last_position, w_px, h_px);
+        let (win_x, win_y) = self.active_monitor.anchor(self.last_position, w_px, h_px);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -788,10 +863,6 @@ impl IslandWindow {
             );
         }
         self.ensure_topmost_if_needed(None);
-        logger::info(
-            "ISLAND",
-            &format!("Recentered on display (mon_w={}px)", monitor.width()),
-        );
     }
 
     /// Event-driven, fullscreen-safe topmost check & repair (zero polling, zero redundant DWM churn).
@@ -886,7 +957,12 @@ impl IslandWindow {
 
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
     pub fn apply_scale(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
-        self.apply_system_dpi(gpu, cfg, unsafe { GetDpiForWindow(self.hwnd) });
+        let live_dpi = if self.active_monitor.hmon_raw != 0 {
+            self.active_monitor.query_live_dpi().round() as u32
+        } else {
+            unsafe { GetDpiForWindow(self.hwnd) }
+        };
+        self.apply_system_dpi(gpu, cfg, live_dpi);
     }
 
     pub fn apply_system_dpi(&mut self, gpu: &GpuContext, cfg: &AppConfig, dpi: u32) {
@@ -911,7 +987,7 @@ impl IslandWindow {
         let scale = target_dpi / 96.0;
         let w_px = (target_canvas_w_dip * scale).round().max(1.0) as i32;
         let h_px = (target_canvas_h_dip * scale).round().max(1.0) as i32;
-        let (win_x, win_y) = primary_monitor_bounds().anchor(self.last_position, w_px, h_px);
+        let (win_x, win_y) = self.active_monitor.anchor(self.last_position, w_px, h_px);
 
         unsafe {
             let Ok(dummy) = gpu.create_offscreen_bitmap(&self.dc, 1, 1, target_dpi) else {
@@ -1320,6 +1396,9 @@ impl IslandWindow {
     ) {
         let side = Side::from_position(cfg.island_position);
         let side_mode = side.is_some();
+        if self.last_target_monitor_id != cfg.target_monitor_id {
+            self.sync_target_monitor(gpu, cfg, true);
+        }
         if self.last_position != cfg.island_position {
             let changed_layout = self.last_position.is_side() != side_mode;
             self.last_position = cfg.island_position;
@@ -1336,7 +1415,7 @@ impl IslandWindow {
                 self.lyric_outgoing = LyricSlotOwned::Empty;
                 self.lyric_transitioning = false;
             }
-            self.recenter_on_primary();
+            self.reposition_on_active_monitor();
             self.dirty = true;
         }
         self.refresh_fullscreen(cfg);
@@ -1979,9 +2058,10 @@ impl IslandWindow {
             }
         }
 
+        let ambient_ms = (1000 / self.active_monitor.refresh_hz.clamp(24, 60)).max(16);
         let timer_ms = match (cfg.performance_mode, fast_animating, ambient_playing) {
             (true, true, _) | (true, _, true) => 33,
-            (false, false, true) => 16,
+            (false, false, true) => ambient_ms,
             _ => 0,
         };
         self.set_frame_timer(timer_ms);
@@ -2140,59 +2220,6 @@ fn place_pill(cfg: &AppConfig, (canvas_w, canvas_h): (f32, f32), w: f32, h: f32)
     };
     Rect { x, y, w, h }
 }
-
-struct MonitorBounds {
-    screen: RECT,
-    work: RECT,
-}
-
-impl MonitorBounds {
-    fn width(&self) -> i32 {
-        self.screen.right - self.screen.left
-    }
-
-    fn anchor(&self, position: IslandPosition, width: i32, height: i32) -> (i32, i32) {
-        let centered_x = self.screen.left + (self.width() - width) / 2;
-        let middle_y = self.work.top + (self.work.bottom - self.work.top - height) / 2;
-        match position {
-            IslandPosition::Top => (centered_x, self.screen.top),
-            IslandPosition::Bottom => (centered_x, self.work.bottom - height),
-            IslandPosition::Left => (self.screen.left, middle_y),
-            IslandPosition::Right => (self.screen.right - width, middle_y),
-        }
-    }
-}
-
-fn primary_monitor_bounds() -> MonitorBounds {
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            return MonitorBounds {
-                screen: info.rcMonitor,
-                work: info.rcWork,
-            };
-        }
-    }
-    MonitorBounds {
-        screen: RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        },
-        work: RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        },
-    }
-}
-
 
 #[cfg(test)]
 mod pager_tests {

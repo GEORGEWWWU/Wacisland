@@ -159,6 +159,7 @@ pub struct AppConfig {
     pub accent_from_cover: bool,
     pub transition_blur: bool,
     pub island_position: IslandPosition,
+    pub target_monitor_id: String,
     pub top_offset: f32,
     pub bottom_offset: f32,
     pub expanded_width: f32,
@@ -215,6 +216,7 @@ impl Default for AppConfig {
             accent_from_cover: true,
             transition_blur: true,
             island_position: IslandPosition::Top,
+            target_monitor_id: String::new(),
             top_offset: 10.0,
             bottom_offset: 10.0,
             // Apple iOS Dynamic Island media proportions scaled for desktop

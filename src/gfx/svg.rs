@@ -30,6 +30,7 @@ pub enum IconKind {
     Eye,
     Brand,
     ChevronDown,
+    Monitor,
 }
 
 /// GPU-native SVG icon cache backed by Direct2D 1.3 `ID2D1SvgDocument`.
@@ -200,6 +201,10 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> String {
         ),
         IconKind::ChevronDown => format!(
             r#"<polyline points="6,9 12,15 18,9" fill="none" stroke="{c}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            c = color
+        ),
+        IconKind::Monitor => format!(
+            r#"<rect x="3" y="4.5" width="18" height="12" rx="2" fill="none" stroke="{c}" stroke-width="1.9"/><line x1="8.5" y1="20" x2="15.5" y2="20" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><line x1="12" y1="16.5" x2="12" y2="20" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/>"#,
             c = color
         ),
     };
