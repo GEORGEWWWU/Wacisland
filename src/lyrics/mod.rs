@@ -579,7 +579,7 @@ fn lyrics_worker_loop(
         }
 
         let t0 = Instant::now();
-        let fetched = match pending_job.mode {
+        let mut fetched = match pending_job.mode {
             LyricSourceMode::Auto => fetch_auto_concurrent(
                 &pending_job.query,
                 pending_job.want_wbw,
@@ -593,6 +593,41 @@ fn lyrics_worker_loop(
                 t0 + HARD_TIMEOUT,
             ),
         };
+        // One-time lightweight retry after 750ms if transient network/rate-limit rejection occurred.
+        // Polls `cancel` / `generation` without consuming `rx` so incoming track changes are never dropped.
+        if fetched.is_none()
+            && !pending_job.cancel.load(Ordering::Relaxed)
+            && generation.load(Ordering::SeqCst) == pending_job.generation
+        {
+            let retry_at = Instant::now() + Duration::from_millis(750);
+            while Instant::now() < retry_at {
+                if pending_job.cancel.load(Ordering::Relaxed)
+                    || generation.load(Ordering::SeqCst) != pending_job.generation
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !pending_job.cancel.load(Ordering::Relaxed)
+                && generation.load(Ordering::SeqCst) == pending_job.generation
+            {
+                let t_retry = Instant::now();
+                fetched = match pending_job.mode {
+                    LyricSourceMode::Auto => fetch_auto_concurrent(
+                        &pending_job.query,
+                        pending_job.want_wbw,
+                        &pending_job.cancel,
+                    ),
+                    LyricSourceMode::Manual => fetch_from_source(
+                        pending_job.manual_source,
+                        &pending_job.query,
+                        pending_job.want_wbw,
+                        &pending_job.cancel,
+                        t_retry + HARD_TIMEOUT,
+                    ),
+                };
+            }
+        }
         let elapsed_ms = t0.elapsed().as_millis();
 
         if pending_job.cancel.load(Ordering::Relaxed)

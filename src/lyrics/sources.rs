@@ -41,11 +41,39 @@ pub fn fetch_from_source(
 }
 
 fn search_keyword(query: &TrackQuery) -> String {
-    if query.clean_artist.is_empty() {
-        query.clean_title.clone()
+    // Strip noisy parenthetical OST/subtitle tags & secondary featured artists for cleaner search recall,
+    // while `score_candidate` still scores against the full original `query.clean_title` & `query.clean_artist`.
+    let base_title = strip_search_noise(&query.clean_title);
+    let title = if base_title.is_empty() {
+        query.clean_title.as_str()
     } else {
-        format!("{} {}", query.clean_title, query.clean_artist)
+        base_title.as_str()
+    };
+    let primary_artist = query
+        .clean_artist
+        .split(['/', ',', '、', '&'])
+        .next()
+        .map(str::trim)
+        .unwrap_or("");
+    if primary_artist.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} {primary_artist}")
     }
+}
+
+fn strip_search_noise(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0u32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '（' | '[' | '【' | '《' => depth += 1,
+            ')' | '）' | ']' | '】' | '》' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn finish_match_lines(

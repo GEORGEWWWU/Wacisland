@@ -251,8 +251,11 @@ pub fn score_candidate(query: &TrackQuery, cand: &CandidateMeta) -> Option<i32> 
                 16
             } else if diff <= 8.0 {
                 4
-            } else {
+            } else if diff <= 20.0 {
                 -28
+            } else {
+                // Reject obvious wrong-version / short preview / DJ remix (>20s duration mismatch)
+                return None;
             }
         }
         _ => 0,
