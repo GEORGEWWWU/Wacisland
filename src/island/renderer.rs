@@ -71,19 +71,22 @@ const WAVE_OUT_MAX_SPREAD_SECS: f32 = 0.18;
 const WAVE_IN_PER_CHAR_SECS: f32 = 0.018;
 const WAVE_IN_MAX_SPREAD_SECS: f32 = 0.24;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct WaveCluster {
     utf16_start: usize,
     utf16_end: usize,
     x_offset: f32,
     width: f32,
+    is_whitespace: bool,
+    layout: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CachedWaveLayout {
     text: String,
     wide: Vec<u16>,
     clusters: Vec<WaveCluster>,
+    line_layout: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
     total_width: f32,
 }
 
@@ -97,6 +100,7 @@ impl CachedWaveLayout {
         self.wide.clear();
         self.wide.extend(text.encode_utf16());
         self.clusters.clear();
+        self.line_layout = None;
         self.total_width = 0.0;
         if self.wide.is_empty() {
             return;
@@ -104,7 +108,7 @@ impl CachedWaveLayout {
         unsafe {
             let Ok(layout) =
                 gpu.dwrite_factory
-                    .CreateTextLayout(&self.wide, fmt_leading, 20000.0, 28.0)
+                    .CreateTextLayout(&self.wide, fmt_leading, 20000.0, 17.0)
             else {
                 return;
             };
@@ -116,6 +120,7 @@ impl CachedWaveLayout {
             let mut count = 0u32;
             let _ = layout.GetClusterMetrics(None, &mut count);
             if count == 0 {
+                self.line_layout = Some(layout);
                 return;
             }
             let mut raw = vec![DWRITE_CLUSTER_METRICS::default(); count as usize];
@@ -126,11 +131,22 @@ impl CachedWaveLayout {
                     let len = c.length as usize;
                     let end = (u16_pos + len).min(self.wide.len());
                     if end > u16_pos {
+                        let slice = &self.wide[u16_pos..end];
+                        let is_whitespace = slice.iter().all(|&u| u == b' ' as u16 || u == 0x3000);
+                        let char_layout = if is_whitespace {
+                            None
+                        } else {
+                            gpu.dwrite_factory
+                                .CreateTextLayout(slice, fmt_leading, c.width + 8.0, 17.0)
+                                .ok()
+                        };
                         self.clusters.push(WaveCluster {
                             utf16_start: u16_pos,
                             utf16_end: end,
                             x_offset: x,
                             width: c.width,
+                            is_whitespace,
+                            layout: char_layout,
                         });
                     }
                     x += c.width;
@@ -140,6 +156,7 @@ impl CachedWaveLayout {
                     self.total_width = x;
                 }
             }
+            self.line_layout = Some(layout);
         }
     }
 
@@ -3314,12 +3331,26 @@ impl IslandRenderer {
                     if self.wave_in_cache.text == text && self.wave_in_cache.total_width > 0.5 {
                         let line_left = center_x - self.wave_in_cache.total_width * 0.5;
                         let scan_dx = self.wave_in_cache.x_for_utf16_scan(u16_s, u16_e, frac);
-                        // Pass 1: dimmed unsung base
+                        let origin = D2D_POINT_2F {
+                            x: line_left,
+                            y: text_cy - 8.5,
+                        };
+                        // Pass 1: dimmed unsung base (reuse cached IDWriteTextLayout -> 0 DirectWrite shaping!)
                         unsafe {
                             self.solid_brush
                                 .SetColor(&rgba(tone, tone, tone, alpha * 0.42));
                         }
-                        if cached {
+                        if let Some(ref line_layout) = self.wave_in_cache.line_layout {
+                            unsafe {
+                                ID2D1RenderTarget::DrawTextLayout(
+                                    dc,
+                                    origin,
+                                    line_layout,
+                                    &self.solid_brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                );
+                            }
+                        } else if cached {
                             draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, &self.fmt_compact_lyric, rect, &self.solid_brush);
                         } else {
                             draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
@@ -3336,7 +3367,17 @@ impl IslandRenderer {
                                 dc.PushAxisAlignedClip(&sung_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                                 self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
                             }
-                            if cached {
+                            if let Some(ref line_layout) = self.wave_in_cache.line_layout {
+                                unsafe {
+                                    ID2D1RenderTarget::DrawTextLayout(
+                                        dc,
+                                        origin,
+                                        line_layout,
+                                        &self.solid_brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                    );
+                                }
+                            } else if cached {
                                 draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, &self.fmt_compact_lyric, rect, &self.solid_brush);
                             } else {
                                 draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
@@ -3494,7 +3535,105 @@ impl IslandRenderer {
                 let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
                 let scan_dx = karaoke_scan
                     .map(|(u16_s, u16_e, frac)| cache.x_for_utf16_scan(u16_s, u16_e, frac));
-                for (i, cluster) in cache.clusters.iter().enumerate() {
+
+                // Batch-render any settled incoming prefix (dy == 0, alpha == 1, blur == 0) in 1 single
+                // cached `DrawTextLayout` call instead of 30-50 separate per-character DrawText calls!
+                let mut loop_start = 0usize;
+                if !is_outgoing && !matches!(pass, WaveBlurPass::BlurOnly) {
+                    if let Some(ref line_layout) = cache.line_layout {
+                        let mut settled_end = 0usize;
+                        for (i, _) in cache.clusters.iter().enumerate() {
+                            let (dy, char_alpha, blur_w) = wave_char_incoming(elapsed, i, count);
+                            let pass_w = match pass {
+                                WaveBlurPass::All => 1.0,
+                                WaveBlurPass::CrispOnly => 1.0 - blur_w,
+                                WaveBlurPass::BlurOnly => blur_w,
+                            };
+                            if dy.abs() < 0.04
+                                && (char_alpha - 1.0).abs() < 0.005
+                                && (pass_w - 1.0).abs() < 0.005
+                            {
+                                settled_end = i + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if settled_end >= 2 {
+                            let settled_right_dx = {
+                                let last = &cache.clusters[settled_end - 1];
+                                last.x_offset + last.width
+                            };
+                            let prefix_clip = D2D_RECT_F {
+                                left: start_x - 2.0,
+                                top: text_cy - 10.0,
+                                right: start_x + settled_right_dx,
+                                bottom: text_cy + 10.0,
+                            };
+                            let origin = D2D_POINT_2F {
+                                x: start_x,
+                                y: text_cy - 8.5,
+                            };
+                            unsafe {
+                                dc.PushAxisAlignedClip(
+                                    &prefix_clip,
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                );
+                                if let Some(sx) = scan_dx {
+                                    self.solid_brush
+                                        .SetColor(&rgba(tone, tone, tone, base_alpha * 0.42));
+                                    ID2D1RenderTarget::DrawTextLayout(
+                                        dc,
+                                        origin,
+                                        line_layout,
+                                        &self.solid_brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                    );
+                                    let clamped_sx = sx.min(settled_right_dx);
+                                    if clamped_sx > 0.25 {
+                                        let sung_clip = D2D_RECT_F {
+                                            left: start_x - 2.0,
+                                            top: text_cy - 10.0,
+                                            right: start_x + clamped_sx,
+                                            bottom: text_cy + 10.0,
+                                        };
+                                        dc.PushAxisAlignedClip(
+                                            &sung_clip,
+                                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                        );
+                                        self.solid_brush
+                                            .SetColor(&rgba(tone, tone, tone, base_alpha));
+                                        ID2D1RenderTarget::DrawTextLayout(
+                                            dc,
+                                            origin,
+                                            line_layout,
+                                            &self.solid_brush,
+                                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                        );
+                                        dc.PopAxisAlignedClip();
+                                    }
+                                } else {
+                                    self.solid_brush
+                                        .SetColor(&rgba(tone, tone, tone, base_alpha));
+                                    ID2D1RenderTarget::DrawTextLayout(
+                                        dc,
+                                        origin,
+                                        line_layout,
+                                        &self.solid_brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                    );
+                                }
+                                dc.PopAxisAlignedClip();
+                            }
+                            drew_any = true;
+                            loop_start = settled_end;
+                        }
+                    }
+                }
+
+                for (i, cluster) in cache.clusters.iter().enumerate().skip(loop_start) {
+                    if cluster.is_whitespace {
+                        continue;
+                    }
                     let (dy, char_alpha, blur_w) = if is_outgoing {
                         wave_char_outgoing(elapsed, i, count)
                     } else {
@@ -3509,59 +3648,58 @@ impl IslandRenderer {
                     if base_char_a <= 0.006 {
                         continue;
                     }
-                    let slice = &cache.wide[cluster.utf16_start..cluster.utf16_end];
-                    // Skip whitespace-only clusters (no visible ink)
-                    if slice.iter().all(|&u| u == b' ' as u16 || u == 0x3000) {
-                        continue;
-                    }
-                    let char_rect = D2D_RECT_F {
-                        left: start_x + cluster.x_offset,
-                        top: text_cy - 8.5 + dy,
-                        right: start_x + cluster.x_offset + cluster.width + 8.0,
-                        bottom: text_cy + 8.5 + dy,
+                    let char_origin = D2D_POINT_2F {
+                        x: start_x + cluster.x_offset,
+                        y: text_cy - 8.5 + dy,
+                    };
+                    let draw_cluster = |dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush| {
+                        if let Some(ref cl) = cluster.layout {
+                            unsafe {
+                                ID2D1RenderTarget::DrawTextLayout(
+                                    dc,
+                                    char_origin,
+                                    cl,
+                                    brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                );
+                            }
+                        } else {
+                            let slice = &cache.wide[cluster.utf16_start..cluster.utf16_end];
+                            let char_rect = D2D_RECT_F {
+                                left: char_origin.x,
+                                top: char_origin.y,
+                                right: char_origin.x + cluster.width + 8.0,
+                                bottom: char_origin.y + 17.0,
+                            };
+                            draw_text_utf16_no_snap(
+                                dc,
+                                slice,
+                                &self.fmt_compact_lyric_leading,
+                                char_rect,
+                                brush,
+                            );
+                        }
                     };
                     if let Some(sx) = scan_dx {
                         let c_left = cluster.x_offset;
                         let c_right = cluster.x_offset + cluster.width;
                         if sx >= c_right - 0.1 {
-                            // Fully sung character
                             unsafe {
                                 self.solid_brush.SetColor(&rgba(tone, tone, tone, base_char_a));
                             }
-                            draw_text_utf16_no_snap(
-                                dc,
-                                slice,
-                                &self.fmt_compact_lyric_leading,
-                                char_rect,
-                                &self.solid_brush,
-                            );
+                            draw_cluster(dc, &self.solid_brush);
                         } else if sx <= c_left + 0.1 {
-                            // Fully unsung character
                             unsafe {
                                 self.solid_brush
                                     .SetColor(&rgba(tone, tone, tone, base_char_a * 0.42));
                             }
-                            draw_text_utf16_no_snap(
-                                dc,
-                                slice,
-                                &self.fmt_compact_lyric_leading,
-                                char_rect,
-                                &self.solid_brush,
-                            );
+                            draw_cluster(dc, &self.solid_brush);
                         } else {
-                            // Single active character being swept: exact pixel-clipped Karaoke scan
-                            // matching `draw_lyric_slot_direct` 1:1 for zero-hitch transition handoff!
                             unsafe {
                                 self.solid_brush
                                     .SetColor(&rgba(tone, tone, tone, base_char_a * 0.42));
                             }
-                            draw_text_utf16_no_snap(
-                                dc,
-                                slice,
-                                &self.fmt_compact_lyric_leading,
-                                char_rect,
-                                &self.solid_brush,
-                            );
+                            draw_cluster(dc, &self.solid_brush);
                             let sung_clip = D2D_RECT_F {
                                 left: start_x + c_left - 1.0,
                                 top: text_cy - 10.0 + dy,
@@ -3572,13 +3710,7 @@ impl IslandRenderer {
                                 dc.PushAxisAlignedClip(&sung_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                                 self.solid_brush.SetColor(&rgba(tone, tone, tone, base_char_a));
                             }
-                            draw_text_utf16_no_snap(
-                                dc,
-                                slice,
-                                &self.fmt_compact_lyric_leading,
-                                char_rect,
-                                &self.solid_brush,
-                            );
+                            draw_cluster(dc, &self.solid_brush);
                             unsafe {
                                 dc.PopAxisAlignedClip();
                             }
@@ -3587,13 +3719,7 @@ impl IslandRenderer {
                         unsafe {
                             self.solid_brush.SetColor(&rgba(tone, tone, tone, base_char_a));
                         }
-                        draw_text_utf16_no_snap(
-                            dc,
-                            slice,
-                            &self.fmt_compact_lyric_leading,
-                            char_rect,
-                            &self.solid_brush,
-                        );
+                        draw_cluster(dc, &self.solid_brush);
                     }
                     drew_any = true;
                 }
