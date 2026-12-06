@@ -2,7 +2,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use windows::core::HSTRING;
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{FILETIME, LUID};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext5, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
@@ -14,6 +14,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
@@ -52,10 +53,10 @@ impl WidgetKind {
     }
 }
 
-/// Visual layout styles for the CPU / RAM resource widget on the island.
+/// Visual layout styles for the CPU / GPU / RAM resource widget on the island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourceWidgetStyle {
-    /// Crisp circular progress rings with centered initial (C / R) + 11.5dp percentage.
+    /// Crisp circular progress rings with centered initial (C / G / R) + 11.5dp percentage.
     Rings,
     /// Compact two-row label + proportional value.
     Stacked,
@@ -63,10 +64,21 @@ pub enum ResourceWidgetStyle {
     Bars,
     /// Minimal colored initial + 11.5dp percentage.
     Compact,
+    /// Per-logical-processor vertical LED bar matrix + CPU percentage.
+    CoreMatrix,
+    /// Live scrolling CPU load sparkline curve + CPU percentage.
+    CpuPulse,
 }
 
 impl ResourceWidgetStyle {
-    pub const ALL: [Self; 4] = [Self::Rings, Self::Stacked, Self::Bars, Self::Compact];
+    pub const ALL: [Self; 6] = [
+        Self::Rings,
+        Self::Stacked,
+        Self::Bars,
+        Self::Compact,
+        Self::CoreMatrix,
+        Self::CpuPulse,
+    ];
 
     pub fn label_zh(self) -> &'static str {
         match self {
@@ -74,15 +86,19 @@ impl ResourceWidgetStyle {
             Self::Stacked => "极简双行",
             Self::Bars => "微条胶囊",
             Self::Compact => "纯净数值",
+            Self::CoreMatrix => "核心点阵",
+            Self::CpuPulse => "CPU 脉冲",
         }
     }
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Rings => "大圆环首字母指示与百分比",
+            Self::Rings => "三联环首字母指示与百分比",
             Self::Stacked => "上下双行标签与自适应数字",
             Self::Bars => "水平微进度条与清晰数值",
             Self::Compact => "极窄首字母徽标与单行数值",
+            Self::CoreMatrix => "每个逻辑处理器一列灯",
+            Self::CpuPulse => "占用率与实时负载曲线",
         }
     }
 }
@@ -130,11 +146,19 @@ pub enum NetworkStatus {
     Online,
 }
 
+pub const CORE_MATRIX_MAX_BARS: usize = 10;
+pub const CPU_PULSE_POINTS: usize = 16;
+
 /// Latest sampled telemetry snapshot shared with the island renderer.
 #[derive(Debug, Clone, Copy)]
 pub struct WidgetSnapshot {
     pub cpu_percent: f32,
+    pub gpu_percent: f32,
     pub ram_percent: f32,
+    pub core_loads: [f32; CORE_MATRIX_MAX_BARS],
+    pub core_bar_count: usize,
+    pub cpu_history: [f32; CPU_PULSE_POINTS],
+    pub cpu_history_len: usize,
     pub rx_bps: f64,
     pub tx_bps: f64,
     pub net_status: NetworkStatus,
@@ -144,7 +168,12 @@ impl Default for WidgetSnapshot {
     fn default() -> Self {
         Self {
             cpu_percent: 0.0,
+            gpu_percent: 0.0,
             ram_percent: 0.0,
+            core_loads: [0.0; CORE_MATRIX_MAX_BARS],
+            core_bar_count: 8,
+            cpu_history: [0.0; CPU_PULSE_POINTS],
+            cpu_history_len: 0,
             rx_bps: 0.0,
             tx_bps: 0.0,
             net_status: NetworkStatus::Offline,
@@ -152,12 +181,18 @@ impl Default for WidgetSnapshot {
     }
 }
 
-/// Zero-thread, on-demand system monitor for CPU, RAM, and Network telemetry.
-/// Samples at ~1 Hz ONLY when at least one widget is enabled and visible.
+/// Zero-thread, on-demand system monitor for CPU, GPU, RAM, per-core, and Network telemetry.
+/// Uses only already-loaded Win32/kernel DLLs (`kernel32`, `ntdll`, `gdi32`, `dxgi`, `iphlpapi`)
+/// so memory overhead is virtually zero.
 pub struct WidgetMonitor {
     snapshot: WidgetSnapshot,
     last_sample_at: Option<Instant>,
     prev_cpu: Option<(u64, u64, u64)>,
+    prev_cores: Vec<(i64, i64, i64)>,
+    gpu_luid: Option<(LUID, u32)>,
+    gpu_probed: bool,
+    prev_gpu_nodes: Vec<i64>,
+    prev_gpu_at: Option<Instant>,
     prev_net: Option<(u64, u64, Instant)>,
     primed: bool,
 }
@@ -168,6 +203,11 @@ impl WidgetMonitor {
             snapshot: WidgetSnapshot::default(),
             last_sample_at: None,
             prev_cpu: None,
+            prev_cores: Vec::new(),
+            gpu_luid: None,
+            gpu_probed: false,
+            prev_gpu_nodes: Vec::new(),
+            prev_gpu_at: None,
             prev_net: None,
             primed: false,
         }
@@ -180,14 +220,29 @@ impl WidgetMonitor {
     /// Polls enabled widgets on a 1-second cadence (with a fast 250ms first-sample warm-up).
     /// Returns `true` when new data was sampled and the island should repaint.
     pub fn poll(&mut self, cfg: &AppConfig) -> bool {
-        let want_cpu = cfg.resource_widget_enabled && cfg.resource_show_cpu;
-        let want_ram = cfg.resource_widget_enabled && cfg.resource_show_ram;
+        let want_core_matrix =
+            cfg.resource_widget_enabled && cfg.resource_style == ResourceWidgetStyle::CoreMatrix;
+        let want_cpu_pulse =
+            cfg.resource_widget_enabled && cfg.resource_style == ResourceWidgetStyle::CpuPulse;
+        let want_cpu =
+            cfg.resource_widget_enabled && (cfg.resource_show_cpu || want_core_matrix || want_cpu_pulse);
+        let want_gpu = cfg.resource_widget_enabled
+            && cfg.resource_show_gpu
+            && !want_core_matrix
+            && !want_cpu_pulse;
+        let want_ram = cfg.resource_widget_enabled
+            && cfg.resource_show_ram
+            && !want_core_matrix
+            && !want_cpu_pulse;
         let want_net = cfg.network_widget_enabled
             && (cfg.network_show_download || cfg.network_show_upload || cfg.network_show_status);
 
-        if !want_cpu && !want_ram && !want_net {
+        if !want_cpu && !want_gpu && !want_ram && !want_net {
             self.last_sample_at = None;
             self.prev_cpu = None;
+            self.prev_cores.clear();
+            self.prev_gpu_nodes.clear();
+            self.prev_gpu_at = None;
             self.prev_net = None;
             self.primed = false;
             return false;
@@ -218,12 +273,26 @@ impl WidgetMonitor {
                         let busy = total.saturating_sub(di);
                         let raw = ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
                         self.snapshot.cpu_percent = raw;
+                        self.push_cpu_history(raw / 100.0);
                     }
                 }
                 self.prev_cpu = Some((idle, kernel, user));
             }
         } else {
             self.prev_cpu = None;
+        }
+
+        if want_core_matrix {
+            self.sample_per_core_loads();
+        } else if !self.prev_cores.is_empty() {
+            self.prev_cores.clear();
+        }
+
+        if want_gpu {
+            self.sample_gpu_utilization(now);
+        } else {
+            self.prev_gpu_nodes.clear();
+            self.prev_gpu_at = None;
         }
 
         if want_ram {
@@ -253,6 +322,90 @@ impl WidgetMonitor {
 
         true
     }
+
+    fn push_cpu_history(&mut self, frac: f32) {
+        let v = frac.clamp(0.0, 1.0);
+        if self.snapshot.cpu_history_len < CPU_PULSE_POINTS {
+            let idx = self.snapshot.cpu_history_len;
+            self.snapshot.cpu_history[idx] = v;
+            self.snapshot.cpu_history_len += 1;
+        } else {
+            self.snapshot.cpu_history.copy_within(1..CPU_PULSE_POINTS, 0);
+            self.snapshot.cpu_history[CPU_PULSE_POINTS - 1] = v;
+        }
+    }
+
+    fn sample_per_core_loads(&mut self) {
+        let Some(cur) = read_per_core_times() else {
+            return;
+        };
+        let n = cur.len();
+        if n == 0 {
+            return;
+        }
+        if self.prev_cores.len() == n {
+            let bars = n.min(CORE_MATRIX_MAX_BARS).max(1);
+            let mut sums = [0.0f32; CORE_MATRIX_MAX_BARS];
+            let mut counts = [0u32; CORE_MATRIX_MAX_BARS];
+            for i in 0..n {
+                let (pi, pk, pu) = self.prev_cores[i];
+                let (ci, ck, cu) = cur[i];
+                let di = (ci - pi).max(0) as u64;
+                let dk = (ck - pk).max(0) as u64;
+                let du = (cu - pu).max(0) as u64;
+                let total = dk.saturating_add(du);
+                let load = if total > 0 {
+                    (total.saturating_sub(di) as f64 / total as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let bucket = (i * bars) / n;
+                sums[bucket] += load;
+                counts[bucket] += 1;
+            }
+            for b in 0..bars {
+                self.snapshot.core_loads[b] = if counts[b] > 0 {
+                    (sums[b] / counts[b] as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            self.snapshot.core_bar_count = bars;
+        } else {
+            self.snapshot.core_bar_count = n.min(CORE_MATRIX_MAX_BARS).max(1);
+        }
+        self.prev_cores = cur;
+    }
+
+    fn sample_gpu_utilization(&mut self, now: Instant) {
+        if !self.gpu_probed {
+            self.gpu_probed = true;
+            self.gpu_luid = probe_primary_gpu_luid();
+        }
+        let Some((luid, node_count)) = self.gpu_luid else {
+            return;
+        };
+        let cur_nodes = read_gpu_node_running_times(luid, node_count);
+        if cur_nodes.is_empty() {
+            return;
+        }
+        if let Some(prev_at) = self.prev_gpu_at {
+            let dt_100ns = now.duration_since(prev_at).as_secs_f64() * 10_000_000.0;
+            if dt_100ns > 500_000.0 && self.prev_gpu_nodes.len() == cur_nodes.len() {
+                let mut max_util = 0.0f64;
+                for (prev, cur) in self.prev_gpu_nodes.iter().zip(cur_nodes.iter()) {
+                    let delta = (*cur - *prev).max(0) as f64;
+                    let util = (delta / dt_100ns) * 100.0;
+                    if util > max_util {
+                        max_util = util;
+                    }
+                }
+                self.snapshot.gpu_percent = max_util.clamp(0.0, 100.0) as f32;
+            }
+        }
+        self.prev_gpu_nodes = cur_nodes;
+        self.prev_gpu_at = Some(now);
+    }
 }
 
 #[inline]
@@ -272,6 +425,150 @@ fn read_system_times() -> Option<(u64, u64, u64)> {
         filetime_to_u64(kernel),
         filetime_to_u64(user),
     ))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemProcessorPerformanceInformation {
+    idle_time: i64,
+    kernel_time: i64,
+    user_time: i64,
+    dpc_time: i64,
+    interrupt_time: i64,
+    interrupt_count: u32,
+    _pad: u32,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut std::ffi::c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+/// Zero-overhead per-logical-processor CPU times via `ntdll::NtQuerySystemInformation`.
+fn read_per_core_times() -> Option<Vec<(i64, i64, i64)>> {
+    const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
+    let mut buf = [SystemProcessorPerformanceInformation::default(); 64];
+    let mut ret_len = 0u32;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            &mut ret_len,
+        )
+    };
+    if status < 0 || ret_len == 0 {
+        return None;
+    }
+    let count = (ret_len as usize / std::mem::size_of::<SystemProcessorPerformanceInformation>())
+        .min(buf.len());
+    let mut out = Vec::with_capacity(count);
+    for item in &buf[..count] {
+        out.push((item.idle_time, item.kernel_time, item.user_time));
+    }
+    Some(out)
+}
+
+/// WDDM `D3DKMT_QUERYSTATISTICS` ABI-compatible struct (Windows 7–11, 0 extra DLLs).
+/// `QueryResult` union is 776 bytes (`0x308`), followed by `QueryNode` (`NodeId: u32`).
+#[repr(C)]
+struct D3dkmtQueryStatistics {
+    query_type: u32,
+    adapter_luid: LUID,
+    h_process: usize,
+    query_result: [u8; 776],
+    query_param: [u32; 8],
+}
+
+impl Default for D3dkmtQueryStatistics {
+    fn default() -> Self {
+        Self {
+            query_type: 0,
+            adapter_luid: LUID::default(),
+            h_process: 0,
+            query_result: [0u8; 776],
+            query_param: [0u32; 8],
+        }
+    }
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn D3DKMTQueryStatistics(stats: *mut D3dkmtQueryStatistics) -> i32;
+}
+
+/// Finds the primary hardware GPU adapter LUID via DXGI and queries its WDDM engine node count.
+fn probe_primary_gpu_luid() -> Option<(LUID, u32)> {
+    const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let mut stats = D3dkmtQueryStatistics {
+                query_type: D3DKMT_QUERYSTATISTICS_ADAPTER,
+                adapter_luid: desc.AdapterLuid,
+                ..Default::default()
+            };
+            if D3DKMTQueryStatistics(&mut stats) == 0 {
+                // D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION:
+                // offset 0: NbSegments (u32), offset 4: NodeCount (u32)
+                let node_count = u32::from_ne_bytes([
+                    stats.query_result[4],
+                    stats.query_result[5],
+                    stats.query_result[6],
+                    stats.query_result[7],
+                ]);
+                if node_count > 0 && node_count <= 64 {
+                    return Some((desc.AdapterLuid, node_count));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads cumulative 100ns `RunningTime` for each WDDM GPU engine node (same source as Task Manager).
+fn read_gpu_node_running_times(luid: LUID, node_count: u32) -> Vec<i64> {
+    const D3DKMT_QUERYSTATISTICS_NODE: u32 = 4;
+    let count = node_count.min(64) as usize;
+    let mut times = Vec::with_capacity(count);
+    for node_id in 0..count {
+        let mut stats = D3dkmtQueryStatistics {
+            query_type: D3DKMT_QUERYSTATISTICS_NODE,
+            adapter_luid: luid,
+            ..Default::default()
+        };
+        stats.query_param[0] = node_id as u32;
+        let status = unsafe { D3DKMTQueryStatistics(&mut stats) };
+        if status == 0 {
+            let running = i64::from_ne_bytes([
+                stats.query_result[0],
+                stats.query_result[1],
+                stats.query_result[2],
+                stats.query_result[3],
+                stats.query_result[4],
+                stats.query_result[5],
+                stats.query_result[6],
+                stats.query_result[7],
+            ]);
+            times.push(running);
+        } else {
+            times.push(0);
+        }
+    }
+    times
 }
 
 fn read_memory_load_percent() -> Option<f32> {
@@ -324,7 +621,6 @@ fn read_network_counters() -> Option<(u64, u64, NetworkStatus)> {
             if row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.Type == IF_TYPE_TUNNEL {
                 continue;
             }
-            // Bit 0: HardwareInterface, Bit 1: FilterInterface, Bit 2: ConnectorPresent
             let flags = row.InterfaceAndOperStatusFlags._bitfield;
             let is_hardware = (flags & 0x01) != 0;
             let is_filter = (flags & 0x02) != 0;
@@ -417,7 +713,13 @@ pub fn has_any_visible_widget(cfg: &AppConfig) -> bool {
 pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
     match kind {
         WidgetKind::Resource => {
-            cfg.resource_widget_enabled && (cfg.resource_show_cpu || cfg.resource_show_ram)
+            cfg.resource_widget_enabled
+                && (matches!(
+                    cfg.resource_style,
+                    ResourceWidgetStyle::CoreMatrix | ResourceWidgetStyle::CpuPulse
+                ) || cfg.resource_show_cpu
+                    || cfg.resource_show_gpu
+                    || cfg.resource_show_ram)
         }
         WidgetKind::Network => {
             cfg.network_widget_enabled
@@ -437,24 +739,28 @@ pub const WIDGET_STRIP_RIGHT_PAD: f32 = 13.0;
 /// Widgets NEVER alter island height; they adapt purely to the read-only pill height.
 pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind) -> f32 {
     match kind {
-        WidgetKind::Resource => {
-            let count = (cfg.resource_show_cpu as usize) + (cfg.resource_show_ram as usize);
-            if count == 0 {
-                return 0.0;
+        WidgetKind::Resource => match cfg.resource_style {
+            ResourceWidgetStyle::CoreMatrix => 92.0,
+            ResourceWidgetStyle::CpuPulse => 82.0,
+            _ => {
+                let count = (cfg.resource_show_cpu as usize)
+                    + (cfg.resource_show_gpu as usize)
+                    + (cfg.resource_show_ram as usize);
+                if count == 0 {
+                    return 0.0;
+                }
+                let per_item = match cfg.resource_style {
+                    // Shrunk ring (~16.5dp outer) + 3.0dp gap + 27.5dp 11.5pt percentage
+                    ResourceWidgetStyle::Rings => 47.0,
+                    ResourceWidgetStyle::Stacked => 32.0,
+                    ResourceWidgetStyle::Bars => 53.0,
+                    ResourceWidgetStyle::Compact => 40.5,
+                    ResourceWidgetStyle::CoreMatrix | ResourceWidgetStyle::CpuPulse => 0.0,
+                };
+                let gap = if count > 1 { 3.5 * ((count - 1) as f32) } else { 0.0 };
+                per_item * (count as f32) + gap
             }
-            let per_item = match cfg.resource_style {
-                // 18.5dp ring outer + 3.2dp gap + 27.8dp 11.5pt percentage
-                ResourceWidgetStyle::Rings => 49.5,
-                // Two-row label + proportional 9.8pt value
-                ResourceWidgetStyle::Stacked => 32.0,
-                // 21dp bar + 3dp gap + 29dp 11.5pt percentage
-                ResourceWidgetStyle::Bars => 53.0,
-                // Colored initial badge + 11.5pt percentage
-                ResourceWidgetStyle::Compact => 40.5,
-            };
-            let gap = if count > 1 { 3.5 } else { 0.0 };
-            per_item * (count as f32) + gap
-        }
+        },
         WidgetKind::Network => {
             let has_dl = cfg.network_show_download;
             let has_ul = cfg.network_show_upload;
@@ -470,10 +776,8 @@ pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind) -> f32 {
                     let rate_w = if !has_dl && !has_ul {
                         0.0
                     } else if single_rate {
-                        // Single-line 11.5dp text (matches lyric size)
                         48.0
                     } else {
-                        // Two-row 9.6dp text
                         43.0
                     };
                     icon_w + icon_gap + rate_w
@@ -547,15 +851,10 @@ pub fn measure_widgets_standalone_width(cfg: &AppConfig) -> f32 {
 /// stiffness & bounce as the Dynamic Island shell (`width_spring` / `morph_spring`).
 #[derive(Debug, Clone, Copy)]
 pub struct WidgetAnimFrame {
-    /// Smoothed width occupied by the widget extension (gap + widgets + right pad).
     pub ext_width: f32,
-    /// Smoothed total content width of active widgets.
     pub content_width: f32,
-    /// Per-widget animated horizontal offset within the strip.
     pub slot_x: [f32; WidgetKind::COUNT],
-    /// Per-widget animated width.
     pub slot_w: [f32; WidgetKind::COUNT],
-    /// Per-widget smooth visibility opacity (0..1).
     pub opacity: [f32; WidgetKind::COUNT],
 }
 
@@ -617,7 +916,6 @@ impl WidgetAnimator {
         }
     }
 
-    /// Synchronizes physics parameters with `IslandWindow::width_spring` / `morph_spring`.
     pub fn set_tuning(&mut self, stiffness: f32, bounce: f32) {
         self.ext_spring.set_tuning(stiffness, bounce);
         self.content_w_spring.set_tuning(stiffness, bounce);
@@ -640,7 +938,6 @@ impl WidgetAnimator {
             || self.opacity_springs.iter().any(|s| s.is_active(0.005))
     }
 
-    /// Advances all widget springs for this frame. Returns `(frame, still_animating)`.
     pub fn update(
         &mut self,
         cfg: &AppConfig,
@@ -689,8 +986,6 @@ impl WidgetAnimator {
                 self.slot_x_springs[i].set_target(target_x[i]);
                 self.slot_w_springs[i].set_target(target_w[i]);
                 if was_hidden {
-                    // Freshly enabled widget starts at its target slot and fades in cleanly
-                    // instead of flying across from x = 0.
                     self.slot_x_springs[i].snap_to_target();
                     self.slot_w_springs[i].snap_to_target();
                 }
@@ -732,19 +1027,12 @@ impl WidgetAnimator {
 
 /// Dedicated zero-allocation Direct2D renderer for all functional widgets on the island.
 pub struct WidgetRenderer {
-    /// 11.5dp SemiBold leading (matches lyric/title text size 1:1)
     fmt_single_lead: IDWriteTextFormat,
-    /// 11.5dp SemiBold trailing (single-line right-aligned values/speeds)
     fmt_single_trail: IDWriteTextFormat,
-    /// 9.8dp SemiBold centered (two-row stacked resource value)
     fmt_dual_center: IDWriteTextFormat,
-    /// 9.6dp SemiBold trailing (two-row stacked network speed)
     fmt_dual_trail: IDWriteTextFormat,
-    /// 7.8dp Bold centered (two-row micro label CPU / RAM)
     fmt_micro_label: IDWriteTextFormat,
-    /// 8.8dp Bold centered (ring center initial: C / R / G)
     fmt_ring_initial: IDWriteTextFormat,
-    /// 9.6dp Bold centered (compact initial badge)
     fmt_compact_initial: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
 }
@@ -794,7 +1082,7 @@ impl WidgetRenderer {
         )?;
         let fmt_ring_initial = gpu.create_text_format(
             font,
-            8.8,
+            8.2,
             DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -832,9 +1120,6 @@ impl WidgetRenderer {
         })
     }
 
-    /// Draws all active/animating widgets anchored smoothly inside `pill`.
-    /// `pill.h` is strictly read-only; widgets NEVER alter island height.
-    /// No divider line is drawn—widgets blend seamlessly with idle/media content.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_strip(
         &self,
@@ -856,9 +1141,6 @@ impl WidgetRenderer {
         }
         let is_dark = cfg.is_dark_effective();
 
-        // Right-anchor to the spring-driven pill edge (or center when standalone in Blank idle).
-        // Because `pill.x + pill.w` moves smoothly with `width_spring`, every widget rides
-        // the exact same spring curve as the island shell—zero snapping or teleporting!
         let origin_x = if standalone_centered {
             pill.x + ((pill.w - anim.content_width) * 0.5).max(WIDGET_STRIP_RIGHT_PAD)
         } else {
@@ -916,13 +1198,227 @@ impl WidgetRenderer {
         is_dark: bool,
         alpha: f32,
     ) {
-        let items: [(bool, &str, &str, f32, D2D1_COLOR_F); 2] = [
+        let text_col = primary_text_color(is_dark, alpha);
+        let track_col = track_bg_color(is_dark, alpha);
+        let cpu_col = cpu_accent_color(snap.cpu_percent, is_dark, alpha);
+
+        // New styles: CoreMatrix (per-core LED columns) & CpuPulse (live load sparkline)
+        match cfg.resource_style {
+            ResourceWidgetStyle::CoreMatrix => {
+                let left_w = 32.0;
+                let pad_y = (slot.h * 0.08).clamp(1.5, 2.6);
+                let top_h = (slot.h - pad_y * 2.0) * 0.42;
+                let bot_h = (slot.h - pad_y * 2.0) * 0.58;
+                let pct_str = format!("{:.0}%", snap.cpu_percent.round().clamp(0.0, 100.0));
+                self.draw_text(
+                    dc,
+                    "CPU",
+                    &self.fmt_micro_label,
+                    Rect {
+                        x: slot.x,
+                        y: slot.y + pad_y,
+                        w: left_w,
+                        h: top_h,
+                    },
+                    brush,
+                    cpu_col,
+                );
+                self.draw_text(
+                    dc,
+                    &pct_str,
+                    &self.fmt_dual_center,
+                    Rect {
+                        x: slot.x,
+                        y: slot.y + pad_y + top_h - 1.0,
+                        w: left_w,
+                        h: bot_h + 1.0,
+                    },
+                    brush,
+                    text_col,
+                );
+
+                // Per-logical-processor vertical LED bars
+                let bars_x = slot.x + left_w + 5.0;
+                let bars_w = (slot.w - left_w - 6.0).max(24.0);
+                let bar_count = snap.core_bar_count.clamp(4, CORE_MATRIX_MAX_BARS);
+                let bar_gap = 2.6;
+                let bar_w = ((bars_w - bar_gap * ((bar_count - 1) as f32)) / (bar_count as f32))
+                    .clamp(2.2, 4.0);
+                let bar_h = (slot.h * 0.56).clamp(13.0, 16.5);
+                let bar_top = slot.y + (slot.h - bar_h) * 0.5;
+                let bar_bot = bar_top + bar_h;
+                let r = bar_w * 0.5;
+
+                unsafe {
+                    for b in 0..bar_count {
+                        let bx = bars_x + (b as f32) * (bar_w + bar_gap);
+                        // Dim vertical LED track
+                        brush.SetColor(&track_col);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: bx,
+                                    top: bar_top,
+                                    right: bx + bar_w,
+                                    bottom: bar_bot,
+                                },
+                                radiusX: r,
+                                radiusY: r,
+                            },
+                            brush,
+                        );
+                        // Active bottom-up lit portion (minimum glowing base dot like reference)
+                        let load = snap.core_loads[b].clamp(0.0, 1.0);
+                        let lit_h = (bar_h * load).max(bar_w);
+                        let col = cpu_accent_color(load * 100.0, is_dark, alpha);
+                        brush.SetColor(&col);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: bx,
+                                    top: (bar_bot - lit_h).max(bar_top),
+                                    right: bx + bar_w,
+                                    bottom: bar_bot,
+                                },
+                                radiusX: r,
+                                radiusY: r,
+                            },
+                            brush,
+                        );
+                    }
+                }
+                return;
+            }
+            ResourceWidgetStyle::CpuPulse => {
+                let left_w = 32.0;
+                let pad_y = (slot.h * 0.08).clamp(1.5, 2.6);
+                let top_h = (slot.h - pad_y * 2.0) * 0.42;
+                let bot_h = (slot.h - pad_y * 2.0) * 0.58;
+                let pct_str = format!("{:.0}%", snap.cpu_percent.round().clamp(0.0, 100.0));
+                self.draw_text(
+                    dc,
+                    "CPU",
+                    &self.fmt_micro_label,
+                    Rect {
+                        x: slot.x,
+                        y: slot.y + pad_y,
+                        w: left_w,
+                        h: top_h,
+                    },
+                    brush,
+                    cpu_col,
+                );
+                self.draw_text(
+                    dc,
+                    &pct_str,
+                    &self.fmt_dual_center,
+                    Rect {
+                        x: slot.x,
+                        y: slot.y + pad_y + top_h - 1.0,
+                        w: left_w,
+                        h: bot_h + 1.0,
+                    },
+                    brush,
+                    text_col,
+                );
+
+                // Live scrolling CPU load sparkline curve
+                let graph_x = slot.x + left_w + 5.0;
+                let graph_w = (slot.w - left_w - 8.0).max(24.0);
+                let graph_h = (slot.h * 0.50).clamp(11.0, 14.5);
+                let graph_top = slot.y + (slot.h - graph_h) * 0.5;
+                let graph_bot = graph_top + graph_h;
+
+                // Subtle baseline
+                unsafe {
+                    brush.SetColor(&track_col);
+                    dc.DrawLine(
+                        D2D_POINT_2F {
+                            x: graph_x,
+                            y: graph_bot,
+                        },
+                        D2D_POINT_2F {
+                            x: graph_x + graph_w,
+                            y: graph_bot,
+                        },
+                        brush,
+                        1.0,
+                        self.round_stroke.as_ref(),
+                    );
+                }
+
+                let len = snap.cpu_history_len.min(CPU_PULSE_POINTS);
+                let stroke = self.round_stroke.as_ref();
+                unsafe {
+                    brush.SetColor(&cpu_col);
+                    if len >= 2 {
+                        let step_x = graph_w / ((CPU_PULSE_POINTS - 1) as f32);
+                        let start_idx = CPU_PULSE_POINTS - len;
+                        let mut prev = D2D_POINT_2F {
+                            x: graph_x + (start_idx as f32) * step_x,
+                            y: graph_bot - snap.cpu_history[0].clamp(0.0, 1.0) * graph_h,
+                        };
+                        for k in 1..len {
+                            let pt = D2D_POINT_2F {
+                                x: graph_x + ((start_idx + k) as f32) * step_x,
+                                y: graph_bot - snap.cpu_history[k].clamp(0.0, 1.0) * graph_h,
+                            };
+                            dc.DrawLine(prev, pt, brush, 1.55, stroke);
+                            prev = pt;
+                        }
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: prev,
+                                radiusX: 2.0,
+                                radiusY: 2.0,
+                            },
+                            brush,
+                        );
+                    } else {
+                        let y = graph_bot
+                            - (snap.cpu_percent / 100.0).clamp(0.0, 1.0) * graph_h;
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: graph_x, y },
+                            D2D_POINT_2F {
+                                x: graph_x + graph_w,
+                                y,
+                            },
+                            brush,
+                            1.5,
+                            stroke,
+                        );
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: graph_x + graph_w,
+                                    y,
+                                },
+                                radiusX: 2.0,
+                                radiusY: 2.0,
+                            },
+                            brush,
+                        );
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let items: [(bool, &str, &str, f32, D2D1_COLOR_F); 3] = [
             (
                 cfg.resource_show_cpu,
                 "CPU",
                 "C",
                 snap.cpu_percent.clamp(0.0, 100.0),
                 cpu_accent_color(snap.cpu_percent, is_dark, alpha),
+            ),
+            (
+                cfg.resource_show_gpu,
+                "GPU",
+                "G",
+                snap.gpu_percent.clamp(0.0, 100.0),
+                gpu_accent_color(snap.gpu_percent, is_dark, alpha),
             ),
             (
                 cfg.resource_show_ram,
@@ -937,9 +1433,8 @@ impl WidgetRenderer {
             return;
         }
         let gap = if active_count > 1 { 3.5 } else { 0.0 };
-        let item_w = ((slot.w - gap) / (active_count as f32)).max(24.0);
-        let text_col = primary_text_color(is_dark, alpha);
-        let track_col = track_bg_color(is_dark, alpha);
+        let total_gap = gap * ((active_count - 1) as f32);
+        let item_w = ((slot.w - total_gap) / (active_count as f32)).max(24.0);
         let cy = slot.y + slot.h * 0.5;
 
         let mut x = slot.x;
@@ -951,29 +1446,28 @@ impl WidgetRenderer {
             let frac = (pct / 100.0).clamp(0.0, 1.0);
             match cfg.resource_style {
                 ResourceWidgetStyle::Rings => {
-                    // Enlarged ring (+5-6dp diameter vs prior 11.2dp) adapting cleanly to 26..28dp pill height
-                    let stroke_w = 1.9;
-                    let r = (slot.h * 0.315).clamp(8.1, 9.0);
+                    // Refined ring size (1.5-2px smaller diameter than prior 16.4-17.6dp)
+                    let stroke_w = 1.75;
+                    let r = (slot.h * 0.275).clamp(7.0, 7.8);
                     let ring_cx = x + r + stroke_w * 0.5;
                     self.draw_progress_ring(
                         dc, brush, ring_cx, cy, r, stroke_w, frac, track_col, accent,
                     );
-                    // Crisp centered indicator initial (C for CPU, R for RAM)
+                    // Centered indicator initial (C / G / R)
                     self.draw_text(
                         dc,
                         initial,
                         &self.fmt_ring_initial,
                         Rect {
                             x: ring_cx - r,
-                            y: cy - r + 0.25,
+                            y: cy - r + 0.2,
                             w: r * 2.0,
                             h: r * 2.0,
                         },
                         brush,
                         accent,
                     );
-                    // 11.5dp SemiBold percentage matching lyric text size
-                    let text_x = ring_cx + r + stroke_w * 0.5 + 3.2;
+                    let text_x = ring_cx + r + stroke_w * 0.5 + 3.0;
                     self.draw_text(
                         dc,
                         &pct_str,
@@ -989,7 +1483,6 @@ impl WidgetRenderer {
                     );
                 }
                 ResourceWidgetStyle::Stacked => {
-                    // Proportionally scaled two-row layout adapting to pill height
                     let pad_y = (slot.h * 0.075).clamp(1.5, 2.6);
                     let top_h = (slot.h - pad_y * 2.0) * 0.42;
                     let bot_h = (slot.h - pad_y * 2.0) * 0.58;
@@ -1021,8 +1514,8 @@ impl WidgetRenderer {
                     );
                 }
                 ResourceWidgetStyle::Bars => {
-                    let pct_w = 31.0;
-                    let bar_w = (item_w - pct_w - 4.0).max(16.0);
+                    let pct_w = 30.0;
+                    let bar_w = (item_w - pct_w - 3.5).max(15.0);
                     let bar_h = 3.8;
                     let bar_x = x;
                     let pad_y = (slot.h * 0.14).clamp(3.0, 4.5);
@@ -1078,7 +1571,7 @@ impl WidgetRenderer {
                         &pct_str,
                         &self.fmt_single_trail,
                         Rect {
-                            x: bar_x + bar_w + 3.0,
+                            x: bar_x + bar_w + 2.5,
                             y: slot.y - 0.3,
                             w: pct_w,
                             h: slot.h,
@@ -1107,15 +1600,16 @@ impl WidgetRenderer {
                         &pct_str,
                         &self.fmt_single_lead,
                         Rect {
-                            x: x + badge_w + 2.5,
+                            x: x + badge_w + 2.2,
                             y: slot.y - 0.3,
-                            w: (item_w - badge_w - 2.5).max(24.0),
+                            w: (item_w - badge_w - 2.2).max(24.0),
                             h: slot.h,
                         },
                         brush,
                         text_col,
                     );
                 }
+                ResourceWidgetStyle::CoreMatrix | ResourceWidgetStyle::CpuPulse => {}
             }
             x += item_w + gap;
         }
@@ -1147,20 +1641,19 @@ impl WidgetRenderer {
         }
 
         let dl_col = if is_dark {
-            rgba(0.13, 0.83, 0.93, 0.96 * alpha) // #22D3EE electric cyan
+            rgba(0.13, 0.83, 0.93, 0.96 * alpha)
         } else {
-            rgba(0.03, 0.57, 0.70, 0.96 * alpha) // #0891B2 deep cyan
+            rgba(0.03, 0.57, 0.70, 0.96 * alpha)
         };
         let ul_col = if is_dark {
-            rgba(0.20, 0.83, 0.60, 0.96 * alpha) // #34D399 mint emerald
+            rgba(0.20, 0.83, 0.60, 0.96 * alpha)
         } else {
-            rgba(0.02, 0.59, 0.41, 0.96 * alpha) // #059669 deep emerald
+            rgba(0.02, 0.59, 0.41, 0.96 * alpha)
         };
         let text_col = primary_text_color(is_dark, alpha);
         let dl_text = format_speed_compact(snap.rx_bps);
         let ul_text = format_speed_compact(snap.tx_bps);
         let rem_w = (slot.x + slot.w - x).max(24.0);
-        // Adaptive dual-row vertical offset proportional to pill height (26dp -> 5.5, 28dp -> 6.0)
         let dual_dy = (slot.h * 0.215).clamp(5.2, 6.4);
 
         match cfg.network_style {
@@ -1184,7 +1677,7 @@ impl WidgetRenderer {
             }
             NetworkWidgetStyle::Inline => {
                 if has_dl && has_ul {
-                    let gap = 7.0;
+                    let gap = 6.0;
                     let half = (rem_w - gap) * 0.5;
                     self.draw_speed_line(
                         dc, brush, x, cy, half, false, &dl_text, dl_col, text_col, true,
@@ -1503,7 +1996,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// Zero-allocation circular progress ring rendered directly with antialiased GPU segments.
     #[allow(clippy::too_many_arguments)]
     fn draw_progress_ring(
         &self,
@@ -1625,43 +2117,54 @@ fn track_bg_color(is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
+/// Modern teal/cyan for CPU, shifting to amber/rose under heavy load.
 fn cpu_accent_color(pct: f32, is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
     if pct >= 85.0 {
         if is_dark {
-            rgba(0.98, 0.44, 0.52, 0.96 * alpha) // #FB7185 coral rose
+            rgba(0.98, 0.44, 0.52, 0.96 * alpha)
         } else {
-            rgba(0.88, 0.11, 0.28, 0.96 * alpha) // #E11D48 crimson
+            rgba(0.88, 0.11, 0.28, 0.96 * alpha)
         }
-    } else if pct >= 60.0 {
+    } else if pct >= 65.0 {
         if is_dark {
-            rgba(0.98, 0.75, 0.14, 0.96 * alpha) // #FBBF24 warm amber
+            rgba(0.98, 0.75, 0.14, 0.96 * alpha)
         } else {
-            rgba(0.85, 0.47, 0.02, 0.96 * alpha) // #D97706 amber
+            rgba(0.85, 0.47, 0.02, 0.96 * alpha)
         }
     } else if is_dark {
-        rgba(0.22, 0.74, 0.97, 0.96 * alpha) // #38BDF8 sky cyan
+        rgba(0.24, 0.85, 0.77, 0.96 * alpha) // #3DD9C4 mint teal
     } else {
-        rgba(0.01, 0.52, 0.78, 0.96 * alpha) // #0284C7 ocean blue
+        rgba(0.05, 0.58, 0.53, 0.96 * alpha) // #0D9488 deep teal
     }
 }
 
+/// Modern lavender violet for GPU, shifting to rose under heavy load.
+fn gpu_accent_color(pct: f32, is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
+    if pct >= 88.0 {
+        if is_dark {
+            rgba(0.98, 0.44, 0.52, 0.96 * alpha)
+        } else {
+            rgba(0.88, 0.11, 0.28, 0.96 * alpha)
+        }
+    } else if is_dark {
+        rgba(0.67, 0.56, 0.98, 0.96 * alpha) // #AB8FFA lavender violet
+    } else {
+        rgba(0.49, 0.23, 0.93, 0.96 * alpha) // #7C3AED deep violet
+    }
+}
+
+/// Modern warm gold amber for RAM, shifting to red under heavy load.
 fn ram_accent_color(pct: f32, is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
     if pct >= 88.0 {
         if is_dark {
-            rgba(0.97, 0.44, 0.44, 0.96 * alpha) // #F87171 soft red
+            rgba(0.97, 0.44, 0.44, 0.96 * alpha)
         } else {
-            rgba(0.86, 0.15, 0.15, 0.96 * alpha) // #DC2626 red
-        }
-    } else if pct >= 70.0 {
-        if is_dark {
-            rgba(0.98, 0.57, 0.24, 0.96 * alpha) // #FB923C vivid orange
-        } else {
-            rgba(0.92, 0.35, 0.05, 0.96 * alpha) // #EA580C burnt orange
+            rgba(0.86, 0.15, 0.15, 0.96 * alpha)
         }
     } else if is_dark {
-        rgba(0.65, 0.55, 0.98, 0.96 * alpha) // #A78BFA violet
+        rgba(0.96, 0.76, 0.34, 0.96 * alpha) // #F5C257 warm gold
     } else {
-        rgba(0.49, 0.23, 0.93, 0.96 * alpha) // #7C3AED deep violet
+        rgba(0.85, 0.47, 0.02, 0.96 * alpha) // #D97706 deep amber
     }
 }
 
@@ -1687,7 +2190,7 @@ mod tests {
 
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         let res_w = measure_widgets_extension_width(&cfg);
-        assert!(res_w > 100.0);
+        assert!(res_w > 120.0);
 
         cfg.set_widget_enabled(WidgetKind::Network, true);
         let both_w = measure_widgets_extension_width(&cfg);
@@ -1703,18 +2206,15 @@ mod tests {
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
         let (f0, _) = anim.update(&cfg, false, false, 0.016, true);
         assert_eq!(f0.slot_x[WidgetKind::Resource.index()], 0.0);
-        assert!(f0.slot_x[WidgetKind::Network.index()] > 90.0);
+        assert!(f0.slot_x[WidgetKind::Network.index()] > 120.0);
 
-        // Swap order: Network first, Resource second
         assert!(cfg.move_widget_order(WidgetKind::Network, -1));
         let (f1, active) = anim.update(&cfg, false, false, 0.016, true);
         assert!(active);
-        // Must slide smoothly rather than teleporting on frame 1
         assert!(f1.slot_x[WidgetKind::Resource.index()] > 0.0);
         assert!(f1.slot_x[WidgetKind::Resource.index()] < f0.slot_x[WidgetKind::Network.index()]);
         assert!(f1.slot_x[WidgetKind::Network.index()] < f0.slot_x[WidgetKind::Network.index()]);
 
-        // Converge to exact swapped targets
         let mut final_frame = f1;
         for _ in 0..180 {
             let (f, _) = anim.update(&cfg, false, false, 0.016, true);
@@ -1722,5 +2222,17 @@ mod tests {
         }
         assert!(final_frame.slot_x[WidgetKind::Network.index()].abs() < 0.2);
         assert!(final_frame.slot_x[WidgetKind::Resource.index()] > 50.0);
+    }
+
+    #[test]
+    fn probes_real_per_core_cpu_and_wddm_gpu_without_error() {
+        let cores = read_per_core_times().expect("per-core CPU times must succeed");
+        assert!(!cores.is_empty());
+
+        if let Some((luid, nodes)) = probe_primary_gpu_luid() {
+            assert!(nodes > 0);
+            let running = read_gpu_node_running_times(luid, nodes);
+            assert_eq!(running.len(), nodes as usize);
+        }
     }
 }

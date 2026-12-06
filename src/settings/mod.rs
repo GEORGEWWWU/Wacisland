@@ -396,6 +396,7 @@ pub enum ResetField {
     SpringBounce,
     ResourceWidgetEnabled,
     ResourceShowCpu,
+    ResourceShowGpu,
     ResourceShowRam,
     ResourceStyle,
     NetworkWidgetEnabled,
@@ -482,6 +483,7 @@ impl ResetField {
                 cfg.resource_widget_enabled != def.resource_widget_enabled
             }
             Self::ResourceShowCpu => cfg.resource_show_cpu != def.resource_show_cpu,
+            Self::ResourceShowGpu => cfg.resource_show_gpu != def.resource_show_gpu,
             Self::ResourceShowRam => cfg.resource_show_ram != def.resource_show_ram,
             Self::ResourceStyle => cfg.resource_style != def.resource_style,
             Self::NetworkWidgetEnabled => cfg.network_widget_enabled != def.network_widget_enabled,
@@ -569,6 +571,7 @@ impl ResetField {
                 cfg.set_widget_enabled(WidgetKind::Resource, def.resource_widget_enabled);
             }
             Self::ResourceShowCpu => cfg.resource_show_cpu = def.resource_show_cpu,
+            Self::ResourceShowGpu => cfg.resource_show_gpu = def.resource_show_gpu,
             Self::ResourceShowRam => cfg.resource_show_ram = def.resource_show_ram,
             Self::ResourceStyle => cfg.resource_style = def.resource_style,
             Self::NetworkWidgetEnabled => {
@@ -619,6 +622,7 @@ pub enum ControlId {
     ToggleMousePassthrough,
     ToggleResourceWidget,
     ToggleResourceCpu,
+    ToggleResourceGpu,
     ToggleResourceRam,
     SelectResourceStyle(ResourceWidgetStyle),
     ToggleNetworkWidget,
@@ -1033,6 +1037,7 @@ impl SettingsWindow {
                     | ControlId::ToggleMousePassthrough
                     | ControlId::ToggleResourceWidget
                     | ControlId::ToggleResourceCpu
+                    | ControlId::ToggleResourceGpu
                     | ControlId::ToggleResourceRam
                     | ControlId::SelectResourceStyle(_)
                     | ControlId::ToggleNetworkWidget
@@ -1415,6 +1420,11 @@ impl SettingsWindow {
             }
             ControlId::ToggleResourceCpu => {
                 cfg.resource_show_cpu = !cfg.resource_show_cpu;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleResourceGpu => {
+                cfg.resource_show_gpu = !cfg.resource_show_gpu;
                 cfg.save();
                 SettingsAction::ConfigChanged
             }
@@ -3753,19 +3763,19 @@ impl SettingsWindow {
             theme.text_primary,
         );
 
-        let row_h = 46.0;
+        let row_h = 44.0;
         let card1 = Rect {
             x: cx,
-            y: 52.0,
+            y: 50.0,
             w: cw,
-            h: row_h * 3.0,
+            h: row_h * 4.0,
         };
         draw_card(&self.dc, card1, theme);
         let rows = [
             (
                 IconKind::Gauge,
                 "开启资源监控",
-                "在灵动岛右侧独立显示 CPU 与内存实时占用，不改变灵动岛高度",
+                "在灵动岛右侧独立显示 CPU、GPU 与内存占用，不改变灵动岛高度",
                 ControlId::ToggleResourceWidget,
                 ResetField::ResourceWidgetEnabled,
                 cfg.resource_widget_enabled,
@@ -3773,15 +3783,23 @@ impl SettingsWindow {
             (
                 IconKind::Cpu,
                 "显示 CPU 占用",
-                "实时采样处理器总占用率并按负载语义配色",
+                "实时采样处理器总占用率（圆环显示 C）",
                 ControlId::ToggleResourceCpu,
                 ResetField::ResourceShowCpu,
                 cfg.resource_show_cpu,
             ),
             (
+                IconKind::Sparkles,
+                "显示 GPU 占用",
+                "WDDM 硬件引擎实时采样显卡占用率（圆环显示 G）",
+                ControlId::ToggleResourceGpu,
+                ResetField::ResourceShowGpu,
+                cfg.resource_show_gpu,
+            ),
+            (
                 IconKind::Layers,
                 "显示内存占用",
-                "实时采样物理内存占用百分比",
+                "实时采样物理内存占用百分比（圆环显示 R）",
                 ControlId::ToggleResourceRam,
                 ResetField::ResourceShowRam,
                 cfg.resource_show_ram,
@@ -3828,19 +3846,19 @@ impl SettingsWindow {
             self.push_reset_btn(row, reset, cfg, theme);
         }
 
-        // Style selector card (2x2 grid)
+        // Style selector card (3x2 grid: 4 classic styles + CoreMatrix + CpuPulse)
         let style_card = Rect {
             x: cx,
-            y: card1.y + card1.h + 12.0,
+            y: card1.y + card1.h + 10.0,
             w: cw,
-            h: 146.0,
+            h: 186.0,
         };
         draw_card(&self.dc, style_card, theme);
         let style_hdr = Rect {
             x: style_card.x,
             y: style_card.y,
             w: style_card.w,
-            h: 40.0,
+            h: 38.0,
         };
         draw_setting_row_header(
             &self.dc,
@@ -3857,10 +3875,10 @@ impl SettingsWindow {
         self.push_reset_btn(style_hdr, ResetField::ResourceStyle, cfg, theme);
 
         let pad_x = 12.0;
-        let gap = 8.0;
+        let gap = 7.0;
         let tile_w = (style_card.w - pad_x * 2.0 - gap) * 0.5;
-        let tile_h = 42.0;
-        let grid_y = style_card.y + 46.0;
+        let tile_h = 40.0;
+        let grid_y = style_card.y + 42.0;
         for (idx, style) in ResourceWidgetStyle::ALL.iter().enumerate() {
             let col = (idx % 2) as f32;
             let row = (idx / 2) as f32;
@@ -3937,7 +3955,7 @@ impl SettingsWindow {
         // Order control card (< >)
         self.render_widget_order_card(
             cx,
-            style_card.y + style_card.h + 12.0,
+            style_card.y + style_card.h + 10.0,
             cw,
             WidgetKind::Resource,
             cfg,
