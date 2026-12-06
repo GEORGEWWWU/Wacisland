@@ -2178,6 +2178,8 @@ impl IslandRenderer {
         morph_t: f32,
         compact_width: f32,
         widget_snapshot: crate::widgets::WidgetSnapshot,
+        widget_anim: crate::widgets::WidgetAnimFrame,
+        standalone_widgets: bool,
         cover_transition: f32,
         track_blur_pulse: f32,
         allow_blur: bool,
@@ -2358,9 +2360,9 @@ impl IslandRenderer {
         let show_widgets = !side_mode
             && toast.is_none()
             && power_banner.is_none()
-            && crate::widgets::has_any_visible_widget(cfg);
-        let media_pill = if show_widgets && compact_width > 0.0 {
-            let cw = compact_width.min(slide_pill.w);
+            && widget_anim.opacity.iter().any(|&o| o > 0.01);
+        let media_pill = if !side_mode && widget_anim.ext_width > 0.1 {
+            let cw = (slide_pill.w - widget_anim.ext_width).max(72.0);
             Rect {
                 w: lerp(cw, slide_pill.w, morph_t),
                 ..slide_pill
@@ -2733,9 +2735,9 @@ impl IslandRenderer {
                     .draw(dc, &renderer.solid_brush, xy, is_dark, 1.0);
                 let compact_text_alpha = xiaoyu_compact_text_alpha;
                 if compact_text_alpha > 0.01 {
-                    let xy_pill = if show_widgets && compact_width > 0.0 {
+                    let xy_pill = if widget_anim.ext_width > 0.1 {
                         Rect {
-                            w: compact_width.min(pill.w),
+                            w: (pill.w - widget_anim.ext_width).max(60.0),
                             ..pill
                         }
                     } else {
@@ -2753,9 +2755,9 @@ impl IslandRenderer {
             } else {
                 let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
                 if !side_mode && compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
-                    let clock_pill = if show_widgets && compact_width > 0.0 {
+                    let clock_pill = if widget_anim.ext_width > 0.1 {
                         Rect {
-                            w: compact_width.min(pill.w),
+                            w: (pill.w - widget_anim.ext_width).max(60.0),
                             ..pill
                         }
                     } else {
@@ -2767,27 +2769,14 @@ impl IslandRenderer {
             if show_widgets {
                 let widget_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.06, 0.38, morph_t));
                 if widget_alpha > 0.01 {
-                    let (strip, divider) = if compact_width > 0.0 {
-                        let start_x = pill.x + compact_width.min(pill.w);
-                        (
-                            Rect {
-                                x: start_x,
-                                y: pill.y,
-                                w: (pill.x + pill.w - start_x).max(0.0),
-                                h: pill.h,
-                            },
-                            true,
-                        )
-                    } else {
-                        (pill, false)
-                    };
                     renderer.widget_renderer.draw_strip(
                         dc,
                         &renderer.solid_brush,
                         cfg,
                         widget_snapshot,
-                        strip,
-                        divider,
+                        widget_anim,
+                        pill,
+                        standalone_widgets,
                         widget_alpha,
                     );
                 }

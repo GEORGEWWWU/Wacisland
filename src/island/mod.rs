@@ -376,6 +376,7 @@ pub struct IslandWindow {
     canvas_shrink_eligible_at: Option<Instant>,
     xiaoyu: XiaoyuController,
     widget_monitor: crate::widgets::WidgetMonitor,
+    widget_anim: crate::widgets::WidgetAnimator,
 }
 
 impl IslandWindow {
@@ -607,6 +608,7 @@ impl IslandWindow {
                 canvas_shrink_eligible_at: None,
                 xiaoyu,
                 widget_monitor: crate::widgets::WidgetMonitor::new(),
+                widget_anim: crate::widgets::WidgetAnimator::new(cfg, k, bounce),
             })
         }
     }
@@ -867,6 +869,7 @@ impl IslandWindow {
         self.radius_spring.set_tuning(k, bounce);
         self.morph_spring.set_tuning(k * 1.05, 0.0);
         self.pager.set_tuning(k, bounce);
+        self.widget_anim.set_tuning(k, bounce);
     }
 
     pub fn refresh_pacing_info(&self) -> (bool, u32, u32) {
@@ -1021,6 +1024,7 @@ impl IslandWindow {
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
             || self.pager.is_active()
+            || self.widget_anim.is_active()
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
             || self.lyric_transitioning
@@ -1813,11 +1817,12 @@ impl IslandWindow {
         if widgets_visible && self.widget_monitor.poll(cfg) {
             self.dirty = true;
         }
+        let standalone_widgets = widgets_visible
+            && !media.has_session
+            && !self.xiaoyu.is_visible()
+            && cfg.idle_content == IdleContent::Blank;
         let (compact_width, widget_base_w) = if widgets_visible {
-            if !media.has_session
-                && !self.xiaoyu.is_visible()
-                && cfg.idle_content == IdleContent::Blank
-            {
+            if standalone_widgets {
                 (crate::widgets::measure_widgets_standalone_width(cfg), 0.0)
             } else {
                 let ext = crate::widgets::measure_widgets_extension_width(cfg);
@@ -1934,7 +1939,15 @@ impl IslandWindow {
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
-        let morph_active = a1 || a2 || a3 || a4 || pager_active || passthrough_animating;
+        let (widget_anim_frame, widget_anim_active) = self.widget_anim.update(
+            cfg,
+            side_mode,
+            standalone_widgets,
+            dt,
+            self.motion_enabled,
+        );
+        let morph_active =
+            a1 || a2 || a3 || a4 || pager_active || passthrough_animating || widget_anim_active;
         self.dirty |= was_morph_active && !morph_active;
         let fast_animating = morph_active
             || self.cover_transition > 0.0
@@ -2137,8 +2150,8 @@ impl IslandWindow {
             && self.active_power_banner.is_none()
             && self.xiaoyu.is_visible()
         {
-            let xy_pill_w = if widgets_visible && widget_base_w > 0.0 {
-                let compact_w = widget_base_w.min(pill.w);
+            let xy_pill_w = if widget_anim_frame.ext_width > 0.1 {
+                let compact_w = (pill.w - widget_anim_frame.ext_width).max(XIAOYU_COMPACT_REST_W * 0.5);
                 compact_w + (pill.w - compact_w) * morph_t
             } else {
                 pill.w
@@ -2169,6 +2182,8 @@ impl IslandWindow {
             morph_t,
             widget_base_w,
             self.widget_monitor.snapshot(),
+            widget_anim_frame,
+            standalone_widgets,
             self.cover_transition,
             self.track_blur_pulse,
             allow_blur,
