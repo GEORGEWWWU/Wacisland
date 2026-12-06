@@ -2770,6 +2770,7 @@ impl IslandRenderer {
                 let widget_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.06, 0.38, morph_t));
                 if widget_alpha > 0.01 {
                     renderer.widget_renderer.draw_strip(
+                        gpu,
                         dc,
                         &renderer.solid_brush,
                         cfg,

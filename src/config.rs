@@ -205,7 +205,6 @@ pub struct AppConfig {
     pub network_widget_enabled: bool,
     pub network_show_download: bool,
     pub network_show_upload: bool,
-    pub network_show_status: bool,
     pub network_style: NetworkWidgetStyle,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
@@ -275,7 +274,6 @@ impl Default for AppConfig {
             network_widget_enabled: false,
             network_show_download: true,
             network_show_upload: true,
-            network_show_status: true,
             network_style: NetworkWidgetStyle::Stacked,
             extra: BTreeMap::new(),
         }

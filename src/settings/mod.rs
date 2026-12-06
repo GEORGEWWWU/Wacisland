@@ -402,7 +402,6 @@ pub enum ResetField {
     NetworkWidgetEnabled,
     NetworkShowDownload,
     NetworkShowUpload,
-    NetworkShowStatus,
     NetworkStyle,
 }
 
@@ -489,7 +488,6 @@ impl ResetField {
             Self::NetworkWidgetEnabled => cfg.network_widget_enabled != def.network_widget_enabled,
             Self::NetworkShowDownload => cfg.network_show_download != def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload != def.network_show_upload,
-            Self::NetworkShowStatus => cfg.network_show_status != def.network_show_status,
             Self::NetworkStyle => cfg.network_style != def.network_style,
         }
     }
@@ -579,7 +577,6 @@ impl ResetField {
             }
             Self::NetworkShowDownload => cfg.network_show_download = def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload = def.network_show_upload,
-            Self::NetworkShowStatus => cfg.network_show_status = def.network_show_status,
             Self::NetworkStyle => cfg.network_style = def.network_style,
         }
         true
@@ -628,7 +625,6 @@ pub enum ControlId {
     ToggleNetworkWidget,
     ToggleNetworkDownload,
     ToggleNetworkUpload,
-    ToggleNetworkStatus,
     SelectNetworkStyle(NetworkWidgetStyle),
     BtnWidgetOrderPrev(WidgetKind),
     BtnWidgetOrderNext(WidgetKind),
@@ -1043,7 +1039,6 @@ impl SettingsWindow {
                     | ControlId::ToggleNetworkWidget
                     | ControlId::ToggleNetworkDownload
                     | ControlId::ToggleNetworkUpload
-                    | ControlId::ToggleNetworkStatus
                     | ControlId::SelectNetworkStyle(_)
                     | ControlId::BtnWidgetOrderPrev(_)
                     | ControlId::BtnWidgetOrderNext(_)
@@ -1455,11 +1450,6 @@ impl SettingsWindow {
             }
             ControlId::ToggleNetworkUpload => {
                 cfg.network_show_upload = !cfg.network_show_upload;
-                cfg.save();
-                SettingsAction::ConfigChanged
-            }
-            ControlId::ToggleNetworkStatus => {
-                cfg.network_show_status = !cfg.network_show_status;
                 cfg.save();
                 SettingsAction::ConfigChanged
             }
@@ -3988,14 +3978,14 @@ impl SettingsWindow {
             x: cx,
             y: 52.0,
             w: cw,
-            h: row_h * 4.0,
+            h: row_h * 3.0,
         };
         draw_card(&self.dc, card1, theme);
         let rows = [
             (
                 IconKind::Network,
                 "开启网络监控",
-                "在灵动岛右侧独立显示实时网速与连接状态，不改变灵动岛高度",
+                "在灵动岛右侧独立显示实时上传与下载速度，不改变灵动岛高度",
                 ControlId::ToggleNetworkWidget,
                 ResetField::NetworkWidgetEnabled,
                 cfg.network_widget_enabled,
@@ -4015,14 +4005,6 @@ impl SettingsWindow {
                 ControlId::ToggleNetworkUpload,
                 ResetField::NetworkShowUpload,
                 cfg.network_show_upload,
-            ),
-            (
-                IconKind::Eye,
-                "显示网络状态",
-                "显示 Wi-Fi、有线在线或离线矢量状态图标",
-                ControlId::ToggleNetworkStatus,
-                ResetField::NetworkShowStatus,
-                cfg.network_show_status,
             ),
         ];
         for (i, (icon, title, desc, control, reset, enabled)) in rows.into_iter().enumerate() {

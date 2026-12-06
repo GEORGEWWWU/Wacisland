@@ -607,7 +607,7 @@ impl IslandWindow {
                 lyric_karaoke_scan: None,
                 canvas_shrink_eligible_at: None,
                 xiaoyu,
-                widget_monitor: crate::widgets::WidgetMonitor::new(),
+                widget_monitor: crate::widgets::WidgetMonitor::new(&gpu.dxgi_factory),
                 widget_anim: crate::widgets::WidgetAnimator::new(cfg, k, bounce),
             })
         }
