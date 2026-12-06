@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
@@ -9,14 +10,15 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::core::{Interface, VARIANT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Media::Audio::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
     CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
+    COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
@@ -24,14 +26,27 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadInformation, ThreadMemoryPriority, MEMORY_PRIORITY_BELOW_NORMAL,
-    MEMORY_PRIORITY_INFORMATION,
+    AttachThreadInput, GetCurrentThread, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, SetThreadInformation, ThreadMemoryPriority,
+    MEMORY_PRIORITY_BELOW_NORMAL, MEMORY_PRIORITY_INFORMATION, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomation6,
+    IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, TreeScope_Descendants, UIA_ControlTypePropertyId,
+    UIA_DocumentControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
+    UIA_SelectionItemPatternId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW, AO_NONE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, PostMessageW, PrivateExtractIconsW, HICON, SW_SHOWNORMAL, WM_APP,
+    BringWindowToTop, DestroyIcon, EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, PrivateExtractIconsW, SetForegroundWindow, ShowWindow,
+    GWL_EXSTYLE, GW_OWNER, HICON, SW_RESTORE, SW_SHOWNORMAL, WM_APP, WS_EX_TOOLWINDOW,
 };
 
 use crate::config::ToastSound;
@@ -39,6 +54,48 @@ use crate::gfx::album_art::AlbumArt;
 use crate::logger;
 
 pub const WM_APP_TOAST_RECEIVED: u32 = WM_APP + 21;
+
+const ACTIVATE_THREAD_STACK_BYTES: usize = 1024 * 1024;
+
+static AUMID_ACTIVATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static MEDIA_ACTIVATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct ComGuard {
+    initialized: bool,
+}
+
+impl ComGuard {
+    fn init(mode: COINIT) -> Self {
+        let initialized = unsafe { CoInitializeEx(None, mode).is_ok() };
+        Self { initialized }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct AtomicFlagGuard(&'static AtomicBool);
+
+impl AtomicFlagGuard {
+    fn try_acquire(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -904,6 +961,87 @@ pub fn activate_toast(notif: &ToastNotification) {
     );
 }
 
+/// 同步執行 AUMID / 協議激活，確保 COM 介面（`mgr`）必在 `ComGuard` 釋放前銷毀。
+fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_name: &str) {
+    let aumid = aumid.trim();
+    let launch = launch.trim();
+    let act_type = activation_type.trim();
+
+    if aumid.is_empty() && launch.is_empty() {
+        return;
+    }
+
+    // 優先宣告 ComGuard，保證區域內建立的所有 COM 物件（如 mgr）必先釋放再呼叫 CoUninitialize
+    let _com = ComGuard::init(COINIT_APARTMENTTHREADED);
+
+    unsafe {
+        // 1. Direct protocol URI launch (e.g. QQ chat deep-link, browser URL, ms-settings)
+        if !launch.is_empty()
+            && (act_type.eq_ignore_ascii_case("protocol") || looks_like_protocol_uri(launch))
+        {
+            let wide = windows::core::HSTRING::from(launch);
+            let res = ShellExecuteW(None, windows::core::w!("open"), &wide, None, None, SW_SHOWNORMAL);
+            if res.0 as isize > 32 {
+                logger::info(
+                    "TOAST",
+                    &format!(
+                        "Activated protocol for '{}' -> {}",
+                        app_name,
+                        launch
+                    ),
+                );
+                return;
+            }
+        }
+
+        // 2. Official Windows Shell AUMID activation with launch arguments
+        if !aumid.is_empty() {
+            if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
+                &ApplicationActivationManager,
+                None,
+                CLSCTX_LOCAL_SERVER,
+            ) {
+                let aumid_w = windows::core::HSTRING::from(aumid);
+                let args_w = windows::core::HSTRING::from(launch);
+                match mgr.ActivateApplication(&aumid_w, &args_w, AO_NONE) {
+                    Ok(pid) => {
+                        logger::info(
+                            "TOAST",
+                            &format!("Activated AUMID '{}' for '{}' (pid={})", aumid, app_name, pid),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        logger::warn(
+                            "TOAST",
+                            &format!("ActivateApplication failed for '{}': {:?}", aumid, err),
+                        );
+                    }
+                }
+            }
+
+            // 3. Fallback: shell:AppsFolder\<aumid> or direct path
+            let target = if Path::new(aumid).is_file() {
+                aumid.to_string()
+            } else {
+                format!("shell:AppsFolder\\{}", aumid)
+            };
+            let target_w = windows::core::HSTRING::from(target.as_str());
+            let args_w = windows::core::HSTRING::from(launch);
+            let params = if launch.is_empty() {
+                windows::core::PCWSTR::null()
+            } else {
+                windows::core::PCWSTR(args_w.as_ptr())
+            };
+            let res = ShellExecuteW(None, windows::core::w!("open"), &target_w, params, None, SW_SHOWNORMAL);
+            logger::info(
+                "TOAST",
+                &format!("ShellExecute fallback for '{}' -> {} (rc={})", app_name, target, res.0 as isize),
+            );
+        }
+    }
+}
+
 pub fn activate_aumid(aumid: &str, launch: &str, activation_type: &str, app_name: &str) {
     let aumid = aumid.trim().to_string();
     let launch = launch.trim().to_string();
@@ -914,73 +1052,736 @@ pub fn activate_aumid(aumid: &str, launch: &str, activation_type: &str, app_name
         return;
     }
 
+    let Some(in_flight) = AtomicFlagGuard::try_acquire(&AUMID_ACTIVATE_IN_FLIGHT) else {
+        return;
+    };
+
     let _ = thread::Builder::new()
         .name("wacisland-activate".into())
-        .stack_size(128 * 1024)
-        .spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        .stack_size(ACTIVATE_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let _guard = in_flight;
+            activate_aumid_sync(&aumid, &launch, &act_type, &app_name);
+        });
+}
 
-            // 1. Direct protocol URI launch (e.g. QQ chat deep-link, browser URL, ms-settings)
-            if !launch.is_empty()
-                && (act_type.eq_ignore_ascii_case("protocol") || looks_like_protocol_uri(&launch))
-            {
-                let wide = windows::core::HSTRING::from(launch.as_str());
-                let res = ShellExecuteW(None, windows::core::w!("open"), &wide, None, None, SW_SHOWNORMAL);
-                if res.0 as isize > 32 {
-                    logger::info("TOAST", &format!("Activated protocol for '{}' -> {}", app_name, launch));
-                    CoUninitialize();
-                    return;
+#[derive(Clone, Debug)]
+struct BrowserWindow {
+    hwnd: HWND,
+    title: String,
+    is_iconic: bool,
+}
+
+/// 純音訊徽章（無文字命中）的分數上限，嚴格低於最低文字命中分數（50），
+/// 即使加上頂部分頁列加權（20 + 25 = 45）也不會壓過暫停中的目標文字分頁。
+const AUDIO_ONLY_SCORE: u32 = 20;
+const TOP_TAB_STRIP_BONUS: u32 = 25;
+const TEXT_MATCH_MIN_SCORE: u32 = 50;
+
+/// 將字串依非 ASCII 字母數字字元切分為詞界 token，避免 `"arc"` / `"zen"` 等短名稱子字串誤判。
+fn has_word_token(text: &str, needle: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok.eq_ignore_ascii_case(needle))
+}
+
+fn matches_exe_or_exact_name(raw: &str, exact_name: &str, exe_name: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == exact_name || lower == exe_name {
+        return true;
+    }
+    let tail = lower.rsplit(['\\', '/', '!']).next().unwrap_or(&lower);
+    tail == exe_name || tail == exact_name
+}
+
+/// 依 SMTC 的 `app_id` / `source_app` 辨識是否為常見桌面瀏覽器，回傳對應執行檔名稱清單。
+fn resolve_browser_exes(aumid: &str, source_app: &str) -> Option<&'static [&'static str]> {
+    let aumid_lower = aumid.trim().to_ascii_lowercase();
+    let src_lower = source_app.trim().to_ascii_lowercase();
+
+    if matches_exe_or_exact_name(aumid, "chrome", "chrome.exe")
+        || matches_exe_or_exact_name(source_app, "chrome", "chrome.exe")
+        || has_word_token(&aumid_lower, "chrome")
+        || has_word_token(&src_lower, "chrome")
+    {
+        Some(&["chrome.exe"])
+    } else if matches_exe_or_exact_name(aumid, "msedge", "msedge.exe")
+        || matches_exe_or_exact_name(source_app, "edge", "msedge.exe")
+        || aumid_lower.contains("msedge")
+        || src_lower.contains("msedge")
+        || aumid_lower.contains("microsoft edge")
+        || src_lower.contains("microsoft edge")
+        || has_word_token(&aumid_lower, "edge")
+        || has_word_token(&src_lower, "edge")
+    {
+        Some(&["msedge.exe"])
+    } else if matches_exe_or_exact_name(aumid, "brave", "brave.exe")
+        || matches_exe_or_exact_name(source_app, "brave", "brave.exe")
+        || aumid_lower.contains("bravesoftware")
+        || has_word_token(&aumid_lower, "brave")
+        || has_word_token(&src_lower, "brave")
+    {
+        Some(&["brave.exe"])
+    } else if matches_exe_or_exact_name(aumid, "firefox", "firefox.exe")
+        || matches_exe_or_exact_name(source_app, "firefox", "firefox.exe")
+        || aumid_lower.contains("firefox")
+        || src_lower.contains("firefox")
+    {
+        Some(&["firefox.exe"])
+    } else if matches_exe_or_exact_name(aumid, "vivaldi", "vivaldi.exe")
+        || matches_exe_or_exact_name(source_app, "vivaldi", "vivaldi.exe")
+        || has_word_token(&aumid_lower, "vivaldi")
+        || has_word_token(&src_lower, "vivaldi")
+    {
+        Some(&["vivaldi.exe"])
+    } else if matches_exe_or_exact_name(aumid, "opera", "opera.exe")
+        || matches_exe_or_exact_name(source_app, "opera", "opera.exe")
+        || has_word_token(&aumid_lower, "opera")
+        || has_word_token(&src_lower, "opera")
+    {
+        Some(&["opera.exe"])
+    } else if matches_exe_or_exact_name(aumid, "arc", "arc.exe")
+        || matches_exe_or_exact_name(source_app, "arc", "arc.exe")
+        || aumid_lower == "arc browser"
+        || src_lower == "arc browser"
+        || aumid_lower.contains("thebrowsercompany.arc")
+    {
+        Some(&["arc.exe"])
+    } else if matches_exe_or_exact_name(aumid, "zen", "zen.exe")
+        || matches_exe_or_exact_name(source_app, "zen", "zen.exe")
+        || aumid_lower == "zen browser"
+        || src_lower == "zen browser"
+        || aumid_lower.contains("zen-browser")
+        || aumid_lower.contains("zenbrowser")
+        || aumid_lower.contains("zen.browser")
+    {
+        Some(&["zen.exe"])
+    } else {
+        None
+    }
+}
+
+fn has_audio_playing_badge(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const BADGES: &[&str] = &[
+        "正在播放音訊",
+        "正在播放音频",
+        "正在播放声音",
+        "聲音播放中",
+        "audio playing",
+        "playing audio",
+        "音声を再生中",
+        "音声再生中",
+        "오디오 재생 중",
+    ];
+    BADGES.iter().any(|b| lower.contains(b))
+}
+
+/// 剝離分頁開頭常見的未讀計數前綴，同時支援半形 `(1)` 與全形 `（1）`。
+fn strip_leading_unread_count(s: &str) -> &str {
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if let Some(after_open) = s.strip_prefix(open) {
+            if let Some(end) = after_open.find(close) {
+                let inside = &after_open[..end];
+                if !inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit() || c == '+') {
+                    return after_open[end + close.len_utf8()..].trim_start();
                 }
             }
+        }
+    }
+    s
+}
 
-            // 2. Official Windows Shell AUMID activation with launch arguments
-            if !aumid.is_empty() {
-                if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
-                    &ApplicationActivationManager,
-                    None,
-                    CLSCTX_LOCAL_SERVER,
-                ) {
-                    let aumid_w = windows::core::HSTRING::from(aumid.as_str());
-                    let args_w = windows::core::HSTRING::from(launch.as_str());
-                    match mgr.ActivateApplication(&aumid_w, &args_w, AO_NONE) {
-                        Ok(pid) => {
-                            logger::info(
-                                "TOAST",
-                                &format!("Activated AUMID '{}' for '{}' (pid={})", aumid, app_name, pid),
-                            );
-                            CoUninitialize();
-                            return;
+/// 拆分藝人欄位中的括號別名，同時支援半形 `A (B)` 與全形 `A（B）`。
+fn split_parenthesized_alias(s: &str) -> Option<(&str, &str)> {
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if let Some((head, tail)) = s.split_once(open) {
+            let inner = tail.split_once(close).map_or(tail, |(inside, _)| inside);
+            return Some((head.trim(), inner.trim()));
+        }
+    }
+    None
+}
+
+fn normalize_media_match_text(text: &str) -> String {
+    let mut s = strip_leading_unread_count(text.trim()).to_ascii_lowercase();
+    const STRIP_TOKENS: &[&str] = &[
+        " - google chrome",
+        " - microsoft edge",
+        " - brave",
+        " - mozilla firefox",
+        " - vivaldi",
+        " - opera",
+        " - youtube",
+        " - twitch",
+        " - 正在播放音訊",
+        " - 正在播放音频",
+        " - 正在播放声音",
+        " - 聲音播放中",
+        " - audio playing",
+        " - playing audio",
+        " - 音声を再生中",
+        " - 音声再生中",
+        " - 오디오 재생 중",
+        "正在播放音訊",
+        "正在播放音频",
+        "正在播放声音",
+        "聲音播放中",
+        "audio playing",
+        "playing audio",
+        "音声を再生中",
+        "音声再生中",
+        "오디오 재생 중",
+    ];
+    for tok in STRIP_TOKENS {
+        if s.contains(tok) {
+            s = s.replace(tok, " ");
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 計算瀏覽器分頁標籤或視窗標題與目前 SMTC 媒體資訊的匹配分數。
+fn score_tab_or_title(candidate: &str, title: &str, artist: &str) -> u32 {
+    let cand_norm = normalize_media_match_text(candidate);
+    let title_norm = normalize_media_match_text(title);
+    let artist_norm = normalize_media_match_text(artist);
+    let has_audio = has_audio_playing_badge(candidate);
+
+    let mut text_score = 0u32;
+    let cand_chars = cand_norm.chars().count();
+    let title_chars = title_norm.chars().count();
+
+    if cand_chars >= 2 && title_chars >= 2 {
+        if cand_norm.contains(&title_norm) {
+            text_score += 200 + (title_chars.min(60) as u32);
+        } else if cand_chars >= 4
+            && cand_chars.saturating_mul(5) >= title_chars.saturating_mul(2)
+            && title_norm.contains(&cand_norm)
+        {
+            // 反向子字串命中須達到 >= 40% 長度覆蓋比例，防止 4 字短雜訊詞誤中長標題
+            text_score += 150;
+        } else {
+            let mut seg_hits = 0u32;
+            for seg in title_norm.split(['-', '|', '｜', '—']) {
+                let seg_t = seg.trim();
+                if seg_t.chars().count() >= 2 && cand_norm.contains(seg_t) {
+                    text_score += if seg_hits == 0 { 110 } else { 20 };
+                    seg_hits += 1;
+                }
+            }
+        }
+    }
+
+    let artist_chars = artist_norm.chars().count();
+    if artist_chars >= 2 && cand_chars >= 2 {
+        if cand_norm.contains(&artist_norm) {
+            text_score += 65;
+        } else if let Some((head_t, tail_t)) = split_parenthesized_alias(&artist_norm) {
+            if head_t.chars().count() >= 2 && cand_norm.contains(head_t) {
+                text_score += 50;
+            }
+            if tail_t.chars().count() >= 2 && cand_norm.contains(tail_t) {
+                text_score += 50;
+            }
+        }
+    }
+
+    if has_audio {
+        if text_score > 0 {
+            text_score + 500
+        } else {
+            AUDIO_ONLY_SCORE
+        }
+    } else {
+        text_score
+    }
+}
+
+unsafe fn window_exe_name(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_FORMAT(0),
+        windows::core::PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(handle);
+    if !ok || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    Path::new(&full)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+}
+
+unsafe fn window_title_string(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = GetWindowTextW(hwnd, &mut buf);
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+struct EnumBrowserCtx<'a> {
+    exe_names: &'a [&'static str],
+    out: Vec<BrowserWindow>,
+}
+
+unsafe extern "system" fn enum_browser_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut EnumBrowserCtx<'_>);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    if GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()) {
+        return BOOL(1);
+    }
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+        return BOOL(1);
+    }
+    if let Some(exe) = window_exe_name(hwnd) {
+        if ctx.exe_names.iter().any(|&target| exe == target) {
+            ctx.out.push(BrowserWindow {
+                hwnd,
+                title: window_title_string(hwnd),
+                is_iconic: IsIconic(hwnd).as_bool(),
+            });
+        }
+    }
+    BOOL(1)
+}
+
+unsafe fn enumerate_browser_windows(exe_names: &[&'static str]) -> Vec<BrowserWindow> {
+    let mut ctx = EnumBrowserCtx {
+        exe_names,
+        out: Vec::new(),
+    };
+    let _ = EnumWindows(
+        Some(enum_browser_windows_proc),
+        LPARAM(&mut ctx as *mut _ as isize),
+    );
+    ctx.out
+}
+
+unsafe fn bring_window_to_foreground(hwnd: HWND) {
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    }
+    let fg = GetForegroundWindow();
+    let fg_tid = if !fg.is_invalid() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let target_tid = GetWindowThreadProcessId(hwnd, None);
+    let self_tid = GetCurrentThreadId();
+    let attached_fg = fg_tid != 0 && fg_tid != self_tid && AttachThreadInput(self_tid, fg_tid, true).as_bool();
+    let attached_target =
+        target_tid != 0 && target_tid != self_tid && target_tid != fg_tid && AttachThreadInput(self_tid, target_tid, true).as_bool();
+
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+
+    if attached_target {
+        let _ = AttachThreadInput(self_tid, target_tid, false);
+    }
+    if attached_fg {
+        let _ = AttachThreadInput(self_tid, fg_tid, false);
+    }
+}
+
+unsafe fn select_tab_element(el: &IUIAutomationElement) -> (&'static str, bool) {
+    if let Ok(sel) =
+        el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+    {
+        if sel.CurrentIsSelected().is_ok_and(|b| b.as_bool()) {
+            return ("already_selected", true);
+        }
+        if sel.Select().is_ok() && sel.CurrentIsSelected().is_ok_and(|b| b.as_bool()) {
+            return ("selection_item", true);
+        }
+    }
+    if let Ok(leg) = el
+        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+    {
+        if leg.DoDefaultAction().is_ok() {
+            return ("legacy_default_action", true);
+        }
+    }
+    if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+        if inv.Invoke().is_ok() {
+            return ("invoke", true);
+        }
+    }
+    ("none", false)
+}
+
+/// 依視窗 DPI 計算瀏覽器頂部分頁列高度加權帶寬（96 DPI 時為 140px）。
+fn top_tab_band_px_for_dpi(dpi: u32) -> i32 {
+    let effective_dpi = if dpi == 0 { 96 } else { dpi };
+    ((140i64 * effective_dpi as i64) / 96).max(140) as i32
+}
+
+/// 判斷 UIA 元素邊界矩形是否有效（排除 `(0,0,0,0)` 與空矩形）且位於視窗頂部分頁列區域。
+fn is_valid_top_tab_rect(r: RECT, win_top: i32, top_band_px: i32) -> bool {
+    let width = r.right - r.left;
+    let height = r.bottom - r.top;
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    if r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0 {
+        return false;
+    }
+    r.top >= win_top - 16 && r.top <= win_top + top_band_px
+}
+
+/// 當可見視窗沒有文字命中（無命中或僅純 audio 低分命中）而最小化視窗標題有文字命中時，優先切向最小化視窗。
+fn should_prefer_iconic_window(visible_best_score: Option<u32>, best_iconic_title_score: u32) -> bool {
+    let visible_has_text_match =
+        visible_best_score.is_some_and(|s| s >= TEXT_MATCH_MIN_SCORE);
+    !visible_has_text_match && best_iconic_title_score >= TEXT_MATCH_MIN_SCORE
+}
+
+unsafe fn evaluate_tab_element(
+    el: IUIAutomationElement,
+    win_top: Option<i32>,
+    top_band_px: i32,
+    title: &str,
+    artist: &str,
+    scanned: &mut usize,
+    best: &mut Option<(IUIAutomationElement, String, u32)>,
+) {
+    *scanned += 1;
+    let Ok(bname) = el.CurrentName() else {
+        return;
+    };
+    let name = bname.to_string();
+    let mut score = score_tab_or_title(&name, title, artist);
+    if score > 0 {
+        if let Some(top_y) = win_top {
+            if let Ok(r) = el.CurrentBoundingRectangle() {
+                if is_valid_top_tab_rect(r, top_y, top_band_px) {
+                    score += TOP_TAB_STRIP_BONUS;
+                }
+            }
+        }
+        if best.as_ref().is_none_or(|(_, _, bs)| score > *bs) {
+            *best = Some((el, name, score));
+        }
+    }
+}
+
+unsafe fn score_tab_items_array(
+    items: &windows::Win32::UI::Accessibility::IUIAutomationElementArray,
+    win_top: Option<i32>,
+    top_band_px: i32,
+    title: &str,
+    artist: &str,
+    scanned: &mut usize,
+    best: &mut Option<(IUIAutomationElement, String, u32)>,
+) {
+    let len = items.Length().unwrap_or(0).max(0);
+    for i in 0..len {
+        let Ok(el) = items.GetElement(i) else {
+            continue;
+        };
+        evaluate_tab_element(el, win_top, top_band_px, title, artist, scanned, best);
+    }
+}
+
+/// 優先建立 `CUIAutomation8` / `IUIAutomation6` 並設定交易與連線逾時，失敗時退回 `CUIAutomation`。
+unsafe fn create_uia_client() -> Option<IUIAutomation> {
+    if let Ok(uia6) =
+        CoCreateInstance::<_, IUIAutomation6>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+    {
+        if let Ok(uia2) = uia6.cast::<IUIAutomation2>() {
+            let _ = uia2.SetTransactionTimeout(1500);
+            let _ = uia2.SetConnectionTimeout(1500);
+        }
+        if let Ok(base) = uia6.cast::<IUIAutomation>() {
+            return Some(base);
+        }
+    }
+    CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+}
+
+/// 透過 `ControlViewWalker` 有界走訪瀏覽器外框 UI 並主動剪枝 `UIA_DocumentControlTypeId`，
+/// 避免對頂層視窗使用 `TreeScope_Descendants` 深入龐大網頁 DOM 子樹，再針對真實 `Tab` 容器批次掃描 `TabItem`。
+unsafe fn find_best_tab_in_window(
+    uia: &IUIAutomation,
+    hwnd: HWND,
+    title: &str,
+    artist: &str,
+) -> (usize, Option<(IUIAutomationElement, String, u32)>) {
+    const MAX_WALK_DEPTH: usize = 10;
+    const MAX_VISITED_NODES: usize = 320;
+    const WALK_TIME_BUDGET: Duration = Duration::from_millis(600);
+
+    let Ok(root) = uia.ElementFromHandle(hwnd) else {
+        return (0, None);
+    };
+    let mut win_rect = RECT::default();
+    let win_top = GetWindowRect(hwnd, &mut win_rect)
+        .is_ok()
+        .then_some(win_rect.top);
+    let top_band_px = top_tab_band_px_for_dpi(GetDpiForWindow(hwnd));
+
+    let Ok(tab_item_cond) = uia.CreatePropertyCondition(
+        UIA_ControlTypePropertyId,
+        &VARIANT::from(UIA_TabItemControlTypeId.0),
+    ) else {
+        return (0, None);
+    };
+
+    let Ok(walker) = uia.ControlViewWalker() else {
+        return (0, None);
+    };
+
+    let mut scanned = 0usize;
+    let mut best: Option<(IUIAutomationElement, String, u32)> = None;
+    let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+    queue.push_back((root, 0));
+
+    let mut visited = 0usize;
+    let started = Instant::now();
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if visited >= MAX_VISITED_NODES || started.elapsed() >= WALK_TIME_BUDGET {
+            break;
+        }
+        visited += 1;
+
+        if depth > 0 {
+            if let Ok(ctrl_type) = node.CurrentControlType() {
+                // 主動跳過網頁內容 Document 子樹，不陷入 DOM 遍歷也不誤抓網頁內 ARIA tab
+                if ctrl_type == UIA_DocumentControlTypeId {
+                    continue;
+                }
+                if ctrl_type == UIA_TabControlTypeId {
+                    if let Ok(items) = node.FindAll(TreeScope_Descendants, &tab_item_cond) {
+                        score_tab_items_array(
+                            &items,
+                            win_top,
+                            top_band_px,
+                            title,
+                            artist,
+                            &mut scanned,
+                            &mut best,
+                        );
+                    }
+                    continue;
+                }
+                if ctrl_type == UIA_TabItemControlTypeId {
+                    evaluate_tab_element(
+                        node,
+                        win_top,
+                        top_band_px,
+                        title,
+                        artist,
+                        &mut scanned,
+                        &mut best,
+                    );
+                    continue;
+                }
+            }
+        }
+
+        if depth >= MAX_WALK_DEPTH {
+            continue;
+        }
+
+        let mut child_opt = walker.GetFirstChildElement(&node).ok();
+        while let Some(child) = child_opt {
+            let next = walker.GetNextSiblingElement(&child).ok();
+            queue.push_back((child, depth + 1));
+            child_opt = next;
+        }
+    }
+
+    (scanned, best)
+}
+
+/// 點擊靈動島專輯封面時，優先切回已開啟的既有視窗與目標分頁（避免 Chrome 等瀏覽器重開新視窗）。
+pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist: &str) {
+    let Some(exe_names) = resolve_browser_exes(aumid, source_app) else {
+        activate_aumid(aumid, "", "", source_app);
+        return;
+    };
+
+    let Some(in_flight) = AtomicFlagGuard::try_acquire(&MEDIA_ACTIVATE_IN_FLIGHT) else {
+        return;
+    };
+
+    let aumid = aumid.trim().to_string();
+    let source_app = source_app.to_string();
+    let title = title.trim().to_string();
+    let artist = artist.trim().to_string();
+
+    let _ = thread::Builder::new()
+        .name("wacisland-media-activate".into())
+        .stack_size(ACTIVATE_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let _guard = in_flight;
+
+            // 先用純 Win32 枚舉瀏覽器視窗；若無既有瀏覽器視窗，直接於同條執行緒執行 AUMID 激活（不二次 spawn）
+            let windows = unsafe { enumerate_browser_windows(exe_names) };
+            let win_count = windows.len();
+            if windows.is_empty() {
+                activate_aumid_sync(&aumid, "", "", &source_app);
+                return;
+            }
+
+            // 優先宣告 ComGuard，保證 uia / tab_el 等所有 COM 物件皆早於 CoUninitialize 釋放
+            let _com = ComGuard::init(COINIT_MULTITHREADED);
+
+            unsafe {
+                if let Some(uia) = create_uia_client() {
+                    let mut total_tabs_scanned = 0usize;
+                    let mut visible_best: Option<(HWND, IUIAutomationElement, String, u32)> = None;
+                    for win in &windows {
+                        if win.is_iconic {
+                            continue;
                         }
-                        Err(err) => {
-                            logger::warn(
-                                "TOAST",
-                                &format!("ActivateApplication failed for '{}': {:?}", aumid, err),
-                            );
+                        let (scanned, tab_hit) =
+                            find_best_tab_in_window(&uia, win.hwnd, &title, &artist);
+                        total_tabs_scanned += scanned;
+                        if let Some((tab_el, tab_name, score)) = tab_hit {
+                            if visible_best.as_ref().is_none_or(|(_, _, _, bs)| score > *bs) {
+                                visible_best = Some((win.hwnd, tab_el, tab_name, score));
+                            }
                         }
                     }
+
+                    // 可見視窗有明確文字命中時直接切換
+                    if let Some((hwnd, tab_el, tab_name, score)) = visible_best
+                        .as_ref()
+                        .filter(|(_, _, _, s)| *s >= TEXT_MATCH_MIN_SCORE)
+                    {
+                        bring_window_to_foreground(*hwnd);
+                        let (method, switched) = select_tab_element(tab_el);
+                        logger::info(
+                            "UI",
+                            &format!(
+                                "Focused existing '{}' window & tab (windows={}, tabs_scanned={}, method={}, switched={}, score={}, tab='{}')",
+                                source_app, win_count, total_tabs_scanned, method, switched, score, tab_name
+                            ),
+                        );
+                        return;
+                    }
+
+                    // 可見視窗無命中或僅有純 audio 低分命中時，仍檢查最小化視窗的目標標題匹配
+                    let best_iconic = windows
+                        .iter()
+                        .filter(|w| w.is_iconic)
+                        .map(|w| (w, score_tab_or_title(&w.title, &title, &artist)))
+                        .max_by_key(|(_, s)| *s);
+
+                    if let Some((iconic_win, iconic_score)) = best_iconic {
+                        if should_prefer_iconic_window(
+                            visible_best.as_ref().map(|(_, _, _, s)| *s),
+                            iconic_score,
+                        ) {
+                            bring_window_to_foreground(iconic_win.hwnd);
+                            thread::sleep(Duration::from_millis(80));
+                            let (scanned, tab_hit) =
+                                find_best_tab_in_window(&uia, iconic_win.hwnd, &title, &artist);
+                            total_tabs_scanned += scanned;
+                            if let Some((tab_el, tab_name, score)) = tab_hit {
+                                let (method, switched) = select_tab_element(&tab_el);
+                                logger::info(
+                                    "UI",
+                                    &format!(
+                                        "Restored minimized '{}' & switched tab (windows={}, tabs_scanned={}, method={}, switched={}, score={}, tab='{}')",
+                                        source_app, win_count, total_tabs_scanned, method, switched, score, tab_name
+                                    ),
+                                );
+                                return;
+                            }
+                            logger::info(
+                                "UI",
+                                &format!(
+                                    "Restored minimized '{}' window ('{}', windows={}, tabs_scanned={}, title_score={})",
+                                    source_app, iconic_win.title, win_count, total_tabs_scanned, iconic_score
+                                ),
+                            );
+                            return;
+                        }
+                    }
+
+                    // 沒有更佳的最小化目標視窗時，回退至可見視窗的純 audio 命中分頁
+                    if let Some((hwnd, tab_el, tab_name, score)) = visible_best {
+                        bring_window_to_foreground(hwnd);
+                        let (method, switched) = select_tab_element(&tab_el);
+                        logger::info(
+                            "UI",
+                            &format!(
+                                "Focused existing '{}' audio-fallback tab (windows={}, tabs_scanned={}, method={}, switched={}, score={}, tab='{}')",
+                                source_app, win_count, total_tabs_scanned, method, switched, score, tab_name
+                            ),
+                        );
+                        return;
+                    }
+
+                    // 若無任何分頁命中，選出最佳既有視窗拉至前景（若最小化則還原並補掃一次分頁）
+                    if let Some(best_win) = windows.iter().max_by_key(|w| {
+                        let s = score_tab_or_title(&w.title, &title, &artist);
+                        (s, u32::from(!w.is_iconic))
+                    }) {
+                        bring_window_to_foreground(best_win.hwnd);
+                        if best_win.is_iconic {
+                            thread::sleep(Duration::from_millis(80));
+                            let (scanned, tab_hit) =
+                                find_best_tab_in_window(&uia, best_win.hwnd, &title, &artist);
+                            total_tabs_scanned += scanned;
+                            if let Some((tab_el, tab_name, score)) = tab_hit {
+                                let (method, switched) = select_tab_element(&tab_el);
+                                logger::info(
+                                    "UI",
+                                    &format!(
+                                        "Restored '{}' & switched tab (windows={}, tabs_scanned={}, method={}, switched={}, score={}, tab='{}')",
+                                        source_app, win_count, total_tabs_scanned, method, switched, score, tab_name
+                                    ),
+                                );
+                                return;
+                            }
+                        }
+                        logger::info(
+                            "UI",
+                            &format!(
+                                "Focused existing '{}' window ('{}', windows={}, tabs_scanned={}, title='{}', artist='{}') without opening new window",
+                                source_app, best_win.title, win_count, total_tabs_scanned, title, artist
+                            ),
+                        );
+                    }
+                } else if let Some(best_win) = windows.iter().max_by_key(|w| {
+                    let s = score_tab_or_title(&w.title, &title, &artist);
+                    (s, u32::from(!w.is_iconic))
+                }) {
+                    bring_window_to_foreground(best_win.hwnd);
+                    logger::info(
+                        "UI",
+                        &format!("Focused existing '{}' window via Win32 fallback", source_app),
+                    );
                 }
-
-                // 3. Fallback: shell:AppsFolder\<aumid> or direct path
-                let target = if Path::new(&aumid).is_file() {
-                    aumid.clone()
-                } else {
-                    format!("shell:AppsFolder\\{}", aumid)
-                };
-                let target_w = windows::core::HSTRING::from(target.as_str());
-                let args_w = windows::core::HSTRING::from(launch.as_str());
-                let params = if launch.is_empty() {
-                    windows::core::PCWSTR::null()
-                } else {
-                    windows::core::PCWSTR(args_w.as_ptr())
-                };
-                let res = ShellExecuteW(None, windows::core::w!("open"), &target_w, params, None, SW_SHOWNORMAL);
-                logger::info(
-                    "TOAST",
-                    &format!("ShellExecute fallback for '{}' -> {} (rc={})", app_name, target, res.0 as isize),
-                );
             }
-
-            CoUninitialize();
         });
 }
 
@@ -1184,5 +1985,117 @@ mod toast_icon_tests {
         unsafe {
             CoUninitialize();
         }
+    }
+
+    #[test]
+    fn browser_media_source_resolution_and_tab_scoring() {
+        assert_eq!(resolve_browser_exes("Chrome", "Chrome"), Some(&["chrome.exe"][..]));
+        assert_eq!(resolve_browser_exes("msedge", "Microsoft Edge"), Some(&["msedge.exe"][..]));
+        assert_eq!(resolve_browser_exes("Edge", "Edge"), Some(&["msedge.exe"][..]));
+        assert_eq!(resolve_browser_exes("cloudmusic.exe", "网易云音乐"), None);
+
+        // 驗證 Arc / Zen 精確比對，避免寬鬆子字串誤判非瀏覽器應用
+        assert_eq!(resolve_browser_exes("Arc.exe", "Arc"), Some(&["arc.exe"][..]));
+        assert_eq!(
+            resolve_browser_exes("TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc", "Arc"),
+            Some(&["arc.exe"][..])
+        );
+        assert_eq!(resolve_browser_exes("zen.exe", "Zen Browser"), Some(&["zen.exe"][..]));
+        assert_eq!(resolve_browser_exes("StarCraft.exe", "StarCraft II"), None);
+        assert_eq!(resolve_browser_exes("SearchHost.exe", "Windows Search"), None);
+        assert_eq!(resolve_browser_exes("ArchivePlayer.exe", "Archive"), None);
+        assert_eq!(resolve_browser_exes("ZenlessZoneZero.exe", "ZenlessZoneZero"), None);
+        assert_eq!(resolve_browser_exes("FrozenPlayer.exe", "Frozen"), None);
+        assert_eq!(resolve_browser_exes("RyzenMaster.exe", "AMD Ryzen"), None);
+
+        let title = "【老皮】歐齁";
+        let artist = "老皮 (mobilmobil)";
+        let s_exact_audio = score_tab_or_title("【老皮】歐齁 - Twitch - 正在播放音訊", title, artist);
+        let s_exact_silent = score_tab_or_title("【老皮】歐齁 - Twitch", title, artist);
+        let s_audio_only = score_tab_or_title("其他實況 - Twitch - Audio playing", title, artist);
+        let s_unrelated = score_tab_or_title("Google 搜尋", title, artist);
+
+        assert!(s_exact_audio > s_exact_silent);
+        assert!(s_exact_silent > s_audio_only);
+        assert_eq!(s_audio_only, AUDIO_ONLY_SCORE);
+        assert!(s_audio_only + TOP_TAB_STRIP_BONUS < TEXT_MATCH_MIN_SCORE);
+        assert_eq!(s_unrelated, 0);
+
+        // 真實日誌案例：Twitch 主播名＋帳號名與半形／全形未讀計數前綴
+        let s_hiyumii = score_tab_or_title("(1) HiYumii - Twitch", "[優米] 小唱歌~~ 12/5", "HiYumii");
+        let s_hiyumii_fw =
+            score_tab_or_title("（12）HiYumii - Twitch", "[優米] 小唱歌~~ 12/5", "HiYumii");
+        let s_baha = score_tab_or_title("巴哈姆特電玩資訊站", "[優米] 小唱歌~~ 12/5", "HiYumii");
+        assert!(s_hiyumii >= 65);
+        assert_eq!(s_hiyumii_fw, s_hiyumii);
+        assert_eq!(s_baha, 0);
+
+        // 暫停中的文字命中分頁（無 audio 徽章）必須高於別分頁的純 audio 低分（含頂部加權）
+        assert!(s_hiyumii > s_audio_only + TOP_TAB_STRIP_BONUS);
+
+        let s_simple = score_tab_or_title(
+            "simpleps3 - Twitch - 正在播放音訊",
+            "【12/5】今天能不能破完ㄋ",
+            "紀秊 (simpleps3)",
+        );
+        let s_jinian = score_tab_or_title(
+            "紀秊 - Twitch",
+            "【12/5】今天能不能破完ㄋ",
+            "紀秊 (simpleps3)",
+        );
+        let s_jinian_fw = score_tab_or_title(
+            "simpleps3 - Twitch",
+            "【12/5】今天能不能破完ㄋ",
+            "紀秊（simpleps3）",
+        );
+        assert!(s_simple >= 550);
+        assert!(s_jinian >= TEXT_MATCH_MIN_SCORE);
+        assert!(s_jinian_fw >= TEXT_MATCH_MIN_SCORE);
+        assert!(s_jinian > s_audio_only + TOP_TAB_STRIP_BONUS);
+
+        // 長度覆蓋比例門檻：4 字短雜訊詞不應在長標題上拿到反向子字串 150 分
+        let long_title = "Today Live News Report From Global Studio 2026 Special";
+        assert_eq!(score_tab_or_title("news", long_title, ""), 0);
+        assert_eq!(
+            score_tab_or_title("Today Live News Report From", long_title, ""),
+            150
+        );
+    }
+
+    #[test]
+    fn top_tab_rect_dpi_scaling_and_iconic_preference() {
+        // DPI 感知頂部分頁帶寬與空矩形過濾
+        assert_eq!(top_tab_band_px_for_dpi(96), 140);
+        assert_eq!(top_tab_band_px_for_dpi(144), 210);
+        assert_eq!(top_tab_band_px_for_dpi(192), 280);
+        assert!(!is_valid_top_tab_rect(
+            RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            0,
+            140
+        ));
+        assert!(!is_valid_top_tab_rect(
+            RECT { left: 100, top: 20, right: 100, bottom: 50 },
+            0,
+            140
+        ));
+        assert!(is_valid_top_tab_rect(
+            RECT { left: 10, top: 200, right: 200, bottom: 232 },
+            0,
+            top_tab_band_px_for_dpi(192)
+        ));
+        assert!(!is_valid_top_tab_rect(
+            RECT { left: 10, top: 200, right: 200, bottom: 232 },
+            0,
+            top_tab_band_px_for_dpi(96)
+        ));
+
+        // 可見視窗僅純 audio 低分命中時，應優先最小化視窗的文字命中
+        assert!(should_prefer_iconic_window(
+            Some(AUDIO_ONLY_SCORE + TOP_TAB_STRIP_BONUS),
+            TEXT_MATCH_MIN_SCORE
+        ));
+        assert!(!should_prefer_iconic_window(Some(65), 200));
+        assert!(!should_prefer_iconic_window(Some(AUDIO_ONLY_SCORE), 0));
+
     }
 }

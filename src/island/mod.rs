@@ -1472,7 +1472,12 @@ impl IslandWindow {
                         "UI",
                         &format!("Clicked album art -> activating '{}' ({})", media.source_app, media.app_id),
                     );
-                    crate::toast::activate_aumid(&media.app_id, "", "", &media.source_app);
+                    crate::toast::activate_media_source(
+                        &media.app_id,
+                        &media.source_app,
+                        &media.title,
+                        &media.artist,
+                    );
                 }
                 IslandEvent::None
             }
