@@ -703,6 +703,15 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
 const WIDGET_ITEM_GAP: f32 = 6.0;
 pub const WIDGET_STRIP_LEADING_GAP: f32 = 6.0;
 pub const WIDGET_STRIP_RIGHT_PAD: f32 = 13.0;
+/// Matches `LYRIC_TEXT_OPTICAL_Y_OFFSET` (-0.85dp) and lyric 17dp line box 1:1
+/// so every single-line widget text sits on the exact same optical baseline as lyrics!
+const SINGLE_LINE_H: f32 = 17.0;
+const SINGLE_LINE_OPTICAL_Y: f32 = -0.85;
+
+#[inline]
+fn single_line_y(cy: f32) -> f32 {
+    cy - SINGLE_LINE_H * 0.5 + SINGLE_LINE_OPTICAL_Y
+}
 
 fn estimate_weather_text_width(text: &str) -> f32 {
     let mut w = 0.0f32;
@@ -1696,9 +1705,9 @@ impl WidgetRenderer {
                         || format!("{}%", pct_i),
                         Rect {
                             x: text_x,
-                            y: slot.y - 0.3,
+                            y: single_line_y(cy),
                             w: (x + item_w - text_x).max(24.0),
-                            h: slot.h,
+                            h: SINGLE_LINE_H,
                         },
                         text_col,
                     );
@@ -1806,9 +1815,9 @@ impl WidgetRenderer {
                         || format!("{}%", pct_i),
                         Rect {
                             x: bar_x + bar_w + 2.5,
-                            y: slot.y - 0.3,
+                            y: single_line_y(cy),
                             w: pct_w,
-                            h: slot.h,
+                            h: SINGLE_LINE_H,
                         },
                         text_col,
                     );
@@ -1825,9 +1834,9 @@ impl WidgetRenderer {
                         || initial.to_string(),
                         Rect {
                             x,
-                            y: slot.y - 0.1,
+                            y: single_line_y(cy),
                             w: badge_w,
-                            h: slot.h,
+                            h: SINGLE_LINE_H,
                         },
                         accent,
                     );
@@ -1841,9 +1850,9 @@ impl WidgetRenderer {
                         || format!("{}%", pct_i),
                         Rect {
                             x: x + badge_w + 2.2,
-                            y: slot.y - 0.3,
+                            y: single_line_y(cy),
                             w: (item_w - badge_w - 2.2).max(24.0),
-                            h: slot.h,
+                            h: SINGLE_LINE_H,
                         },
                         text_col,
                     );
@@ -2049,9 +2058,9 @@ impl WidgetRenderer {
             || text,
             Rect {
                 x,
-                y: slot.y - 0.3,
+                y: single_line_y(cy),
                 w: (slot.x + slot.w - x).max(20.0),
-                h: slot.h,
+                h: SINGLE_LINE_H,
             },
             text_col,
         );
@@ -2324,11 +2333,15 @@ impl WidgetRenderer {
             );
         }
         let text_x = ax + wing_x + 2.2;
-        let line_h = if single_line { 15.0 } else { 11.4 };
+        let (line_y, line_h) = if single_line {
+            (single_line_y(cy), SINGLE_LINE_H)
+        } else {
+            (cy - 11.4 * 0.5 - 0.2, 11.4)
+        };
         let val_key = speed_cache_key(bps);
         let rect = Rect {
             x: text_x,
-            y: cy - line_h * 0.5 - 0.2,
+            y: line_y,
             w: (x + w - text_x).max(16.0),
             h: line_h,
         };
