@@ -5,7 +5,7 @@ pub mod sources;
 
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender},
     Arc, Mutex,
 };
@@ -23,8 +23,8 @@ use crate::config::{AppConfig, LyricSource, LyricSourceMode};
 use crate::logger;
 use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
-    auto_source_priority_bonus, build_track_query, is_eligible_for_lyrics, source_tiebreak_rank,
-    TrackQuery,
+    auto_source_priority_bonus, build_track_query_for_app, is_browser_non_song_duration,
+    is_eligible_for_lyrics_with_duration, source_tiebreak_rank, TrackQuery,
 };
 use crate::lyrics::sources::{fetch_from_source, SourceMatch};
 use crate::smtc::MediaSnapshot;
@@ -33,12 +33,22 @@ pub const WM_APP_LYRICS_UPDATED: u32 = 0x8000 + 103;
 
 /// Auto-mode fast decision budget (< 1.0s) when >= 1 source already returned synced lyrics.
 const AUTO_FAST_WINDOW: Duration = Duration::from_millis(900);
-/// Strict hard timeout (< 3.0s) so slow/blocked sources never stall matching.
-const HARD_TIMEOUT: Duration = Duration::from_millis(2800);
+/// 階段 1（QQ / 網易雲 / LRCLIB）最高等待時間，超時仍無結果才切入酷狗／酷我補救。
+const AUTO_PRIMARY_TIMEOUT: Duration = Duration::from_millis(2400);
+/// 階段 2（酷狗 / 酷我）快速收斂視窗。
+const AUTO_FALLBACK_FAST_WINDOW: Duration = Duration::from_millis(450);
+/// Strict hard timeout (<= 4.5s) so slow/blocked sources never stall matching.
+const HARD_TIMEOUT: Duration = Duration::from_millis(4500);
 /// Coalesces rapid skip-next clicks without noticeable delay.
 const SKIP_DEBOUNCE: Duration = Duration::from_millis(60);
 /// Bounded in-memory LRU cache capacity (keeps RAM footprint minimal).
 const CACHE_CAPACITY: usize = 16;
+/// 短期負快取容量與 TTL（避免未命中／非歌曲影片切換分頁後反覆重打 5 源）。
+const NEGATIVE_CACHE_CAPACITY: usize = 32;
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(45);
+/// 全域同時在飛的歌詞來源查詢執行緒上限，避免快切歌／卡網路堆積孤兒執行緒。
+const MAX_INFLIGHT_SOURCE_THREADS: usize = 12;
+static INFLIGHT_SOURCE_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// KTV 3-dot countdown duration before intro/interlude vocal entry (3 beats ~ 3.2s).
 pub const COUNTDOWN_WINDOW_SECS: f64 = 3.2;
@@ -107,9 +117,30 @@ impl LyricTrack {
     /// - Shows a 3-dot KTV countdown during the final `3.2s` before intro or interlude vocals.
     /// - Computes crisp per-word Karaoke scan progress when `allow_wbw` is true and word timings exist.
     pub fn display_cue_at(&self, effective_secs: f64, allow_wbw: bool) -> LyricDisplayCue<'_> {
-        if self.lines.is_empty() {
+        self.display_cue_at_with_offset(effective_secs, 0.0, allow_wbw)
+    }
+
+    /// 依真實播放時間 `raw_pos_secs` 與偏移 `offset_secs` 解析靈動島應顯示的歌詞狀態：
+    /// - 歌詞行定位與 KTV 倒數以 `effective_secs = raw_pos_secs + offset_secs` 計算（不強制 `.max(0.0)`，
+    ///   確保負偏移期間能正確延後 `[00:00.00]` 歌詞行）；
+    /// - 片尾殘留清空防護改以未加偏移的真實時間 `raw_pos_secs` 判斷，避免大正偏移提前清空末句。
+    #[allow(dead_code)]
+    pub fn display_cue_at_with_offset(
+        &self,
+        raw_pos_secs: f64,
+        offset_secs: f64,
+        allow_wbw: bool,
+    ) -> LyricDisplayCue<'_> {
+        if self.lines.is_empty() || !raw_pos_secs.is_finite() {
             return LyricDisplayCue::None;
         }
+
+        let offset = if offset_secs.is_finite() {
+            offset_secs
+        } else {
+            0.0
+        };
+        let effective_secs = raw_pos_secs + offset;
 
         let first_vocal_idx = self
             .lines
@@ -153,12 +184,12 @@ impl LyricTrack {
             }
         }
 
-        // End-of-song residue guard: once playback reaches the end of the track past the final
-        // lyric line, clear the finished song's last line instead of leaving it stuck on screen.
+        // End-of-song residue guard: 使用未加偏移的真實播放時間 raw_pos_secs 判斷是否到達曲尾，
+        // 避免設定大正 lyrics_offset_secs 時在曲末前提前清空最後一句。
         if i + 1 == self.lines.len() {
             if let Some(dur) = self.duration_secs {
                 if dur > 10.0
-                    && effective_secs >= (dur - 0.35).max(0.0)
+                    && raw_pos_secs >= (dur - 0.35).max(0.0)
                     && effective_secs >= self.lines[i].time_secs + 4.0
                 {
                     return LyricDisplayCue::None;
@@ -203,8 +234,8 @@ impl CacheKey {
                 manual_source
             },
             want_wbw,
-            title: query.clean_title.to_lowercase(),
-            artist: query.clean_artist.to_lowercase(),
+            title: query.cache_title_key().to_string(),
+            artist: query.cache_artist_key().to_string(),
             duration_bucket: (query.duration_secs / 2.0).round().max(0.0) as u32,
         }
     }
@@ -222,7 +253,7 @@ struct FetchJob {
 }
 
 enum WorkerMsg {
-    Fetch(FetchJob),
+    Fetch(Box<FetchJob>),
     Clear,
     Stop,
 }
@@ -234,13 +265,41 @@ struct RequestSignature {
     mode: LyricSourceMode,
     manual_source: LyricSource,
     want_wbw: bool,
+    browser_duration_blocked: bool,
 }
 
 type SharedLyricCache = Arc<Mutex<VecDeque<(CacheKey, Arc<LyricTrack>)>>>;
+type SharedNegativeCache = Arc<Mutex<VecDeque<(CacheKey, Instant)>>>;
+
+fn negative_cache_contains(
+    cache: &mut VecDeque<(CacheKey, Instant)>,
+    key: &CacheKey,
+    now: Instant,
+) -> bool {
+    cache.retain(|(_, ts)| now.saturating_duration_since(*ts) < NEGATIVE_CACHE_TTL);
+    cache.iter().any(|(k, _)| k == key)
+}
+
+fn negative_cache_insert(
+    cache: &mut VecDeque<(CacheKey, Instant)>,
+    key: CacheKey,
+    now: Instant,
+) {
+    cache.retain(|(k, ts)| k != &key && now.saturating_duration_since(*ts) < NEGATIVE_CACHE_TTL);
+    while cache.len() >= NEGATIVE_CACHE_CAPACITY {
+        cache.pop_back();
+    }
+    cache.push_front((key, now));
+}
+
+fn negative_cache_remove(cache: &mut VecDeque<(CacheKey, Instant)>, key: &CacheKey) {
+    cache.retain(|(k, _)| k != key);
+}
 
 pub struct LyricController {
     current: Arc<Mutex<Option<Arc<LyricTrack>>>>,
     cache: SharedLyricCache,
+    neg_cache: SharedNegativeCache,
     generation: Arc<AtomicU64>,
     wbw_failures: Arc<AtomicU32>,
     wbw_circuit_open: Arc<AtomicBool>,
@@ -254,6 +313,8 @@ impl LyricController {
     pub fn start() -> Self {
         let current = Arc::new(Mutex::new(None));
         let cache: SharedLyricCache = Arc::new(Mutex::new(VecDeque::with_capacity(CACHE_CAPACITY)));
+        let neg_cache: SharedNegativeCache =
+            Arc::new(Mutex::new(VecDeque::with_capacity(NEGATIVE_CACHE_CAPACITY)));
         let generation = Arc::new(AtomicU64::new(0));
         let wbw_failures = Arc::new(AtomicU32::new(0));
         let wbw_circuit_open = Arc::new(AtomicBool::new(false));
@@ -262,6 +323,7 @@ impl LyricController {
 
         let cur_clone = Arc::clone(&current);
         let cache_clone = Arc::clone(&cache);
+        let neg_clone = Arc::clone(&neg_cache);
         let gen_clone = Arc::clone(&generation);
         let fail_clone = Arc::clone(&wbw_failures);
         let open_clone = Arc::clone(&wbw_circuit_open);
@@ -275,6 +337,7 @@ impl LyricController {
                     cmd_rx,
                     cur_clone,
                     cache_clone,
+                    neg_clone,
                     gen_clone,
                     fail_clone,
                     open_clone,
@@ -285,6 +348,7 @@ impl LyricController {
         Self {
             current,
             cache,
+            neg_cache,
             generation,
             wbw_failures,
             wbw_circuit_open,
@@ -357,12 +421,20 @@ impl LyricController {
             self.reset_wbw_circuit();
         }
         let want_wbw = cfg.word_by_word_lyrics && !self.is_wbw_auto_disabled();
+        let browser_duration_blocked =
+            is_browser_non_song_duration(&media.app_id, media.duration_secs);
         let sig = RequestSignature {
             track_revision: media.track_revision,
             track_key: track_key.clone(),
             mode: cfg.lyrics_source_mode,
-            manual_source: cfg.lyrics_manual_source,
+            // Auto 模式下歸一化 manual_source，避免更動未生效的手動來源設定觸發重查
+            manual_source: if cfg.lyrics_source_mode == LyricSourceMode::Auto {
+                LyricSource::QqMusic
+            } else {
+                cfg.lyrics_manual_source
+            },
             want_wbw,
+            browser_duration_blocked,
         };
         {
             let Ok(mut last) = self.last_sig.lock() else {
@@ -389,11 +461,17 @@ impl LyricController {
             *active = Arc::clone(&cancel);
         }
 
-        if !is_eligible_for_lyrics(&media.app_id, &media.title, &media.artist) {
+        if !is_eligible_for_lyrics_with_duration(
+            &media.app_id,
+            &media.title,
+            &media.artist,
+            media.duration_secs,
+        ) {
             return;
         }
 
-        let query = build_track_query(
+        let query = build_track_query_for_app(
+            &media.app_id,
             &media.title,
             &media.artist,
             &media.album,
@@ -433,7 +511,14 @@ impl LyricController {
             }
         }
 
-        let _ = self.cmd_tx.send(WorkerMsg::Fetch(FetchJob {
+        // 短期負快取命中：45 秒內避免對同一支未命中影片切換分頁時反覆重打 5 源
+        if let Ok(mut neg) = self.neg_cache.lock() {
+            if negative_cache_contains(&mut neg, &cache_key, Instant::now()) {
+                return;
+            }
+        }
+
+        let _ = self.cmd_tx.send(WorkerMsg::Fetch(Box::new(FetchJob {
             generation: next_gen,
             track_revision: media.track_revision,
             track_key,
@@ -442,7 +527,7 @@ impl LyricController {
             manual_source: cfg.lyrics_manual_source,
             want_wbw,
             cancel,
-        }));
+        })));
     }
 }
 
@@ -476,6 +561,7 @@ fn lyrics_worker_loop(
     rx: Receiver<WorkerMsg>,
     current: Arc<Mutex<Option<Arc<LyricTrack>>>>,
     shared_cache: SharedLyricCache,
+    shared_neg_cache: SharedNegativeCache,
     generation: Arc<AtomicU64>,
     wbw_failures: Arc<AtomicU32>,
     wbw_circuit_open: Arc<AtomicBool>,
@@ -578,6 +664,13 @@ fn lyrics_worker_loop(
             continue;
         }
 
+        // 短期負快取複查，避免 debounce 視窗內重入造成重複查詢
+        if let Ok(mut neg) = shared_neg_cache.lock() {
+            if negative_cache_contains(&mut neg, &cache_key, Instant::now()) {
+                continue;
+            }
+        }
+
         let t0 = Instant::now();
         let mut fetched = match pending_job.mode {
             LyricSourceMode::Auto => fetch_auto_concurrent(
@@ -593,9 +686,10 @@ fn lyrics_worker_loop(
                 t0 + HARD_TIMEOUT,
             ),
         };
-        // One-time lightweight retry after 750ms if transient network/rate-limit rejection occurred.
-        // Polls `cancel` / `generation` without consuming `rx` so incoming track changes are never dropped.
+        // One-time lightweight retry after 750ms for dedicated music players if transient network/rate-limit rejection occurred.
+        // 瀏覽器來源已走完 4.5s 兩階段 5 源，略過 750ms 二次全重試以避免對非歌曲影片重複發起請求。
         if fetched.is_none()
+            && !pending_job.query.is_browser
             && !pending_job.cancel.load(Ordering::Relaxed)
             && generation.load(Ordering::SeqCst) == pending_job.generation
         {
@@ -636,13 +730,17 @@ fn lyrics_worker_loop(
             continue;
         }
 
-        // Update runtime word-by-word stability circuit breaker (only on WBW-capable sources)
+        // Update runtime word-by-word stability circuit breaker (only on WBW-capable sources;
+        // 瀏覽器未命中非歌曲影片時不計入熔斷失敗，避免連看影片誤把逐字歌詞熔斷關閉)
         let wbw_capable_mode = pending_job.mode == LyricSourceMode::Auto
             || matches!(
                 pending_job.manual_source,
                 LyricSource::QqMusic | LyricSource::Netease
             );
-        if pending_job.want_wbw && wbw_capable_mode {
+        if pending_job.want_wbw
+            && wbw_capable_mode
+            && (!pending_job.query.is_browser || fetched.is_some())
+        {
             let got_wbw = fetched
                 .as_ref()
                 .is_some_and(|m| has_word_by_word_data(&m.lines));
@@ -665,7 +763,7 @@ fn lyrics_worker_loop(
             logger::info(
                 "LYRICS",
                 &format!(
-                    "Matched '{}' - '{}' => '{}' - '{}' via {} (score={}, lines={}, {}ms)",
+                    "Matched '{}' - '{}' => '{}' - '{}' via {} (score={}, lines={}, browser={}, {}ms)",
                     pending_job.query.clean_title,
                     pending_job.query.clean_artist,
                     m.matched_title,
@@ -673,6 +771,7 @@ fn lyrics_worker_loop(
                     m.source.label_zh(),
                     m.score,
                     m.lines.len(),
+                    pending_job.query.is_browser,
                     elapsed_ms
                 ),
             );
@@ -690,24 +789,30 @@ fn lyrics_worker_loop(
             logger::info(
                 "LYRICS",
                 &format!(
-                    "No synced lyrics for '{}' - '{}' (mode={:?}, {}ms)",
+                    "No synced lyrics for '{}' - '{}' (mode={:?}, browser={}, {}ms)",
                     pending_job.query.clean_title,
                     pending_job.query.clean_artist,
                     pending_job.mode,
+                    pending_job.query.is_browser,
                     elapsed_ms
                 ),
             );
         }
 
-        // Cache successful matches (skip caching pure timeouts/misses so transient failures can recover)
+        // 寫入正快取或短期負快取（被取消的查詢已在上方早退，不會污染負快取）
         if let Some(ref arc) = result_arc {
             if let Ok(mut cache) = shared_cache.lock() {
                 cache.retain(|(k, _)| k != &cache_key);
                 if cache.len() >= CACHE_CAPACITY {
                     cache.pop_back();
                 }
-                cache.push_front((cache_key, Arc::clone(arc)));
+                cache.push_front((cache_key.clone(), Arc::clone(arc)));
             }
+            if let Ok(mut neg) = shared_neg_cache.lock() {
+                negative_cache_remove(&mut neg, &cache_key);
+            }
+        } else if let Ok(mut neg) = shared_neg_cache.lock() {
+            negative_cache_insert(&mut neg, cache_key, Instant::now());
         }
 
         // Check generation INSIDE `current.lock()` so a stale worker can NEVER overwrite a newer track!
@@ -727,31 +832,112 @@ fn lyrics_worker_loop(
     }
 }
 
-/// Concurrently queries QQ Music, NetEase, and LRCLIB, scores all returning matches,
-/// prioritizes QQ Music on ties/near-ties, decides within <=900ms if >=1 source returned,
-/// and enforces a strict <=2.8s hard timeout.
+/// 兩階段自動並發搜尋：
+/// 1) 優先並發查詢 QQ 音樂、網易雲、LRCLIB（<=900ms 快速決策，最長等 2.4s）；
+/// 2) 若階段 1 全部未命中，在剩餘時間內自動並發補查酷狗音樂與酷我音樂（總硬超時 <=4.5s）。
 pub fn fetch_auto_concurrent(
     query: &TrackQuery,
     want_wbw: bool,
     parent_cancel: &Arc<AtomicBool>,
 ) -> Option<SourceMatch> {
     let start = Instant::now();
-    let fast_deadline = start + AUTO_FAST_WINDOW;
     let hard_deadline = start + HARD_TIMEOUT;
+    let primary_deadline = (start + AUTO_PRIMARY_TIMEOUT).min(hard_deadline);
 
+    let primary_results = fetch_sources_batch(
+        &[LyricSource::QqMusic, LyricSource::Netease, LyricSource::LrcLib],
+        query,
+        want_wbw,
+        parent_cancel,
+        AUTO_FAST_WINDOW,
+        primary_deadline,
+    );
+    if !primary_results.is_empty() {
+        return pick_best_auto_match(primary_results);
+    }
+
+    if parent_cancel.load(Ordering::Relaxed)
+        || Instant::now() + Duration::from_millis(300) >= hard_deadline
+    {
+        return None;
+    }
+
+    let fallback_results = fetch_sources_batch(
+        &[LyricSource::Kugou, LyricSource::Kuwo],
+        query,
+        want_wbw,
+        parent_cancel,
+        AUTO_FALLBACK_FAST_WINDOW,
+        hard_deadline,
+    );
+    pick_best_auto_match(fallback_results)
+}
+
+struct InFlightSlotGuard;
+
+impl InFlightSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = INFLIGHT_SOURCE_THREADS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_INFLIGHT_SOURCE_THREADS {
+                return None;
+            }
+            match INFLIGHT_SOURCE_THREADS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InFlightSlotGuard {
+    fn drop(&mut self) {
+        INFLIGHT_SOURCE_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn fetch_sources_batch(
+    sources: &[LyricSource],
+    query: &TrackQuery,
+    want_wbw: bool,
+    parent_cancel: &Arc<AtomicBool>,
+    fast_window: Duration,
+    stage_deadline: Instant,
+) -> Vec<SourceMatch> {
+    let start = Instant::now();
+    if start >= stage_deadline || parent_cancel.load(Ordering::Relaxed) || sources.is_empty() {
+        return Vec::new();
+    }
+    let fast_deadline = (start + fast_window).min(stage_deadline);
     let batch_cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Option<SourceMatch>>();
 
-    for source in [LyricSource::QqMusic, LyricSource::Netease, LyricSource::LrcLib] {
+    let mut spawned = 0usize;
+    for &source in sources {
+        let Some(slot) = InFlightSlotGuard::try_acquire() else {
+            logger::info(
+                "LYRICS",
+                &format!(
+                    "Skipped {:?} fetch: global in-flight source thread cap ({}) reached",
+                    source, MAX_INFLIGHT_SOURCE_THREADS
+                ),
+            );
+            continue;
+        };
         let q = query.clone();
         let tx_c = tx.clone();
         let p_cancel = Arc::clone(parent_cancel);
         let b_cancel = Arc::clone(&batch_cancel);
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("wacisland-lrc-src".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                // Mirror parent cancellation into batch cancellation when checking
+                let _slot = slot;
                 let combined_cancel = CombinedCancel {
                     parent: &p_cancel,
                     batch: &b_cancel,
@@ -759,33 +945,40 @@ pub fn fetch_auto_concurrent(
                 let res = if combined_cancel.is_cancelled() {
                     None
                 } else {
-                    // Use a local AtomicBool bridged via short polling in http_request:
-                    // we pass b_cancel directly and the coordinator propagates p_cancel into b_cancel.
-                    fetch_from_source(source, &q, want_wbw, &b_cancel, hard_deadline)
+                    fetch_from_source(source, &q, want_wbw, &b_cancel, stage_deadline)
                 };
                 let _ = tx_c.send(res);
             });
+        if spawn_res.is_ok() {
+            spawned += 1;
+        }
     }
     drop(tx);
 
-    let mut completed = 0usize;
-    let mut results: Vec<SourceMatch> = Vec::with_capacity(3);
+    if spawned == 0 {
+        return Vec::new();
+    }
 
-    while completed < 3 {
+    let mut completed = 0usize;
+    let mut results: Vec<SourceMatch> = Vec::with_capacity(spawned);
+
+    while completed < spawned {
         if parent_cancel.load(Ordering::Relaxed) {
             batch_cancel.store(true, Ordering::Relaxed);
-            return None;
+            return Vec::new();
         }
         let now = Instant::now();
         let active_deadline = if results.is_empty() {
-            hard_deadline
+            stage_deadline
         } else {
             fast_deadline
         };
         if now >= active_deadline {
             break;
         }
-        let wait = active_deadline.saturating_duration_since(now).min(Duration::from_millis(40));
+        let wait = active_deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(40));
         match rx.recv_timeout(wait) {
             Ok(Some(m)) => {
                 completed += 1;
@@ -799,10 +992,8 @@ pub fn fetch_auto_concurrent(
         }
     }
 
-    // Immediately abort any slower remaining sources so WinHTTP closes handles & threads exit fast
     batch_cancel.store(true, Ordering::Relaxed);
-
-    pick_best_auto_match(results)
+    results
 }
 
 struct CombinedCancel<'a> {
@@ -1074,6 +1265,7 @@ impl LyricTimeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lyrics::scoring::build_track_query;
 
     fn sample_track(source: LyricSource, score: i32) -> SourceMatch {
         SourceMatch {
@@ -1210,6 +1402,76 @@ mod tests {
         assert_eq!(track.display_cue_at(50.0, true), LyricDisplayCue::Line { text: "刮风这天我试过握着你手", karaoke_scan: None });
         // End-of-song outro residue guard: clears final lyric once track reaches end
         assert_eq!(track.display_cue_at(268.8, true), LyricDisplayCue::None);
+    }
+
+    #[test]
+    fn display_cue_with_offset_handles_negative_and_positive_end_of_song() {
+        let track = LyricTrack {
+            track_revision: 1,
+            track_key: make_track_key("qqmusic.exe", "Test", "Artist"),
+            source: LyricSource::QqMusic,
+            score: 100,
+            lines: vec![
+                LyricLine { time_secs: 0.0, text: "起唱第一句".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 180.0, text: "最後一句歌詞".into(), explicit_interlude_after: false, words: Vec::new() },
+            ],
+            duration_secs: Some(200.0),
+        };
+
+        // 負偏移 -2.0s：真實時間 1.0s 時不應壓底為 0.0 提前露出 [00:00.00]
+        assert_eq!(track.display_cue_at_with_offset(1.0, -2.0, true), LyricDisplayCue::None);
+        assert_eq!(
+            track.display_cue_at_with_offset(2.1, -2.0, true),
+            LyricDisplayCue::Line { text: "起唱第一句", karaoke_scan: None }
+        );
+
+        // 大正偏移 +8.0s：真實時間 194.0s（距曲尾仍有 6 秒）時不可因 effective=202.0 提前清空最後一句
+        assert_eq!(
+            track.display_cue_at_with_offset(194.0, 8.0, true),
+            LyricDisplayCue::Line { text: "最後一句歌詞", karaoke_scan: None }
+        );
+        // 真實時間達曲尾（>= 199.65s）才清空最後一句
+        assert_eq!(track.display_cue_at_with_offset(199.7, 8.0, true), LyricDisplayCue::None);
+    }
+
+    #[test]
+    fn cache_key_uses_simplified_normalization_and_negative_cache_enforces_ttl_and_cap() {
+        let q_trad = build_track_query("晴天", "周杰倫", "葉惠美", 269.0);
+        let q_simp = build_track_query("晴天", "周杰伦", "叶惠美", 269.0);
+        let k1 = CacheKey::from_request(LyricSourceMode::Auto, LyricSource::QqMusic, false, &q_trad);
+        let k2 = CacheKey::from_request(LyricSourceMode::Auto, LyricSource::Kuwo, false, &q_simp);
+        assert_eq!(k1, k2);
+
+        let t0 = Instant::now();
+        let mut neg: VecDeque<(CacheKey, Instant)> = VecDeque::new();
+        negative_cache_insert(&mut neg, k1.clone(), t0);
+        assert!(negative_cache_contains(&mut neg, &k1, t0 + Duration::from_secs(30)));
+        assert!(!negative_cache_contains(&mut neg, &k1, t0 + Duration::from_secs(46)));
+
+        // 容量上限 32 筆，寫入第 33 筆時自動淘汰最舊項目
+        for i in 0..(NEGATIVE_CACHE_CAPACITY + 3) {
+            let key = CacheKey {
+                mode: LyricSourceMode::Auto,
+                manual_source: LyricSource::QqMusic,
+                want_wbw: false,
+                title: format!("song{i}"),
+                artist: "artist".into(),
+                duration_bucket: 100,
+            };
+            negative_cache_insert(&mut neg, key, t0);
+        }
+        assert_eq!(neg.len(), NEGATIVE_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn inflight_slot_guard_tracks_and_releases_slots() {
+        let before = INFLIGHT_SOURCE_THREADS.load(Ordering::Acquire);
+        {
+            let guard = InFlightSlotGuard::try_acquire().expect("should acquire slot");
+            assert_eq!(INFLIGHT_SOURCE_THREADS.load(Ordering::Acquire), before + 1);
+            drop(guard);
+        }
+        assert_eq!(INFLIGHT_SOURCE_THREADS.load(Ordering::Acquire), before);
     }
 
     #[test]
