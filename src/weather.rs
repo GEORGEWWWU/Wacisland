@@ -462,7 +462,7 @@ fn search_cities_blocking(
     cfg: &AppConfig,
 ) -> Result<Vec<WeatherCityCandidate>, String> {
     let cancel = AtomicBool::new(false);
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(7);
 
     match cfg.weather_provider {
         WeatherProvider::QWeather if !cfg.weather_qweather_key.trim().is_empty() => {
@@ -478,7 +478,6 @@ fn search_cities_blocking(
                     return Ok(list);
                 }
             }
-            search_open_meteo_cities(query, &cancel, deadline)
         }
         WeatherProvider::OpenWeatherMap if !cfg.weather_owm_key.trim().is_empty() => {
             if let Ok(list) = search_owm_cities(query, cfg.weather_owm_key.trim(), &cancel, deadline)
@@ -487,8 +486,13 @@ fn search_cities_blocking(
                     return Ok(list);
                 }
             }
-            search_open_meteo_cities(query, &cancel, deadline)
         }
+        _ => {}
+    }
+
+    // Primary free geocoder: OpenStreetMap Nominatim (full China province/city/county/town coverage)
+    match search_nominatim_cities(query, &cancel, deadline) {
+        Ok(list) if !list.is_empty() => Ok(list),
         _ => search_open_meteo_cities(query, &cancel, deadline),
     }
 }
@@ -581,8 +585,138 @@ fn localize_city_name_zh(raw: &str, cancel: &AtomicBool, deadline: Instant) -> O
     if raw.trim().is_empty() || raw.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
         return Some(raw.trim().to_string());
     }
+    if let Ok(list) = search_nominatim_cities(raw, cancel, deadline) {
+        if let Some(first) = list.into_iter().next() {
+            return Some(first.name);
+        }
+    }
     let list = search_open_meteo_cities(raw, cancel, deadline).ok()?;
     list.into_iter().next().map(|c| c.name)
+}
+
+/// Primary free geocoder using OpenStreetMap Nominatim with full Chinese
+/// province / prefecture / county / district / town coverage and admin-rank sorting.
+fn search_nominatim_cities(
+    query: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Vec<WeatherCityCandidate>, String> {
+    let path = format!(
+        "/search?q={}&format=json&addressdetails=1&limit=8&accept-language=zh-CN",
+        url_encode(query)
+    );
+    let headers = "User-Agent: Wacisland/0.6.0 (Windows)\r\nAccept: application/json\r\nAccept-Language: zh-CN,zh;q=0.9\r\n";
+    let (status, body) = http_get(
+        "nominatim.openstreetmap.org",
+        &path,
+        headers,
+        cancel,
+        deadline,
+    )
+    .ok_or_else(|| "城市检索请求超时或网络不可达".to_string())?;
+    if status != 200 {
+        return Err(format!("城市检索失败（HTTP {}）", status));
+    }
+    parse_nominatim_candidates(&body)
+}
+
+fn parse_nominatim_candidates(body: &[u8]) -> Result<Vec<WeatherCityCandidate>, String> {
+    let v: Value = serde_json::from_slice(body).map_err(|_| "城市数据解析失败".to_string())?;
+    let Some(arr) = v.as_array() else {
+        return Ok(Vec::new());
+    };
+
+    let mut ranked: Vec<(u8, WeatherCityCandidate)> = Vec::new();
+    for item in arr {
+        let lat = item
+            .get("lat")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| item.get("lat").and_then(Value::as_f64));
+        let lon = item
+            .get("lon")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| item.get("lon").and_then(Value::as_f64));
+        let (Some(lat), Some(lon)) = (lat, lon) else {
+            continue;
+        };
+
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.get("display_name")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.split(',').next())
+                    .map(str::trim)
+            })
+            .unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(addr) = item.get("address").and_then(Value::as_object) {
+            for key in [
+                "county",
+                "city_district",
+                "city",
+                "municipality",
+                "state",
+                "province",
+                "region",
+                "country",
+            ] {
+                if let Some(val) = addr.get(key).and_then(Value::as_str).map(str::trim) {
+                    if !val.is_empty()
+                        && val != name
+                        && !val.chars().all(|c| c.is_ascii_digit())
+                        && !parts.contains(&val)
+                    {
+                        parts.push(val);
+                    }
+                }
+            }
+        }
+        let subtitle = if parts.is_empty() {
+            format!("{:.2}, {:.2}", lat, lon)
+        } else {
+            parts.join(" · ")
+        };
+
+        // Deduplicate identical (name, subtitle) entries returned for node + relation
+        if ranked
+            .iter()
+            .any(|(_, c)| c.name == name && c.subtitle == subtitle)
+        {
+            continue;
+        }
+
+        let addr_type = item.get("addresstype").and_then(Value::as_str).unwrap_or("");
+        let rank = match addr_type {
+            "city" | "municipality" | "state" | "province" => 0,
+            "county" | "city_district" | "district" => 1,
+            "town" | "suburb" | "borough" => 2,
+            "village" | "hamlet" => 3,
+            _ => 4,
+        };
+        ranked.push((
+            rank,
+            WeatherCityCandidate {
+                name: name.to_string(),
+                subtitle,
+                lat,
+                lon,
+                location_id: String::new(),
+            },
+        ));
+    }
+
+    ranked.sort_by_key(|(rank, _)| *rank);
+    Ok(ranked.into_iter().take(5).map(|(_, c)| c).collect())
 }
 
 fn search_open_meteo_cities(
@@ -1036,5 +1170,19 @@ mod tests {
         assert_eq!(wmo_code_to_zh_and_icon(0, false), ("晴", WeatherIcon::ClearNight));
         assert_eq!(wmo_code_to_zh_and_icon(63, true), ("中雨", WeatherIcon::Rain));
         assert_eq!(wmo_code_to_zh_and_icon(95, true), ("雷阵雨", WeatherIcon::Storm));
+    }
+
+    #[test]
+    fn parses_nominatim_china_city_county_town_with_dedup_and_ranking() {
+        let sample = r#"[
+            {"name":"海口镇","lat":"30.48","lon":"116.95","addresstype":"town","address":{"town":"海口镇","city":"安庆市","state":"安徽省","country":"中国"}},
+            {"name":"海口市","lat":"20.0462","lon":"110.1957","addresstype":"city","address":{"city":"海口市","state":"海南省","country":"中国"}},
+            {"name":"海口市","lat":"20.0462","lon":"110.1957","addresstype":"city","address":{"city":"海口市","state":"海南省","country":"中国"}}
+        ]"#;
+        let list = parse_nominatim_candidates(sample.as_bytes()).expect("parse nominatim");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "海口市");
+        assert_eq!(list[0].subtitle, "海南省 · 中国");
+        assert_eq!(list[1].name, "海口镇");
     }
 }
