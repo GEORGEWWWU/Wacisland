@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::logger;
+use crate::widgets::{NetworkWidgetStyle, ResourceWidgetStyle, WidgetKind};
 
 pub const MAX_SPRING_BOUNCE: u32 = 40;
 pub const ACRYLIC_BLUR_MIN: f32 = 4.0;
@@ -194,6 +195,17 @@ pub struct AppConfig {
     pub lyrics_source_mode: LyricSourceMode,
     pub lyrics_manual_source: LyricSource,
     pub lyric_transition: LyricTransition,
+    // Functional widgets on the island (abstract, extensible, FIFO + manual ordering)
+    pub widget_order: Vec<WidgetKind>,
+    pub resource_widget_enabled: bool,
+    pub resource_show_cpu: bool,
+    pub resource_show_ram: bool,
+    pub resource_style: ResourceWidgetStyle,
+    pub network_widget_enabled: bool,
+    pub network_show_download: bool,
+    pub network_show_upload: bool,
+    pub network_show_status: bool,
+    pub network_style: NetworkWidgetStyle,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -253,6 +265,16 @@ impl Default for AppConfig {
             lyrics_source_mode: LyricSourceMode::Auto,
             lyrics_manual_source: LyricSource::QqMusic,
             lyric_transition: LyricTransition::SlideBlur,
+            widget_order: Vec::new(),
+            resource_widget_enabled: false,
+            resource_show_cpu: true,
+            resource_show_ram: true,
+            resource_style: ResourceWidgetStyle::Rings,
+            network_widget_enabled: false,
+            network_show_download: true,
+            network_show_upload: true,
+            network_show_status: true,
+            network_style: NetworkWidgetStyle::Stacked,
             extra: BTreeMap::new(),
         }
     }
@@ -401,6 +423,78 @@ impl AppConfig {
             0.0
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
+        self.sync_widget_order();
+    }
+
+    pub fn is_widget_enabled(&self, kind: WidgetKind) -> bool {
+        match kind {
+            WidgetKind::Resource => self.resource_widget_enabled,
+            WidgetKind::Network => self.network_widget_enabled,
+        }
+    }
+
+    /// Toggles a functional widget and maintains FIFO registration order:
+    /// enabling appends to the right end of active widgets; disabling removes it.
+    pub fn set_widget_enabled(&mut self, kind: WidgetKind, enabled: bool) {
+        match kind {
+            WidgetKind::Resource => self.resource_widget_enabled = enabled,
+            WidgetKind::Network => self.network_widget_enabled = enabled,
+        }
+        if enabled {
+            if !self.widget_order.contains(&kind) {
+                self.widget_order.push(kind);
+            }
+        } else {
+            self.widget_order.retain(|&w| w != kind);
+        }
+        self.sync_widget_order();
+    }
+
+    /// Reconciles `widget_order` so it contains every enabled widget exactly once
+    /// while preserving user-chosen order.
+    pub fn sync_widget_order(&mut self) {
+        let mut deduped = Vec::with_capacity(self.widget_order.len());
+        for &w in &self.widget_order {
+            if self.is_widget_enabled(w) && !deduped.contains(&w) {
+                deduped.push(w);
+            }
+        }
+        for w in WidgetKind::ALL {
+            if self.is_widget_enabled(w) && !deduped.contains(&w) {
+                deduped.push(w);
+            }
+        }
+        self.widget_order = deduped;
+    }
+
+    /// Returns `(1-based position, total enabled)` for a widget if it is currently enabled.
+    pub fn widget_order_position(&self, kind: WidgetKind) -> Option<(usize, usize)> {
+        let total = self.widget_order.len();
+        self.widget_order
+            .iter()
+            .position(|&w| w == kind)
+            .map(|idx| (idx + 1, total))
+    }
+
+    /// Moves an enabled widget left (`delta < 0`) or right (`delta > 0`) in `widget_order`.
+    pub fn move_widget_order(&mut self, kind: WidgetKind, delta: i32) -> bool {
+        self.sync_widget_order();
+        let Some(idx) = self.widget_order.iter().position(|&w| w == kind) else {
+            return false;
+        };
+        let target = if delta < 0 {
+            idx.checked_sub(1)
+        } else if delta > 0 && idx + 1 < self.widget_order.len() {
+            Some(idx + 1)
+        } else {
+            None
+        };
+        if let Some(next_idx) = target {
+            self.widget_order.swap(idx, next_idx);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -523,5 +617,39 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize mouse_passthrough");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize mouse_passthrough");
         assert!(parsed.mouse_passthrough);
+    }
+
+    #[test]
+    fn widget_order_follows_fifo_enable_and_supports_manual_swap() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.widget_order.is_empty());
+
+        // Enable Network first, then Resource -> Network appears first
+        cfg.set_widget_enabled(WidgetKind::Network, true);
+        cfg.set_widget_enabled(WidgetKind::Resource, true);
+        assert_eq!(cfg.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
+        assert_eq!(cfg.widget_order_position(WidgetKind::Network), Some((1, 2)));
+        assert_eq!(cfg.widget_order_position(WidgetKind::Resource), Some((2, 2)));
+
+        // Move Resource left (<) -> swaps ahead of Network
+        assert!(cfg.move_widget_order(WidgetKind::Resource, -1));
+        assert_eq!(cfg.widget_order, vec![WidgetKind::Resource, WidgetKind::Network]);
+        assert!(!cfg.move_widget_order(WidgetKind::Resource, -1));
+
+        // Round-trip JSON preserves styles and order
+        cfg.resource_style = ResourceWidgetStyle::Bars;
+        cfg.network_style = NetworkWidgetStyle::Meter;
+        let json = serde_json::to_string(&cfg).expect("serialize widgets");
+        let mut parsed: AppConfig = serde_json::from_str(&json).expect("deserialize widgets");
+        parsed.sanitize();
+        assert_eq!(parsed.widget_order, vec![WidgetKind::Resource, WidgetKind::Network]);
+        assert_eq!(parsed.resource_style, ResourceWidgetStyle::Bars);
+        assert_eq!(parsed.network_style, NetworkWidgetStyle::Meter);
+
+        // Disabling removes from order; re-enabling appends at the right end
+        parsed.set_widget_enabled(WidgetKind::Resource, false);
+        assert_eq!(parsed.widget_order, vec![WidgetKind::Network]);
+        parsed.set_widget_enabled(WidgetKind::Resource, true);
+        assert_eq!(parsed.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
     }
 }

@@ -57,6 +57,7 @@ use crate::settings::components::{
     stroke_rr, Theme,
 };
 use crate::smtc::MediaSnapshot;
+use crate::widgets::{NetworkWidgetStyle, ResourceWidgetStyle, WidgetKind};
 
 pub const SETTINGS_W_DIP: f32 = 760.0;
 pub const SETTINGS_H_DIP: f32 = 564.0;
@@ -69,6 +70,8 @@ pub enum SettingsTab {
     Media = 1,
     Layout = 2,
     About = 3,
+    WidgetResource = 5,
+    WidgetNetwork = 6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +394,15 @@ pub enum ResetField {
     ExpandedWidth,
     SpringStiffness,
     SpringBounce,
+    ResourceWidgetEnabled,
+    ResourceShowCpu,
+    ResourceShowRam,
+    ResourceStyle,
+    NetworkWidgetEnabled,
+    NetworkShowDownload,
+    NetworkShowUpload,
+    NetworkShowStatus,
+    NetworkStyle,
 }
 
 impl ResetField {
@@ -466,6 +478,17 @@ impl ResetField {
             Self::ExpandedWidth => (cfg.expanded_width - def.expanded_width).abs() > 0.1,
             Self::SpringStiffness => (cfg.spring_stiffness - def.spring_stiffness).abs() > 0.1,
             Self::SpringBounce => cfg.spring_bounce != def.spring_bounce,
+            Self::ResourceWidgetEnabled => {
+                cfg.resource_widget_enabled != def.resource_widget_enabled
+            }
+            Self::ResourceShowCpu => cfg.resource_show_cpu != def.resource_show_cpu,
+            Self::ResourceShowRam => cfg.resource_show_ram != def.resource_show_ram,
+            Self::ResourceStyle => cfg.resource_style != def.resource_style,
+            Self::NetworkWidgetEnabled => cfg.network_widget_enabled != def.network_widget_enabled,
+            Self::NetworkShowDownload => cfg.network_show_download != def.network_show_download,
+            Self::NetworkShowUpload => cfg.network_show_upload != def.network_show_upload,
+            Self::NetworkShowStatus => cfg.network_show_status != def.network_show_status,
+            Self::NetworkStyle => cfg.network_style != def.network_style,
         }
     }
 
@@ -542,6 +565,19 @@ impl ResetField {
             Self::ExpandedWidth => cfg.expanded_width = def.expanded_width,
             Self::SpringStiffness => cfg.spring_stiffness = def.spring_stiffness,
             Self::SpringBounce => cfg.spring_bounce = def.spring_bounce,
+            Self::ResourceWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::Resource, def.resource_widget_enabled);
+            }
+            Self::ResourceShowCpu => cfg.resource_show_cpu = def.resource_show_cpu,
+            Self::ResourceShowRam => cfg.resource_show_ram = def.resource_show_ram,
+            Self::ResourceStyle => cfg.resource_style = def.resource_style,
+            Self::NetworkWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::Network, def.network_widget_enabled);
+            }
+            Self::NetworkShowDownload => cfg.network_show_download = def.network_show_download,
+            Self::NetworkShowUpload => cfg.network_show_upload = def.network_show_upload,
+            Self::NetworkShowStatus => cfg.network_show_status = def.network_show_status,
+            Self::NetworkStyle => cfg.network_style = def.network_style,
         }
         true
     }
@@ -581,6 +617,17 @@ pub enum ControlId {
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleMousePassthrough,
+    ToggleResourceWidget,
+    ToggleResourceCpu,
+    ToggleResourceRam,
+    SelectResourceStyle(ResourceWidgetStyle),
+    ToggleNetworkWidget,
+    ToggleNetworkDownload,
+    ToggleNetworkUpload,
+    ToggleNetworkStatus,
+    SelectNetworkStyle(NetworkWidgetStyle),
+    BtnWidgetOrderPrev(WidgetKind),
+    BtnWidgetOrderNext(WidgetKind),
     BtnLyricOffsetMinus,
     BtnLyricOffsetPlus,
     Dropdown(DropdownKind),
@@ -984,6 +1031,17 @@ impl SettingsWindow {
                     | ControlId::ToggleLyricsEnabled
                     | ControlId::ToggleWordByWordLyrics
                     | ControlId::ToggleMousePassthrough
+                    | ControlId::ToggleResourceWidget
+                    | ControlId::ToggleResourceCpu
+                    | ControlId::ToggleResourceRam
+                    | ControlId::SelectResourceStyle(_)
+                    | ControlId::ToggleNetworkWidget
+                    | ControlId::ToggleNetworkDownload
+                    | ControlId::ToggleNetworkUpload
+                    | ControlId::ToggleNetworkStatus
+                    | ControlId::SelectNetworkStyle(_)
+                    | ControlId::BtnWidgetOrderPrev(_)
+                    | ControlId::BtnWidgetOrderNext(_)
                     | ControlId::BtnLyricOffsetMinus
                     | ControlId::BtnLyricOffsetPlus
                     | ControlId::Dropdown(_)
@@ -1348,6 +1406,75 @@ impl SettingsWindow {
                 );
                 SettingsAction::ConfigChanged
             }
+            ControlId::ToggleResourceWidget => {
+                let next = !cfg.resource_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::Resource, next);
+                cfg.save();
+                logger::info("SETTINGS", &format!("Resource widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleResourceCpu => {
+                cfg.resource_show_cpu = !cfg.resource_show_cpu;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleResourceRam => {
+                cfg.resource_show_ram = !cfg.resource_show_ram;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::SelectResourceStyle(style) => {
+                if cfg.resource_style != style {
+                    cfg.resource_style = style;
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
+            ControlId::ToggleNetworkWidget => {
+                let next = !cfg.network_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::Network, next);
+                cfg.save();
+                logger::info("SETTINGS", &format!("Network widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleNetworkDownload => {
+                cfg.network_show_download = !cfg.network_show_download;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleNetworkUpload => {
+                cfg.network_show_upload = !cfg.network_show_upload;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleNetworkStatus => {
+                cfg.network_show_status = !cfg.network_show_status;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::SelectNetworkStyle(style) => {
+                if cfg.network_style != style {
+                    cfg.network_style = style;
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
+            ControlId::BtnWidgetOrderPrev(kind) => {
+                if cfg.move_widget_order(kind, -1) {
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
+            ControlId::BtnWidgetOrderNext(kind) => {
+                if cfg.move_widget_order(kind, 1) {
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
             ControlId::BtnLyricOffsetMinus => {
                 cfg.lyrics_offset_secs -= 0.1;
                 cfg.sanitize();
@@ -1522,20 +1649,12 @@ impl SettingsWindow {
             });
 
             // Compact Brand Header inside rail
-            let brand_box = Rect {
-                x: 14.0,
-                y: 16.0,
-                w: 28.0,
-                h: 28.0,
-            };
-            fill_rr(&self.dc, brand_box, 6.0, theme.active_bg);
-            stroke_rr(&self.dc, brand_box, 6.0, 1.0, theme.card_border);
             self.svg.draw(
                 &self.dc,
                 IconKind::Brand,
-                brand_box.x + 14.0,
-                brand_box.y + 14.0,
-                18.0,
+                28.0,
+                30.0,
+                32.0,
                 theme.accent_hex,
                 1.0,
             );
@@ -1564,7 +1683,21 @@ impl SettingsWindow {
                 theme.text_muted,
             );
 
-            // Nav items (tight 32dp rows, 5dp radius)
+            // Section Header: "Wacisland"
+            draw_text_s(
+                &self.dc,
+                "Wacisland",
+                &self.fmt_row_sub,
+                Rect {
+                    x: 14.0,
+                    y: 54.0,
+                    w: rail_w - 28.0,
+                    h: 14.0,
+                },
+                theme.text_muted,
+            );
+
+            // Nav items (tight 30dp rows, 5dp radius)
             let nav_items = [
                 (SettingsTab::General, IconKind::Settings, "通用设置"),
                 (SettingsTab::Appearance, IconKind::Sparkles, "外观与材质"),
@@ -1572,12 +1705,14 @@ impl SettingsWindow {
                 (SettingsTab::Layout, IconKind::Sliders, "布局与交互"),
                 (SettingsTab::About, IconKind::Cpu, "性能与关于"),
             ];
+            let nav_top = 72.0;
+            let nav_step = 33.0;
             for (i, (tab, icon, label)) in nav_items.iter().enumerate() {
                 let nr = Rect {
                     x: 8.0,
-                    y: 62.0 + (i as f32) * 36.0,
+                    y: nav_top + (i as f32) * nav_step,
                     w: rail_w - 16.0,
-                    h: 32.0,
+                    h: 30.0,
                 };
                 self.zones.push(HitZone {
                     id: ControlId::Nav(*tab),
@@ -1591,9 +1726,9 @@ impl SettingsWindow {
                         &self.dc,
                         Rect {
                             x: nr.x + 1.5,
-                            y: nr.y + 8.0,
+                            y: nr.y + 7.5,
                             w: 2.5,
-                            h: 16.0,
+                            h: 15.0,
                         },
                         1.25,
                         theme.accent,
@@ -1606,7 +1741,7 @@ impl SettingsWindow {
                     *icon,
                     nr.x + 18.0,
                     nr.y + nr.h * 0.5,
-                    14.5,
+                    14.0,
                     if active {
                         theme.icon_primary
                     } else {
@@ -1630,6 +1765,141 @@ impl SettingsWindow {
                         theme.text_secondary
                     },
                 );
+            }
+
+            // Ultra-subtle hairline divider separating Wacisland core settings from Feature Zone
+            let divider_y = nav_top + (nav_items.len() as f32) * nav_step + 7.0;
+            let subtle_divider = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                a: theme.divider.a * 0.65,
+                ..theme.divider
+            };
+            fill_rr(
+                &self.dc,
+                Rect {
+                    x: 14.0,
+                    y: divider_y,
+                    w: rail_w - 28.0,
+                    h: 0.75,
+                },
+                0.0,
+                subtle_divider,
+            );
+
+            // Section Header: "功能区"
+            let feat_header_y = divider_y + 9.0;
+            draw_text_s(
+                &self.dc,
+                "功能区",
+                &self.fmt_row_sub,
+                Rect {
+                    x: 14.0,
+                    y: feat_header_y,
+                    w: rail_w - 28.0,
+                    h: 14.0,
+                },
+                theme.text_muted,
+            );
+
+            // Two-column grid layout for Feature Zone widget buttons
+            let feat_items = [
+                (
+                    SettingsTab::WidgetResource,
+                    IconKind::Gauge,
+                    WidgetKind::Resource.label_zh(),
+                    cfg.resource_widget_enabled,
+                ),
+                (
+                    SettingsTab::WidgetNetwork,
+                    IconKind::Network,
+                    WidgetKind::Network.label_zh(),
+                    cfg.network_widget_enabled,
+                ),
+            ];
+            let grid_top = feat_header_y + 20.0;
+            let col_gap = 6.0;
+            let row_gap = 6.0;
+            let col_w = (rail_w - 16.0 - col_gap) * 0.5;
+            let cell_h = 32.0;
+            for (idx, (tab, icon, label, is_enabled)) in feat_items.iter().enumerate() {
+                let col = (idx % 2) as f32;
+                let row = (idx / 2) as f32;
+                let nr = Rect {
+                    x: 8.0 + col * (col_w + col_gap),
+                    y: grid_top + row * (cell_h + row_gap),
+                    w: col_w,
+                    h: cell_h,
+                };
+                self.zones.push(HitZone {
+                    id: ControlId::Nav(*tab),
+                    rect: nr,
+                });
+                let active = self.active_tab == *tab;
+                let hovered = self.hovered == Some(ControlId::Nav(*tab));
+                if active {
+                    fill_rr(&self.dc, nr, 5.0, theme.active_bg);
+                    stroke_rr(&self.dc, nr, 5.0, 1.0, theme.card_border);
+                    fill_rr(
+                        &self.dc,
+                        Rect {
+                            x: nr.x + 1.5,
+                            y: nr.y + 8.0,
+                            w: 2.2,
+                            h: 16.0,
+                        },
+                        1.1,
+                        theme.accent,
+                    );
+                } else if hovered {
+                    fill_rr(&self.dc, nr, 5.0, theme.hover_bg);
+                }
+                self.svg.draw(
+                    &self.dc,
+                    *icon,
+                    nr.x + 17.5,
+                    nr.y + nr.h * 0.5,
+                    13.5,
+                    if active {
+                        theme.icon_primary
+                    } else {
+                        theme.icon_muted
+                    },
+                    if active { 1.0 } else { 0.85 },
+                );
+                draw_text_s(
+                    &self.dc,
+                    label,
+                    &self.fmt_nav,
+                    Rect {
+                        x: nr.x + 30.0,
+                        y: nr.y,
+                        w: nr.w - 34.0,
+                        h: nr.h,
+                    },
+                    if active {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    },
+                );
+                if *is_enabled {
+                    // Subtle live status indicator dot on top-right when widget is active on island
+                    let dot_col = if theme.dark {
+                        rgba(0.20, 0.83, 0.60, 0.92)
+                    } else {
+                        rgba(0.02, 0.59, 0.41, 0.92)
+                    };
+                    fill_rr(
+                        &self.dc,
+                        Rect {
+                            x: nr.x + nr.w - 8.5,
+                            y: nr.y + 5.0,
+                            w: 4.5,
+                            h: 4.5,
+                        },
+                        2.25,
+                        dot_col,
+                    );
+                }
             }
 
             // Compact Bottom Telemetry Card on Rail
@@ -1763,6 +2033,16 @@ impl SettingsWindow {
                         current_fps,
                         &theme,
                     );
+                }
+                SettingsTab::WidgetResource => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
+                    self.render_resource_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetNetwork => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
+                    self.render_network_widget_tab(content_x, content_w, cfg, &theme);
                 }
             }
 
@@ -3301,9 +3581,9 @@ impl SettingsWindow {
             IconKind::Brand,
             c_app.x + 26.0,
             c_app.y + 30.0,
-            24.0,
+            28.0,
             theme.icon_primary,
-            0.96,
+            1.0,
         );
         draw_text_s(
             &self.dc,
@@ -3449,6 +3729,539 @@ impl SettingsWindow {
                 self.hovered == Some(ControlId::BtnResetDefaults),
                 theme,
                 &self.fmt_btn,
+            );
+        }
+    }
+
+    fn render_resource_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "资源监控",
+            &self.fmt_page_title,
+            Rect {
+                x: cx,
+                y: 16.0,
+                w: cw,
+                h: 24.0,
+            },
+            theme.text_primary,
+        );
+
+        let row_h = 46.0;
+        let card1 = Rect {
+            x: cx,
+            y: 52.0,
+            w: cw,
+            h: row_h * 3.0,
+        };
+        draw_card(&self.dc, card1, theme);
+        let rows = [
+            (
+                IconKind::Gauge,
+                "开启资源监控",
+                "在灵动岛右侧独立显示 CPU 与内存实时占用，不改变灵动岛高度",
+                ControlId::ToggleResourceWidget,
+                ResetField::ResourceWidgetEnabled,
+                cfg.resource_widget_enabled,
+            ),
+            (
+                IconKind::Cpu,
+                "显示 CPU 占用",
+                "实时采样处理器总占用率并按负载语义配色",
+                ControlId::ToggleResourceCpu,
+                ResetField::ResourceShowCpu,
+                cfg.resource_show_cpu,
+            ),
+            (
+                IconKind::Layers,
+                "显示内存占用",
+                "实时采样物理内存占用百分比",
+                ControlId::ToggleResourceRam,
+                ResetField::ResourceShowRam,
+                cfg.resource_show_ram,
+            ),
+        ];
+        for (i, (icon, title, desc, control, reset, enabled)) in rows.into_iter().enumerate() {
+            let row = Rect {
+                y: card1.y + row_h * i as f32,
+                h: row_h,
+                ..card1
+            };
+            if i > 0 {
+                self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
+            }
+            draw_setting_row_header(
+                &self.dc,
+                &mut self.svg,
+                row,
+                icon,
+                title,
+                desc,
+                theme,
+                &self.fmt_row_title,
+                &self.fmt_row_sub,
+                88.0,
+            );
+            let toggle = Rect {
+                x: row.x + row.w - 78.0,
+                y: row.y + (row_h - 20.0) * 0.5,
+                w: 38.0,
+                h: 20.0,
+            };
+            self.zones.push(HitZone {
+                id: control,
+                rect: toggle,
+            });
+            draw_toggle(
+                &self.dc,
+                toggle,
+                enabled,
+                self.hovered == Some(control),
+                theme,
+            );
+            self.push_reset_btn(row, reset, cfg, theme);
+        }
+
+        // Style selector card (2x2 grid)
+        let style_card = Rect {
+            x: cx,
+            y: card1.y + card1.h + 12.0,
+            w: cw,
+            h: 146.0,
+        };
+        draw_card(&self.dc, style_card, theme);
+        let style_hdr = Rect {
+            x: style_card.x,
+            y: style_card.y,
+            w: style_card.w,
+            h: 40.0,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            style_hdr,
+            IconKind::Sparkles,
+            "灵动岛显示样式",
+            "选择资源监控在灵动岛上的形态与布局",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            48.0,
+        );
+        self.push_reset_btn(style_hdr, ResetField::ResourceStyle, cfg, theme);
+
+        let pad_x = 12.0;
+        let gap = 8.0;
+        let tile_w = (style_card.w - pad_x * 2.0 - gap) * 0.5;
+        let tile_h = 42.0;
+        let grid_y = style_card.y + 46.0;
+        for (idx, style) in ResourceWidgetStyle::ALL.iter().enumerate() {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let tr = Rect {
+                x: style_card.x + pad_x + col * (tile_w + gap),
+                y: grid_y + row * (tile_h + gap),
+                w: tile_w,
+                h: tile_h,
+            };
+            let id = ControlId::SelectResourceStyle(*style);
+            self.zones.push(HitZone { id, rect: tr });
+            let selected = cfg.resource_style == *style;
+            let hovered = self.hovered == Some(id);
+            fill_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected {
+                    theme.active_bg
+                } else if hovered {
+                    theme.hover_bg
+                } else {
+                    theme.pill_bg
+                },
+            );
+            stroke_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected { 1.4 } else { 1.0 },
+                if selected {
+                    theme.accent
+                } else {
+                    theme.card_border
+                },
+            );
+            draw_text_s(
+                &self.dc,
+                style.label_zh(),
+                &self.fmt_row_title,
+                Rect {
+                    x: tr.x + 12.0,
+                    y: tr.y + 5.0,
+                    w: tr.w - 32.0,
+                    h: 16.0,
+                },
+                theme.text_primary,
+            );
+            draw_text_s(
+                &self.dc,
+                style.subtitle_zh(),
+                &self.fmt_row_sub,
+                Rect {
+                    x: tr.x + 12.0,
+                    y: tr.y + 22.0,
+                    w: tr.w - 24.0,
+                    h: 14.0,
+                },
+                theme.text_secondary,
+            );
+            if selected {
+                self.svg.draw(
+                    &self.dc,
+                    IconKind::Check,
+                    tr.x + tr.w - 16.0,
+                    tr.y + 14.0,
+                    12.5,
+                    theme.icon_primary,
+                    0.95,
+                );
+            }
+        }
+
+        // Order control card (< >)
+        self.render_widget_order_card(
+            cx,
+            style_card.y + style_card.h + 12.0,
+            cw,
+            WidgetKind::Resource,
+            cfg,
+            theme,
+        );
+    }
+
+    fn render_network_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "网络监控",
+            &self.fmt_page_title,
+            Rect {
+                x: cx,
+                y: 16.0,
+                w: cw,
+                h: 24.0,
+            },
+            theme.text_primary,
+        );
+
+        let row_h = 46.0;
+        let card1 = Rect {
+            x: cx,
+            y: 52.0,
+            w: cw,
+            h: row_h * 4.0,
+        };
+        draw_card(&self.dc, card1, theme);
+        let rows = [
+            (
+                IconKind::Network,
+                "开启网络监控",
+                "在灵动岛右侧独立显示实时网速与连接状态，不改变灵动岛高度",
+                ControlId::ToggleNetworkWidget,
+                ResetField::NetworkWidgetEnabled,
+                cfg.network_widget_enabled,
+            ),
+            (
+                IconKind::ChevronDown,
+                "显示下载速度",
+                "实时显示当前活跃网卡的下行吞吐速率",
+                ControlId::ToggleNetworkDownload,
+                ResetField::NetworkShowDownload,
+                cfg.network_show_download,
+            ),
+            (
+                IconKind::Sliders,
+                "显示上传速度",
+                "实时显示当前活跃网卡的上行吞吐速率",
+                ControlId::ToggleNetworkUpload,
+                ResetField::NetworkShowUpload,
+                cfg.network_show_upload,
+            ),
+            (
+                IconKind::Eye,
+                "显示网络状态",
+                "显示 Wi-Fi、有线在线或离线矢量状态图标",
+                ControlId::ToggleNetworkStatus,
+                ResetField::NetworkShowStatus,
+                cfg.network_show_status,
+            ),
+        ];
+        for (i, (icon, title, desc, control, reset, enabled)) in rows.into_iter().enumerate() {
+            let row = Rect {
+                y: card1.y + row_h * i as f32,
+                h: row_h,
+                ..card1
+            };
+            if i > 0 {
+                self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
+            }
+            draw_setting_row_header(
+                &self.dc,
+                &mut self.svg,
+                row,
+                icon,
+                title,
+                desc,
+                theme,
+                &self.fmt_row_title,
+                &self.fmt_row_sub,
+                88.0,
+            );
+            let toggle = Rect {
+                x: row.x + row.w - 78.0,
+                y: row.y + (row_h - 20.0) * 0.5,
+                w: 38.0,
+                h: 20.0,
+            };
+            self.zones.push(HitZone {
+                id: control,
+                rect: toggle,
+            });
+            draw_toggle(
+                &self.dc,
+                toggle,
+                enabled,
+                self.hovered == Some(control),
+                theme,
+            );
+            self.push_reset_btn(row, reset, cfg, theme);
+        }
+
+        // Style selector card (2x2 grid)
+        let style_card = Rect {
+            x: cx,
+            y: card1.y + card1.h + 12.0,
+            w: cw,
+            h: 146.0,
+        };
+        draw_card(&self.dc, style_card, theme);
+        let style_hdr = Rect {
+            x: style_card.x,
+            y: style_card.y,
+            w: style_card.w,
+            h: 40.0,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            style_hdr,
+            IconKind::Sparkles,
+            "灵动岛显示样式",
+            "选择网络监控在灵动岛上的形态与布局",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            48.0,
+        );
+        self.push_reset_btn(style_hdr, ResetField::NetworkStyle, cfg, theme);
+
+        let pad_x = 12.0;
+        let gap = 8.0;
+        let tile_w = (style_card.w - pad_x * 2.0 - gap) * 0.5;
+        let tile_h = 42.0;
+        let grid_y = style_card.y + 46.0;
+        for (idx, style) in NetworkWidgetStyle::ALL.iter().enumerate() {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let tr = Rect {
+                x: style_card.x + pad_x + col * (tile_w + gap),
+                y: grid_y + row * (tile_h + gap),
+                w: tile_w,
+                h: tile_h,
+            };
+            let id = ControlId::SelectNetworkStyle(*style);
+            self.zones.push(HitZone { id, rect: tr });
+            let selected = cfg.network_style == *style;
+            let hovered = self.hovered == Some(id);
+            fill_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected {
+                    theme.active_bg
+                } else if hovered {
+                    theme.hover_bg
+                } else {
+                    theme.pill_bg
+                },
+            );
+            stroke_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected { 1.4 } else { 1.0 },
+                if selected {
+                    theme.accent
+                } else {
+                    theme.card_border
+                },
+            );
+            draw_text_s(
+                &self.dc,
+                style.label_zh(),
+                &self.fmt_row_title,
+                Rect {
+                    x: tr.x + 12.0,
+                    y: tr.y + 5.0,
+                    w: tr.w - 32.0,
+                    h: 16.0,
+                },
+                theme.text_primary,
+            );
+            draw_text_s(
+                &self.dc,
+                style.subtitle_zh(),
+                &self.fmt_row_sub,
+                Rect {
+                    x: tr.x + 12.0,
+                    y: tr.y + 22.0,
+                    w: tr.w - 24.0,
+                    h: 14.0,
+                },
+                theme.text_secondary,
+            );
+            if selected {
+                self.svg.draw(
+                    &self.dc,
+                    IconKind::Check,
+                    tr.x + tr.w - 16.0,
+                    tr.y + 14.0,
+                    12.5,
+                    theme.icon_primary,
+                    0.95,
+                );
+            }
+        }
+
+        // Order control card (< >)
+        self.render_widget_order_card(
+            cx,
+            style_card.y + style_card.h + 12.0,
+            cw,
+            WidgetKind::Network,
+            cfg,
+            theme,
+        );
+    }
+
+    fn render_widget_order_card(
+        &mut self,
+        cx: f32,
+        y: f32,
+        cw: f32,
+        kind: WidgetKind,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        let card = Rect {
+            x: cx,
+            y,
+            w: cw,
+            h: 48.0,
+        };
+        draw_card(&self.dc, card, theme);
+        let pos = cfg.widget_order_position(kind);
+        let subtitle = match pos {
+            Some((rank, total)) if total > 1 => {
+                format!("当前第 {} 位（共 {} 项），可与其余已开启功能调换位置", rank, total)
+            }
+            Some((rank, _)) => format!("当前第 {} 位（仅此 1 项已开启，开启更多功能后可排序）", rank),
+            None => "开启该功能后按开启顺序自动登记，支持手动调整左右顺位".to_string(),
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            card,
+            IconKind::Sliders,
+            "灵动岛显示排序",
+            &subtitle,
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            106.0,
+        );
+
+        let can_prev = pos.is_some_and(|(rank, _)| rank > 1);
+        let can_next = pos.is_some_and(|(rank, total)| rank < total);
+
+        let btn_w = 28.0;
+        let btn_h = 24.0;
+        let btn_y = card.y + (card.h - btn_h) * 0.5;
+        let next_rect = Rect {
+            x: card.x + card.w - 14.0 - btn_w,
+            y: btn_y,
+            w: btn_w,
+            h: btn_h,
+        };
+        let prev_rect = Rect {
+            x: next_rect.x - 6.0 - btn_w,
+            y: btn_y,
+            w: btn_w,
+            h: btn_h,
+        };
+
+        for (rect, id, icon, enabled) in [
+            (
+                prev_rect,
+                ControlId::BtnWidgetOrderPrev(kind),
+                IconKind::ChevronLeft,
+                can_prev,
+            ),
+            (
+                next_rect,
+                ControlId::BtnWidgetOrderNext(kind),
+                IconKind::ChevronRight,
+                can_next,
+            ),
+        ] {
+            if enabled {
+                self.zones.push(HitZone { id, rect });
+            }
+            let hovered = enabled && self.hovered == Some(id);
+            fill_rr(
+                &self.dc,
+                rect,
+                5.0,
+                if hovered {
+                    theme.hover_bg
+                } else {
+                    theme.pill_bg
+                },
+            );
+            stroke_rr(&self.dc, rect, 5.0, 1.0, theme.card_border);
+            self.svg.draw(
+                &self.dc,
+                icon,
+                rect.x + rect.w * 0.5,
+                rect.y + rect.h * 0.5,
+                13.0,
+                if enabled {
+                    theme.icon_primary
+                } else {
+                    theme.icon_muted
+                },
+                if enabled { 0.95 } else { 0.35 },
             );
         }
     }

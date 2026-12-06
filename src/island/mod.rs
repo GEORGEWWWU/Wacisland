@@ -375,6 +375,7 @@ pub struct IslandWindow {
     lyric_karaoke_scan: Option<(usize, usize, f32)>,
     canvas_shrink_eligible_at: Option<Instant>,
     xiaoyu: XiaoyuController,
+    widget_monitor: crate::widgets::WidgetMonitor,
 }
 
 impl IslandWindow {
@@ -605,6 +606,7 @@ impl IslandWindow {
                 lyric_karaoke_scan: None,
                 canvas_shrink_eligible_at: None,
                 xiaoyu,
+                widget_monitor: crate::widgets::WidgetMonitor::new(),
             })
         }
     }
@@ -1174,6 +1176,9 @@ impl IslandWindow {
             {
                 self.dirty = true;
             }
+        }
+        if !cfg.island_position.is_side() && self.widget_monitor.poll(cfg) {
+            self.dirty = true;
         }
 
         let mut pt = POINT::default();
@@ -1756,7 +1761,7 @@ impl IslandWindow {
             self.dirty = true;
         }
 
-        let (compact_width, compact_height, compact_radius) = if side_mode {
+        let (base_compact_width, compact_height, compact_radius) = if side_mode {
             (
                 MINI_SIZE,
                 side::compact_height(media.has_session && cfg.show_visualizer),
@@ -1803,6 +1808,26 @@ impl IslandWindow {
             (w, XIAOYU_COMPACT_H, XIAOYU_COMPACT_H * 0.5)
         } else {
             idle_pill_dimensions(cfg)
+        };
+        let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
+        if widgets_visible && self.widget_monitor.poll(cfg) {
+            self.dirty = true;
+        }
+        let (compact_width, widget_base_w) = if widgets_visible {
+            if !media.has_session
+                && !self.xiaoyu.is_visible()
+                && cfg.idle_content == IdleContent::Blank
+            {
+                (crate::widgets::measure_widgets_standalone_width(cfg), 0.0)
+            } else {
+                let ext = crate::widgets::measure_widgets_extension_width(cfg);
+                (
+                    (base_compact_width + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0),
+                    base_compact_width,
+                )
+            }
+        } else {
+            (base_compact_width, base_compact_width)
         };
         let side_media_expanded =
             side_mode && self.expanded && media.has_session && self.active_toast.is_none();
@@ -2112,9 +2137,15 @@ impl IslandWindow {
             && self.active_power_banner.is_none()
             && self.xiaoyu.is_visible()
         {
+            let xy_pill_w = if widgets_visible && widget_base_w > 0.0 {
+                let compact_w = widget_base_w.min(pill.w);
+                compact_w + (pill.w - compact_w) * morph_t
+            } else {
+                pill.w
+            };
             Some(
                 self.xiaoyu
-                    .frame_for_unified_morph(pill.x, pill.y, pill.w, pill.h, morph_t, side.map(|s| (MINI_SIZE, s == Side::Right))),
+                    .frame_for_unified_morph(pill.x, pill.y, xy_pill_w, pill.h, morph_t, side.map(|s| (MINI_SIZE, s == Side::Right))),
             )
         } else {
             None
@@ -2136,7 +2167,8 @@ impl IslandWindow {
             pill,
             corner_r,
             morph_t,
-            compact_width,
+            widget_base_w,
+            self.widget_monitor.snapshot(),
             self.cover_transition,
             self.track_blur_pulse,
             allow_blur,

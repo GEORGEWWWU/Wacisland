@@ -15,6 +15,7 @@ mod smtc;
 mod toast;
 mod tray;
 mod update;
+mod widgets;
 mod xiaoyu;
 
 use std::cell::RefCell;

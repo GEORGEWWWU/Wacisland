@@ -1030,6 +1030,7 @@ pub struct IslandRenderer {
     cached_xiaoyu_exp_width: f32,
     xiaoyu_wave_cache: CachedWaveLayout,
     xiaoyu_renderer: XiaoyuRenderer,
+    widget_renderer: crate::widgets::WidgetRenderer,
     wave_out_cache: CachedWaveLayout,
     wave_in_cache: CachedWaveLayout,
 
@@ -1215,6 +1216,7 @@ impl IslandRenderer {
             cached_xiaoyu_exp_width: 312.0,
             xiaoyu_wave_cache: CachedWaveLayout::default(),
             xiaoyu_renderer: XiaoyuRenderer::new(),
+            widget_renderer: crate::widgets::WidgetRenderer::new(gpu, dc)?,
             wave_out_cache: CachedWaveLayout::default(),
             wave_in_cache: CachedWaveLayout::default(),
             layout: IslandLayout::default(),
@@ -2175,6 +2177,7 @@ impl IslandRenderer {
         corner_r: f32,
         morph_t: f32,
         compact_width: f32,
+        widget_snapshot: crate::widgets::WidgetSnapshot,
         cover_transition: f32,
         track_blur_pulse: f32,
         allow_blur: bool,
@@ -2352,9 +2355,22 @@ impl IslandRenderer {
         } else {
             pill
         };
+        let show_widgets = !side_mode
+            && toast.is_none()
+            && power_banner.is_none()
+            && crate::widgets::has_any_visible_widget(cfg);
+        let media_pill = if show_widgets && compact_width > 0.0 {
+            let cw = compact_width.min(slide_pill.w);
+            Rect {
+                w: lerp(cw, slide_pill.w, morph_t),
+                ..slide_pill
+            }
+        } else {
+            slide_pill
+        };
         let header = (media.has_session && !side_mode).then(|| {
             MediaHeader::new(
-                slide_pill,
+                media_pill,
                 compact_width,
                 cfg.expanded_width,
                 cfg.show_visualizer,
@@ -2469,7 +2485,7 @@ impl IslandRenderer {
                 let lane_right = if cfg.show_visualizer {
                     hdr.visualizer.x - LYRIC_GAP_RIGHT_VIZ
                 } else {
-                    slide_pill.x + slide_pill.w - LYRIC_GAP_RIGHT_PLAIN
+                    media_pill.x + media_pill.w - LYRIC_GAP_RIGHT_PLAIN
                 };
                 lane_right - lane_left
             } else {
@@ -2699,7 +2715,7 @@ impl IslandRenderer {
                     media,
                     spectrum_levels,
                     header,
-                    slide_pill,
+                    media_pill,
                     metadata,
                     cover_transition,
                     lyrics,
@@ -2717,10 +2733,18 @@ impl IslandRenderer {
                     .draw(dc, &renderer.solid_brush, xy, is_dark, 1.0);
                 let compact_text_alpha = xiaoyu_compact_text_alpha;
                 if compact_text_alpha > 0.01 {
+                    let xy_pill = if show_widgets && compact_width > 0.0 {
+                        Rect {
+                            w: compact_width.min(pill.w),
+                            ..pill
+                        }
+                    } else {
+                        pill
+                    };
                     renderer.draw_xiaoyu_compact_greeting(
                         dc,
                         cfg,
-                        pill,
+                        xy_pill,
                         xy,
                         compact_text_alpha,
                         prepared_xiaoyu_blur.as_ref(),
@@ -2729,7 +2753,43 @@ impl IslandRenderer {
             } else {
                 let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
                 if !side_mode && compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
-                    renderer.draw_idle_clock(dc, cfg, pill, compact_alpha);
+                    let clock_pill = if show_widgets && compact_width > 0.0 {
+                        Rect {
+                            w: compact_width.min(pill.w),
+                            ..pill
+                        }
+                    } else {
+                        pill
+                    };
+                    renderer.draw_idle_clock(dc, cfg, clock_pill, compact_alpha);
+                }
+            }
+            if show_widgets {
+                let widget_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.06, 0.38, morph_t));
+                if widget_alpha > 0.01 {
+                    let (strip, divider) = if compact_width > 0.0 {
+                        let start_x = pill.x + compact_width.min(pill.w);
+                        (
+                            Rect {
+                                x: start_x,
+                                y: pill.y,
+                                w: (pill.x + pill.w - start_x).max(0.0),
+                                h: pill.h,
+                            },
+                            true,
+                        )
+                    } else {
+                        (pill, false)
+                    };
+                    renderer.widget_renderer.draw_strip(
+                        dc,
+                        &renderer.solid_brush,
+                        cfg,
+                        widget_snapshot,
+                        strip,
+                        divider,
+                        widget_alpha,
+                    );
                 }
             }
             if panel_opacity > 0.01 {
@@ -2764,6 +2824,7 @@ impl IslandRenderer {
                 && (media.has_session
                     || (!side_mode && cfg.idle_content == IdleContent::Time)
                     || xiaoyu.is_some()
+                    || show_widgets
                     || panel_opacity > 0.01)
             {
                 if self.blur_effect.is_none() {
