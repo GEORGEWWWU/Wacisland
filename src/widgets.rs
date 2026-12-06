@@ -427,9 +427,9 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
 }
 
 /// Gap between adjacent widgets inside the widget strip.
-const WIDGET_ITEM_GAP: f32 = 9.0;
+const WIDGET_ITEM_GAP: f32 = 6.0;
 /// Clean breathing gap between base island content (idle/media) and the widget strip (no divider line).
-pub const WIDGET_STRIP_LEADING_GAP: f32 = 8.0;
+pub const WIDGET_STRIP_LEADING_GAP: f32 = 6.0;
 /// Right margin inside the pill edge after the last widget (extra breathing room for pill curvature).
 pub const WIDGET_STRIP_RIGHT_PAD: f32 = 13.0;
 
@@ -443,16 +443,16 @@ pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind) -> f32 {
                 return 0.0;
             }
             let per_item = match cfg.resource_style {
-                // 18.5dp ring outer + 4.0dp gap + 31.0dp 11.5pt percentage
-                ResourceWidgetStyle::Rings => 53.5,
+                // 18.5dp ring outer + 3.2dp gap + 27.8dp 11.5pt percentage
+                ResourceWidgetStyle::Rings => 49.5,
                 // Two-row label + proportional 9.8pt value
-                ResourceWidgetStyle::Stacked => 34.0,
-                // 22dp bar + 4dp gap + 31dp 11.5pt percentage
-                ResourceWidgetStyle::Bars => 57.0,
+                ResourceWidgetStyle::Stacked => 32.0,
+                // 21dp bar + 3dp gap + 29dp 11.5pt percentage
+                ResourceWidgetStyle::Bars => 53.0,
                 // Colored initial badge + 11.5pt percentage
-                ResourceWidgetStyle::Compact => 44.0,
+                ResourceWidgetStyle::Compact => 40.5,
             };
-            let gap = if count > 1 { 7.0 } else { 0.0 };
+            let gap = if count > 1 { 3.5 } else { 0.0 };
             per_item * (count as f32) + gap
         }
         WidgetKind::Network => {
@@ -462,8 +462,8 @@ pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind) -> f32 {
             if !has_dl && !has_ul && !has_st {
                 return 0.0;
             }
-            let icon_w = if has_st { 14.0 } else { 0.0 };
-            let icon_gap = if has_st && (has_dl || has_ul) { 4.5 } else { 0.0 };
+            let icon_w = if has_st { 13.5 } else { 0.0 };
+            let icon_gap = if has_st && (has_dl || has_ul) { 3.5 } else { 0.0 };
             let single_rate = has_dl ^ has_ul;
             match cfg.network_style {
                 NetworkWidgetStyle::Stacked => {
@@ -471,10 +471,10 @@ pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind) -> f32 {
                         0.0
                     } else if single_rate {
                         // Single-line 11.5dp text (matches lyric size)
-                        54.0
+                        48.0
                     } else {
                         // Two-row 9.6dp text
-                        48.0
+                        43.0
                     };
                     icon_w + icon_gap + rate_w
                 }
@@ -482,8 +482,8 @@ pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind) -> f32 {
                     let rates = (has_dl as usize) + (has_ul as usize);
                     let rate_w = match rates {
                         0 => 0.0,
-                        1 => 54.0,
-                        _ => 115.0,
+                        1 => 48.0,
+                        _ => 102.0,
                     };
                     icon_w + icon_gap + rate_w
                 }
@@ -491,14 +491,14 @@ pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind) -> f32 {
                     let rate_w = if !has_dl && !has_ul {
                         0.0
                     } else if single_rate {
-                        65.0
-                    } else {
                         59.0
+                    } else {
+                        54.0
                     };
                     icon_w + icon_gap + rate_w
                 }
                 NetworkWidgetStyle::Minimal => {
-                    let rate_w = if has_dl || has_ul { 54.0 } else { 0.0 };
+                    let rate_w = if has_dl || has_ul { 48.0 } else { 0.0 };
                     icon_w + icon_gap + rate_w
                 }
             }
@@ -936,7 +936,7 @@ impl WidgetRenderer {
         if active_count == 0 {
             return;
         }
-        let gap = if active_count > 1 { 7.0 } else { 0.0 };
+        let gap = if active_count > 1 { 3.5 } else { 0.0 };
         let item_w = ((slot.w - gap) / (active_count as f32)).max(24.0);
         let text_col = primary_text_color(is_dark, alpha);
         let track_col = track_bg_color(is_dark, alpha);
@@ -973,7 +973,7 @@ impl WidgetRenderer {
                         accent,
                     );
                     // 11.5dp SemiBold percentage matching lyric text size
-                    let text_x = ring_cx + r + stroke_w * 0.5 + 3.8;
+                    let text_x = ring_cx + r + stroke_w * 0.5 + 3.2;
                     self.draw_text(
                         dc,
                         &pct_str,
@@ -1139,8 +1139,8 @@ impl WidgetRenderer {
         let mut x = slot.x;
 
         if has_st {
-            self.draw_network_status_icon(dc, brush, snap.net_status, x + 6.5, cy, is_dark, alpha);
-            x += 14.0 + if has_dl || has_ul { 4.5 } else { 0.0 };
+            self.draw_network_status_icon(dc, brush, snap.net_status, x + 6.2, cy, is_dark, alpha);
+            x += 13.5 + if has_dl || has_ul { 3.5 } else { 0.0 };
         }
         if !has_dl && !has_ul {
             return;
@@ -1703,7 +1703,7 @@ mod tests {
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
         let (f0, _) = anim.update(&cfg, false, false, 0.016, true);
         assert_eq!(f0.slot_x[WidgetKind::Resource.index()], 0.0);
-        assert!(f0.slot_x[WidgetKind::Network.index()] > 100.0);
+        assert!(f0.slot_x[WidgetKind::Network.index()] > 90.0);
 
         // Swap order: Network first, Resource second
         assert!(cfg.move_widget_order(WidgetKind::Network, -1));
