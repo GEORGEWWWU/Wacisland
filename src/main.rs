@@ -139,13 +139,13 @@ impl AppState {
             .release_cold_pages_at
             .is_some_and(|deadline| now >= deadline);
         let periodic_interval = if is_playing {
-            Duration::from_secs(15)
+            Duration::from_secs(30)
         } else {
-            Duration::from_secs(18)
+            Duration::from_secs(35)
         };
         let periodic_due = since_last >= periodic_interval && {
             let (ws_mb, _) = crate::gfx::get_process_memory_mb();
-            ws_mb > 7.5
+            ws_mb > 14.0
         };
 
         if scheduled_due || periodic_due {

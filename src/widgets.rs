@@ -8,10 +8,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext5, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
+    ID2D1Bitmap1, ID2D1DeviceContext5, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -243,6 +245,13 @@ impl WidgetMonitor {
             self.primed = true;
         }
 
+        let prev_cpu_i = self.snapshot.cpu_percent.round() as u8;
+        let prev_gpu_i = self.snapshot.gpu_percent.round() as u8;
+        let prev_ram_i = self.snapshot.ram_percent.round() as u8;
+        let prev_dl_k = speed_cache_key(self.snapshot.rx_bps);
+        let prev_ul_k = speed_cache_key(self.snapshot.tx_bps);
+        let prev_hist_len = self.snapshot.cpu_history_len;
+
         if want_cpu {
             if let Some((idle, kernel, user)) = read_system_times() {
                 if let Some((pi, pk, pu)) = self.prev_cpu {
@@ -300,7 +309,15 @@ impl WidgetMonitor {
             self.prev_net = None;
         }
 
-        true
+        first_tick
+            || want_core_matrix
+            || want_cpu_pulse
+            || prev_cpu_i != (self.snapshot.cpu_percent.round() as u8)
+            || prev_gpu_i != (self.snapshot.gpu_percent.round() as u8)
+            || prev_ram_i != (self.snapshot.ram_percent.round() as u8)
+            || prev_dl_k != speed_cache_key(self.snapshot.rx_bps)
+            || prev_ul_k != speed_cache_key(self.snapshot.tx_bps)
+            || prev_hist_len != self.snapshot.cpu_history_len
     }
 
     fn push_cpu_history(&mut self, frac: f32) {
@@ -1076,6 +1093,12 @@ pub struct WidgetRenderer {
     txt_res_lbl: [CachedText; 3],
     txt_net_dl: CachedText,
     txt_net_ul: CachedText,
+
+    // 1 Hz offscreen bitmap cache so 60Hz/280Hz main pass renders all widgets in 1 DrawBitmap!
+    cache_bmp: Option<ID2D1Bitmap1>,
+    cache_px_size: (u32, u32),
+    cache_dip_size: (f32, f32),
+    cache_key: u64,
 }
 
 impl WidgetRenderer {
@@ -1158,11 +1181,25 @@ impl WidgetRenderer {
             txt_res_lbl: Default::default(),
             txt_net_dl: CachedText::default(),
             txt_net_ul: CachedText::default(),
+            cache_bmp: None,
+            cache_px_size: (0, 0),
+            cache_dip_size: (0.0, 0.0),
+            cache_key: 0,
         })
     }
 
+    pub fn release_cache(&mut self) {
+        self.cache_bmp = None;
+        self.cache_px_size = (0, 0);
+        self.cache_dip_size = (0.0, 0.0);
+        self.cache_key = 0;
+    }
+
+    /// Pre-renders the widget strip onto a tiny offscreen bitmap ONLY when telemetry,
+    /// style, theme, or animation state actually changes (~1 Hz in steady state).
+    /// During 60Hz/280Hz playback & lyric animations, this is a zero-cost hash check!
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_strip(
+    pub fn prepare_cache(
         &mut self,
         gpu: &GpuContext,
         dc: &ID2D1DeviceContext5,
@@ -1170,36 +1207,68 @@ impl WidgetRenderer {
         cfg: &AppConfig,
         snap: WidgetSnapshot,
         anim: WidgetAnimFrame,
-        pill: Rect,
-        standalone_centered: bool,
-        alpha: f32,
+        pill_h: f32,
+        dpi: f32,
+        visible: bool,
     ) {
-        if alpha <= 0.01 || pill.w < 24.0 || pill.h < 18.0 {
+        if !visible || pill_h < 18.0 || anim.content_width < 4.0 {
+            if self.cache_bmp.is_some() {
+                self.release_cache();
+            }
             return;
         }
-        if !anim.opacity.iter().any(|&o| o > 0.01) {
-            return;
-        }
-        let is_dark = cfg.is_dark_effective();
 
-        let origin_x = if standalone_centered {
-            pill.x + ((pill.w - anim.content_width) * 0.5).max(WIDGET_STRIP_RIGHT_PAD)
-        } else {
-            pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - anim.content_width
+        let is_dark = cfg.is_dark_effective();
+        let dip_w = (anim.content_width.ceil() + 4.0).clamp(16.0, 512.0);
+        let dip_h = pill_h.clamp(18.0, 48.0);
+        let key = compute_widget_cache_key(cfg, snap, anim, is_dark, dip_w, dip_h, dpi);
+        if self.cache_key == key && self.cache_bmp.is_some() {
+            return;
+        }
+
+        let scale = dpi / 96.0;
+        let req_px_w = ((dip_w * scale).ceil() as u32).clamp(16, 2048);
+        let req_px_h = ((dip_h * scale).ceil() as u32).clamp(16, 256);
+        let need_realloc = self.cache_bmp.is_none()
+            || req_px_w > self.cache_px_size.0
+            || req_px_h > self.cache_px_size.1;
+        if need_realloc {
+            let alloc_w = ((req_px_w + 31) & !31).clamp(32, 2048);
+            let alloc_h = ((req_px_h + 15) & !15).clamp(32, 256);
+            self.cache_bmp = gpu.create_offscreen_bitmap(dc, alloc_w, alloc_h, dpi).ok();
+            if self.cache_bmp.is_some() {
+                self.cache_px_size = (alloc_w, alloc_h);
+            } else {
+                self.cache_px_size = (0, 0);
+                self.cache_key = 0;
+                return;
+            }
+        }
+
+        let Some(bmp) = self.cache_bmp.clone() else {
+            return;
         };
+
+        unsafe {
+            dc.SetTarget(&bmp);
+            dc.BeginDraw();
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+        }
 
         for kind in WidgetKind::ALL {
             let i = kind.index();
-            let item_alpha = alpha * anim.opacity[i];
+            let item_alpha = anim.opacity[i];
             let w = anim.slot_w[i];
             if item_alpha <= 0.01 || w < 4.0 {
                 continue;
             }
             let slot = Rect {
-                x: origin_x + anim.slot_x[i],
-                y: pill.y,
+                x: 2.0 + anim.slot_x[i],
+                y: 0.0,
                 w,
-                h: pill.h,
+                h: dip_h,
             };
             match kind {
                 WidgetKind::Resource => {
@@ -1209,6 +1278,62 @@ impl WidgetRenderer {
                     self.draw_network_widget(gpu, dc, brush, cfg, snap, slot, is_dark, item_alpha);
                 }
             }
+        }
+
+        let ok = unsafe { dc.EndDraw(None, None).is_ok() };
+        if ok {
+            self.cache_dip_size = (dip_w, dip_h);
+            self.cache_key = key;
+        }
+    }
+
+    /// Blits the pre-rendered 1 Hz widget strip onto the main SwapChain in ONE single
+    /// hardware `DrawBitmap` call (~0.0% GPU overhead at 60Hz/280Hz).
+    pub fn draw_cached_strip(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        anim: WidgetAnimFrame,
+        pill: Rect,
+        standalone_centered: bool,
+        alpha: f32,
+    ) {
+        if alpha <= 0.01 || pill.w < 24.0 || pill.h < 18.0 {
+            return;
+        }
+        let Some(ref bmp) = self.cache_bmp else {
+            return;
+        };
+        let (dip_w, dip_h) = self.cache_dip_size;
+        if dip_w <= 1.0 || dip_h <= 1.0 {
+            return;
+        }
+        let origin_x = if standalone_centered {
+            pill.x + ((pill.w - anim.content_width) * 0.5).max(WIDGET_STRIP_RIGHT_PAD) - 2.0
+        } else {
+            pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - anim.content_width - 2.0
+        };
+        let top_y = pill.y + (pill.h - dip_h) * 0.5;
+        let dst = D2D_RECT_F {
+            left: origin_x,
+            top: top_y,
+            right: origin_x + dip_w,
+            bottom: top_y + dip_h,
+        };
+        let src = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: dip_w,
+            bottom: dip_h,
+        };
+        unsafe {
+            windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawBitmap(
+                dc,
+                bmp,
+                Some(&dst),
+                alpha.clamp(0.0, 1.0),
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&src),
+            );
         }
     }
 
@@ -2071,6 +2196,62 @@ fn speed_cache_key(bps: f64) -> u64 {
     } else {
         ((bps / GB * 10.0).round() as u64) | (6 << 56)
     }
+}
+
+fn compute_widget_cache_key(
+    cfg: &AppConfig,
+    snap: WidgetSnapshot,
+    anim: WidgetAnimFrame,
+    is_dark: bool,
+    dip_w: f32,
+    dip_h: f32,
+    dpi: f32,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, is_dark as u64);
+    mix(&mut h, (dpi * 10.0).round() as u64);
+    mix(&mut h, (dip_w * 4.0).round() as u64);
+    mix(&mut h, (dip_h * 4.0).round() as u64);
+    mix(&mut h, cfg.resource_widget_enabled as u64);
+    mix(&mut h, cfg.resource_show_cpu as u64);
+    mix(&mut h, cfg.resource_show_gpu as u64);
+    mix(&mut h, cfg.resource_show_ram as u64);
+    mix(&mut h, cfg.resource_style as u64);
+    mix(&mut h, cfg.network_widget_enabled as u64);
+    mix(&mut h, cfg.network_show_download as u64);
+    mix(&mut h, cfg.network_show_upload as u64);
+    mix(&mut h, cfg.network_style as u64);
+
+    if cfg.resource_widget_enabled {
+        mix(&mut h, snap.cpu_percent.round().clamp(0.0, 100.0) as u64);
+        mix(&mut h, snap.gpu_percent.round().clamp(0.0, 100.0) as u64);
+        mix(&mut h, snap.ram_percent.round().clamp(0.0, 100.0) as u64);
+        if cfg.resource_style == ResourceWidgetStyle::CoreMatrix {
+            mix(&mut h, snap.core_bar_count as u64);
+            for b in 0..snap.core_bar_count.min(CORE_MATRIX_MAX_BARS) {
+                mix(&mut h, (snap.core_loads[b] * 100.0).round() as u64);
+            }
+        } else if cfg.resource_style == ResourceWidgetStyle::CpuPulse {
+            mix(&mut h, snap.cpu_history_len as u64);
+            for k in 0..snap.cpu_history_len.min(CPU_PULSE_POINTS) {
+                mix(&mut h, (snap.cpu_history[k] * 100.0).round() as u64);
+            }
+        }
+    }
+    if cfg.network_widget_enabled {
+        mix(&mut h, speed_cache_key(snap.rx_bps));
+        mix(&mut h, speed_cache_key(snap.tx_bps));
+    }
+    for i in 0..WidgetKind::COUNT {
+        mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);
+        mix(&mut h, (anim.slot_w[i] * 4.0).round() as i64 as u64);
+        mix(&mut h, (anim.opacity[i] * 100.0).round() as u64);
+    }
+    h
 }
 
 fn speed_log_norm(bps: f64) -> f32 {

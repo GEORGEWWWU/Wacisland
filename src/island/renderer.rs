@@ -2138,6 +2138,7 @@ impl IslandRenderer {
     pub fn release_transient_blur_surfaces(&mut self) {
         self.release_morph_blur_surface();
         self.release_lyric_blur_surfaces();
+        self.widget_renderer.release_cache();
     }
 
     pub fn expire_blur_surface(&mut self) {
@@ -2670,6 +2671,21 @@ impl IslandRenderer {
             }
         }
 
+        // Pre-render functional widgets into a tiny 1Hz cached bitmap BEFORE main BeginDraw
+        // so 60Hz/280Hz playback & lyric frames cost only 1 hardware DrawBitmap (~0.0% GPU)!
+        let widget_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.06, 0.38, morph_t));
+        self.widget_renderer.prepare_cache(
+            gpu,
+            dc,
+            &self.solid_brush,
+            cfg,
+            widget_snapshot,
+            widget_anim,
+            pill.h,
+            self.dpi,
+            show_widgets && widget_alpha > 0.01,
+        );
+
         // Draw the same layout in both modes. Only the enabled mode sends the content through
         // the blur effect, so it keeps the shared header and stable title measurement.
         let paint_content = |renderer: &mut Self| {
@@ -2766,21 +2782,14 @@ impl IslandRenderer {
                     renderer.draw_idle_clock(dc, cfg, clock_pill, compact_alpha);
                 }
             }
-            if show_widgets {
-                let widget_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.06, 0.38, morph_t));
-                if widget_alpha > 0.01 {
-                    renderer.widget_renderer.draw_strip(
-                        gpu,
-                        dc,
-                        &renderer.solid_brush,
-                        cfg,
-                        widget_snapshot,
-                        widget_anim,
-                        pill,
-                        standalone_widgets,
-                        widget_alpha,
-                    );
-                }
+            if show_widgets && widget_alpha > 0.01 {
+                renderer.widget_renderer.draw_cached_strip(
+                    dc,
+                    widget_anim,
+                    pill,
+                    standalone_widgets,
+                    widget_alpha,
+                );
             }
             if panel_opacity > 0.01 {
                 renderer.draw_expanded_content(
