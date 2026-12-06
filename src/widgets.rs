@@ -27,23 +27,26 @@ use crate::config::AppConfig;
 use crate::gfx::{rgba, GpuContext};
 use crate::island::renderer::Rect;
 use crate::physics::{clamp01, Spring};
+use crate::weather::{WeatherData, WeatherIcon, WeatherService};
 
 /// Abstract identifier for every Dynamic Island functional widget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WidgetKind {
     Resource,
     Network,
+    Weather,
 }
 
 impl WidgetKind {
-    pub const COUNT: usize = 2;
-    pub const ALL: [Self; Self::COUNT] = [Self::Resource, Self::Network];
+    pub const COUNT: usize = 3;
+    pub const ALL: [Self; Self::COUNT] = [Self::Resource, Self::Network, Self::Weather];
 
     #[inline]
     pub const fn index(self) -> usize {
         match self {
             Self::Resource => 0,
             Self::Network => 1,
+            Self::Weather => 2,
         }
     }
 
@@ -51,6 +54,7 @@ impl WidgetKind {
         match self {
             Self::Resource => "资源",
             Self::Network => "网络",
+            Self::Weather => "天气",
         }
     }
 }
@@ -134,7 +138,7 @@ pub const CORE_MATRIX_MAX_BARS: usize = 10;
 pub const CPU_PULSE_POINTS: usize = 16;
 
 /// Latest sampled telemetry snapshot shared with the island renderer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct WidgetSnapshot {
     pub cpu_percent: f32,
     pub gpu_percent: f32,
@@ -145,6 +149,7 @@ pub struct WidgetSnapshot {
     pub cpu_history_len: usize,
     pub rx_bps: f64,
     pub tx_bps: f64,
+    pub weather: WeatherData,
 }
 
 impl Default for WidgetSnapshot {
@@ -159,12 +164,13 @@ impl Default for WidgetSnapshot {
             cpu_history_len: 0,
             rx_bps: 0.0,
             tx_bps: 0.0,
+            weather: WeatherData::default(),
         }
     }
 }
 
 /// Zero-thread, zero-heap-allocation, on-demand system monitor for CPU, GPU, RAM,
-/// per-core CPU, and Network telemetry. Uses only already-loaded Win32/kernel DLLs.
+/// per-core CPU, Network, and Weather telemetry.
 pub struct WidgetMonitor {
     snapshot: WidgetSnapshot,
     last_sample_at: Option<Instant>,
@@ -176,6 +182,7 @@ pub struct WidgetMonitor {
     prev_gpu_nodes_len: usize,
     prev_gpu_at: Option<Instant>,
     prev_net: Option<(u64, u64, Instant)>,
+    weather_service: WeatherService,
     primed: bool,
 }
 
@@ -192,12 +199,13 @@ impl WidgetMonitor {
             prev_gpu_nodes_len: 0,
             prev_gpu_at: None,
             prev_net: None,
+            weather_service: WeatherService::new(),
             primed: false,
         }
     }
 
-    pub fn snapshot(&self) -> WidgetSnapshot {
-        self.snapshot
+    pub fn snapshot(&self) -> &WidgetSnapshot {
+        &self.snapshot
     }
 
     /// Polls enabled widgets on a 1-second cadence (with a fast 250ms first-sample warm-up).
@@ -220,6 +228,13 @@ impl WidgetMonitor {
         let want_net =
             cfg.network_widget_enabled && (cfg.network_show_download || cfg.network_show_upload);
 
+        let weather_changed = if cfg.weather_widget_enabled && self.weather_service.poll(cfg) {
+            self.snapshot.weather = self.weather_service.snapshot();
+            true
+        } else {
+            false
+        };
+
         if !want_cpu && !want_gpu && !want_ram && !want_net {
             self.last_sample_at = None;
             self.prev_cpu = None;
@@ -228,14 +243,14 @@ impl WidgetMonitor {
             self.prev_gpu_at = None;
             self.prev_net = None;
             self.primed = false;
-            return false;
+            return weather_changed;
         }
 
         let now = Instant::now();
         let interval_ms = if self.primed { 1000 } else { 250 };
         if let Some(last) = self.last_sample_at {
             if now.duration_since(last).as_millis() < interval_ms {
-                return false;
+                return weather_changed;
             }
         }
 
@@ -309,7 +324,8 @@ impl WidgetMonitor {
             self.prev_net = None;
         }
 
-        first_tick
+        weather_changed
+            || first_tick
             || want_core_matrix
             || want_cpu_pulse
             || prev_cpu_i != (self.snapshot.cpu_percent.round() as u8)
@@ -680,6 +696,7 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
         WidgetKind::Network => {
             cfg.network_widget_enabled && (cfg.network_show_download || cfg.network_show_upload)
         }
+        WidgetKind::Weather => cfg.weather_widget_enabled,
     }
 }
 
@@ -687,7 +704,25 @@ const WIDGET_ITEM_GAP: f32 = 6.0;
 pub const WIDGET_STRIP_LEADING_GAP: f32 = 6.0;
 pub const WIDGET_STRIP_RIGHT_PAD: f32 = 13.0;
 
-pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind) -> f32 {
+fn estimate_weather_text_width(text: &str) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            w += match ch {
+                ' ' | '.' | ':' => 3.5,
+                '%' => 9.5,
+                _ => 6.6,
+            };
+        } else if ch == '°' || ch == '·' {
+            w += 4.6;
+        } else {
+            w += 11.6;
+        }
+    }
+    w.max(20.0)
+}
+
+pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind, weather: &WeatherData) -> f32 {
     match kind {
         WidgetKind::Resource => match cfg.resource_style {
             ResourceWidgetStyle::CoreMatrix => 92.0,
@@ -746,14 +781,29 @@ pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind) -> f32 {
                 NetworkWidgetStyle::Minimal => 48.0,
             }
         }
+        WidgetKind::Weather => {
+            if !cfg.weather_widget_enabled {
+                return 0.0;
+            }
+            let text = weather.format_island_text(
+                cfg.weather_primary_layout,
+                cfg.weather_extra_metric,
+            );
+            let icon_w = if cfg.weather_primary_layout.shows_icon() {
+                19.0
+            } else {
+                0.0
+            };
+            (icon_w + estimate_weather_text_width(&text) + 4.0).clamp(32.0, 220.0)
+        }
     }
 }
 
-pub fn measure_widgets_content_width(cfg: &AppConfig) -> f32 {
+pub fn measure_widgets_content_width(cfg: &AppConfig, weather: &WeatherData) -> f32 {
     let mut total = 0.0f32;
     let mut count = 0usize;
     for kind in visible_widgets(cfg).into_iter().flatten() {
-        let w = measure_widget_width(cfg, kind);
+        let w = measure_widget_width(cfg, kind, weather);
         if w > 0.0 {
             if count > 0 {
                 total += WIDGET_ITEM_GAP;
@@ -765,8 +815,8 @@ pub fn measure_widgets_content_width(cfg: &AppConfig) -> f32 {
     total
 }
 
-pub fn measure_widgets_extension_width(cfg: &AppConfig) -> f32 {
-    let content = measure_widgets_content_width(cfg);
+pub fn measure_widgets_extension_width(cfg: &AppConfig, weather: &WeatherData) -> f32 {
+    let content = measure_widgets_content_width(cfg, weather);
     if content <= 0.0 {
         0.0
     } else {
@@ -774,8 +824,8 @@ pub fn measure_widgets_extension_width(cfg: &AppConfig) -> f32 {
     }
 }
 
-pub fn measure_widgets_standalone_width(cfg: &AppConfig) -> f32 {
-    let content = measure_widgets_content_width(cfg);
+pub fn measure_widgets_standalone_width(cfg: &AppConfig, weather: &WeatherData) -> f32 {
+    let content = measure_widgets_content_width(cfg, weather);
     if content <= 0.0 {
         0.0
     } else {
@@ -814,8 +864,9 @@ pub struct WidgetAnimator {
 
 impl WidgetAnimator {
     pub fn new(cfg: &AppConfig, stiffness: f32, bounce: f32) -> Self {
-        let init_content = measure_widgets_content_width(cfg);
-        let init_ext = measure_widgets_extension_width(cfg);
+        let def_w = WeatherData::default();
+        let init_content = measure_widgets_content_width(cfg, &def_w);
+        let init_ext = measure_widgets_extension_width(cfg, &def_w);
         let mut slot_x = [0.0f32; WidgetKind::COUNT];
         let mut slot_w = [0.0f32; WidgetKind::COUNT];
         let mut opacity = [0.0f32; WidgetKind::COUNT];
@@ -823,7 +874,7 @@ impl WidgetAnimator {
         let mut cursor = 0.0f32;
         let mut count = 0usize;
         for kind in visible_widgets(cfg).into_iter().flatten() {
-            let w = measure_widget_width(cfg, kind);
+            let w = measure_widget_width(cfg, kind, &def_w);
             if w > 0.0 {
                 if count > 0 {
                     cursor += WIDGET_ITEM_GAP;
@@ -873,6 +924,7 @@ impl WidgetAnimator {
     pub fn update(
         &mut self,
         cfg: &AppConfig,
+        weather: &WeatherData,
         side_mode: bool,
         standalone_mode: bool,
         dt: f32,
@@ -886,7 +938,7 @@ impl WidgetAnimator {
         let mut count = 0usize;
         if !side_mode {
             for kind in visible_widgets(cfg).into_iter().flatten() {
-                let w = measure_widget_width(cfg, kind);
+                let w = measure_widget_width(cfg, kind, weather);
                 if w > 0.0 {
                     if count > 0 {
                         cursor += WIDGET_ITEM_GAP;
@@ -1093,6 +1145,7 @@ pub struct WidgetRenderer {
     txt_res_lbl: [CachedText; 3],
     txt_net_dl: CachedText,
     txt_net_ul: CachedText,
+    txt_weather: CachedText,
 
     // 1 Hz offscreen bitmap cache so 60Hz/280Hz main pass renders all widgets in 1 DrawBitmap!
     cache_bmp: Option<ID2D1Bitmap1>,
@@ -1181,6 +1234,7 @@ impl WidgetRenderer {
             txt_res_lbl: Default::default(),
             txt_net_dl: CachedText::default(),
             txt_net_ul: CachedText::default(),
+            txt_weather: CachedText::default(),
             cache_bmp: None,
             cache_px_size: (0, 0),
             cache_dip_size: (0.0, 0.0),
@@ -1205,7 +1259,7 @@ impl WidgetRenderer {
         dc: &ID2D1DeviceContext5,
         brush: &ID2D1SolidColorBrush,
         cfg: &AppConfig,
-        snap: WidgetSnapshot,
+        snap: &WidgetSnapshot,
         anim: WidgetAnimFrame,
         pill_h: f32,
         dpi: f32,
@@ -1277,6 +1331,9 @@ impl WidgetRenderer {
                 WidgetKind::Network => {
                     self.draw_network_widget(gpu, dc, brush, cfg, snap, slot, is_dark, item_alpha);
                 }
+                WidgetKind::Weather => {
+                    self.draw_weather_widget(gpu, dc, brush, cfg, &snap.weather, slot, is_dark, item_alpha);
+                }
             }
         }
 
@@ -1344,7 +1401,7 @@ impl WidgetRenderer {
         dc: &ID2D1DeviceContext5,
         brush: &ID2D1SolidColorBrush,
         cfg: &AppConfig,
-        snap: WidgetSnapshot,
+        snap: &WidgetSnapshot,
         slot: Rect,
         is_dark: bool,
         alpha: f32,
@@ -1804,7 +1861,7 @@ impl WidgetRenderer {
         dc: &ID2D1DeviceContext5,
         brush: &ID2D1SolidColorBrush,
         cfg: &AppConfig,
-        snap: WidgetSnapshot,
+        snap: &WidgetSnapshot,
         slot: Rect,
         is_dark: bool,
         alpha: f32,
@@ -1956,6 +2013,254 @@ impl WidgetRenderer {
                     self.draw_speed_line(
                         gpu, dc, brush, x, cy, rem_w, false, snap.rx_bps, dl_col, text_col, true,
                     );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_weather_widget(
+        &mut self,
+        gpu: &GpuContext,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        weather: &WeatherData,
+        slot: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let mut x = slot.x;
+        let cy = slot.y + slot.h * 0.5;
+        if cfg.weather_primary_layout.shows_icon() {
+            self.draw_weather_icon(dc, brush, weather.icon, x + 7.5, cy, is_dark, alpha);
+            x += 18.5;
+        }
+        let text = weather.format_island_text(cfg.weather_primary_layout, cfg.weather_extra_metric);
+        let text_key = fnv_str(&text);
+        let text_col = primary_text_color(is_dark, alpha);
+        self.txt_weather.draw(
+            gpu,
+            dc,
+            brush,
+            &self.fmt_single_lead,
+            9,
+            text_key,
+            || text,
+            Rect {
+                x,
+                y: slot.y - 0.3,
+                w: (slot.x + slot.w - x).max(20.0),
+                h: slot.h,
+            },
+            text_col,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_weather_icon(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        icon: WeatherIcon,
+        cx: f32,
+        cy: f32,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let sun_col = if is_dark {
+            rgba(0.99, 0.78, 0.24, 0.98 * alpha)
+        } else {
+            rgba(0.92, 0.55, 0.05, 0.98 * alpha)
+        };
+        let moon_col = if is_dark {
+            rgba(0.60, 0.78, 0.99, 0.96 * alpha)
+        } else {
+            rgba(0.24, 0.45, 0.86, 0.96 * alpha)
+        };
+        let cloud_col = if is_dark {
+            rgba(0.92, 0.95, 0.99, 0.92 * alpha)
+        } else {
+            rgba(0.32, 0.37, 0.45, 0.90 * alpha)
+        };
+        let rain_col = if is_dark {
+            rgba(0.22, 0.74, 0.97, 0.96 * alpha)
+        } else {
+            rgba(0.02, 0.52, 0.78, 0.96 * alpha)
+        };
+        let snow_col = if is_dark {
+            rgba(0.74, 0.90, 0.99, 0.96 * alpha)
+        } else {
+            rgba(0.16, 0.56, 0.82, 0.96 * alpha)
+        };
+        let stroke = self.round_stroke.as_ref();
+
+        let draw_cloud = |ox: f32, oy: f32, s: f32, col: D2D1_COLOR_F| unsafe {
+            brush.SetColor(&col);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: ox - 2.3 * s, y: oy + 0.8 * s },
+                    radiusX: 2.6 * s,
+                    radiusY: 2.4 * s,
+                },
+                brush,
+            );
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: ox + 0.5 * s, y: oy - 0.8 * s },
+                    radiusX: 3.1 * s,
+                    radiusY: 2.9 * s,
+                },
+                brush,
+            );
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: ox + 3.0 * s, y: oy + 0.9 * s },
+                    radiusX: 2.3 * s,
+                    radiusY: 2.2 * s,
+                },
+                brush,
+            );
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox - 4.6 * s,
+                        top: oy + 0.4 * s,
+                        right: ox + 5.1 * s,
+                        bottom: oy + 3.1 * s,
+                    },
+                    radiusX: 1.4 * s,
+                    radiusY: 1.4 * s,
+                },
+                brush,
+            );
+        };
+
+        unsafe {
+            match icon {
+                WeatherIcon::ClearDay => {
+                    brush.SetColor(&sun_col);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 3.5,
+                            radiusY: 3.5,
+                        },
+                        brush,
+                    );
+                    for i in 0..8 {
+                        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                        let p0 = D2D_POINT_2F {
+                            x: cx + 5.1 * a.cos(),
+                            y: cy + 5.1 * a.sin(),
+                        };
+                        let p1 = D2D_POINT_2F {
+                            x: cx + 6.5 * a.cos(),
+                            y: cy + 6.5 * a.sin(),
+                        };
+                        dc.DrawLine(p0, p1, brush, 1.3, stroke);
+                    }
+                }
+                WeatherIcon::ClearNight => {
+                    brush.SetColor(&moon_col);
+                    dc.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 4.5,
+                            radiusY: 4.5,
+                        },
+                        brush,
+                        1.6,
+                        None,
+                    );
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx - 1.2, y: cy + 0.6 },
+                            radiusX: 2.6,
+                            radiusY: 2.6,
+                        },
+                        brush,
+                    );
+                }
+                WeatherIcon::PartlyCloudy => {
+                    brush.SetColor(&sun_col);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx - 2.4, y: cy - 2.3 },
+                            radiusX: 2.9,
+                            radiusY: 2.9,
+                        },
+                        brush,
+                    );
+                    draw_cloud(cx + 1.0, cy + 1.4, 0.92, cloud_col);
+                }
+                WeatherIcon::Cloudy => {
+                    draw_cloud(cx, cy + 0.2, 1.05, cloud_col);
+                }
+                WeatherIcon::Fog => {
+                    draw_cloud(cx, cy - 1.8, 0.85, cloud_col);
+                    brush.SetColor(&cloud_col);
+                    for dy in [3.2_f32, 5.4] {
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: cx - 4.5, y: cy + dy },
+                            D2D_POINT_2F { x: cx + 4.5, y: cy + dy },
+                            brush,
+                            1.2,
+                            stroke,
+                        );
+                    }
+                }
+                WeatherIcon::Rain => {
+                    draw_cloud(cx, cy - 2.0, 0.92, cloud_col);
+                    brush.SetColor(&rain_col);
+                    for dx in [-2.6_f32, 0.4, 3.2] {
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: cx + dx, y: cy + 2.4 },
+                            D2D_POINT_2F { x: cx + dx - 1.0, y: cy + 5.2 },
+                            brush,
+                            1.3,
+                            stroke,
+                        );
+                    }
+                }
+                WeatherIcon::Storm => {
+                    draw_cloud(cx, cy - 2.2, 0.92, cloud_col);
+                    brush.SetColor(&sun_col);
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: cx + 0.8, y: cy + 1.4 },
+                        D2D_POINT_2F { x: cx - 1.2, y: cy + 3.8 },
+                        brush,
+                        1.4,
+                        stroke,
+                    );
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: cx - 1.2, y: cy + 3.8 },
+                        D2D_POINT_2F { x: cx + 1.0, y: cy + 3.8 },
+                        brush,
+                        1.4,
+                        stroke,
+                    );
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: cx + 1.0, y: cy + 3.8 },
+                        D2D_POINT_2F { x: cx - 0.8, y: cy + 6.0 },
+                        brush,
+                        1.4,
+                        stroke,
+                    );
+                }
+                WeatherIcon::Snow => {
+                    draw_cloud(cx, cy - 2.0, 0.92, cloud_col);
+                    brush.SetColor(&snow_col);
+                    for dx in [-2.8_f32, 0.2, 3.2] {
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx + dx, y: cy + 4.0 },
+                                radiusX: 1.0,
+                                radiusY: 1.0,
+                            },
+                            brush,
+                        );
+                    }
                 }
             }
         }
@@ -2200,7 +2505,7 @@ fn speed_cache_key(bps: f64) -> u64 {
 
 fn compute_widget_cache_key(
     cfg: &AppConfig,
-    snap: WidgetSnapshot,
+    snap: &WidgetSnapshot,
     anim: WidgetAnimFrame,
     is_dark: bool,
     dip_w: f32,
@@ -2246,10 +2551,32 @@ fn compute_widget_cache_key(
         mix(&mut h, speed_cache_key(snap.rx_bps));
         mix(&mut h, speed_cache_key(snap.tx_bps));
     }
+    if cfg.weather_widget_enabled {
+        mix(&mut h, cfg.weather_primary_layout as u64);
+        mix(&mut h, cfg.weather_extra_metric as u64);
+        mix(&mut h, snap.weather.valid as u64);
+        mix(&mut h, snap.weather.needs_key as u64);
+        mix(&mut h, snap.weather.icon as u64);
+        mix(&mut h, snap.weather.temp_c.round() as i64 as u64);
+        mix(&mut h, snap.weather.feels_like_c.round() as i64 as u64);
+        mix(&mut h, snap.weather.humidity as u64);
+        mix(&mut h, snap.weather.wind_kmh.round() as i64 as u64);
+        mix(&mut h, fnv_str(&snap.weather.city));
+        mix(&mut h, fnv_str(&snap.weather.condition));
+    }
     for i in 0..WidgetKind::COUNT {
         mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);
         mix(&mut h, (anim.slot_w[i] * 4.0).round() as i64 as u64);
         mix(&mut h, (anim.opacity[i] * 100.0).round() as u64);
+    }
+    h
+}
+
+fn fnv_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
     }
     h
 }
@@ -2344,30 +2671,36 @@ mod tests {
     #[test]
     fn widget_width_tracks_enabled_items_and_never_zero_when_active() {
         let mut cfg = AppConfig::default();
-        assert_eq!(measure_widgets_extension_width(&cfg), 0.0);
+        let w = WeatherData::default();
+        assert_eq!(measure_widgets_extension_width(&cfg, &w), 0.0);
 
         cfg.set_widget_enabled(WidgetKind::Resource, true);
-        let res_w = measure_widgets_extension_width(&cfg);
+        let res_w = measure_widgets_extension_width(&cfg, &w);
         assert!(res_w > 120.0);
 
         cfg.set_widget_enabled(WidgetKind::Network, true);
-        let both_w = measure_widgets_extension_width(&cfg);
+        let both_w = measure_widgets_extension_width(&cfg, &w);
         assert!(both_w > res_w + 40.0);
+
+        cfg.set_widget_enabled(WidgetKind::Weather, true);
+        let three_w = measure_widgets_extension_width(&cfg, &w);
+        assert!(three_w > both_w + 30.0);
     }
 
     #[test]
     fn widget_animator_smoothly_slides_on_reorder_with_island_physics() {
         let mut cfg = AppConfig::default();
+        let w = WeatherData::default();
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Network, true);
 
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
-        let (f0, _) = anim.update(&cfg, false, false, 0.016, true);
+        let (f0, _) = anim.update(&cfg, &w, false, false, 0.016, true);
         assert_eq!(f0.slot_x[WidgetKind::Resource.index()], 0.0);
         assert!(f0.slot_x[WidgetKind::Network.index()] > 120.0);
 
         assert!(cfg.move_widget_order(WidgetKind::Network, -1));
-        let (f1, active) = anim.update(&cfg, false, false, 0.016, true);
+        let (f1, active) = anim.update(&cfg, &w, false, false, 0.016, true);
         assert!(active);
         assert!(f1.slot_x[WidgetKind::Resource.index()] > 0.0);
         assert!(f1.slot_x[WidgetKind::Resource.index()] < f0.slot_x[WidgetKind::Network.index()]);
@@ -2375,7 +2708,7 @@ mod tests {
 
         let mut final_frame = f1;
         for _ in 0..180 {
-            let (f, _) = anim.update(&cfg, false, false, 0.016, true);
+            let (f, _) = anim.update(&cfg, &w, false, false, 0.016, true);
             final_frame = f;
         }
         assert!(final_frame.slot_x[WidgetKind::Network.index()].abs() < 0.2);

@@ -15,6 +15,7 @@ mod smtc;
 mod toast;
 mod tray;
 mod update;
+mod weather;
 mod widgets;
 mod xiaoyu;
 
@@ -1192,13 +1193,73 @@ unsafe extern "system" fn settings_wndproc(
             }
             WM_TIMER => {
                 if wparam.0 == SETTINGS_TELEMETRY_TIMER_ID {
-                    if sw.should_render_telemetry(app.island.current_fps) {
+                    let (city_ui, city_cfg) = sw.poll_city_search(&mut app.cfg);
+                    if city_cfg {
+                        let snap = app.smtc.snapshot();
+                        app.island.mark_dirty();
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
+                    }
+                    if city_ui || sw.should_render_telemetry(app.island.current_fps) {
                         let snap = app.smtc.snapshot();
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                         app.schedule_memory_trim(4);
                     }
                     handled = true;
                 }
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    let (ui_changed, cfg_changed) = sw.on_char(ch, &mut app.cfg);
+                    if cfg_changed {
+                        let snap = app.smtc.snapshot();
+                        app.island.mark_dirty();
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
+                    }
+                    if ui_changed {
+                        let snap = app.smtc.snapshot();
+                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    }
+                    handled = ui_changed;
+                }
+            }
+            WM_KEYDOWN => {
+                let ctrl = (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+                ) as u16
+                    & 0x8000)
+                    != 0;
+                let (ui_changed, cfg_changed) = sw.on_keydown(wparam.0 as u32, ctrl, &mut app.cfg);
+                if cfg_changed {
+                    let snap = app.smtc.snapshot();
+                    app.island.mark_dirty();
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
+                }
+                if ui_changed {
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                }
+                handled = ui_changed;
             }
             WM_DPICHANGED => {
                 let suggested = (lparam.0 as *const RECT).as_ref().copied();

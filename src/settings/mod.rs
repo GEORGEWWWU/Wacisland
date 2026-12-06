@@ -57,6 +57,10 @@ use crate::settings::components::{
     stroke_rr, Theme,
 };
 use crate::smtc::MediaSnapshot;
+use crate::weather::{
+    CitySearchResult, WeatherCityCandidate, WeatherExtraMetric, WeatherPrimaryLayout,
+    WeatherProvider,
+};
 use crate::widgets::{NetworkWidgetStyle, ResourceWidgetStyle, WidgetKind};
 
 pub const SETTINGS_W_DIP: f32 = 760.0;
@@ -72,6 +76,7 @@ pub enum SettingsTab {
     About = 3,
     WidgetResource = 5,
     WidgetNetwork = 6,
+    WidgetWeather = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +97,10 @@ pub enum DropdownKind {
     LyricSourceMode,
     LyricManualSource,
     LyricTransition,
+    WeatherProvider,
+    WeatherLocationMode,
+    WeatherPrimaryLayout,
+    WeatherExtraMetric,
 }
 
 impl DropdownKind {
@@ -120,6 +129,28 @@ impl DropdownKind {
                 "模糊过渡",
                 "上滑位移 + 逐字滑入滑出",
                 "上滑位移 + 逐字 + 模糊",
+            ],
+            Self::WeatherProvider => &[
+                "Open-Meteo（免费免密钥）",
+                "和风天气（需填写 Key）",
+                "OpenWeatherMap（付费/需 Key）",
+            ],
+            Self::WeatherLocationMode => &["自动定位（出口 IP）", "手动指定城市"],
+            Self::WeatherPrimaryLayout => &[
+                "图标 + 温度（默认）",
+                "城市 + 温度",
+                "图标 + 城市 + 温度",
+                "天气 + 温度",
+                "图标 + 天气 + 温度",
+                "城市 + 天气",
+                "城市 + 天气 + 温度",
+            ],
+            Self::WeatherExtraMetric => &[
+                "无附加数据",
+                "附加湿度（%）",
+                "附加风速（km/h）",
+                "附加体感温度",
+                "湿度 + 风速",
             ],
         }
     }
@@ -194,6 +225,19 @@ impl DropdownKind {
                 LyricTransition::SlideWave => 3,
                 LyricTransition::SlideWaveBlur => 4,
             },
+            Self::WeatherProvider => WeatherProvider::ALL
+                .iter()
+                .position(|&p| p == cfg.weather_provider)
+                .unwrap_or(0),
+            Self::WeatherLocationMode => usize::from(!cfg.weather_auto_location),
+            Self::WeatherPrimaryLayout => WeatherPrimaryLayout::ALL
+                .iter()
+                .position(|&p| p == cfg.weather_primary_layout)
+                .unwrap_or(0),
+            Self::WeatherExtraMetric => WeatherExtraMetric::ALL
+                .iter()
+                .position(|&m| m == cfg.weather_extra_metric)
+                .unwrap_or(0),
         }
     }
 
@@ -343,6 +387,37 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::WeatherProvider => {
+                if let Some(&v) = WeatherProvider::ALL.get(idx) {
+                    if cfg.weather_provider != v {
+                        cfg.weather_provider = v;
+                        return true;
+                    }
+                }
+            }
+            Self::WeatherLocationMode => {
+                let auto = idx == 0;
+                if cfg.weather_auto_location != auto {
+                    cfg.weather_auto_location = auto;
+                    return true;
+                }
+            }
+            Self::WeatherPrimaryLayout => {
+                if let Some(&v) = WeatherPrimaryLayout::ALL.get(idx) {
+                    if cfg.weather_primary_layout != v {
+                        cfg.weather_primary_layout = v;
+                        return true;
+                    }
+                }
+            }
+            Self::WeatherExtraMetric => {
+                if let Some(&v) = WeatherExtraMetric::ALL.get(idx) {
+                    if cfg.weather_extra_metric != v {
+                        cfg.weather_extra_metric = v;
+                        return true;
+                    }
+                }
+            }
         }
         false
     }
@@ -403,6 +478,11 @@ pub enum ResetField {
     NetworkShowDownload,
     NetworkShowUpload,
     NetworkStyle,
+    WeatherWidgetEnabled,
+    WeatherProvider,
+    WeatherLocation,
+    WeatherPrimaryLayout,
+    WeatherExtraMetric,
 }
 
 impl ResetField {
@@ -489,6 +569,16 @@ impl ResetField {
             Self::NetworkShowDownload => cfg.network_show_download != def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload != def.network_show_upload,
             Self::NetworkStyle => cfg.network_style != def.network_style,
+            Self::WeatherWidgetEnabled => cfg.weather_widget_enabled != def.weather_widget_enabled,
+            Self::WeatherProvider => cfg.weather_provider != def.weather_provider,
+            Self::WeatherLocation => {
+                cfg.weather_auto_location != def.weather_auto_location
+                    || !cfg.weather_city_name.is_empty()
+            }
+            Self::WeatherPrimaryLayout => {
+                cfg.weather_primary_layout != def.weather_primary_layout
+            }
+            Self::WeatherExtraMetric => cfg.weather_extra_metric != def.weather_extra_metric,
         }
     }
 
@@ -578,9 +668,30 @@ impl ResetField {
             Self::NetworkShowDownload => cfg.network_show_download = def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload = def.network_show_upload,
             Self::NetworkStyle => cfg.network_style = def.network_style,
+            Self::WeatherWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::Weather, def.weather_widget_enabled);
+            }
+            Self::WeatherProvider => cfg.weather_provider = def.weather_provider,
+            Self::WeatherLocation => {
+                cfg.weather_auto_location = def.weather_auto_location;
+                cfg.weather_city_name.clear();
+                cfg.weather_city_lat = 0.0;
+                cfg.weather_city_lon = 0.0;
+                cfg.weather_city_id.clear();
+            }
+            Self::WeatherPrimaryLayout => cfg.weather_primary_layout = def.weather_primary_layout,
+            Self::WeatherExtraMetric => cfg.weather_extra_metric = def.weather_extra_metric,
         }
         true
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeatherInputField {
+    CityQuery,
+    QWeatherHost,
+    QWeatherKey,
+    OwmKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -626,6 +737,10 @@ pub enum ControlId {
     ToggleNetworkDownload,
     ToggleNetworkUpload,
     SelectNetworkStyle(NetworkWidgetStyle),
+    ToggleWeatherWidget,
+    InputWeather(WeatherInputField),
+    BtnWeatherSearchCity,
+    SelectWeatherCity(usize),
     BtnWidgetOrderPrev(WidgetKind),
     BtnWidgetOrderNext(WidgetKind),
     BtnLyricOffsetMinus,
@@ -702,6 +817,12 @@ pub struct SettingsWindow {
     last_tele_ws_tenth: u32,
     last_tele_priv_tenth: u32,
     last_tele_fps: u32,
+    focused_input: Option<WeatherInputField>,
+    city_query_buf: String,
+    city_candidates: Vec<WeatherCityCandidate>,
+    city_search_pending: bool,
+    city_search_status: String,
+    city_search_slot: std::sync::Arc<std::sync::Mutex<Option<CitySearchResult>>>,
 }
 
 impl SettingsWindow {
@@ -901,6 +1022,12 @@ impl SettingsWindow {
                 last_tele_ws_tenth: 0,
                 last_tele_priv_tenth: 0,
                 last_tele_fps: 0,
+                focused_input: None,
+                city_query_buf: cfg.weather_city_name.clone(),
+                city_candidates: Vec::new(),
+                city_search_pending: false,
+                city_search_status: String::new(),
+                city_search_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             })
         }
     }
@@ -999,7 +1126,9 @@ impl SettingsWindow {
 
     fn sync_telemetry_timer(&self) {
         unsafe {
-            if self.active_tab == SettingsTab::About {
+            if self.city_search_pending {
+                SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 150, None);
+            } else if self.active_tab == SettingsTab::About {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 2000, None);
             } else {
                 let _ = KillTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID);
@@ -1040,6 +1169,10 @@ impl SettingsWindow {
                     | ControlId::ToggleNetworkDownload
                     | ControlId::ToggleNetworkUpload
                     | ControlId::SelectNetworkStyle(_)
+                    | ControlId::ToggleWeatherWidget
+                    | ControlId::InputWeather(_)
+                    | ControlId::BtnWeatherSearchCity
+                    | ControlId::SelectWeatherCity(_)
                     | ControlId::BtnWidgetOrderPrev(_)
                     | ControlId::BtnWidgetOrderNext(_)
                     | ControlId::BtnLyricOffsetMinus
@@ -1461,6 +1594,37 @@ impl SettingsWindow {
                 }
                 SettingsAction::None
             }
+            ControlId::ToggleWeatherWidget => {
+                let next = !cfg.weather_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::Weather, next);
+                cfg.save();
+                logger::info("SETTINGS", &format!("Weather widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::InputWeather(field) => {
+                self.focused_input = Some(field);
+                SettingsAction::None
+            }
+            ControlId::BtnWeatherSearchCity => {
+                self.trigger_city_search(cfg);
+                SettingsAction::None
+            }
+            ControlId::SelectWeatherCity(idx) => {
+                if let Some(cand) = self.city_candidates.get(idx).cloned() {
+                    cfg.weather_auto_location = false;
+                    cfg.weather_city_name = cand.name.clone();
+                    cfg.weather_city_lat = cand.lat;
+                    cfg.weather_city_lon = cand.lon;
+                    cfg.weather_city_id = cand.location_id;
+                    self.city_query_buf = cand.name.clone();
+                    self.city_candidates.clear();
+                    self.city_search_status = format!("已锁定城市：{}（{}）", cand.name, cand.subtitle);
+                    self.focused_input = None;
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
             ControlId::BtnWidgetOrderPrev(kind) => {
                 if cfg.move_widget_order(kind, -1) {
                     cfg.save();
@@ -1814,6 +1978,12 @@ impl SettingsWindow {
                     WidgetKind::Network.label_zh(),
                     cfg.network_widget_enabled,
                 ),
+                (
+                    SettingsTab::WidgetWeather,
+                    IconKind::Weather,
+                    WidgetKind::Weather.label_zh(),
+                    cfg.weather_widget_enabled,
+                ),
             ];
             let grid_top = feat_header_y + 20.0;
             let col_gap = 6.0;
@@ -2043,6 +2213,9 @@ impl SettingsWindow {
                     self.max_scroll_y = 0.0;
                     self.scroll_y = 0.0;
                     self.render_network_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetWeather => {
+                    self.render_weather_widget_tab(content_x, content_w, cfg, &theme);
                 }
             }
 
@@ -4165,6 +4338,749 @@ impl SettingsWindow {
         );
     }
 
+    pub fn poll_city_search(&mut self, cfg: &mut AppConfig) -> (bool, bool) {
+        let result = self
+            .city_search_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some(res) = result else {
+            return (false, false);
+        };
+        self.city_search_pending = false;
+        self.sync_telemetry_timer();
+        let mut cfg_changed = false;
+        if let Some(err) = res.error {
+            self.city_candidates.clear();
+            // Auto-fallback to outbound IP location when search fails or yields no match
+            cfg.weather_auto_location = true;
+            cfg.save();
+            cfg_changed = true;
+            self.city_search_status = format!("{}，已自动切换回出口 IP 定位", err);
+        } else if res.candidates.is_empty() {
+            self.city_candidates.clear();
+            cfg.weather_auto_location = true;
+            cfg.save();
+            cfg_changed = true;
+            self.city_search_status = format!("未匹配到“{}”，已自动切换回出口 IP 定位", res.query);
+        } else {
+            self.city_search_status = format!("找到 {} 个匹配城市，请点击选择", res.candidates.len());
+            self.city_candidates = res.candidates;
+        }
+        (true, cfg_changed)
+    }
+
+    fn trigger_city_search(&mut self, cfg: &AppConfig) {
+        self.city_search_pending = true;
+        self.city_candidates.clear();
+        self.city_search_status = "正在检索匹配城市…".to_string();
+        self.sync_telemetry_timer();
+        crate::weather::spawn_city_search(
+            self.city_query_buf.clone(),
+            cfg.clone(),
+            std::sync::Arc::clone(&self.city_search_slot),
+        );
+    }
+
+    pub fn on_char(&mut self, ch: char, cfg: &mut AppConfig) -> (bool, bool) {
+        let Some(field) = self.focused_input else {
+            return (false, false);
+        };
+        if ch.is_control() {
+            return (false, false);
+        }
+        self.last_activity_at = Instant::now();
+        match field {
+            WeatherInputField::CityQuery => {
+                if self.city_query_buf.chars().count() < 32 {
+                    self.city_query_buf.push(ch);
+                }
+                (true, false)
+            }
+            WeatherInputField::QWeatherHost => {
+                if cfg.weather_qweather_host.len() < 96 {
+                    cfg.weather_qweather_host.push(ch);
+                    cfg.save();
+                }
+                (true, true)
+            }
+            WeatherInputField::QWeatherKey => {
+                if cfg.weather_qweather_key.len() < 128 {
+                    cfg.weather_qweather_key.push(ch);
+                    cfg.save();
+                }
+                (true, true)
+            }
+            WeatherInputField::OwmKey => {
+                if cfg.weather_owm_key.len() < 128 {
+                    cfg.weather_owm_key.push(ch);
+                    cfg.save();
+                }
+                (true, true)
+            }
+        }
+    }
+
+    pub fn on_keydown(&mut self, vk: u32, ctrl: bool, cfg: &mut AppConfig) -> (bool, bool) {
+        let Some(field) = self.focused_input else {
+            return (false, false);
+        };
+        self.last_activity_at = Instant::now();
+        // VK_BACK = 0x08, VK_RETURN = 0x0D, VK_ESCAPE = 0x1B, 'V' = 0x56
+        match vk {
+            0x08 => match field {
+                WeatherInputField::CityQuery => {
+                    self.city_query_buf.pop();
+                    (true, false)
+                }
+                WeatherInputField::QWeatherHost => {
+                    cfg.weather_qweather_host.pop();
+                    cfg.save();
+                    (true, true)
+                }
+                WeatherInputField::QWeatherKey => {
+                    cfg.weather_qweather_key.pop();
+                    cfg.save();
+                    (true, true)
+                }
+                WeatherInputField::OwmKey => {
+                    cfg.weather_owm_key.pop();
+                    cfg.save();
+                    (true, true)
+                }
+            },
+            0x0D => {
+                if field == WeatherInputField::CityQuery {
+                    self.trigger_city_search(cfg);
+                    (true, false)
+                } else {
+                    self.focused_input = None;
+                    cfg.save();
+                    (true, true)
+                }
+            }
+            0x1B => {
+                self.focused_input = None;
+                (true, false)
+            }
+            0x56 if ctrl => {
+                if let Some(clip) = read_clipboard_unicode() {
+                    let clean: String = clip
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(96)
+                        .collect();
+                    if !clean.is_empty() {
+                        match field {
+                            WeatherInputField::CityQuery => {
+                                self.city_query_buf.push_str(&clean);
+                                return (true, false);
+                            }
+                            WeatherInputField::QWeatherHost => {
+                                cfg.weather_qweather_host.push_str(&clean);
+                                cfg.save();
+                                return (true, true);
+                            }
+                            WeatherInputField::QWeatherKey => {
+                                cfg.weather_qweather_key.push_str(&clean);
+                                cfg.save();
+                                return (true, true);
+                            }
+                            WeatherInputField::OwmKey => {
+                                cfg.weather_owm_key.push_str(&clean);
+                                cfg.save();
+                                return (true, true);
+                            }
+                        }
+                    }
+                }
+                (false, false)
+            }
+            _ => (false, false),
+        }
+    }
+
+    fn render_weather_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "天气监控",
+            &self.fmt_page_title,
+            Rect {
+                x: cx,
+                y: 16.0,
+                w: cw,
+                h: 24.0,
+            },
+            theme.text_primary,
+        );
+
+        let clip_top = 48.0;
+        unsafe {
+            self.dc.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: cx - 2.0,
+                    top: clip_top,
+                    right: cx + cw + 2.0,
+                    bottom: SETTINGS_H_DIP - 10.0,
+                },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        let mut y = 52.0 - self.scroll_y;
+        let row_h = 46.0;
+
+        // Card 1: Master toggle + Weather provider + optional API Host / Key inputs
+        let extra_api_rows = match cfg.weather_provider {
+            WeatherProvider::OpenMeteo => 0usize,
+            WeatherProvider::QWeather => 2usize,
+            WeatherProvider::OpenWeatherMap => 1usize,
+        };
+        let card1_h = row_h * (2 + extra_api_rows) as f32;
+        let card1 = Rect {
+            x: cx,
+            y,
+            w: cw,
+            h: card1_h,
+        };
+        draw_card(&self.dc, card1, theme);
+
+        // Row 1: Master toggle
+        let r0 = Rect { h: row_h, ..card1 };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r0,
+            IconKind::Weather,
+            "开启天气显示",
+            "每 30 分钟自动更新一次，极低额度消耗且不改变灵动岛高度",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            88.0,
+        );
+        let toggle = Rect {
+            x: r0.x + r0.w - 78.0,
+            y: r0.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        if toggle.y + toggle.h > clip_top && toggle.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::ToggleWeatherWidget,
+                rect: toggle,
+            });
+        }
+        draw_toggle(
+            &self.dc,
+            toggle,
+            cfg.weather_widget_enabled,
+            self.hovered == Some(ControlId::ToggleWeatherWidget),
+            theme,
+        );
+        self.push_reset_btn_clipped(r0, ResetField::WeatherWidgetEnabled, cfg, theme, clip_top);
+
+        // Row 2: Weather Provider dropdown
+        let r1 = Rect {
+            y: card1.y + row_h,
+            h: row_h,
+            ..card1
+        };
+        self.draw_divider(card1.x + 12.0, r1.y, card1.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r1,
+            IconKind::Layers,
+            "天气数据来源",
+            "默认 Open-Meteo 免费直连；如需和风/付费源请切换并填 Key",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            234.0,
+        );
+        let dd_prov = Rect {
+            x: r1.x + r1.w - 224.0,
+            y: r1.y + (row_h - 26.0) * 0.5,
+            w: 186.0,
+            h: 26.0,
+        };
+        if dd_prov.y + dd_prov.h > clip_top && dd_prov.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::WeatherProvider),
+                rect: dd_prov,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_prov,
+            cfg.weather_provider.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherProvider)),
+            self.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::WeatherProvider),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(r1, ResetField::WeatherProvider, cfg, theme, clip_top);
+
+        // Optional API Host / Key rows for QWeather or OpenWeatherMap
+        let mut api_row_y = card1.y + row_h * 2.0;
+        if cfg.weather_provider == WeatherProvider::QWeather {
+            self.draw_weather_input_row(
+                Rect {
+                    x: card1.x,
+                    y: api_row_y,
+                    w: card1.w,
+                    h: row_h,
+                },
+                "和风 API Host",
+                "和风控制台专属域名（如 devapi.qweather.com）",
+                WeatherInputField::QWeatherHost,
+                &cfg.weather_qweather_host,
+                "输入 API Host…",
+                false,
+                clip_top,
+                theme,
+            );
+            api_row_y += row_h;
+            self.draw_weather_input_row(
+                Rect {
+                    x: card1.x,
+                    y: api_row_y,
+                    w: card1.w,
+                    h: row_h,
+                },
+                "和风 API Key",
+                "点击输入框粘贴（Ctrl+V）并按回车生效",
+                WeatherInputField::QWeatherKey,
+                &cfg.weather_qweather_key,
+                "输入和风 API Key…",
+                true,
+                clip_top,
+                theme,
+            );
+        } else if cfg.weather_provider == WeatherProvider::OpenWeatherMap {
+            self.draw_weather_input_row(
+                Rect {
+                    x: card1.x,
+                    y: api_row_y,
+                    w: card1.w,
+                    h: row_h,
+                },
+                "OpenWeatherMap Key",
+                "需用户自备付费/个人 Key，点击粘贴（Ctrl+V）生效",
+                WeatherInputField::OwmKey,
+                &cfg.weather_owm_key,
+                "输入 OpenWeatherMap API Key…",
+                true,
+                clip_top,
+                theme,
+            );
+        }
+
+        y += card1_h + 10.0;
+
+        // Card 2: City location mode + manual city search + candidate list
+        let show_manual = !cfg.weather_auto_location;
+        let cand_rows = if show_manual {
+            self.city_candidates.len().min(5)
+        } else {
+            0
+        };
+        let status_h = if !self.city_search_status.is_empty() { 20.0 } else { 0.0 };
+        let card2_h = row_h
+            + if show_manual { 44.0 } else { 0.0 }
+            + status_h
+            + (cand_rows as f32) * 32.0
+            + if cand_rows > 0 { 8.0 } else { 0.0 };
+        let card2 = Rect {
+            x: cx,
+            y,
+            w: cw,
+            h: card2_h,
+        };
+        draw_card(&self.dc, card2, theme);
+
+        let loc_sub = if cfg.weather_auto_location {
+            "自动依据出口 IP 定位所在城市（未匹配手动城市时亦自动回退）".to_string()
+        } else if !cfg.weather_city_name.is_empty() {
+            format!("当前已锁定：{}（可在下方重新检索切换）", cfg.weather_city_name)
+        } else {
+            "请在下方输入城市名并点击检索，选择匹配结果".to_string()
+        };
+        let loc_row = Rect { h: row_h, ..card2 };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            loc_row,
+            IconKind::Eye,
+            "定位城市",
+            &loc_sub,
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            210.0,
+        );
+        let dd_loc = Rect {
+            x: loc_row.x + loc_row.w - 200.0,
+            y: loc_row.y + (row_h - 26.0) * 0.5,
+            w: 162.0,
+            h: 26.0,
+        };
+        if dd_loc.y + dd_loc.h > clip_top && dd_loc.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::WeatherLocationMode),
+                rect: dd_loc,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_loc,
+            if cfg.weather_auto_location {
+                "自动定位（出口 IP）"
+            } else {
+                "手动指定城市"
+            },
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherLocationMode)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::WeatherLocationMode),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(loc_row, ResetField::WeatherLocation, cfg, theme, clip_top);
+
+        let mut inner_y = card2.y + row_h;
+        if show_manual {
+            self.draw_divider(card2.x + 12.0, inner_y, card2.w - 24.0, theme);
+            let input_r = Rect {
+                x: card2.x + 14.0,
+                y: inner_y + 8.0,
+                w: card2.w - 102.0,
+                h: 28.0,
+            };
+            let btn_r = Rect {
+                x: input_r.x + input_r.w + 8.0,
+                y: inner_y + 8.0,
+                w: 66.0,
+                h: 28.0,
+            };
+            let focused = self.focused_input == Some(WeatherInputField::CityQuery);
+            let hovered = self.hovered == Some(ControlId::InputWeather(WeatherInputField::CityQuery));
+            if input_r.y + input_r.h > clip_top && input_r.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone {
+                    id: ControlId::InputWeather(WeatherInputField::CityQuery),
+                    rect: input_r,
+                });
+            }
+            fill_rr(
+                &self.dc,
+                input_r,
+                5.0,
+                if focused {
+                    theme.active_bg
+                } else if hovered {
+                    theme.hover_bg
+                } else {
+                    theme.pill_bg
+                },
+            );
+            stroke_rr(
+                &self.dc,
+                input_r,
+                5.0,
+                if focused { 1.4 } else { 1.0 },
+                if focused {
+                    theme.accent
+                } else {
+                    theme.card_border
+                },
+            );
+            let disp = if self.city_query_buf.is_empty() {
+                if focused { "|".to_string() } else { "输入城市名（如 上海 / Beijing）…".to_string() }
+            } else if focused {
+                format!("{}|", self.city_query_buf)
+            } else {
+                self.city_query_buf.clone()
+            };
+            draw_text_s(
+                &self.dc,
+                &disp,
+                &self.fmt_btn,
+                Rect {
+                    x: input_r.x + 10.0,
+                    y: input_r.y,
+                    w: input_r.w - 20.0,
+                    h: input_r.h,
+                },
+                if self.city_query_buf.is_empty() && !focused {
+                    theme.text_muted
+                } else {
+                    theme.text_primary
+                },
+            );
+            if btn_r.y + btn_r.h > clip_top && btn_r.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone {
+                    id: ControlId::BtnWeatherSearchCity,
+                    rect: btn_r,
+                });
+            }
+            draw_action_button(
+                &self.dc,
+                &mut self.svg,
+                btn_r,
+                IconKind::Eye,
+                if self.city_search_pending { "检索中" } else { "检索" },
+                false,
+                self.hovered == Some(ControlId::BtnWeatherSearchCity),
+                theme,
+                &self.fmt_btn,
+            );
+            inner_y += 44.0;
+        }
+
+        if !self.city_search_status.is_empty() {
+            draw_text_s(
+                &self.dc,
+                &self.city_search_status,
+                &self.fmt_row_sub,
+                Rect {
+                    x: card2.x + 14.0,
+                    y: inner_y,
+                    w: card2.w - 28.0,
+                    h: 18.0,
+                },
+                theme.text_secondary,
+            );
+            inner_y += 20.0;
+        }
+
+        if cand_rows > 0 {
+            for (i, cand) in self.city_candidates.iter().take(5).enumerate() {
+                let cr = Rect {
+                    x: card2.x + 12.0,
+                    y: inner_y + (i as f32) * 32.0,
+                    w: card2.w - 24.0,
+                    h: 28.0,
+                };
+                let id = ControlId::SelectWeatherCity(i);
+                if cr.y + cr.h > clip_top && cr.y < SETTINGS_H_DIP {
+                    self.zones.push(HitZone { id, rect: cr });
+                }
+                let hov = self.hovered == Some(id);
+                fill_rr(&self.dc, cr, 5.0, if hov { theme.hover_bg } else { theme.pill_bg });
+                stroke_rr(&self.dc, cr, 5.0, 1.0, theme.card_border);
+                let label = format!("{}  ·  {}", cand.name, cand.subtitle);
+                draw_text_s(
+                    &self.dc,
+                    &label,
+                    &self.fmt_btn,
+                    Rect {
+                        x: cr.x + 10.0,
+                        y: cr.y,
+                        w: cr.w - 20.0,
+                        h: cr.h,
+                    },
+                    theme.text_primary,
+                );
+            }
+        }
+
+        y += card2_h + 10.0;
+
+        // Card 3: Combination dropdowns for Island layout styles
+        let card3 = Rect {
+            x: cx,
+            y,
+            w: cw,
+            h: row_h * 2.0,
+        };
+        draw_card(&self.dc, card3, theme);
+
+        let p_row = Rect { h: row_h, ..card3 };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            p_row,
+            IconKind::Sparkles,
+            "灵动岛主显示组合",
+            "自由选择图标、城市、天气状况与温度的搭配形态",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            210.0,
+        );
+        let dd_prim = Rect {
+            x: p_row.x + p_row.w - 200.0,
+            y: p_row.y + (row_h - 26.0) * 0.5,
+            w: 162.0,
+            h: 26.0,
+        };
+        if dd_prim.y + dd_prim.h > clip_top && dd_prim.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::WeatherPrimaryLayout),
+                rect: dd_prim,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_prim,
+            cfg.weather_primary_layout.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherPrimaryLayout)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::WeatherPrimaryLayout),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(p_row, ResetField::WeatherPrimaryLayout, cfg, theme, clip_top);
+
+        let e_row = Rect {
+            y: card3.y + row_h,
+            h: row_h,
+            ..card3
+        };
+        self.draw_divider(card3.x + 12.0, e_row.y, card3.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            e_row,
+            IconKind::Sliders,
+            "附加气象数据",
+            "可叠加显示湿度、风速或体感温度",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            210.0,
+        );
+        let dd_extra = Rect {
+            x: e_row.x + e_row.w - 200.0,
+            y: e_row.y + (row_h - 26.0) * 0.5,
+            w: 162.0,
+            h: 26.0,
+        };
+        if dd_extra.y + dd_extra.h > clip_top && dd_extra.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::WeatherExtraMetric),
+                rect: dd_extra,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_extra,
+            cfg.weather_extra_metric.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherExtraMetric)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::WeatherExtraMetric),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(e_row, ResetField::WeatherExtraMetric, cfg, theme, clip_top);
+
+        y += card3.h + 10.0;
+
+        // Card 4: Island display ordering (< >)
+        self.render_widget_order_card(cx, y, cw, WidgetKind::Weather, cfg, theme);
+        let total_bottom = y + 48.0 + self.scroll_y;
+        self.max_scroll_y = (total_bottom - (SETTINGS_H_DIP - 20.0)).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        unsafe {
+            self.dc.PopAxisAlignedClip();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_weather_input_row(
+        &mut self,
+        row: Rect,
+        title: &str,
+        sub: &str,
+        field: WeatherInputField,
+        value: &str,
+        placeholder: &str,
+        mask: bool,
+        clip_top: f32,
+        theme: &Theme,
+    ) {
+        self.draw_divider(row.x + 12.0, row.y, row.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            row,
+            IconKind::Settings,
+            title,
+            sub,
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            234.0,
+        );
+        let box_r = Rect {
+            x: row.x + row.w - 224.0,
+            y: row.y + (row.h - 26.0) * 0.5,
+            w: 210.0,
+            h: 26.0,
+        };
+        let id = ControlId::InputWeather(field);
+        if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone { id, rect: box_r });
+        }
+        let focused = self.focused_input == Some(field);
+        let hovered = self.hovered == Some(id);
+        fill_rr(
+            &self.dc,
+            box_r,
+            5.0,
+            if focused {
+                theme.active_bg
+            } else if hovered {
+                theme.hover_bg
+            } else {
+                theme.pill_bg
+            },
+        );
+        stroke_rr(
+            &self.dc,
+            box_r,
+            5.0,
+            if focused { 1.4 } else { 1.0 },
+            if focused { theme.accent } else { theme.card_border },
+        );
+        let disp = if value.is_empty() {
+            if focused { "|".to_string() } else { placeholder.to_string() }
+        } else if mask && !focused && value.len() > 6 {
+            format!("{}••••{}", &value[..3], &value[value.len() - 3..])
+        } else if focused {
+            format!("{}|", value)
+        } else {
+            value.to_string()
+        };
+        draw_text_s(
+            &self.dc,
+            &disp,
+            &self.fmt_btn,
+            Rect {
+                x: box_r.x + 8.0,
+                y: box_r.y,
+                w: box_r.w - 16.0,
+                h: box_r.h,
+            },
+            if value.is_empty() && !focused {
+                theme.text_muted
+            } else {
+                theme.text_primary
+            },
+        );
+    }
+
     fn render_widget_order_card(
         &mut self,
         cx: f32,
@@ -4494,6 +5410,46 @@ fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {
             let tint = if dark { 0x6616_1210 } else { 0x66F4_F2F0 };
             set_win10_swca_acrylic(hwnd, true, tint);
         }
+    }
+}
+
+fn read_clipboard_unicode() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let text = if !handle.is_null() {
+            let ptr = GlobalLock(handle);
+            let out = if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 512 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                Some(String::from_utf16_lossy(slice))
+            } else {
+                None
+            };
+            let _ = GlobalUnlock(handle);
+            out
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        text
     }
 }
 

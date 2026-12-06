@@ -1821,11 +1821,15 @@ impl IslandWindow {
             && !media.has_session
             && !self.xiaoyu.is_visible()
             && cfg.idle_content == IdleContent::Blank;
+        let weather_snap = &self.widget_monitor.snapshot().weather;
         let (compact_width, widget_base_w) = if widgets_visible {
             if standalone_widgets {
-                (crate::widgets::measure_widgets_standalone_width(cfg), 0.0)
+                (
+                    crate::widgets::measure_widgets_standalone_width(cfg, weather_snap),
+                    0.0,
+                )
             } else {
-                let ext = crate::widgets::measure_widgets_extension_width(cfg);
+                let ext = crate::widgets::measure_widgets_extension_width(cfg, weather_snap);
                 (
                     (base_compact_width + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0),
                     base_compact_width,
@@ -1941,6 +1945,7 @@ impl IslandWindow {
         let a4 = self.morph_spring.update(dt, 0.001);
         let (widget_anim_frame, widget_anim_active) = self.widget_anim.update(
             cfg,
+            &self.widget_monitor.snapshot().weather,
             side_mode,
             standalone_widgets,
             dt,

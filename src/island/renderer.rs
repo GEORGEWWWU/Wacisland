@@ -2195,7 +2195,7 @@ impl IslandRenderer {
         corner_r: f32,
         morph_t: f32,
         compact_width: f32,
-        widget_snapshot: crate::widgets::WidgetSnapshot,
+        widget_snapshot: &crate::widgets::WidgetSnapshot,
         widget_anim: crate::widgets::WidgetAnimFrame,
         standalone_widgets: bool,
         cover_transition: f32,

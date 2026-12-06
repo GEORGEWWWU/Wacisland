@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::logger;
+use crate::weather::{WeatherExtraMetric, WeatherPrimaryLayout, WeatherProvider};
 use crate::widgets::{NetworkWidgetStyle, ResourceWidgetStyle, WidgetKind};
 
 pub const MAX_SPRING_BOUNCE: u32 = 40;
@@ -206,6 +207,18 @@ pub struct AppConfig {
     pub network_show_download: bool,
     pub network_show_upload: bool,
     pub network_style: NetworkWidgetStyle,
+    pub weather_widget_enabled: bool,
+    pub weather_provider: WeatherProvider,
+    pub weather_auto_location: bool,
+    pub weather_city_name: String,
+    pub weather_city_lat: f64,
+    pub weather_city_lon: f64,
+    pub weather_city_id: String,
+    pub weather_qweather_host: String,
+    pub weather_qweather_key: String,
+    pub weather_owm_key: String,
+    pub weather_primary_layout: WeatherPrimaryLayout,
+    pub weather_extra_metric: WeatherExtraMetric,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -275,6 +288,18 @@ impl Default for AppConfig {
             network_show_download: true,
             network_show_upload: true,
             network_style: NetworkWidgetStyle::Stacked,
+            weather_widget_enabled: false,
+            weather_provider: WeatherProvider::OpenMeteo,
+            weather_auto_location: true,
+            weather_city_name: String::new(),
+            weather_city_lat: 0.0,
+            weather_city_lon: 0.0,
+            weather_city_id: String::new(),
+            weather_qweather_host: "devapi.qweather.com".to_string(),
+            weather_qweather_key: String::new(),
+            weather_owm_key: String::new(),
+            weather_primary_layout: WeatherPrimaryLayout::IconTemp,
+            weather_extra_metric: WeatherExtraMetric::None,
             extra: BTreeMap::new(),
         }
     }
@@ -430,6 +455,7 @@ impl AppConfig {
         match kind {
             WidgetKind::Resource => self.resource_widget_enabled,
             WidgetKind::Network => self.network_widget_enabled,
+            WidgetKind::Weather => self.weather_widget_enabled,
         }
     }
 
@@ -439,6 +465,7 @@ impl AppConfig {
         match kind {
             WidgetKind::Resource => self.resource_widget_enabled = enabled,
             WidgetKind::Network => self.network_widget_enabled = enabled,
+            WidgetKind::Weather => self.weather_widget_enabled = enabled,
         }
         if enabled {
             if !self.widget_order.contains(&kind) {

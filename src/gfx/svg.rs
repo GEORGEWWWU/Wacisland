@@ -34,6 +34,7 @@ pub enum IconKind {
     Monitor,
     Gauge,
     Network,
+    Weather,
     ChevronLeft,
     ChevronRight,
 }
@@ -218,6 +219,10 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
         ),
         IconKind::Network => format!(
             r#"<path d="M5.2 10.6A9.8 9.8 0 0 1 18.8 10.6" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><path d="M8.1 13.7A5.6 5.6 0 0 1 15.9 13.7" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="17.2" r="1.45" fill="{c}"/>"#,
+            c = color
+        ),
+        IconKind::Weather => format!(
+            r#"<circle cx="9.2" cy="9.2" r="3.1" fill="none" stroke="{c}" stroke-width="1.8"/><line x1="9.2" y1="3.4" x2="9.2" y2="4.6" stroke="{c}" stroke-width="1.7" stroke-linecap="round"/><line x1="3.4" y1="9.2" x2="4.6" y2="9.2" stroke="{c}" stroke-width="1.7" stroke-linecap="round"/><line x1="5.1" y1="5.1" x2="6" y2="6" stroke="{c}" stroke-width="1.7" stroke-linecap="round"/><path d="M9.5 18.5H17.2A3.3 3.3 0 0 0 17.5 11.9A4.4 4.4 0 0 0 9.1 13.1A2.8 2.8 0 0 0 9.5 18.5Z" fill="none" stroke="{c}" stroke-width="1.8" stroke-linejoin="round"/>"#,
             c = color
         ),
         IconKind::ChevronLeft => format!(
