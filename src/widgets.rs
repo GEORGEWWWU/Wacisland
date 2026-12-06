@@ -403,7 +403,8 @@ impl WidgetMonitor {
             if dt_100ns > 500_000.0 && self.prev_gpu_nodes_len == count {
                 let mut max_util = 0.0f64;
                 for i in 0..count {
-                    let delta = (cur_nodes[i] - self.prev_gpu_nodes[i]).max(0) as f64;
+                    // WDDM node RunningTime counters may be negative/signed cumulative values; use wrapping_sub to avoid overflow.
+                    let delta = cur_nodes[i].wrapping_sub(self.prev_gpu_nodes[i]).max(0) as f64;
                     let util = (delta / dt_100ns) * 100.0;
                     if util > max_util {
                         max_util = util;
@@ -543,8 +544,10 @@ fn probe_primary_gpu_luid(factory: &IDXGIFactory2) -> Option<(LUID, u32)> {
 }
 
 fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64]) -> usize {
-    const D3DKMT_QUERYSTATISTICS_NODE: u32 = 4;
+    // D3DKMT_QUERYSTATISTICS_NODE = 5 (4 is PROCESS_SEGMENT, which returns STATUS_INVALID_PARAMETER with hProcess = 0).
+    const D3DKMT_QUERYSTATISTICS_NODE: u32 = 5;
     let count = node_count.min(64) as usize;
+    let mut ok_nodes = 0usize;
     for node_id in 0..count {
         let mut stats = D3dkmtQueryStatistics {
             query_type: D3DKMT_QUERYSTATISTICS_NODE,
@@ -553,8 +556,9 @@ fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64])
         };
         stats.query_param[0] = node_id as u32;
         let status = unsafe { D3DKMTQueryStatistics(&mut stats) };
-        out[node_id] = if status == 0 {
-            i64::from_ne_bytes([
+        if status == 0 {
+            ok_nodes += 1;
+            out[node_id] = i64::from_ne_bytes([
                 stats.query_result[0],
                 stats.query_result[1],
                 stats.query_result[2],
@@ -563,12 +567,16 @@ fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64])
                 stats.query_result[5],
                 stats.query_result[6],
                 stats.query_result[7],
-            ])
+            ]);
         } else {
-            0
-        };
+            out[node_id] = 0;
+        }
     }
-    count
+    if ok_nodes == 0 {
+        0
+    } else {
+        count
+    }
 }
 
 fn read_memory_load_percent() -> Option<f32> {
@@ -2733,5 +2741,26 @@ mod tests {
         let mut cores = [(0i64, 0i64, 0i64); 64];
         let n = read_per_core_times(&mut cores);
         assert!(n > 0);
+
+        // Verify x64 D3DKMT_QUERYSTATISTICS layout: QueryNode.NodeId starts at offset 800 (24 + 776).
+        let stats = D3dkmtQueryStatistics::default();
+        let base = (&stats as *const D3dkmtQueryStatistics) as usize;
+        let param_off = (&stats.query_param as *const [u32; 8]) as usize - base;
+        assert_eq!(param_off, 800);
+
+        // Verify WDDM GPU node queries succeed on machines with a hardware GPU (skipped on headless CI).
+        if let Ok(factory) = unsafe {
+            windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory2>()
+        } {
+            if let Some((luid, node_count)) = probe_primary_gpu_luid(&factory) {
+                let mut nodes = [0i64; 64];
+                let ok_count = read_gpu_node_running_times(luid, node_count, &mut nodes);
+                assert!(
+                    ok_count > 0,
+                    "D3DKMTQueryStatistics NODE query failed for all {} nodes",
+                    node_count
+                );
+            }
+        }
     }
 }
