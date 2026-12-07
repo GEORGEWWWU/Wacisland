@@ -37,6 +37,7 @@ pub enum IconKind {
     Weather,
     ChevronLeft,
     ChevronRight,
+    Pointer,
 }
 
 /// GPU-native SVG icon cache backed by Direct2D 1.3 `ID2D1SvgDocument`.
@@ -231,6 +232,10 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
         ),
         IconKind::ChevronRight => format!(
             r#"<polyline points="9.5,6.5 15,12 9.5,17.5" fill="none" stroke="{c}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            c = color
+        ),
+        IconKind::Pointer => format!(
+            r#"<path d="M5.5 3.8L18.6 10.6L12.7 12.6L10.3 18.6Z" fill="none" stroke="{c}" stroke-width="1.9" stroke-linejoin="round"/><line x1="13" y1="13" x2="18.2" y2="18.2" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/>"#,
             c = color
         ),
     };

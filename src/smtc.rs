@@ -378,6 +378,17 @@ fn is_dedicated_music_player(aumid: &str) -> bool {
     .any(|k| lower.contains(k))
 }
 
+fn manual_session_score(order: usize, is_playing: bool, is_paused: bool) -> i32 {
+    let state_rank = if is_playing {
+        2
+    } else if is_paused {
+        1
+    } else {
+        0
+    };
+    state_rank * 1_000_000 - (order as i32)
+}
+
 fn pick_session_and_list(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
     auto_select: bool,
@@ -440,19 +451,13 @@ fn pick_session_and_list(
             }
 
             if !auto_select {
-                // Priority follows the configured order: when several selected
-                // targets are available at once, the earlier one wins. Playing state
-                // still breaks ties across idle targets so an active session leads.
+                // Priority follows playback state first (playing > paused > other),
+                // then configured list order (earlier wins) with no score collisions.
                 if let Some(order) = manual_source_ids
                     .iter()
                     .position(|id| id.eq_ignore_ascii_case(&source_id))
                 {
-                    let mut score = (manual_source_ids.len() - order) as i32 * 10;
-                    if is_playing {
-                        score += 100;
-                    } else if is_paused {
-                        score += 10;
-                    }
+                    let score = manual_session_score(order, is_playing, is_paused);
                     if score > best_score {
                         best_score = score;
                         chosen = Some(s);
@@ -843,7 +848,7 @@ fn read_thumbnail_bytes(
     Some(bytes)
 }
 
-fn friendly_app_name(aumid: &str) -> String {
+pub(crate) fn friendly_app_name(aumid: &str) -> String {
     let lower = aumid.to_lowercase();
     if lower.contains("cloudmusic") || lower.contains("netease") || lower.contains("163") {
         "网易云音乐".into()
@@ -888,5 +893,22 @@ fn friendly_app_name(aumid: &str) -> String {
         } else {
             base.to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod manual_score_tests {
+    use super::manual_session_score;
+
+    #[test]
+    fn playback_state_always_beats_order_and_earlier_wins_ties() {
+        // Playing at rank #20 must still beat paused at rank #0
+        assert!(manual_session_score(20, true, false) > manual_session_score(0, false, true));
+        // Paused at rank #20 must still beat stopped at rank #0
+        assert!(manual_session_score(20, false, true) > manual_session_score(0, false, false));
+        // Same state: earlier configured target always wins
+        assert!(manual_session_score(0, true, false) > manual_session_score(1, true, false));
+        assert!(manual_session_score(0, false, true) > manual_session_score(1, false, true));
+        assert!(manual_session_score(0, false, false) > manual_session_score(1, false, false));
     }
 }

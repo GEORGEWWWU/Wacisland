@@ -2509,10 +2509,15 @@ impl SettingsWindow {
                 } else {
                     (anchor.y - popup_h - 4.0).max(8.0)
                 };
+                let popup_w = if kind == DropdownKind::SmtcSession {
+                    anchor.w.max(216.0)
+                } else {
+                    anchor.w
+                };
                 let popup_rect = Rect {
-                    x: anchor.x,
+                    x: anchor.x + anchor.w - popup_w,
                     y: py,
-                    w: anchor.w,
+                    w: popup_w,
                     h: popup_h,
                 };
                 let hov_idx = match self.hovered {
@@ -2522,6 +2527,11 @@ impl SettingsWindow {
                         } else {
                             Some(idx)
                         }
+                    }
+                    Some(ControlId::SmtcSessionMove(idx, _))
+                        if kind == DropdownKind::SmtcSession =>
+                    {
+                        display_order.iter().position(|&c| c == idx)
                     }
                     _ => None,
                 };
@@ -2537,44 +2547,45 @@ impl SettingsWindow {
                     &self.fmt_nav,
                     &multi_selected,
                 );
-                // Selected SMTC targets get ↑/↓ arrows for reordering priority.
-                if kind == DropdownKind::SmtcSession {
-                    let btn = 14.0;
-                    let gap = 2.0;
-                    let right = popup_rect.x + popup_rect.w - 8.0;
+                // When 2+ SMTC targets are selected, draw centered ↑/↓ reorder buttons.
+                let show_reorder =
+                    kind == DropdownKind::SmtcSession && multi_selected.len() > 1;
+                let btn = 15.0;
+                let gap = 2.0;
+                let right = popup_rect.x + popup_rect.w - 7.0;
+                if show_reorder {
                     let total = multi_selected.len();
-                    for (row, &choice_idx) in display_order.iter().enumerate() {
-                        let (source_id, _) = &self.smtc_session_choices[choice_idx];
-                        let is_selected = cfg
-                            .smtc_manual_source_ids
-                            .iter()
-                            .any(|sel| sel.eq_ignore_ascii_case(source_id));
-                        if !is_selected {
-                            continue;
-                        }
-                        // Selected rows are laid out first, so the row index is
-                        // exactly the current priority position.
-                        let order = row;
+                    for (row, &choice_idx) in display_order.iter().take(total).enumerate() {
                         let row_y = popup_rect.y + 3.0 + (row as f32) * item_h;
                         let up = Rect {
                             x: right - btn * 2.0 - gap,
-                            y: row_y + 2.0,
+                            y: row_y + 3.0,
                             w: btn,
-                            h: item_h - 4.0,
+                            h: item_h - 6.0,
                         };
                         let down = Rect {
                             x: right - btn,
-                            y: row_y + 2.0,
+                            y: row_y + 3.0,
                             w: btn,
-                            h: item_h - 4.0,
+                            h: item_h - 6.0,
                         };
+                        let can_up = row > 0;
+                        let can_down = row + 1 < total;
+                        if can_up && self.hovered == Some(ControlId::SmtcSessionMove(choice_idx, -1))
+                        {
+                            fill_rr(&self.dc, up, 3.0, theme.hover_bg);
+                        }
+                        if can_down && self.hovered == Some(ControlId::SmtcSessionMove(choice_idx, 1))
+                        {
+                            fill_rr(&self.dc, down, 3.0, theme.hover_bg);
+                        }
                         draw_text_s(
-                            &self.dc, "↑", &self.fmt_nav, up,
-                            if order > 0 { theme.text_primary } else { theme.text_secondary },
+                            &self.dc, "↑", &self.fmt_badge, up,
+                            if can_up { theme.text_primary } else { theme.text_muted },
                         );
                         draw_text_s(
-                            &self.dc, "↓", &self.fmt_nav, down,
-                            if order + 1 < total { theme.text_primary } else { theme.text_secondary },
+                            &self.dc, "↓", &self.fmt_badge, down,
+                            if can_down { theme.text_primary } else { theme.text_muted },
                         );
                     }
                 }
@@ -2596,39 +2607,28 @@ impl SettingsWindow {
                             h: item_h,
                         },
                     });
-                    if kind == DropdownKind::SmtcSession {
-                        if let Some((source_id, _)) = self.smtc_session_choices.get(choice_idx) {
-                            if cfg
-                                .smtc_manual_source_ids
-                                .iter()
-                                .any(|sel| sel.eq_ignore_ascii_case(source_id))
-                            {
-                                let btn = 14.0;
-                                let gap = 2.0;
-                                let right = popup_rect.x + popup_rect.w - 8.0;
-                                let row_y = popup_rect.y + 3.0 + (row as f32) * item_h;
-                                // Push arrows AFTER the row zone so hit_test (reverse
-                                // iteration) resolves arrows before the whole row.
-                                self.zones.push(HitZone {
-                                    id: ControlId::SmtcSessionMove(choice_idx, -1),
-                                    rect: Rect {
-                                        x: right - btn * 2.0 - gap,
-                                        y: row_y + 2.0,
-                                        w: btn,
-                                        h: item_h - 4.0,
-                                    },
-                                });
-                                self.zones.push(HitZone {
-                                    id: ControlId::SmtcSessionMove(choice_idx, 1),
-                                    rect: Rect {
-                                        x: right - btn,
-                                        y: row_y + 2.0,
-                                        w: btn,
-                                        h: item_h - 4.0,
-                                    },
-                                });
-                            }
-                        }
+                    if show_reorder && row < multi_selected.len() {
+                        let row_y = popup_rect.y + 3.0 + (row as f32) * item_h;
+                        // Push arrows AFTER the row zone so hit_test (reverse
+                        // iteration) resolves arrows before the whole row.
+                        self.zones.push(HitZone {
+                            id: ControlId::SmtcSessionMove(choice_idx, -1),
+                            rect: Rect {
+                                x: right - btn * 2.0 - gap,
+                                y: row_y + 3.0,
+                                w: btn,
+                                h: item_h - 6.0,
+                            },
+                        });
+                        self.zones.push(HitZone {
+                            id: ControlId::SmtcSessionMove(choice_idx, 1),
+                            rect: Rect {
+                                x: right - btn,
+                                y: row_y + 3.0,
+                                w: btn,
+                                h: item_h - 6.0,
+                            },
+                        });
                     }
                 }
             }
@@ -3274,6 +3274,18 @@ impl SettingsWindow {
             let suffix = if s.is_playing { "播放中" } else { "已暂停" };
             self.smtc_session_choices
                 .push((s.source_id.clone(), format!("{} · {}", s.display_name, suffix)));
+        }
+        // Append configured offline targets so users can always reorder or uncheck them
+        for saved_id in &cfg.smtc_manual_source_ids {
+            if !self
+                .smtc_session_choices
+                .iter()
+                .any(|(id, _)| id.eq_ignore_ascii_case(saved_id))
+            {
+                let name = crate::smtc::friendly_app_name(saved_id);
+                self.smtc_session_choices
+                    .push((saved_id.clone(), format!("{} · 未运行", name)));
+            }
         }
 
         // Card 1: Dedicated Lyrics System Container Card (top priority on Media & Idle page)

@@ -201,7 +201,7 @@ impl TrayMenuWindow {
             },
             MenuEntry::Item {
                 cmd_id: MENU_TOGGLE_PASSTHROUGH,
-                icon: IconKind::Eye,
+                icon: IconKind::Pointer,
                 label: "鼠标穿透模式",
                 checked: cfg.mouse_passthrough,
                 danger: false,

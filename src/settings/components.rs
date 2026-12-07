@@ -380,11 +380,9 @@ pub fn draw_dropdown_popup(
     stroke_rr(dc, popup_rect, 6.0, 1.0, theme.card_border);
 
     let pad = 3.0;
-    // In multi-select mode the right edge is reserved for the ↑/↓ reorder
-    // buttons (2 x 14dp + 2dp gap + 8dp inset). Leave a clear gutter so long
-    // session names are clipped before they reach the arrows.
-    let multi_select = !selected_indices.is_empty();
-    let text_right_pad = if multi_select { 52.0 } else { 26.0 };
+    // Reserve right gutter for ↑/↓ reorder buttons only when 2+ items are selected.
+    let has_reorder = selected_indices.len() > 1;
+    let text_right_pad = if has_reorder { 44.0 } else { 26.0 };
     for (i, label) in options.iter().enumerate() {
         let ir = Rect {
             x: popup_rect.x + pad,
@@ -419,7 +417,7 @@ pub fn draw_dropdown_popup(
                 theme.text_secondary
             },
         );
-        if is_sel && !multi_select {
+        if is_sel && !has_reorder {
             svg.draw(
                 dc,
                 IconKind::Check,
