@@ -337,7 +337,7 @@ pub struct IslandWindow {
     collapse_cursor_anchor: Option<(i32, i32)>,
     last_cursor_screen: Option<(i32, i32)>,
     outside_mouse_down: bool,
-    last_idle_minute: u16,
+    last_idle_clock_stamp: u32,
     dragging_seek: bool,
     seek_preview: Option<f32>,
     last_region: Option<PillRegion>,
@@ -574,7 +574,7 @@ impl IslandWindow {
                 collapse_cursor_anchor: None,
                 last_cursor_screen: None,
                 outside_mouse_down: false,
-                last_idle_minute: current_minute_stamp(),
+                last_idle_clock_stamp: current_clock_stamp(false),
                 dragging_seek: false,
                 seek_preview: None,
                 last_region,
@@ -1191,10 +1191,13 @@ impl IslandWindow {
         if !self.is_visible {
             return;
         }
-        // Keep idle clock accurate on minute boundaries without burning CPU
-        let min_now = current_minute_stamp();
-        if min_now != self.last_idle_minute {
-            self.last_idle_minute = min_now;
+        // Keep idle clock accurate on minute/second boundaries without burning CPU
+        let show_secs = !cfg.island_position.is_side()
+            && cfg.idle_content == IdleContent::Time
+            && cfg.idle_time_style.shows_seconds();
+        let clock_stamp = current_clock_stamp(show_secs);
+        if clock_stamp != self.last_idle_clock_stamp {
+            self.last_idle_clock_stamp = clock_stamp;
             if (!cfg.island_position.is_side() && cfg.idle_content == IdleContent::Time)
                 || self.expanded
             {
@@ -2410,6 +2413,13 @@ fn idle_pill_dimensions(cfg: &AppConfig) -> (f32, f32, f32) {
                     134.0 // e.g. "12月2日 12:42 AM"
                 }
             }
+            crate::config::IdleTimeStyle::MonthDayCnSeconds => {
+                if cfg.use_24h_time {
+                    138.0 // e.g. "12月2日 00:42:59"
+                } else {
+                    156.0 // e.g. "12月2日 12:42:59 AM"
+                }
+            }
             crate::config::IdleTimeStyle::YearMonthDaySlash
             | crate::config::IdleTimeStyle::YearMonthDayDash => {
                 if cfg.use_24h_time {
@@ -2439,15 +2449,27 @@ fn idle_pill_dimensions(cfg: &AppConfig) -> (f32, f32, f32) {
                     98.0 // e.g. "12:42 AM"
                 }
             }
+            crate::config::IdleTimeStyle::TimeSecondsOnly => {
+                if cfg.use_24h_time {
+                    96.0 // e.g. "00:42:59"
+                } else {
+                    114.0 // e.g. "12:42:59 AM"
+                }
+            }
         },
         IdleContent::Xiaoyu => XIAOYU_COMPACT_REST_W,
     };
     (w, h, r)
 }
 
-fn current_minute_stamp() -> u16 {
+fn current_clock_stamp(shows_seconds: bool) -> u32 {
     let st = unsafe { GetLocalTime() };
-    st.wHour * 60 + st.wMinute
+    let mins = (st.wHour as u32) * 60 + (st.wMinute as u32);
+    if shows_seconds {
+        mins * 60 + (st.wSecond as u32)
+    } else {
+        mins
+    }
 }
 
 fn canvas_dimensions(position: IslandPosition) -> (f32, f32) {

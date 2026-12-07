@@ -4867,6 +4867,7 @@ fn format_mmss(secs: f64) -> String {
     format!("{:02}:{:02}", m, s)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_local_time_strings(
     year: u16,
     month: u16,
@@ -4874,6 +4875,7 @@ fn format_local_time_strings(
     day_of_week: u16,
     hour: u16,
     minute: u16,
+    second: u16,
     use_24h: bool,
     style: crate::config::IdleTimeStyle,
 ) -> (String, String) {
@@ -4886,18 +4888,30 @@ fn format_local_time_strings(
         5 => "周五",
         _ => "周六",
     };
+    let show_secs = style.shows_seconds();
     let time_part = if use_24h {
-        format!("{:02}:{:02}", hour, minute)
+        if show_secs {
+            format!("{:02}:{:02}:{:02}", hour, minute, second)
+        } else {
+            format!("{:02}:{:02}", hour, minute)
+        }
     } else {
         let h12 = match hour % 12 {
             0 => 12,
             h => h,
         };
         let meridiem = if hour < 12 { "AM" } else { "PM" };
-        format!("{:02}:{:02} {}", h12, minute, meridiem)
+        if show_secs {
+            format!("{:02}:{:02}:{:02} {}", h12, minute, second, meridiem)
+        } else {
+            format!("{:02}:{:02} {}", h12, minute, meridiem)
+        }
     };
     let compact = match style {
-        crate::config::IdleTimeStyle::MonthDayCn => format!("{}月{}日 {}", month, day, time_part),
+        crate::config::IdleTimeStyle::MonthDayCn
+        | crate::config::IdleTimeStyle::MonthDayCnSeconds => {
+            format!("{}月{}日 {}", month, day, time_part)
+        }
         crate::config::IdleTimeStyle::YearMonthDaySlash => {
             format!("{:04}/{:02}/{:02} {}", year, month, day, time_part)
         }
@@ -4910,7 +4924,8 @@ fn format_local_time_strings(
         crate::config::IdleTimeStyle::MonthDayWeek => {
             format!("{}月{}日 {} {}", month, day, week, time_part)
         }
-        crate::config::IdleTimeStyle::TimeOnly => time_part,
+        crate::config::IdleTimeStyle::TimeOnly
+        | crate::config::IdleTimeStyle::TimeSecondsOnly => time_part,
     };
     let date = format!("{}月{}日 {}", month, day, week);
     (compact, date)
@@ -4928,6 +4943,7 @@ fn current_local_time_strings(
         st.wDayOfWeek,
         st.wHour,
         st.wMinute,
+        st.wSecond,
         use_24h,
         style,
     )
@@ -5131,6 +5147,8 @@ mod idle_time_tests {
         let cases = [
             (IdleTimeStyle::MonthDayCn, true, "12月7日 14:05"),
             (IdleTimeStyle::MonthDayCn, false, "12月7日 02:05 PM"),
+            (IdleTimeStyle::MonthDayCnSeconds, true, "12月7日 14:05:09"),
+            (IdleTimeStyle::MonthDayCnSeconds, false, "12月7日 02:05:09 PM"),
             (IdleTimeStyle::YearMonthDaySlash, true, "2026/12/07 14:05"),
             (IdleTimeStyle::YearMonthDaySlash, false, "2026/12/07 02:05 PM"),
             (IdleTimeStyle::MonthDaySlash, true, "12/07 14:05"),
@@ -5141,10 +5159,12 @@ mod idle_time_tests {
             (IdleTimeStyle::MonthDayWeek, false, "12月7日 周一 02:05 PM"),
             (IdleTimeStyle::TimeOnly, true, "14:05"),
             (IdleTimeStyle::TimeOnly, false, "02:05 PM"),
+            (IdleTimeStyle::TimeSecondsOnly, true, "14:05:09"),
+            (IdleTimeStyle::TimeSecondsOnly, false, "02:05:09 PM"),
         ];
         for (style, use_24h, expected) in cases {
             let (compact, date) =
-                format_local_time_strings(2026, 12, 7, 1, 14, 5, use_24h, style);
+                format_local_time_strings(2026, 12, 7, 1, 14, 5, 9, use_24h, style);
             assert_eq!(compact, expected);
             assert_eq!(date, "12月7日 周一");
         }

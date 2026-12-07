@@ -120,11 +120,13 @@ impl DropdownKind {
             Self::TimeFormat => &["24 小时制", "12 小时制"],
             Self::IdleTimeStyle => &[
                 "XX月XX日 XX:XX",
+                "XX月XX日 XX:XX:XX",
                 "20XX/XX/XX XX:XX",
                 "XX/XX XX:XX",
                 "20XX-XX-XX XX:XX",
                 "XX月XX日 周X XX:XX",
                 "仅时间 XX:XX",
+                "仅时间 XX:XX:XX",
             ],
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
@@ -201,11 +203,13 @@ impl DropdownKind {
             }
             Self::IdleTimeStyle => match cfg.idle_time_style {
                 IdleTimeStyle::MonthDayCn => 0,
-                IdleTimeStyle::YearMonthDaySlash => 1,
-                IdleTimeStyle::MonthDaySlash => 2,
-                IdleTimeStyle::YearMonthDayDash => 3,
-                IdleTimeStyle::MonthDayWeek => 4,
-                IdleTimeStyle::TimeOnly => 5,
+                IdleTimeStyle::MonthDayCnSeconds => 1,
+                IdleTimeStyle::YearMonthDaySlash => 2,
+                IdleTimeStyle::MonthDaySlash => 3,
+                IdleTimeStyle::YearMonthDayDash => 4,
+                IdleTimeStyle::MonthDayWeek => 5,
+                IdleTimeStyle::TimeOnly => 6,
+                IdleTimeStyle::TimeSecondsOnly => 7,
             },
             Self::ToastSound => match cfg.toast_sound {
                 ToastSound::Telegram => 0,
@@ -325,11 +329,13 @@ impl DropdownKind {
             Self::IdleTimeStyle => {
                 let v = match idx {
                     0 => IdleTimeStyle::MonthDayCn,
-                    1 => IdleTimeStyle::YearMonthDaySlash,
-                    2 => IdleTimeStyle::MonthDaySlash,
-                    3 => IdleTimeStyle::YearMonthDayDash,
-                    4 => IdleTimeStyle::MonthDayWeek,
-                    5 => IdleTimeStyle::TimeOnly,
+                    1 => IdleTimeStyle::MonthDayCnSeconds,
+                    2 => IdleTimeStyle::YearMonthDaySlash,
+                    3 => IdleTimeStyle::MonthDaySlash,
+                    4 => IdleTimeStyle::YearMonthDayDash,
+                    5 => IdleTimeStyle::MonthDayWeek,
+                    6 => IdleTimeStyle::TimeOnly,
+                    7 => IdleTimeStyle::TimeSecondsOnly,
                     _ => return false,
                 };
                 if cfg.idle_time_style != v {
@@ -5704,16 +5710,18 @@ mod tests {
         assert!(cfg.use_24h_time);
 
         let style_dd = DropdownKind::IdleTimeStyle;
-        assert_eq!(style_dd.options().len(), 6);
+        assert_eq!(style_dd.options().len(), 8);
         assert_eq!(style_dd.selected_index(&cfg), 0);
 
         for (idx, expected) in [
             (0, IdleTimeStyle::MonthDayCn),
-            (1, IdleTimeStyle::YearMonthDaySlash),
-            (2, IdleTimeStyle::MonthDaySlash),
-            (3, IdleTimeStyle::YearMonthDayDash),
-            (4, IdleTimeStyle::MonthDayWeek),
-            (5, IdleTimeStyle::TimeOnly),
+            (1, IdleTimeStyle::MonthDayCnSeconds),
+            (2, IdleTimeStyle::YearMonthDaySlash),
+            (3, IdleTimeStyle::MonthDaySlash),
+            (4, IdleTimeStyle::YearMonthDayDash),
+            (5, IdleTimeStyle::MonthDayWeek),
+            (6, IdleTimeStyle::TimeOnly),
+            (7, IdleTimeStyle::TimeSecondsOnly),
         ] {
             if idx == 0 {
                 assert!(!style_dd.apply_index(idx, &mut cfg));
@@ -5723,13 +5731,13 @@ mod tests {
             assert_eq!(cfg.idle_time_style, expected);
             assert_eq!(style_dd.selected_index(&cfg), idx);
         }
-        assert!(!style_dd.apply_index(6, &mut cfg));
+        assert!(!style_dd.apply_index(8, &mut cfg));
 
         assert!(DropdownKind::TimeFormat.apply_index(1, &mut cfg));
         assert!(!cfg.use_24h_time);
 
         let saved: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(saved.idle_time_style, IdleTimeStyle::TimeOnly);
+        assert_eq!(saved.idle_time_style, IdleTimeStyle::TimeSecondsOnly);
         assert!(!saved.use_24h_time);
 
         assert!(!ResetField::IdleContent.is_modified(&cfg));

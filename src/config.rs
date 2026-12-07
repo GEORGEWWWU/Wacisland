@@ -112,11 +112,19 @@ pub enum SideIdleContent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IdleTimeStyle {
     MonthDayCn,
+    MonthDayCnSeconds,
     YearMonthDaySlash,
     MonthDaySlash,
     YearMonthDayDash,
     MonthDayWeek,
     TimeOnly,
+    TimeSecondsOnly,
+}
+
+impl IdleTimeStyle {
+    pub fn shows_seconds(self) -> bool {
+        matches!(self, Self::MonthDayCnSeconds | Self::TimeSecondsOnly)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
