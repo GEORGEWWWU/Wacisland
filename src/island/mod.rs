@@ -318,6 +318,7 @@ pub struct IslandWindow {
     pub is_visible: bool,
     fullscreen_blocked: bool,
     fullscreen_last_checked: Option<Instant>,
+    topmost_last_checked: Option<Instant>,
     passthrough_ex_style_active: bool,
     passthrough_hovered: bool,
     passthrough_fade: f32,
@@ -559,6 +560,7 @@ impl IslandWindow {
                 is_visible: false,
                 fullscreen_blocked: false,
                 fullscreen_last_checked: None,
+                topmost_last_checked: None,
                 passthrough_ex_style_active: cfg.mouse_passthrough,
                 passthrough_hovered: false,
                 passthrough_fade: 1.0,
@@ -956,7 +958,25 @@ impl IslandWindow {
         self.ensure_topmost_if_needed(None);
     }
 
-    /// Event-driven, fullscreen-safe topmost check & repair (zero polling, zero redundant DWM churn).
+    /// Lightweight 4 Hz taskbar/Z-order watchdog for silent Explorer `Shell_TrayWnd` raises
+    /// that do not fire `EVENT_SYSTEM_FOREGROUND`. Zero allocations and zero `SetWindowPos`
+    /// calls when the island is already above the foreground window and taskbar.
+    pub fn poll_topmost(&mut self, own_overlay: Option<HWND>) {
+        if !self.is_visible || self.fullscreen_blocked || own_overlay.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .topmost_last_checked
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.topmost_last_checked = Some(now);
+        self.ensure_topmost_if_needed(own_overlay);
+    }
+
+    /// Event-driven, fullscreen-safe topmost check & repair (zero redundant DWM churn).
     pub fn ensure_topmost_if_needed(&self, own_overlay: Option<HWND>) {
         if !self.is_visible {
             return;

@@ -700,6 +700,8 @@ unsafe extern "system" fn island_wndproc(
             WM_TIMER => {
                 if wparam.0 == TIMER_CURSOR_POLL_ID {
                     app.island.refresh_fullscreen(&app.cfg);
+                    let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
+                    app.island.poll_topmost(own_overlay);
                     app.island.poll_cursor(&app.cfg);
                     app.island.poll_liquid_glass(&app.gpu, &app.cfg);
                     let snap = app.smtc.snapshot();
