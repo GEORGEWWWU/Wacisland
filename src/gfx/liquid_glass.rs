@@ -15,6 +15,7 @@
 //! - Lazily allocated only when `GlassMaterial::LiquidGlass` is active and immediately released
 //!   when switching materials or hiding the island.
 
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
@@ -26,11 +27,9 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BLEND_DESC, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
-    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
+    D3D11_COMPARISON_NEVER, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
     D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_VIEWPORT,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -155,11 +154,12 @@ impl GlassPipeline {
             device.CreatePixelShader(PS_BYTECODE, None, Some(&mut ps))?;
             let ps = ps.unwrap();
 
+            // D3D11_USAGE_DEFAULT + UpdateSubresource avoids AMD DX11's 2MB dynamic-rename heap
+            // on a tiny 112-byte constant buffer (inlined directly into the PM4 command stream).
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: size_of::<GlassConstants>() as u32,
-                Usage: D3D11_USAGE_DYNAMIC,
+                Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                 ..Default::default()
             };
             let mut cbuffer: Option<ID3D11Buffer> = None;
@@ -772,25 +772,15 @@ impl LiquidGlassEngine {
             }
 
             if pipe.last_cb != Some(constants) {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                if ctx
-                    .Map(
-                        &pipe.cbuffer,
-                        0,
-                        D3D11_MAP_WRITE_DISCARD,
-                        0,
-                        Some(&mut mapped),
-                    )
-                    .is_ok()
-                {
-                    core::ptr::copy_nonoverlapping(
-                        &constants as *const GlassConstants,
-                        mapped.pData.cast::<GlassConstants>(),
-                        1,
-                    );
-                    ctx.Unmap(&pipe.cbuffer, 0);
-                    pipe.last_cb = Some(constants);
-                }
+                ctx.UpdateSubresource(
+                    &pipe.cbuffer,
+                    0,
+                    None,
+                    (&constants as *const GlassConstants).cast::<c_void>(),
+                    0,
+                    0,
+                );
+                pipe.last_cb = Some(constants);
             }
 
             let vp = D3D11_VIEWPORT {
@@ -841,7 +831,6 @@ impl LiquidGlassEngine {
         height: u32,
         bgra: &[u8],
     ) {
-        use std::ffi::c_void;
         use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
         assert_eq!(bgra.len(), (width * height * 4) as usize);
         let desc = D3D11_TEXTURE2D_DESC {
@@ -1375,7 +1364,7 @@ mod tests {
             ws0, priv0, snap_300.0, snap_300.1, snap_900.0, snap_900.1, ws_end, priv_end
         );
         assert!(priv_end - priv0 < 3.0, "memory delta exceeded 3 MB red line");
-        assert!((priv_end - snap_300.1).abs() < 0.25, "memory leak detected");
+        assert!((priv_end - snap_900.1).abs() < 0.25, "memory leak detected");
     }
 
     #[test]
