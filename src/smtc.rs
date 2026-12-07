@@ -118,16 +118,16 @@ pub enum MediaCommand {
 
 pub struct SmtcController {
     state: Arc<Mutex<Arc<MediaSnapshot>>>,
-    selection: Arc<Mutex<(bool, String, String)>>,
+    selection: Arc<Mutex<(bool, Vec<String>, String)>>,
     cmd_tx: Sender<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
 }
 
 impl SmtcController {
-    pub fn start(auto_select: bool, manual_source_id: String) -> Self {
+    pub fn start(auto_select: bool, manual_source_ids: Vec<String>) -> Self {
         let state = Arc::new(Mutex::new(Arc::new(MediaSnapshot::default())));
-        let selection = Arc::new(Mutex::new((auto_select, manual_source_id, String::new())));
+        let selection = Arc::new(Mutex::new((auto_select, manual_source_ids, String::new())));
         let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCommand>();
         let stop = Arc::new(AtomicBool::new(false));
         let notify_hwnd = Arc::new(Mutex::new(0isize));
@@ -153,10 +153,10 @@ impl SmtcController {
         }
     }
 
-    pub fn set_selection(&self, auto: bool, manual_source_id: String) {
+    pub fn set_selection(&self, auto: bool, manual_source_ids: Vec<String>) {
         let changed = if let Ok(mut guard) = self.selection.lock() {
-            if guard.0 != auto || guard.1 != manual_source_id || !guard.2.is_empty() {
-                *guard = (auto, manual_source_id, String::new());
+            if guard.0 != auto || guard.1 != manual_source_ids || !guard.2.is_empty() {
+                *guard = (auto, manual_source_ids, String::new());
                 true
             } else {
                 false
@@ -234,7 +234,7 @@ fn post_notify(notify_hwnd: &Arc<Mutex<isize>>) {
 
 fn smtc_worker_loop(
     state: Arc<Mutex<Arc<MediaSnapshot>>>,
-    selection: Arc<Mutex<(bool, String, String)>>,
+    selection: Arc<Mutex<(bool, Vec<String>, String)>>,
     cmd_rx: Receiver<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
@@ -282,10 +282,10 @@ fn smtc_worker_loop(
         let wait_time = poll_interval.saturating_sub(last_poll.elapsed());
         let force_refresh;
 
-        let (auto_select, manual_source_id, override_source_id) = selection
+        let (auto_select, manual_source_ids, override_source_id) = selection
             .lock()
             .map(|g| g.clone())
-            .unwrap_or((true, String::new(), String::new()));
+            .unwrap_or((true, Vec::new(), String::new()));
 
         match cmd_rx.recv_timeout(wait_time) {
             Ok(MediaCommand::Refresh) => force_refresh = true,
@@ -294,7 +294,7 @@ fn smtc_worker_loop(
                     let (chosen, _, _) = pick_session_and_list(
                         mgr,
                         auto_select,
-                        &manual_source_id,
+                        &manual_source_ids,
                         &override_source_id,
                         &last_active_app_id,
                     );
@@ -318,10 +318,10 @@ fn smtc_worker_loop(
 
         if force_refresh {
             last_poll = Instant::now();
-            let (auto_select, manual_source_id, override_source_id) = selection
+            let (auto_select, manual_source_ids, override_source_id) = selection
                 .lock()
                 .map(|g| g.clone())
-                .unwrap_or((true, String::new(), String::new()));
+                .unwrap_or((true, Vec::new(), String::new()));
             if let Some(ref mgr) = manager {
                 let clear_override = poll_smtc(
                     mgr,
@@ -332,7 +332,7 @@ fn smtc_worker_loop(
                     &mut cover,
                     &mut track_rev,
                     auto_select,
-                    &manual_source_id,
+                    &manual_source_ids,
                     &override_source_id,
                 );
                 if clear_override {
@@ -381,7 +381,7 @@ fn is_dedicated_music_player(aumid: &str) -> bool {
 fn pick_session_and_list(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
     auto_select: bool,
-    manual_source_id: &str,
+    manual_source_ids: &[String],
     override_source_id: &str,
     last_active_app_id: &str,
 ) -> (Option<GlobalSystemMediaTransportControlsSession>, Vec<SmtcSessionEntry>, bool) {
@@ -440,10 +440,19 @@ fn pick_session_and_list(
             }
 
             if !auto_select {
-                if !manual_source_id.is_empty()
-                    && source_id.eq_ignore_ascii_case(manual_source_id)
+                // Priority follows the configured order: when several selected
+                // targets are available at once, the earlier one wins. Playing state
+                // still breaks ties across idle targets so an active session leads.
+                if let Some(order) = manual_source_ids
+                    .iter()
+                    .position(|id| id.eq_ignore_ascii_case(&source_id))
                 {
-                    let score = if is_playing { 2 } else { 1 };
+                    let mut score = (manual_source_ids.len() - order) as i32 * 10;
+                    if is_playing {
+                        score += 100;
+                    } else if is_paused {
+                        score += 10;
+                    }
                     if score > best_score {
                         best_score = score;
                         chosen = Some(s);
@@ -608,13 +617,13 @@ fn poll_smtc(
     cover: &mut CoverState,
     track_rev: &mut u64,
     auto_select: bool,
-    manual_source_id: &str,
+    manual_source_ids: &[String],
     override_source_id: &str,
 ) -> bool {
     let (chosen, available_sessions, override_expired) = pick_session_and_list(
         mgr,
         auto_select,
-        manual_source_id,
+        manual_source_ids,
         override_source_id,
         last_active_app_id,
     );

@@ -634,7 +634,7 @@ impl ResetField {
             Self::ManualScale => cfg.manual_scale_percent != def.manual_scale_percent,
             Self::CompactTitle => cfg.show_compact_title != def.show_compact_title,
             Self::SmtcAutoSelect => cfg.smtc_auto_select != def.smtc_auto_select,
-            Self::SmtcManualSession => cfg.smtc_manual_source_id != def.smtc_manual_source_id,
+            Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
             Self::ShowIdle => cfg.show_when_idle != def.show_when_idle,
             Self::IdleContent => {
@@ -740,7 +740,7 @@ impl ResetField {
             Self::ManualScale => cfg.manual_scale_percent = def.manual_scale_percent,
             Self::CompactTitle => cfg.show_compact_title = def.show_compact_title,
             Self::SmtcAutoSelect => cfg.smtc_auto_select = def.smtc_auto_select,
-            Self::SmtcManualSession => cfg.smtc_manual_source_id = def.smtc_manual_source_id,
+            Self::SmtcManualSession => cfg.smtc_manual_source_ids.clone_from(&def.smtc_manual_source_ids),
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
             Self::ShowIdle => cfg.show_when_idle = def.show_when_idle,
             Self::IdleContent => {
@@ -876,6 +876,8 @@ pub enum ControlId {
     BtnLyricOffsetPlus,
     Dropdown(DropdownKind),
     DropdownOption(DropdownKind, usize),
+    /// Reorder a selected SMTC session: (row index, -1 = move up, +1 = move down).
+    SmtcSessionMove(usize, i32),
     ResetParam(ResetField),
     SliderExpandDelay,
     SliderCollapseDelay,
@@ -1309,6 +1311,7 @@ impl SettingsWindow {
                     | ControlId::BtnLyricOffsetPlus
                     | ControlId::Dropdown(_)
                     | ControlId::DropdownOption(_, _)
+                    | ControlId::SmtcSessionMove(_, _)
                     | ControlId::ResetParam(_)
                     | ControlId::SliderBlur
                     | ControlId::SliderOpacity
@@ -1404,9 +1407,73 @@ impl SettingsWindow {
         if hit != ControlId::BtnResetDefaults {
             self.reset_confirm_pending = false;
         }
+        // Any click outside the dropdown family dismisses the popup.
+        if !matches!(
+            hit,
+            ControlId::Dropdown(_)
+                | ControlId::DropdownOption(_, _)
+                | ControlId::SmtcSessionMove(_, _)
+        ) {
+            self.open_dropdown = None;
+        }
+
+        // Reorder a selected SMTC target; the popup stays open for further edits.
+        if let ControlId::SmtcSessionMove(idx, delta) = hit {
+            if let Some((source_id, _)) = self.smtc_session_choices.get(idx) {
+                if let Some(pos) = cfg
+                    .smtc_manual_source_ids
+                    .iter()
+                    .position(|id| id.eq_ignore_ascii_case(source_id))
+                {
+                    let target = if delta < 0 {
+                        pos.saturating_sub(1)
+                    } else {
+                        (pos + 1).min(cfg.smtc_manual_source_ids.len() - 1)
+                    };
+                    if target != pos {
+                        cfg.smtc_manual_source_ids.swap(pos, target);
+                        cfg.save();
+                        logger::info(
+                            "SETTINGS",
+                            &format!("SMTC target priority -> {} moved to #{}", source_id, target + 1),
+                        );
+                        return SettingsAction::ConfigChanged;
+                    }
+                }
+            }
+            return SettingsAction::None;
+        }
 
         // If a dropdown popup is open, handle option selection or dismiss first
         if let ControlId::DropdownOption(kind, idx) = hit {
+            // Manual SMTC sessions are multi-select: toggling a row keeps the popup
+            // open so several targets can be picked in one pass.
+            if kind == DropdownKind::SmtcSession {
+                if let Some((source_id, label)) = self.smtc_session_choices.get(idx) {
+                    if let Some(pos) = cfg
+                        .smtc_manual_source_ids
+                        .iter()
+                        .position(|id| id.eq_ignore_ascii_case(source_id))
+                    {
+                        cfg.smtc_manual_source_ids.remove(pos);
+                        logger::info(
+                            "SETTINGS",
+                            &format!("Manual SMTC session removed -> {} ({})", label, source_id),
+                        );
+                    } else {
+                        cfg.smtc_manual_source_ids.push(source_id.clone());
+                        logger::info(
+                            "SETTINGS",
+                            &format!("Manual SMTC session added -> {} ({})", label, source_id),
+                        );
+                    }
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                // Clicking the empty-state placeholder dismisses the popup.
+                self.open_dropdown = None;
+                return SettingsAction::None;
+            }
             self.open_dropdown = None;
             if kind == DropdownKind::TargetMonitor {
                 if let Some((mon_id, label)) = self.monitor_choices.get(idx) {
@@ -1421,17 +1488,6 @@ impl SettingsWindow {
                                 if mon_id.is_empty() { "primary" } else { mon_id }
                             ),
                         );
-                        return SettingsAction::ConfigChanged;
-                    }
-                }
-                return SettingsAction::None;
-            }
-            if kind == DropdownKind::SmtcSession {
-                if let Some((source_id, label)) = self.smtc_session_choices.get(idx) {
-                    if !cfg.smtc_manual_source_id.eq_ignore_ascii_case(source_id) {
-                        cfg.smtc_manual_source_id = source_id.clone();
-                        cfg.save();
-                        logger::info("SETTINGS", &format!("Manual SMTC session -> {} ({})", label, source_id));
                         return SettingsAction::ConfigChanged;
                     }
                 }
@@ -1629,9 +1685,9 @@ impl SettingsWindow {
             }
             ControlId::ToggleSmtcAutoSelect => {
                 cfg.smtc_auto_select = !cfg.smtc_auto_select;
-                if !cfg.smtc_auto_select && cfg.smtc_manual_source_id.is_empty() {
+                if !cfg.smtc_auto_select && cfg.smtc_manual_source_ids.is_empty() {
                     if let Some((first_id, _)) = self.smtc_session_choices.first() {
-                        cfg.smtc_manual_source_id = first_id.clone();
+                        cfg.smtc_manual_source_ids.push(first_id.clone());
                     }
                 }
                 logger::info("SETTINGS", &format!("SMTC auto select -> {}", cfg.smtc_auto_select));
@@ -1790,7 +1846,9 @@ impl SettingsWindow {
                 logger::info("SETTINGS", &format!("Lyrics offset -> {:.1}s", cfg.lyrics_offset_secs));
                 SettingsAction::ConfigChanged
             }
-            ControlId::Dropdown(_) | ControlId::DropdownOption(_, _) => SettingsAction::None,
+            ControlId::Dropdown(_)
+            | ControlId::DropdownOption(_, _)
+            | ControlId::SmtcSessionMove(_, _) => SettingsAction::None,
             ControlId::BtnOpenRepo => {
                 open_url("https://github.com/GEORGEWWWU/Wacisland");
                 SettingsAction::None
@@ -2358,38 +2416,73 @@ impl SettingsWindow {
 
             // Render active floating dropdown popup LAST so it layers above all cards & intercepts clicks
             if let Some((kind, anchor)) = self.open_dropdown {
-                let dynamic_labels: Vec<&str> = if kind == DropdownKind::SmtcSession {
+                // Multi-select list: selected sessions are shown first in priority
+                // order, so the physical row order itself conveys the ranking.
+                // Unselected sessions follow in discovery order.
+                let display_order: Vec<usize> = if kind == DropdownKind::SmtcSession {
+                    let mut order: Vec<usize> = cfg
+                        .smtc_manual_source_ids
+                        .iter()
+                        .filter_map(|sel| {
+                            self.smtc_session_choices
+                                .iter()
+                                .position(|(id, _)| id.eq_ignore_ascii_case(sel))
+                        })
+                        .collect();
+                    for i in 0..self.smtc_session_choices.len() {
+                        if !order.contains(&i) {
+                            order.push(i);
+                        }
+                    }
+                    order
+                } else {
+                    Vec::new()
+                };
+                let dynamic_labels: Vec<String> = if kind == DropdownKind::SmtcSession {
                     if self.smtc_session_choices.is_empty() {
-                        vec!["暂无活跃会话"]
+                        vec!["暂无活跃会话".to_string()]
                     } else {
-                        self.smtc_session_choices
+                        display_order
                             .iter()
-                            .map(|(_, label)| label.as_str())
+                            .map(|&i| self.smtc_session_choices[i].1.clone())
                             .collect()
                     }
                 } else if kind == DropdownKind::TargetMonitor {
                     if self.monitor_choices.is_empty() {
-                        vec!["跟随主显示器"]
+                        vec!["跟随主显示器".to_string()]
                     } else {
                         self.monitor_choices
                             .iter()
-                            .map(|(_, label)| label.as_str())
+                            .map(|(_, label)| label.clone())
                             .collect()
                     }
                 } else {
                     Vec::new()
                 };
+                let label_refs: Vec<&str> = dynamic_labels.iter().map(String::as_str).collect();
                 let options: &[&str] =
                     if kind == DropdownKind::SmtcSession || kind == DropdownKind::TargetMonitor {
-                        &dynamic_labels
+                        &label_refs
                     } else {
                         kind.options()
                     };
-                let selected_idx = if kind == DropdownKind::SmtcSession {
-                    self.smtc_session_choices
+                let multi_selected: Vec<usize> = if kind == DropdownKind::SmtcSession {
+                    display_order
                         .iter()
-                        .position(|(id, _)| id.eq_ignore_ascii_case(&cfg.smtc_manual_source_id))
-                        .unwrap_or(0)
+                        .enumerate()
+                        .filter(|(_, &choice_idx)| {
+                            let (id, _) = &self.smtc_session_choices[choice_idx];
+                            cfg.smtc_manual_source_ids
+                                .iter()
+                                .any(|sel| sel.eq_ignore_ascii_case(id))
+                        })
+                        .map(|(row, _)| row)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let selected_idx = if kind == DropdownKind::SmtcSession {
+                    multi_selected.first().copied().unwrap_or(usize::MAX)
                 } else if kind == DropdownKind::TargetMonitor {
                     if cfg.target_monitor_id.is_empty() {
                         0
@@ -2423,7 +2516,13 @@ impl SettingsWindow {
                     h: popup_h,
                 };
                 let hov_idx = match self.hovered {
-                    Some(ControlId::DropdownOption(k, idx)) if k == kind => Some(idx),
+                    Some(ControlId::DropdownOption(k, idx)) if k == kind => {
+                        if kind == DropdownKind::SmtcSession {
+                            display_order.iter().position(|&c| c == idx)
+                        } else {
+                            Some(idx)
+                        }
+                    }
                     _ => None,
                 };
                 draw_dropdown_popup(
@@ -2436,17 +2535,101 @@ impl SettingsWindow {
                     hov_idx,
                     &theme,
                     &self.fmt_nav,
+                    &multi_selected,
                 );
-                for i in 0..options.len() {
+                // Selected SMTC targets get ↑/↓ arrows for reordering priority.
+                if kind == DropdownKind::SmtcSession {
+                    let btn = 14.0;
+                    let gap = 2.0;
+                    let right = popup_rect.x + popup_rect.w - 8.0;
+                    let total = multi_selected.len();
+                    for (row, &choice_idx) in display_order.iter().enumerate() {
+                        let (source_id, _) = &self.smtc_session_choices[choice_idx];
+                        let is_selected = cfg
+                            .smtc_manual_source_ids
+                            .iter()
+                            .any(|sel| sel.eq_ignore_ascii_case(source_id));
+                        if !is_selected {
+                            continue;
+                        }
+                        // Selected rows are laid out first, so the row index is
+                        // exactly the current priority position.
+                        let order = row;
+                        let row_y = popup_rect.y + 3.0 + (row as f32) * item_h;
+                        let up = Rect {
+                            x: right - btn * 2.0 - gap,
+                            y: row_y + 2.0,
+                            w: btn,
+                            h: item_h - 4.0,
+                        };
+                        let down = Rect {
+                            x: right - btn,
+                            y: row_y + 2.0,
+                            w: btn,
+                            h: item_h - 4.0,
+                        };
+                        draw_text_s(
+                            &self.dc, "↑", &self.fmt_nav, up,
+                            if order > 0 { theme.text_primary } else { theme.text_secondary },
+                        );
+                        draw_text_s(
+                            &self.dc, "↓", &self.fmt_nav, down,
+                            if order + 1 < total { theme.text_primary } else { theme.text_secondary },
+                        );
+                    }
+                }
+
+                for row in 0..options.len() {
+                    // Hit zones keep the original choices index as id so the
+                    // click handlers stay valid after display reordering.
+                    let choice_idx = if kind == DropdownKind::SmtcSession {
+                        display_order.get(row).copied().unwrap_or(row)
+                    } else {
+                        row
+                    };
                     self.zones.push(HitZone {
-                        id: ControlId::DropdownOption(kind, i),
+                        id: ControlId::DropdownOption(kind, choice_idx),
                         rect: Rect {
                             x: popup_rect.x + 3.0,
-                            y: popup_rect.y + 3.0 + (i as f32) * item_h,
+                            y: popup_rect.y + 3.0 + (row as f32) * item_h,
                             w: popup_rect.w - 6.0,
                             h: item_h,
                         },
                     });
+                    if kind == DropdownKind::SmtcSession {
+                        if let Some((source_id, _)) = self.smtc_session_choices.get(choice_idx) {
+                            if cfg
+                                .smtc_manual_source_ids
+                                .iter()
+                                .any(|sel| sel.eq_ignore_ascii_case(source_id))
+                            {
+                                let btn = 14.0;
+                                let gap = 2.0;
+                                let right = popup_rect.x + popup_rect.w - 8.0;
+                                let row_y = popup_rect.y + 3.0 + (row as f32) * item_h;
+                                // Push arrows AFTER the row zone so hit_test (reverse
+                                // iteration) resolves arrows before the whole row.
+                                self.zones.push(HitZone {
+                                    id: ControlId::SmtcSessionMove(choice_idx, -1),
+                                    rect: Rect {
+                                        x: right - btn * 2.0 - gap,
+                                        y: row_y + 2.0,
+                                        w: btn,
+                                        h: item_h - 4.0,
+                                    },
+                                });
+                                self.zones.push(HitZone {
+                                    id: ControlId::SmtcSessionMove(choice_idx, 1),
+                                    rect: Rect {
+                                        x: right - btn,
+                                        y: row_y + 2.0,
+                                        w: btn,
+                                        h: item_h - 4.0,
+                                    },
+                                });
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3298,24 +3481,36 @@ impl SettingsWindow {
             draw_setting_row_header(
                 &self.dc, &mut self.svg, rm, IconKind::Music,
                 "手动选择媒体会话",
-                "锁定指定播放器的 SMTC 媒体控制会话",
+                "可勾选多个目标，自动跟随其中正在播放的会话",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
             );
             let dd_smtc = Rect { x: rm.x + rm.w - 196.0, y: rm.y + (row_h - 26.0) * 0.5, w: 156.0, h: 26.0 };
-            let current_label = self
-                .smtc_session_choices
-                .iter()
-                .find(|(id, _)| id.eq_ignore_ascii_case(&cfg.smtc_manual_source_id))
-                .map(|(_, label)| label.as_str())
-                .unwrap_or(if cfg.smtc_manual_source_id.is_empty() {
-                    if self.smtc_session_choices.is_empty() { "暂无活跃会话" } else { "请选择会话" }
+            let selected_count = cfg.smtc_manual_source_ids.len();
+            let first_label = cfg.smtc_manual_source_ids.first().and_then(|sel| {
+                self.smtc_session_choices
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(sel))
+                    .map(|(_, label)| label.as_str())
+            });
+            let current_label = if selected_count == 0 {
+                if self.smtc_session_choices.is_empty() {
+                    "暂无活跃会话".to_string()
                 } else {
-                    "目标会话未运行"
-                });
+                    "请选择会话".to_string()
+                }
+            } else if selected_count == 1 {
+                first_label.map(str::to_string).unwrap_or_else(|| "目标会话未运行".to_string())
+            } else {
+                // Show the top-priority target so the ranking is visible even
+                // while the dropdown is collapsed.
+                first_label
+                    .map(|label| format!("{} +{}", label, selected_count - 1))
+                    .unwrap_or_else(|| format!("已选 {} 个会话", selected_count))
+            };
             push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::SmtcSession), dd_smtc);
             draw_dropdown(
                 &self.dc, &mut self.svg, dd_smtc,
-                current_label,
+                &current_label,
                 matches!(self.open_dropdown, Some((DropdownKind::SmtcSession, _))),
                 self.hovered == Some(ControlId::Dropdown(DropdownKind::SmtcSession)),
                 theme, &self.fmt_nav,

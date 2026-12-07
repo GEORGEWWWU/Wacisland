@@ -299,7 +299,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         ),
     );
     let comp_host = CompositionHost::new()?;
-    let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_id.clone());
+    let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_ids.clone());
     let lyrics = LyricController::start();
     let toast = ToastController::start(cfg.toast_enabled);
     let power = PowerMonitor::new();
@@ -1150,7 +1150,7 @@ unsafe extern "system" fn settings_wndproc(
                         app.toast.set_enabled(app.cfg.toast_enabled);
                         app.smtc.set_selection(
                             app.cfg.smtc_auto_select,
-                            app.cfg.smtc_manual_source_id.clone(),
+                            app.cfg.smtc_manual_source_ids.clone(),
                         );
                         let snap = app.smtc.snapshot();
                         app.lyrics.sync_media(&snap, &app.cfg);

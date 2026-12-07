@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -168,6 +168,30 @@ pub enum LyricTransition {
     SlideWaveBlur,
 }
 
+/// Accepts both the new list form and the legacy single-string form of manual SMTC sessions.
+fn deserialize_smtc_manual_source_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Sources {
+        List(Vec<String>),
+        Single(String),
+    }
+
+    let ids = match Sources::deserialize(deserializer)? {
+        Sources::List(list) => list,
+        Sources::Single(single) if single.trim().is_empty() => Vec::new(),
+        Sources::Single(single) => vec![single],
+    };
+    Ok(ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -208,7 +232,13 @@ pub struct AppConfig {
     pub show_when_idle: bool,
     pub show_visualizer: bool,
     pub smtc_auto_select: bool,
-    pub smtc_manual_source_id: String,
+    /// Multiple target SMTC sessions. Legacy `smtc_manual_source_id` (single string) is
+    /// transparently upgraded to a one-element list for backward compatibility.
+    #[serde(
+        alias = "smtc_manual_source_id",
+        deserialize_with = "deserialize_smtc_manual_source_ids"
+    )]
+    pub smtc_manual_source_ids: Vec<String>,
     pub spring_stiffness: f32,
     pub spring_bounce: u32,
     pub theme_mode: ThemeMode,
@@ -296,7 +326,7 @@ impl Default for AppConfig {
             show_when_idle: true,
             show_visualizer: true,
             smtc_auto_select: true,
-            smtc_manual_source_id: String::new(),
+            smtc_manual_source_ids: Vec::new(),
             spring_stiffness: 290.0,
             spring_bounce: 34,
             theme_mode: ThemeMode::Auto,
@@ -423,6 +453,16 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
+        // Keep manual SMTC targets unique and non-empty (case-insensitive AUMIDs).
+        let mut seen_ids = HashSet::new();
+        self.smtc_manual_source_ids.retain(|id| {
+            let trimmed = id.trim();
+            !trimmed.is_empty() && seen_ids.insert(trimmed.to_ascii_lowercase())
+        });
+        for id in &mut self.smtc_manual_source_ids {
+            *id = id.trim().to_string();
+        }
+
         self.blur_strength = self.blur_strength.clamp(ACRYLIC_BLUR_MIN, ACRYLIC_BLUR_MAX);
         self.glass_opacity = self
             .glass_opacity
@@ -576,6 +616,28 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_smtc_sessions_migrate_from_legacy_string_and_dedupe() {
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"smtc_manual_source_id":"Netease.CloudMusic"}"#).unwrap();
+        assert_eq!(legacy.smtc_manual_source_ids, vec!["Netease.CloudMusic"]);
+
+        let multi: AppConfig = serde_json::from_str(
+            r#"{"smtc_manual_source_ids":["QQMusic.exe","Netease.CloudMusic","QQMUSIC.EXE",""]}"#,
+        )
+        .unwrap();
+        let mut multi = multi;
+        multi.sanitize();
+        assert_eq!(
+            multi.smtc_manual_source_ids,
+            vec!["QQMusic.exe", "Netease.CloudMusic"]
+        );
+
+        let json = serde_json::to_string(&multi).unwrap();
+        let roundtrip: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.smtc_manual_source_ids, multi.smtc_manual_source_ids);
+    }
 
     #[test]
     fn lyrics_defaults_and_performance_mode_override() {
