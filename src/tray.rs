@@ -45,6 +45,7 @@ pub const MENU_MAT_SOLID: usize = 1010;
 pub const MENU_MAT_ACRYLIC: usize = 1011;
 pub const MENU_MAT_LIQUID_GLASS: usize = 1012;
 pub const MENU_TOGGLE_PERF: usize = 1015;
+pub const MENU_TOGGLE_PASSTHROUGH: usize = 1016;
 pub const MENU_TOGGLE_HIDE: usize = 1020;
 pub const MENU_OPEN_LOG: usize = 1025;
 pub const MENU_EXIT: usize = 1099;
@@ -196,6 +197,13 @@ impl TrayMenuWindow {
                 icon: IconKind::Cpu,
                 label: "性能模式（节能降帧）",
                 checked: cfg.performance_mode,
+                danger: false,
+            },
+            MenuEntry::Item {
+                cmd_id: MENU_TOGGLE_PASSTHROUGH,
+                icon: IconKind::Eye,
+                label: "鼠标穿透模式",
+                checked: cfg.mouse_passthrough,
                 danger: false,
             },
             MenuEntry::Item {

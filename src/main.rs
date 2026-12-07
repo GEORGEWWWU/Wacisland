@@ -67,8 +67,8 @@ use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
 use crate::tray::{
     TrayIcon, TrayMenuWindow, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_LIQUID_GLASS, MENU_MAT_SOLID,
-    MENU_OPEN_LOG, MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PERF,
-    WM_APP_TRAY,
+    MENU_OPEN_LOG, MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PASSTHROUGH,
+    MENU_TOGGLE_PERF, WM_APP_TRAY,
 };
 
 struct AppState {
@@ -918,6 +918,14 @@ unsafe extern "system" fn island_wndproc(
                         logger::info(
                             "CONFIG",
                             &format!("Performance mode -> {}", app.cfg.performance_mode),
+                        );
+                        cfg_dirty = true;
+                    }
+                    MENU_TOGGLE_PASSTHROUGH => {
+                        app.cfg.mouse_passthrough = !app.cfg.mouse_passthrough;
+                        logger::info(
+                            "CONFIG",
+                            &format!("Mouse passthrough -> {} via menu", app.cfg.mouse_passthrough),
                         );
                         cfg_dirty = true;
                     }
