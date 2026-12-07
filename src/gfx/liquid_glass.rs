@@ -41,9 +41,9 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 use crate::config::{
-    AppConfig, LIQUID_GLASS_BG_OPACITY_MAX, LIQUID_GLASS_BG_OPACITY_MIN,
-    LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX,
-    LIQUID_GLASS_SPECULAR_MIN,
+    AppConfig, LIQUID_GLASS_BG_OPACITY_MAX, LIQUID_GLASS_BG_OPACITY_MIN, LIQUID_GLASS_MAGNIFY_MAX,
+    LIQUID_GLASS_MAGNIFY_MIN, LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN,
+    LIQUID_GLASS_SPECULAR_MAX, LIQUID_GLASS_SPECULAR_MIN,
 };
 use crate::gfx::GpuContext;
 use crate::island::renderer::Rect;
@@ -65,6 +65,7 @@ pub struct LiquidGlassStyle {
     pub bg_overlay_alpha: f32,
     pub specular_strength: f32,
     pub refraction_strength: f32,
+    pub magnify_scale: f32,
 }
 
 impl LiquidGlassStyle {
@@ -89,20 +90,27 @@ impl LiquidGlassStyle {
             } else {
                 0.0
             },
+            magnify_scale: if cfg.liquid_glass_magnify_enabled {
+                cfg.liquid_glass_magnify_scale
+                    .clamp(LIQUID_GLASS_MAGNIFY_MIN, LIQUID_GLASS_MAGNIFY_MAX)
+            } else {
+                1.0
+            },
         }
     }
 
     #[cfg(test)]
     fn default_for_theme(is_dark: bool) -> Self {
         use crate::config::{
-            LIQUID_GLASS_BG_OPACITY_DEFAULT, LIQUID_GLASS_REFRACTION_DEFAULT,
-            LIQUID_GLASS_SPECULAR_DEFAULT,
+            LIQUID_GLASS_BG_OPACITY_DEFAULT, LIQUID_GLASS_MAGNIFY_DEFAULT,
+            LIQUID_GLASS_REFRACTION_DEFAULT, LIQUID_GLASS_SPECULAR_DEFAULT,
         };
         Self {
             is_dark,
             bg_overlay_alpha: LIQUID_GLASS_BG_OPACITY_DEFAULT,
             specular_strength: LIQUID_GLASS_SPECULAR_DEFAULT,
             refraction_strength: LIQUID_GLASS_REFRACTION_DEFAULT,
+            magnify_scale: LIQUID_GLASS_MAGNIFY_DEFAULT,
         }
     }
 }
@@ -721,6 +729,9 @@ impl LiquidGlassEngine {
         let refract_s = style.refraction_strength.clamp(0.0, 1.0);
         let spec_s = style.specular_strength.clamp(0.0, 1.0);
         let bg_alpha = style.bg_overlay_alpha.clamp(0.0, 1.0);
+        let magnify = style
+            .magnify_scale
+            .clamp(LIQUID_GLASS_MAGNIFY_MIN, LIQUID_GLASS_MAGNIFY_MAX);
 
         let constants = GlassConstants {
             viewport: [
@@ -740,7 +751,7 @@ impl LiquidGlassEngine {
             ],
             // bg_overlay_alpha, specular_strength, top/bottom inner rim, top/bottom crisp hairline
             lighting: [bg_alpha, spec_s, spec_s * 0.20, spec_s * 0.22],
-            light_offset: [0.0, -1.0, canvas_to_bg_x, canvas_to_bg_y],
+            light_offset: [magnify, 0.0, canvas_to_bg_x, canvas_to_bg_y],
             bg_metrics: [
                 inv_bg_w,
                 inv_bg_h,
@@ -1150,6 +1161,18 @@ mod tests {
         assert!(
             displaced_pixels > 0,
             "inner bevel refraction must displace background sampling across the bevel",
+        );
+
+        // 1.12x magnifier must pull interior sampling inward toward pill center (at x=126, y=60,
+        // where bevel refraction is 0, 1.0x samples odd stripe 7 while 1.12x pulls into even stripe 8).
+        let no_magnify = readback(
+            &mut engine,
+            LiquidGlassStyle { magnify_scale: 1.0, ..LiquidGlassStyle::default_for_theme(true) },
+        );
+        assert_ne!(
+            px_of(&dark_default, 126, 60),
+            px_of(&no_magnify, 126, 60),
+            "1.12x magnifier must zoom interior background pixels toward pill center",
         );
 
         engine.release_resources();

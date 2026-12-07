@@ -16,7 +16,7 @@ cbuffer GlassParams : register(b0) {
     float4 shape_params;  // (corner_r_px, depth_px, scale_pt, corner_exponent)
     float4 optics;        // (refraction, dispersion, has_backdrop, is_dark)
     float4 lighting;      // (bg_overlay_alpha, specular_strength, rim_strength, hairline_strength)
-    float4 light_offset;  // (to_light.x, to_light.y, canvas_to_bg_x_px, canvas_to_bg_y_px)
+    float4 light_offset;  // (magnification, unused, canvas_to_bg_x_px, canvas_to_bg_y_px)
     float4 bg_metrics;    // (1/bg_tex_w, 1/bg_tex_h, bg_valid_w_px, bg_valid_h_px)
 };
 
@@ -161,7 +161,9 @@ float4 fs_glass(float4 pos : SV_Position) : SV_Target {
     float has_backdrop = optics.z;
     float is_dark = optics.w;
 
-    // 1. Inner-edge bevel Snell refraction (+ subtle chromatic dispersion).
+    // 1. Convex lens magnification + inner-edge bevel Snell refraction (+ subtle dispersion).
+    float magnification = max(light_offset.x, 1.0);
+    float2 base_p = pill_rect.xy + rel / magnification;
     float t = saturate(-d / depth);
     float3 col;
     if (t < 1.0 && refraction > 0.0) {
@@ -173,15 +175,15 @@ float4 fs_glass(float4 pos : SV_Position) : SV_Target {
             float off_r = reach * refract_offset(slope, ETA - disp);
             float off_b = reach * refract_offset(slope, ETA + disp);
             col = float3(
-                sample_bg(p - n * off_r, is_dark).r,
-                sample_bg(p - n * off_g, is_dark).g,
-                sample_bg(p - n * off_b, is_dark).b
+                sample_bg(base_p - n * off_r, is_dark).r,
+                sample_bg(base_p - n * off_g, is_dark).g,
+                sample_bg(base_p - n * off_b, is_dark).b
             );
         } else {
-            col = sample_bg(p - n * off_g, is_dark);
+            col = sample_bg(base_p - n * off_g, is_dark);
         }
     } else {
-        col = sample_bg(p, is_dark);
+        col = sample_bg(base_p, is_dark);
     }
 
     // 2. Theme-matched ultra-low-opacity background overlay tint (user-adjustable).
