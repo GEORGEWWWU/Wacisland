@@ -55,7 +55,11 @@ use crate::logger;
 
 pub const WM_APP_TOAST_RECEIVED: u32 = WM_APP + 21;
 
-const ACTIVATE_THREAD_STACK_BYTES: usize = 256 * 1024;
+// Windows x64 `ShellExecuteW` / `IApplicationActivationManager` / `UIAutomationCore` call
+// chains inside shell32/windows.storage/combase routinely exceed 256 KB of stack and trigger
+// `0xC00000FD` (`STATUS_STACK_OVERFLOW`). Reserve 2 MiB (committed lazily 4 KB at a time on
+// Windows and released immediately when this one-shot thread exits -> zero steady-state RAM).
+const ACTIVATE_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 static AUMID_ACTIVATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static MEDIA_ACTIVATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -953,6 +957,13 @@ fn looks_like_protocol_uri(s: &str) -> bool {
 /// 2. Official Windows `IApplicationActivationManager::ActivateApplication(aumid, launch_args)`
 /// 3. Shell `shell:AppsFolder\<aumid>` or direct executable fallback
 pub fn activate_toast(notif: &ToastNotification) {
+    logger::info(
+        "TOAST",
+        &format!(
+            "Clicked toast app='{}' aumid='{}' act='{}' launch='{}'",
+            notif.app_name, notif.aumid, notif.activation_type, notif.launch
+        ),
+    );
     activate_aumid(
         &notif.aumid,
         &notif.launch,

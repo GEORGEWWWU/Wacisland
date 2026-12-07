@@ -605,7 +605,11 @@ fn search_nominatim_cities(
         "/search?q={}&format=json&addressdetails=1&limit=8&accept-language=zh-CN",
         url_encode(query)
     );
-    let headers = "User-Agent: Wacisland/0.6.0 (Windows)\r\nAccept: application/json\r\nAccept-Language: zh-CN,zh;q=0.9\r\n";
+    let headers = concat!(
+        "User-Agent: Wacisland/",
+        env!("CARGO_PKG_VERSION"),
+        " (Windows)\r\nAccept: application/json\r\nAccept-Language: zh-CN,zh;q=0.9\r\n"
+    );
     let (status, body) = http_get(
         "nominatim.openstreetmap.org",
         &path,
