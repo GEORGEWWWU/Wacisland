@@ -513,8 +513,56 @@ pub fn is_browser_non_song_duration(app_id: &str, duration_secs: f64) -> bool {
         && (duration_secs < 40.0 || duration_secs > 900.0)
 }
 
-/// 判斷媒體是否適合觸發歌詞搜尋：放行專屬音樂播放器與瀏覽器中的合理音樂項目，
-/// 並嚴格排除本地影片播放器、直播平台、短片與超長影片。
+/// 明確非音樂類的桌面影片播放器、遊戲啟動器與通訊/剪輯軟體黑名單。
+/// 除瀏覽器走專屬過濾外，其餘未命中此黑名單的第三方音樂播放器（如 Folia、SPlayer Next 等）
+/// 一律放行，不再因白名單遺漏而無法取得歌詞。
+const NON_MUSIC_APP_BLACKLIST: &[&str] = &[
+    "bilibili",
+    "potplayer",
+    "vlc",
+    "mpv",
+    "mpc-hc",
+    "mpc-be",
+    "kmplayer",
+    "gomplayer",
+    "kodi",
+    "douyin",
+    "iqiyi",
+    "youku",
+    "qqlive",
+    "tencentvideo",
+    "mango",
+    "mgtv",
+    "netflix",
+    "primevideo",
+    "disney",
+    "riot",
+    "steam",
+    "epicgames",
+    "battle.net",
+    "wegame",
+    "obs64",
+    "obs32",
+    "jianying",
+    "capcut",
+    "premiere",
+    "davinci",
+    "discord",
+    "wechat",
+    "telegram",
+    "zoom",
+    "teams",
+    "dingtalk",
+    "feishu",
+    "lark",
+    "slack",
+];
+
+/// 判斷媒體是否適合觸發歌詞搜尋：
+/// - 已知音樂播放器直接放行；
+/// - 瀏覽器套用專屬直播/短片/非歌曲過濾；
+/// - 明確非音樂類桌面影片/遊戲/通訊軟體攔截；
+/// - 其餘未知第三方播放器（如 Folia、SPlayer Next 等）預設放行。
 pub fn is_eligible_for_lyrics_with_duration(
     app_id: &str,
     title: &str,
@@ -538,7 +586,7 @@ pub fn is_eligible_for_lyrics_with_duration(
         }
         return !is_likely_non_music_browser_item(t, artist.trim(), duration_secs);
     }
-    false
+    !NON_MUSIC_APP_BLACKLIST.iter().any(|k| app_lower.contains(k))
 }
 
 /// 相容既有呼叫介面的歌詞資格檢查（未提供曲長時以 0.0 處理）。
@@ -2119,6 +2167,11 @@ mod tests {
         assert!(is_eligible_for_lyrics("Spotify.exe", "Blinding Lights", "The Weeknd"));
         assert!(is_eligible_for_lyrics("SodaMusic.exe", "晴天", "周杰伦"));
         assert!(is_eligible_for_lyrics("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", "晴天", "周杰伦"));
+        // Third-party music players not listed in allowlist -> MUST be allowed
+        assert!(is_eligible_for_lyrics("Folia.exe", "晴天", "周杰伦"));
+        assert!(is_eligible_for_lyrics("SPlayer.exe", "十年", "陈奕迅"));
+        assert!(is_eligible_for_lyrics("SPlayer Next.exe", "稻香", "周杰伦"));
+        assert!(is_eligible_for_lyrics("Feishin.exe", "Blinding Lights", "The Weeknd"));
     }
 
     #[test]
