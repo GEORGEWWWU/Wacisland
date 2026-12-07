@@ -145,8 +145,8 @@ impl WeatherExpandedStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Atmosphere => "逐时气象卡（默认）",
-            Self::Hourly => "多日温差趋势卡",
+            Self::Atmosphere => "逐时气象卡",
+            Self::Hourly => "多日温差趋势卡（默认）",
             Self::Detailed => "沉浸气象宫格",
         }
     }

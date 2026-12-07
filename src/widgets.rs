@@ -4966,14 +4966,14 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.resource_expanded_style = ResourceExpandedStyle::CoreWave;
         cfg.network_expanded_style = NetworkExpandedStyle::DualCards;
-        cfg.weather_expanded_style = crate::weather::WeatherExpandedStyle::Hourly;
+        cfg.weather_expanded_style = crate::weather::WeatherExpandedStyle::Detailed;
         let json = serde_json::to_string(&cfg).expect("serialize config");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
         assert_eq!(parsed.resource_expanded_style, ResourceExpandedStyle::CoreWave);
         assert_eq!(parsed.network_expanded_style, NetworkExpandedStyle::DualCards);
         assert_eq!(
             parsed.weather_expanded_style,
-            crate::weather::WeatherExpandedStyle::Hourly
+            crate::weather::WeatherExpandedStyle::Detailed
         );
     }
 }

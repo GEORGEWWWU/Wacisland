@@ -337,7 +337,7 @@ impl Default for AppConfig {
             weather_owm_key: String::new(),
             weather_primary_layout: WeatherPrimaryLayout::IconTemp,
             weather_extra_metric: WeatherExtraMetric::None,
-            weather_expanded_style: WeatherExpandedStyle::Atmosphere,
+            weather_expanded_style: WeatherExpandedStyle::Hourly,
             extra: BTreeMap::new(),
         }
     }
