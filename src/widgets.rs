@@ -894,21 +894,6 @@ fn read_network_counters() -> Option<(u64, u64, &'static str, u32)> {
     }
 }
 
-fn weather_accent_rgb(icon: WeatherIcon, is_dark: bool) -> [f32; 3] {
-    match (icon, is_dark) {
-        (WeatherIcon::ClearDay, true) => [0.98, 0.75, 0.24],
-        (WeatherIcon::ClearDay, false) => [0.88, 0.56, 0.06],
-        (WeatherIcon::ClearNight, true) => [0.56, 0.62, 0.98],
-        (WeatherIcon::ClearNight, false) => [0.32, 0.38, 0.78],
-        (WeatherIcon::Rain | WeatherIcon::Storm, true) => [0.24, 0.74, 0.98],
-        (WeatherIcon::Rain | WeatherIcon::Storm, false) => [0.06, 0.50, 0.80],
-        (WeatherIcon::Snow, true) => [0.72, 0.88, 0.99],
-        (WeatherIcon::Snow, false) => [0.20, 0.56, 0.82],
-        (_, true) => [0.58, 0.68, 0.82],
-        (_, false) => [0.34, 0.44, 0.58],
-    }
-}
-
 fn split_speed_num_unit(bps: f64) -> (String, &'static str) {
     let v = bps.max(0.0);
     if v < 1024.0 {
@@ -1487,15 +1472,13 @@ pub struct WidgetRenderer {
     fmt_dual_trail: IDWriteTextFormat,
     fmt_micro_label: IDWriteTextFormat,
     fmt_ring_initial: IDWriteTextFormat,
-    fmt_exp_hero: IDWriteTextFormat,
     fmt_exp_weather_hero: IDWriteTextFormat,
     fmt_exp_card_num: IDWriteTextFormat,
     fmt_exp_unit: IDWriteTextFormat,
     fmt_exp_hdr_bold: IDWriteTextFormat,
-    fmt_exp_meta_center: IDWriteTextFormat,
     fmt_exp_right_sub: IDWriteTextFormat,
     fmt_exp_tiny_center: IDWriteTextFormat,
-    fmt_exp_title: IDWriteTextFormat,
+    fmt_exp_tiny_left: IDWriteTextFormat,
     fmt_exp_sub: IDWriteTextFormat,
     fmt_exp_center: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
@@ -1571,14 +1554,6 @@ impl WidgetRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
-        let fmt_exp_hero = gpu.create_text_format(
-            font,
-            26.0,
-            DWRITE_FONT_WEIGHT_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
         let fmt_exp_weather_hero = gpu.create_text_format(
             font,
             32.0,
@@ -1611,14 +1586,6 @@ impl WidgetRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true,
         )?;
-        let fmt_exp_meta_center = gpu.create_text_format(
-            font,
-            10.0,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
         let fmt_exp_right_sub = gpu.create_text_format(
             font,
             9.6,
@@ -1635,9 +1602,9 @@ impl WidgetRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true,
         )?;
-        let fmt_exp_title = gpu.create_text_format(
+        let fmt_exp_tiny_left = gpu.create_text_format(
             font,
-            12.5,
+            9.4,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1678,15 +1645,13 @@ impl WidgetRenderer {
             fmt_dual_trail,
             fmt_micro_label,
             fmt_ring_initial,
-            fmt_exp_hero,
             fmt_exp_weather_hero,
             fmt_exp_card_num,
             fmt_exp_unit,
             fmt_exp_hdr_bold,
-            fmt_exp_meta_center,
             fmt_exp_right_sub,
             fmt_exp_tiny_center,
-            fmt_exp_title,
+            fmt_exp_tiny_left,
             fmt_exp_sub,
             fmt_exp_center,
             round_stroke,
@@ -1856,15 +1821,22 @@ impl WidgetRenderer {
 
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
+        // Unified expanded spatial grid (matches btn_settings at x: pill.w-36..pill.w-12, y: 12..36)
         let pad_x = 14.0;
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
+        let hdr_right = pill.x + pill.w - 44.0; // >= 8dp clearance left of 24x24 settings gear
+        let div_col = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.10 * alpha)
+        } else {
+            rgba(0.08, 0.10, 0.15, 0.09 * alpha)
+        };
 
         if w.needs_key || !w.valid {
             self.draw_direct_text(
                 dc,
                 if w.needs_key { "天气源需要 API Key" } else { "正在获取实时气象…" },
                 &self.fmt_exp_hdr_bold,
-                Rect { x: pill.x + pad_x, y: pill.y + 44.0, w: inner_w - 30.0, h: 20.0 },
+                Rect { x: pill.x + pad_x, y: pill.y + 48.0, w: inner_w, h: 18.0 },
                 brush,
                 text_pri,
             );
@@ -1872,7 +1844,7 @@ impl WidgetRenderer {
                 dc,
                 &w.status_note,
                 &self.fmt_exp_sub,
-                Rect { x: pill.x + pad_x, y: pill.y + 68.0, w: inner_w, h: 18.0 },
+                Rect { x: pill.x + pad_x, y: pill.y + 70.0, w: inner_w, h: 16.0 },
                 brush,
                 text_sec,
             );
@@ -1904,58 +1876,55 @@ impl WidgetRenderer {
         } else {
             format!("{:.0}°", w.feels_like_c.round())
         };
-        let sky_accent = weather_accent_rgb(w.icon, is_dark);
 
         match cfg.weather_expanded_style {
             WeatherExpandedStyle::Atmosphere => {
-                // === WacDesign 2.0 Flagship iOS × ColorOS Hourly Weather Card ===
-                // Top-left: crisp location pin + city name + huge 32dp Bold Hero temperature
-                self.draw_location_pin(dc, brush, pill.x + pad_x + 4.5, pill.y + 18.5, text_pri);
+                // === Open Atmospheric Hourly Forecast (Zero Secondary Containers) ===
+                // Top-left Row 1 (y = 12..28): location pin + city name, clear of top-right settings gear
+                self.draw_location_pin(dc, brush, pill.x + pad_x + 4.0, pill.y + 20.0, text_pri);
+                let city_w = (hdr_right - (pill.x + pad_x + 12.0)).max(80.0);
                 self.draw_direct_text(
                     dc,
                     city,
                     &self.fmt_exp_hdr_bold,
-                    Rect { x: pill.x + pad_x + 12.0, y: pill.y + 10.0, w: inner_w * 0.48, h: 17.0 },
+                    Rect { x: pill.x + pad_x + 12.0, y: pill.y + 12.0, w: city_w, h: 16.0 },
                     brush,
                     text_pri,
                 );
+                // Left Hero temperature (y = 30..66)
                 self.draw_direct_text(
                     dc,
                     &temp_str,
                     &self.fmt_exp_weather_hero,
-                    Rect { x: pill.x + pad_x - 1.0, y: pill.y + 27.0, w: 112.0, h: 38.0 },
+                    Rect { x: pill.x + pad_x - 1.0, y: pill.y + 30.0, w: 108.0, h: 36.0 },
                     brush,
                     text_pri,
                 );
 
-                // Top-right (safely left of settings gear at pill.w - 36): weather icon + condition + H/L
-                let right_end = pill.x + pill.w - 42.0;
-                self.draw_weather_icon(dc, brush, w.icon, right_end - 9.0, pill.y + 21.0, is_dark, alpha);
+                // Right context strictly BELOW settings gear (y >= 39), flush right to pill.w - pad_x
+                let right_x = pill.x + pad_x + 104.0;
+                let right_w = (pill.x + pill.w - pad_x - right_x).max(80.0);
                 let cond_line = format!("{} · 体感 {:.0}°", w.condition, w.feels_like_c.round());
                 self.draw_direct_text(
                     dc,
                     &cond_line,
                     &self.fmt_exp_right_sub,
-                    Rect { x: pill.x + pill.w * 0.42, y: pill.y + 33.0, w: right_end - (pill.x + pill.w * 0.42), h: 15.0 },
+                    Rect { x: right_x, y: pill.y + 39.0, w: right_w, h: 14.0 },
                     brush,
                     text_pri,
                 );
+                let sub_right = format!("{} · 湿度 {}%", hl_compact, w.humidity);
                 self.draw_direct_text(
                     dc,
-                    &hl_compact,
+                    &sub_right,
                     &self.fmt_exp_right_sub,
-                    Rect { x: pill.x + pill.w * 0.48, y: pill.y + 49.0, w: right_end - (pill.x + pill.w * 0.48), h: 14.0 },
+                    Rect { x: right_x, y: pill.y + 54.0, w: right_w, h: 13.0 },
                     brush,
                     text_sec,
                 );
 
                 // Hairline glass divider
-                let div_y = pill.y + 69.5;
-                let div_col = if is_dark {
-                    rgba(1.0, 1.0, 1.0, 0.10 * alpha)
-                } else {
-                    rgba(0.08, 0.10, 0.15, 0.10 * alpha)
-                };
+                let div_y = pill.y + 72.0;
                 unsafe {
                     brush.SetColor(&div_col);
                     dc.DrawLine(
@@ -1967,7 +1936,7 @@ impl WidgetRenderer {
                     );
                 }
 
-                // Bottom zone: 5-column real hourly forecast (iOS/ColorOS signature strip)
+                // Bottom zone: 5 equal-width open hourly columns (no nested box)
                 if !w.hourly.is_empty() {
                     let count = w.hourly.len().min(5);
                     let col_w = inner_w / (count as f32);
@@ -1978,43 +1947,48 @@ impl WidgetRenderer {
                             dc,
                             &h.hour_label,
                             &self.fmt_exp_tiny_center,
-                            Rect { x: cx_left, y: pill.y + 74.0, w: col_w, h: 13.0 },
+                            Rect { x: cx_left, y: pill.y + 76.5, w: col_w, h: 13.0 },
                             brush,
                             text_sec,
                         );
-                        self.draw_weather_icon(dc, brush, h.icon, cx_mid, pill.y + 98.5, is_dark, alpha);
+                        self.draw_weather_icon(dc, brush, h.icon, cx_mid, pill.y + 100.0, is_dark, alpha);
                         let ht = format!("{:.0}°", h.temp_c.round());
                         self.draw_direct_text(
                             dc,
                             &ht,
                             &self.fmt_exp_center,
-                            Rect { x: cx_left, y: pill.y + 111.0, w: col_w, h: 16.0 },
+                            Rect { x: cx_left, y: pill.y + 113.0, w: col_w, h: 15.0 },
                             brush,
                             text_pri,
                         );
                     }
                 } else {
-                    // Graceful 100%-real fallback for providers without hourly data
-                    let gap = 7.0;
-                    let tw = (inner_w - gap * 2.0) / 3.0;
-                    let tiles = [
+                    // Graceful 100%-real open 3-column typographic fallback (no secondary boxes)
+                    let col_w = inner_w / 3.0;
+                    let cols = [
                         ("湿度", format!("{}%", w.humidity), [0.22, 0.74, 0.97]),
                         ("风力", wind_str, [0.22, 0.89, 0.78]),
                         (extra_lbl, extra_val, [0.98, 0.75, 0.14]),
                     ];
-                    for (i, (lbl, val, acc)) in tiles.iter().enumerate() {
-                        let tr = Rect {
-                            x: pill.x + pad_x + (i as f32) * (tw + gap),
-                            y: pill.y + 77.0,
-                            w: tw,
-                            h: 51.0,
-                        };
-                        self.draw_luminous_bento_card(dc, brush, tr, 12.0, *acc, is_dark, alpha);
+                    for (i, (lbl, val, acc)) in cols.iter().enumerate() {
+                        let cx_left = pill.x + pad_x + (i as f32) * col_w;
+                        if i > 0 {
+                            unsafe {
+                                brush.SetColor(&div_col);
+                                dc.DrawLine(
+                                    D2D_POINT_2F { x: cx_left, y: pill.y + 82.0 },
+                                    D2D_POINT_2F { x: cx_left, y: pill.y + 122.0 },
+                                    brush,
+                                    0.75,
+                                    None,
+                                );
+                            }
+                        }
                         self.draw_direct_text(
                             dc,
                             lbl,
                             &self.fmt_exp_tiny_center,
-                            Rect { x: tr.x + 4.0, y: tr.y + 8.0, w: tr.w - 8.0, h: 12.0 },
+                            Rect { x: cx_left + 4.0, y: pill.y + 84.0, w: col_w - 8.0, h: 13.0 },
                             brush,
                             rgba(acc[0], acc[1], acc[2], 0.92 * alpha),
                         );
@@ -2022,7 +1996,7 @@ impl WidgetRenderer {
                             dc,
                             val,
                             &self.fmt_exp_center,
-                            Rect { x: tr.x + 4.0, y: tr.y + 23.0, w: tr.w - 8.0, h: 18.0 },
+                            Rect { x: cx_left + 4.0, y: pill.y + 101.0, w: col_w - 8.0, h: 17.0 },
                             brush,
                             text_pri,
                         );
@@ -2030,14 +2004,17 @@ impl WidgetRenderer {
                 }
             }
             WeatherExpandedStyle::Hourly => {
-                // === WacDesign 2.0 ColorOS 5-Day Dual-Curve Temperature Trend Card ===
-                self.draw_location_pin(dc, brush, pill.x + pad_x + 4.5, pill.y + 18.5, text_pri);
+                // === Open Atmospheric 5-Day Dual-Curve Trend (Zero Secondary Containers) ===
+                // Header strictly left-aligned at pill.x + pad_x, clear of top-right settings gear
+                let hdr_w_row1 = (hdr_right - (pill.x + pad_x + 12.0)).max(90.0);
+                let hdr_w_row2 = (hdr_right - (pill.x + pad_x)).max(110.0);
+                self.draw_location_pin(dc, brush, pill.x + pad_x + 4.0, pill.y + 18.5, text_pri);
                 let hdr = format!("{}  {}  {}", city, temp_str, w.condition);
                 self.draw_direct_text(
                     dc,
                     &hdr,
                     &self.fmt_exp_hdr_bold,
-                    Rect { x: pill.x + pad_x + 12.0, y: pill.y + 10.0, w: inner_w - 46.0, h: 17.0 },
+                    Rect { x: pill.x + pad_x + 12.0, y: pill.y + 10.5, w: hdr_w_row1, h: 16.0 },
                     brush,
                     text_pri,
                 );
@@ -2045,24 +2022,29 @@ impl WidgetRenderer {
                 self.draw_direct_text(
                     dc,
                     &sub,
-                    &self.fmt_exp_tiny_center,
-                    Rect { x: pill.x + pad_x, y: pill.y + 27.5, w: inner_w - 30.0, h: 13.0 },
+                    &self.fmt_exp_tiny_left,
+                    Rect { x: pill.x + pad_x, y: pill.y + 27.5, w: hdr_w_row2, h: 13.0 },
                     brush,
                     text_sec,
                 );
 
-                let trend_box = Rect {
-                    x: pill.x + pad_x,
-                    y: pill.y + 44.0,
-                    w: inner_w,
-                    h: 86.0,
-                };
-                self.draw_luminous_bento_card(dc, brush, trend_box, 14.0, sky_accent, is_dark, alpha);
+                // Subtle hairline separator (NO nested secondary container box!)
+                let div_y = pill.y + 44.5;
+                unsafe {
+                    brush.SetColor(&div_col);
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: pill.x + pad_x, y: div_y },
+                        D2D_POINT_2F { x: pill.x + pill.w - pad_x, y: div_y },
+                        brush,
+                        0.75,
+                        None,
+                    );
+                }
 
                 if w.daily.len() >= 2 {
                     let count = w.daily.len().min(5);
-                    let col_w = (trend_box.w - 10.0) / (count as f32);
-                    let x0 = trend_box.x + 5.0;
+                    let col_w = inner_w / (count as f32);
+                    let x0 = pill.x + pad_x;
 
                     let mut t_max = f32::NEG_INFINITY;
                     let mut t_min = f32::INFINITY;
@@ -2071,8 +2053,8 @@ impl WidgetRenderer {
                         t_min = t_min.min(d.temp_min_c);
                     }
                     let span = (t_max - t_min).max(4.0);
-                    let curve_top = trend_box.y + 47.0;
-                    let curve_h = 20.0;
+                    let curve_top = pill.y + 95.5;
+                    let curve_h = 17.0;
 
                     let mut hi_pts = [D2D_POINT_2F::default(); 5];
                     let mut lo_pts = [D2D_POINT_2F::default(); 5];
@@ -2083,17 +2065,17 @@ impl WidgetRenderer {
                             dc,
                             &d.day_label,
                             &self.fmt_exp_tiny_center,
-                            Rect { x: cx_left, y: trend_box.y + 4.0, w: col_w, h: 12.0 },
+                            Rect { x: cx_left, y: pill.y + 48.5, w: col_w, h: 13.0 },
                             brush,
                             if i == 0 { text_pri } else { text_sec },
                         );
-                        self.draw_weather_icon(dc, brush, d.icon, cx_mid, trend_box.y + 23.0, is_dark, alpha);
+                        self.draw_weather_icon(dc, brush, d.icon, cx_mid, pill.y + 69.0, is_dark, alpha);
                         let hi_s = format!("{:.0}°", d.temp_max_c.round());
                         self.draw_direct_text(
                             dc,
                             &hi_s,
                             &self.fmt_exp_tiny_center,
-                            Rect { x: cx_left, y: trend_box.y + 33.0, w: col_w, h: 12.0 },
+                            Rect { x: cx_left, y: pill.y + 79.5, w: col_w, h: 13.0 },
                             brush,
                             text_pri,
                         );
@@ -2102,7 +2084,7 @@ impl WidgetRenderer {
                             dc,
                             &lo_s,
                             &self.fmt_exp_tiny_center,
-                            Rect { x: cx_left, y: trend_box.y + 70.0, w: col_w, h: 12.0 },
+                            Rect { x: cx_left, y: pill.y + 115.5, w: col_w, h: 13.0 },
                             brush,
                             text_sec,
                         );
@@ -2141,110 +2123,155 @@ impl WidgetRenderer {
                         }
                     }
                 } else {
-                    // Fallback if provider has no multi-day array: show real detail grid
-                    let sub_msg = format!("体感 {:.0}° · 湿度 {}% · {} · {}", w.feels_like_c.round(), w.humidity, wind_str, extra_val);
-                    self.draw_direct_text(
-                        dc,
-                        &sub_msg,
-                        &self.fmt_exp_center,
-                        Rect { x: trend_box.x + 8.0, y: trend_box.y + 32.0, w: trend_box.w - 16.0, h: 20.0 },
-                        brush,
-                        text_pri,
-                    );
+                    // Open 3-column typographic fallback when provider has no multi-day array
+                    let col_w = inner_w / 3.0;
+                    let cols = [
+                        ("体感温度", format!("{:.0}°", w.feels_like_c.round()), [0.98, 0.75, 0.14]),
+                        ("相对湿度", format!("{}%", w.humidity), [0.22, 0.74, 0.97]),
+                        (extra_lbl, extra_val, [0.22, 0.89, 0.78]),
+                    ];
+                    for (i, (lbl, val, acc)) in cols.iter().enumerate() {
+                        let cx_left = pill.x + pad_x + (i as f32) * col_w;
+                        if i > 0 {
+                            unsafe {
+                                brush.SetColor(&div_col);
+                                dc.DrawLine(
+                                    D2D_POINT_2F { x: cx_left, y: pill.y + 62.0 },
+                                    D2D_POINT_2F { x: cx_left, y: pill.y + 114.0 },
+                                    brush,
+                                    0.75,
+                                    None,
+                                );
+                            }
+                        }
+                        self.draw_direct_text(
+                            dc,
+                            lbl,
+                            &self.fmt_exp_tiny_center,
+                            Rect { x: cx_left + 4.0, y: pill.y + 68.0, w: col_w - 8.0, h: 13.0 },
+                            brush,
+                            rgba(acc[0], acc[1], acc[2], 0.92 * alpha),
+                        );
+                        self.draw_direct_text(
+                            dc,
+                            val,
+                            &self.fmt_exp_center,
+                            Rect { x: cx_left + 4.0, y: pill.y + 87.0, w: col_w - 8.0, h: 18.0 },
+                            brush,
+                            text_pri,
+                        );
+                    }
                 }
             }
             WeatherExpandedStyle::Detailed => {
-                // === WacDesign 2.0 Immersive Hero + 2x2 Luminous Bento Grid ===
-                let left_w = (inner_w * 0.37).clamp(96.0, 134.0);
-                self.draw_location_pin(dc, brush, pill.x + pad_x + 4.5, pill.y + 20.5, text_pri);
+                // === Open Atmospheric Hero + 2x2 Typographic Detail Grid (Zero Secondary Containers) ===
+                // Top header row (y = 12..36, center y = 24.0 matching settings gear)
+                self.draw_location_pin(dc, brush, pill.x + pad_x + 4.0, pill.y + 24.0, text_pri);
+                let city_w = (hdr_right - (pill.x + pad_x + 12.0)).max(80.0);
                 self.draw_direct_text(
                     dc,
                     city,
                     &self.fmt_exp_hdr_bold,
-                    Rect { x: pill.x + pad_x + 12.0, y: pill.y + 12.0, w: left_w - 12.0, h: 17.0 },
+                    Rect { x: pill.x + pad_x + 12.0, y: pill.y + 16.0, w: city_w, h: 16.0 },
                     brush,
                     text_pri,
                 );
+
+                // Hairline divider cleanly below settings gear (y = 41.0)
+                let div_y = pill.y + 41.0;
+                unsafe {
+                    brush.SetColor(&div_col);
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: pill.x + pad_x, y: div_y },
+                        D2D_POINT_2F { x: pill.x + pill.w - pad_x, y: div_y },
+                        brush,
+                        0.75,
+                        None,
+                    );
+                }
+
+                // Body zone strictly below header (y = 46..128, bottom margin = 14dp)
+                let left_w = (inner_w * 0.36).clamp(92.0, 128.0);
                 self.draw_direct_text(
                     dc,
                     &temp_str,
                     &self.fmt_exp_weather_hero,
-                    Rect { x: pill.x + pad_x - 1.0, y: pill.y + 34.0, w: left_w, h: 38.0 },
+                    Rect { x: pill.x + pad_x - 1.0, y: pill.y + 46.0, w: left_w, h: 38.0 },
                     brush,
                     text_pri,
                 );
-                self.draw_weather_icon(dc, brush, w.icon, pill.x + pad_x + 8.0, pill.y + 88.0, is_dark, alpha);
+                self.draw_weather_icon(dc, brush, w.icon, pill.x + pad_x + 7.5, pill.y + 96.0, is_dark, alpha);
                 self.draw_direct_text(
                     dc,
                     &w.condition,
                     &self.fmt_exp_sub,
-                    Rect { x: pill.x + pad_x + 20.0, y: pill.y + 80.0, w: left_w - 20.0, h: 16.0 },
+                    Rect { x: pill.x + pad_x + 19.0, y: pill.y + 88.5, w: left_w - 19.0, h: 15.0 },
                     brush,
                     text_pri,
                 );
                 self.draw_direct_text(
                     dc,
                     &hl_compact,
-                    &self.fmt_exp_sub,
-                    Rect { x: pill.x + pad_x, y: pill.y + 102.0, w: left_w, h: 15.0 },
+                    &self.fmt_exp_tiny_left,
+                    Rect { x: pill.x + pad_x, y: pill.y + 109.5, w: left_w, h: 14.0 },
                     brush,
                     text_sec,
                 );
 
-                let grid_x = pill.x + pad_x + left_w + 8.0;
-                let grid_w = (inner_w - left_w - 8.0).max(120.0);
-                let gap = 7.0;
-                let cw = (grid_w - gap) * 0.5;
-                let ch = 46.0;
-                let grid_y = pill.y + 35.0;
+                // Vertical hairline separating Hero and 2x2 typographic metrics
+                let vdiv_x = pill.x + pad_x + left_w + 6.0;
+                let grid_x = vdiv_x + 12.0;
+                let grid_w = (pill.x + pill.w - pad_x - grid_x).max(116.0);
+                let grid_y = pill.y + 47.0;
+                let grid_h = 80.0;
+                let col_gap = 10.0;
+                let cw = (grid_w - col_gap) * 0.5;
+                let ch = grid_h * 0.5;
+                unsafe {
+                    brush.SetColor(&div_col);
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: vdiv_x, y: pill.y + 50.0 },
+                        D2D_POINT_2F { x: vdiv_x, y: pill.y + 124.0 },
+                        brush,
+                        0.75,
+                        None,
+                    );
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: grid_x, y: grid_y + ch },
+                        D2D_POINT_2F { x: grid_x + grid_w, y: grid_y + ch },
+                        brush,
+                        0.75,
+                        None,
+                    );
+                }
+
                 let cells = [
-                    ("体感温度", format!("{:.0}°", w.feels_like_c.round()), [0.98, 0.75, 0.14], None),
-                    ("相对湿度", format!("{}%", w.humidity), [0.22, 0.74, 0.97], Some(w.humidity as f32 / 100.0)),
-                    ("风速风向", wind_str, [0.22, 0.89, 0.78], None),
-                    (extra_lbl, extra_val, [0.65, 0.55, 0.98], None),
+                    ("体感温度", format!("{:.0}°", w.feels_like_c.round()), [0.98, 0.75, 0.14]),
+                    ("相对湿度", format!("{}%", w.humidity), [0.22, 0.74, 0.97]),
+                    ("风速风向", wind_str, [0.22, 0.89, 0.78]),
+                    (extra_lbl, extra_val, [0.65, 0.55, 0.98]),
                 ];
-                for (idx, (lbl, val, acc, bar_frac)) in cells.iter().enumerate() {
+                for (idx, (lbl, val, acc)) in cells.iter().enumerate() {
                     let col = (idx % 2) as f32;
                     let row = (idx / 2) as f32;
-                    let tr = Rect {
-                        x: grid_x + col * (cw + gap),
-                        y: grid_y + row * (ch + gap),
-                        w: cw,
-                        h: ch,
-                    };
-                    self.draw_luminous_bento_card(dc, brush, tr, 12.0, *acc, is_dark, alpha);
+                    let cx = grid_x + col * (cw + col_gap);
+                    let cy = grid_y + row * ch + if row > 0.0 { 4.0 } else { 0.0 };
                     self.draw_direct_text(
                         dc,
                         lbl,
-                        &self.fmt_exp_tiny_center,
-                        Rect { x: tr.x + 5.0, y: tr.y + 6.0, w: tr.w - 10.0, h: 12.0 },
+                        &self.fmt_exp_tiny_left,
+                        Rect { x: cx, y: cy + 2.0, w: cw, h: 12.0 },
                         brush,
                         rgba(acc[0], acc[1], acc[2], 0.92 * alpha),
                     );
                     self.draw_direct_text(
                         dc,
                         val,
-                        &self.fmt_exp_center,
-                        Rect {
-                            x: tr.x + 5.0,
-                            y: tr.y + if bar_frac.is_some() { 18.0 } else { 21.0 },
-                            w: tr.w - 10.0,
-                            h: 17.0,
-                        },
+                        &self.fmt_exp_sub,
+                        Rect { x: cx, y: cy + 16.5, w: cw, h: 16.0 },
                         brush,
                         text_pri,
                     );
-                    if let Some(frac) = bar_frac {
-                        self.draw_luminous_hbar(
-                            dc,
-                            brush,
-                            Rect { x: tr.x + 10.0, y: tr.y + 37.5, w: tr.w - 20.0, h: 3.5 },
-                            *frac,
-                            *acc,
-                            is_dark,
-                            alpha,
-                        );
-                    }
                 }
             }
         }
@@ -2548,7 +2575,10 @@ impl WidgetRenderer {
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
         let track_col = track_bg_color(is_dark, alpha);
-        let pad_x = 12.0;
+        // Unified expanded spatial grid: PAD_X = PAD_BOTTOM = 14dp, R_inner = 14dp (28 - 14),
+        // Body starts at y = 42.0 (>= 6dp strictly below top-right 24x24 settings gear at y: 12..36)
+        let pad_x = 14.0;
+        let pad_bottom = 14.0;
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
 
         let cpu_rgb = if is_dark { [0.22, 0.89, 0.78] } else { [0.05, 0.58, 0.53] };
@@ -2558,26 +2588,25 @@ impl WidgetRenderer {
         let gpu_col = rgba(gpu_rgb[0], gpu_rgb[1], gpu_rgb[2], 0.96 * alpha);
         let ram_col = rgba(ram_rgb[0], ram_rgb[1], ram_rgb[2], 0.96 * alpha);
 
-        // Unified WacDesign 2.0 two-tone semantic header
         let gpu_lbl = if !snap.gpu_short_name.is_empty() {
             snap.gpu_short_name.as_str()
         } else {
             gpu.gpu_name.as_str()
         };
-        let center_meta = if snap.logical_cores > 0 {
+        let header_meta = if snap.logical_cores > 0 {
             format!("{} 核 · {}", snap.logical_cores, gpu_lbl)
         } else {
             gpu_lbl.to_string()
         };
-        self.draw_card_header(dc, brush, pill, "系统", "性能", cpu_rgb, &center_meta, is_dark, alpha);
+        self.draw_card_header(dc, brush, pill, "系统", "性能", cpu_rgb, &header_meta, is_dark, alpha);
 
-        let card_y = pill.y + 33.0;
-        let card_h = (pill.h - 44.0).max(88.0);
+        let card_y = pill.y + 42.0;
+        let card_h = (pill.h - 42.0 - pad_bottom).max(80.0);
 
         match cfg.resource_expanded_style {
             ResourceExpandedStyle::TriRings => {
-                // === WacDesign 2.0 Flagship Luminous 3-Card Bento Dashboard ===
-                let gap = 7.0;
+                // === Equal-Width 3-Column Luminous Bento Cards ===
+                let gap = 8.0;
                 let card_w = (inner_w - gap * 2.0) / 3.0;
 
                 let cpu_sub = if snap.logical_cores > 0 {
@@ -2612,14 +2641,14 @@ impl WidgetRenderer {
                     self.draw_luminous_bento_card(dc, brush, cr, 14.0, *rgb, is_dark, alpha);
                     let acc = rgba(rgb[0], rgb[1], rgb[2], 0.96 * alpha);
 
-                    // Top row inside Bento card: semantic dot + label | right peak badge
+                    // Top row inside card (uniform 8dp side padding)
                     unsafe {
                         brush.SetColor(&acc);
                         dc.FillEllipse(
                             &D2D1_ELLIPSE {
-                                point: D2D_POINT_2F { x: cr.x + 10.5, y: cr.y + 13.0 },
-                                radiusX: 2.6,
-                                radiusY: 2.6,
+                                point: D2D_POINT_2F { x: cr.x + 10.5, y: cr.y + 13.5 },
+                                radiusX: 2.5,
+                                radiusY: 2.5,
                             },
                             brush,
                         );
@@ -2628,7 +2657,7 @@ impl WidgetRenderer {
                         dc,
                         title,
                         &self.fmt_exp_sub,
-                        Rect { x: cr.x + 16.0, y: cr.y + 6.0, w: 38.0, h: 14.0 },
+                        Rect { x: cr.x + 16.0, y: cr.y + 7.0, w: 34.0, h: 13.0 },
                         brush,
                         text_pri,
                     );
@@ -2637,89 +2666,91 @@ impl WidgetRenderer {
                         dc,
                         &pk_s,
                         &self.fmt_exp_right_sub,
-                        Rect { x: cr.x + 42.0, y: cr.y + 6.5, w: (cr.w - 50.0).max(20.0), h: 13.0 },
+                        Rect { x: cr.x + 48.0, y: cr.y + 7.0, w: (cr.w - 56.0).max(24.0), h: 13.0 },
                         brush,
                         text_sec,
                     );
 
-                    // Right side: Luminous vertical liquid gauge with glowing meniscus
-                    let bar_w = 11.5;
+                    // Right side: vertical liquid gauge (bottom aligned with sparkline at cr.h - 8.0)
+                    let bar_w = 10.0;
                     let vbar = Rect {
-                        x: cr.x + cr.w - 8.5 - bar_w,
-                        y: cr.y + 24.0,
+                        x: cr.x + cr.w - 8.0 - bar_w,
+                        y: cr.y + 23.0,
                         w: bar_w,
-                        h: cr.h - 32.0,
+                        h: cr.h - 31.0,
                     };
                     self.draw_luminous_vbar(dc, brush, vbar, (*pct / 100.0).clamp(0.0, 1.0), *rgb, is_dark, alpha);
 
-                    // Left side: HUGE Hero number + small % unit + hardware subtitle + micro luminous sparkline
-                    let left_w = (vbar.x - cr.x - 12.0).max(40.0);
+                    // Left column: Hero number + unit + hardware subtitle + micro sparkline
+                    let left_w = (vbar.x - cr.x - 14.0).max(38.0);
                     let num_s = format!("{:.0}", pct.round());
                     self.draw_direct_text(
                         dc,
                         &num_s,
                         &self.fmt_exp_card_num,
-                        Rect { x: cr.x + 8.5, y: cr.y + 22.0, w: left_w, h: 26.0 },
+                        Rect { x: cr.x + 8.0, y: cr.y + 21.0, w: left_w, h: 24.0 },
                         brush,
                         text_pri,
                     );
                     let num_w = if pct.round() >= 100.0 {
-                        37.0
+                        36.5
                     } else if pct.round() >= 10.0 {
-                        25.5
+                        25.0
                     } else {
-                        14.0
+                        13.5
                     };
                     self.draw_direct_text(
                         dc,
                         "%",
                         &self.fmt_exp_unit,
-                        Rect { x: cr.x + 8.5 + num_w, y: cr.y + 32.5, w: 14.0, h: 13.0 },
+                        Rect { x: cr.x + 8.0 + num_w, y: cr.y + 30.5, w: 13.0, h: 12.0 },
                         brush,
                         text_sec,
                     );
                     self.draw_direct_text(
                         dc,
                         sub,
-                        &self.fmt_exp_unit,
-                        Rect { x: cr.x + 8.5, y: cr.y + 49.0, w: left_w + 2.0, h: 13.0 },
+                        &self.fmt_exp_tiny_left,
+                        Rect { x: cr.x + 8.0, y: cr.y + 46.0, w: left_w + 2.0, h: 12.0 },
                         brush,
                         text_sec,
                     );
 
-                    // Micro area-filled sparkline tucked cleanly at card bottom-left
                     let spark = Rect {
-                        x: cr.x + 8.5,
-                        y: cr.y + cr.h - 27.0,
-                        w: (left_w - 2.0).max(26.0),
-                        h: 19.0,
+                        x: cr.x + 8.0,
+                        y: cr.y + cr.h - 25.0,
+                        w: left_w.max(24.0),
+                        h: 17.0,
                     };
                     self.draw_luminous_sparkline(dc, brush, spark, hist, snap.cpu_history_len, *rgb, alpha);
                 }
             }
             ResourceExpandedStyle::CoreWave => {
-                // === WacDesign 2.0 Per-Core Luminous Equalizer + Dual Area Waveform ===
+                // === Equal 50/50 Split: Per-Core Equalizer + Dual Area Waveform ===
                 let gap = 8.0;
-                let left_w = (inner_w - gap) * 0.52;
-                let right_w = inner_w - gap - left_w;
+                let half_w = (inner_w - gap) * 0.5;
 
-                let left_r = Rect { x: pill.x + pad_x, y: card_y, w: left_w, h: card_h };
+                let left_r = Rect { x: pill.x + pad_x, y: card_y, w: half_w, h: card_h };
                 self.draw_luminous_bento_card(dc, brush, left_r, 14.0, cpu_rgb, is_dark, alpha);
                 let cpu_hdr = format!("CPU {:.0}%", snap.cpu_percent.round());
                 self.draw_direct_text(
                     dc,
                     &cpu_hdr,
                     &self.fmt_exp_sub,
-                    Rect { x: left_r.x + 10.0, y: left_r.y + 7.0, w: 80.0, h: 14.0 },
+                    Rect { x: left_r.x + 10.0, y: left_r.y + 7.0, w: 62.0, h: 13.0 },
                     brush,
                     cpu_col,
                 );
-                let cores_lbl = format!("{} 核 · 峰 {:.0}%", snap.logical_cores.max(snap.core_bar_count), snap.cpu_peak_percent.max(snap.cpu_percent).round());
+                let cores_lbl = format!(
+                    "{} 核 · 峰 {:.0}%",
+                    snap.logical_cores.max(snap.core_bar_count),
+                    snap.cpu_peak_percent.max(snap.cpu_percent).round()
+                );
                 self.draw_direct_text(
                     dc,
                     &cores_lbl,
                     &self.fmt_exp_right_sub,
-                    Rect { x: left_r.x + 68.0, y: left_r.y + 7.5, w: left_r.w - 78.0, h: 13.0 },
+                    Rect { x: left_r.x + 68.0, y: left_r.y + 7.0, w: (left_r.w - 78.0).max(32.0), h: 13.0 },
                     brush,
                     text_sec,
                 );
@@ -2728,8 +2759,8 @@ impl WidgetRenderer {
                 let bw = ((left_r.w - 20.0 - bgap * ((bars - 1) as f32)) / (bars as f32)).clamp(4.0, 11.0);
                 let total_bw = bw * (bars as f32) + bgap * ((bars - 1) as f32);
                 let bx0 = left_r.x + (left_r.w - total_bw) * 0.5;
-                let btop = left_r.y + 26.0;
-                let bh = left_r.h - 35.0;
+                let btop = left_r.y + 25.0;
+                let bh = left_r.h - 33.0;
                 for b in 0..bars {
                     let bx = bx0 + (b as f32) * (bw + bgap);
                     let load = snap.core_loads[b].clamp(0.0, 1.0);
@@ -2744,7 +2775,7 @@ impl WidgetRenderer {
                     );
                 }
 
-                let right_r = Rect { x: left_r.x + left_w + gap, y: card_y, w: right_w, h: card_h };
+                let right_r = Rect { x: left_r.x + half_w + gap, y: card_y, w: half_w, h: card_h };
                 self.draw_luminous_bento_card(dc, brush, right_r, 14.0, gpu_rgb, is_dark, alpha);
                 let g_lbl = format!("GPU {:.0}%", snap.gpu_percent.round());
                 let r_lbl = format!("内存 {:.0}%", snap.ram_percent.round());
@@ -2752,7 +2783,7 @@ impl WidgetRenderer {
                     dc,
                     &g_lbl,
                     &self.fmt_exp_sub,
-                    Rect { x: right_r.x + 10.0, y: right_r.y + 7.0, w: 68.0, h: 14.0 },
+                    Rect { x: right_r.x + 10.0, y: right_r.y + 7.0, w: 62.0, h: 13.0 },
                     brush,
                     gpu_col,
                 );
@@ -2760,20 +2791,24 @@ impl WidgetRenderer {
                     dc,
                     &r_lbl,
                     &self.fmt_exp_right_sub,
-                    Rect { x: right_r.x + 64.0, y: right_r.y + 7.0, w: right_r.w - 74.0, h: 14.0 },
+                    Rect { x: right_r.x + 68.0, y: right_r.y + 7.0, w: (right_r.w - 78.0).max(32.0), h: 13.0 },
                     brush,
                     ram_col,
                 );
                 let gr = Rect {
                     x: right_r.x + 10.0,
-                    y: right_r.y + 27.0,
+                    y: right_r.y + 25.0,
                     w: right_r.w - 20.0,
-                    h: right_r.h - 49.0,
+                    h: right_r.h - 46.0,
                 };
                 self.draw_luminous_sparkline(dc, brush, gr, &snap.gpu_history, snap.cpu_history_len, gpu_rgb, alpha);
                 self.draw_luminous_sparkline(dc, brush, gr, &snap.cpu_history, snap.cpu_history_len, cpu_rgb, alpha);
                 let mem_line = if snap.ram_total_gb > 0.2 {
-                    format!("可用 {:.1} GB / 共 {:.0} GB", (snap.ram_total_gb - snap.ram_used_gb).max(0.0), snap.ram_total_gb.round())
+                    format!(
+                        "可用 {:.1} GB / 共 {:.0} GB",
+                        (snap.ram_total_gb - snap.ram_used_gb).max(0.0),
+                        snap.ram_total_gb.round()
+                    )
                 } else {
                     "实时硬件负载曲线".to_string()
                 };
@@ -2781,14 +2816,14 @@ impl WidgetRenderer {
                     dc,
                     &mem_line,
                     &self.fmt_exp_tiny_center,
-                    Rect { x: right_r.x + 6.0, y: right_r.y + right_r.h - 18.0, w: right_r.w - 12.0, h: 13.0 },
+                    Rect { x: right_r.x + 8.0, y: right_r.y + right_r.h - 17.0, w: right_r.w - 16.0, h: 12.0 },
                     brush,
                     text_sec,
                 );
             }
             ResourceExpandedStyle::MetricBars => {
-                // === WacDesign 2.0 Luminous Tri-Ring Gauges ===
-                let gap = 7.0;
+                // === Equal-Width 3-Column Luminous Tri-Ring Gauges ===
+                let gap = 8.0;
                 let card_w = (inner_w - gap * 2.0) / 3.0;
                 let ram_detail = if snap.ram_total_gb > 0.2 {
                     format!("{:.1}/{:.0}G", snap.ram_used_gb, snap.ram_total_gb.round())
@@ -2818,16 +2853,16 @@ impl WidgetRenderer {
                         h: card_h,
                     };
                     self.draw_luminous_bento_card(dc, brush, cr, 14.0, *rgb, is_dark, alpha);
-                    let r = 21.0;
+                    let r = 19.5;
                     let rcx = cr.x + cr.w * 0.5;
-                    let rcy = cr.y + 34.0;
-                    self.draw_expanded_ring(dc, brush, rcx, rcy, r, 3.4, *pct / 100.0, track_col, *col);
+                    let rcy = cr.y + 29.0;
+                    self.draw_expanded_ring(dc, brush, rcx, rcy, r, 3.2, *pct / 100.0, track_col, *col);
                     let val_s = format!("{:.0}%", pct.round());
                     self.draw_direct_text(
                         dc,
                         &val_s,
                         &self.fmt_exp_center,
-                        Rect { x: rcx - r, y: rcy - 9.0, w: r * 2.0, h: 17.0 },
+                        Rect { x: rcx - r, y: rcy - 8.5, w: r * 2.0, h: 17.0 },
                         brush,
                         text_pri,
                     );
@@ -2835,7 +2870,7 @@ impl WidgetRenderer {
                         dc,
                         lbl,
                         &self.fmt_exp_tiny_center,
-                        Rect { x: cr.x + 4.0, y: cr.y + 62.0, w: cr.w - 8.0, h: 13.0 },
+                        Rect { x: cr.x + 6.0, y: cr.y + 53.5, w: cr.w - 12.0, h: 12.5 },
                         brush,
                         *col,
                     );
@@ -2843,7 +2878,7 @@ impl WidgetRenderer {
                         dc,
                         sub,
                         &self.fmt_exp_tiny_center,
-                        Rect { x: cr.x + 4.0, y: cr.y + 77.0, w: cr.w - 8.0, h: 13.0 },
+                        Rect { x: cr.x + 6.0, y: cr.y + 67.5, w: cr.w - 12.0, h: 12.0 },
                         brush,
                         text_sec,
                     );
@@ -2869,7 +2904,8 @@ impl WidgetRenderer {
         let ul_rgb = if is_dark { [0.20, 0.83, 0.60] } else { [0.02, 0.59, 0.41] };
         let dl_col = rgba(dl_rgb[0], dl_rgb[1], dl_rgb[2], 0.96 * alpha);
         let ul_col = rgba(ul_rgb[0], ul_rgb[1], ul_rgb[2], 0.96 * alpha);
-        let pad_x = 12.0;
+        let pad_x = 14.0;
+        let pad_bottom = 14.0;
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
 
         let (dl_num, dl_unit) = split_speed_num_unit(snap.rx_bps);
@@ -2881,15 +2917,15 @@ impl WidgetRenderer {
         let peak_dl = format!("{}/s", format_speed_compact(snap.peak_rx_bps));
         let peak_ul = format!("{}/s", format_speed_compact(snap.peak_tx_bps));
 
-        let center_meta = format!("{} · {} 活跃接口", snap.net_link_label, snap.net_active_ifaces);
-        self.draw_card_header(dc, brush, pill, "网络", "监控", dl_rgb, &center_meta, is_dark, alpha);
+        let header_meta = format!("{} · {} 活跃接口", snap.net_link_label, snap.net_active_ifaces);
+        self.draw_card_header(dc, brush, pill, "网络", "监控", dl_rgb, &header_meta, is_dark, alpha);
 
-        let card_y = pill.y + 33.0;
-        let card_h = (pill.h - 44.0).max(88.0);
+        let card_y = pill.y + 42.0;
+        let card_h = (pill.h - 42.0 - pad_bottom).max(80.0);
 
         match cfg.network_expanded_style {
             NetworkExpandedStyle::LiveGraph => {
-                // === WacDesign 2.0 Flagship Luminous Twin Download / Upload Bento Cards ===
+                // === Equal 50/50 Luminous Twin Download / Upload Bento Cards ===
                 let gap = 8.0;
                 let cw = (inner_w - gap) * 0.5;
                 let items: [(&str, &str, &str, &str, &str, [f32; 3], &[f32; CPU_PULSE_POINTS]); 2] = [
@@ -2906,12 +2942,11 @@ impl WidgetRenderer {
                     self.draw_luminous_bento_card(dc, brush, cr, 14.0, *rgb, is_dark, alpha);
                     let acc = rgba(rgb[0], rgb[1], rgb[2], 0.96 * alpha);
 
-                    // Header inside card: arrow + label | peak
                     self.draw_direct_text(
                         dc,
                         title,
                         &self.fmt_exp_sub,
-                        Rect { x: cr.x + 10.0, y: cr.y + 6.5, w: 54.0, h: 14.0 },
+                        Rect { x: cr.x + 10.0, y: cr.y + 6.5, w: 50.0, h: 13.0 },
                         brush,
                         acc,
                     );
@@ -2920,17 +2955,16 @@ impl WidgetRenderer {
                         dc,
                         &pk_lbl,
                         &self.fmt_exp_right_sub,
-                        Rect { x: cr.x + 56.0, y: cr.y + 7.0, w: (cr.w - 66.0).max(28.0), h: 13.0 },
+                        Rect { x: cr.x + 56.0, y: cr.y + 6.5, w: (cr.w - 66.0).max(28.0), h: 13.0 },
                         brush,
                         text_sec,
                     );
 
-                    // Hero speed number + unit
                     self.draw_direct_text(
                         dc,
                         num,
                         &self.fmt_exp_card_num,
-                        Rect { x: cr.x + 10.0, y: cr.y + 21.0, w: cr.w - 48.0, h: 25.0 },
+                        Rect { x: cr.x + 10.0, y: cr.y + 19.5, w: cr.w - 50.0, h: 24.0 },
                         brush,
                         text_pri,
                     );
@@ -2938,40 +2972,38 @@ impl WidgetRenderer {
                         dc,
                         unit,
                         &self.fmt_exp_right_sub,
-                        Rect { x: cr.x + cr.w - 48.0, y: cr.y + 30.5, w: 38.0, h: 14.0 },
+                        Rect { x: cr.x + cr.w - 48.0, y: cr.y + 28.0, w: 38.0, h: 13.0 },
                         brush,
                         text_sec,
                     );
 
-                    // Area-filled luminous live throughput sparkline
                     let spark = Rect {
                         x: cr.x + 10.0,
-                        y: cr.y + 50.0,
+                        y: cr.y + 45.0,
                         w: cr.w - 20.0,
-                        h: (cr.h - 68.0).max(18.0),
+                        h: (cr.h - 64.0).max(16.0),
                     };
                     self.draw_luminous_sparkline(dc, brush, spark, hist, snap.net_history_len, *rgb, alpha);
 
-                    // Footer: cumulative session total
                     let tot_lbl = format!("累计 {}", tot);
                     self.draw_direct_text(
                         dc,
                         &tot_lbl,
-                        &self.fmt_exp_unit,
-                        Rect { x: cr.x + 10.0, y: cr.y + cr.h - 17.0, w: cr.w - 20.0, h: 13.0 },
+                        &self.fmt_exp_tiny_left,
+                        Rect { x: cr.x + 10.0, y: cr.y + cr.h - 16.5, w: cr.w - 20.0, h: 12.0 },
                         brush,
                         text_sec,
                     );
                 }
             }
             NetworkExpandedStyle::DualCards => {
-                // === WacDesign 2.0 Panoramic Dual-Color Waveform Dashboard ===
-                let top_h = 22.0;
+                // === Panoramic Dual-Color Waveform Dashboard (Strictly Below Settings Gear) ===
+                let top_h = 18.0;
                 self.draw_direct_text(
                     dc,
                     &format!("↓ {}", dl_s),
                     &self.fmt_exp_hdr_bold,
-                    Rect { x: pill.x + pad_x, y: card_y - 1.0, w: inner_w * 0.36, h: top_h },
+                    Rect { x: pill.x + pad_x, y: card_y - 1.0, w: inner_w * 0.34, h: top_h },
                     brush,
                     dl_col,
                 );
@@ -2979,7 +3011,7 @@ impl WidgetRenderer {
                     dc,
                     &format!("↑ {}", ul_s),
                     &self.fmt_exp_hdr_bold,
-                    Rect { x: pill.x + pad_x + inner_w * 0.34, y: card_y - 1.0, w: inner_w * 0.34, h: top_h },
+                    Rect { x: pill.x + pad_x + inner_w * 0.34, y: card_y - 1.0, w: inner_w * 0.33, h: top_h },
                     brush,
                     ul_col,
                 );
@@ -2987,20 +3019,19 @@ impl WidgetRenderer {
                     dc,
                     &format!("累计 ↓{}", tot_dl),
                     &self.fmt_exp_right_sub,
-                    Rect { x: pill.x + pad_x + inner_w * 0.62, y: card_y + 2.0, w: inner_w * 0.38, h: 16.0 },
+                    Rect { x: pill.x + pad_x + inner_w * 0.67, y: card_y + 1.0, w: inner_w * 0.33, h: 15.0 },
                     brush,
                     text_sec,
                 );
 
                 let graph_card = Rect {
                     x: pill.x + pad_x,
-                    y: card_y + 22.0,
+                    y: card_y + 20.0,
                     w: inner_w,
-                    h: (card_h - 22.0).max(60.0),
+                    h: (card_h - 20.0).max(56.0),
                 };
                 self.draw_luminous_bento_card(dc, brush, graph_card, 14.0, dl_rgb, is_dark, alpha);
 
-                // Subtle horizontal reference guide lines
                 let grid_col = if is_dark {
                     rgba(1.0, 1.0, 1.0, 0.055 * alpha)
                 } else {
@@ -3022,9 +3053,9 @@ impl WidgetRenderer {
 
                 let gr = Rect {
                     x: graph_card.x + 10.0,
-                    y: graph_card.y + 8.0,
+                    y: graph_card.y + 7.0,
                     w: graph_card.w - 20.0,
-                    h: graph_card.h - 24.0,
+                    h: graph_card.h - 23.0,
                 };
                 self.draw_luminous_sparkline(dc, brush, gr, &snap.tx_history, snap.net_history_len, ul_rgb, alpha);
                 self.draw_luminous_sparkline(dc, brush, gr, &snap.rx_history, snap.net_history_len, dl_rgb, alpha);
@@ -3034,14 +3065,14 @@ impl WidgetRenderer {
                     dc,
                     &foot,
                     &self.fmt_exp_tiny_center,
-                    Rect { x: graph_card.x + 8.0, y: graph_card.y + graph_card.h - 15.5, w: graph_card.w - 16.0, h: 12.0 },
+                    Rect { x: graph_card.x + 8.0, y: graph_card.y + graph_card.h - 15.0, w: graph_card.w - 16.0, h: 12.0 },
                     brush,
                     text_sec,
                 );
             }
             NetworkExpandedStyle::CompactStats => {
-                // === WacDesign 2.0 Stacked Horizontal Luminous Fluid Meters ===
-                let gap = 7.0;
+                // === Equal 50/50 Stacked Horizontal Luminous Fluid Meters ===
+                let gap = 8.0;
                 let row_h = (card_h - gap) * 0.5;
                 let rows = [
                     ("↓ 下载", &dl_s, speed_log_norm(snap.rx_bps), format!("峰 {} · 累计 {}", peak_dl, tot_dl), dl_rgb, dl_col),
@@ -3059,7 +3090,7 @@ impl WidgetRenderer {
                         dc,
                         lbl,
                         &self.fmt_exp_sub,
-                        Rect { x: rr.x + 11.0, y: rr.y + 6.5, w: 54.0, h: 14.0 },
+                        Rect { x: rr.x + 11.0, y: rr.y + 6.5, w: 48.0, h: 13.0 },
                         brush,
                         *col,
                     );
@@ -3067,7 +3098,7 @@ impl WidgetRenderer {
                         dc,
                         rate,
                         &self.fmt_exp_hdr_bold,
-                        Rect { x: rr.x + 62.0, y: rr.y + 5.5, w: 96.0, h: 16.0 },
+                        Rect { x: rr.x + 60.0, y: rr.y + 5.0, w: 92.0, h: 16.0 },
                         brush,
                         text_pri,
                     );
@@ -3075,14 +3106,14 @@ impl WidgetRenderer {
                         dc,
                         sub,
                         &self.fmt_exp_right_sub,
-                        Rect { x: rr.x + 148.0, y: rr.y + 7.0, w: (rr.w - 158.0).max(40.0), h: 13.0 },
+                        Rect { x: rr.x + 148.0, y: rr.y + 6.5, w: (rr.w - 159.0).max(40.0), h: 13.0 },
                         brush,
                         text_sec,
                     );
                     self.draw_luminous_hbar(
                         dc,
                         brush,
-                        Rect { x: rr.x + 11.0, y: rr.y + rr.h - 14.0, w: rr.w - 22.0, h: 6.5 },
+                        Rect { x: rr.x + 11.0, y: rr.y + rr.h - 13.0, w: rr.w - 22.0, h: 6.0 },
                         *norm,
                         *rgb,
                         is_dark,
@@ -3102,20 +3133,23 @@ impl WidgetRenderer {
         lead_plain: &str,
         lead_accent: &str,
         accent_rgb: [f32; 3],
-        center_meta: &str,
+        right_meta: &str,
         is_dark: bool,
         alpha: f32,
     ) {
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
         let acc = rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.96 * alpha);
+        // Header row vertically centered at y = pill.y + 24.0 (exact match to 24x24 settings gear at y: 12..36)
+        // Left plumb line = pill.x + 14.0; Right meta stops at pill.x + pill.w - 44.0 (>= 8dp clear of settings gear)
         let pad_x = 14.0;
-        let y = pill.y + 10.5;
+        let hdr_right = pill.x + pill.w - 44.0;
+        let y = pill.y + 15.5;
         self.draw_direct_text(
             dc,
             lead_plain,
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x, y, w: 30.0, h: 17.0 },
+            Rect { x: pill.x + pad_x, y, w: 28.0, h: 17.0 },
             brush,
             text_pri,
         );
@@ -3123,15 +3157,17 @@ impl WidgetRenderer {
             dc,
             lead_accent,
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x + 25.0, y, w: 36.0, h: 17.0 },
+            Rect { x: pill.x + pad_x + 25.0, y, w: 32.0, h: 17.0 },
             brush,
             acc,
         );
+        let meta_x = pill.x + pad_x + 60.0;
+        let meta_w = (hdr_right - meta_x).max(40.0);
         self.draw_direct_text(
             dc,
-            center_meta,
-            &self.fmt_exp_meta_center,
-            Rect { x: pill.x + 76.0, y: y + 1.0, w: (pill.w - 122.0).max(40.0), h: 15.0 },
+            right_meta,
+            &self.fmt_exp_right_sub,
+            Rect { x: meta_x, y: pill.y + 16.5, w: meta_w, h: 15.0 },
             brush,
             text_sec,
         );
