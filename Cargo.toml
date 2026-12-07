@@ -1,6 +1,6 @@
 [package]
 name = "wacisland"
-version = "0.4.0"
+version = "0.7.0"
 edition = "2021"
 description = "Ultra-lightweight GPU-accelerated Dynamic Island for Windows 11 with Liquid Glass, Acrylic, and SMTC media control."
 authors = ["Wacisland Contributors"]
@@ -38,6 +38,8 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinHttp",
     "Win32_Media_Audio",
     "Win32_Media_Multimedia",
@@ -69,7 +71,6 @@ windows = { version = "0.58", features = [
 
 [build-dependencies]
 embed-resource = "3"
-png = "0.17"
 
 [profile.release]
 opt-level = "z"

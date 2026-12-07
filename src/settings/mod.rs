@@ -58,6 +58,11 @@ use crate::settings::components::{
     stroke_rr, Theme,
 };
 use crate::smtc::MediaSnapshot;
+use crate::weather::{
+    CitySearchResult, WeatherCityCandidate, WeatherExtraMetric, WeatherPrimaryLayout,
+    WeatherProvider,
+};
+use crate::widgets::{NetworkWidgetStyle, ResourceWidgetStyle, WidgetKind};
 
 pub const SETTINGS_W_DIP: f32 = 760.0;
 pub const SETTINGS_H_DIP: f32 = 564.0;
@@ -70,6 +75,9 @@ pub enum SettingsTab {
     Media = 1,
     Layout = 2,
     About = 3,
+    WidgetResource = 5,
+    WidgetNetwork = 6,
+    WidgetWeather = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,10 +93,15 @@ pub enum DropdownKind {
     ToastSound,
     ToastVolume,
     IslandPosition,
+    TargetMonitor,
     SmtcSession,
     LyricSourceMode,
     LyricManualSource,
     LyricTransition,
+    WeatherProvider,
+    WeatherLocationMode,
+    WeatherPrimaryLayout,
+    WeatherExtraMetric,
 }
 
 impl DropdownKind {
@@ -107,6 +120,7 @@ impl DropdownKind {
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
             Self::IslandPosition => &["顶部", "底部", "屏幕左边", "屏幕右边"],
+            Self::TargetMonitor => &["跟随主显示器"],
             Self::SmtcSession => &["暂无活跃会话"],
             Self::LyricSourceMode => &["自动选择", "手动选择"],
             Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB", "酷狗音乐", "酷我音乐"],
@@ -116,6 +130,28 @@ impl DropdownKind {
                 "模糊过渡",
                 "上滑位移 + 逐字滑入滑出",
                 "上滑位移 + 逐字 + 模糊",
+            ],
+            Self::WeatherProvider => &[
+                "Open-Meteo（免费免密钥）",
+                "和风天气（需填写 Key）",
+                "OpenWeatherMap（付费/需 Key）",
+            ],
+            Self::WeatherLocationMode => &["自动定位（出口 IP）", "手动指定城市"],
+            Self::WeatherPrimaryLayout => &[
+                "图标 + 温度（默认）",
+                "城市 + 温度",
+                "图标 + 城市 + 温度",
+                "天气 + 温度",
+                "图标 + 天气 + 温度",
+                "城市 + 天气",
+                "城市 + 天气 + 温度",
+            ],
+            Self::WeatherExtraMetric => &[
+                "无附加数据",
+                "附加湿度（%）",
+                "附加风速（km/h）",
+                "附加体感温度",
+                "湿度 + 风速",
             ],
         }
     }
@@ -171,6 +207,7 @@ impl DropdownKind {
                 .iter()
                 .position(|&position| position == cfg.island_position)
                 .unwrap_or(0),
+            Self::TargetMonitor => 0,
             Self::SmtcSession => 0,
             Self::LyricSourceMode => {
                 if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
@@ -189,6 +226,19 @@ impl DropdownKind {
                 LyricTransition::SlideWave => 3,
                 LyricTransition::SlideWaveBlur => 4,
             },
+            Self::WeatherProvider => WeatherProvider::ALL
+                .iter()
+                .position(|&p| p == cfg.weather_provider)
+                .unwrap_or(0),
+            Self::WeatherLocationMode => usize::from(!cfg.weather_auto_location),
+            Self::WeatherPrimaryLayout => WeatherPrimaryLayout::ALL
+                .iter()
+                .position(|&p| p == cfg.weather_primary_layout)
+                .unwrap_or(0),
+            Self::WeatherExtraMetric => WeatherExtraMetric::ALL
+                .iter()
+                .position(|&m| m == cfg.weather_extra_metric)
+                .unwrap_or(0),
         }
     }
 
@@ -297,7 +347,7 @@ impl DropdownKind {
                     return true;
                 }
             }
-            Self::SmtcSession => {}
+            Self::TargetMonitor | Self::SmtcSession => {}
             Self::LyricSourceMode => {
                 let v = if idx == 0 {
                     LyricSourceMode::Auto
@@ -338,6 +388,37 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::WeatherProvider => {
+                if let Some(&v) = WeatherProvider::ALL.get(idx) {
+                    if cfg.weather_provider != v {
+                        cfg.weather_provider = v;
+                        return true;
+                    }
+                }
+            }
+            Self::WeatherLocationMode => {
+                let auto = idx == 0;
+                if cfg.weather_auto_location != auto {
+                    cfg.weather_auto_location = auto;
+                    return true;
+                }
+            }
+            Self::WeatherPrimaryLayout => {
+                if let Some(&v) = WeatherPrimaryLayout::ALL.get(idx) {
+                    if cfg.weather_primary_layout != v {
+                        cfg.weather_primary_layout = v;
+                        return true;
+                    }
+                }
+            }
+            Self::WeatherExtraMetric => {
+                if let Some(&v) = WeatherExtraMetric::ALL.get(idx) {
+                    if cfg.weather_extra_metric != v {
+                        cfg.weather_extra_metric = v;
+                        return true;
+                    }
+                }
+            }
         }
         false
     }
@@ -373,6 +454,7 @@ pub enum ResetField {
     ShowIdle,
     IdleContent,
     LyricsEnabled,
+    WordByWordLyrics,
     LyricsOffset,
     LyricSourceMode,
     LyricManualSource,
@@ -381,12 +463,28 @@ pub enum ResetField {
     CollapseTrigger,
     ExpandDelay,
     CollapseDelay,
+    MousePassthrough,
+    TargetMonitor,
     IslandPosition,
     TopOffset,
     BottomOffset,
     ExpandedWidth,
     SpringStiffness,
     SpringBounce,
+    ResourceWidgetEnabled,
+    ResourceShowCpu,
+    ResourceShowGpu,
+    ResourceShowRam,
+    ResourceStyle,
+    NetworkWidgetEnabled,
+    NetworkShowDownload,
+    NetworkShowUpload,
+    NetworkStyle,
+    WeatherWidgetEnabled,
+    WeatherProvider,
+    WeatherLocation,
+    WeatherPrimaryLayout,
+    WeatherExtraMetric,
 }
 
 impl ResetField {
@@ -448,6 +546,7 @@ impl ResetField {
                 }
             }
             Self::LyricsEnabled => cfg.lyrics_enabled != def.lyrics_enabled,
+            Self::WordByWordLyrics => cfg.word_by_word_lyrics != def.word_by_word_lyrics,
             Self::LyricsOffset => (cfg.lyrics_offset_secs - def.lyrics_offset_secs).abs() > 0.01,
             Self::LyricSourceMode => cfg.lyrics_source_mode != def.lyrics_source_mode,
             Self::LyricManualSource => cfg.lyrics_manual_source != def.lyrics_manual_source,
@@ -458,12 +557,35 @@ impl ResetField {
             Self::CollapseTrigger => cfg.collapse_trigger != def.collapse_trigger,
             Self::ExpandDelay => cfg.expand_delay_ms != def.expand_delay_ms,
             Self::CollapseDelay => cfg.collapse_delay_ms != def.collapse_delay_ms,
+            Self::MousePassthrough => cfg.mouse_passthrough != def.mouse_passthrough,
+            Self::TargetMonitor => !cfg.target_monitor_id.is_empty(),
             Self::IslandPosition => cfg.island_position != def.island_position,
             Self::TopOffset => (cfg.top_offset - def.top_offset).abs() > 0.1,
             Self::BottomOffset => (cfg.bottom_offset - def.bottom_offset).abs() > 0.1,
             Self::ExpandedWidth => (cfg.expanded_width - def.expanded_width).abs() > 0.1,
             Self::SpringStiffness => (cfg.spring_stiffness - def.spring_stiffness).abs() > 0.1,
             Self::SpringBounce => cfg.spring_bounce != def.spring_bounce,
+            Self::ResourceWidgetEnabled => {
+                cfg.resource_widget_enabled != def.resource_widget_enabled
+            }
+            Self::ResourceShowCpu => cfg.resource_show_cpu != def.resource_show_cpu,
+            Self::ResourceShowGpu => cfg.resource_show_gpu != def.resource_show_gpu,
+            Self::ResourceShowRam => cfg.resource_show_ram != def.resource_show_ram,
+            Self::ResourceStyle => cfg.resource_style != def.resource_style,
+            Self::NetworkWidgetEnabled => cfg.network_widget_enabled != def.network_widget_enabled,
+            Self::NetworkShowDownload => cfg.network_show_download != def.network_show_download,
+            Self::NetworkShowUpload => cfg.network_show_upload != def.network_show_upload,
+            Self::NetworkStyle => cfg.network_style != def.network_style,
+            Self::WeatherWidgetEnabled => cfg.weather_widget_enabled != def.weather_widget_enabled,
+            Self::WeatherProvider => cfg.weather_provider != def.weather_provider,
+            Self::WeatherLocation => {
+                cfg.weather_auto_location != def.weather_auto_location
+                    || !cfg.weather_city_name.is_empty()
+            }
+            Self::WeatherPrimaryLayout => {
+                cfg.weather_primary_layout != def.weather_primary_layout
+            }
+            Self::WeatherExtraMetric => cfg.weather_extra_metric != def.weather_extra_metric,
         }
     }
 
@@ -522,6 +644,7 @@ impl ResetField {
                 }
             }
             Self::LyricsEnabled => cfg.lyrics_enabled = def.lyrics_enabled,
+            Self::WordByWordLyrics => cfg.word_by_word_lyrics = def.word_by_word_lyrics,
             Self::LyricsOffset => cfg.lyrics_offset_secs = def.lyrics_offset_secs,
             Self::LyricSourceMode => cfg.lyrics_source_mode = def.lyrics_source_mode,
             Self::LyricManualSource => cfg.lyrics_manual_source = def.lyrics_manual_source,
@@ -535,15 +658,51 @@ impl ResetField {
             Self::CollapseTrigger => cfg.collapse_trigger = def.collapse_trigger,
             Self::ExpandDelay => cfg.expand_delay_ms = def.expand_delay_ms,
             Self::CollapseDelay => cfg.collapse_delay_ms = def.collapse_delay_ms,
+            Self::MousePassthrough => cfg.mouse_passthrough = def.mouse_passthrough,
+            Self::TargetMonitor => cfg.target_monitor_id = def.target_monitor_id,
             Self::IslandPosition => cfg.island_position = def.island_position,
             Self::TopOffset => cfg.top_offset = def.top_offset,
             Self::BottomOffset => cfg.bottom_offset = def.bottom_offset,
             Self::ExpandedWidth => cfg.expanded_width = def.expanded_width,
             Self::SpringStiffness => cfg.spring_stiffness = def.spring_stiffness,
             Self::SpringBounce => cfg.spring_bounce = def.spring_bounce,
+            Self::ResourceWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::Resource, def.resource_widget_enabled);
+            }
+            Self::ResourceShowCpu => cfg.resource_show_cpu = def.resource_show_cpu,
+            Self::ResourceShowGpu => cfg.resource_show_gpu = def.resource_show_gpu,
+            Self::ResourceShowRam => cfg.resource_show_ram = def.resource_show_ram,
+            Self::ResourceStyle => cfg.resource_style = def.resource_style,
+            Self::NetworkWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::Network, def.network_widget_enabled);
+            }
+            Self::NetworkShowDownload => cfg.network_show_download = def.network_show_download,
+            Self::NetworkShowUpload => cfg.network_show_upload = def.network_show_upload,
+            Self::NetworkStyle => cfg.network_style = def.network_style,
+            Self::WeatherWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::Weather, def.weather_widget_enabled);
+            }
+            Self::WeatherProvider => cfg.weather_provider = def.weather_provider,
+            Self::WeatherLocation => {
+                cfg.weather_auto_location = def.weather_auto_location;
+                cfg.weather_city_name.clear();
+                cfg.weather_city_lat = 0.0;
+                cfg.weather_city_lon = 0.0;
+                cfg.weather_city_id.clear();
+            }
+            Self::WeatherPrimaryLayout => cfg.weather_primary_layout = def.weather_primary_layout,
+            Self::WeatherExtraMetric => cfg.weather_extra_metric = def.weather_extra_metric,
         }
         true
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeatherInputField {
+    CityQuery,
+    QWeatherHost,
+    QWeatherKey,
+    OwmKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,6 +739,23 @@ pub enum ControlId {
     ToggleVisualizer,
     ToggleShowIdle,
     ToggleLyricsEnabled,
+    ToggleWordByWordLyrics,
+    ToggleMousePassthrough,
+    ToggleResourceWidget,
+    ToggleResourceCpu,
+    ToggleResourceGpu,
+    ToggleResourceRam,
+    SelectResourceStyle(ResourceWidgetStyle),
+    ToggleNetworkWidget,
+    ToggleNetworkDownload,
+    ToggleNetworkUpload,
+    SelectNetworkStyle(NetworkWidgetStyle),
+    ToggleWeatherWidget,
+    InputWeather(WeatherInputField),
+    BtnWeatherSearchCity,
+    SelectWeatherCity(usize),
+    BtnWidgetOrderPrev(WidgetKind),
+    BtnWidgetOrderNext(WidgetKind),
     BtnLyricOffsetMinus,
     BtnLyricOffsetPlus,
     Dropdown(DropdownKind),
@@ -647,12 +823,19 @@ pub struct SettingsWindow {
     dragging_slider: Option<ControlId>,
     open_dropdown: Option<(DropdownKind, Rect)>,
     smtc_session_choices: Vec<(String, String)>,
+    monitor_choices: Vec<(String, String)>,
     reset_confirm_pending: bool,
     last_dark_applied: bool,
     last_activity_at: Instant,
     last_tele_ws_tenth: u32,
     last_tele_priv_tenth: u32,
     last_tele_fps: u32,
+    focused_input: Option<WeatherInputField>,
+    city_query_buf: String,
+    city_candidates: Vec<WeatherCityCandidate>,
+    city_search_pending: bool,
+    city_search_status: String,
+    city_search_slot: std::sync::Arc<std::sync::Mutex<Option<CitySearchResult>>>,
 }
 
 impl SettingsWindow {
@@ -845,12 +1028,19 @@ impl SettingsWindow {
                 dragging_slider: None,
                 open_dropdown: None,
                 smtc_session_choices: Vec::new(),
+                monitor_choices: crate::display::monitor_dropdown_choices(),
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
                 last_activity_at: Instant::now(),
                 last_tele_ws_tenth: 0,
                 last_tele_priv_tenth: 0,
                 last_tele_fps: 0,
+                focused_input: None,
+                city_query_buf: cfg.weather_city_name.clone(),
+                city_candidates: Vec::new(),
+                city_search_pending: false,
+                city_search_status: String::new(),
+                city_search_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             })
         }
     }
@@ -885,6 +1075,10 @@ impl SettingsWindow {
             }
             self.target_bitmap = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, self.dpi).ok();
         }
+    }
+
+    pub fn refresh_monitors(&mut self) {
+        self.monitor_choices = crate::display::monitor_dropdown_choices();
     }
 
     pub fn focus(&mut self) {
@@ -945,7 +1139,9 @@ impl SettingsWindow {
 
     fn sync_telemetry_timer(&self) {
         unsafe {
-            if self.active_tab == SettingsTab::About {
+            if self.city_search_pending {
+                SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 150, None);
+            } else if self.active_tab == SettingsTab::About {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 2000, None);
             } else {
                 let _ = KillTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID);
@@ -976,6 +1172,23 @@ impl SettingsWindow {
                     | ControlId::ToggleVisualizer
                     | ControlId::ToggleShowIdle
                     | ControlId::ToggleLyricsEnabled
+                    | ControlId::ToggleWordByWordLyrics
+                    | ControlId::ToggleMousePassthrough
+                    | ControlId::ToggleResourceWidget
+                    | ControlId::ToggleResourceCpu
+                    | ControlId::ToggleResourceGpu
+                    | ControlId::ToggleResourceRam
+                    | ControlId::SelectResourceStyle(_)
+                    | ControlId::ToggleNetworkWidget
+                    | ControlId::ToggleNetworkDownload
+                    | ControlId::ToggleNetworkUpload
+                    | ControlId::SelectNetworkStyle(_)
+                    | ControlId::ToggleWeatherWidget
+                    | ControlId::InputWeather(_)
+                    | ControlId::BtnWeatherSearchCity
+                    | ControlId::SelectWeatherCity(_)
+                    | ControlId::BtnWidgetOrderPrev(_)
+                    | ControlId::BtnWidgetOrderNext(_)
                     | ControlId::BtnLyricOffsetMinus
                     | ControlId::BtnLyricOffsetPlus
                     | ControlId::Dropdown(_)
@@ -1079,6 +1292,24 @@ impl SettingsWindow {
         // If a dropdown popup is open, handle option selection or dismiss first
         if let ControlId::DropdownOption(kind, idx) = hit {
             self.open_dropdown = None;
+            if kind == DropdownKind::TargetMonitor {
+                if let Some((mon_id, label)) = self.monitor_choices.get(idx) {
+                    if !cfg.target_monitor_id.eq_ignore_ascii_case(mon_id) {
+                        cfg.target_monitor_id = mon_id.clone();
+                        cfg.save();
+                        logger::info(
+                            "SETTINGS",
+                            &format!(
+                                "Target monitor -> {} ({})",
+                                label,
+                                if mon_id.is_empty() { "primary" } else { mon_id }
+                            ),
+                        );
+                        return SettingsAction::ConfigChanged;
+                    }
+                }
+                return SettingsAction::None;
+            }
             if kind == DropdownKind::SmtcSession {
                 if let Some((source_id, label)) = self.smtc_session_choices.get(idx) {
                     if !cfg.smtc_manual_source_id.eq_ignore_ascii_case(source_id) {
@@ -1104,6 +1335,9 @@ impl SettingsWindow {
             if matches!(self.open_dropdown, Some((k, _)) if k == kind) {
                 self.open_dropdown = None;
             } else if let Some(anchor) = self.slider_rect(hit) {
+                if kind == DropdownKind::TargetMonitor {
+                    self.refresh_monitors();
+                }
                 self.open_dropdown = Some((kind, anchor));
             }
             return SettingsAction::None;
@@ -1308,6 +1542,124 @@ impl SettingsWindow {
                 logger::info("SETTINGS", &format!("Lyrics enabled -> {}", cfg.lyrics_enabled));
                 SettingsAction::ConfigChanged
             }
+            ControlId::ToggleWordByWordLyrics => {
+                cfg.word_by_word_lyrics = !cfg.word_by_word_lyrics;
+                cfg.save();
+                logger::info(
+                    "SETTINGS",
+                    &format!("Word-by-word lyrics -> {}", cfg.word_by_word_lyrics),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleMousePassthrough => {
+                cfg.mouse_passthrough = !cfg.mouse_passthrough;
+                cfg.save();
+                logger::info(
+                    "SETTINGS",
+                    &format!("Mouse passthrough -> {}", cfg.mouse_passthrough),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleResourceWidget => {
+                let next = !cfg.resource_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::Resource, next);
+                cfg.save();
+                logger::info("SETTINGS", &format!("Resource widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleResourceCpu => {
+                cfg.resource_show_cpu = !cfg.resource_show_cpu;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleResourceGpu => {
+                cfg.resource_show_gpu = !cfg.resource_show_gpu;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleResourceRam => {
+                cfg.resource_show_ram = !cfg.resource_show_ram;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::SelectResourceStyle(style) => {
+                if cfg.resource_style != style {
+                    cfg.resource_style = style;
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
+            ControlId::ToggleNetworkWidget => {
+                let next = !cfg.network_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::Network, next);
+                cfg.save();
+                logger::info("SETTINGS", &format!("Network widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleNetworkDownload => {
+                cfg.network_show_download = !cfg.network_show_download;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleNetworkUpload => {
+                cfg.network_show_upload = !cfg.network_show_upload;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::SelectNetworkStyle(style) => {
+                if cfg.network_style != style {
+                    cfg.network_style = style;
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
+            ControlId::ToggleWeatherWidget => {
+                let next = !cfg.weather_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::Weather, next);
+                cfg.save();
+                logger::info("SETTINGS", &format!("Weather widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::InputWeather(field) => {
+                self.focused_input = Some(field);
+                SettingsAction::None
+            }
+            ControlId::BtnWeatherSearchCity => {
+                self.trigger_city_search(cfg);
+                SettingsAction::None
+            }
+            ControlId::SelectWeatherCity(idx) => {
+                if let Some(cand) = self.city_candidates.get(idx).cloned() {
+                    cfg.weather_auto_location = false;
+                    cfg.weather_city_name = cand.name.clone();
+                    cfg.weather_city_lat = cand.lat;
+                    cfg.weather_city_lon = cand.lon;
+                    cfg.weather_city_id = cand.location_id;
+                    self.city_query_buf = cand.name.clone();
+                    self.city_candidates.clear();
+                    self.city_search_status = format!("已锁定城市：{}（{}）", cand.name, cand.subtitle);
+                    self.focused_input = None;
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
+            ControlId::BtnWidgetOrderPrev(kind) => {
+                if cfg.move_widget_order(kind, -1) {
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
+            ControlId::BtnWidgetOrderNext(kind) => {
+                if cfg.move_widget_order(kind, 1) {
+                    cfg.save();
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
             ControlId::BtnLyricOffsetMinus => {
                 cfg.lyrics_offset_secs -= 0.1;
                 cfg.sanitize();
@@ -1482,20 +1834,12 @@ impl SettingsWindow {
             });
 
             // Compact Brand Header inside rail
-            let brand_box = Rect {
-                x: 14.0,
-                y: 16.0,
-                w: 28.0,
-                h: 28.0,
-            };
-            fill_rr(&self.dc, brand_box, 6.0, theme.active_bg);
-            stroke_rr(&self.dc, brand_box, 6.0, 1.0, theme.card_border);
             self.svg.draw(
                 &self.dc,
                 IconKind::Brand,
-                brand_box.x + 14.0,
-                brand_box.y + 14.0,
-                18.0,
+                28.0,
+                30.0,
+                32.0,
                 theme.accent_hex,
                 1.0,
             );
@@ -1524,7 +1868,21 @@ impl SettingsWindow {
                 theme.text_muted,
             );
 
-            // Nav items (tight 32dp rows, 5dp radius)
+            // Section Header: "Wacisland"
+            draw_text_s(
+                &self.dc,
+                "Wacisland",
+                &self.fmt_row_sub,
+                Rect {
+                    x: 14.0,
+                    y: 54.0,
+                    w: rail_w - 28.0,
+                    h: 14.0,
+                },
+                theme.text_muted,
+            );
+
+            // Nav items (tight 30dp rows, 5dp radius)
             let nav_items = [
                 (SettingsTab::General, IconKind::Settings, "通用设置"),
                 (SettingsTab::Appearance, IconKind::Sparkles, "外观与材质"),
@@ -1532,12 +1890,14 @@ impl SettingsWindow {
                 (SettingsTab::Layout, IconKind::Sliders, "布局与交互"),
                 (SettingsTab::About, IconKind::Cpu, "性能与关于"),
             ];
+            let nav_top = 72.0;
+            let nav_step = 33.0;
             for (i, (tab, icon, label)) in nav_items.iter().enumerate() {
                 let nr = Rect {
                     x: 8.0,
-                    y: 62.0 + (i as f32) * 36.0,
+                    y: nav_top + (i as f32) * nav_step,
                     w: rail_w - 16.0,
-                    h: 32.0,
+                    h: 30.0,
                 };
                 self.zones.push(HitZone {
                     id: ControlId::Nav(*tab),
@@ -1551,9 +1911,9 @@ impl SettingsWindow {
                         &self.dc,
                         Rect {
                             x: nr.x + 1.5,
-                            y: nr.y + 8.0,
+                            y: nr.y + 7.5,
                             w: 2.5,
-                            h: 16.0,
+                            h: 15.0,
                         },
                         1.25,
                         theme.accent,
@@ -1566,7 +1926,7 @@ impl SettingsWindow {
                     *icon,
                     nr.x + 18.0,
                     nr.y + nr.h * 0.5,
-                    14.5,
+                    14.0,
                     if active {
                         theme.icon_primary
                     } else {
@@ -1590,6 +1950,147 @@ impl SettingsWindow {
                         theme.text_secondary
                     },
                 );
+            }
+
+            // Ultra-subtle hairline divider separating Wacisland core settings from Feature Zone
+            let divider_y = nav_top + (nav_items.len() as f32) * nav_step + 7.0;
+            let subtle_divider = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                a: theme.divider.a * 0.65,
+                ..theme.divider
+            };
+            fill_rr(
+                &self.dc,
+                Rect {
+                    x: 14.0,
+                    y: divider_y,
+                    w: rail_w - 28.0,
+                    h: 0.75,
+                },
+                0.0,
+                subtle_divider,
+            );
+
+            // Section Header: "功能区"
+            let feat_header_y = divider_y + 9.0;
+            draw_text_s(
+                &self.dc,
+                "功能区",
+                &self.fmt_row_sub,
+                Rect {
+                    x: 14.0,
+                    y: feat_header_y,
+                    w: rail_w - 28.0,
+                    h: 14.0,
+                },
+                theme.text_muted,
+            );
+
+            // Two-column grid layout for Feature Zone widget buttons
+            let feat_items = [
+                (
+                    SettingsTab::WidgetResource,
+                    IconKind::Gauge,
+                    WidgetKind::Resource.label_zh(),
+                    cfg.resource_widget_enabled,
+                ),
+                (
+                    SettingsTab::WidgetNetwork,
+                    IconKind::Network,
+                    WidgetKind::Network.label_zh(),
+                    cfg.network_widget_enabled,
+                ),
+                (
+                    SettingsTab::WidgetWeather,
+                    IconKind::Weather,
+                    WidgetKind::Weather.label_zh(),
+                    cfg.weather_widget_enabled,
+                ),
+            ];
+            let grid_top = feat_header_y + 20.0;
+            let col_gap = 6.0;
+            let row_gap = 6.0;
+            let col_w = (rail_w - 16.0 - col_gap) * 0.5;
+            let cell_h = 32.0;
+            for (idx, (tab, icon, label, is_enabled)) in feat_items.iter().enumerate() {
+                let col = (idx % 2) as f32;
+                let row = (idx / 2) as f32;
+                let nr = Rect {
+                    x: 8.0 + col * (col_w + col_gap),
+                    y: grid_top + row * (cell_h + row_gap),
+                    w: col_w,
+                    h: cell_h,
+                };
+                self.zones.push(HitZone {
+                    id: ControlId::Nav(*tab),
+                    rect: nr,
+                });
+                let active = self.active_tab == *tab;
+                let hovered = self.hovered == Some(ControlId::Nav(*tab));
+                if active {
+                    fill_rr(&self.dc, nr, 5.0, theme.active_bg);
+                    stroke_rr(&self.dc, nr, 5.0, 1.0, theme.card_border);
+                    fill_rr(
+                        &self.dc,
+                        Rect {
+                            x: nr.x + 1.5,
+                            y: nr.y + 8.0,
+                            w: 2.2,
+                            h: 16.0,
+                        },
+                        1.1,
+                        theme.accent,
+                    );
+                } else if hovered {
+                    fill_rr(&self.dc, nr, 5.0, theme.hover_bg);
+                }
+                self.svg.draw(
+                    &self.dc,
+                    *icon,
+                    nr.x + 17.5,
+                    nr.y + nr.h * 0.5,
+                    13.5,
+                    if active {
+                        theme.icon_primary
+                    } else {
+                        theme.icon_muted
+                    },
+                    if active { 1.0 } else { 0.85 },
+                );
+                draw_text_s(
+                    &self.dc,
+                    label,
+                    &self.fmt_nav,
+                    Rect {
+                        x: nr.x + 30.0,
+                        y: nr.y,
+                        w: nr.w - 34.0,
+                        h: nr.h,
+                    },
+                    if active {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    },
+                );
+                if *is_enabled {
+                    // Subtle live status indicator dot on top-right when widget is active on island
+                    let dot_col = if theme.dark {
+                        rgba(0.20, 0.83, 0.60, 0.92)
+                    } else {
+                        rgba(0.02, 0.59, 0.41, 0.92)
+                    };
+                    fill_rr(
+                        &self.dc,
+                        Rect {
+                            x: nr.x + nr.w - 8.5,
+                            y: nr.y + 5.0,
+                            w: 4.5,
+                            h: 4.5,
+                        },
+                        2.25,
+                        dot_col,
+                    );
+                }
             }
 
             // Compact Bottom Telemetry Card on Rail
@@ -1708,8 +2209,6 @@ impl SettingsWindow {
                     self.render_media_tab(content_x, content_w, cfg, media, &theme);
                 }
                 SettingsTab::Layout => {
-                    self.max_scroll_y = 0.0;
-                    self.scroll_y = 0.0;
                     self.render_layout_tab(content_x, content_w, cfg, &theme);
                 }
                 SettingsTab::About => {
@@ -1726,6 +2225,19 @@ impl SettingsWindow {
                         &theme,
                     );
                 }
+                SettingsTab::WidgetResource => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
+                    self.render_resource_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetNetwork => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
+                    self.render_network_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetWeather => {
+                    self.render_weather_widget_tab(content_x, content_w, cfg, &theme);
+                }
             }
 
             // Render active floating dropdown popup LAST so it layers above all cards & intercepts clicks
@@ -1739,19 +2251,40 @@ impl SettingsWindow {
                             .map(|(_, label)| label.as_str())
                             .collect()
                     }
+                } else if kind == DropdownKind::TargetMonitor {
+                    if self.monitor_choices.is_empty() {
+                        vec!["跟随主显示器"]
+                    } else {
+                        self.monitor_choices
+                            .iter()
+                            .map(|(_, label)| label.as_str())
+                            .collect()
+                    }
                 } else {
                     Vec::new()
                 };
-                let options: &[&str] = if kind == DropdownKind::SmtcSession {
-                    &dynamic_labels
-                } else {
-                    kind.options()
-                };
+                let options: &[&str] =
+                    if kind == DropdownKind::SmtcSession || kind == DropdownKind::TargetMonitor {
+                        &dynamic_labels
+                    } else {
+                        kind.options()
+                    };
                 let selected_idx = if kind == DropdownKind::SmtcSession {
                     self.smtc_session_choices
                         .iter()
                         .position(|(id, _)| id.eq_ignore_ascii_case(&cfg.smtc_manual_source_id))
                         .unwrap_or(0)
+                } else if kind == DropdownKind::TargetMonitor {
+                    if cfg.target_monitor_id.is_empty() {
+                        0
+                    } else {
+                        self.monitor_choices
+                            .iter()
+                            .position(|(id, _)| {
+                                !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id)
+                            })
+                            .unwrap_or(usize::MAX)
+                    }
                 } else {
                     kind.selected_index(cfg)
                 };
@@ -2394,9 +2927,9 @@ impl SettingsWindow {
         let lyric_rows = if !cfg.lyrics_enabled {
             1.0
         } else if cfg.lyrics_source_mode == LyricSourceMode::Manual {
-            5.0
+            6.0
         } else {
-            4.0
+            5.0
         };
 
         let view_top = 62.0;
@@ -2469,6 +3002,24 @@ impl SettingsWindow {
         lidx += 1.0;
 
         if cfg.lyrics_enabled {
+            // 1b) Word-by-word Karaoke scan highlight switch (default ON)
+            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
+            let lrw = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lrw, IconKind::Sparkles,
+                "逐字歌词",
+                "卡拉OK扫描逐字高亮，与所有歌词过渡效果及延迟调整兼容",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let ltw = Rect { x: lrw.x + lrw.w - 78.0, y: lrw.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+            push_zone_clipped(&mut self.zones, ControlId::ToggleWordByWordLyrics, ltw);
+            draw_toggle(
+                &self.dc, ltw, cfg.word_by_word_lyrics,
+                self.hovered == Some(ControlId::ToggleWordByWordLyrics), theme,
+            );
+            self.push_reset_btn_clipped(lrw, ResetField::WordByWordLyrics, cfg, theme, view_top);
+            lidx += 1.0;
+
             // 2) Lyrics delay offset: [ - ]  0.0s  [ + ]  [ Reset ]
             self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lr1 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
@@ -2780,15 +3331,121 @@ impl SettingsWindow {
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         draw_text_s(
-            &self.dc, "自由组合展开/收缩方式与延迟，精细调节尺寸与弹簧动效", &self.fmt_row_sub,
+            &self.dc, "自由选择目标显示器、展开/收缩方式与延迟，精细调节尺寸与弹簧动效", &self.fmt_row_sub,
             Rect { x: cx, y: 42.0, w: cw, h: 16.0 }, theme.text_muted,
         );
 
         let row_h = 48.0;
-        let card1 = Rect { x: cx, y: 66.0, w: cw, h: row_h * 4.0 };
+        let side = cfg.island_position.is_side();
+        let width_row = if side { 1.0 } else { 2.0 };
+        let card_mon_h = row_h;
+        let card1_h = row_h * 5.0;
+        let card2_h = row_h * (width_row + 3.0);
+
+        let view_top = 62.0;
+        let view_bottom = SETTINGS_H_DIP - 8.0;
+        let view_h = view_bottom - view_top;
+        let content_total_h = 4.0 + card_mon_h + 10.0 + card1_h + 10.0 + card2_h + 12.0;
+        self.max_scroll_y = (content_total_h - view_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        let clip_rect = D2D_RECT_F {
+            left: cx - 6.0,
+            top: view_top,
+            right: SETTINGS_W_DIP,
+            bottom: SETTINGS_H_DIP,
+        };
+        unsafe {
+            self.dc
+                .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let push_zone_clipped = |zones: &mut Vec<HitZone>, id: ControlId, rect: Rect| {
+            let top = rect.y.max(view_top);
+            let bottom = (rect.y + rect.h).min(SETTINGS_H_DIP);
+            if bottom > top + 1.0 {
+                zones.push(HitZone {
+                    id,
+                    rect: Rect {
+                        x: rect.x,
+                        y: top,
+                        w: rect.w,
+                        h: bottom - top,
+                    },
+                });
+            }
+        };
+
+        // Standalone top card: Target Monitor selector
+        let card_mon = Rect {
+            x: cx,
+            y: view_top + 4.0 - self.scroll_y,
+            w: cw,
+            h: card_mon_h,
+        };
+        draw_card(&self.dc, card_mon, theme);
+        let r_mon = Rect { x: card_mon.x, y: card_mon.y, w: card_mon.w, h: row_h };
+        let mon_match = if cfg.target_monitor_id.is_empty() {
+            Some("跟随主显示器")
+        } else {
+            self.monitor_choices
+                .iter()
+                .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id))
+                .map(|(_, label)| label.as_str())
+        };
+        let mon_disconnected = !cfg.target_monitor_id.is_empty() && mon_match.is_none();
+        let mon_label = mon_match.unwrap_or("原屏已断开 (已回退主屏)");
+        let mon_sub = if mon_disconnected {
+            "原选显示器已断开，已回退主屏（重新接入后自动恢复）"
+        } else {
+            "自动识别可用显示器，断开后自动回退主屏并记住原屏"
+        };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r_mon, IconKind::Monitor,
+            "目标显示器",
+            mon_sub,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 274.0,
+        );
+        let dd_mon = Rect { x: r_mon.x + r_mon.w - 264.0, y: r_mon.y + 10.0, w: 224.0, h: 28.0 };
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::TargetMonitor), dd_mon);
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd_mon,
+            mon_label,
+            matches!(self.open_dropdown, Some((DropdownKind::TargetMonitor, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::TargetMonitor)),
+            theme, &self.fmt_nav,
+        );
+        self.push_reset_btn_clipped(r_mon, ResetField::TargetMonitor, cfg, theme, view_top);
+
+        let card1 = Rect { x: cx, y: card_mon.y + card_mon.h + 10.0, w: cw, h: card1_h };
         draw_card(&self.dc, card1, theme);
 
-        let r1 = Rect { x: card1.x, y: card1.y, w: card1.w, h: row_h };
+        let r0 = Rect { x: card1.x, y: card1.y, w: card1.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r0, IconKind::Eye,
+            "鼠标穿透",
+            "悬停灵动岛时瞬间穿透操作下层窗口，并渐隐暂避",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let tg_pt = Rect {
+            x: r0.x + r0.w - 78.0,
+            y: r0.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleMousePassthrough, tg_pt);
+        draw_toggle(
+            &self.dc,
+            tg_pt,
+            cfg.mouse_passthrough,
+            self.hovered == Some(ControlId::ToggleMousePassthrough),
+            theme,
+        );
+        self.push_reset_btn_clipped(r0, ResetField::MousePassthrough, cfg, theme, view_top);
+
+        self.draw_divider(card1.x + 12.0, card1.y + row_h, card1.w - 24.0, theme);
+
+        let r1 = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r1, IconKind::Sparkles,
             "展开方式",
@@ -2796,7 +3453,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
         let dd_exp = Rect { x: r1.x + r1.w - 172.0, y: r1.y + 10.0, w: 132.0, h: 28.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ExpandTrigger), rect: dd_exp });
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::ExpandTrigger), dd_exp);
         draw_dropdown(
             &self.dc, &mut self.svg, dd_exp,
             DropdownKind::ExpandTrigger.options()[DropdownKind::ExpandTrigger.selected_index(cfg)],
@@ -2804,11 +3461,11 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::ExpandTrigger)),
             theme, &self.fmt_nav,
         );
-        self.push_reset_btn(r1, ResetField::ExpandTrigger, cfg, theme);
+        self.push_reset_btn_clipped(r1, ResetField::ExpandTrigger, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
 
-        let r2 = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
+        let r2 = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r2, IconKind::Sliders,
             "收缩方式",
@@ -2816,7 +3473,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
         let dd_col = Rect { x: r2.x + r2.w - 172.0, y: r2.y + 10.0, w: 132.0, h: 28.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::CollapseTrigger), rect: dd_col });
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::CollapseTrigger), dd_col);
         draw_dropdown(
             &self.dc, &mut self.svg, dd_col,
             DropdownKind::CollapseTrigger.options()[DropdownKind::CollapseTrigger.selected_index(cfg)],
@@ -2824,11 +3481,11 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::CollapseTrigger)),
             theme, &self.fmt_nav,
         );
-        self.push_reset_btn(r2, ResetField::CollapseTrigger, cfg, theme);
+        self.push_reset_btn_clipped(r2, ResetField::CollapseTrigger, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
 
-        let r3 = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
+        let r3 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r3, IconKind::Clock,
             "悬停展开延迟",
@@ -2836,7 +3493,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let sd1 = Rect { x: r3.x + r3.w - 226.0, y: r3.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderExpandDelay, rect: sd1 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderExpandDelay, sd1);
         draw_slider(
             &self.dc, sd1, (cfg.expand_delay_ms as f32) / 800.0,
             &format!("{} ms", cfg.expand_delay_ms),
@@ -2844,11 +3501,11 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderExpandDelay),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(r3, ResetField::ExpandDelay, cfg, theme);
+        self.push_reset_btn_clipped(r3, ResetField::ExpandDelay, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 4.0, card1.w - 24.0, theme);
 
-        let r4 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
+        let r4 = Rect { x: card1.x, y: card1.y + row_h * 4.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r4, IconKind::Clock,
             "离开收缩延迟",
@@ -2856,7 +3513,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let sd2 = Rect { x: r4.x + r4.w - 226.0, y: r4.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderCollapseDelay, rect: sd2 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderCollapseDelay, sd2);
         draw_slider(
             &self.dc, sd2, (cfg.collapse_delay_ms as f32) / 1500.0,
             &format!("{} ms", cfg.collapse_delay_ms),
@@ -2864,15 +3521,13 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderCollapseDelay),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(r4, ResetField::CollapseDelay, cfg, theme);
+        self.push_reset_btn_clipped(r4, ResetField::CollapseDelay, cfg, theme, view_top);
 
-        let side = cfg.island_position.is_side();
-        let width_row = if side { 1.0 } else { 2.0 };
         let card2 = Rect {
             x: cx,
             y: card1.y + card1.h + 10.0,
             w: cw,
-            h: row_h * (width_row + 3.0),
+            h: card2_h,
         };
         draw_card(&self.dc, card2, theme);
 
@@ -2884,7 +3539,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
         );
         let dd_pos = Rect { x: g0.x + g0.w - 172.0, y: g0.y + 10.0, w: 132.0, h: 28.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::IslandPosition), rect: dd_pos });
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::IslandPosition), dd_pos);
         draw_dropdown(
             &self.dc, &mut self.svg, dd_pos,
             DropdownKind::IslandPosition.options()[DropdownKind::IslandPosition.selected_index(cfg)],
@@ -2892,7 +3547,7 @@ impl SettingsWindow {
             self.hovered == Some(ControlId::Dropdown(DropdownKind::IslandPosition)),
             theme, &self.fmt_nav,
         );
-        self.push_reset_btn(g0, ResetField::IslandPosition, cfg, theme);
+        self.push_reset_btn_clipped(g0, ResetField::IslandPosition, cfg, theme, view_top);
 
         if !side {
             self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
@@ -2935,10 +3590,7 @@ impl SettingsWindow {
                 w: 128.0,
                 h: 24.0,
             };
-            self.zones.push(HitZone {
-                id: ControlId::SliderTopOffset,
-                rect: s2,
-            });
+            push_zone_clipped(&mut self.zones, ControlId::SliderTopOffset, s2);
             draw_slider(
                 &self.dc,
                 s2,
@@ -2949,7 +3601,7 @@ impl SettingsWindow {
                 theme,
                 &self.fmt_badge,
             );
-            self.push_reset_btn(
+            self.push_reset_btn_clipped(
                 g1,
                 if is_bottom {
                     ResetField::BottomOffset
@@ -2958,6 +3610,7 @@ impl SettingsWindow {
                 },
                 cfg,
                 theme,
+                view_top,
             );
         }
 
@@ -2981,7 +3634,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s4 = Rect { x: g3.x + g3.w - 226.0, y: g3.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderExpandedWidth, rect: s4 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderExpandedWidth, s4);
         draw_slider(
             &self.dc, s4, (cfg.expanded_width - 280.0) / 140.0,
             &format!("{:.0} px", cfg.expanded_width),
@@ -2989,7 +3642,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderExpandedWidth),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(g3, ResetField::ExpandedWidth, cfg, theme);
+        self.push_reset_btn_clipped(g3, ResetField::ExpandedWidth, cfg, theme, view_top);
 
         self.draw_divider(
             card2.x + 12.0,
@@ -3011,7 +3664,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s5 = Rect { x: g4.x + g4.w - 226.0, y: g4.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderStiffness, rect: s5 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderStiffness, s5);
         draw_slider(
             &self.dc, s5, (cfg.spring_stiffness - 160.0) / 300.0,
             &format!("{:.0}", cfg.spring_stiffness),
@@ -3019,7 +3672,7 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderStiffness),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(g4, ResetField::SpringStiffness, cfg, theme);
+        self.push_reset_btn_clipped(g4, ResetField::SpringStiffness, cfg, theme, view_top);
 
         self.draw_divider(
             card2.x + 12.0,
@@ -3041,7 +3694,7 @@ impl SettingsWindow {
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
         );
         let s6 = Rect { x: g5.x + g5.w - 226.0, y: g5.y + 12.0, w: 128.0, h: 24.0 };
-        self.zones.push(HitZone { id: ControlId::SliderBounce, rect: s6 });
+        push_zone_clipped(&mut self.zones, ControlId::SliderBounce, s6);
         draw_slider(
             &self.dc, s6, cfg.spring_bounce as f32 / MAX_SPRING_BOUNCE as f32,
             &format!("{}%", cfg.spring_bounce),
@@ -3049,7 +3702,29 @@ impl SettingsWindow {
             self.dragging_slider == Some(ControlId::SliderBounce),
             theme, &self.fmt_badge,
         );
-        self.push_reset_btn(g5, ResetField::SpringBounce, cfg, theme);
+        self.push_reset_btn_clipped(g5, ResetField::SpringBounce, cfg, theme, view_top);
+
+        unsafe {
+            self.dc.PopAxisAlignedClip();
+        }
+
+        if self.max_scroll_y > 0.5 {
+            let track_h = view_h - 8.0;
+            let thumb_h = (track_h * (view_h / content_total_h)).clamp(28.0, track_h);
+            let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
+            let thumb_y = view_top + 4.0 + (track_h - thumb_h) * frac;
+            fill_rr(
+                &self.dc,
+                Rect {
+                    x: SETTINGS_W_DIP - 7.0,
+                    y: thumb_y,
+                    w: 3.5,
+                    h: thumb_h,
+                },
+                1.75,
+                theme.card_border,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3112,9 +3787,9 @@ impl SettingsWindow {
             IconKind::Brand,
             c_app.x + 26.0,
             c_app.y + 30.0,
-            24.0,
+            28.0,
             theme.icon_primary,
-            0.96,
+            1.0,
         );
         draw_text_s(
             &self.dc,
@@ -3260,6 +3935,1282 @@ impl SettingsWindow {
                 self.hovered == Some(ControlId::BtnResetDefaults),
                 theme,
                 &self.fmt_btn,
+            );
+        }
+    }
+
+    fn render_resource_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "资源监控",
+            &self.fmt_page_title,
+            Rect {
+                x: cx,
+                y: 16.0,
+                w: cw,
+                h: 24.0,
+            },
+            theme.text_primary,
+        );
+
+        let row_h = 44.0;
+        let card1 = Rect {
+            x: cx,
+            y: 50.0,
+            w: cw,
+            h: row_h * 4.0,
+        };
+        draw_card(&self.dc, card1, theme);
+        let rows = [
+            (
+                IconKind::Gauge,
+                "开启资源监控",
+                "在灵动岛右侧独立显示 CPU、GPU 与内存占用，不改变灵动岛高度",
+                ControlId::ToggleResourceWidget,
+                ResetField::ResourceWidgetEnabled,
+                cfg.resource_widget_enabled,
+            ),
+            (
+                IconKind::Cpu,
+                "显示 CPU 占用",
+                "实时采样处理器总占用率（圆环显示 C）",
+                ControlId::ToggleResourceCpu,
+                ResetField::ResourceShowCpu,
+                cfg.resource_show_cpu,
+            ),
+            (
+                IconKind::Sparkles,
+                "显示 GPU 占用",
+                "WDDM 硬件引擎实时采样显卡占用率（圆环显示 G）",
+                ControlId::ToggleResourceGpu,
+                ResetField::ResourceShowGpu,
+                cfg.resource_show_gpu,
+            ),
+            (
+                IconKind::Layers,
+                "显示内存占用",
+                "实时采样物理内存占用百分比（圆环显示 R）",
+                ControlId::ToggleResourceRam,
+                ResetField::ResourceShowRam,
+                cfg.resource_show_ram,
+            ),
+        ];
+        for (i, (icon, title, desc, control, reset, enabled)) in rows.into_iter().enumerate() {
+            let row = Rect {
+                y: card1.y + row_h * i as f32,
+                h: row_h,
+                ..card1
+            };
+            if i > 0 {
+                self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
+            }
+            draw_setting_row_header(
+                &self.dc,
+                &mut self.svg,
+                row,
+                icon,
+                title,
+                desc,
+                theme,
+                &self.fmt_row_title,
+                &self.fmt_row_sub,
+                88.0,
+            );
+            let toggle = Rect {
+                x: row.x + row.w - 78.0,
+                y: row.y + (row_h - 20.0) * 0.5,
+                w: 38.0,
+                h: 20.0,
+            };
+            self.zones.push(HitZone {
+                id: control,
+                rect: toggle,
+            });
+            draw_toggle(
+                &self.dc,
+                toggle,
+                enabled,
+                self.hovered == Some(control),
+                theme,
+            );
+            self.push_reset_btn(row, reset, cfg, theme);
+        }
+
+        // Style selector card (3x2 grid: 4 classic styles + CoreMatrix + CpuPulse)
+        let style_card = Rect {
+            x: cx,
+            y: card1.y + card1.h + 10.0,
+            w: cw,
+            h: 186.0,
+        };
+        draw_card(&self.dc, style_card, theme);
+        let style_hdr = Rect {
+            x: style_card.x,
+            y: style_card.y,
+            w: style_card.w,
+            h: 38.0,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            style_hdr,
+            IconKind::Sparkles,
+            "灵动岛显示样式",
+            "选择资源监控在灵动岛上的形态与布局",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            48.0,
+        );
+        self.push_reset_btn(style_hdr, ResetField::ResourceStyle, cfg, theme);
+
+        let pad_x = 12.0;
+        let gap = 7.0;
+        let tile_w = (style_card.w - pad_x * 2.0 - gap) * 0.5;
+        let tile_h = 40.0;
+        let grid_y = style_card.y + 42.0;
+        for (idx, style) in ResourceWidgetStyle::ALL.iter().enumerate() {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let tr = Rect {
+                x: style_card.x + pad_x + col * (tile_w + gap),
+                y: grid_y + row * (tile_h + gap),
+                w: tile_w,
+                h: tile_h,
+            };
+            let id = ControlId::SelectResourceStyle(*style);
+            self.zones.push(HitZone { id, rect: tr });
+            let selected = cfg.resource_style == *style;
+            let hovered = self.hovered == Some(id);
+            fill_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected {
+                    theme.active_bg
+                } else if hovered {
+                    theme.hover_bg
+                } else {
+                    theme.pill_bg
+                },
+            );
+            stroke_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected { 1.4 } else { 1.0 },
+                if selected {
+                    theme.accent
+                } else {
+                    theme.card_border
+                },
+            );
+            draw_text_s(
+                &self.dc,
+                style.label_zh(),
+                &self.fmt_row_title,
+                Rect {
+                    x: tr.x + 12.0,
+                    y: tr.y + 5.0,
+                    w: tr.w - 32.0,
+                    h: 16.0,
+                },
+                theme.text_primary,
+            );
+            draw_text_s(
+                &self.dc,
+                style.subtitle_zh(),
+                &self.fmt_row_sub,
+                Rect {
+                    x: tr.x + 12.0,
+                    y: tr.y + 22.0,
+                    w: tr.w - 24.0,
+                    h: 14.0,
+                },
+                theme.text_secondary,
+            );
+            if selected {
+                self.svg.draw(
+                    &self.dc,
+                    IconKind::Check,
+                    tr.x + tr.w - 16.0,
+                    tr.y + 14.0,
+                    12.5,
+                    theme.icon_primary,
+                    0.95,
+                );
+            }
+        }
+
+        // Order control card (< >)
+        self.render_widget_order_card(
+            cx,
+            style_card.y + style_card.h + 10.0,
+            cw,
+            WidgetKind::Resource,
+            cfg,
+            theme,
+        );
+    }
+
+    fn render_network_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "网络监控",
+            &self.fmt_page_title,
+            Rect {
+                x: cx,
+                y: 16.0,
+                w: cw,
+                h: 24.0,
+            },
+            theme.text_primary,
+        );
+
+        let row_h = 46.0;
+        let card1 = Rect {
+            x: cx,
+            y: 52.0,
+            w: cw,
+            h: row_h * 3.0,
+        };
+        draw_card(&self.dc, card1, theme);
+        let rows = [
+            (
+                IconKind::Network,
+                "开启网络监控",
+                "在灵动岛右侧独立显示实时上传与下载速度，不改变灵动岛高度",
+                ControlId::ToggleNetworkWidget,
+                ResetField::NetworkWidgetEnabled,
+                cfg.network_widget_enabled,
+            ),
+            (
+                IconKind::ChevronDown,
+                "显示下载速度",
+                "实时显示当前活跃网卡的下行吞吐速率",
+                ControlId::ToggleNetworkDownload,
+                ResetField::NetworkShowDownload,
+                cfg.network_show_download,
+            ),
+            (
+                IconKind::Sliders,
+                "显示上传速度",
+                "实时显示当前活跃网卡的上行吞吐速率",
+                ControlId::ToggleNetworkUpload,
+                ResetField::NetworkShowUpload,
+                cfg.network_show_upload,
+            ),
+        ];
+        for (i, (icon, title, desc, control, reset, enabled)) in rows.into_iter().enumerate() {
+            let row = Rect {
+                y: card1.y + row_h * i as f32,
+                h: row_h,
+                ..card1
+            };
+            if i > 0 {
+                self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
+            }
+            draw_setting_row_header(
+                &self.dc,
+                &mut self.svg,
+                row,
+                icon,
+                title,
+                desc,
+                theme,
+                &self.fmt_row_title,
+                &self.fmt_row_sub,
+                88.0,
+            );
+            let toggle = Rect {
+                x: row.x + row.w - 78.0,
+                y: row.y + (row_h - 20.0) * 0.5,
+                w: 38.0,
+                h: 20.0,
+            };
+            self.zones.push(HitZone {
+                id: control,
+                rect: toggle,
+            });
+            draw_toggle(
+                &self.dc,
+                toggle,
+                enabled,
+                self.hovered == Some(control),
+                theme,
+            );
+            self.push_reset_btn(row, reset, cfg, theme);
+        }
+
+        // Style selector card (2x2 grid)
+        let style_card = Rect {
+            x: cx,
+            y: card1.y + card1.h + 12.0,
+            w: cw,
+            h: 146.0,
+        };
+        draw_card(&self.dc, style_card, theme);
+        let style_hdr = Rect {
+            x: style_card.x,
+            y: style_card.y,
+            w: style_card.w,
+            h: 40.0,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            style_hdr,
+            IconKind::Sparkles,
+            "灵动岛显示样式",
+            "选择网络监控在灵动岛上的形态与布局",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            48.0,
+        );
+        self.push_reset_btn(style_hdr, ResetField::NetworkStyle, cfg, theme);
+
+        let pad_x = 12.0;
+        let gap = 8.0;
+        let tile_w = (style_card.w - pad_x * 2.0 - gap) * 0.5;
+        let tile_h = 42.0;
+        let grid_y = style_card.y + 46.0;
+        for (idx, style) in NetworkWidgetStyle::ALL.iter().enumerate() {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let tr = Rect {
+                x: style_card.x + pad_x + col * (tile_w + gap),
+                y: grid_y + row * (tile_h + gap),
+                w: tile_w,
+                h: tile_h,
+            };
+            let id = ControlId::SelectNetworkStyle(*style);
+            self.zones.push(HitZone { id, rect: tr });
+            let selected = cfg.network_style == *style;
+            let hovered = self.hovered == Some(id);
+            fill_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected {
+                    theme.active_bg
+                } else if hovered {
+                    theme.hover_bg
+                } else {
+                    theme.pill_bg
+                },
+            );
+            stroke_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected { 1.4 } else { 1.0 },
+                if selected {
+                    theme.accent
+                } else {
+                    theme.card_border
+                },
+            );
+            draw_text_s(
+                &self.dc,
+                style.label_zh(),
+                &self.fmt_row_title,
+                Rect {
+                    x: tr.x + 12.0,
+                    y: tr.y + 5.0,
+                    w: tr.w - 32.0,
+                    h: 16.0,
+                },
+                theme.text_primary,
+            );
+            draw_text_s(
+                &self.dc,
+                style.subtitle_zh(),
+                &self.fmt_row_sub,
+                Rect {
+                    x: tr.x + 12.0,
+                    y: tr.y + 22.0,
+                    w: tr.w - 24.0,
+                    h: 14.0,
+                },
+                theme.text_secondary,
+            );
+            if selected {
+                self.svg.draw(
+                    &self.dc,
+                    IconKind::Check,
+                    tr.x + tr.w - 16.0,
+                    tr.y + 14.0,
+                    12.5,
+                    theme.icon_primary,
+                    0.95,
+                );
+            }
+        }
+
+        // Order control card (< >)
+        self.render_widget_order_card(
+            cx,
+            style_card.y + style_card.h + 12.0,
+            cw,
+            WidgetKind::Network,
+            cfg,
+            theme,
+        );
+    }
+
+    pub fn poll_city_search(&mut self, cfg: &mut AppConfig) -> (bool, bool) {
+        let result = self
+            .city_search_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some(res) = result else {
+            return (false, false);
+        };
+        self.city_search_pending = false;
+        self.sync_telemetry_timer();
+        let mut cfg_changed = false;
+        if let Some(err) = res.error {
+            self.city_candidates.clear();
+            // Auto-fallback to outbound IP location when search fails or yields no match
+            cfg.weather_auto_location = true;
+            cfg.save();
+            cfg_changed = true;
+            self.city_search_status = format!("{}，已自动切换回出口 IP 定位", err);
+        } else if res.candidates.is_empty() {
+            self.city_candidates.clear();
+            cfg.weather_auto_location = true;
+            cfg.save();
+            cfg_changed = true;
+            self.city_search_status = format!("未匹配到“{}”，已自动切换回出口 IP 定位", res.query);
+        } else {
+            self.city_search_status = format!("找到 {} 个匹配城市，请点击选择", res.candidates.len());
+            self.city_candidates = res.candidates;
+        }
+        (true, cfg_changed)
+    }
+
+    fn trigger_city_search(&mut self, cfg: &AppConfig) {
+        self.city_search_pending = true;
+        self.city_candidates.clear();
+        self.city_search_status = "正在检索匹配城市…".to_string();
+        self.sync_telemetry_timer();
+        crate::weather::spawn_city_search(
+            self.city_query_buf.clone(),
+            cfg.clone(),
+            std::sync::Arc::clone(&self.city_search_slot),
+        );
+    }
+
+    pub fn on_char(&mut self, ch: char, cfg: &mut AppConfig) -> (bool, bool) {
+        let Some(field) = self.focused_input else {
+            return (false, false);
+        };
+        if ch.is_control() {
+            return (false, false);
+        }
+        self.last_activity_at = Instant::now();
+        match field {
+            WeatherInputField::CityQuery => {
+                if self.city_query_buf.chars().count() < 32 {
+                    self.city_query_buf.push(ch);
+                }
+                (true, false)
+            }
+            WeatherInputField::QWeatherHost => {
+                if cfg.weather_qweather_host.len() < 96 {
+                    cfg.weather_qweather_host.push(ch);
+                    cfg.save();
+                }
+                (true, true)
+            }
+            WeatherInputField::QWeatherKey => {
+                if cfg.weather_qweather_key.len() < 128 {
+                    cfg.weather_qweather_key.push(ch);
+                    cfg.save();
+                }
+                (true, true)
+            }
+            WeatherInputField::OwmKey => {
+                if cfg.weather_owm_key.len() < 128 {
+                    cfg.weather_owm_key.push(ch);
+                    cfg.save();
+                }
+                (true, true)
+            }
+        }
+    }
+
+    pub fn on_keydown(&mut self, vk: u32, ctrl: bool, cfg: &mut AppConfig) -> (bool, bool) {
+        let Some(field) = self.focused_input else {
+            return (false, false);
+        };
+        self.last_activity_at = Instant::now();
+        // VK_BACK = 0x08, VK_RETURN = 0x0D, VK_ESCAPE = 0x1B, 'V' = 0x56
+        match vk {
+            0x08 => match field {
+                WeatherInputField::CityQuery => {
+                    self.city_query_buf.pop();
+                    (true, false)
+                }
+                WeatherInputField::QWeatherHost => {
+                    cfg.weather_qweather_host.pop();
+                    cfg.save();
+                    (true, true)
+                }
+                WeatherInputField::QWeatherKey => {
+                    cfg.weather_qweather_key.pop();
+                    cfg.save();
+                    (true, true)
+                }
+                WeatherInputField::OwmKey => {
+                    cfg.weather_owm_key.pop();
+                    cfg.save();
+                    (true, true)
+                }
+            },
+            0x0D => {
+                if field == WeatherInputField::CityQuery {
+                    self.trigger_city_search(cfg);
+                    (true, false)
+                } else {
+                    self.focused_input = None;
+                    cfg.save();
+                    (true, true)
+                }
+            }
+            0x1B => {
+                self.focused_input = None;
+                (true, false)
+            }
+            0x56 if ctrl => {
+                if let Some(clip) = read_clipboard_unicode() {
+                    let clean: String = clip
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(96)
+                        .collect();
+                    if !clean.is_empty() {
+                        match field {
+                            WeatherInputField::CityQuery => {
+                                self.city_query_buf.push_str(&clean);
+                                return (true, false);
+                            }
+                            WeatherInputField::QWeatherHost => {
+                                cfg.weather_qweather_host.push_str(&clean);
+                                cfg.save();
+                                return (true, true);
+                            }
+                            WeatherInputField::QWeatherKey => {
+                                cfg.weather_qweather_key.push_str(&clean);
+                                cfg.save();
+                                return (true, true);
+                            }
+                            WeatherInputField::OwmKey => {
+                                cfg.weather_owm_key.push_str(&clean);
+                                cfg.save();
+                                return (true, true);
+                            }
+                        }
+                    }
+                }
+                (false, false)
+            }
+            _ => (false, false),
+        }
+    }
+
+    fn render_weather_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "天气监控",
+            &self.fmt_page_title,
+            Rect {
+                x: cx,
+                y: 16.0,
+                w: cw,
+                h: 24.0,
+            },
+            theme.text_primary,
+        );
+
+        let clip_top = 48.0;
+        unsafe {
+            self.dc.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: cx - 2.0,
+                    top: clip_top,
+                    right: cx + cw + 2.0,
+                    bottom: SETTINGS_H_DIP - 10.0,
+                },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        let mut y = 52.0 - self.scroll_y;
+        let row_h = 46.0;
+
+        // Card 1: Master toggle + Weather provider + optional API Host / Key inputs
+        let extra_api_rows = match cfg.weather_provider {
+            WeatherProvider::OpenMeteo => 0usize,
+            WeatherProvider::QWeather => 2usize,
+            WeatherProvider::OpenWeatherMap => 1usize,
+        };
+        let card1_h = row_h * (2 + extra_api_rows) as f32;
+        let card1 = Rect {
+            x: cx,
+            y,
+            w: cw,
+            h: card1_h,
+        };
+        draw_card(&self.dc, card1, theme);
+
+        // Row 1: Master toggle
+        let r0 = Rect { h: row_h, ..card1 };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r0,
+            IconKind::Weather,
+            "开启天气显示",
+            "每 30 分钟自动更新一次，极低额度消耗且不改变灵动岛高度",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            88.0,
+        );
+        let toggle = Rect {
+            x: r0.x + r0.w - 78.0,
+            y: r0.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        if toggle.y + toggle.h > clip_top && toggle.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::ToggleWeatherWidget,
+                rect: toggle,
+            });
+        }
+        draw_toggle(
+            &self.dc,
+            toggle,
+            cfg.weather_widget_enabled,
+            self.hovered == Some(ControlId::ToggleWeatherWidget),
+            theme,
+        );
+        self.push_reset_btn_clipped(r0, ResetField::WeatherWidgetEnabled, cfg, theme, clip_top);
+
+        // Row 2: Weather Provider dropdown
+        let r1 = Rect {
+            y: card1.y + row_h,
+            h: row_h,
+            ..card1
+        };
+        self.draw_divider(card1.x + 12.0, r1.y, card1.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r1,
+            IconKind::Layers,
+            "天气数据来源",
+            "默认 Open-Meteo 免费直连；如需和风/付费源请切换并填 Key",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            234.0,
+        );
+        let dd_prov = Rect {
+            x: r1.x + r1.w - 224.0,
+            y: r1.y + (row_h - 26.0) * 0.5,
+            w: 186.0,
+            h: 26.0,
+        };
+        if dd_prov.y + dd_prov.h > clip_top && dd_prov.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::WeatherProvider),
+                rect: dd_prov,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_prov,
+            cfg.weather_provider.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherProvider)),
+            self.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::WeatherProvider),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(r1, ResetField::WeatherProvider, cfg, theme, clip_top);
+
+        // Optional API Host / Key rows for QWeather or OpenWeatherMap
+        let mut api_row_y = card1.y + row_h * 2.0;
+        if cfg.weather_provider == WeatherProvider::QWeather {
+            self.draw_weather_input_row(
+                Rect {
+                    x: card1.x,
+                    y: api_row_y,
+                    w: card1.w,
+                    h: row_h,
+                },
+                "和风 API Host",
+                "和风控制台专属域名（如 devapi.qweather.com）",
+                WeatherInputField::QWeatherHost,
+                &cfg.weather_qweather_host,
+                "输入 API Host…",
+                false,
+                clip_top,
+                theme,
+            );
+            api_row_y += row_h;
+            self.draw_weather_input_row(
+                Rect {
+                    x: card1.x,
+                    y: api_row_y,
+                    w: card1.w,
+                    h: row_h,
+                },
+                "和风 API Key",
+                "点击输入框粘贴（Ctrl+V）并按回车生效",
+                WeatherInputField::QWeatherKey,
+                &cfg.weather_qweather_key,
+                "输入和风 API Key…",
+                true,
+                clip_top,
+                theme,
+            );
+        } else if cfg.weather_provider == WeatherProvider::OpenWeatherMap {
+            self.draw_weather_input_row(
+                Rect {
+                    x: card1.x,
+                    y: api_row_y,
+                    w: card1.w,
+                    h: row_h,
+                },
+                "OpenWeatherMap Key",
+                "需用户自备付费/个人 Key，点击粘贴（Ctrl+V）生效",
+                WeatherInputField::OwmKey,
+                &cfg.weather_owm_key,
+                "输入 OpenWeatherMap API Key…",
+                true,
+                clip_top,
+                theme,
+            );
+        }
+
+        y += card1_h + 10.0;
+
+        // Card 2: City location mode + manual city search + candidate list
+        let show_manual = !cfg.weather_auto_location;
+        let cand_rows = if show_manual {
+            self.city_candidates.len().min(5)
+        } else {
+            0
+        };
+        let status_h = if !self.city_search_status.is_empty() { 20.0 } else { 0.0 };
+        let card2_h = row_h
+            + if show_manual { 44.0 } else { 0.0 }
+            + status_h
+            + (cand_rows as f32) * 32.0
+            + if cand_rows > 0 { 8.0 } else { 0.0 };
+        let card2 = Rect {
+            x: cx,
+            y,
+            w: cw,
+            h: card2_h,
+        };
+        draw_card(&self.dc, card2, theme);
+
+        let loc_sub = if cfg.weather_auto_location {
+            "自动依据出口 IP 定位所在城市（未匹配手动城市时亦自动回退）".to_string()
+        } else if !cfg.weather_city_name.is_empty() {
+            format!("当前已锁定：{}（可在下方重新检索切换）", cfg.weather_city_name)
+        } else {
+            "请在下方输入城市名并点击检索，选择匹配结果".to_string()
+        };
+        let loc_row = Rect { h: row_h, ..card2 };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            loc_row,
+            IconKind::Eye,
+            "定位城市",
+            &loc_sub,
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            210.0,
+        );
+        let dd_loc = Rect {
+            x: loc_row.x + loc_row.w - 200.0,
+            y: loc_row.y + (row_h - 26.0) * 0.5,
+            w: 162.0,
+            h: 26.0,
+        };
+        if dd_loc.y + dd_loc.h > clip_top && dd_loc.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::WeatherLocationMode),
+                rect: dd_loc,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_loc,
+            if cfg.weather_auto_location {
+                "自动定位（出口 IP）"
+            } else {
+                "手动指定城市"
+            },
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherLocationMode)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::WeatherLocationMode),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(loc_row, ResetField::WeatherLocation, cfg, theme, clip_top);
+
+        let mut inner_y = card2.y + row_h;
+        if show_manual {
+            self.draw_divider(card2.x + 12.0, inner_y, card2.w - 24.0, theme);
+            let input_r = Rect {
+                x: card2.x + 14.0,
+                y: inner_y + 8.0,
+                w: card2.w - 102.0,
+                h: 28.0,
+            };
+            let btn_r = Rect {
+                x: input_r.x + input_r.w + 8.0,
+                y: inner_y + 8.0,
+                w: 66.0,
+                h: 28.0,
+            };
+            let focused = self.focused_input == Some(WeatherInputField::CityQuery);
+            let hovered = self.hovered == Some(ControlId::InputWeather(WeatherInputField::CityQuery));
+            if input_r.y + input_r.h > clip_top && input_r.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone {
+                    id: ControlId::InputWeather(WeatherInputField::CityQuery),
+                    rect: input_r,
+                });
+            }
+            fill_rr(
+                &self.dc,
+                input_r,
+                5.0,
+                if focused {
+                    theme.active_bg
+                } else if hovered {
+                    theme.hover_bg
+                } else {
+                    theme.pill_bg
+                },
+            );
+            stroke_rr(
+                &self.dc,
+                input_r,
+                5.0,
+                if focused { 1.4 } else { 1.0 },
+                if focused {
+                    theme.accent
+                } else {
+                    theme.card_border
+                },
+            );
+            let disp = if self.city_query_buf.is_empty() {
+                if focused { "|".to_string() } else { "输入城市名（如 上海 / Beijing）…".to_string() }
+            } else if focused {
+                format!("{}|", self.city_query_buf)
+            } else {
+                self.city_query_buf.clone()
+            };
+            draw_text_s(
+                &self.dc,
+                &disp,
+                &self.fmt_btn,
+                Rect {
+                    x: input_r.x + 10.0,
+                    y: input_r.y,
+                    w: input_r.w - 20.0,
+                    h: input_r.h,
+                },
+                if self.city_query_buf.is_empty() && !focused {
+                    theme.text_muted
+                } else {
+                    theme.text_primary
+                },
+            );
+            if btn_r.y + btn_r.h > clip_top && btn_r.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone {
+                    id: ControlId::BtnWeatherSearchCity,
+                    rect: btn_r,
+                });
+            }
+            draw_action_button(
+                &self.dc,
+                &mut self.svg,
+                btn_r,
+                IconKind::Eye,
+                if self.city_search_pending { "检索中" } else { "检索" },
+                false,
+                self.hovered == Some(ControlId::BtnWeatherSearchCity),
+                theme,
+                &self.fmt_btn,
+            );
+            inner_y += 44.0;
+        }
+
+        if !self.city_search_status.is_empty() {
+            draw_text_s(
+                &self.dc,
+                &self.city_search_status,
+                &self.fmt_row_sub,
+                Rect {
+                    x: card2.x + 14.0,
+                    y: inner_y,
+                    w: card2.w - 28.0,
+                    h: 18.0,
+                },
+                theme.text_secondary,
+            );
+            inner_y += 20.0;
+        }
+
+        if cand_rows > 0 {
+            for (i, cand) in self.city_candidates.iter().take(5).enumerate() {
+                let cr = Rect {
+                    x: card2.x + 12.0,
+                    y: inner_y + (i as f32) * 32.0,
+                    w: card2.w - 24.0,
+                    h: 28.0,
+                };
+                let id = ControlId::SelectWeatherCity(i);
+                if cr.y + cr.h > clip_top && cr.y < SETTINGS_H_DIP {
+                    self.zones.push(HitZone { id, rect: cr });
+                }
+                let hov = self.hovered == Some(id);
+                fill_rr(&self.dc, cr, 5.0, if hov { theme.hover_bg } else { theme.pill_bg });
+                stroke_rr(&self.dc, cr, 5.0, 1.0, theme.card_border);
+                let label = format!("{}  ·  {}", cand.name, cand.subtitle);
+                draw_text_s(
+                    &self.dc,
+                    &label,
+                    &self.fmt_btn,
+                    Rect {
+                        x: cr.x + 10.0,
+                        y: cr.y,
+                        w: cr.w - 20.0,
+                        h: cr.h,
+                    },
+                    theme.text_primary,
+                );
+            }
+        }
+
+        y += card2_h + 10.0;
+
+        // Card 3: Combination dropdowns for Island layout styles
+        let card3 = Rect {
+            x: cx,
+            y,
+            w: cw,
+            h: row_h * 2.0,
+        };
+        draw_card(&self.dc, card3, theme);
+
+        let p_row = Rect { h: row_h, ..card3 };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            p_row,
+            IconKind::Sparkles,
+            "灵动岛主显示组合",
+            "自由选择图标、城市、天气状况与温度的搭配形态",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            210.0,
+        );
+        let dd_prim = Rect {
+            x: p_row.x + p_row.w - 200.0,
+            y: p_row.y + (row_h - 26.0) * 0.5,
+            w: 162.0,
+            h: 26.0,
+        };
+        if dd_prim.y + dd_prim.h > clip_top && dd_prim.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::WeatherPrimaryLayout),
+                rect: dd_prim,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_prim,
+            cfg.weather_primary_layout.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherPrimaryLayout)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::WeatherPrimaryLayout),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(p_row, ResetField::WeatherPrimaryLayout, cfg, theme, clip_top);
+
+        let e_row = Rect {
+            y: card3.y + row_h,
+            h: row_h,
+            ..card3
+        };
+        self.draw_divider(card3.x + 12.0, e_row.y, card3.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            e_row,
+            IconKind::Sliders,
+            "附加气象数据",
+            "可叠加显示湿度、风速或体感温度",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            210.0,
+        );
+        let dd_extra = Rect {
+            x: e_row.x + e_row.w - 200.0,
+            y: e_row.y + (row_h - 26.0) * 0.5,
+            w: 162.0,
+            h: 26.0,
+        };
+        if dd_extra.y + dd_extra.h > clip_top && dd_extra.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::WeatherExtraMetric),
+                rect: dd_extra,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_extra,
+            cfg.weather_extra_metric.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherExtraMetric)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::WeatherExtraMetric),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(e_row, ResetField::WeatherExtraMetric, cfg, theme, clip_top);
+
+        y += card3.h + 10.0;
+
+        // Card 4: Island display ordering (< >)
+        self.render_widget_order_card(cx, y, cw, WidgetKind::Weather, cfg, theme);
+        let total_bottom = y + 48.0 + self.scroll_y;
+        self.max_scroll_y = (total_bottom - (SETTINGS_H_DIP - 20.0)).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        unsafe {
+            self.dc.PopAxisAlignedClip();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_weather_input_row(
+        &mut self,
+        row: Rect,
+        title: &str,
+        sub: &str,
+        field: WeatherInputField,
+        value: &str,
+        placeholder: &str,
+        mask: bool,
+        clip_top: f32,
+        theme: &Theme,
+    ) {
+        self.draw_divider(row.x + 12.0, row.y, row.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            row,
+            IconKind::Settings,
+            title,
+            sub,
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            234.0,
+        );
+        let box_r = Rect {
+            x: row.x + row.w - 224.0,
+            y: row.y + (row.h - 26.0) * 0.5,
+            w: 210.0,
+            h: 26.0,
+        };
+        let id = ControlId::InputWeather(field);
+        if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone { id, rect: box_r });
+        }
+        let focused = self.focused_input == Some(field);
+        let hovered = self.hovered == Some(id);
+        fill_rr(
+            &self.dc,
+            box_r,
+            5.0,
+            if focused {
+                theme.active_bg
+            } else if hovered {
+                theme.hover_bg
+            } else {
+                theme.pill_bg
+            },
+        );
+        stroke_rr(
+            &self.dc,
+            box_r,
+            5.0,
+            if focused { 1.4 } else { 1.0 },
+            if focused { theme.accent } else { theme.card_border },
+        );
+        let disp = if value.is_empty() {
+            if focused { "|".to_string() } else { placeholder.to_string() }
+        } else if mask && !focused && value.len() > 6 {
+            format!("{}••••{}", &value[..3], &value[value.len() - 3..])
+        } else if focused {
+            format!("{}|", value)
+        } else {
+            value.to_string()
+        };
+        draw_text_s(
+            &self.dc,
+            &disp,
+            &self.fmt_btn,
+            Rect {
+                x: box_r.x + 8.0,
+                y: box_r.y,
+                w: box_r.w - 16.0,
+                h: box_r.h,
+            },
+            if value.is_empty() && !focused {
+                theme.text_muted
+            } else {
+                theme.text_primary
+            },
+        );
+    }
+
+    fn render_widget_order_card(
+        &mut self,
+        cx: f32,
+        y: f32,
+        cw: f32,
+        kind: WidgetKind,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        let card = Rect {
+            x: cx,
+            y,
+            w: cw,
+            h: 48.0,
+        };
+        draw_card(&self.dc, card, theme);
+        let pos = cfg.widget_order_position(kind);
+        let subtitle = match pos {
+            Some((rank, total)) if total > 1 => {
+                format!("当前第 {} 位（共 {} 项），可与其余已开启功能调换位置", rank, total)
+            }
+            Some((rank, _)) => format!("当前第 {} 位（仅此 1 项已开启，开启更多功能后可排序）", rank),
+            None => "开启该功能后按开启顺序自动登记，支持手动调整左右顺位".to_string(),
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            card,
+            IconKind::Sliders,
+            "灵动岛显示排序",
+            &subtitle,
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            106.0,
+        );
+
+        let can_prev = pos.is_some_and(|(rank, _)| rank > 1);
+        let can_next = pos.is_some_and(|(rank, total)| rank < total);
+
+        let btn_w = 28.0;
+        let btn_h = 24.0;
+        let btn_y = card.y + (card.h - btn_h) * 0.5;
+        let next_rect = Rect {
+            x: card.x + card.w - 14.0 - btn_w,
+            y: btn_y,
+            w: btn_w,
+            h: btn_h,
+        };
+        let prev_rect = Rect {
+            x: next_rect.x - 6.0 - btn_w,
+            y: btn_y,
+            w: btn_w,
+            h: btn_h,
+        };
+
+        for (rect, id, icon, enabled) in [
+            (
+                prev_rect,
+                ControlId::BtnWidgetOrderPrev(kind),
+                IconKind::ChevronLeft,
+                can_prev,
+            ),
+            (
+                next_rect,
+                ControlId::BtnWidgetOrderNext(kind),
+                IconKind::ChevronRight,
+                can_next,
+            ),
+        ] {
+            if enabled {
+                self.zones.push(HitZone { id, rect });
+            }
+            let hovered = enabled && self.hovered == Some(id);
+            fill_rr(
+                &self.dc,
+                rect,
+                5.0,
+                if hovered {
+                    theme.hover_bg
+                } else {
+                    theme.pill_bg
+                },
+            );
+            stroke_rr(&self.dc, rect, 5.0, 1.0, theme.card_border);
+            self.svg.draw(
+                &self.dc,
+                icon,
+                rect.x + rect.w * 0.5,
+                rect.y + rect.h * 0.5,
+                13.0,
+                if enabled {
+                    theme.icon_primary
+                } else {
+                    theme.icon_muted
+                },
+                if enabled { 0.95 } else { 0.35 },
             );
         }
     }
@@ -3501,6 +5452,46 @@ fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {
             let tint = if dark { 0x6616_1210 } else { 0x66F4_F2F0 };
             set_win10_swca_acrylic(hwnd, true, tint);
         }
+    }
+}
+
+fn read_clipboard_unicode() -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let text = if !handle.is_null() {
+            let ptr = GlobalLock(handle);
+            let out = if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 512 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                Some(String::from_utf16_lossy(slice))
+            } else {
+                None
+            };
+            let _ = GlobalUnlock(handle);
+            out
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        text
     }
 }
 

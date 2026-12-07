@@ -3,16 +3,20 @@
 mod audio;
 mod config;
 mod desktop;
+mod display;
 mod gfx;
 mod island;
 mod logger;
 mod lyrics;
 mod physics;
+mod power;
 mod settings;
 mod smtc;
 mod toast;
 mod tray;
 mod update;
+mod weather;
+mod widgets;
 mod xiaoyu;
 
 use std::cell::RefCell;
@@ -54,6 +58,10 @@ use crate::gfx::backdrop::CompositionHost;
 use crate::gfx::GpuContext;
 use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_FRAME_ID};
 use crate::lyrics::{LyricController, LyricTrack, WM_APP_LYRICS_UPDATED};
+use crate::power::{
+    parse_preview_args, PowerBanner, PowerBannerKind, PowerMonitor, PBT_APMPOWERSTATUSCHANGE,
+    WM_APP_POWER_PREVIEW, WM_POWERBROADCAST,
+};
 use crate::settings::{SettingsAction, SettingsWindow, SETTINGS_TELEMETRY_TIMER_ID};
 use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
@@ -71,6 +79,7 @@ struct AppState {
     lyrics: LyricController,
     active_lyric: Option<std::sync::Arc<LyricTrack>>,
     toast: ToastController,
+    power: PowerMonitor,
     audio: AudioSpectrum,
     island: IslandWindow,
     settings: Option<SettingsWindow>,
@@ -131,13 +140,13 @@ impl AppState {
             .release_cold_pages_at
             .is_some_and(|deadline| now >= deadline);
         let periodic_interval = if is_playing {
-            Duration::from_secs(20)
+            Duration::from_secs(30)
         } else {
-            Duration::from_secs(25)
+            Duration::from_secs(35)
         };
         let periodic_due = since_last >= periodic_interval && {
             let (ws_mb, _) = crate::gfx::get_process_memory_mb();
-            ws_mb > 10.0
+            ws_mb > 14.0
         };
 
         if scheduled_due || periodic_due {
@@ -159,6 +168,23 @@ fn main() {
     let Some(update_startup) = update::Startup::from_args() else {
         return;
     };
+    if let Some(preview) = parse_preview_args(std::env::args()) {
+        unsafe {
+            if let Ok(existing_hwnd) = FindWindowW(w!("Wacisland_MainPill_Class"), None) {
+                let mut _res: usize = 0;
+                let _ = SendMessageTimeoutW(
+                    existing_hwnd,
+                    WM_APP_POWER_PREVIEW,
+                    WPARAM(preview.kind.to_wparam()),
+                    LPARAM(preview.percent as isize),
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                    2000,
+                    Some(&mut _res),
+                );
+            }
+        }
+        return;
+    }
     logger::init();
     let started_at_sign_in = std::env::args_os().any(|arg| arg == "--autostart");
 
@@ -276,11 +302,13 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_id.clone());
     let lyrics = LyricController::start();
     let toast = ToastController::start(cfg.toast_enabled);
+    let power = PowerMonitor::new();
     let audio = AudioSpectrum::start();
     let island = IslandWindow::create(&gpu, &comp_host, &cfg, island_wndproc)?;
     unsafe {
         // Allow non-elevated secondary instances to wake an elevated primary instance across UIPI
         let _ = ChangeWindowMessageFilterEx(island.hwnd, activate_msg, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(island.hwnd, WM_APP_POWER_PREVIEW, MSGFLT_ALLOW, None);
     }
     smtc.set_notify_hwnd(island.hwnd);
     lyrics.set_notify_hwnd(island.hwnd);
@@ -299,6 +327,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         lyrics,
         active_lyric: None,
         toast,
+        power,
         audio,
         island,
         settings: None,
@@ -387,8 +416,9 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     break;
                 }
 
-                // Render & pace cleanly on DWM hardware VSync (60/120/144/165/240/280 Hz!)
+                // Render & pace cleanly to the target monitor's refresh rate (60/120/144/165/240/280 Hz!)
                 let frame_t0 = std::time::Instant::now();
+                let mut pacing = (true, 60u32, 60u32);
                 APP.with(|cell| {
                     if let Ok(mut opt) = cell.try_borrow_mut() {
                         if let Some(app) = opt.as_mut() {
@@ -401,20 +431,55 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                                 &app.audio,
                                 app.active_lyric.as_deref(),
                             );
+                            pacing = app.island.refresh_pacing_info();
                         }
                     }
                 });
 
-                // Sync to exact DWM monitor VSync; if DwmFlush fails or returns instantly
-                // (lock screen / RDP / occluded), wait interruptibly so mouse/UI wakes in 0ms!
-                let flush_ok = DwmFlush().is_ok();
-                if !flush_ok || frame_t0.elapsed().as_micros() < 1200 {
-                    let _ = MsgWaitForMultipleObjectsEx(
-                        None,
-                        16,
-                        QS_ALLINPUT,
-                        MWMO_INPUTAVAILABLE,
-                    );
+                let (target_is_primary, target_hz, primary_hz) = pacing;
+                let target_frame_us = (1_000_000u128 / u128::from(target_hz.clamp(24, 500))).max(1200);
+                if target_is_primary || target_hz <= primary_hz {
+                    // Sync to DWM hardware VSync; if target is a lower-Hz secondary monitor,
+                    // wait the remaining target-frame budget interruptibly so we don't overspin.
+                    let flush_ok = DwmFlush().is_ok();
+                    let elapsed_us = frame_t0.elapsed().as_micros();
+                    if !flush_ok {
+                        let wait_ms = ((target_frame_us / 1000) as u32).clamp(4, 33);
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            wait_ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    } else if !target_is_primary && elapsed_us + 1000 < target_frame_us {
+                        let rem_ms = (((target_frame_us - elapsed_us) / 1000) as u32).clamp(1, 33);
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            rem_ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    } else if elapsed_us < 1200 {
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            16,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    }
+                } else {
+                    // Target secondary monitor runs at a higher refresh rate than primary:
+                    // pace directly to target_hz without letting primary's DwmFlush cap it.
+                    let elapsed_us = frame_t0.elapsed().as_micros();
+                    if elapsed_us + 500 < target_frame_us {
+                        let rem_ms = (((target_frame_us - elapsed_us) / 1000) as u32).clamp(1, 33);
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            rem_ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    }
                 }
             } else {
                 let res = GetMessageW(&mut msg, None, 0, 0);
@@ -635,6 +700,8 @@ unsafe extern "system" fn island_wndproc(
             WM_TIMER => {
                 if wparam.0 == TIMER_CURSOR_POLL_ID {
                     app.island.refresh_fullscreen(&app.cfg);
+                    let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
+                    app.island.poll_topmost(own_overlay);
                     app.island.poll_cursor(&app.cfg);
                     app.island.poll_liquid_glass(&app.gpu, &app.cfg);
                     let snap = app.smtc.snapshot();
@@ -682,6 +749,38 @@ unsafe extern "system" fn island_wndproc(
                         );
                         app.schedule_memory_trim(8);
                     }
+                }
+                handled = true;
+            }
+            WM_POWERBROADCAST => {
+                if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
+                    if let Some(banner) = app.power.on_power_broadcast() {
+                        app.island.show_power_banner(banner);
+                        let snap = app.smtc.snapshot();
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
+                    }
+                }
+            }
+            WM_APP_POWER_PREVIEW => {
+                if let Some(kind) = PowerBannerKind::from_wparam(wparam.0) {
+                    let percent = (lparam.0 as usize).min(100) as u8;
+                    app.island.show_power_banner(PowerBanner { kind, percent });
+                    let snap = app.smtc.snapshot();
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
                 }
                 handled = true;
             }
@@ -767,8 +866,12 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_DISPLAYCHANGE => {
-                app.island.recenter_on_primary();
-                app.island.mark_dirty();
+                app.island.on_display_change(&app.gpu, &app.cfg);
+                if let Some(ref mut sw) = app.settings {
+                    sw.refresh_monitors();
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                }
                 handled = true;
             }
             WM_DPICHANGED => {
@@ -1092,13 +1195,73 @@ unsafe extern "system" fn settings_wndproc(
             }
             WM_TIMER => {
                 if wparam.0 == SETTINGS_TELEMETRY_TIMER_ID {
-                    if sw.should_render_telemetry(app.island.current_fps) {
+                    let (city_ui, city_cfg) = sw.poll_city_search(&mut app.cfg);
+                    if city_cfg {
+                        let snap = app.smtc.snapshot();
+                        app.island.mark_dirty();
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
+                    }
+                    if city_ui || sw.should_render_telemetry(app.island.current_fps) {
                         let snap = app.smtc.snapshot();
                         sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                         app.schedule_memory_trim(4);
                     }
                     handled = true;
                 }
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    let (ui_changed, cfg_changed) = sw.on_char(ch, &mut app.cfg);
+                    if cfg_changed {
+                        let snap = app.smtc.snapshot();
+                        app.island.mark_dirty();
+                        render_island(
+                            &mut app.island,
+                            &app.gpu,
+                            &app.cfg,
+                            &snap,
+                            &app.audio,
+                            app.active_lyric.as_deref(),
+                        );
+                    }
+                    if ui_changed {
+                        let snap = app.smtc.snapshot();
+                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    }
+                    handled = ui_changed;
+                }
+            }
+            WM_KEYDOWN => {
+                let ctrl = (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+                ) as u16
+                    & 0x8000)
+                    != 0;
+                let (ui_changed, cfg_changed) = sw.on_keydown(wparam.0 as u32, ctrl, &mut app.cfg);
+                if cfg_changed {
+                    let snap = app.smtc.snapshot();
+                    app.island.mark_dirty();
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
+                }
+                if ui_changed {
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                }
+                handled = ui_changed;
             }
             WM_DPICHANGED => {
                 let suggested = (lparam.0 as *const RECT).as_ref().copied();

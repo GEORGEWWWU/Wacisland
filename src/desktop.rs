@@ -24,9 +24,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
     GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    PostMessageW, SetWindowDisplayAffinity, SetWindowPos, EVENT_SYSTEM_DESKTOPSWITCH,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW,
+    IsWindowVisible, PostMessageW, SetWindowDisplayAffinity, SetWindowPos,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_SWITCHEND, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW,
     SWP_NOSENDCHANGING, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
     WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
 };
@@ -128,12 +129,33 @@ pub fn supports_capture_exclusion() -> bool {
 
 pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
     unsafe {
+        let island_monitor = MonitorFromWindow(island, MONITOR_DEFAULTTONULL);
+        let foreground = GetForegroundWindow();
+        let fg_monitor = if !foreground.is_invalid() {
+            MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL)
+        } else {
+            windows::Win32::Graphics::Gdi::HMONITOR::default()
+        };
+
         if SHQueryUserNotificationState().is_ok_and(|state| {
             state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
         }) {
+            // SHQueryUserNotificationState is system-wide; scope it to the island's monitor so
+            // a fullscreen game on the primary display does not hide an island placed on a secondary.
+            if !island_monitor.is_invalid() && !fg_monitor.is_invalid() {
+                return island_monitor == fg_monitor;
+            }
+            if !island_monitor.is_invalid() {
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(island_monitor, &mut info).as_bool() {
+                    return (info.dwFlags & 1) != 0;
+                }
+            }
             return true;
         }
-        let foreground = GetForegroundWindow();
         if foreground.is_invalid()
             || foreground == GetDesktopWindow()
             || foreground == GetShellWindow()
@@ -148,8 +170,8 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
         }
         // Desktop host windows (`Progman` / `WorkerW`) cover the entire monitor when focused
         // (e.g. clicking the desktop or pressing Win+D) and must NEVER be treated as fullscreen apps.
-        let fg_class = window_class_name(foreground);
-        if is_desktop_host_class(&fg_class) {
+        let fg_class = ClassNameBuf::from_hwnd(foreground);
+        if is_desktop_host_class_buf(&fg_class) {
             return false;
         }
         let mut cloaked = 0u32;
@@ -164,15 +186,14 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
         {
             return false;
         }
-        let monitor = MonitorFromWindow(island, MONITOR_DEFAULTTONULL);
-        if monitor.is_invalid() || monitor != MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) {
+        if island_monitor.is_invalid() || island_monitor != fg_monitor {
             return false;
         }
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        if !GetMonitorInfoW(island_monitor, &mut info).as_bool() {
             return false;
         }
         let mut frame = RECT::default();
@@ -297,14 +318,19 @@ pub enum TopmostCheckResult {
     ResetStuckBit,
 }
 
-/// Event-driven, non-intrusive topmost verifier.
+/// Event-driven + lightweight watchdog, non-intrusive topmost verifier.
 ///
 /// - Never calls `SetWindowPos` when a fullscreen app, exclusive D3D game, NVIDIA overlay,
 ///   or fullscreen screenshot/capture tool is active on the island's monitor.
+/// - Yields to transient shell flyouts (Start Menu, Action Center, tray overflow, taskbar
+///   thumbnails), but NEVER yields to the permanent taskbar (`Shell_TrayWnd` /
+///   `Shell_SecondaryTrayWnd`) so a top-docked taskbar cannot bury a top-anchored island.
 /// - Never calls `SetWindowPos` when the island already holds `WS_EX_TOPMOST` and sits
-///   above the current foreground window (zero redundant DWM composition churn).
+///   above both the current foreground window and any same-monitor taskbar (zero redundant
+///   DWM composition churn, zero heap allocations).
 /// - Repairs Z-order cleanly with `SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOSENDCHANGING`
-///   when Windows strips `WS_EX_TOPMOST` or demotes the island behind a normal window / desktop.
+///   when Windows strips `WS_EX_TOPMOST`, demotes the island behind a normal window / desktop,
+///   or Explorer silently re-raises `Shell_TrayWnd` above the island.
 pub fn ensure_window_topmost_if_needed(
     island: HWND,
     own_overlay: Option<HWND>,
@@ -323,17 +349,34 @@ pub fn ensure_window_topmost_if_needed(
         let fg = GetForegroundWindow();
         let fg_valid = !fg.is_invalid() && fg != island && own_overlay != Some(fg);
         let fg_class = if fg_valid {
-            window_class_name(fg)
+            ClassNameBuf::from_hwnd(fg)
         } else {
-            String::new()
+            ClassNameBuf::empty()
         };
 
-        if fg_valid && is_shell_flyout_class(&fg_class) && has_topmost {
+        if fg_valid && is_shell_flyout_class_buf(&fg_class) && has_topmost {
             return TopmostCheckResult::YieldedShellFlyout;
         }
 
-        let covered_by_fg = fg_valid && !is_shell_flyout_class(&fg_class) && is_window_above(fg, island);
-        if has_topmost && !covered_by_fg {
+        let island_monitor = MonitorFromWindow(island, MONITOR_DEFAULTTONULL);
+        let fg_to_check = if fg_valid && !is_shell_flyout_class_buf(&fg_class) {
+            Some(fg)
+        } else {
+            None
+        };
+        let (covered_by_fg, mut covered_by_taskbar) =
+            scan_covering_windows(island, island_monitor, fg_to_check, own_overlay);
+
+        // Guard against futile SetWindowPos thrashing if a taskbar ever lived in a higher band.
+        if let Some(tb) = covered_by_taskbar {
+            let island_band = query_window_band(island).unwrap_or(ZBID_DESKTOP);
+            let tb_band = query_window_band(tb).unwrap_or(ZBID_DESKTOP);
+            if tb_band > island_band {
+                covered_by_taskbar = None;
+            }
+        }
+
+        if has_topmost && !covered_by_fg && covered_by_taskbar.is_none() {
             return TopmostCheckResult::AlreadyTopmost;
         }
 
@@ -345,24 +388,29 @@ pub fn ensure_window_topmost_if_needed(
             | SWP_NOCOPYBITS;
         let _ = SetWindowPos(island, HWND_TOPMOST, 0, 0, 0, 0, gentle_flags);
 
-        // Rare Win10/11 quirk (especially after Win+D / Show Desktop): Windows keeps the
-        // WS_EX_TOPMOST bit set internally and treats SetWindowPos(HWND_TOPMOST) as a no-op
-        // even though a normal non-topmost window or WorkerW is still sitting above us.
-        if covered_by_fg {
+        // Rare Win10/11 quirk (after Win+D / Show Desktop or sibling topmost re-order with
+        // Shell_TrayWnd): Windows keeps the WS_EX_TOPMOST bit set internally and treats
+        // SetWindowPos(HWND_TOPMOST) as a no-op even though a normal window, WorkerW, or
+        // same-band taskbar is still sitting above us.
+        let need_fg_reset = covered_by_fg && {
             let fg_is_topmost = ((GetWindowLongW(fg, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0) != 0;
-            if (!fg_is_topmost || is_desktop_host_class(&fg_class)) && is_window_above(fg, island) {
-                let _ = SetWindowPos(
-                    island,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    gentle_flags | SWP_NOREDRAW,
-                );
-                let _ = SetWindowPos(island, HWND_TOPMOST, 0, 0, 0, 0, gentle_flags);
-                return TopmostCheckResult::ResetStuckBit;
-            }
+            (!fg_is_topmost || is_desktop_host_class_buf(&fg_class)) && is_window_above(fg, island)
+        };
+        let need_taskbar_reset =
+            covered_by_taskbar.is_some_and(|tb| is_window_above(tb, island));
+
+        if need_fg_reset || need_taskbar_reset {
+            let _ = SetWindowPos(
+                island,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                gentle_flags | SWP_NOREDRAW,
+            );
+            let _ = SetWindowPos(island, HWND_TOPMOST, 0, 0, 0, 0, gentle_flags);
+            return TopmostCheckResult::ResetStuckBit;
         }
 
         TopmostCheckResult::Restored
@@ -370,9 +418,10 @@ pub fn ensure_window_topmost_if_needed(
 }
 
 /// Zero-polling, out-of-context WinEvent observer for discrete OS Z-order transitions
-/// (`EVENT_SYSTEM_FOREGROUND`, `EVENT_SYSTEM_MINIMIZEEND`, `EVENT_SYSTEM_DESKTOPSWITCH`).
+/// (`EVENT_SYSTEM_FOREGROUND`, `EVENT_SYSTEM_MINIMIZEEND`, `EVENT_SYSTEM_DESKTOPSWITCH`,
+/// `EVENT_SYSTEM_SWITCHEND`).
 pub struct TopmostEventGuard {
-    hooks: [HWINEVENTHOOK; 3],
+    hooks: [HWINEVENTHOOK; 4],
 }
 
 impl TopmostEventGuard {
@@ -382,8 +431,9 @@ impl TopmostEventGuard {
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_MINIMIZEEND,
             EVENT_SYSTEM_DESKTOPSWITCH,
+            EVENT_SYSTEM_SWITCHEND,
         ];
-        let mut hooks = [HWINEVENTHOOK::default(); 3];
+        let mut hooks = [HWINEVENTHOOK::default(); 4];
         unsafe {
             for (slot, ev) in hooks.iter_mut().zip(events) {
                 *slot = SetWinEventHook(
@@ -460,25 +510,127 @@ fn is_window_above(candidate: HWND, reference: HWND) -> bool {
     false
 }
 
-fn window_class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 96];
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
-    if len <= 0 {
-        return String::new();
+/// Single-pass, zero-allocation upward Z-order scan (`GW_HWNDPREV`) from `island`.
+/// Detects both whether `fg` is above `island` and whether any visible same-monitor taskbar
+/// (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) has jumped above `island`.
+fn scan_covering_windows(
+    island: HWND,
+    island_monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    fg: Option<HWND>,
+    own_overlay: Option<HWND>,
+) -> (bool, Option<HWND>) {
+    let mut covered_by_fg = false;
+    let mut covered_by_taskbar: Option<HWND> = None;
+    unsafe {
+        let mut cur = island;
+        for _ in 0..256 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.is_invalid() || prev == cur {
+                break;
+            }
+            if fg == Some(prev) {
+                covered_by_fg = true;
+            }
+            if covered_by_taskbar.is_none()
+                && own_overlay != Some(prev)
+                && IsWindowVisible(prev).as_bool()
+            {
+                let cls = ClassNameBuf::from_hwnd(prev);
+                if is_taskbar_class_buf(&cls)
+                    && (island_monitor.is_invalid()
+                        || MonitorFromWindow(prev, MONITOR_DEFAULTTONULL) == island_monitor)
+                {
+                    covered_by_taskbar = Some(prev);
+                }
+            }
+            if (fg.is_none() || covered_by_fg) && covered_by_taskbar.is_some() {
+                break;
+            }
+            cur = prev;
+        }
     }
-    String::from_utf16_lossy(&buf[..len as usize])
+    (covered_by_fg, covered_by_taskbar)
 }
 
+struct ClassNameBuf {
+    buf: [u16; 96],
+    len: usize,
+}
+
+impl ClassNameBuf {
+    const fn empty() -> Self {
+        Self {
+            buf: [0u16; 96],
+            len: 0,
+        }
+    }
+
+    fn from_hwnd(hwnd: HWND) -> Self {
+        let mut buf = [0u16; 96];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        Self {
+            buf,
+            len: if len > 0 { len as usize } else { 0 },
+        }
+    }
+
+    fn eq_ascii(&self, expected: &str) -> bool {
+        let bytes = expected.as_bytes();
+        if self.len != bytes.len() {
+            return false;
+        }
+        self.buf[..self.len]
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&u, &b)| u == u16::from(b))
+    }
+
+    fn eq_ascii_ignore_case(&self, expected: &str) -> bool {
+        let bytes = expected.as_bytes();
+        if self.len != bytes.len() {
+            return false;
+        }
+        self.buf[..self.len]
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
+    }
+}
+
+fn is_desktop_host_class_buf(class_name: &ClassNameBuf) -> bool {
+    class_name.eq_ascii_ignore_case("Progman") || class_name.eq_ascii_ignore_case("WorkerW")
+}
+
+fn is_taskbar_class_buf(class_name: &ClassNameBuf) -> bool {
+    class_name.eq_ascii("Shell_TrayWnd") || class_name.eq_ascii("Shell_SecondaryTrayWnd")
+}
+
+fn is_shell_flyout_class_buf(class_name: &ClassNameBuf) -> bool {
+    class_name.eq_ascii("Windows.UI.Core.CoreWindow")
+        || class_name.eq_ascii("XamlExplorerHostIslandWindow")
+        || class_name.eq_ascii("MultitaskingViewFrame")
+        || class_name.eq_ascii("TaskListThumbnailWnd")
+        || class_name.eq_ascii("NotifyIconOverflowWindow")
+        || class_name.eq_ascii("TopLevelWindowForOverflowXamlIsland")
+}
+
+#[cfg(test)]
+fn is_taskbar_class(class_name: &str) -> bool {
+    matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+#[cfg(test)]
 fn is_desktop_host_class(class_name: &str) -> bool {
     class_name.eq_ignore_ascii_case("Progman") || class_name.eq_ignore_ascii_case("WorkerW")
 }
 
+#[cfg(test)]
 fn is_shell_flyout_class(class_name: &str) -> bool {
     matches!(
         class_name,
-        "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "Windows.UI.Core.CoreWindow"
+        "Windows.UI.Core.CoreWindow"
             | "XamlExplorerHostIslandWindow"
             | "MultitaskingViewFrame"
             | "TaskListThumbnailWnd"
@@ -518,19 +670,39 @@ mod tests {
     }
 
     #[test]
-    fn desktop_host_and_shell_flyout_classification_matches_win10_win11() {
+    fn desktop_host_taskbar_and_shell_flyout_classification_matches_win10_win11() {
         assert!(is_desktop_host_class("Progman"));
         assert!(is_desktop_host_class("WorkerW"));
         assert!(!is_desktop_host_class("Chrome_WidgetWin_1"));
 
-        assert!(is_shell_flyout_class("Shell_TrayWnd"));
+        // Permanent taskbars must NOT be classified as transient shell flyouts,
+        // otherwise a top-docked taskbar buries a top-anchored island.
+        assert!(is_taskbar_class("Shell_TrayWnd"));
+        assert!(is_taskbar_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_shell_flyout_class("Shell_TrayWnd"));
+        assert!(!is_shell_flyout_class("Shell_SecondaryTrayWnd"));
+
         assert!(is_shell_flyout_class("Windows.UI.Core.CoreWindow"));
         assert!(is_shell_flyout_class("XamlExplorerHostIslandWindow"));
+        assert!(is_shell_flyout_class("TaskListThumbnailWnd"));
         assert!(!is_shell_flyout_class("Progman"));
         assert!(!is_shell_flyout_class("WorkerW"));
         assert!(!is_shell_flyout_class("CabinetWClass"));
 
         assert_eq!(window_band_name(ZBID_DESKTOP), "ZBID_DESKTOP");
         assert_eq!(window_band_name(ZBID_UIACCESS), "ZBID_UIACCESS");
+    }
+
+    #[test]
+    fn shell_tray_wnd_band_is_desktop_when_explorer_is_running() {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let tray = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) };
+        if let Ok(hwnd) = tray {
+            if !hwnd.is_invalid() {
+                if let Some(band) = query_window_band(hwnd) {
+                    assert_eq!(band, ZBID_DESKTOP);
+                }
+            }
+        }
     }
 }

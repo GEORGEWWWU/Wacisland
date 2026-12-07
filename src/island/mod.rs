@@ -11,10 +11,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
 };
-use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY,
-};
+use windows::Win32::Graphics::Gdi::{DeleteObject, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -22,15 +19,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetCursorPos, GetWindowRect, LoadCursorW, RegisterClassExW, SetCursor,
-    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, HCURSOR, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    DestroyWindow, GetCursorPos, GetWindowLongW, GetWindowRect, LoadCursorW, RegisterClassExW,
+    SetCursor, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    GWL_EXSTYLE, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SPI_GETCLIENTAREAANIMATION,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::audio::SPECTRUM_BANDS;
+use crate::display::{resolve_target_monitor, DisplayInfo};
 use crate::config::{
     AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
     LyricTransition,
@@ -51,6 +50,7 @@ use crate::xiaoyu::{
     XiaoyuController, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W, XIAOYU_EXPANDED_H,
 };
 use crate::smtc::{MediaCommand, MediaSnapshot};
+use crate::power::PowerBanner;
 use crate::toast::ToastNotification;
 use region::PillRegion;
 use side::{
@@ -63,6 +63,8 @@ pub const TIMER_PERF_FRAME_ID: usize = 3;
 pub(crate) const COMPACT_PILL_H: f32 = 28.0;
 const LYRIC_TRANSITION_MIN_SECS: f32 = 0.44;
 const CANVAS_SHRINK_COOLDOWN_SECS: u64 = 15;
+const PASSTHROUGH_FADE_OUT_SECS: f32 = 0.16;
+const PASSTHROUGH_FADE_IN_SECS: f32 = 0.22;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LyricSlotOwned {
@@ -74,7 +76,7 @@ enum LyricSlotOwned {
 impl LyricSlotOwned {
     fn matches_cue(&self, cue: &LyricDisplayCue<'_>) -> bool {
         match (self, cue) {
-            (Self::Text(current), LyricDisplayCue::Line(next)) => current == next,
+            (Self::Text(current), LyricDisplayCue::Line { text: next, .. }) => current == next,
             (Self::Empty, LyricDisplayCue::None)
             | (Self::Countdown, LyricDisplayCue::Countdown { .. }) => true,
             _ => false,
@@ -283,6 +285,10 @@ pub struct IslandWindow {
     dpi: f32,
     canvas_w_dip: f32,
     canvas_h_dip: f32,
+    active_monitor: DisplayInfo,
+    primary_refresh_hz: u32,
+    monitor_fallback_active: bool,
+    last_target_monitor_id: String,
     monitor_w_px: i32,
     max_bitmap_px: u32,
     cursor_arrow: HCURSOR,
@@ -312,6 +318,11 @@ pub struct IslandWindow {
     pub is_visible: bool,
     fullscreen_blocked: bool,
     fullscreen_last_checked: Option<Instant>,
+    topmost_last_checked: Option<Instant>,
+    passthrough_ex_style_active: bool,
+    passthrough_hovered: bool,
+    passthrough_fade: f32,
+    passthrough_target: f32,
     hover_target: HitTarget,
     pressed_target: HitTarget,
     pointer_inside_pill: bool,
@@ -347,6 +358,8 @@ pub struct IslandWindow {
     last_position: IslandPosition,
     active_toast: Option<ToastNotification>,
     toast_expires_at: Option<Instant>,
+    active_power_banner: Option<PowerBanner>,
+    power_banner_expires_at: Option<Instant>,
 
     // Real-time synced lyrics timeline & nonlinear spring transition state
     lyric_timeline: LyricTimeline,
@@ -360,8 +373,11 @@ pub struct IslandWindow {
     lyric_transition_min_secs: f32,
     lyric_transitioning: bool,
     lyric_countdown_remaining: f32,
+    lyric_karaoke_scan: Option<(usize, usize, f32)>,
     canvas_shrink_eligible_at: Option<Instant>,
     xiaoyu: XiaoyuController,
+    widget_monitor: crate::widgets::WidgetMonitor,
+    widget_anim: crate::widgets::WidgetAnimator,
 }
 
 impl IslandWindow {
@@ -386,10 +402,14 @@ impl IslandWindow {
             };
             RegisterClassExW(&wc);
 
-            let monitor = primary_monitor_bounds();
+            let resolved = resolve_target_monitor(&cfg.target_monitor_id);
+            let monitor = resolved.active;
             let (canvas_w_dip, canvas_h_dip) = canvas_dimensions(cfg.island_position);
-            let ex_style =
+            let mut ex_style =
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            if cfg.mouse_passthrough {
+                ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            }
 
             let (hwnd, window_band) = crate::desktop::create_island_window_with_band(
                 ex_style,
@@ -403,7 +423,11 @@ impl IslandWindow {
                 hinst.into(),
             )?;
 
-            let system_dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
+            let system_dpi = if monitor.hmon_raw != 0 {
+                monitor.dpi.max(96.0)
+            } else {
+                (GetDpiForWindow(hwnd) as f32).max(96.0)
+            };
             let dpi = effective_dpi(system_dpi, cfg);
             let scale = dpi / 96.0;
             let w_px = (canvas_w_dip * scale).round() as i32;
@@ -475,13 +499,15 @@ impl IslandWindow {
             logger::info(
                 "ISLAND",
                 &format!(
-                    "Main island window created: {}x{}px @ {:.0} DPI (sys={:.0}, auto_scale={}, mon_w={}px, band={} [{}])",
+                    "Main island window created: {}x{}px @ {:.0} DPI (sys={:.0}, auto_scale={}, display='{}' {}Hz, fallback={}, band={} [{}])",
                     w_px,
                     h_px,
                     dpi,
                     system_dpi,
                     cfg.auto_scale,
-                    monitor.width(),
+                    monitor.label,
+                    monitor.refresh_hz,
+                    resolved.fell_back_to_primary,
                     window_band,
                     crate::desktop::window_band_name(window_band)
                 ),
@@ -506,6 +532,10 @@ impl IslandWindow {
                 canvas_w_dip,
                 canvas_h_dip,
                 monitor_w_px: monitor.width(),
+                active_monitor: monitor,
+                primary_refresh_hz: resolved.primary_refresh_hz,
+                monitor_fallback_active: resolved.fell_back_to_primary,
+                last_target_monitor_id: cfg.target_monitor_id.clone(),
                 max_bitmap_px,
                 cursor_arrow,
                 cursor_hand,
@@ -530,6 +560,11 @@ impl IslandWindow {
                 is_visible: false,
                 fullscreen_blocked: false,
                 fullscreen_last_checked: None,
+                topmost_last_checked: None,
+                passthrough_ex_style_active: cfg.mouse_passthrough,
+                passthrough_hovered: false,
+                passthrough_fade: 1.0,
+                passthrough_target: 1.0,
                 hover_target: HitTarget::None,
                 pressed_target: HitTarget::None,
                 pointer_inside_pill: false,
@@ -558,6 +593,8 @@ impl IslandWindow {
                 last_position: cfg.island_position,
                 active_toast: None,
                 toast_expires_at: None,
+                active_power_banner: None,
+                power_banner_expires_at: None,
                 lyric_timeline: LyricTimeline::new(),
                 lyric_track_rev: 0,
                 lyric_track_key: String::new(),
@@ -569,8 +606,11 @@ impl IslandWindow {
                 lyric_transition_min_secs: LYRIC_TRANSITION_MIN_SECS,
                 lyric_transitioning: false,
                 lyric_countdown_remaining: 0.0,
+                lyric_karaoke_scan: None,
                 canvas_shrink_eligible_at: None,
                 xiaoyu,
+                widget_monitor: crate::widgets::WidgetMonitor::new(&gpu.dxgi_factory),
+                widget_anim: crate::widgets::WidgetAnimator::new(cfg, k, bounce),
             })
         }
     }
@@ -583,6 +623,15 @@ impl IslandWindow {
     pub fn show_toast(&mut self, notif: ToastNotification) {
         self.active_toast = Some(notif);
         self.toast_expires_at = Some(Instant::now() + Duration::from_secs(5));
+        self.expanded = false;
+        self.expand_hover_bridge = None;
+        self.dirty = true;
+    }
+
+    pub fn show_power_banner(&mut self, banner: PowerBanner) {
+        self.active_power_banner = Some(banner);
+        self.power_banner_expires_at =
+            Some(Instant::now() + Duration::from_millis(banner.duration_ms()));
         self.expanded = false;
         self.expand_hover_bridge = None;
         self.dirty = true;
@@ -690,6 +739,57 @@ impl IslandWindow {
         }
     }
 
+    fn sync_mouse_passthrough_style(&mut self, enabled: bool) {
+        if self.passthrough_ex_style_active == enabled {
+            return;
+        }
+        unsafe {
+            let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let mask = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+            let next = if enabled { cur | mask } else { cur & !mask };
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND(std::ptr::null_mut()),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        self.passthrough_ex_style_active = enabled;
+        if enabled {
+            if self.dragging_seek {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            self.dragging_seek = false;
+            self.seek_preview = None;
+            self.hover_target = HitTarget::None;
+            self.pressed_target = HitTarget::None;
+            self.pointer_inside_pill = false;
+            self.hover_enter_at = None;
+            self.hover_leave_at = None;
+            self.expand_hover_bridge = None;
+            self.collapse_cursor_anchor = None;
+            self.set_expanded(false);
+        } else {
+            self.passthrough_hovered = false;
+            self.passthrough_target = 1.0;
+        }
+        self.dirty = true;
+        logger::info(
+            "ISLAND",
+            if enabled {
+                "Mouse passthrough enabled (WS_EX_LAYERED | WS_EX_TRANSPARENT)"
+            } else {
+                "Mouse passthrough disabled"
+            },
+        );
+    }
+
     /// Non-blocking desktop backdrop poll for Liquid Glass: only marks the island dirty when
     /// pixels behind the active pill actually changed.
     pub fn poll_liquid_glass(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
@@ -699,6 +799,9 @@ impl IslandWindow {
                 self.liquid_glass.release_resources();
                 gpu.trim_gpu_memory();
             }
+            return;
+        }
+        if self.passthrough_fade <= 0.001 && self.passthrough_target <= 0.001 {
             return;
         }
         if self.liquid_glass.poll_desktop_backdrop(
@@ -726,6 +829,10 @@ impl IslandWindow {
                 self.hover_target = HitTarget::None;
                 self.pressed_target = HitTarget::None;
                 self.pointer_inside_pill = false;
+                self.passthrough_hovered = false;
+                self.passthrough_target = 1.0;
+                self.passthrough_fade = 1.0;
+                self.composition.set_root_opacity(1.0);
                 self.set_expanded(false);
                 self.hover_enter_at = None;
                 self.hover_leave_at = None;
@@ -764,16 +871,79 @@ impl IslandWindow {
         self.radius_spring.set_tuning(k, bounce);
         self.morph_spring.set_tuning(k * 1.05, 0.0);
         self.pager.set_tuning(k, bounce);
+        self.widget_anim.set_tuning(k, bounce);
     }
 
-    pub fn recenter_on_primary(&mut self) {
-        let monitor = primary_monitor_bounds();
-        self.monitor_w_px = monitor.width();
+    pub fn refresh_pacing_info(&self) -> (bool, u32, u32) {
+        (
+            self.active_monitor.is_primary,
+            self.active_monitor.refresh_hz,
+            self.primary_refresh_hz,
+        )
+    }
+
+    pub fn on_display_change(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
+        self.sync_target_monitor(gpu, cfg, true);
+    }
+
+    pub fn sync_target_monitor(
+        &mut self,
+        gpu: &GpuContext,
+        cfg: &AppConfig,
+        force_reposition: bool,
+    ) {
+        let resolved = resolve_target_monitor(&cfg.target_monitor_id);
+        let new_mon = resolved.active;
+        let monitor_changed = self.active_monitor.id != new_mon.id
+            || self.active_monitor.screen != new_mon.screen
+            || self.active_monitor.work != new_mon.work
+            || self.active_monitor.is_primary != new_mon.is_primary
+            || self.active_monitor.refresh_hz != new_mon.refresh_hz
+            || self.monitor_fallback_active != resolved.fell_back_to_primary;
+
+        self.last_target_monitor_id = cfg.target_monitor_id.clone();
+        self.primary_refresh_hz = resolved.primary_refresh_hz;
+        self.monitor_fallback_active = resolved.fell_back_to_primary;
+        self.active_monitor = new_mon;
+        self.monitor_w_px = self.active_monitor.width();
+
+        let mon_dpi = self.active_monitor.dpi.max(96.0);
+        self.system_dpi = mon_dpi;
+        let target_dpi = effective_dpi(self.system_dpi, cfg);
+        let dpi_changed = (target_dpi - self.dpi).abs() >= 0.5;
+
+        if dpi_changed {
+            self.resize_surface(gpu, target_dpi, self.canvas_w_dip, self.canvas_h_dip);
+        } else if monitor_changed || force_reposition {
+            self.reposition_on_active_monitor();
+        }
+
+        if monitor_changed || dpi_changed || force_reposition {
+            self.liquid_glass.invalidate_backdrop();
+            self.fullscreen_last_checked = None;
+            self.dirty = true;
+            logger::info(
+                "ISLAND",
+                &format!(
+                    "Target display synced: '{}' ({}x{}, {}Hz, sys_dpi={:.0}, fallback={})",
+                    self.active_monitor.label,
+                    self.active_monitor.width(),
+                    self.active_monitor.height(),
+                    self.active_monitor.refresh_hz,
+                    self.system_dpi,
+                    self.monitor_fallback_active
+                ),
+            );
+        }
+    }
+
+    fn reposition_on_active_monitor(&mut self) {
+        self.monitor_w_px = self.active_monitor.width();
         self.dirty = true;
         let scale = self.dpi / 96.0;
         let w_px = (self.canvas_w_dip * scale).round() as i32;
         let h_px = (self.canvas_h_dip * scale).round() as i32;
-        let (win_x, win_y) = monitor.anchor(self.last_position, w_px, h_px);
+        let (win_x, win_y) = self.active_monitor.anchor(self.last_position, w_px, h_px);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -786,13 +956,27 @@ impl IslandWindow {
             );
         }
         self.ensure_topmost_if_needed(None);
-        logger::info(
-            "ISLAND",
-            &format!("Recentered on display (mon_w={}px)", monitor.width()),
-        );
     }
 
-    /// Event-driven, fullscreen-safe topmost check & repair (zero polling, zero redundant DWM churn).
+    /// Lightweight 4 Hz taskbar/Z-order watchdog for silent Explorer `Shell_TrayWnd` raises
+    /// that do not fire `EVENT_SYSTEM_FOREGROUND`. Zero allocations and zero `SetWindowPos`
+    /// calls when the island is already above the foreground window and taskbar.
+    pub fn poll_topmost(&mut self, own_overlay: Option<HWND>) {
+        if !self.is_visible || self.fullscreen_blocked || own_overlay.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .topmost_last_checked
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.topmost_last_checked = Some(now);
+        self.ensure_topmost_if_needed(own_overlay);
+    }
+
+    /// Event-driven, fullscreen-safe topmost check & repair (zero redundant DWM churn).
     pub fn ensure_topmost_if_needed(&self, own_overlay: Option<HWND>) {
         if !self.is_visible {
             return;
@@ -860,10 +1044,12 @@ impl IslandWindow {
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
             || self.pager.is_active()
+            || self.widget_anim.is_active()
             || self.cover_transition > 0.0
             || self.track_blur_pulse > 0.0
             || self.lyric_transitioning
             || self.lyric_countdown_visible()
+            || (self.passthrough_fade - self.passthrough_target).abs() > 0.001
             || self
                 .xiaoyu
                 .wants_high_refresh(!self.last_position.is_side())
@@ -871,6 +1057,7 @@ impl IslandWindow {
 
     fn lyric_countdown_visible(&self) -> bool {
         self.active_toast.is_none()
+            && self.active_power_banner.is_none()
             && self.last_position.is_side() == self.expanded
             && matches!(self.lyric_current, LyricSlotOwned::Countdown)
     }
@@ -884,7 +1071,12 @@ impl IslandWindow {
 
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
     pub fn apply_scale(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
-        self.apply_system_dpi(gpu, cfg, unsafe { GetDpiForWindow(self.hwnd) });
+        let live_dpi = if self.active_monitor.hmon_raw != 0 {
+            self.active_monitor.query_live_dpi().round() as u32
+        } else {
+            unsafe { GetDpiForWindow(self.hwnd) }
+        };
+        self.apply_system_dpi(gpu, cfg, live_dpi);
     }
 
     pub fn apply_system_dpi(&mut self, gpu: &GpuContext, cfg: &AppConfig, dpi: u32) {
@@ -909,7 +1101,7 @@ impl IslandWindow {
         let scale = target_dpi / 96.0;
         let w_px = (target_canvas_w_dip * scale).round().max(1.0) as i32;
         let h_px = (target_canvas_h_dip * scale).round().max(1.0) as i32;
-        let (win_x, win_y) = primary_monitor_bounds().anchor(self.last_position, w_px, h_px);
+        let (win_x, win_y) = self.active_monitor.anchor(self.last_position, w_px, h_px);
 
         unsafe {
             let Ok(dummy) = gpu.create_offscreen_bitmap(&self.dc, 1, 1, target_dpi) else {
@@ -995,6 +1187,7 @@ impl IslandWindow {
     /// Polled every 20ms to seamlessly toggle click-through, handle hover/leave delays,
     /// detect outside clicks for ClickOutside collapse, and refresh the idle clock on minute change.
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
+        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
         if !self.is_visible {
             return;
         }
@@ -1007,6 +1200,9 @@ impl IslandWindow {
             {
                 self.dirty = true;
             }
+        }
+        if !cfg.island_position.is_side() && self.widget_monitor.poll(cfg) {
+            self.dirty = true;
         }
 
         let mut pt = POINT::default();
@@ -1030,6 +1226,21 @@ impl IslandWindow {
         let ly = (pt.y - wr.top) as f32 / scale;
 
         let layout = &self.renderer.layout;
+        if cfg.mouse_passthrough {
+            let inside = layout.contains(lx, ly, if self.passthrough_hovered { 3.0 } else { 0.0 });
+            if inside != self.passthrough_hovered {
+                self.passthrough_hovered = inside;
+                self.passthrough_target = if inside { 0.0 } else { 1.0 };
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.passthrough_hovered || self.passthrough_target < 1.0 {
+            self.passthrough_hovered = false;
+            self.passthrough_target = 1.0;
+            self.dirty = true;
+        }
+
         let inside = layout.contains(lx, ly, if self.pointer_inside_pill { 3.0 } else { 0.0 });
 
         // Once the pointer enters the expanded pill's final horizontal span, retire the
@@ -1281,7 +1492,12 @@ impl IslandWindow {
                         "UI",
                         &format!("Clicked album art -> activating '{}' ({})", media.source_app, media.app_id),
                     );
-                    crate::toast::activate_aumid(&media.app_id, "", "", &media.source_app);
+                    crate::toast::activate_media_source(
+                        &media.app_id,
+                        &media.source_app,
+                        &media.title,
+                        &media.artist,
+                    );
                 }
                 IslandEvent::None
             }
@@ -1318,6 +1534,9 @@ impl IslandWindow {
     ) {
         let side = Side::from_position(cfg.island_position);
         let side_mode = side.is_some();
+        if self.last_target_monitor_id != cfg.target_monitor_id {
+            self.sync_target_monitor(gpu, cfg, true);
+        }
         if self.last_position != cfg.island_position {
             let changed_layout = self.last_position.is_side() != side_mode;
             self.last_position = cfg.island_position;
@@ -1334,10 +1553,11 @@ impl IslandWindow {
                 self.lyric_outgoing = LyricSlotOwned::Empty;
                 self.lyric_transitioning = false;
             }
-            self.recenter_on_primary();
+            self.reposition_on_active_monitor();
             self.dirty = true;
         }
         self.refresh_fullscreen(cfg);
+        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
         self.apply_scale(gpu, cfg);
         if self.needs_gpu_recovery {
             return;
@@ -1349,7 +1569,17 @@ impl IslandWindow {
                 self.dirty = true;
             }
         }
-        self.apply_config_visibility(cfg, media.has_session || self.active_toast.is_some());
+        if let Some(exp) = self.power_banner_expires_at {
+            if Instant::now() >= exp {
+                self.active_power_banner = None;
+                self.power_banner_expires_at = None;
+                self.dirty = true;
+            }
+        }
+        self.apply_config_visibility(
+            cfg,
+            media.has_session || self.active_toast.is_some() || self.active_power_banner.is_some(),
+        );
         self.renderer.expire_blur_surface();
         if !self.is_visible {
             self.set_frame_timer(0);
@@ -1363,7 +1593,11 @@ impl IslandWindow {
         self.last_frame_at = now;
 
         let allow_blur = self.motion_enabled && cfg.transition_blur && !cfg.performance_mode;
-        if !self.expanded || self.active_toast.is_some() || !media.has_session {
+        if !self.expanded
+            || self.active_toast.is_some()
+            || self.active_power_banner.is_some()
+            || !media.has_session
+        {
             self.pager.cancel();
         }
         let pager_active = self.pager.update(dt, media, allow_blur);
@@ -1409,17 +1643,22 @@ impl IslandWindow {
         });
         let next_cue = matched_lyric_track.map_or(LyricDisplayCue::None, |t| {
             let eff = (lyric_pos_secs + cfg.lyrics_offset_secs as f64).max(0.0);
-            t.display_cue_at(eff)
+            t.display_cue_at(eff, cfg.word_by_word_lyrics)
         });
 
         let mut lyric_just_started = false;
         let effective_transition = cfg.effective_lyric_transition();
-        let lyric_lane_visible = self.active_toast.is_none() && side_mode == self.expanded;
+        let lyric_lane_visible =
+            self.active_toast.is_none() && self.active_power_banner.is_none() && side_mode == self.expanded;
 
         if let Some(track) = matched_lyric_track {
             self.lyric_countdown_remaining = match next_cue {
                 LyricDisplayCue::Countdown { remaining_secs } => remaining_secs,
                 _ => 0.0,
+            };
+            self.lyric_karaoke_scan = match next_cue {
+                LyricDisplayCue::Line { karaoke_scan, .. } => karaoke_scan,
+                _ => None,
             };
             let changed_track = displayed_media.track_revision != self.lyric_track_rev
                 || self.lyric_track_key != track.track_key;
@@ -1427,7 +1666,7 @@ impl IslandWindow {
                 self.side_lyric_scroll_since = None;
                 let next_slot = match next_cue {
                     LyricDisplayCue::None => LyricSlotOwned::Empty,
-                    LyricDisplayCue::Line(text) => LyricSlotOwned::Text(text.to_owned()),
+                    LyricDisplayCue::Line { text, .. } => LyricSlotOwned::Text(text.to_owned()),
                     LyricDisplayCue::Countdown { .. } => LyricSlotOwned::Countdown,
                 };
                 let prev = std::mem::replace(&mut self.lyric_current, next_slot);
@@ -1551,7 +1790,7 @@ impl IslandWindow {
             self.dirty = true;
         }
 
-        let (compact_width, compact_height, compact_radius) = if side_mode {
+        let (base_compact_width, compact_height, compact_radius) = if side_mode {
             (
                 MINI_SIZE,
                 side::compact_height(media.has_session && cfg.show_visualizer),
@@ -1598,6 +1837,31 @@ impl IslandWindow {
             (w, XIAOYU_COMPACT_H, XIAOYU_COMPACT_H * 0.5)
         } else {
             idle_pill_dimensions(cfg)
+        };
+        let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
+        if widgets_visible && self.widget_monitor.poll(cfg) {
+            self.dirty = true;
+        }
+        let standalone_widgets = widgets_visible
+            && !media.has_session
+            && !self.xiaoyu.is_visible()
+            && cfg.idle_content == IdleContent::Blank;
+        let weather_snap = &self.widget_monitor.snapshot().weather;
+        let (compact_width, widget_base_w) = if widgets_visible {
+            if standalone_widgets {
+                (
+                    crate::widgets::measure_widgets_standalone_width(cfg, weather_snap),
+                    0.0,
+                )
+            } else {
+                let ext = crate::widgets::measure_widgets_extension_width(cfg, weather_snap);
+                (
+                    (base_compact_width + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0),
+                    base_compact_width,
+                )
+            }
+        } else {
+            (base_compact_width, base_compact_width)
         };
         let side_media_expanded =
             side_mode && self.expanded && media.has_session && self.active_toast.is_none();
@@ -1660,7 +1924,9 @@ impl IslandWindow {
             self.side_lyric_scroll_since = None;
             (0.0, false)
         };
-        let (mut target_w, target_h, target_r, target_morph) = if let Some(ref notif) = self.active_toast {
+        let (mut target_w, target_h, target_r, target_morph) = if self.active_power_banner.is_some() {
+            (228.0, 36.0, 18.0, 0.0)
+        } else if let Some(ref notif) = self.active_toast {
             let max_toast_w = if side_mode { SIDE_CANVAS_W - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
             let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
             (tw, 54.0, 27.0, 0.0)
@@ -1682,13 +1948,36 @@ impl IslandWindow {
         self.radius_spring.set_target(target_r);
         self.morph_spring.set_target(target_morph);
 
+        self.passthrough_target = if cfg.mouse_passthrough && self.passthrough_hovered {
+            0.0
+        } else {
+            1.0
+        };
+        let (next_fade, passthrough_opacity, passthrough_animating) = step_passthrough_fade(
+            self.passthrough_fade,
+            self.passthrough_target,
+            dt,
+            self.motion_enabled,
+        );
+        self.passthrough_fade = next_fade;
+        self.composition.set_root_opacity(passthrough_opacity);
+
         let was_morph_active = self.is_morph_active();
         // Always animate island size/morph changes with springs so no resize ever snaps.
         let a1 = self.width_spring.update(dt, 0.05);
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
-        let morph_active = a1 || a2 || a3 || a4 || pager_active;
+        let (widget_anim_frame, widget_anim_active) = self.widget_anim.update(
+            cfg,
+            &self.widget_monitor.snapshot().weather,
+            side_mode,
+            standalone_widgets,
+            dt,
+            self.motion_enabled,
+        );
+        let morph_active =
+            a1 || a2 || a3 || a4 || pager_active || passthrough_animating || widget_anim_active;
         self.dirty |= was_morph_active && !morph_active;
         let fast_animating = morph_active
             || self.cover_transition > 0.0
@@ -1699,7 +1988,9 @@ impl IslandWindow {
             || self.dragging_seek;
         let ambient_playing = (media.has_session
             && media.is_playing
-            && (cfg.show_visualizer || (self.expanded && media.has_timeline())))
+            && (cfg.show_visualizer
+                || (lyric_lane_visible && self.lyric_karaoke_scan.is_some())
+                || (self.expanded && media.has_timeline())))
             || self.xiaoyu.is_visible()
             || side_scroll_active;
 
@@ -1842,24 +2133,28 @@ impl IslandWindow {
         self.sync_window_rgn(pill, corner_r, cfg.material, side);
         self.sync_capture_exclusion(cfg);
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
-            let _ = self
-                .liquid_glass
-                .poll_desktop_backdrop(gpu, self.hwnd, self.dpi, pill);
-            let target_px = unsafe { self.target_bitmap.GetPixelSize() };
-            unsafe { self.dc.SetTarget(None) };
-            let drew = self.liquid_glass.render_to_swap_chain(
-                gpu,
-                &self.swap_chain,
-                self.hwnd,
-                target_px.width,
-                target_px.height,
-                self.dpi,
-                pill,
-                corner_r,
-                LiquidGlassStyle::from_config(cfg),
-            );
-            unsafe { self.dc.SetTarget(&self.target_bitmap) };
-            drew
+            if passthrough_opacity <= 0.001 {
+                false
+            } else {
+                let _ = self
+                    .liquid_glass
+                    .poll_desktop_backdrop(gpu, self.hwnd, self.dpi, pill);
+                let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+                unsafe { self.dc.SetTarget(None) };
+                let drew = self.liquid_glass.render_to_swap_chain(
+                    gpu,
+                    &self.swap_chain,
+                    self.hwnd,
+                    target_px.width,
+                    target_px.height,
+                    self.dpi,
+                    pill,
+                    corner_r,
+                    LiquidGlassStyle::from_config(cfg),
+                );
+                unsafe { self.dc.SetTarget(&self.target_bitmap) };
+                drew
+            }
         } else {
             if self.liquid_glass.is_active() {
                 self.liquid_glass.release_resources();
@@ -1877,15 +2172,23 @@ impl IslandWindow {
             transition_mode: effective_transition,
             countdown_remaining: self.lyric_countdown_remaining,
             horizontal_offset: side_lyric_offset,
+            karaoke_scan: self.lyric_karaoke_scan,
         };
 
         let xiaoyu_frame = if !media.has_session
             && self.active_toast.is_none()
+            && self.active_power_banner.is_none()
             && self.xiaoyu.is_visible()
         {
+            let xy_pill_w = if widget_anim_frame.ext_width > 0.1 {
+                let compact_w = (pill.w - widget_anim_frame.ext_width).max(XIAOYU_COMPACT_REST_W * 0.5);
+                compact_w + (pill.w - compact_w) * morph_t
+            } else {
+                pill.w
+            };
             Some(
                 self.xiaoyu
-                    .frame_for_unified_morph(pill.x, pill.y, pill.w, pill.h, morph_t, side.map(|s| (MINI_SIZE, s == Side::Right))),
+                    .frame_for_unified_morph(pill.x, pill.y, xy_pill_w, pill.h, morph_t, side.map(|s| (MINI_SIZE, s == Side::Right))),
             )
         } else {
             None
@@ -1907,7 +2210,10 @@ impl IslandWindow {
             pill,
             corner_r,
             morph_t,
-            compact_width,
+            widget_base_w,
+            self.widget_monitor.snapshot(),
+            widget_anim_frame,
+            standalone_widgets,
             self.cover_transition,
             self.track_blur_pulse,
             allow_blur,
@@ -1915,6 +2221,7 @@ impl IslandWindow {
             self.pressed_target,
             self.seek_preview,
             self.active_toast.as_ref(),
+            self.active_power_banner,
             self.pager.slide_spring.value,
             self.pager.opacity,
             self.pager.blur_pulse,
@@ -1970,9 +2277,10 @@ impl IslandWindow {
             }
         }
 
+        let ambient_ms = (1000 / self.active_monitor.refresh_hz.clamp(24, 60)).max(16);
         let timer_ms = match (cfg.performance_mode, fast_animating, ambient_playing) {
             (true, true, _) | (true, _, true) => 33,
-            (false, false, true) => 16,
+            (false, false, true) => ambient_ms,
             _ => 0,
         };
         self.set_frame_timer(timer_ms);
@@ -2132,59 +2440,6 @@ fn place_pill(cfg: &AppConfig, (canvas_w, canvas_h): (f32, f32), w: f32, h: f32)
     Rect { x, y, w, h }
 }
 
-struct MonitorBounds {
-    screen: RECT,
-    work: RECT,
-}
-
-impl MonitorBounds {
-    fn width(&self) -> i32 {
-        self.screen.right - self.screen.left
-    }
-
-    fn anchor(&self, position: IslandPosition, width: i32, height: i32) -> (i32, i32) {
-        let centered_x = self.screen.left + (self.width() - width) / 2;
-        let middle_y = self.work.top + (self.work.bottom - self.work.top - height) / 2;
-        match position {
-            IslandPosition::Top => (centered_x, self.screen.top),
-            IslandPosition::Bottom => (centered_x, self.work.bottom - height),
-            IslandPosition::Left => (self.screen.left, middle_y),
-            IslandPosition::Right => (self.screen.right - width, middle_y),
-        }
-    }
-}
-
-fn primary_monitor_bounds() -> MonitorBounds {
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            return MonitorBounds {
-                screen: info.rcMonitor,
-                work: info.rcWork,
-            };
-        }
-    }
-    MonitorBounds {
-        screen: RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        },
-        work: RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        },
-    }
-}
-
-
 #[cfg(test)]
 mod pager_tests {
     use super::*;
@@ -2329,11 +2584,62 @@ mod pager_tests {
         assert!(!cursor_moved_beyond((1170, 20), (1172, 21), 4));
         assert!(cursor_moved_beyond((1170, 20), (1174, 20), 4));
     }
+
+    #[test]
+    fn passthrough_fade_smoothly_hides_reverses_and_restores() {
+        let mut fade = 1.0;
+        let mut vis = 1.0;
+        let mut anim = false;
+        for _ in 0..8 {
+            let (f, v, a) = step_passthrough_fade(fade, 0.0, 0.01, true);
+            assert!(f < fade);
+            assert!(v < vis);
+            assert!(a);
+            fade = f;
+            vis = v;
+            anim = a;
+        }
+        assert!(anim && fade > 0.0 && fade < 1.0);
+        let mid = fade;
+        let (f_rev, v_rev, a_rev) = step_passthrough_fade(fade, 1.0, 0.02, true);
+        assert!(f_rev > mid);
+        assert!(v_rev > vis);
+        assert!(a_rev);
+        let mut cur = f_rev;
+        for _ in 0..30 {
+            let (f, _, _) = step_passthrough_fade(cur, 1.0, 0.016, true);
+            cur = f;
+        }
+        let (f_done, v_done, a_done) = step_passthrough_fade(cur, 1.0, 0.016, true);
+        assert_eq!(f_done, 1.0);
+        assert_eq!(v_done, 1.0);
+        assert!(!a_done);
+        let (f_snap, v_snap, _) = step_passthrough_fade(1.0, 0.0, 0.016, false);
+        assert_eq!(f_snap, 0.0);
+        assert_eq!(v_snap, 0.0);
+    }
 }
 
 #[inline]
 fn point_in_screen_rect(x: i32, y: i32, r: RECT, pad: i32) -> bool {
     x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
+}
+
+fn step_passthrough_fade(current: f32, target: f32, dt: f32, motion_enabled: bool) -> (f32, f32, bool) {
+    let cur = clamp01(current);
+    let dst = clamp01(target);
+    let next = if !motion_enabled {
+        dst
+    } else if (cur - dst).abs() <= 0.001 {
+        dst
+    } else if dst < cur {
+        (cur - dt / PASSTHROUGH_FADE_OUT_SECS).max(dst)
+    } else {
+        (cur + dt / PASSTHROUGH_FADE_IN_SECS).min(dst)
+    };
+    let animating = (next - dst).abs() > 0.001 || (next - cur).abs() > 0.001;
+    let visual = next * next * (3.0 - 2.0 * next);
+    (next, visual, animating)
 }
 
 #[inline]

@@ -1,8 +1,8 @@
 use std::time::Instant;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_BORDER_MODE_HARD, D2D1_BORDER_MODE_SOFT, D2D1_COMPOSITE_MODE_SOURCE_OVER,
-    D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_BORDER_MODE_HARD, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1Geometry, ID2D1RadialGradientBrush,
@@ -29,6 +29,7 @@ use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::gfx::{rgba, GpuContext};
 use crate::physics::{clamp01, lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
+use crate::power::{PowerBanner, PowerBannerKind};
 use crate::toast::ToastNotification;
 use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
 
@@ -70,19 +71,22 @@ const WAVE_OUT_MAX_SPREAD_SECS: f32 = 0.18;
 const WAVE_IN_PER_CHAR_SECS: f32 = 0.018;
 const WAVE_IN_MAX_SPREAD_SECS: f32 = 0.24;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct WaveCluster {
     utf16_start: usize,
     utf16_end: usize,
     x_offset: f32,
     width: f32,
+    is_whitespace: bool,
+    layout: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CachedWaveLayout {
     text: String,
     wide: Vec<u16>,
     clusters: Vec<WaveCluster>,
+    line_layout: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
     total_width: f32,
 }
 
@@ -96,6 +100,7 @@ impl CachedWaveLayout {
         self.wide.clear();
         self.wide.extend(text.encode_utf16());
         self.clusters.clear();
+        self.line_layout = None;
         self.total_width = 0.0;
         if self.wide.is_empty() {
             return;
@@ -103,7 +108,7 @@ impl CachedWaveLayout {
         unsafe {
             let Ok(layout) =
                 gpu.dwrite_factory
-                    .CreateTextLayout(&self.wide, fmt_leading, 20000.0, 28.0)
+                    .CreateTextLayout(&self.wide, fmt_leading, 20000.0, 17.0)
             else {
                 return;
             };
@@ -115,6 +120,7 @@ impl CachedWaveLayout {
             let mut count = 0u32;
             let _ = layout.GetClusterMetrics(None, &mut count);
             if count == 0 {
+                self.line_layout = Some(layout);
                 return;
             }
             let mut raw = vec![DWRITE_CLUSTER_METRICS::default(); count as usize];
@@ -125,11 +131,22 @@ impl CachedWaveLayout {
                     let len = c.length as usize;
                     let end = (u16_pos + len).min(self.wide.len());
                     if end > u16_pos {
+                        let slice = &self.wide[u16_pos..end];
+                        let is_whitespace = slice.iter().all(|&u| u == b' ' as u16 || u == 0x3000);
+                        let char_layout = if is_whitespace {
+                            None
+                        } else {
+                            gpu.dwrite_factory
+                                .CreateTextLayout(slice, fmt_leading, c.width + 8.0, 17.0)
+                                .ok()
+                        };
                         self.clusters.push(WaveCluster {
                             utf16_start: u16_pos,
                             utf16_end: end,
                             x_offset: x,
                             width: c.width,
+                            is_whitespace,
+                            layout: char_layout,
                         });
                     }
                     x += c.width;
@@ -139,7 +156,38 @@ impl CachedWaveLayout {
                     self.total_width = x;
                 }
             }
+            self.line_layout = Some(layout);
         }
+    }
+
+    /// Maps a UTF-16 word scan `(utf16_start, utf16_end, frac)` to an exact pixel X offset
+    /// in `0.0..=self.total_width` using DirectWrite cluster metrics.
+    fn x_for_utf16_scan(&self, utf16_start: usize, utf16_end: usize, frac: f32) -> f32 {
+        if self.clusters.is_empty() || self.total_width <= 0.0 {
+            return 0.0;
+        }
+        let x_at = |u16_idx: usize| -> f32 {
+            if u16_idx == 0 {
+                return 0.0;
+            }
+            for c in &self.clusters {
+                if u16_idx <= c.utf16_start {
+                    return c.x_offset;
+                }
+                if u16_idx < c.utf16_end {
+                    let span = (c.utf16_end - c.utf16_start).max(1) as f32;
+                    let sub = (u16_idx - c.utf16_start) as f32 / span;
+                    return c.x_offset + c.width * sub;
+                }
+            }
+            self.total_width
+        };
+        let x0 = x_at(utf16_start);
+        if utf16_end <= utf16_start {
+            return x0;
+        }
+        let x1 = x_at(utf16_end);
+        lerp(x0, x1, clamp01(frac))
     }
 }
 
@@ -279,6 +327,8 @@ pub struct LyricRenderState<'a> {
     /// Countdown remaining seconds in `(0.0, COUNTDOWN_WINDOW_SECS]` when showing KTV dots.
     pub countdown_remaining: f32,
     pub horizontal_offset: f32,
+    /// Optional word-by-word Karaoke scan `(utf16_start, utf16_end, frac)` for `current` line.
+    pub karaoke_scan: Option<(usize, usize, f32)>,
 }
 
 impl Default for LyricRenderState<'_> {
@@ -292,6 +342,7 @@ impl Default for LyricRenderState<'_> {
             transition_mode: LyricTransition::SlideBlur,
             countdown_remaining: 0.0,
             horizontal_offset: 0.0,
+            karaoke_scan: None,
         }
     }
 }
@@ -976,6 +1027,9 @@ pub struct IslandRenderer {
     toast_art_id: u64,
     toast_avatar: Option<ID2D1Bitmap1>,
     toast_app_icon: Option<ID2D1Bitmap1>,
+    toast_measure_id: u64,
+    toast_measured_w: f32,
+    toast_measured_right_w: f32,
     accent_rgb: [f32; 3],
     cover_glow_transition: f32,
     background_glow: Option<([u32; 4], ID2D1RadialGradientBrush)>,
@@ -993,6 +1047,7 @@ pub struct IslandRenderer {
     cached_xiaoyu_exp_width: f32,
     xiaoyu_wave_cache: CachedWaveLayout,
     xiaoyu_renderer: XiaoyuRenderer,
+    widget_renderer: crate::widgets::WidgetRenderer,
     wave_out_cache: CachedWaveLayout,
     wave_in_cache: CachedWaveLayout,
 
@@ -1158,6 +1213,9 @@ impl IslandRenderer {
             toast_art_id: 0,
             toast_avatar: None,
             toast_app_icon: None,
+            toast_measure_id: 0,
+            toast_measured_w: 230.0,
+            toast_measured_right_w: 44.0,
             accent_rgb: NEUTRAL_ACCENT,
             cover_glow_transition: 0.0,
             background_glow: None,
@@ -1175,6 +1233,7 @@ impl IslandRenderer {
             cached_xiaoyu_exp_width: 312.0,
             xiaoyu_wave_cache: CachedWaveLayout::default(),
             xiaoyu_renderer: XiaoyuRenderer::new(),
+            widget_renderer: crate::widgets::WidgetRenderer::new(gpu, dc)?,
             wave_out_cache: CachedWaveLayout::default(),
             wave_in_cache: CachedWaveLayout::default(),
             layout: IslandLayout::default(),
@@ -1186,17 +1245,47 @@ impl IslandRenderer {
         self.release_transient_blur_surfaces();
     }
 
-    /// Measures the exact horizontal width (in DIPs) of a compact media title using DirectWrite,
-    /// cached by string content so there is zero per-frame layout allocation.
+    fn measure_text_width_with_format(
+        gpu: &GpuContext,
+        fmt: &IDWriteTextFormat,
+        text: &str,
+    ) -> f32 {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            let wide: Vec<u16> = trimmed.encode_utf16().collect();
+            if let Ok(layout) = gpu.dwrite_factory.CreateTextLayout(&wide, fmt, 10000.0, 28.0) {
+                let mut metrics =
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    return metrics.widthIncludingTrailingWhitespace.ceil();
+                }
+            }
+        }
+        0.0
+    }
+
     pub fn measure_toast_width(&mut self, gpu: &GpuContext, notif: &ToastNotification) -> f32 {
-        let title_w = self.measure_compact_title_width(gpu, &notif.title) * 1.15;
-        let body_w = self.measure_compact_title_width(gpu, &notif.body).min(460.0);
-        let app_w = self.measure_compact_title_width(gpu, &notif.app_name).clamp(36.0, 110.0);
-        let time_w = self.measure_compact_title_width(gpu, &notif.time_label).max(36.0);
-        let right_w = app_w.max(time_w);
+        if self.toast_measure_id == notif.id {
+            return self.toast_measured_w;
+        }
+        let title_w = Self::measure_text_width_with_format(gpu, &self.fmt_toast_title, &notif.title);
+        let body_w = Self::measure_text_width_with_format(gpu, &self.fmt_toast_body, &notif.body).min(460.0);
+        let app_w = Self::measure_text_width_with_format(gpu, &self.fmt_toast_app, &notif.app_name)
+            .clamp(32.0, 110.0);
+        let time_w = Self::measure_text_width_with_format(gpu, &self.fmt_toast_time, &notif.time_label)
+            .max(32.0);
+        // Add a small 2dp safety margin so trailing-aligned text never ellipsizes due to subpixel rounding.
+        let right_w = (app_w.max(time_w) + 2.0).clamp(36.0, 110.0);
         let center_w = title_w.max(body_w).clamp(96.0, 480.0);
-        // Left pad(10) + avatar(36) + gap(11) + center + gap(18) + right + right pad(18)
-        10.0 + 36.0 + 11.0 + center_w + 18.0 + right_w + 18.0
+        // Left pad(10) + avatar(36) + gap(11) + center + gap(14) + right + right pad(18)
+        let total_w = 10.0 + 36.0 + 11.0 + center_w + 14.0 + right_w + 18.0;
+        self.toast_measure_id = notif.id;
+        self.toast_measured_w = total_w;
+        self.toast_measured_right_w = right_w;
+        total_w
     }
 
     fn sync_toast_bitmaps(&mut self, dc: &ID2D1DeviceContext5, toast: Option<&ToastNotification>) {
@@ -1242,6 +1331,400 @@ impl IslandRenderer {
                 );
                 dc.PopLayer();
                 std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            }
+        }
+    }
+
+    fn draw_power_banner_content(
+        &mut self,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        banner: PowerBanner,
+        pill: Rect,
+    ) {
+        let is_dark = cfg.is_dark_effective();
+        let primary = if is_dark {
+            rgba(0.98, 0.98, 1.0, 0.98)
+        } else {
+            rgba(0.07, 0.07, 0.10, 0.96)
+        };
+        let (accent, halo, battery_fill, outline) = match banner.kind {
+            PowerBannerKind::Charging => {
+                let green = if is_dark {
+                    rgba(0.188, 0.820, 0.345, 1.0)
+                } else {
+                    rgba(0.141, 0.541, 0.239, 1.0)
+                };
+                (
+                    green,
+                    rgba(0.188, 0.820, 0.345, if is_dark { 0.18 } else { 0.14 }),
+                    green,
+                    if is_dark {
+                        rgba(0.55, 0.95, 0.65, 0.52)
+                    } else {
+                        rgba(0.141, 0.541, 0.239, 0.45)
+                    },
+                )
+            }
+            PowerBannerKind::LowBattery => {
+                let red = if is_dark {
+                    rgba(1.0, 0.271, 0.227, 1.0)
+                } else {
+                    rgba(0.843, 0.0, 0.082, 1.0)
+                };
+                (
+                    red,
+                    rgba(1.0, 0.271, 0.227, if is_dark { 0.18 } else { 0.13 }),
+                    red,
+                    if is_dark {
+                        rgba(1.0, 0.55, 0.52, 0.55)
+                    } else {
+                        rgba(0.843, 0.0, 0.082, 0.45)
+                    },
+                )
+            }
+            PowerBannerKind::Unplugged => {
+                let low = banner.percent <= 20;
+                let col = if low {
+                    if is_dark {
+                        rgba(1.0, 0.624, 0.039, 1.0)
+                    } else {
+                        rgba(0.78, 0.44, 0.0, 1.0)
+                    }
+                } else if is_dark {
+                    rgba(0.92, 0.93, 0.96, 0.92)
+                } else {
+                    rgba(0.15, 0.16, 0.20, 0.90)
+                };
+                (
+                    col,
+                    if is_dark {
+                        rgba(1.0, 1.0, 1.0, 0.10)
+                    } else {
+                        rgba(0.0, 0.0, 0.0, 0.07)
+                    },
+                    col,
+                    if is_dark {
+                        rgba(1.0, 1.0, 1.0, 0.42)
+                    } else {
+                        rgba(0.0, 0.0, 0.0, 0.34)
+                    },
+                )
+            }
+        };
+
+        // Left circular icon badge (iOS Dynamic Island style)
+        let badge_r = 10.5;
+        let badge_cx = pill.x + 12.0 + badge_r;
+        let badge_cy = pill.y + pill.h * 0.5;
+        unsafe {
+            self.solid_brush.SetColor(&halo);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: badge_cx, y: badge_cy },
+                    radiusX: badge_r,
+                    radiusY: badge_r,
+                },
+                &self.solid_brush,
+            );
+        }
+        match banner.kind {
+            PowerBannerKind::Charging => {
+                self.draw_ios_cable_icon(dc, badge_cx, badge_cy, accent, false, is_dark);
+            }
+            PowerBannerKind::Unplugged => {
+                self.draw_ios_cable_icon(dc, badge_cx, badge_cy, accent, true, is_dark);
+            }
+            PowerBannerKind::LowBattery => {
+                // Crisp iOS exclamation glyph inside red soft badge
+                unsafe {
+                    self.solid_brush.SetColor(&accent);
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: badge_cx - 1.05,
+                                top: badge_cy - 5.2,
+                                right: badge_cx + 1.05,
+                                bottom: badge_cy + 1.4,
+                            },
+                            radiusX: 1.05,
+                            radiusY: 1.05,
+                        },
+                        &self.solid_brush,
+                    );
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: badge_cx, y: badge_cy + 4.1 },
+                            radiusX: 1.2,
+                            radiusY: 1.2,
+                        },
+                        &self.solid_brush,
+                    );
+                }
+            }
+        }
+
+        // Right iOS horizontal battery icon
+        let bat_w = 26.0;
+        let bat_h = 12.8;
+        let nub_gap = 1.1;
+        let nub_w = 1.8;
+        let bat_x = pill.x + pill.w - 13.0 - nub_w - nub_gap - bat_w;
+        let bat_y = pill.y + (pill.h - bat_h) * 0.5;
+        self.draw_ios_battery_icon(
+            dc,
+            bat_x,
+            bat_y,
+            bat_w,
+            bat_h,
+            banner.percent,
+            banner.kind == PowerBannerKind::Charging,
+            outline,
+            battery_fill,
+            is_dark,
+        );
+
+        // Percentage text right next to battery
+        let pct_w = 40.0;
+        let pct_x = bat_x - 5.5 - pct_w;
+        let pct_text = format!("{}%", banner.percent);
+        unsafe { self.solid_brush.SetColor(&accent); }
+        draw_text(
+            dc,
+            &pct_text,
+            &self.fmt_toast_app,
+            Rect {
+                x: pct_x,
+                y: pill.y,
+                w: pct_w,
+                h: pill.h,
+            }
+            .d2d(),
+            &self.solid_brush,
+        );
+
+        // Left status label
+        let label_x = badge_cx + badge_r + 7.5;
+        let label_w = (pct_x - label_x - 2.0).max(20.0);
+        unsafe { self.solid_brush.SetColor(&primary); }
+        draw_text(
+            dc,
+            banner.kind.label_zh(),
+            &self.fmt_compact_lyric_leading,
+            Rect {
+                x: label_x,
+                y: pill.y - 0.3,
+                w: label_w,
+                h: pill.h,
+            }
+            .d2d(),
+            &self.solid_brush,
+        );
+    }
+
+    fn draw_ios_cable_icon(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        cx: f32,
+        cy: f32,
+        color: D2D1_COLOR_F,
+        slashed: bool,
+        is_dark: bool,
+    ) {
+        unsafe {
+            self.solid_brush.SetColor(&color);
+            // Two precision prongs at top
+            for dx in [-1.85_f32, 1.85_f32] {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx + dx - 0.65,
+                            top: cy - 6.0,
+                            right: cx + dx + 0.65,
+                            bottom: cy - 2.5,
+                        },
+                        radiusX: 0.65,
+                        radiusY: 0.65,
+                    },
+                    &self.solid_brush,
+                );
+            }
+            // Plug housing (SF Symbols powerplug proportions)
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 3.6,
+                        top: cy - 3.0,
+                        right: cx + 3.6,
+                        bottom: cy + 2.1,
+                    },
+                    radiusX: 1.9,
+                    radiusY: 1.9,
+                },
+                &self.solid_brush,
+            );
+            // Strain-relief collar
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 1.5,
+                        top: cy + 1.5,
+                        right: cx + 1.5,
+                        bottom: cy + 3.6,
+                    },
+                    radiusX: 0.8,
+                    radiusY: 0.8,
+                },
+                &self.solid_brush,
+            );
+            // Cord stem
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 0.75,
+                        top: cy + 3.0,
+                        right: cx + 0.75,
+                        bottom: cy + 6.2,
+                    },
+                    radiusX: 0.75,
+                    radiusY: 0.75,
+                },
+                &self.solid_brush,
+            );
+            if slashed {
+                // Subtle knockout line behind diagonal slash for SF Symbols clarity
+                let cut = if is_dark {
+                    rgba(0.08, 0.08, 0.11, 0.90)
+                } else {
+                    rgba(0.95, 0.96, 0.98, 0.90)
+                };
+                self.solid_brush.SetColor(&cut);
+                dc.DrawLine(
+                    D2D_POINT_2F { x: cx - 5.2, y: cy - 5.2 },
+                    D2D_POINT_2F { x: cx + 5.2, y: cy + 5.2 },
+                    &self.solid_brush,
+                    2.6,
+                    None,
+                );
+                self.solid_brush.SetColor(&color);
+                dc.DrawLine(
+                    D2D_POINT_2F { x: cx - 5.0, y: cy - 5.0 },
+                    D2D_POINT_2F { x: cx + 5.0, y: cy + 5.0 },
+                    &self.solid_brush,
+                    1.35,
+                    None,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ios_battery_icon(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        percent: u8,
+        charging: bool,
+        outline: D2D1_COLOR_F,
+        fill: D2D1_COLOR_F,
+        is_dark: bool,
+    ) {
+        unsafe {
+            // Outer rounded capsule body
+            self.solid_brush.SetColor(&outline);
+            dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + 0.6,
+                        top: y + 0.6,
+                        right: x + w - 0.6,
+                        bottom: y + h - 0.6,
+                    },
+                    radiusX: 3.4,
+                    radiusY: 3.4,
+                },
+                &self.solid_brush,
+                1.2,
+                None,
+            );
+            // Positive terminal nub on right
+            let nub_h = 4.6;
+            let nub_y = y + (h - nub_h) * 0.5;
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + w + 1.1,
+                        top: nub_y,
+                        right: x + w + 2.9,
+                        bottom: nub_y + nub_h,
+                    },
+                    radiusX: 0.9,
+                    radiusY: 0.9,
+                },
+                &self.solid_brush,
+            );
+
+            // Inner charge fill bar
+            let inset = 2.1;
+            let max_fill_w = (w - inset * 2.0).max(2.0);
+            let frac = (percent.min(100) as f32) / 100.0;
+            let fill_w = if percent == 0 {
+                0.0
+            } else {
+                (max_fill_w * frac).max(3.0).min(max_fill_w)
+            };
+            if fill_w > 0.1 {
+                self.solid_brush.SetColor(&fill);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x + inset,
+                            top: y + inset,
+                            right: x + inset + fill_w,
+                            bottom: y + h - inset,
+                        },
+                        radiusX: 1.7,
+                        radiusY: 1.7,
+                    },
+                    &self.solid_brush,
+                );
+            }
+
+            // Crisp Apple SF-Symbols lightning bolt centered on battery when charging
+            if charging {
+                if let Ok(factory) = dc.GetFactory() {
+                    if let Ok(path) = factory.CreatePathGeometry() {
+                        if let Ok(sink) = path.Open() {
+                            let bx = x + w * 0.5;
+                            let by = y + h * 0.5;
+                            let pts = [
+                                D2D_POINT_2F { x: bx + 0.9, y: by - 4.7 },
+                                D2D_POINT_2F { x: bx - 2.7, y: by + 0.45 },
+                                D2D_POINT_2F { x: bx - 0.15, y: by + 0.45 },
+                                D2D_POINT_2F { x: bx - 0.9, y: by + 4.7 },
+                                D2D_POINT_2F { x: bx + 2.7, y: by - 0.45 },
+                                D2D_POINT_2F { x: bx + 0.15, y: by - 0.45 },
+                            ];
+                            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLines(&pts[1..]);
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                let bolt_outline = if is_dark {
+                                    rgba(0.05, 0.08, 0.06, 0.55)
+                                } else {
+                                    rgba(0.06, 0.25, 0.10, 0.45)
+                                };
+                                self.solid_brush.SetColor(&bolt_outline);
+                                dc.DrawGeometry(&path, &self.solid_brush, 1.3, None);
+                                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.99));
+                                dc.FillGeometry(&path, &self.solid_brush, None);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1367,10 +1850,10 @@ impl IslandRenderer {
         }
 
         let right_pad = 18.0;
-        let right_w = 104.0_f32.min((pill.w * 0.30).max(54.0));
+        let right_w = self.toast_measured_right_w.clamp(36.0, (pill.w * 0.30).max(36.0));
         let right_x = pill.x + pill.w - right_pad - right_w;
         let center_x = icon_rect.x + icon_rect.w + 11.0;
-        let center_w = (right_x - center_x - 10.0).max(40.0);
+        let center_w = (right_x - center_x - 14.0).max(40.0);
         let top_y = pill.y + (pill.h - 34.0) * 0.5;
 
         // Center top: Bold Sender / Title
@@ -1672,6 +2155,7 @@ impl IslandRenderer {
     pub fn release_transient_blur_surfaces(&mut self) {
         self.release_morph_blur_surface();
         self.release_lyric_blur_surfaces();
+        self.widget_renderer.release_cache();
     }
 
     pub fn expire_blur_surface(&mut self) {
@@ -1711,6 +2195,9 @@ impl IslandRenderer {
         corner_r: f32,
         morph_t: f32,
         compact_width: f32,
+        widget_snapshot: &crate::widgets::WidgetSnapshot,
+        widget_anim: crate::widgets::WidgetAnimFrame,
+        standalone_widgets: bool,
         cover_transition: f32,
         track_blur_pulse: f32,
         allow_blur: bool,
@@ -1718,6 +2205,7 @@ impl IslandRenderer {
         pressed_target: HitTarget,
         seek_preview: Option<f32>,
         toast: Option<&ToastNotification>,
+        power_banner: Option<PowerBanner>,
         page_slide_x: f32,
         page_opacity: f32,
         page_blur_pulse: f32,
@@ -1887,9 +2375,22 @@ impl IslandRenderer {
         } else {
             pill
         };
+        let show_widgets = !side_mode
+            && toast.is_none()
+            && power_banner.is_none()
+            && widget_anim.opacity.iter().any(|&o| o > 0.01);
+        let media_pill = if !side_mode && widget_anim.ext_width > 0.1 {
+            let cw = (slide_pill.w - widget_anim.ext_width).max(72.0);
+            Rect {
+                w: lerp(cw, slide_pill.w, morph_t),
+                ..slide_pill
+            }
+        } else {
+            slide_pill
+        };
         let header = (media.has_session && !side_mode).then(|| {
             MediaHeader::new(
-                slide_pill,
+                media_pill,
                 compact_width,
                 cfg.expanded_width,
                 cfg.show_visualizer,
@@ -1940,15 +2441,23 @@ impl IslandRenderer {
             lyrics.transition_mode,
             LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
         );
-        // Pre-sync cached per-character DirectWrite cluster metrics for wave modes (zero per-frame alloc)
-        if has_lyric && lyrics.transitioning && is_wave_mode && lyric_alpha > 0.01 {
-            if let LyricContent::Text(out_txt) = lyrics.outgoing {
-                self.wave_out_cache
-                    .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
+        // Pre-sync cached per-character DirectWrite cluster metrics for wave modes AND Karaoke scan (zero per-frame alloc).
+        // When the previous `current` line becomes `outgoing`, swap caches in O(1) to avoid rebuilding its DirectWrite layout on frame 0!
+        if has_lyric && lyric_alpha > 0.01 {
+            if lyrics.transitioning && is_wave_mode {
+                if let LyricContent::Text(out_txt) = lyrics.outgoing {
+                    if self.wave_out_cache.text != out_txt && self.wave_in_cache.text == out_txt {
+                        std::mem::swap(&mut self.wave_out_cache, &mut self.wave_in_cache);
+                    }
+                    self.wave_out_cache
+                        .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
+                }
             }
-            if let LyricContent::Text(in_txt) = lyrics.current {
-                self.wave_in_cache
-                    .sync(gpu, &self.fmt_compact_lyric_leading, in_txt);
+            if (lyrics.transitioning && is_wave_mode) || lyrics.karaoke_scan.is_some() {
+                if let LyricContent::Text(in_txt) = lyrics.current {
+                    self.wave_in_cache
+                        .sync(gpu, &self.fmt_compact_lyric_leading, in_txt);
+                }
             }
         }
 
@@ -1996,7 +2505,7 @@ impl IslandRenderer {
                 let lane_right = if cfg.show_visualizer {
                     hdr.visualizer.x - LYRIC_GAP_RIGHT_VIZ
                 } else {
-                    slide_pill.x + slide_pill.w - LYRIC_GAP_RIGHT_PLAIN
+                    media_pill.x + media_pill.w - LYRIC_GAP_RIGHT_PLAIN
                 };
                 lane_right - lane_left
             } else {
@@ -2049,6 +2558,7 @@ impl IslandRenderer {
                                 center_x,
                                 LYRIC_BLUR_LANE_H * 0.5,
                                 lyrics.countdown_remaining,
+                                None,
                             ) {
                                 prepared_lyric_out = Some((bmp, WAVE_BLUR_SIGMA, lyric_bmp_w_dip));
                             }
@@ -2061,6 +2571,7 @@ impl IslandRenderer {
                             center_x,
                             LYRIC_BLUR_LANE_H * 0.5 + kin_out.dy,
                             lyrics.countdown_remaining,
+                            None,
                         ) {
                             prepared_lyric_out = Some((bmp, kin_out.blur_sigma, lyric_bmp_w_dip));
                         }
@@ -2081,6 +2592,7 @@ impl IslandRenderer {
                                 center_x + lyrics.horizontal_offset,
                                 LYRIC_BLUR_LANE_H * 0.5,
                                 lyrics.countdown_remaining,
+                                lyrics.karaoke_scan,
                             ) {
                                 prepared_lyric_in = Some((bmp, WAVE_BLUR_SIGMA, lyric_bmp_w_dip));
                             }
@@ -2093,6 +2605,7 @@ impl IslandRenderer {
                             center_x + lyrics.horizontal_offset,
                             LYRIC_BLUR_LANE_H * 0.5 + kin_in.dy,
                             lyrics.countdown_remaining,
+                            lyrics.karaoke_scan,
                         ) {
                             prepared_lyric_in = Some((bmp, kin_in.blur_sigma, lyric_bmp_w_dip));
                         }
@@ -2163,6 +2676,7 @@ impl IslandRenderer {
                                     center_x,
                                     LYRIC_BLUR_LANE_H * 0.5,
                                     0.0,
+                                    None,
                                 ) {
                                     prepared_xiaoyu_blur =
                                         Some((bmp, WAVE_BLUR_SIGMA, bmp_w_dip));
@@ -2174,9 +2688,28 @@ impl IslandRenderer {
             }
         }
 
+        // Pre-render functional widgets into a tiny 1Hz cached bitmap BEFORE main BeginDraw
+        // so 60Hz/280Hz playback & lyric frames cost only 1 hardware DrawBitmap (~0.0% GPU)!
+        let widget_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.06, 0.38, morph_t));
+        self.widget_renderer.prepare_cache(
+            gpu,
+            dc,
+            &self.solid_brush,
+            cfg,
+            widget_snapshot,
+            widget_anim,
+            pill.h,
+            self.dpi,
+            show_widgets && widget_alpha > 0.01,
+        );
+
         // Draw the same layout in both modes. Only the enabled mode sends the content through
         // the blur effect, so it keeps the shared header and stable title measurement.
         let paint_content = |renderer: &mut Self| {
+            if let Some(banner) = power_banner {
+                renderer.draw_power_banner_content(dc, cfg, banner, pill);
+                return;
+            }
             if let Some(notif) = toast {
                 renderer.draw_toast_content(dc, cfg, notif, pill);
                 return;
@@ -2217,7 +2750,7 @@ impl IslandRenderer {
                     media,
                     spectrum_levels,
                     header,
-                    slide_pill,
+                    media_pill,
                     metadata,
                     cover_transition,
                     lyrics,
@@ -2235,10 +2768,18 @@ impl IslandRenderer {
                     .draw(dc, &renderer.solid_brush, xy, is_dark, 1.0);
                 let compact_text_alpha = xiaoyu_compact_text_alpha;
                 if compact_text_alpha > 0.01 {
+                    let xy_pill = if widget_anim.ext_width > 0.1 {
+                        Rect {
+                            w: (pill.w - widget_anim.ext_width).max(60.0),
+                            ..pill
+                        }
+                    } else {
+                        pill
+                    };
                     renderer.draw_xiaoyu_compact_greeting(
                         dc,
                         cfg,
-                        pill,
+                        xy_pill,
                         xy,
                         compact_text_alpha,
                         prepared_xiaoyu_blur.as_ref(),
@@ -2247,8 +2788,25 @@ impl IslandRenderer {
             } else {
                 let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
                 if !side_mode && compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
-                    renderer.draw_idle_clock(dc, cfg, pill, compact_alpha);
+                    let clock_pill = if widget_anim.ext_width > 0.1 {
+                        Rect {
+                            w: (pill.w - widget_anim.ext_width).max(60.0),
+                            ..pill
+                        }
+                    } else {
+                        pill
+                    };
+                    renderer.draw_idle_clock(dc, cfg, clock_pill, compact_alpha);
                 }
+            }
+            if show_widgets && widget_alpha > 0.01 {
+                renderer.widget_renderer.draw_cached_strip(
+                    dc,
+                    widget_anim,
+                    pill,
+                    standalone_widgets,
+                    widget_alpha,
+                );
             }
             if panel_opacity > 0.01 {
                 renderer.draw_expanded_content(
@@ -2282,6 +2840,7 @@ impl IslandRenderer {
                 && (media.has_session
                     || (!side_mode && cfg.idle_content == IdleContent::Time)
                     || xiaoyu.is_some()
+                    || show_widgets
                     || panel_opacity > 0.01)
             {
                 if self.blur_effect.is_none() {
@@ -2694,6 +3253,7 @@ impl IslandRenderer {
                     center_y,
                     0.0,
                     pass,
+                    None,
                 );
             }
         }
@@ -2714,6 +3274,7 @@ impl IslandRenderer {
         center_x: f32,
         center_y: f32,
         countdown_remaining: f32,
+        karaoke_scan: Option<(usize, usize, f32)>,
     ) -> bool {
         unsafe {
             dc.SetTarget(target);
@@ -2721,7 +3282,16 @@ impl IslandRenderer {
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            self.draw_lyric_slot_direct(dc, slot, tone, alpha, center_x, center_y, countdown_remaining);
+            self.draw_lyric_slot_direct(
+                dc,
+                slot,
+                tone,
+                alpha,
+                center_x,
+                center_y,
+                countdown_remaining,
+                karaoke_scan,
+            );
             dc.EndDraw(None, None).is_ok()
         }
     }
@@ -2736,6 +3306,7 @@ impl IslandRenderer {
         center_x: f32,
         center_y: f32,
         countdown_remaining: f32,
+        karaoke_scan: Option<(usize, usize, f32)>,
     ) {
         if alpha <= 0.005 {
             return;
@@ -2743,9 +3314,6 @@ impl IslandRenderer {
         match slot {
             LyricContent::Empty => {}
             LyricContent::Text(text) => {
-                unsafe {
-                    self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
-                }
                 let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
                 let cached = self.cached_lyric_text == text;
                 let half_width = if cached {
@@ -2759,6 +3327,71 @@ impl IslandRenderer {
                     right: center_x + half_width,
                     bottom: text_cy + 8.5,
                 };
+                if let Some((u16_s, u16_e, frac)) = karaoke_scan {
+                    if self.wave_in_cache.text == text && self.wave_in_cache.total_width > 0.5 {
+                        let line_left = center_x - self.wave_in_cache.total_width * 0.5;
+                        let scan_dx = self.wave_in_cache.x_for_utf16_scan(u16_s, u16_e, frac);
+                        let origin = D2D_POINT_2F {
+                            x: line_left,
+                            y: text_cy - 8.5,
+                        };
+                        // Pass 1: dimmed unsung base (reuse cached IDWriteTextLayout -> 0 DirectWrite shaping!)
+                        unsafe {
+                            self.solid_brush
+                                .SetColor(&rgba(tone, tone, tone, alpha * 0.42));
+                        }
+                        if let Some(ref line_layout) = self.wave_in_cache.line_layout {
+                            unsafe {
+                                ID2D1RenderTarget::DrawTextLayout(
+                                    dc,
+                                    origin,
+                                    line_layout,
+                                    &self.solid_brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                );
+                            }
+                        } else if cached {
+                            draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                        } else {
+                            draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                        }
+                        // Pass 2: crisp bright Karaoke highlight clipped strictly to [line_left .. scan_x]
+                        if scan_dx > 0.25 {
+                            let sung_clip = D2D_RECT_F {
+                                left: line_left - 2.0,
+                                top: text_cy - 10.0,
+                                right: line_left + scan_dx,
+                                bottom: text_cy + 10.0,
+                            };
+                            unsafe {
+                                dc.PushAxisAlignedClip(&sung_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
+                            }
+                            if let Some(ref line_layout) = self.wave_in_cache.line_layout {
+                                unsafe {
+                                    ID2D1RenderTarget::DrawTextLayout(
+                                        dc,
+                                        origin,
+                                        line_layout,
+                                        &self.solid_brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                    );
+                                }
+                            } else if cached {
+                                draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                            } else {
+                                draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                            }
+                            unsafe {
+                                dc.PopAxisAlignedClip();
+                            }
+                        }
+                        return;
+                    }
+                }
+                unsafe {
+                    self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
+                }
                 if cached {
                     draw_text_utf16_no_snap(
                         dc,
@@ -2843,6 +3476,7 @@ impl IslandRenderer {
         center_x: f32,
         center_y: f32,
         countdown_remaining: f32,
+        karaoke_scan: Option<(usize, usize, f32)>,
     ) -> bool {
         unsafe {
             dc.SetTarget(target);
@@ -2862,6 +3496,7 @@ impl IslandRenderer {
                 center_y,
                 countdown_remaining,
                 WaveBlurPass::BlurOnly,
+                karaoke_scan,
             );
             dc.EndDraw(None, None).is_ok() && drew_any
         }
@@ -2883,6 +3518,7 @@ impl IslandRenderer {
         center_y: f32,
         countdown_remaining: f32,
         pass: WaveBlurPass,
+        karaoke_scan: Option<(usize, usize, f32)>,
     ) -> bool {
         if base_alpha <= 0.005 {
             return false;
@@ -2897,7 +3533,107 @@ impl IslandRenderer {
                 }
                 let start_x = center_x - cache.total_width * 0.5;
                 let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
-                for (i, cluster) in cache.clusters.iter().enumerate() {
+                let scan_dx = karaoke_scan
+                    .map(|(u16_s, u16_e, frac)| cache.x_for_utf16_scan(u16_s, u16_e, frac));
+
+                // Batch-render any settled incoming prefix (dy == 0, alpha == 1, blur == 0) in 1 single
+                // cached `DrawTextLayout` call instead of 30-50 separate per-character DrawText calls!
+                let mut loop_start = 0usize;
+                if !is_outgoing && !matches!(pass, WaveBlurPass::BlurOnly) {
+                    if let Some(ref line_layout) = cache.line_layout {
+                        let mut settled_end = 0usize;
+                        for (i, _) in cache.clusters.iter().enumerate() {
+                            let (dy, char_alpha, blur_w) = wave_char_incoming(elapsed, i, count);
+                            let pass_w = match pass {
+                                WaveBlurPass::All => 1.0,
+                                WaveBlurPass::CrispOnly => 1.0 - blur_w,
+                                WaveBlurPass::BlurOnly => blur_w,
+                            };
+                            if dy.abs() < 0.04
+                                && (char_alpha - 1.0).abs() < 0.005
+                                && (pass_w - 1.0).abs() < 0.005
+                            {
+                                settled_end = i + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if settled_end >= 2 {
+                            let settled_right_dx = {
+                                let last = &cache.clusters[settled_end - 1];
+                                last.x_offset + last.width
+                            };
+                            let prefix_clip = D2D_RECT_F {
+                                left: start_x - 2.0,
+                                top: text_cy - 10.0,
+                                right: start_x + settled_right_dx,
+                                bottom: text_cy + 10.0,
+                            };
+                            let origin = D2D_POINT_2F {
+                                x: start_x,
+                                y: text_cy - 8.5,
+                            };
+                            unsafe {
+                                dc.PushAxisAlignedClip(
+                                    &prefix_clip,
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                );
+                                if let Some(sx) = scan_dx {
+                                    self.solid_brush
+                                        .SetColor(&rgba(tone, tone, tone, base_alpha * 0.42));
+                                    ID2D1RenderTarget::DrawTextLayout(
+                                        dc,
+                                        origin,
+                                        line_layout,
+                                        &self.solid_brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                    );
+                                    let clamped_sx = sx.min(settled_right_dx);
+                                    if clamped_sx > 0.25 {
+                                        let sung_clip = D2D_RECT_F {
+                                            left: start_x - 2.0,
+                                            top: text_cy - 10.0,
+                                            right: start_x + clamped_sx,
+                                            bottom: text_cy + 10.0,
+                                        };
+                                        dc.PushAxisAlignedClip(
+                                            &sung_clip,
+                                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                        );
+                                        self.solid_brush
+                                            .SetColor(&rgba(tone, tone, tone, base_alpha));
+                                        ID2D1RenderTarget::DrawTextLayout(
+                                            dc,
+                                            origin,
+                                            line_layout,
+                                            &self.solid_brush,
+                                            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                        );
+                                        dc.PopAxisAlignedClip();
+                                    }
+                                } else {
+                                    self.solid_brush
+                                        .SetColor(&rgba(tone, tone, tone, base_alpha));
+                                    ID2D1RenderTarget::DrawTextLayout(
+                                        dc,
+                                        origin,
+                                        line_layout,
+                                        &self.solid_brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                    );
+                                }
+                                dc.PopAxisAlignedClip();
+                            }
+                            drew_any = true;
+                            loop_start = settled_end;
+                        }
+                    }
+                }
+
+                for (i, cluster) in cache.clusters.iter().enumerate().skip(loop_start) {
+                    if cluster.is_whitespace {
+                        continue;
+                    }
                     let (dy, char_alpha, blur_w) = if is_outgoing {
                         wave_char_outgoing(elapsed, i, count)
                     } else {
@@ -2908,30 +3644,83 @@ impl IslandRenderer {
                         WaveBlurPass::CrispOnly => 1.0 - blur_w,
                         WaveBlurPass::BlurOnly => blur_w,
                     };
-                    let final_a = base_alpha * char_alpha * pass_w;
-                    if final_a <= 0.006 {
+                    let base_char_a = base_alpha * char_alpha * pass_w;
+                    if base_char_a <= 0.006 {
                         continue;
                     }
-                    let slice = &cache.wide[cluster.utf16_start..cluster.utf16_end];
-                    // Skip whitespace-only clusters (no visible ink)
-                    if slice.iter().all(|&u| u == b' ' as u16 || u == 0x3000) {
-                        continue;
+                    let char_origin = D2D_POINT_2F {
+                        x: start_x + cluster.x_offset,
+                        y: text_cy - 8.5 + dy,
+                    };
+                    let draw_cluster = |dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush| {
+                        if let Some(ref cl) = cluster.layout {
+                            unsafe {
+                                ID2D1RenderTarget::DrawTextLayout(
+                                    dc,
+                                    char_origin,
+                                    cl,
+                                    brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+                                );
+                            }
+                        } else {
+                            let slice = &cache.wide[cluster.utf16_start..cluster.utf16_end];
+                            let char_rect = D2D_RECT_F {
+                                left: char_origin.x,
+                                top: char_origin.y,
+                                right: char_origin.x + cluster.width + 8.0,
+                                bottom: char_origin.y + 17.0,
+                            };
+                            draw_text_utf16_no_snap(
+                                dc,
+                                slice,
+                                &self.fmt_compact_lyric_leading,
+                                char_rect,
+                                brush,
+                            );
+                        }
+                    };
+                    if let Some(sx) = scan_dx {
+                        let c_left = cluster.x_offset;
+                        let c_right = cluster.x_offset + cluster.width;
+                        if sx >= c_right - 0.1 {
+                            unsafe {
+                                self.solid_brush.SetColor(&rgba(tone, tone, tone, base_char_a));
+                            }
+                            draw_cluster(dc, &self.solid_brush);
+                        } else if sx <= c_left + 0.1 {
+                            unsafe {
+                                self.solid_brush
+                                    .SetColor(&rgba(tone, tone, tone, base_char_a * 0.42));
+                            }
+                            draw_cluster(dc, &self.solid_brush);
+                        } else {
+                            unsafe {
+                                self.solid_brush
+                                    .SetColor(&rgba(tone, tone, tone, base_char_a * 0.42));
+                            }
+                            draw_cluster(dc, &self.solid_brush);
+                            let sung_clip = D2D_RECT_F {
+                                left: start_x + c_left - 1.0,
+                                top: text_cy - 10.0 + dy,
+                                right: start_x + sx,
+                                bottom: text_cy + 10.0 + dy,
+                            };
+                            unsafe {
+                                dc.PushAxisAlignedClip(&sung_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                self.solid_brush.SetColor(&rgba(tone, tone, tone, base_char_a));
+                            }
+                            draw_cluster(dc, &self.solid_brush);
+                            unsafe {
+                                dc.PopAxisAlignedClip();
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            self.solid_brush.SetColor(&rgba(tone, tone, tone, base_char_a));
+                        }
+                        draw_cluster(dc, &self.solid_brush);
                     }
-                    unsafe {
-                        self.solid_brush.SetColor(&rgba(tone, tone, tone, final_a));
-                    }
-                    draw_text_utf16_no_snap(
-                        dc,
-                        slice,
-                        &self.fmt_compact_lyric_leading,
-                        D2D_RECT_F {
-                            left: start_x + cluster.x_offset,
-                            top: text_cy - 8.5 + dy,
-                            right: start_x + cluster.x_offset + cluster.width + 8.0,
-                            bottom: text_cy + 8.5 + dy,
-                        },
-                        &self.solid_brush,
-                    );
                     drew_any = true;
                 }
             }
@@ -3398,6 +4187,7 @@ impl IslandRenderer {
                     lane_center_y,
                     lyrics.countdown_remaining,
                     pass,
+                    None,
                 );
             }
             if !lyrics.current.is_empty() {
@@ -3430,6 +4220,7 @@ impl IslandRenderer {
                     lane_center_y,
                     lyrics.countdown_remaining,
                     pass,
+                    lyrics.karaoke_scan,
                 );
             }
         } else if lyrics.transitioning {
@@ -3454,6 +4245,7 @@ impl IslandRenderer {
                         lane_center_x,
                         lane_center_y + kin_out.dy,
                         lyrics.countdown_remaining,
+                        None,
                     );
                 }
             }
@@ -3478,6 +4270,7 @@ impl IslandRenderer {
                         incoming_x,
                         lane_center_y + kin_in.dy,
                         lyrics.countdown_remaining,
+                        lyrics.karaoke_scan,
                     );
                 }
             }
@@ -3490,6 +4283,7 @@ impl IslandRenderer {
                 incoming_x,
                 lane_center_y,
                 lyrics.countdown_remaining,
+                lyrics.karaoke_scan,
             );
         }
 

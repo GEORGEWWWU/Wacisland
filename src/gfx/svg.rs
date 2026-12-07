@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use windows::core::w;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -30,6 +31,12 @@ pub enum IconKind {
     Eye,
     Brand,
     ChevronDown,
+    Monitor,
+    Gauge,
+    Network,
+    Weather,
+    ChevronLeft,
+    ChevronRight,
 }
 
 /// GPU-native SVG icon cache backed by Direct2D 1.3 `ID2D1SvgDocument`.
@@ -64,14 +71,17 @@ impl SvgIconCache {
         if alpha_q == 0 {
             return;
         }
-        let key = (icon, rgb_hex & 0x00FF_FFFF);
+        let is_brand = icon == IconKind::Brand;
+        let viewport_size = if is_brand { 256.0 } else { 24.0 };
+        let color = if is_brand { 0 } else { rgb_hex & 0x00FF_FFFF };
+        let key = (icon, color);
 
         if let std::collections::hash_map::Entry::Vacant(entry) = self.docs.entry(key) {
             let xml = build_svg_xml(icon, key.1);
             if let Some(stream) = unsafe { SHCreateMemStream(Some(xml.as_bytes())) } {
                 let vp = D2D_SIZE_F {
-                    width: 24.0,
-                    height: 24.0,
+                    width: viewport_size,
+                    height: viewport_size,
                 };
                 if let Ok(doc) = unsafe { dc.CreateSvgDocument(&stream, vp) } {
                     if let Ok(root) = unsafe { doc.GetRoot() } {
@@ -97,7 +107,7 @@ impl SvgIconCache {
                 }
                 let mut prev = Matrix3x2::default();
                 dc.GetTransform(&mut prev);
-                let scale = size / 24.0;
+                let scale = size / viewport_size;
                 let tx = x - size * 0.5;
                 let ty = y - size * 0.5;
                 let mat = Matrix3x2 {
@@ -117,7 +127,7 @@ impl SvgIconCache {
     }
 }
 
-fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> String {
+fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
     let color = format!("#{:06X}", rgb_hex & 0x00FF_FFFF);
     let body = match icon {
         IconKind::Play => format!(
@@ -194,17 +204,38 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> String {
             r#"<path d="M2.5 12C4.6 7.8 8 5.8 12 5.8C16 5.8 19.4 7.8 21.5 12C19.4 16.2 16 18.2 12 18.2C8 18.2 4.6 16.2 2.5 12Z" fill="none" stroke="{c}" stroke-width="1.9" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.8" fill="none" stroke="{c}" stroke-width="1.9"/>"#,
             c = color
         ),
-        IconKind::Brand => format!(
-            r##"<rect x="2" y="7" width="20" height="10" rx="5" fill="{c}"/><circle cx="6.8" cy="12" r="1.8" fill="#141417"/><rect x="13.8" y="10.4" width="1.5" height="3.2" rx="0.75" fill="#141417"/><rect x="16.2" y="9.4" width="1.5" height="5.2" rx="0.75" fill="#141417"/><rect x="18.6" y="10.8" width="1.5" height="2.4" rx="0.75" fill="#141417"/>"##,
-            c = color
-        ),
+        IconKind::Brand => return Cow::Borrowed(include_str!("../../assets/wacisland.svg")),
         IconKind::ChevronDown => format!(
             r#"<polyline points="6,9 12,15 18,9" fill="none" stroke="{c}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
             c = color
         ),
+        IconKind::Monitor => format!(
+            r#"<rect x="3" y="4.5" width="18" height="12" rx="2" fill="none" stroke="{c}" stroke-width="1.9"/><line x1="8.5" y1="20" x2="15.5" y2="20" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><line x1="12" y1="16.5" x2="12" y2="20" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/>"#,
+            c = color
+        ),
+        IconKind::Gauge => format!(
+            r#"<path d="M4.6 16.8A8.5 8.5 0 1 1 19.4 16.8" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><line x1="12" y1="13" x2="16.2" y2="8.8" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="13" r="1.7" fill="{c}"/>"#,
+            c = color
+        ),
+        IconKind::Network => format!(
+            r#"<path d="M5.2 10.6A9.8 9.8 0 0 1 18.8 10.6" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><path d="M8.1 13.7A5.6 5.6 0 0 1 15.9 13.7" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="17.2" r="1.45" fill="{c}"/>"#,
+            c = color
+        ),
+        IconKind::Weather => format!(
+            r#"<circle cx="9.2" cy="9.2" r="3.1" fill="none" stroke="{c}" stroke-width="1.8"/><line x1="9.2" y1="3.4" x2="9.2" y2="4.6" stroke="{c}" stroke-width="1.7" stroke-linecap="round"/><line x1="3.4" y1="9.2" x2="4.6" y2="9.2" stroke="{c}" stroke-width="1.7" stroke-linecap="round"/><line x1="5.1" y1="5.1" x2="6" y2="6" stroke="{c}" stroke-width="1.7" stroke-linecap="round"/><path d="M9.5 18.5H17.2A3.3 3.3 0 0 0 17.5 11.9A4.4 4.4 0 0 0 9.1 13.1A2.8 2.8 0 0 0 9.5 18.5Z" fill="none" stroke="{c}" stroke-width="1.8" stroke-linejoin="round"/>"#,
+            c = color
+        ),
+        IconKind::ChevronLeft => format!(
+            r#"<polyline points="14.5,6.5 9,12 14.5,17.5" fill="none" stroke="{c}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            c = color
+        ),
+        IconKind::ChevronRight => format!(
+            r#"<polyline points="9.5,6.5 15,12 9.5,17.5" fill="none" stroke="{c}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            c = color
+        ),
     };
-    format!(
+    Cow::Owned(format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">{}</svg>"#,
         body
-    )
+    ))
 }
