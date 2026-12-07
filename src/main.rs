@@ -67,8 +67,8 @@ use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
 use crate::tray::{
     TrayIcon, TrayMenuWindow, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_LIQUID_GLASS, MENU_MAT_SOLID,
-    MENU_OPEN_LOG, MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PERF,
-    WM_APP_TRAY,
+    MENU_OPEN_LOG, MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PASSTHROUGH,
+    MENU_TOGGLE_PERF, WM_APP_TRAY,
 };
 
 struct AppState {
@@ -299,7 +299,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         ),
     );
     let comp_host = CompositionHost::new()?;
-    let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_id.clone());
+    let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_ids.clone());
     let lyrics = LyricController::start();
     let toast = ToastController::start(cfg.toast_enabled);
     let power = PowerMonitor::new();
@@ -921,6 +921,14 @@ unsafe extern "system" fn island_wndproc(
                         );
                         cfg_dirty = true;
                     }
+                    MENU_TOGGLE_PASSTHROUGH => {
+                        app.cfg.mouse_passthrough = !app.cfg.mouse_passthrough;
+                        logger::info(
+                            "CONFIG",
+                            &format!("Mouse passthrough -> {} via menu", app.cfg.mouse_passthrough),
+                        );
+                        cfg_dirty = true;
+                    }
                     MENU_TOGGLE_HIDE => {
                         app.cfg.hidden = !app.cfg.hidden;
                         logger::info("CONFIG", &format!("Hidden -> {}", app.cfg.hidden));
@@ -1150,7 +1158,7 @@ unsafe extern "system" fn settings_wndproc(
                         app.toast.set_enabled(app.cfg.toast_enabled);
                         app.smtc.set_selection(
                             app.cfg.smtc_auto_select,
-                            app.cfg.smtc_manual_source_id.clone(),
+                            app.cfg.smtc_manual_source_ids.clone(),
                         );
                         let snap = app.smtc.snapshot();
                         app.lyrics.sync_media(&snap, &app.cfg);

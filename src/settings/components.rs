@@ -369,6 +369,7 @@ pub fn draw_dropdown_popup(
     hovered_idx: Option<usize>,
     theme: &Theme,
     fmt: &IDWriteTextFormat,
+    selected_indices: &[usize],
 ) {
     let bg = if theme.dark {
         rgba(0.11, 0.11, 0.12, 0.98)
@@ -379,6 +380,11 @@ pub fn draw_dropdown_popup(
     stroke_rr(dc, popup_rect, 6.0, 1.0, theme.card_border);
 
     let pad = 3.0;
+    // In multi-select mode the right edge is reserved for the ↑/↓ reorder
+    // buttons (2 x 14dp + 2dp gap + 8dp inset). Leave a clear gutter so long
+    // session names are clipped before they reach the arrows.
+    let multi_select = !selected_indices.is_empty();
+    let text_right_pad = if multi_select { 52.0 } else { 26.0 };
     for (i, label) in options.iter().enumerate() {
         let ir = Rect {
             x: popup_rect.x + pad,
@@ -386,7 +392,11 @@ pub fn draw_dropdown_popup(
             w: popup_rect.w - pad * 2.0,
             h: item_h,
         };
-        let is_sel = i == selected_idx;
+        let is_sel = if selected_indices.is_empty() {
+            i == selected_idx
+        } else {
+            selected_indices.contains(&i)
+        };
         let is_hov = hovered_idx == Some(i);
         if is_sel {
             fill_rr(dc, ir, 4.0, theme.active_bg);
@@ -400,7 +410,7 @@ pub fn draw_dropdown_popup(
             Rect {
                 x: ir.x + 8.0,
                 y: ir.y,
-                w: ir.w - 26.0,
+                w: ir.w - text_right_pad,
                 h: ir.h,
             },
             if is_sel {
@@ -409,7 +419,7 @@ pub fn draw_dropdown_popup(
                 theme.text_secondary
             },
         );
-        if is_sel {
+        if is_sel && !multi_select {
             svg.draw(
                 dc,
                 IconKind::Check,
