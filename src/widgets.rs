@@ -27,7 +27,17 @@ use crate::config::AppConfig;
 use crate::gfx::{rgba, GpuContext};
 use crate::island::renderer::Rect;
 use crate::physics::{clamp01, Spring};
-use crate::weather::{WeatherData, WeatherIcon, WeatherService};
+use crate::weather::{WeatherData, WeatherExpandedStyle, WeatherIcon, WeatherService};
+
+/// Which region of the Dynamic Island is currently expanded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExpandedTarget {
+    /// Base island content (Media control / Idle clock / Xiaoyu).
+    #[default]
+    Base,
+    /// A specific functional widget card.
+    Widget(WidgetKind),
+}
 
 /// Abstract identifier for every Dynamic Island functional widget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -134,6 +144,52 @@ impl NetworkWidgetStyle {
     }
 }
 
+/// Expanded-card layout styles for Resource monitoring on the Dynamic Island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResourceExpandedStyle {
+    /// Three uniform frosted cards with large C / G / R rings + RAM GB.
+    TriRings,
+    /// Top summary strip + per-core LED matrix & live CPU/GPU dual trend chart.
+    CoreWave,
+    /// Three precision horizontal progress gauges with hardware subtitle.
+    MetricBars,
+}
+
+impl ResourceExpandedStyle {
+    pub const ALL: [Self; 3] = [Self::TriRings, Self::CoreWave, Self::MetricBars];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::TriRings => "三联仪表盘（默认）",
+            Self::CoreWave => "核显与趋势卡",
+            Self::MetricBars => "精密条形卡",
+        }
+    }
+}
+
+/// Expanded-card layout styles for Network monitoring on the Dynamic Island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NetworkExpandedStyle {
+    /// Live dual-color throughput waveform + session totals & peak rates.
+    LiveGraph,
+    /// Symmetrical Download / Upload twin frosted cards.
+    DualCards,
+    /// Bold live rates + dynamic bars + compact session summary.
+    CompactStats,
+}
+
+impl NetworkExpandedStyle {
+    pub const ALL: [Self; 3] = [Self::LiveGraph, Self::DualCards, Self::CompactStats];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::LiveGraph => "实时波形卡（默认）",
+            Self::DualCards => "双栏仪表卡",
+            Self::CompactStats => "极简流量表",
+        }
+    }
+}
+
 pub const CORE_MATRIX_MAX_BARS: usize = 10;
 pub const CPU_PULSE_POINTS: usize = 16;
 
@@ -143,12 +199,25 @@ pub struct WidgetSnapshot {
     pub cpu_percent: f32,
     pub gpu_percent: f32,
     pub ram_percent: f32,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub logical_cores: usize,
     pub core_loads: [f32; CORE_MATRIX_MAX_BARS],
     pub core_bar_count: usize,
     pub cpu_history: [f32; CPU_PULSE_POINTS],
+    pub gpu_history: [f32; CPU_PULSE_POINTS],
     pub cpu_history_len: usize,
     pub rx_bps: f64,
     pub tx_bps: f64,
+    pub rx_history: [f32; CPU_PULSE_POINTS],
+    pub tx_history: [f32; CPU_PULSE_POINTS],
+    pub net_history_len: usize,
+    pub session_rx_bytes: u64,
+    pub session_tx_bytes: u64,
+    pub peak_rx_bps: f64,
+    pub peak_tx_bps: f64,
+    pub net_link_label: &'static str,
+    pub net_active_ifaces: u32,
     pub weather: WeatherData,
 }
 
@@ -158,12 +227,25 @@ impl Default for WidgetSnapshot {
             cpu_percent: 0.0,
             gpu_percent: 0.0,
             ram_percent: 0.0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+            logical_cores: 0,
             core_loads: [0.0; CORE_MATRIX_MAX_BARS],
             core_bar_count: 8,
             cpu_history: [0.0; CPU_PULSE_POINTS],
+            gpu_history: [0.0; CPU_PULSE_POINTS],
             cpu_history_len: 0,
             rx_bps: 0.0,
             tx_bps: 0.0,
+            rx_history: [0.0; CPU_PULSE_POINTS],
+            tx_history: [0.0; CPU_PULSE_POINTS],
+            net_history_len: 0,
+            session_rx_bytes: 0,
+            session_tx_bytes: 0,
+            peak_rx_bps: 0.0,
+            peak_tx_bps: 0.0,
+            net_link_label: "在线",
+            net_active_ifaces: 0,
             weather: WeatherData::default(),
         }
     }
@@ -210,23 +292,23 @@ impl WidgetMonitor {
 
     /// Polls enabled widgets on a 1-second cadence (with a fast 250ms first-sample warm-up).
     /// Returns `true` when new data was sampled and the island should repaint.
-    pub fn poll(&mut self, cfg: &AppConfig) -> bool {
-        let want_core_matrix =
-            cfg.resource_widget_enabled && cfg.resource_style == ResourceWidgetStyle::CoreMatrix;
-        let want_cpu_pulse =
-            cfg.resource_widget_enabled && cfg.resource_style == ResourceWidgetStyle::CpuPulse;
+    pub fn poll(&mut self, cfg: &AppConfig, expanded_widget: Option<WidgetKind>) -> bool {
+        let res_expanded = expanded_widget == Some(WidgetKind::Resource);
+        let net_expanded = expanded_widget == Some(WidgetKind::Network);
+        let want_core_matrix = cfg.resource_widget_enabled
+            && (cfg.resource_style == ResourceWidgetStyle::CoreMatrix || res_expanded);
+        let want_cpu_pulse = cfg.resource_widget_enabled
+            && (cfg.resource_style == ResourceWidgetStyle::CpuPulse || res_expanded);
         let want_cpu = cfg.resource_widget_enabled
-            && (cfg.resource_show_cpu || want_core_matrix || want_cpu_pulse);
+            && (cfg.resource_show_cpu || want_core_matrix || want_cpu_pulse || res_expanded);
         let want_gpu = cfg.resource_widget_enabled
-            && cfg.resource_show_gpu
-            && !want_core_matrix
-            && !want_cpu_pulse;
+            && (res_expanded
+                || (cfg.resource_show_gpu && !want_core_matrix && !want_cpu_pulse));
         let want_ram = cfg.resource_widget_enabled
-            && cfg.resource_show_ram
-            && !want_core_matrix
-            && !want_cpu_pulse;
-        let want_net =
-            cfg.network_widget_enabled && (cfg.network_show_download || cfg.network_show_upload);
+            && (res_expanded
+                || (cfg.resource_show_ram && !want_core_matrix && !want_cpu_pulse));
+        let want_net = cfg.network_widget_enabled
+            && (net_expanded || cfg.network_show_download || cfg.network_show_upload);
 
         let weather_changed = if cfg.weather_widget_enabled && self.weather_service.poll(cfg) {
             self.snapshot.weather = self.weather_service.snapshot();
@@ -301,18 +383,37 @@ impl WidgetMonitor {
         }
 
         if want_ram {
-            if let Some(pct) = read_memory_load_percent() {
+            if let Some((pct, used_gb, total_gb)) = read_memory_details() {
                 self.snapshot.ram_percent = pct;
+                self.snapshot.ram_used_gb = used_gb;
+                self.snapshot.ram_total_gb = total_gb;
             }
         }
 
         if want_net {
-            if let Some((rx_total, tx_total)) = read_network_counters() {
+            if let Some((rx_total, tx_total, link_label, iface_count)) = read_network_counters() {
+                self.snapshot.net_link_label = link_label;
+                self.snapshot.net_active_ifaces = iface_count;
                 if let Some((prx, ptx, prev_at)) = self.prev_net {
                     let dt = now.duration_since(prev_at).as_secs_f64();
                     if dt > 0.05 {
-                        self.snapshot.rx_bps = rx_total.saturating_sub(prx) as f64 / dt;
-                        self.snapshot.tx_bps = tx_total.saturating_sub(ptx) as f64 / dt;
+                        let drx = rx_total.saturating_sub(prx);
+                        let dtx = tx_total.saturating_sub(ptx);
+                        let rx_bps = drx as f64 / dt;
+                        let tx_bps = dtx as f64 / dt;
+                        self.snapshot.rx_bps = rx_bps;
+                        self.snapshot.tx_bps = tx_bps;
+                        self.snapshot.session_rx_bytes =
+                            self.snapshot.session_rx_bytes.saturating_add(drx);
+                        self.snapshot.session_tx_bytes =
+                            self.snapshot.session_tx_bytes.saturating_add(dtx);
+                        if rx_bps > self.snapshot.peak_rx_bps {
+                            self.snapshot.peak_rx_bps = rx_bps;
+                        }
+                        if tx_bps > self.snapshot.peak_tx_bps {
+                            self.snapshot.peak_tx_bps = tx_bps;
+                        }
+                        self.push_net_history(speed_log_norm(rx_bps), speed_log_norm(tx_bps));
                     }
                 } else {
                     self.snapshot.rx_bps = 0.0;
@@ -325,6 +426,8 @@ impl WidgetMonitor {
         }
 
         weather_changed
+            || res_expanded
+            || net_expanded
             || first_tick
             || want_core_matrix
             || want_cpu_pulse
@@ -338,13 +441,33 @@ impl WidgetMonitor {
 
     fn push_cpu_history(&mut self, frac: f32) {
         let v = frac.clamp(0.0, 1.0);
+        let g = (self.snapshot.gpu_percent / 100.0).clamp(0.0, 1.0);
         if self.snapshot.cpu_history_len < CPU_PULSE_POINTS {
             let idx = self.snapshot.cpu_history_len;
             self.snapshot.cpu_history[idx] = v;
+            self.snapshot.gpu_history[idx] = g;
             self.snapshot.cpu_history_len += 1;
         } else {
             self.snapshot.cpu_history.copy_within(1..CPU_PULSE_POINTS, 0);
+            self.snapshot.gpu_history.copy_within(1..CPU_PULSE_POINTS, 0);
             self.snapshot.cpu_history[CPU_PULSE_POINTS - 1] = v;
+            self.snapshot.gpu_history[CPU_PULSE_POINTS - 1] = g;
+        }
+    }
+
+    fn push_net_history(&mut self, rx_norm: f32, tx_norm: f32) {
+        let r = rx_norm.clamp(0.0, 1.0);
+        let t = tx_norm.clamp(0.0, 1.0);
+        if self.snapshot.net_history_len < CPU_PULSE_POINTS {
+            let idx = self.snapshot.net_history_len;
+            self.snapshot.rx_history[idx] = r;
+            self.snapshot.tx_history[idx] = t;
+            self.snapshot.net_history_len += 1;
+        } else {
+            self.snapshot.rx_history.copy_within(1..CPU_PULSE_POINTS, 0);
+            self.snapshot.tx_history.copy_within(1..CPU_PULSE_POINTS, 0);
+            self.snapshot.rx_history[CPU_PULSE_POINTS - 1] = r;
+            self.snapshot.tx_history[CPU_PULSE_POINTS - 1] = t;
         }
     }
 
@@ -354,6 +477,7 @@ impl WidgetMonitor {
         if n == 0 {
             return;
         }
+        self.snapshot.logical_cores = n;
         if self.prev_cores_len == n {
             let bars = n.min(CORE_MATRIX_MAX_BARS).max(1);
             let mut sums = [0.0f32; CORE_MATRIX_MAX_BARS];
@@ -579,7 +703,7 @@ fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64])
     }
 }
 
-fn read_memory_load_percent() -> Option<f32> {
+fn read_memory_details() -> Option<(f32, f32, f32)> {
     let mut ms = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -587,18 +711,23 @@ fn read_memory_load_percent() -> Option<f32> {
     unsafe {
         GlobalMemoryStatusEx(&mut ms).ok()?;
     }
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     if ms.ullTotalPhys > 0 {
         let used = ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys);
-        Some(((used as f64 / ms.ullTotalPhys as f64) * 100.0).clamp(0.0, 100.0) as f32)
+        let pct = ((used as f64 / ms.ullTotalPhys as f64) * 100.0).clamp(0.0, 100.0) as f32;
+        Some((pct, (used as f64 / GB) as f32, (ms.ullTotalPhys as f64 / GB) as f32))
     } else {
-        Some((ms.dwMemoryLoad as f32).clamp(0.0, 100.0))
+        Some(((ms.dwMemoryLoad as f32).clamp(0.0, 100.0), 0.0, 0.0))
     }
 }
 
-fn read_network_counters() -> Option<(u64, u64)> {
+fn read_network_counters() -> Option<(u64, u64, &'static str, u32)> {
     const IF_OPER_STATUS_UP: i32 = 1;
+    const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
     const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    const IF_TYPE_IEEE80211: u32 = 71;
     const IF_TYPE_TUNNEL: u32 = 131;
+    const NDIS_MEDIUM_NATIVE_802_11: i32 = 9;
 
     unsafe {
         let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
@@ -616,6 +745,9 @@ fn read_network_counters() -> Option<(u64, u64)> {
         let mut fb_tx = 0u64;
         let mut fb_count = 0u32;
 
+        let mut has_wifi = false;
+        let mut has_eth = false;
+
         for row in rows {
             if row.OperStatus.0 != IF_OPER_STATUS_UP {
                 continue;
@@ -628,6 +760,13 @@ fn read_network_counters() -> Option<(u64, u64)> {
             let is_filter = (flags & 0x02) != 0;
             if is_filter {
                 continue;
+            }
+            if row.Type == IF_TYPE_IEEE80211
+                || row.PhysicalMediumType.0 == NDIS_MEDIUM_NATIVE_802_11
+            {
+                has_wifi = true;
+            } else if row.Type == IF_TYPE_ETHERNET_CSMACD {
+                has_eth = true;
             }
             if is_hardware {
                 hw_rx = hw_rx.saturating_add(row.InOctets);
@@ -642,14 +781,74 @@ fn read_network_counters() -> Option<(u64, u64)> {
 
         FreeMibTable(table_ptr.cast());
 
-        if hw_count > 0 {
-            Some((hw_rx, hw_tx))
-        } else if fb_count > 0 {
-            Some((fb_rx, fb_tx))
+        let link = if hw_count == 0 && fb_count == 0 {
+            "离线"
+        } else if has_wifi {
+            "Wi-Fi"
+        } else if has_eth {
+            "有线网络"
         } else {
-            Some((0, 0))
+            "在线"
+        };
+
+        if hw_count > 0 {
+            Some((hw_rx, hw_tx, link, hw_count))
+        } else if fb_count > 0 {
+            Some((fb_rx, fb_tx, link, fb_count))
+        } else {
+            Some((0, 0, link, 0))
         }
     }
+}
+
+pub fn format_bytes_total(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{} B", bytes)
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Computes exact compact-state hit rectangles for each active widget inside `pill`.
+/// Used for independent hover/click expansion per widget.
+pub fn compute_widget_hit_rects(
+    anim: WidgetAnimFrame,
+    pill: Rect,
+    standalone_centered: bool,
+) -> [(WidgetKind, Rect); WidgetKind::COUNT] {
+    let origin_x = if standalone_centered {
+        pill.x + ((pill.w - anim.content_width) * 0.5).max(WIDGET_STRIP_RIGHT_PAD)
+    } else {
+        pill.x + pill.w - WIDGET_STRIP_RIGHT_PAD - anim.content_width
+    };
+    let mut out = [
+        (WidgetKind::Resource, Rect::default()),
+        (WidgetKind::Network, Rect::default()),
+        (WidgetKind::Weather, Rect::default()),
+    ];
+    for kind in WidgetKind::ALL {
+        let i = kind.index();
+        if anim.opacity[i] > 0.35 && anim.slot_w[i] > 8.0 {
+            out[i] = (
+                kind,
+                Rect {
+                    x: (origin_x + anim.slot_x[i] - 3.0).max(pill.x),
+                    y: pill.y,
+                    w: anim.slot_w[i] + 6.0,
+                    h: pill.h,
+                },
+            );
+        }
+    }
+    out
 }
 
 /// Formats bytes/sec into a crisp, compact 3-5 character string without jitter.
@@ -1153,6 +1352,10 @@ pub struct WidgetRenderer {
     fmt_dual_trail: IDWriteTextFormat,
     fmt_micro_label: IDWriteTextFormat,
     fmt_ring_initial: IDWriteTextFormat,
+    fmt_exp_hero: IDWriteTextFormat,
+    fmt_exp_title: IDWriteTextFormat,
+    fmt_exp_sub: IDWriteTextFormat,
+    fmt_exp_center: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
 
     // Per-metric cached GPU arc geometries (CPU / GPU / RAM)
@@ -1226,6 +1429,38 @@ impl WidgetRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
+        let fmt_exp_hero = gpu.create_text_format(
+            font,
+            26.0,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_exp_title = gpu.create_text_format(
+            font,
+            12.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_exp_sub = gpu.create_text_format(
+            font,
+            10.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_exp_center = gpu.create_text_format(
+            font,
+            10.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
         let d2d_factory = unsafe { dc.GetFactory().ok() };
         let round_stroke = d2d_factory.as_ref().and_then(|factory| unsafe {
             let props = D2D1_STROKE_STYLE_PROPERTIES {
@@ -1245,6 +1480,10 @@ impl WidgetRenderer {
             fmt_dual_trail,
             fmt_micro_label,
             fmt_ring_initial,
+            fmt_exp_hero,
+            fmt_exp_title,
+            fmt_exp_sub,
+            fmt_exp_center,
             round_stroke,
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
@@ -1358,6 +1597,1163 @@ impl WidgetRenderer {
         if ok {
             self.cache_dip_size = (dip_w, dip_h);
             self.cache_key = key;
+        }
+    }
+
+    /// Draws the unified expanded card for a specific functional widget.
+    /// Size matches media expanded card (`cfg.expanded_width x 142dp`, `r = 28dp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_expanded_card(
+        &mut self,
+        gpu: &GpuContext,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        kind: WidgetKind,
+        snap: &WidgetSnapshot,
+        pill: Rect,
+        alpha: f32,
+        anim_time: f32,
+    ) {
+        if alpha <= 0.01 || pill.w < 160.0 || pill.h < 90.0 {
+            return;
+        }
+        let is_dark = cfg.is_dark_effective();
+        match kind {
+            WidgetKind::Weather => {
+                self.draw_expanded_weather(dc, brush, cfg, &snap.weather, pill, is_dark, alpha, anim_time);
+            }
+            WidgetKind::Resource => {
+                self.draw_expanded_resource(gpu, dc, brush, cfg, snap, pill, is_dark, alpha);
+            }
+            WidgetKind::Network => {
+                self.draw_expanded_network(dc, brush, cfg, snap, pill, is_dark, alpha);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_weather(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        w: &WeatherData,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+        anim_time: f32,
+    ) {
+        // 1. Live atmospheric vector VFX layer (sun halo, falling rain, snow, clouds, stars)
+        self.draw_weather_atmosphere_vfx(dc, brush, w.icon, pill, is_dark, alpha, anim_time);
+
+        let text_pri = primary_text_color(is_dark, alpha);
+        let text_sec = secondary_text_color(is_dark, alpha);
+        let pad_x = 15.0;
+        let inner_w = (pill.w - pad_x * 2.0).max(120.0);
+
+        if w.needs_key || !w.valid {
+            self.draw_direct_text(
+                dc,
+                if w.needs_key { "天气源需要 API Key" } else { "正在获取天气…" },
+                &self.fmt_exp_title,
+                Rect { x: pill.x + pad_x, y: pill.y + 42.0, w: inner_w - 28.0, h: 20.0 },
+                brush,
+                text_pri,
+            );
+            self.draw_direct_text(
+                dc,
+                &w.status_note,
+                &self.fmt_exp_sub,
+                Rect { x: pill.x + pad_x, y: pill.y + 68.0, w: inner_w, h: 18.0 },
+                brush,
+                text_sec,
+            );
+            return;
+        }
+
+        let city = if w.city.is_empty() { "当前位置" } else { w.city.as_str() };
+        let temp_str = format!("{:.0}°", w.temp_c.round());
+        let hl_str = match (w.temp_max_c, w.temp_min_c) {
+            (Some(hi), Some(lo)) => format!("最高 {:.0}° · 最低 {:.0}°", hi.round(), lo.round()),
+            _ => format!("体感 {:.0}°", w.feels_like_c.round()),
+        };
+        let wind_str = if w.wind_dir.is_empty() {
+            format!("{:.0} km/h", w.wind_kmh.round())
+        } else {
+            format!("{} {:.0}km/h", w.wind_dir, w.wind_kmh.round())
+        };
+        let third_label = if w.pressure_hpa.is_some() {
+            "气压"
+        } else if w.visibility_km.is_some() {
+            "能见度"
+        } else {
+            "风速"
+        };
+        let third_val = if let Some(p) = w.pressure_hpa {
+            format!("{:.0} hPa", p.round())
+        } else if let Some(vis) = w.visibility_km {
+            format!("{:.0} km", vis.round())
+        } else {
+            wind_str.clone()
+        };
+
+        match cfg.weather_expanded_style {
+            WeatherExpandedStyle::Atmosphere => {
+                // Hero left: City + big temp + condition & H/L
+                self.draw_direct_text(
+                    dc,
+                    city,
+                    &self.fmt_exp_title,
+                    Rect { x: pill.x + pad_x, y: pill.y + 12.0, w: inner_w - 40.0, h: 18.0 },
+                    brush,
+                    text_pri,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &temp_str,
+                    &self.fmt_exp_hero,
+                    Rect { x: pill.x + pad_x, y: pill.y + 30.0, w: 92.0, h: 32.0 },
+                    brush,
+                    text_pri,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &w.condition,
+                    &self.fmt_exp_title,
+                    Rect { x: pill.x + pad_x + 76.0, y: pill.y + 33.0, w: 96.0, h: 16.0 },
+                    brush,
+                    text_pri,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &hl_str,
+                    &self.fmt_exp_sub,
+                    Rect { x: pill.x + pad_x + 76.0, y: pill.y + 50.0, w: inner_w - 90.0, h: 15.0 },
+                    brush,
+                    text_sec,
+                );
+
+                // Bottom 3 frosted metric capsules (100% real API fields)
+                let gap = 7.0;
+                let tile_w = (inner_w - gap * 2.0) / 3.0;
+                let tile_y = pill.y + 82.0;
+                let tile_h = 46.0;
+                let metrics = [
+                    ("体感", format!("{:.0}°", w.feels_like_c.round()), cpu_accent_color(30.0, is_dark, alpha)),
+                    ("湿度", format!("{}%", w.humidity), rgba(0.22, 0.74, 0.97, 0.96 * alpha)),
+                    (
+                        if w.wind_kmh > 0.0 || w.pressure_hpa.is_none() { "风力" } else { third_label },
+                        if w.wind_kmh > 0.0 || w.pressure_hpa.is_none() { wind_str } else { third_val },
+                        ram_accent_color(40.0, is_dark, alpha),
+                    ),
+                ];
+                for (i, (lbl, val, acc)) in metrics.iter().enumerate() {
+                    let tr = Rect {
+                        x: pill.x + pad_x + (i as f32) * (tile_w + gap),
+                        y: tile_y,
+                        w: tile_w,
+                        h: tile_h,
+                    };
+                    self.draw_sub_card(dc, brush, tr, is_dark, alpha);
+                    self.draw_direct_text(
+                        dc,
+                        lbl,
+                        &self.fmt_micro_label,
+                        Rect { x: tr.x + 4.0, y: tr.y + 7.0, w: tr.w - 8.0, h: 11.0 },
+                        brush,
+                        *acc,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        val,
+                        &self.fmt_exp_center,
+                        Rect { x: tr.x + 4.0, y: tr.y + 21.0, w: tr.w - 8.0, h: 18.0 },
+                        brush,
+                        text_pri,
+                    );
+                }
+            }
+            WeatherExpandedStyle::Hourly => {
+                // Top compact header
+                self.draw_weather_icon(dc, brush, w.icon, pill.x + pad_x + 9.0, pill.y + 28.0, is_dark, alpha);
+                let top_line = format!("{}  {}  {}", city, temp_str, w.condition);
+                self.draw_direct_text(
+                    dc,
+                    &top_line,
+                    &self.fmt_exp_title,
+                    Rect { x: pill.x + pad_x + 24.0, y: pill.y + 16.0, w: inner_w - 58.0, h: 18.0 },
+                    brush,
+                    text_pri,
+                );
+                let sub_line = format!("{}  ·  湿度 {}%  ·  {}", hl_str, w.humidity, wind_str);
+                self.draw_direct_text(
+                    dc,
+                    &sub_line,
+                    &self.fmt_exp_sub,
+                    Rect { x: pill.x + pad_x + 24.0, y: pill.y + 35.0, w: inner_w - 30.0, h: 15.0 },
+                    brush,
+                    text_sec,
+                );
+
+                // Bottom 4 real hourly slots (or 4 real detail metrics if provider does not return hourly)
+                let tile_y = pill.y + 62.0;
+                let tile_h = 66.0;
+                let gap = 6.0;
+                if !w.hourly.is_empty() {
+                    let count = w.hourly.len().min(4);
+                    let tile_w = (inner_w - gap * ((count - 1) as f32)) / (count as f32);
+                    for (i, h) in w.hourly.iter().take(4).enumerate() {
+                        let tr = Rect {
+                            x: pill.x + pad_x + (i as f32) * (tile_w + gap),
+                            y: tile_y,
+                            w: tile_w,
+                            h: tile_h,
+                        };
+                        self.draw_sub_card(dc, brush, tr, is_dark, alpha);
+                        self.draw_direct_text(
+                            dc,
+                            &h.hour_label,
+                            &self.fmt_micro_label,
+                            Rect { x: tr.x + 2.0, y: tr.y + 6.0, w: tr.w - 4.0, h: 12.0 },
+                            brush,
+                            text_sec,
+                        );
+                        self.draw_weather_icon(
+                            dc,
+                            brush,
+                            h.icon,
+                            tr.x + tr.w * 0.5,
+                            tr.y + 33.0,
+                            is_dark,
+                            alpha,
+                        );
+                        let ht = format!("{:.0}°", h.temp_c.round());
+                        self.draw_direct_text(
+                            dc,
+                            &ht,
+                            &self.fmt_exp_center,
+                            Rect { x: tr.x + 2.0, y: tr.y + 46.0, w: tr.w - 4.0, h: 16.0 },
+                            brush,
+                            text_pri,
+                        );
+                    }
+                } else {
+                    let tile_w = (inner_w - gap * 2.0) / 3.0;
+                    let fallback = [
+                        ("体感", format!("{:.0}°", w.feels_like_c.round())),
+                        ("湿度", format!("{}%", w.humidity)),
+                        (third_label, third_val),
+                    ];
+                    for (i, (lbl, val)) in fallback.iter().enumerate() {
+                        let tr = Rect {
+                            x: pill.x + pad_x + (i as f32) * (tile_w + gap),
+                            y: tile_y + 10.0,
+                            w: tile_w,
+                            h: 54.0,
+                        };
+                        self.draw_sub_card(dc, brush, tr, is_dark, alpha);
+                        self.draw_direct_text(
+                            dc,
+                            lbl,
+                            &self.fmt_micro_label,
+                            Rect { x: tr.x + 4.0, y: tr.y + 9.0, w: tr.w - 8.0, h: 12.0 },
+                            brush,
+                            text_sec,
+                        );
+                        self.draw_direct_text(
+                            dc,
+                            val,
+                            &self.fmt_exp_center,
+                            Rect { x: tr.x + 4.0, y: tr.y + 26.0, w: tr.w - 8.0, h: 18.0 },
+                            brush,
+                            text_pri,
+                        );
+                    }
+                }
+            }
+            WeatherExpandedStyle::Detailed => {
+                // Left summary column + Right 2x2 real meteorological grid
+                let left_w = (inner_w * 0.36).clamp(92.0, 126.0);
+                self.draw_direct_text(
+                    dc,
+                    city,
+                    &self.fmt_exp_title,
+                    Rect { x: pill.x + pad_x, y: pill.y + 16.0, w: left_w, h: 18.0 },
+                    brush,
+                    text_pri,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &temp_str,
+                    &self.fmt_exp_hero,
+                    Rect { x: pill.x + pad_x, y: pill.y + 38.0, w: left_w, h: 34.0 },
+                    brush,
+                    text_pri,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &w.condition,
+                    &self.fmt_exp_sub,
+                    Rect { x: pill.x + pad_x, y: pill.y + 78.0, w: left_w, h: 16.0 },
+                    brush,
+                    text_pri,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &hl_str,
+                    &self.fmt_exp_sub,
+                    Rect { x: pill.x + pad_x, y: pill.y + 98.0, w: left_w, h: 16.0 },
+                    brush,
+                    text_sec,
+                );
+
+                let grid_x = pill.x + pad_x + left_w + 8.0;
+                let grid_w = (inner_w - left_w - 8.0).max(120.0);
+                let gap = 6.0;
+                let cw = (grid_w - gap) * 0.5;
+                let ch = 46.0;
+                let grid_y = pill.y + 34.0;
+                let cells = [
+                    ("体感温度", format!("{:.0}°C", w.feels_like_c.round())),
+                    ("相对湿度", format!("{}%", w.humidity)),
+                    ("风速风向", wind_str),
+                    (third_label, third_val),
+                ];
+                for (idx, (lbl, val)) in cells.iter().enumerate() {
+                    let col = (idx % 2) as f32;
+                    let row = (idx / 2) as f32;
+                    let tr = Rect {
+                        x: grid_x + col * (cw + gap),
+                        y: grid_y + row * (ch + gap),
+                        w: cw,
+                        h: ch,
+                    };
+                    self.draw_sub_card(dc, brush, tr, is_dark, alpha);
+                    self.draw_direct_text(
+                        dc,
+                        lbl,
+                        &self.fmt_micro_label,
+                        Rect { x: tr.x + 4.0, y: tr.y + 7.0, w: tr.w - 8.0, h: 11.0 },
+                        brush,
+                        text_sec,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        val,
+                        &self.fmt_exp_center,
+                        Rect { x: tr.x + 4.0, y: tr.y + 21.0, w: tr.w - 8.0, h: 18.0 },
+                        brush,
+                        text_pri,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Live lightweight GPU vector weather atmosphere effects inside the expanded weather card.
+    /// Zero heap allocations; only runs while the weather card is expanded.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_weather_atmosphere_vfx(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        icon: WeatherIcon,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+        t: f32,
+    ) {
+        let stroke = self.round_stroke.as_ref();
+        unsafe {
+            match icon {
+                WeatherIcon::ClearDay => {
+                    // Warm sun glow + gently rotating sunbeams in upper-right corner
+                    let cx = pill.x + pill.w - 58.0;
+                    let cy = pill.y + 36.0;
+                    let pulse = 1.0 + 0.08 * (t * 1.6).sin();
+                    let glow_a = if is_dark { 0.14 } else { 0.18 } * alpha;
+                    brush.SetColor(&rgba(0.99, 0.78, 0.24, glow_a));
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 28.0 * pulse,
+                            radiusY: 28.0 * pulse,
+                        },
+                        brush,
+                    );
+                    brush.SetColor(&rgba(0.99, 0.80, 0.28, 0.26 * alpha));
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 15.0 * pulse,
+                            radiusY: 15.0 * pulse,
+                        },
+                        brush,
+                    );
+                    brush.SetColor(&rgba(0.99, 0.82, 0.30, 0.72 * alpha));
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 7.2,
+                            radiusY: 7.2,
+                        },
+                        brush,
+                    );
+                    let rot = t * 0.25;
+                    for i in 0..8 {
+                        let a = rot + (i as f32) * std::f32::consts::FRAC_PI_4;
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: cx + 10.5 * a.cos(), y: cy + 10.5 * a.sin() },
+                            D2D_POINT_2F { x: cx + 14.5 * a.cos(), y: cy + 14.5 * a.sin() },
+                            brush,
+                            1.4,
+                            stroke,
+                        );
+                    }
+                }
+                WeatherIcon::ClearNight => {
+                    // Twinkling micro stars + soft moonlight halo
+                    let cx = pill.x + pill.w - 58.0;
+                    let cy = pill.y + 34.0;
+                    brush.SetColor(&rgba(0.45, 0.68, 0.99, 0.14 * alpha));
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 26.0,
+                            radiusY: 26.0,
+                        },
+                        brush,
+                    );
+                    self.draw_weather_icon(dc, brush, WeatherIcon::ClearNight, cx, cy, is_dark, alpha);
+                    let stars = [
+                        (0.55_f32, 0.18_f32, 0.0_f32),
+                        (0.68, 0.32, 1.3),
+                        (0.76, 0.14, 2.4),
+                        (0.88, 0.44, 0.8),
+                        (0.62, 0.46, 3.1),
+                    ];
+                    for (fx, fy, phase) in stars {
+                        let tw = 0.25 + 0.65 * (0.5 + 0.5 * (t * 2.2 + phase).sin());
+                        brush.SetColor(&rgba(0.80, 0.89, 1.0, tw * 0.75 * alpha));
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: pill.x + pill.w * fx,
+                                    y: pill.y + pill.h * fy,
+                                },
+                                radiusX: 1.3,
+                                radiusY: 1.3,
+                            },
+                            brush,
+                        );
+                    }
+                }
+                WeatherIcon::PartlyCloudy | WeatherIcon::Cloudy => {
+                    let drift = (t * 0.45).sin() * 6.0;
+                    let col = if is_dark {
+                        rgba(0.88, 0.93, 1.0, 0.12 * alpha)
+                    } else {
+                        rgba(0.30, 0.36, 0.46, 0.10 * alpha)
+                    };
+                    brush.SetColor(&col);
+                    let cx = pill.x + pill.w - 64.0 + drift;
+                    let cy = pill.y + 38.0;
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 10.0, y: cy + 4.0 }, radiusX: 13.0, radiusY: 10.0 }, brush);
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 4.0, y: cy - 2.0 }, radiusX: 16.0, radiusY: 13.0 }, brush);
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 18.0, y: cy + 5.0 }, radiusX: 11.0, radiusY: 9.0 }, brush);
+                }
+                WeatherIcon::Rain | WeatherIcon::Storm => {
+                    // Animated slanted rain streaks falling smoothly across upper-right sky
+                    let rain_col = if is_dark {
+                        rgba(0.32, 0.78, 0.99, 0.36 * alpha)
+                    } else {
+                        rgba(0.06, 0.52, 0.82, 0.32 * alpha)
+                    };
+                    brush.SetColor(&rain_col);
+                    for i in 0..11 {
+                        let seed = i as f32;
+                        let prog = (t * (0.95 + (i % 3) as f32 * 0.18) + seed * 0.31).fract();
+                        let rx = pill.x + pill.w * (0.48 + (seed * 0.047) % 0.46) - prog * 14.0;
+                        let ry = pill.y + 6.0 + prog * (pill.h - 24.0);
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: rx, y: ry },
+                            D2D_POINT_2F { x: rx - 3.2, y: ry + 9.5 },
+                            brush,
+                            1.25,
+                            stroke,
+                        );
+                    }
+                    if icon == WeatherIcon::Storm {
+                        let flash = ((t * 1.1).sin().powf(16.0)).clamp(0.0, 1.0);
+                        if flash > 0.05 {
+                            brush.SetColor(&rgba(0.99, 0.92, 0.45, flash * 0.18 * alpha));
+                            dc.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: pill.x + pill.w - 62.0, y: pill.y + 34.0 },
+                                    radiusX: 36.0,
+                                    radiusY: 22.0,
+                                },
+                                brush,
+                            );
+                        }
+                    }
+                }
+                WeatherIcon::Snow => {
+                    let snow_col = if is_dark {
+                        rgba(0.82, 0.93, 1.0, 0.55 * alpha)
+                    } else {
+                        rgba(0.22, 0.56, 0.84, 0.45 * alpha)
+                    };
+                    brush.SetColor(&snow_col);
+                    for i in 0..12 {
+                        let seed = i as f32;
+                        let prog = (t * (0.28 + (i % 3) as f32 * 0.07) + seed * 0.27).fract();
+                        let sway = (t * 1.8 + seed * 1.7).sin() * 5.0;
+                        let sx = pill.x + pill.w * (0.46 + (seed * 0.045) % 0.48) + sway;
+                        let sy = pill.y + 8.0 + prog * (pill.h - 20.0);
+                        let r = 1.4 + (i % 2) as f32 * 0.6;
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sy }, radiusX: r, radiusY: r },
+                            brush,
+                        );
+                    }
+                }
+                WeatherIcon::Fog => {
+                    let fog_col = if is_dark {
+                        rgba(0.86, 0.90, 0.96, 0.16 * alpha)
+                    } else {
+                        rgba(0.32, 0.38, 0.46, 0.14 * alpha)
+                    };
+                    brush.SetColor(&fog_col);
+                    for i in 0..3 {
+                        let shift = (t * 0.6 + i as f32 * 1.4).sin() * 10.0;
+                        let fy = pill.y + 24.0 + i as f32 * 14.0;
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: pill.x + pill.w * 0.52 + shift, y: fy },
+                            D2D_POINT_2F { x: pill.x + pill.w - 34.0 + shift, y: fy },
+                            brush,
+                            2.4,
+                            stroke,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_resource(
+        &mut self,
+        gpu: &GpuContext,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        snap: &WidgetSnapshot,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let text_pri = primary_text_color(is_dark, alpha);
+        let text_sec = secondary_text_color(is_dark, alpha);
+        let track_col = track_bg_color(is_dark, alpha);
+        let pad_x = 15.0;
+        let inner_w = (pill.w - pad_x * 2.0).max(120.0);
+
+        let cpu_col = cpu_accent_color(snap.cpu_percent, is_dark, alpha);
+        let gpu_col = gpu_accent_color(snap.gpu_percent, is_dark, alpha);
+        let ram_col = ram_accent_color(snap.ram_percent, is_dark, alpha);
+
+        // Header strip
+        let hw_sub = if snap.logical_cores > 0 {
+            format!("{} 逻辑核 · {}", snap.logical_cores, gpu.gpu_name)
+        } else {
+            gpu.gpu_name.clone()
+        };
+        self.draw_direct_text(
+            dc,
+            "系统资源",
+            &self.fmt_exp_title,
+            Rect { x: pill.x + pad_x, y: pill.y + 11.0, w: 72.0, h: 18.0 },
+            brush,
+            text_pri,
+        );
+        self.draw_direct_text(
+            dc,
+            &hw_sub,
+            &self.fmt_exp_sub,
+            Rect { x: pill.x + pad_x + 62.0, y: pill.y + 12.0, w: (inner_w - 94.0).max(40.0), h: 16.0 },
+            brush,
+            text_sec,
+        );
+
+        match cfg.resource_expanded_style {
+            ResourceExpandedStyle::TriRings => {
+                let gap = 8.0;
+                let card_w = (inner_w - gap * 2.0) / 3.0;
+                let card_y = pill.y + 36.0;
+                let card_h = 92.0;
+                let ram_detail = if snap.ram_total_gb > 0.1 {
+                    format!("{:.1}/{:.0}G", snap.ram_used_gb, snap.ram_total_gb.round())
+                } else {
+                    "内存".to_string()
+                };
+                let cards = [
+                    (0usize, "C", "处理器", snap.cpu_percent, format!("{:.0}%", snap.cpu_percent.round()), cpu_col),
+                    (1usize, "G", "显卡", snap.gpu_percent, format!("{:.0}%", snap.gpu_percent.round()), gpu_col),
+                    (2usize, "R", &ram_detail, snap.ram_percent, format!("{:.0}%", snap.ram_percent.round()), ram_col),
+                ];
+                for (idx, initial, sub, pct, val_str, col) in cards {
+                    let cr = Rect {
+                        x: pill.x + pad_x + (idx as f32) * (card_w + gap),
+                        y: card_y,
+                        w: card_w,
+                        h: card_h,
+                    };
+                    self.draw_sub_card(dc, brush, cr, is_dark, alpha);
+                    let r = 18.5;
+                    let rcx = cr.x + cr.w * 0.5;
+                    let rcy = cr.y + 31.0;
+                    self.draw_expanded_ring(dc, brush, rcx, rcy, r, 3.0, pct / 100.0, track_col, col);
+                    self.draw_direct_text(
+                        dc,
+                        initial,
+                        &self.fmt_exp_center,
+                        Rect { x: rcx - r, y: rcy - r - 0.5, w: r * 2.0, h: r * 2.0 },
+                        brush,
+                        col,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        &val_str,
+                        &self.fmt_exp_center,
+                        Rect { x: cr.x + 4.0, y: cr.y + 55.0, w: cr.w - 8.0, h: 16.0 },
+                        brush,
+                        text_pri,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        sub,
+                        &self.fmt_micro_label,
+                        Rect { x: cr.x + 4.0, y: cr.y + 73.0, w: cr.w - 8.0, h: 12.0 },
+                        brush,
+                        text_sec,
+                    );
+                }
+            }
+            ResourceExpandedStyle::CoreWave => {
+                // Top compact summary row
+                let sum_y = pill.y + 34.0;
+                let summary = format!(
+                    "CPU {:.0}%   ·   GPU {:.0}%   ·   内存 {:.0}% ({:.1}/{:.0}G)",
+                    snap.cpu_percent.round(),
+                    snap.gpu_percent.round(),
+                    snap.ram_percent.round(),
+                    snap.ram_used_gb,
+                    snap.ram_total_gb.round()
+                );
+                self.draw_direct_text(
+                    dc,
+                    &summary,
+                    &self.fmt_exp_sub,
+                    Rect { x: pill.x + pad_x, y: sum_y, w: inner_w, h: 15.0 },
+                    brush,
+                    text_pri,
+                );
+
+                // Bottom 2 cards: Left per-core LED matrix, Right live CPU+GPU trend chart
+                let gap = 8.0;
+                let half_w = (inner_w - gap) * 0.5;
+                let box_y = pill.y + 54.0;
+                let box_h = 74.0;
+
+                let left_r = Rect { x: pill.x + pad_x, y: box_y, w: half_w, h: box_h };
+                self.draw_sub_card(dc, brush, left_r, is_dark, alpha);
+                self.draw_direct_text(
+                    dc,
+                    "核心负载点阵",
+                    &self.fmt_micro_label,
+                    Rect { x: left_r.x + 6.0, y: left_r.y + 6.0, w: left_r.w - 12.0, h: 11.0 },
+                    brush,
+                    text_sec,
+                );
+                let bars = snap.core_bar_count.clamp(4, CORE_MATRIX_MAX_BARS);
+                let bgap = 3.5;
+                let bw = ((left_r.w - 20.0 - bgap * ((bars - 1) as f32)) / (bars as f32)).clamp(3.0, 7.0);
+                let bh = 42.0;
+                let bx0 = left_r.x + (left_r.w - (bw * bars as f32 + bgap * (bars - 1) as f32)) * 0.5;
+                let btop = left_r.y + 22.0;
+                let bbot = btop + bh;
+                unsafe {
+                    for b in 0..bars {
+                        let bx = bx0 + b as f32 * (bw + bgap);
+                        brush.SetColor(&track_col);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: bx, top: btop, right: bx + bw, bottom: bbot },
+                                radiusX: bw * 0.5,
+                                radiusY: bw * 0.5,
+                            },
+                            brush,
+                        );
+                        let load = snap.core_loads[b].clamp(0.0, 1.0);
+                        let lh = (bh * load).max(bw);
+                        brush.SetColor(&cpu_accent_color(load * 100.0, is_dark, alpha));
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: bx, top: (bbot - lh).max(btop), right: bx + bw, bottom: bbot },
+                                radiusX: bw * 0.5,
+                                radiusY: bw * 0.5,
+                            },
+                            brush,
+                        );
+                    }
+                }
+
+                let right_r = Rect { x: left_r.x + half_w + gap, y: box_y, w: half_w, h: box_h };
+                self.draw_sub_card(dc, brush, right_r, is_dark, alpha);
+                self.draw_direct_text(
+                    dc,
+                    "CPU / GPU 实时曲线",
+                    &self.fmt_micro_label,
+                    Rect { x: right_r.x + 6.0, y: right_r.y + 6.0, w: right_r.w - 12.0, h: 11.0 },
+                    brush,
+                    text_sec,
+                );
+                let gr = Rect { x: right_r.x + 10.0, y: right_r.y + 22.0, w: right_r.w - 20.0, h: 42.0 };
+                self.draw_sparkline(dc, brush, gr, &snap.gpu_history, snap.cpu_history_len, gpu_col);
+                self.draw_sparkline(dc, brush, gr, &snap.cpu_history, snap.cpu_history_len, cpu_col);
+            }
+            ResourceExpandedStyle::MetricBars => {
+                let rows = [
+                    ("CPU 处理器", format!("{:.0}%", snap.cpu_percent.round()), snap.cpu_percent / 100.0, cpu_col),
+                    ("GPU 显卡", format!("{:.0}%", snap.gpu_percent.round()), snap.gpu_percent / 100.0, gpu_col),
+                    (
+                        "RAM 内存",
+                        if snap.ram_total_gb > 0.1 {
+                            format!("{:.0}% ({:.1}/{:.0} GB)", snap.ram_percent.round(), snap.ram_used_gb, snap.ram_total_gb.round())
+                        } else {
+                            format!("{:.0}%", snap.ram_percent.round())
+                        },
+                        snap.ram_percent / 100.0,
+                        ram_col,
+                    ),
+                ];
+                let row_h = 28.0;
+                for (i, (lbl, val, frac, col)) in rows.iter().enumerate() {
+                    let ry = pill.y + 38.0 + i as f32 * (row_h + 4.0);
+                    self.draw_direct_text(
+                        dc,
+                        lbl,
+                        &self.fmt_exp_sub,
+                        Rect { x: pill.x + pad_x, y: ry, w: 96.0, h: 14.0 },
+                        brush,
+                        text_pri,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        val,
+                        &self.fmt_dual_trail,
+                        Rect { x: pill.x + pad_x + 96.0, y: ry, w: inner_w - 96.0, h: 14.0 },
+                        brush,
+                        text_sec,
+                    );
+                    let bar_y = ry + 18.0;
+                    let bar_h = 5.5;
+                    unsafe {
+                        brush.SetColor(&track_col);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: pill.x + pad_x,
+                                    top: bar_y,
+                                    right: pill.x + pad_x + inner_w,
+                                    bottom: bar_y + bar_h,
+                                },
+                                radiusX: bar_h * 0.5,
+                                radiusY: bar_h * 0.5,
+                            },
+                            brush,
+                        );
+                        let fw = (inner_w * frac.clamp(0.0, 1.0)).max(bar_h);
+                        brush.SetColor(col);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: pill.x + pad_x,
+                                    top: bar_y,
+                                    right: pill.x + pad_x + fw.min(inner_w),
+                                    bottom: bar_y + bar_h,
+                                },
+                                radiusX: bar_h * 0.5,
+                                radiusY: bar_h * 0.5,
+                            },
+                            brush,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_network(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        snap: &WidgetSnapshot,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let text_pri = primary_text_color(is_dark, alpha);
+        let text_sec = secondary_text_color(is_dark, alpha);
+        let track_col = track_bg_color(is_dark, alpha);
+        let dl_col = if is_dark {
+            rgba(0.13, 0.83, 0.93, 0.96 * alpha)
+        } else {
+            rgba(0.03, 0.57, 0.70, 0.96 * alpha)
+        };
+        let ul_col = if is_dark {
+            rgba(0.20, 0.83, 0.60, 0.96 * alpha)
+        } else {
+            rgba(0.02, 0.59, 0.41, 0.96 * alpha)
+        };
+        let pad_x = 15.0;
+        let inner_w = (pill.w - pad_x * 2.0).max(120.0);
+
+        let dl_s = format!("{}/s", format_speed_compact(snap.rx_bps));
+        let ul_s = format!("{}/s", format_speed_compact(snap.tx_bps));
+        let tot_dl = format_bytes_total(snap.session_rx_bytes);
+        let tot_ul = format_bytes_total(snap.session_tx_bytes);
+        let peak_dl = format!("{}/s", format_speed_compact(snap.peak_rx_bps));
+        let peak_ul = format!("{}/s", format_speed_compact(snap.peak_tx_bps));
+
+        // Header
+        let hdr_sub = format!("{} · {} 活跃接口", snap.net_link_label, snap.net_active_ifaces);
+        self.draw_direct_text(
+            dc,
+            "网络监控",
+            &self.fmt_exp_title,
+            Rect { x: pill.x + pad_x, y: pill.y + 11.0, w: 68.0, h: 18.0 },
+            brush,
+            text_pri,
+        );
+        self.draw_direct_text(
+            dc,
+            &hdr_sub,
+            &self.fmt_exp_sub,
+            Rect { x: pill.x + pad_x + 62.0, y: pill.y + 12.0, w: (inner_w - 94.0).max(40.0), h: 16.0 },
+            brush,
+            text_sec,
+        );
+
+        match cfg.network_expanded_style {
+            NetworkExpandedStyle::LiveGraph => {
+                // Top live download / upload readouts
+                let top_line = format!("↓ {}      ↑ {}", dl_s, ul_s);
+                self.draw_direct_text(
+                    dc,
+                    &top_line,
+                    &self.fmt_exp_title,
+                    Rect { x: pill.x + pad_x, y: pill.y + 33.0, w: inner_w, h: 18.0 },
+                    brush,
+                    text_pri,
+                );
+                // Middle dual-color waveform card
+                let graph_card = Rect { x: pill.x + pad_x, y: pill.y + 55.0, w: inner_w, h: 50.0 };
+                self.draw_sub_card(dc, brush, graph_card, is_dark, alpha);
+                let gr = Rect {
+                    x: graph_card.x + 8.0,
+                    y: graph_card.y + 7.0,
+                    w: graph_card.w - 16.0,
+                    h: graph_card.h - 14.0,
+                };
+                self.draw_sparkline(dc, brush, gr, &snap.tx_history, snap.net_history_len, ul_col);
+                self.draw_sparkline(dc, brush, gr, &snap.rx_history, snap.net_history_len, dl_col);
+
+                // Bottom session totals & peak
+                let bot = format!("累计 ↓ {} · ↑ {}   峰值 ↓ {}", tot_dl, tot_ul, peak_dl);
+                self.draw_direct_text(
+                    dc,
+                    &bot,
+                    &self.fmt_exp_sub,
+                    Rect { x: pill.x + pad_x, y: pill.y + 112.0, w: inner_w, h: 16.0 },
+                    brush,
+                    text_sec,
+                );
+            }
+            NetworkExpandedStyle::DualCards => {
+                let gap = 8.0;
+                let cw = (inner_w - gap) * 0.5;
+                let cy = pill.y + 36.0;
+                let ch = 92.0;
+                let cols = [
+                    ("实时下载", dl_s, format!("峰值 {}", peak_dl), format!("累计 {}", tot_dl), dl_col),
+                    ("实时上传", ul_s, format!("峰值 {}", peak_ul), format!("累计 {}", tot_ul), ul_col),
+                ];
+                for (i, (title, rate, pk, tot, col)) in cols.iter().enumerate() {
+                    let cr = Rect { x: pill.x + pad_x + i as f32 * (cw + gap), y: cy, w: cw, h: ch };
+                    self.draw_sub_card(dc, brush, cr, is_dark, alpha);
+                    self.draw_direct_text(
+                        dc,
+                        title,
+                        &self.fmt_micro_label,
+                        Rect { x: cr.x + 8.0, y: cr.y + 9.0, w: cr.w - 16.0, h: 12.0 },
+                        brush,
+                        *col,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        rate,
+                        &self.fmt_exp_center,
+                        Rect { x: cr.x + 6.0, y: cr.y + 26.0, w: cr.w - 12.0, h: 22.0 },
+                        brush,
+                        text_pri,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        pk,
+                        &self.fmt_micro_label,
+                        Rect { x: cr.x + 6.0, y: cr.y + 54.0, w: cr.w - 12.0, h: 13.0 },
+                        brush,
+                        text_sec,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        tot,
+                        &self.fmt_micro_label,
+                        Rect { x: cr.x + 6.0, y: cr.y + 70.0, w: cr.w - 12.0, h: 13.0 },
+                        brush,
+                        text_sec,
+                    );
+                }
+            }
+            NetworkExpandedStyle::CompactStats => {
+                let bars = [
+                    ("下行速率", &dl_s, speed_log_norm(snap.rx_bps), dl_col),
+                    ("上行速率", &ul_s, speed_log_norm(snap.tx_bps), ul_col),
+                ];
+                for (i, (lbl, val, norm, col)) in bars.iter().enumerate() {
+                    let ry = pill.y + 36.0 + i as f32 * 26.0;
+                    self.draw_direct_text(
+                        dc,
+                        lbl,
+                        &self.fmt_exp_sub,
+                        Rect { x: pill.x + pad_x, y: ry, w: 66.0, h: 14.0 },
+                        brush,
+                        *col,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        val,
+                        &self.fmt_dual_trail,
+                        Rect { x: pill.x + pad_x + 66.0, y: ry, w: inner_w - 66.0, h: 14.0 },
+                        brush,
+                        text_pri,
+                    );
+                    let by = ry + 16.0;
+                    unsafe {
+                        brush.SetColor(&track_col);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: pill.x + pad_x, top: by, right: pill.x + pad_x + inner_w, bottom: by + 4.5 },
+                                radiusX: 2.25,
+                                radiusY: 2.25,
+                            },
+                            brush,
+                        );
+                        let fw = (inner_w * norm.clamp(0.0, 1.0)).max(if *norm > 0.01 { 4.5 } else { 0.0 });
+                        if fw > 0.0 {
+                            brush.SetColor(col);
+                            dc.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F { left: pill.x + pad_x, top: by, right: pill.x + pad_x + fw.min(inner_w), bottom: by + 4.5 },
+                                    radiusX: 2.25,
+                                    radiusY: 2.25,
+                                },
+                                brush,
+                            );
+                        }
+                    }
+                }
+                let gap = 7.0;
+                let tw = (inner_w - gap * 2.0) / 3.0;
+                let ty = pill.y + 92.0;
+                let tiles = [("会话下载", tot_dl), ("会话上传", tot_ul), ("峰值下载", peak_dl)];
+                for (i, (lbl, val)) in tiles.iter().enumerate() {
+                    let tr = Rect { x: pill.x + pad_x + i as f32 * (tw + gap), y: ty, w: tw, h: 36.0 };
+                    self.draw_sub_card(dc, brush, tr, is_dark, alpha);
+                    self.draw_direct_text(
+                        dc,
+                        lbl,
+                        &self.fmt_micro_label,
+                        Rect { x: tr.x + 3.0, y: tr.y + 4.0, w: tr.w - 6.0, h: 11.0 },
+                        brush,
+                        text_sec,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        val,
+                        &self.fmt_exp_center,
+                        Rect { x: tr.x + 3.0, y: tr.y + 16.0, w: tr.w - 6.0, h: 16.0 },
+                        brush,
+                        text_pri,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_sub_card(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        rect: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect.d2d(),
+            radiusX: 10.0,
+            radiusY: 10.0,
+        };
+        let fill = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.055 * alpha)
+        } else {
+            rgba(0.08, 0.09, 0.12, 0.045 * alpha)
+        };
+        let border = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.085 * alpha)
+        } else {
+            rgba(0.08, 0.09, 0.12, 0.085 * alpha)
+        };
+        unsafe {
+            brush.SetColor(&fill);
+            dc.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&border);
+            dc.DrawRoundedRectangle(&rr, brush, 0.85, None);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_ring(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        stroke_w: f32,
+        frac: f32,
+        track_col: D2D1_COLOR_F,
+        accent_col: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            brush.SetColor(&track_col);
+            dc.DrawEllipse(
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r },
+                brush,
+                stroke_w,
+                None,
+            );
+            let clamped = frac.clamp(0.0, 1.0);
+            if clamped <= 0.005 {
+                return;
+            }
+            if clamped >= 0.995 {
+                brush.SetColor(&accent_col);
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r },
+                    brush,
+                    stroke_w,
+                    None,
+                );
+                return;
+            }
+            let Some(factory) = &self.d2d_factory else { return };
+            if let Some(geo) = build_arc_geometry(factory, r, clamped) {
+                let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
+                dc.GetTransform(&mut prev);
+                let tr = windows::Foundation::Numerics::Matrix3x2 {
+                    M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: cx, M32: cy,
+                };
+                dc.SetTransform(&(tr * prev));
+                brush.SetColor(&accent_col);
+                dc.DrawGeometry(&geo, brush, stroke_w, self.round_stroke.as_ref());
+                dc.SetTransform(&prev);
+            }
+        }
+    }
+
+    fn draw_sparkline(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        rect: Rect,
+        values: &[f32; CPU_PULSE_POINTS],
+        len: usize,
+        color: D2D1_COLOR_F,
+    ) {
+        let len = len.min(CPU_PULSE_POINTS);
+        let stroke = self.round_stroke.as_ref();
+        let bot = rect.y + rect.h;
+        unsafe {
+            brush.SetColor(&color);
+            if len >= 2 {
+                let step = rect.w / ((CPU_PULSE_POINTS - 1) as f32);
+                let start_idx = CPU_PULSE_POINTS - len;
+                let mut prev = D2D_POINT_2F {
+                    x: rect.x + start_idx as f32 * step,
+                    y: bot - values[0].clamp(0.0, 1.0) * rect.h,
+                };
+                for k in 1..len {
+                    let pt = D2D_POINT_2F {
+                        x: rect.x + (start_idx + k) as f32 * step,
+                        y: bot - values[k].clamp(0.0, 1.0) * rect.h,
+                    };
+                    dc.DrawLine(prev, pt, brush, 1.6, stroke);
+                    prev = pt;
+                }
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE { point: prev, radiusX: 2.2, radiusY: 2.2 },
+                    brush,
+                );
+            } else {
+                let y = bot - 1.5;
+                dc.DrawLine(
+                    D2D_POINT_2F { x: rect.x, y },
+                    D2D_POINT_2F { x: rect.x + rect.w, y },
+                    brush,
+                    1.2,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn draw_direct_text(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: Rect,
+        brush: &ID2D1SolidColorBrush,
+        color: D2D1_COLOR_F,
+    ) {
+        let wide = HSTRING::from(text);
+        unsafe {
+            brush.SetColor(&color);
+            windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawText(
+                dc,
+                wide.as_wide(),
+                fmt,
+                &rect.d2d(),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
     }
 
@@ -2618,6 +4014,14 @@ fn primary_text_color(is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
+fn secondary_text_color(is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
+    if is_dark {
+        rgba(0.84, 0.87, 0.93, 0.68 * alpha)
+    } else {
+        rgba(0.16, 0.18, 0.22, 0.66 * alpha)
+    }
+}
+
 fn track_bg_color(is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
     if is_dark {
         rgba(1.0, 1.0, 1.0, 0.17 * alpha)
@@ -2762,5 +4166,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compute_widget_hit_rects_produces_disjoint_zones_for_active_widgets() {
+        let mut cfg = AppConfig::default();
+        let w = WeatherData::default();
+        cfg.set_widget_enabled(WidgetKind::Resource, true);
+        cfg.set_widget_enabled(WidgetKind::Network, true);
+        cfg.set_widget_enabled(WidgetKind::Weather, true);
+
+        let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
+        let (frame, _) = anim.update(&cfg, &w, false, false, 0.016, false);
+        let pill = Rect { x: 100.0, y: 10.0, w: 420.0, h: 28.0 };
+        let hits = compute_widget_hit_rects(frame, pill, false);
+
+        // All 3 active widgets must have non-empty hit rects inside pill bounds
+        for (_, r) in hits {
+            assert!(r.w > 20.0);
+            assert_eq!(r.y, pill.y);
+            assert_eq!(r.h, pill.h);
+            assert!(r.x >= pill.x);
+            assert!(r.x + r.w <= pill.x + pill.w + 1.0);
+        }
+        // Adjacent widgets must not overlap
+        let r0 = hits[0].1;
+        let r1 = hits[1].1;
+        let r2 = hits[2].1;
+        assert!(r0.x + r0.w <= r1.x + 0.1);
+        assert!(r1.x + r1.w <= r2.x + 0.1);
+    }
+
+    #[test]
+    fn formats_cumulative_bytes_and_expanded_style_defaults_round_trip() {
+        assert_eq!(format_bytes_total(512), "512 B");
+        assert_eq!(format_bytes_total(12 * 1024), "12.0 KB");
+        assert_eq!(format_bytes_total(15 * 1024 * 1024), "15.0 MB");
+        assert_eq!(format_bytes_total(2_500_000_000), "2.33 GB");
+
+        let mut cfg = AppConfig::default();
+        cfg.resource_expanded_style = ResourceExpandedStyle::CoreWave;
+        cfg.network_expanded_style = NetworkExpandedStyle::DualCards;
+        cfg.weather_expanded_style = crate::weather::WeatherExpandedStyle::Hourly;
+        let json = serde_json::to_string(&cfg).expect("serialize config");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(parsed.resource_expanded_style, ResourceExpandedStyle::CoreWave);
+        assert_eq!(parsed.network_expanded_style, NetworkExpandedStyle::DualCards);
+        assert_eq!(
+            parsed.weather_expanded_style,
+            crate::weather::WeatherExpandedStyle::Hourly
+        );
     }
 }

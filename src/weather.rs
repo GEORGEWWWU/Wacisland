@@ -129,6 +129,36 @@ pub struct WeatherCityCandidate {
     pub location_id: String,
 }
 
+/// Expanded-card layout styles for Weather on the Dynamic Island.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WeatherExpandedStyle {
+    /// ColorOS / iOS inspired atmospheric card: big temp + live weather VFX + 3 frosted stat pills.
+    Atmosphere,
+    /// iOS hourly forecast card (falls back cleanly to real detail metrics when provider omits hourly).
+    Hourly,
+    /// High-density 2x2 meteorological dashboard.
+    Detailed,
+}
+
+impl WeatherExpandedStyle {
+    pub const ALL: [Self; 3] = [Self::Atmosphere, Self::Hourly, Self::Detailed];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Atmosphere => "全景氛围卡（默认）",
+            Self::Hourly => "逐时预报卡",
+            Self::Detailed => "气象仪表盘",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HourlyForecast {
+    pub hour_label: String,
+    pub temp_c: f32,
+    pub icon: WeatherIcon,
+}
+
 #[derive(Debug, Clone)]
 pub struct WeatherData {
     pub valid: bool,
@@ -139,6 +169,12 @@ pub struct WeatherData {
     pub feels_like_c: f32,
     pub humidity: u8,
     pub wind_kmh: f32,
+    pub wind_dir: String,
+    pub temp_max_c: Option<f32>,
+    pub temp_min_c: Option<f32>,
+    pub pressure_hpa: Option<f32>,
+    pub visibility_km: Option<f32>,
+    pub hourly: Vec<HourlyForecast>,
     pub status_note: String,
     pub needs_key: bool,
 }
@@ -154,6 +190,12 @@ impl Default for WeatherData {
             feels_like_c: 0.0,
             humidity: 0,
             wind_kmh: 0.0,
+            wind_dir: String::new(),
+            temp_max_c: None,
+            temp_min_c: None,
+            pressure_hpa: None,
+            visibility_km: None,
+            hourly: Vec::new(),
             status_note: "等待获取天气…".to_string(),
             needs_key: false,
         }
@@ -897,7 +939,7 @@ fn fetch_open_meteo(
     deadline: Instant,
 ) -> Result<WeatherData, String> {
     let path = format!(
-        "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&timezone=auto",
+        "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure&hourly=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&forecast_days=2&timezone=auto",
         lat, lon
     );
     let headers = format!("User-Agent: {USER_AGENT}\r\nAccept: application/json\r\n");
@@ -928,15 +970,84 @@ fn fetch_open_meteo(
         .get("wind_speed_10m")
         .and_then(Value::as_f64)
         .unwrap_or(0.0) as f32;
+    let wind_dir = cur
+        .get("wind_direction_10m")
+        .and_then(Value::as_f64)
+        .map(|deg| degrees_to_wind_dir_zh(deg as f32).to_string())
+        .unwrap_or_default();
+    let pressure_hpa = cur
+        .get("surface_pressure")
+        .and_then(Value::as_f64)
+        .map(|p| p as f32);
     let code = cur.get("weather_code").and_then(Value::as_u64).unwrap_or(0) as u32;
     let is_day = cur.get("is_day").and_then(Value::as_u64).unwrap_or(1) != 0;
     let (cond, icon) = wmo_code_to_zh_and_icon(code, is_day);
 
+    let temp_max_c = v
+        .get("daily")
+        .and_then(|d| d.get("temperature_2m_max"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_f64)
+        .map(|x| x as f32);
+    let temp_min_c = v
+        .get("daily")
+        .and_then(|d| d.get("temperature_2m_min"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_f64)
+        .map(|x| x as f32);
+
+    // Extract next 4 real hourly forecasts strictly after current time
+    let cur_time = cur.get("time").and_then(Value::as_str).unwrap_or("");
+    let mut hourly = Vec::with_capacity(4);
+    if let Some(h_obj) = v.get("hourly") {
+        if let (Some(times), Some(temps), Some(codes)) = (
+            h_obj.get("time").and_then(Value::as_array),
+            h_obj.get("temperature_2m").and_then(Value::as_array),
+            h_obj.get("weather_code").and_then(Value::as_array),
+        ) {
+            let days = h_obj.get("is_day").and_then(Value::as_array);
+            for i in 0..times.len().min(temps.len()).min(codes.len()) {
+                let Some(ts) = times[i].as_str() else { continue };
+                if !cur_time.is_empty() && ts <= cur_time {
+                    continue;
+                }
+                let Some(ht) = temps[i].as_f64() else { continue };
+                let hc = codes[i].as_u64().unwrap_or(0) as u32;
+                let hd = days
+                    .and_then(|a| a.get(i))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    != 0;
+                let (_, h_icon) = wmo_code_to_zh_and_icon(hc, hd);
+                let hour_label = ts
+                    .split('T')
+                    .nth(1)
+                    .and_then(|t| t.split(':').next())
+                    .map(|hh| format!("{}时", hh))
+                    .unwrap_or_else(|| ts.to_string());
+                hourly.push(HourlyForecast {
+                    hour_label,
+                    temp_c: ht as f32,
+                    icon: h_icon,
+                });
+                if hourly.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+
     logger::info(
         "WEATHER",
         &format!(
-            "Open-Meteo updated: {} {} {:.0}°C (hum={}%)",
-            city, cond, temp, humidity
+            "Open-Meteo updated: {} {} {:.0}°C (hum={}%, hourly={})",
+            city,
+            cond,
+            temp,
+            humidity,
+            hourly.len()
         ),
     );
     Ok(WeatherData {
@@ -948,6 +1059,12 @@ fn fetch_open_meteo(
         feels_like_c: feels,
         humidity,
         wind_kmh: wind,
+        wind_dir,
+        temp_max_c,
+        temp_min_c,
+        pressure_hpa,
+        visibility_km: None,
+        hourly,
         status_note: format!("已更新 · {} {} {:.0}°C", city, cond, temp.round()),
         needs_key: false,
     })
@@ -1008,6 +1125,19 @@ fn fetch_qweather(
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(0.0);
     let text = now.get("text").and_then(Value::as_str).unwrap_or("晴");
+    let wind_dir = now
+        .get("windDir")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let pressure_hpa = now
+        .get("pressure")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<f32>().ok());
+    let visibility_km = now
+        .get("vis")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<f32>().ok());
     let icon = zh_condition_to_icon(text);
 
     Ok(WeatherData {
@@ -1019,6 +1149,12 @@ fn fetch_qweather(
         feels_like_c: feels,
         humidity,
         wind_kmh: wind,
+        wind_dir,
+        temp_max_c: None,
+        temp_min_c: None,
+        pressure_hpa,
+        visibility_km,
+        hourly: Vec::new(),
         status_note: format!("已更新 · {} {} {:.0}°C", city, text, temp.round()),
         needs_key: false,
     })
@@ -1065,6 +1201,19 @@ fn fetch_openweathermap(
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         * 3.6) as f32;
+    let wind_dir = v
+        .get("wind")
+        .and_then(|w| w.get("deg"))
+        .and_then(Value::as_f64)
+        .map(|d| degrees_to_wind_dir_zh(d as f32).to_string())
+        .unwrap_or_default();
+    let temp_max_c = main.get("temp_max").and_then(Value::as_f64).map(|x| x as f32);
+    let temp_min_c = main.get("temp_min").and_then(Value::as_f64).map(|x| x as f32);
+    let pressure_hpa = main.get("pressure").and_then(Value::as_f64).map(|x| x as f32);
+    let visibility_km = v
+        .get("visibility")
+        .and_then(Value::as_f64)
+        .map(|m| (m / 1000.0) as f32);
     let cond = v
         .get("weather")
         .and_then(Value::as_array)
@@ -1083,9 +1232,29 @@ fn fetch_openweathermap(
         feels_like_c: feels,
         humidity,
         wind_kmh: wind,
+        wind_dir,
+        temp_max_c,
+        temp_min_c,
+        pressure_hpa,
+        visibility_km,
+        hourly: Vec::new(),
         status_note: format!("已更新 · {} {} {:.0}°C", city, cond, temp.round()),
         needs_key: false,
     })
+}
+
+fn degrees_to_wind_dir_zh(deg: f32) -> &'static str {
+    let d = deg.rem_euclid(360.0);
+    match ((d + 22.5) / 45.0) as u32 % 8 {
+        0 => "北风",
+        1 => "东北风",
+        2 => "东风",
+        3 => "东南风",
+        4 => "南风",
+        5 => "西南风",
+        6 => "西风",
+        _ => "西北风",
+    }
 }
 
 pub fn wmo_code_to_zh_and_icon(code: u32, is_day: bool) -> (&'static str, WeatherIcon) {
@@ -1148,8 +1317,7 @@ mod tests {
             feels_like_c: 25.0,
             humidity: 58,
             wind_kmh: 12.2,
-            status_note: String::new(),
-            needs_key: false,
+            ..Default::default()
         };
         assert_eq!(
             data.format_island_text(WeatherPrimaryLayout::IconTemp, WeatherExtraMetric::None),

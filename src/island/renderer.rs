@@ -490,6 +490,7 @@ pub struct IslandLayout {
     pub btn_page_prev: Rect,
     pub btn_page_next: Rect,
     pub art_hit: Rect,
+    pub widget_hits: [Rect; crate::widgets::WidgetKind::COUNT],
     panel_opacity: f32,
     side_shape: Option<SideShape>,
 }
@@ -555,6 +556,16 @@ impl IslandLayout {
 
     pub(super) fn outline_bounds(&self) -> Rect {
         self.side_shape.map_or(self.pill, SideShape::bounds)
+    }
+
+    pub(super) fn widget_at(&self, x: f32, y: f32) -> Option<crate::widgets::WidgetKind> {
+        for kind in crate::widgets::WidgetKind::ALL {
+            let r = self.widget_hits[kind.index()];
+            if r.w > 1.0 && r.h > 1.0 && r.contains(x, y) {
+                return Some(kind);
+            }
+        }
+        None
     }
 }
 
@@ -2214,6 +2225,8 @@ impl IslandRenderer {
         widget_snapshot: &crate::widgets::WidgetSnapshot,
         widget_anim: crate::widgets::WidgetAnimFrame,
         standalone_widgets: bool,
+        expanded_target: crate::widgets::ExpandedTarget,
+        weather_vfx_time: f32,
         cover_transition: f32,
         track_blur_pulse: f32,
         allow_blur: bool,
@@ -2247,9 +2260,31 @@ impl IslandRenderer {
         self.layout.corner_radius = corner_r;
         self.layout.side_shape = side_shape;
         let side_mode = side_shape.is_some();
+        let expanded_widget = if side_mode {
+            None
+        } else {
+            match expanded_target {
+                crate::widgets::ExpandedTarget::Widget(k) => Some(k),
+                crate::widgets::ExpandedTarget::Base => None,
+            }
+        };
 
         // Compute interactive hit rects for expanded state (iOS compact-proportioned card)
-        if media.has_session {
+        if expanded_widget.is_some() {
+            self.layout.btn_settings = Rect {
+                x: pill.x + pill.w - 36.0,
+                y: pill.y + 12.0,
+                w: 24.0,
+                h: 24.0,
+            };
+            self.layout.btn_play = Rect::default();
+            self.layout.btn_prev = Rect::default();
+            self.layout.btn_next = Rect::default();
+            self.layout.progress_hit = Rect::default();
+            self.layout.progress_bar = Rect::default();
+            self.layout.btn_page_prev = Rect::default();
+            self.layout.btn_page_next = Rect::default();
+        } else if media.has_session {
             self.layout.btn_settings = Rect {
                 x: pill.x + pill.w - 36.0,
                 y: pill.y + 12.0,
@@ -2366,6 +2401,8 @@ impl IslandRenderer {
                     * smoothstep(MINI_MEDIA_H - 12.0, MINI_MEDIA_H - 2.0, pill.h)
             };
             smoothstep(0.46, 0.92, morph_t) * min_width_fade
+        } else if expanded_widget.is_some() {
+            smoothstep(118.0, 140.0, pill.h) * smoothstep(0.50, 0.90, morph_t)
         } else if media.has_session {
             smoothstep(121.0, 141.0, pill.h) * smoothstep(0.54, 0.92, morph_t)
         } else {
@@ -2395,6 +2432,14 @@ impl IslandRenderer {
             && toast.is_none()
             && power_banner.is_none()
             && widget_anim.opacity.iter().any(|&o| o > 0.01);
+        self.layout.widget_hits = [Rect::default(); crate::widgets::WidgetKind::COUNT];
+        if show_widgets && morph_t < 0.25 {
+            for (kind, r) in
+                crate::widgets::compute_widget_hit_rects(widget_anim, pill, standalone_widgets)
+            {
+                self.layout.widget_hits[kind.index()] = r;
+            }
+        }
         let media_pill = if !side_mode && widget_anim.ext_width > 0.1 {
             let cw = (slide_pill.w - widget_anim.ext_width).max(72.0);
             Rect {
@@ -2404,9 +2449,19 @@ impl IslandRenderer {
         } else {
             slide_pill
         };
-        let header = (media.has_session && !side_mode).then(|| {
+        let suppress_base_for_widget = expanded_widget.is_some() && morph_t > 0.24;
+        let header = (media.has_session && !side_mode && !suppress_base_for_widget).then(|| {
+            let header_pill = if expanded_widget.is_some() {
+                Rect {
+                    y: media_pill.y + (media_pill.h - 28.0) * 0.5,
+                    h: 28.0,
+                    ..media_pill
+                }
+            } else {
+                media_pill
+            };
             MediaHeader::new(
-                media_pill,
+                header_pill,
                 compact_width,
                 cfg.expanded_width,
                 cfg.show_visualizer,
@@ -2421,8 +2476,12 @@ impl IslandRenderer {
                 cfg.show_visualizer,
             )
         });
-        // Bind AlbumArt click zone strictly when a media session with AUMID is displayed (never in idle or Toast)
-        self.layout.art_hit = if toast.is_none() && media.has_session && !media.app_id.trim().is_empty() {
+        // Bind AlbumArt click zone strictly when a media session with AUMID is displayed (never in idle, Toast, or widget card)
+        self.layout.art_hit = if toast.is_none()
+            && expanded_widget.is_none()
+            && media.has_session
+            && !media.app_id.trim().is_empty()
+        {
             if side_mode {
                 side_header.as_ref().filter(|_| interactions_ready).map_or(Rect::default(), |h| h.art)
             } else {
@@ -2778,31 +2837,42 @@ impl IslandRenderer {
             } else if let Some(xy) = xiaoyu {
                 // Single continuous Xiaoyu glides & scales seamlessly across compact <-> expanded
                 // inside `paint_content` so Gaussian transition blur wraps it uniformly with zero flash!
-                let is_dark = cfg.is_dark_effective();
-                renderer
-                    .xiaoyu_renderer
-                    .draw(dc, &renderer.solid_brush, xy, is_dark, 1.0);
-                let compact_text_alpha = xiaoyu_compact_text_alpha;
-                if compact_text_alpha > 0.01 {
-                    let xy_pill = if widget_anim.ext_width > 0.1 {
-                        Rect {
-                            w: (pill.w - widget_anim.ext_width).max(60.0),
-                            ..pill
-                        }
-                    } else {
-                        pill
-                    };
-                    renderer.draw_xiaoyu_compact_greeting(
-                        dc,
-                        cfg,
-                        xy_pill,
-                        xy,
-                        compact_text_alpha,
-                        prepared_xiaoyu_blur.as_ref(),
-                    );
+                let xy_alpha = if expanded_widget.is_some() {
+                    1.0 - smoothstep(0.05, 0.30, morph_t)
+                } else {
+                    1.0
+                };
+                if xy_alpha > 0.01 {
+                    let is_dark = cfg.is_dark_effective();
+                    renderer
+                        .xiaoyu_renderer
+                        .draw(dc, &renderer.solid_brush, xy, is_dark, xy_alpha);
+                    let compact_text_alpha = xiaoyu_compact_text_alpha * xy_alpha;
+                    if compact_text_alpha > 0.01 {
+                        let xy_pill = if widget_anim.ext_width > 0.1 {
+                            Rect {
+                                w: (pill.w - widget_anim.ext_width).max(60.0),
+                                ..pill
+                            }
+                        } else {
+                            pill
+                        };
+                        renderer.draw_xiaoyu_compact_greeting(
+                            dc,
+                            cfg,
+                            xy_pill,
+                            xy,
+                            compact_text_alpha,
+                            prepared_xiaoyu_blur.as_ref(),
+                        );
+                    }
                 }
             } else {
-                let compact_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t));
+                let compact_alpha = if expanded_widget.is_some() {
+                    1.0 - smoothstep(0.05, 0.30, morph_t)
+                } else {
+                    (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t))
+                };
                 if !side_mode && compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
                     let clock_pill = if widget_anim.ext_width > 0.1 {
                         Rect {
@@ -2825,27 +2895,48 @@ impl IslandRenderer {
                 );
             }
             if panel_opacity > 0.01 {
-                renderer.draw_expanded_content(
-                    dc,
-                    cfg,
-                    media,
-                    slide_pill,
-                    panel_opacity,
-                    hover_target,
-                    pressed_target,
-                    seek_preview,
-                    xiaoyu,
-                    idle_expanded_width,
-                );
-                if media.has_session {
-                    renderer.draw_session_pager_bars(
+                if let Some(wkind) = expanded_widget {
+                    renderer.widget_renderer.draw_expanded_card(
+                        gpu,
+                        dc,
+                        &renderer.solid_brush,
+                        cfg,
+                        wkind,
+                        widget_snapshot,
+                        pill,
+                        panel_opacity,
+                        weather_vfx_time,
+                    );
+                    renderer.draw_widget_card_settings_btn(
                         dc,
                         cfg,
-                        slide_pill,
                         panel_opacity,
                         hover_target,
                         pressed_target,
                     );
+                } else {
+                    renderer.draw_expanded_content(
+                        dc,
+                        cfg,
+                        media,
+                        slide_pill,
+                        panel_opacity,
+                        hover_target,
+                        pressed_target,
+                        seek_preview,
+                        xiaoyu,
+                        idle_expanded_width,
+                    );
+                    if media.has_session {
+                        renderer.draw_session_pager_bars(
+                            dc,
+                            cfg,
+                            slide_pill,
+                            panel_opacity,
+                            hover_target,
+                            pressed_target,
+                        );
+                    }
                 }
             }
         };
@@ -4359,6 +4450,59 @@ impl IslandRenderer {
         };
         draw_bar(true, self.layout.btn_page_prev, HitTarget::PrevSession);
         draw_bar(false, self.layout.btn_page_next, HitTarget::NextSession);
+    }
+
+    fn draw_widget_card_settings_btn(
+        &mut self,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        alpha: f32,
+        hover: HitTarget,
+        pressed: HitTarget,
+    ) {
+        let is_dark = cfg.is_dark_effective();
+        let sb = self.layout.btn_settings;
+        let bg_a = match (
+            hover == HitTarget::BtnSettings,
+            pressed == HitTarget::BtnSettings,
+        ) {
+            (_, true) => 0.24,
+            (true, false) => 0.15,
+            _ => 0.07,
+        };
+        let btn_bg = if is_dark {
+            rgba(1.0, 1.0, 1.0, bg_a * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, bg_a * alpha)
+        };
+        unsafe {
+            self.solid_brush.SetColor(&btn_bg);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: sb.x + sb.w * 0.5,
+                        y: sb.y + sb.h * 0.5,
+                    },
+                    radiusX: sb.h * 0.5,
+                    radiusY: sb.h * 0.5,
+                },
+                &self.solid_brush,
+            );
+        }
+        let icon_hex = if is_dark { 0xF4F4F5 } else { 0x18181B };
+        self.svg.draw(
+            dc,
+            IconKind::Settings,
+            sb.x + sb.w * 0.5,
+            sb.y + sb.h * 0.5,
+            13.5,
+            icon_hex,
+            if hover == HitTarget::BtnSettings {
+                0.96 * alpha
+            } else {
+                0.70 * alpha
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

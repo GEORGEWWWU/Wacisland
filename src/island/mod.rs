@@ -378,6 +378,8 @@ pub struct IslandWindow {
     xiaoyu: XiaoyuController,
     widget_monitor: crate::widgets::WidgetMonitor,
     widget_anim: crate::widgets::WidgetAnimator,
+    expanded_target: crate::widgets::ExpandedTarget,
+    pending_expand_target: crate::widgets::ExpandedTarget,
 }
 
 impl IslandWindow {
@@ -611,6 +613,8 @@ impl IslandWindow {
                 xiaoyu,
                 widget_monitor: crate::widgets::WidgetMonitor::new(&gpu.dxgi_factory),
                 widget_anim: crate::widgets::WidgetAnimator::new(cfg, k, bounce),
+                expanded_target: crate::widgets::ExpandedTarget::Base,
+                pending_expand_target: crate::widgets::ExpandedTarget::Base,
             })
         }
     }
@@ -672,10 +676,23 @@ impl IslandWindow {
         })
     }
 
+    fn active_expanded_widget(&self) -> Option<crate::widgets::WidgetKind> {
+        if self.expanded {
+            match self.expanded_target {
+                crate::widgets::ExpandedTarget::Widget(k) => Some(k),
+                crate::widgets::ExpandedTarget::Base => None,
+            }
+        } else {
+            None
+        }
+    }
+
     pub fn set_expanded(&mut self, exp: bool) {
         if self.expanded != exp {
             self.expanded = exp;
-            self.xiaoyu.on_expanded_changed(exp);
+            if !exp || self.expanded_target == crate::widgets::ExpandedTarget::Base {
+                self.xiaoyu.on_expanded_changed(exp);
+            }
             self.hover_enter_at = None;
             self.hover_leave_at = None;
             if exp {
@@ -689,7 +706,14 @@ impl IslandWindow {
                 }
             }
             self.dirty = true;
-            logger::info("ISLAND", if exp { "Expanded" } else { "Collapsed" });
+            logger::info(
+                "ISLAND",
+                &format!(
+                    "{} ({:?})",
+                    if exp { "Expanded" } else { "Collapsed" },
+                    self.expanded_target
+                ),
+            );
         }
     }
 
@@ -1204,7 +1228,9 @@ impl IslandWindow {
                 self.dirty = true;
             }
         }
-        if !cfg.island_position.is_side() && self.widget_monitor.poll(cfg) {
+        if !cfg.island_position.is_side()
+            && self.widget_monitor.poll(cfg, self.active_expanded_widget())
+        {
             self.dirty = true;
         }
 
@@ -1279,10 +1305,18 @@ impl IslandWindow {
 
         if inside || self.dragging_seek {
             self.outside_mouse_down = false;
+            let hovered_target = if !self.expanded && !cfg.island_position.is_side() {
+                layout
+                    .widget_at(lx, ly)
+                    .map_or(crate::widgets::ExpandedTarget::Base, crate::widgets::ExpandedTarget::Widget)
+            } else {
+                self.pending_expand_target
+            };
             if !self.pointer_inside_pill {
                 self.pointer_inside_pill = true;
                 self.xiaoyu.notify_user_activity();
                 self.hover_leave_at = None;
+                self.pending_expand_target = hovered_target;
                 if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
                     let pill_growing_into_cursor = (self.width_spring.value
                         < self.width_spring.target - 0.5
@@ -1295,10 +1329,13 @@ impl IslandWindow {
                         self.hover_enter_at = Some(Instant::now());
                     }
                 }
+            } else if !self.expanded {
+                self.pending_expand_target = hovered_target;
             }
             if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
                 if let Some(t0) = self.hover_enter_at {
                     if t0.elapsed().as_millis() >= cfg.expand_delay_ms as u128 {
+                        self.expanded_target = self.pending_expand_target;
                         self.set_expanded(true);
                     }
                 }
@@ -1505,8 +1542,16 @@ impl IslandWindow {
                 IslandEvent::None
             }
             HitTarget::PillBody => {
-                if cfg.expand_trigger == ExpandTrigger::Click || !self.expanded {
-                    self.set_expanded(!self.expanded);
+                if !self.expanded {
+                    self.expanded_target = if cfg.island_position.is_side() {
+                        crate::widgets::ExpandedTarget::Base
+                    } else {
+                        self.renderer.layout.widget_at(lx, ly).map_or(
+                            crate::widgets::ExpandedTarget::Base,
+                            crate::widgets::ExpandedTarget::Widget,
+                        )
+                    };
+                    self.set_expanded(true);
                 } else {
                     self.set_expanded(false);
                 }
@@ -1845,7 +1890,19 @@ impl IslandWindow {
             idle_pill_dimensions(cfg)
         };
         let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
-        if widgets_visible && self.widget_monitor.poll(cfg) {
+        if !self.expanded && self.morph_spring.value <= 0.01 {
+            self.expanded_target = crate::widgets::ExpandedTarget::Base;
+        } else if let crate::widgets::ExpandedTarget::Widget(wk) = self.expanded_target {
+            let enabled = match wk {
+                crate::widgets::WidgetKind::Resource => cfg.resource_widget_enabled,
+                crate::widgets::WidgetKind::Network => cfg.network_widget_enabled,
+                crate::widgets::WidgetKind::Weather => cfg.weather_widget_enabled,
+            };
+            if side_mode || !enabled {
+                self.expanded_target = crate::widgets::ExpandedTarget::Base;
+            }
+        }
+        if widgets_visible && self.widget_monitor.poll(cfg, self.active_expanded_widget()) {
             self.dirty = true;
         }
         let standalone_widgets = widgets_visible
@@ -1907,6 +1964,8 @@ impl IslandWindow {
                 MINI_SIZE
             };
             (width, height, MINI_SIZE * 0.5)
+        } else if matches!(self.expanded_target, crate::widgets::ExpandedTarget::Widget(_)) {
+            (cfg.expanded_width, 142.0, 28.0)
         } else if media.has_session {
             (cfg.expanded_width, 142.0, 28.0)
         } else if self.xiaoyu.is_visible() {
@@ -1992,13 +2051,19 @@ impl IslandWindow {
             || self.lyric_countdown_visible()
             || self.xiaoyu.wants_high_refresh(!side_mode)
             || self.dragging_seek;
+        let weather_vfx_active = !side_mode
+            && self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
+            && self.motion_enabled;
         let ambient_playing = (media.has_session
             && media.is_playing
             && (cfg.show_visualizer
                 || (lyric_lane_visible && self.lyric_karaoke_scan.is_some())
                 || (self.expanded && media.has_timeline())))
             || self.xiaoyu.is_visible()
-            || side_scroll_active;
+            || side_scroll_active
+            || weather_vfx_active;
 
         let canvas_shrink_due = self
             .canvas_shrink_eligible_at
@@ -2192,9 +2257,14 @@ impl IslandWindow {
             } else {
                 pill.w
             };
+            let xy_morph = if matches!(self.expanded_target, crate::widgets::ExpandedTarget::Widget(_)) {
+                0.0
+            } else {
+                morph_t
+            };
             Some(
                 self.xiaoyu
-                    .frame_for_unified_morph(pill.x, pill.y, xy_pill_w, pill.h, morph_t, side.map(|s| (MINI_SIZE, s == Side::Right))),
+                    .frame_for_unified_morph(pill.x, pill.y, xy_pill_w, pill.h, xy_morph, side.map(|s| (MINI_SIZE, s == Side::Right))),
             )
         } else {
             None
@@ -2220,6 +2290,8 @@ impl IslandWindow {
             self.widget_monitor.snapshot(),
             widget_anim_frame,
             standalone_widgets,
+            self.expanded_target,
+            self.created_at.elapsed().as_secs_f32(),
             self.cover_transition,
             self.track_blur_pulse,
             allow_blur,

@@ -5,8 +5,13 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::logger;
-use crate::weather::{WeatherExtraMetric, WeatherPrimaryLayout, WeatherProvider};
-use crate::widgets::{NetworkWidgetStyle, ResourceWidgetStyle, WidgetKind};
+use crate::weather::{
+    WeatherExpandedStyle, WeatherExtraMetric, WeatherPrimaryLayout, WeatherProvider,
+};
+use crate::widgets::{
+    NetworkExpandedStyle, NetworkWidgetStyle, ResourceExpandedStyle, ResourceWidgetStyle,
+    WidgetKind,
+};
 
 pub const MAX_SPRING_BOUNCE: u32 = 40;
 pub const ACRYLIC_BLUR_MIN: f32 = 4.0;
@@ -227,10 +232,12 @@ pub struct AppConfig {
     pub resource_show_gpu: bool,
     pub resource_show_ram: bool,
     pub resource_style: ResourceWidgetStyle,
+    pub resource_expanded_style: ResourceExpandedStyle,
     pub network_widget_enabled: bool,
     pub network_show_download: bool,
     pub network_show_upload: bool,
     pub network_style: NetworkWidgetStyle,
+    pub network_expanded_style: NetworkExpandedStyle,
     pub weather_widget_enabled: bool,
     pub weather_provider: WeatherProvider,
     pub weather_auto_location: bool,
@@ -243,6 +250,7 @@ pub struct AppConfig {
     pub weather_owm_key: String,
     pub weather_primary_layout: WeatherPrimaryLayout,
     pub weather_extra_metric: WeatherExtraMetric,
+    pub weather_expanded_style: WeatherExpandedStyle,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -311,10 +319,12 @@ impl Default for AppConfig {
             resource_show_gpu: true,
             resource_show_ram: true,
             resource_style: ResourceWidgetStyle::Rings,
+            resource_expanded_style: ResourceExpandedStyle::TriRings,
             network_widget_enabled: false,
             network_show_download: true,
             network_show_upload: true,
             network_style: NetworkWidgetStyle::Stacked,
+            network_expanded_style: NetworkExpandedStyle::LiveGraph,
             weather_widget_enabled: false,
             weather_provider: WeatherProvider::OpenMeteo,
             weather_auto_location: true,
@@ -327,6 +337,7 @@ impl Default for AppConfig {
             weather_owm_key: String::new(),
             weather_primary_layout: WeatherPrimaryLayout::IconTemp,
             weather_extra_metric: WeatherExtraMetric::None,
+            weather_expanded_style: WeatherExpandedStyle::Atmosphere,
             extra: BTreeMap::new(),
         }
     }

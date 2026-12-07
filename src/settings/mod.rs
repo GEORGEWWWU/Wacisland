@@ -59,10 +59,13 @@ use crate::settings::components::{
 };
 use crate::smtc::MediaSnapshot;
 use crate::weather::{
-    CitySearchResult, WeatherCityCandidate, WeatherExtraMetric, WeatherPrimaryLayout,
-    WeatherProvider,
+    CitySearchResult, WeatherCityCandidate, WeatherExpandedStyle, WeatherExtraMetric,
+    WeatherPrimaryLayout, WeatherProvider,
 };
-use crate::widgets::{NetworkWidgetStyle, ResourceWidgetStyle, WidgetKind};
+use crate::widgets::{
+    NetworkExpandedStyle, NetworkWidgetStyle, ResourceExpandedStyle, ResourceWidgetStyle,
+    WidgetKind,
+};
 
 pub const SETTINGS_W_DIP: f32 = 760.0;
 pub const SETTINGS_H_DIP: f32 = 564.0;
@@ -103,6 +106,9 @@ pub enum DropdownKind {
     WeatherLocationMode,
     WeatherPrimaryLayout,
     WeatherExtraMetric,
+    ResourceExpandedStyle,
+    NetworkExpandedStyle,
+    WeatherExpandedStyle,
 }
 
 impl DropdownKind {
@@ -163,6 +169,21 @@ impl DropdownKind {
                 "附加风速（km/h）",
                 "附加体感温度",
                 "湿度 + 风速",
+            ],
+            Self::ResourceExpandedStyle => &[
+                "三环仪表盘（默认）",
+                "核心点阵 + 负载波形",
+                "宽幅进度条 + 硬件详情",
+            ],
+            Self::NetworkExpandedStyle => &[
+                "实时波形曲线（默认）",
+                "上下行双卡 + 峰值统计",
+                "极简全览仪表",
+            ],
+            Self::WeatherExpandedStyle => &[
+                "沉浸气象卡（默认）",
+                "逐小时预报条",
+                "详细气象宫格",
             ],
         }
     }
@@ -259,6 +280,18 @@ impl DropdownKind {
             Self::WeatherExtraMetric => WeatherExtraMetric::ALL
                 .iter()
                 .position(|&m| m == cfg.weather_extra_metric)
+                .unwrap_or(0),
+            Self::ResourceExpandedStyle => ResourceExpandedStyle::ALL
+                .iter()
+                .position(|&s| s == cfg.resource_expanded_style)
+                .unwrap_or(0),
+            Self::NetworkExpandedStyle => NetworkExpandedStyle::ALL
+                .iter()
+                .position(|&s| s == cfg.network_expanded_style)
+                .unwrap_or(0),
+            Self::WeatherExpandedStyle => WeatherExpandedStyle::ALL
+                .iter()
+                .position(|&s| s == cfg.weather_expanded_style)
                 .unwrap_or(0),
         }
     }
@@ -457,6 +490,30 @@ impl DropdownKind {
                     }
                 }
             }
+            Self::ResourceExpandedStyle => {
+                if let Some(&v) = ResourceExpandedStyle::ALL.get(idx) {
+                    if cfg.resource_expanded_style != v {
+                        cfg.resource_expanded_style = v;
+                        return true;
+                    }
+                }
+            }
+            Self::NetworkExpandedStyle => {
+                if let Some(&v) = NetworkExpandedStyle::ALL.get(idx) {
+                    if cfg.network_expanded_style != v {
+                        cfg.network_expanded_style = v;
+                        return true;
+                    }
+                }
+            }
+            Self::WeatherExpandedStyle => {
+                if let Some(&v) = WeatherExpandedStyle::ALL.get(idx) {
+                    if cfg.weather_expanded_style != v {
+                        cfg.weather_expanded_style = v;
+                        return true;
+                    }
+                }
+            }
         }
         false
     }
@@ -515,15 +572,18 @@ pub enum ResetField {
     ResourceShowGpu,
     ResourceShowRam,
     ResourceStyle,
+    ResourceExpandedStyle,
     NetworkWidgetEnabled,
     NetworkShowDownload,
     NetworkShowUpload,
     NetworkStyle,
+    NetworkExpandedStyle,
     WeatherWidgetEnabled,
     WeatherProvider,
     WeatherLocation,
     WeatherPrimaryLayout,
     WeatherExtraMetric,
+    WeatherExpandedStyle,
 }
 
 impl ResetField {
@@ -615,10 +675,14 @@ impl ResetField {
             Self::ResourceShowGpu => cfg.resource_show_gpu != def.resource_show_gpu,
             Self::ResourceShowRam => cfg.resource_show_ram != def.resource_show_ram,
             Self::ResourceStyle => cfg.resource_style != def.resource_style,
+            Self::ResourceExpandedStyle => {
+                cfg.resource_expanded_style != def.resource_expanded_style
+            }
             Self::NetworkWidgetEnabled => cfg.network_widget_enabled != def.network_widget_enabled,
             Self::NetworkShowDownload => cfg.network_show_download != def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload != def.network_show_upload,
             Self::NetworkStyle => cfg.network_style != def.network_style,
+            Self::NetworkExpandedStyle => cfg.network_expanded_style != def.network_expanded_style,
             Self::WeatherWidgetEnabled => cfg.weather_widget_enabled != def.weather_widget_enabled,
             Self::WeatherProvider => cfg.weather_provider != def.weather_provider,
             Self::WeatherLocation => {
@@ -629,6 +693,7 @@ impl ResetField {
                 cfg.weather_primary_layout != def.weather_primary_layout
             }
             Self::WeatherExtraMetric => cfg.weather_extra_metric != def.weather_extra_metric,
+            Self::WeatherExpandedStyle => cfg.weather_expanded_style != def.weather_expanded_style,
         }
     }
 
@@ -719,12 +784,16 @@ impl ResetField {
             Self::ResourceShowGpu => cfg.resource_show_gpu = def.resource_show_gpu,
             Self::ResourceShowRam => cfg.resource_show_ram = def.resource_show_ram,
             Self::ResourceStyle => cfg.resource_style = def.resource_style,
+            Self::ResourceExpandedStyle => {
+                cfg.resource_expanded_style = def.resource_expanded_style
+            }
             Self::NetworkWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Network, def.network_widget_enabled);
             }
             Self::NetworkShowDownload => cfg.network_show_download = def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload = def.network_show_upload,
             Self::NetworkStyle => cfg.network_style = def.network_style,
+            Self::NetworkExpandedStyle => cfg.network_expanded_style = def.network_expanded_style,
             Self::WeatherWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Weather, def.weather_widget_enabled);
             }
@@ -738,6 +807,7 @@ impl ResetField {
             }
             Self::WeatherPrimaryLayout => cfg.weather_primary_layout = def.weather_primary_layout,
             Self::WeatherExtraMetric => cfg.weather_extra_metric = def.weather_extra_metric,
+            Self::WeatherExpandedStyle => cfg.weather_expanded_style = def.weather_expanded_style,
         }
         true
     }
@@ -4216,10 +4286,53 @@ impl SettingsWindow {
             }
         }
 
+        // Expanded card layout dropdown
+        let exp_card = Rect {
+            x: cx,
+            y: style_card.y + style_card.h + 10.0,
+            w: cw,
+            h: 46.0,
+        };
+        draw_card(&self.dc, exp_card, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            exp_card,
+            IconKind::Layers,
+            "展开态卡片布局",
+            "悬停或点击资源区域时展开的详细硬件卡片样式",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            216.0,
+        );
+        let dd_res_exp = Rect {
+            x: exp_card.x + exp_card.w - 208.0,
+            y: exp_card.y + (exp_card.h - 26.0) * 0.5,
+            w: 170.0,
+            h: 26.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::Dropdown(DropdownKind::ResourceExpandedStyle),
+            rect: dd_res_exp,
+        });
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_res_exp,
+            cfg.resource_expanded_style.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::ResourceExpandedStyle)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::ResourceExpandedStyle),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn(exp_card, ResetField::ResourceExpandedStyle, cfg, theme);
+
         // Order control card (< >)
         self.render_widget_order_card(
             cx,
-            style_card.y + style_card.h + 10.0,
+            exp_card.y + exp_card.h + 10.0,
             cw,
             WidgetKind::Resource,
             cfg,
@@ -4428,10 +4541,53 @@ impl SettingsWindow {
             }
         }
 
+        // Expanded card layout dropdown
+        let exp_card = Rect {
+            x: cx,
+            y: style_card.y + style_card.h + 12.0,
+            w: cw,
+            h: 46.0,
+        };
+        draw_card(&self.dc, exp_card, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            exp_card,
+            IconKind::Layers,
+            "展开态卡片布局",
+            "悬停或点击网络区域时展开的流量与吞吐卡片样式",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            216.0,
+        );
+        let dd_net_exp = Rect {
+            x: exp_card.x + exp_card.w - 208.0,
+            y: exp_card.y + (exp_card.h - 26.0) * 0.5,
+            w: 170.0,
+            h: 26.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::Dropdown(DropdownKind::NetworkExpandedStyle),
+            rect: dd_net_exp,
+        });
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_net_exp,
+            cfg.network_expanded_style.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::NetworkExpandedStyle)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::NetworkExpandedStyle),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn(exp_card, ResetField::NetworkExpandedStyle, cfg, theme);
+
         // Order control card (< >)
         self.render_widget_order_card(
             cx,
-            style_card.y + style_card.h + 12.0,
+            exp_card.y + exp_card.h + 12.0,
             cw,
             WidgetKind::Network,
             cfg,
@@ -4995,12 +5151,12 @@ impl SettingsWindow {
 
         y += card2_h + 10.0;
 
-        // Card 3: Combination dropdowns for Island layout styles
+        // Card 3: Combination dropdowns for Island compact & expanded layout styles
         let card3 = Rect {
             x: cx,
             y,
             w: cw,
-            h: row_h * 2.0,
+            h: row_h * 3.0,
         };
         draw_card(&self.dc, card3, theme);
 
@@ -5084,6 +5240,55 @@ impl SettingsWindow {
             &self.fmt_btn,
         );
         self.push_reset_btn_clipped(e_row, ResetField::WeatherExtraMetric, cfg, theme, clip_top);
+
+        let wexp_row = Rect {
+            y: card3.y + row_h * 2.0,
+            h: row_h,
+            ..card3
+        };
+        self.draw_divider(card3.x + 12.0, wexp_row.y, card3.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            wexp_row,
+            IconKind::Layers,
+            "展开态天气卡片布局",
+            "悬停或点击天气区域时展开的动态气象卡片样式",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            210.0,
+        );
+        let dd_wexp = Rect {
+            x: wexp_row.x + wexp_row.w - 200.0,
+            y: wexp_row.y + (row_h - 26.0) * 0.5,
+            w: 162.0,
+            h: 26.0,
+        };
+        if dd_wexp.y + dd_wexp.h > clip_top && dd_wexp.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::WeatherExpandedStyle),
+                rect: dd_wexp,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_wexp,
+            cfg.weather_expanded_style.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherExpandedStyle)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::WeatherExpandedStyle),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(
+            wexp_row,
+            ResetField::WeatherExpandedStyle,
+            cfg,
+            theme,
+            clip_top,
+        );
 
         y += card3.h + 10.0;
 
