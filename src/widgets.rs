@@ -1,24 +1,28 @@
 use std::f32::consts::FRAC_PI_2;
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
-use windows::core::HSTRING;
+use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::{FILETIME, LUID};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_F,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext5, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
-    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Bitmap1, ID2D1DeviceContext5, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter3, IDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO,
+};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
@@ -160,9 +164,9 @@ impl ResourceExpandedStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::TriRings => "三联仪表盘（默认）",
-            Self::CoreWave => "核显与趋势卡",
-            Self::MetricBars => "精密条形卡",
+            Self::TriRings => "光影三联卡（默认）",
+            Self::CoreWave => "核心矩阵 + 实时曲线",
+            Self::MetricBars => "三环光影仪表",
         }
     }
 }
@@ -170,11 +174,11 @@ impl ResourceExpandedStyle {
 /// Expanded-card layout styles for Network monitoring on the Dynamic Island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkExpandedStyle {
-    /// Live dual-color throughput waveform + session totals & peak rates.
+    /// Luminous twin Download / Upload Bento cards with area-filled live sparklines.
     LiveGraph,
-    /// Symmetrical Download / Upload twin frosted cards.
+    /// Full-width dual-color area-filled throughput waveform canvas.
     DualCards,
-    /// Bold live rates + dynamic bars + compact session summary.
+    /// Stacked horizontal luminous fluid meters + peak & cumulative stats.
     CompactStats,
 }
 
@@ -183,9 +187,9 @@ impl NetworkExpandedStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::LiveGraph => "实时波形卡（默认）",
-            Self::DualCards => "双栏仪表卡",
-            Self::CompactStats => "极简流量表",
+            Self::LiveGraph => "双擎流光卡（默认）",
+            Self::DualCards => "全景波形仪表",
+            Self::CompactStats => "极简速率 + 吞吐条",
         }
     }
 }
@@ -199,13 +203,20 @@ pub struct WidgetSnapshot {
     pub cpu_percent: f32,
     pub gpu_percent: f32,
     pub ram_percent: f32,
+    pub cpu_peak_percent: f32,
+    pub gpu_peak_percent: f32,
+    pub ram_peak_percent: f32,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    pub vram_used_gb: f32,
+    pub vram_total_gb: f32,
+    pub gpu_short_name: String,
     pub logical_cores: usize,
     pub core_loads: [f32; CORE_MATRIX_MAX_BARS],
     pub core_bar_count: usize,
     pub cpu_history: [f32; CPU_PULSE_POINTS],
     pub gpu_history: [f32; CPU_PULSE_POINTS],
+    pub ram_history: [f32; CPU_PULSE_POINTS],
     pub cpu_history_len: usize,
     pub rx_bps: f64,
     pub tx_bps: f64,
@@ -227,13 +238,20 @@ impl Default for WidgetSnapshot {
             cpu_percent: 0.0,
             gpu_percent: 0.0,
             ram_percent: 0.0,
+            cpu_peak_percent: 0.0,
+            gpu_peak_percent: 0.0,
+            ram_peak_percent: 0.0,
             ram_used_gb: 0.0,
             ram_total_gb: 0.0,
+            vram_used_gb: 0.0,
+            vram_total_gb: 0.0,
+            gpu_short_name: String::new(),
             logical_cores: 0,
             core_loads: [0.0; CORE_MATRIX_MAX_BARS],
             core_bar_count: 8,
             cpu_history: [0.0; CPU_PULSE_POINTS],
             gpu_history: [0.0; CPU_PULSE_POINTS],
+            ram_history: [0.0; CPU_PULSE_POINTS],
             cpu_history_len: 0,
             rx_bps: 0.0,
             tx_bps: 0.0,
@@ -260,6 +278,7 @@ pub struct WidgetMonitor {
     prev_cores: [(i64, i64, i64); 64],
     prev_cores_len: usize,
     gpu_luid: Option<(LUID, u32)>,
+    gpu_adapter3: Option<IDXGIAdapter3>,
     prev_gpu_nodes: [i64; 64],
     prev_gpu_nodes_len: usize,
     prev_gpu_at: Option<Instant>,
@@ -270,13 +289,17 @@ pub struct WidgetMonitor {
 
 impl WidgetMonitor {
     pub fn new(dxgi_factory: &IDXGIFactory2) -> Self {
+        let (gpu_adapter3, gpu_short_name) = probe_primary_gpu_adapter3(dxgi_factory);
+        let mut snapshot = WidgetSnapshot::default();
+        snapshot.gpu_short_name = gpu_short_name;
         Self {
-            snapshot: WidgetSnapshot::default(),
+            snapshot,
             last_sample_at: None,
             prev_cpu: None,
             prev_cores: [(0, 0, 0); 64],
             prev_cores_len: 0,
             gpu_luid: probe_primary_gpu_luid(dxgi_factory),
+            gpu_adapter3,
             prev_gpu_nodes: [0; 64],
             prev_gpu_nodes_len: 0,
             prev_gpu_at: None,
@@ -360,6 +383,9 @@ impl WidgetMonitor {
                         let busy = total.saturating_sub(di);
                         let raw = ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
                         self.snapshot.cpu_percent = raw;
+                        if raw > self.snapshot.cpu_peak_percent {
+                            self.snapshot.cpu_peak_percent = raw;
+                        }
                         self.push_cpu_history(raw / 100.0);
                     }
                 }
@@ -377,6 +403,23 @@ impl WidgetMonitor {
 
         if want_gpu {
             self.sample_gpu_utilization(now);
+            if self.snapshot.gpu_percent > self.snapshot.gpu_peak_percent {
+                self.snapshot.gpu_peak_percent = self.snapshot.gpu_percent;
+            }
+            if res_expanded {
+                if let Some(ref adapter3) = self.gpu_adapter3 {
+                    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    if unsafe {
+                        adapter3
+                            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                            .is_ok()
+                    } {
+                        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+                        self.snapshot.vram_used_gb = (info.CurrentUsage as f64 / GB) as f32;
+                        self.snapshot.vram_total_gb = (info.Budget as f64 / GB) as f32;
+                    }
+                }
+            }
         } else {
             self.prev_gpu_nodes_len = 0;
             self.prev_gpu_at = None;
@@ -385,6 +428,9 @@ impl WidgetMonitor {
         if want_ram {
             if let Some((pct, used_gb, total_gb)) = read_memory_details() {
                 self.snapshot.ram_percent = pct;
+                if pct > self.snapshot.ram_peak_percent {
+                    self.snapshot.ram_peak_percent = pct;
+                }
                 self.snapshot.ram_used_gb = used_gb;
                 self.snapshot.ram_total_gb = total_gb;
             }
@@ -442,16 +488,20 @@ impl WidgetMonitor {
     fn push_cpu_history(&mut self, frac: f32) {
         let v = frac.clamp(0.0, 1.0);
         let g = (self.snapshot.gpu_percent / 100.0).clamp(0.0, 1.0);
+        let r = (self.snapshot.ram_percent / 100.0).clamp(0.0, 1.0);
         if self.snapshot.cpu_history_len < CPU_PULSE_POINTS {
             let idx = self.snapshot.cpu_history_len;
             self.snapshot.cpu_history[idx] = v;
             self.snapshot.gpu_history[idx] = g;
+            self.snapshot.ram_history[idx] = r;
             self.snapshot.cpu_history_len += 1;
         } else {
             self.snapshot.cpu_history.copy_within(1..CPU_PULSE_POINTS, 0);
             self.snapshot.gpu_history.copy_within(1..CPU_PULSE_POINTS, 0);
+            self.snapshot.ram_history.copy_within(1..CPU_PULSE_POINTS, 0);
             self.snapshot.cpu_history[CPU_PULSE_POINTS - 1] = v;
             self.snapshot.gpu_history[CPU_PULSE_POINTS - 1] = g;
+            self.snapshot.ram_history[CPU_PULSE_POINTS - 1] = r;
         }
     }
 
@@ -633,6 +683,49 @@ extern "system" {
     fn D3DKMTQueryStatistics(stats: *mut D3dkmtQueryStatistics) -> i32;
 }
 
+/// Reuses the existing `GpuContext::dxgi_factory` to get `IDXGIAdapter3` for zero-overhead local VRAM queries.
+fn probe_primary_gpu_adapter3(factory: &IDXGIFactory2) -> (Option<IDXGIAdapter3>, String) {
+    unsafe {
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let raw_name = String::from_utf16_lossy(
+                &desc.Description[..desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len())],
+            );
+            let short = shorten_gpu_name(&raw_name);
+            return (adapter.cast::<IDXGIAdapter3>().ok(), short);
+        }
+    }
+    (None, String::new())
+}
+
+fn shorten_gpu_name(raw: &str) -> String {
+    let s = raw
+        .trim()
+        .trim_start_matches("NVIDIA ")
+        .trim_start_matches("GeForce ")
+        .trim_start_matches("AMD ")
+        .trim_start_matches("Radeon ")
+        .trim_start_matches("Intel(R) ")
+        .trim_start_matches("Intel ")
+        .trim();
+    if s.chars().count() > 14 {
+        s.chars().take(14).collect()
+    } else {
+        s.to_string()
+    }
+}
+
 /// Reuses the existing `GpuContext::dxgi_factory` (zero extra DXGI factory allocation).
 fn probe_primary_gpu_luid(factory: &IDXGIFactory2) -> Option<(LUID, u32)> {
     const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
@@ -798,6 +891,48 @@ fn read_network_counters() -> Option<(u64, u64, &'static str, u32)> {
         } else {
             Some((0, 0, link, 0))
         }
+    }
+}
+
+fn weather_accent_rgb(icon: WeatherIcon, is_dark: bool) -> [f32; 3] {
+    match (icon, is_dark) {
+        (WeatherIcon::ClearDay, true) => [0.98, 0.75, 0.24],
+        (WeatherIcon::ClearDay, false) => [0.88, 0.56, 0.06],
+        (WeatherIcon::ClearNight, true) => [0.56, 0.62, 0.98],
+        (WeatherIcon::ClearNight, false) => [0.32, 0.38, 0.78],
+        (WeatherIcon::Rain | WeatherIcon::Storm, true) => [0.24, 0.74, 0.98],
+        (WeatherIcon::Rain | WeatherIcon::Storm, false) => [0.06, 0.50, 0.80],
+        (WeatherIcon::Snow, true) => [0.72, 0.88, 0.99],
+        (WeatherIcon::Snow, false) => [0.20, 0.56, 0.82],
+        (_, true) => [0.58, 0.68, 0.82],
+        (_, false) => [0.34, 0.44, 0.58],
+    }
+}
+
+fn split_speed_num_unit(bps: f64) -> (String, &'static str) {
+    let v = bps.max(0.0);
+    if v < 1024.0 {
+        (format!("{:.0}", v.round()), "B/s")
+    } else if v < 1024.0 * 1024.0 {
+        let kb = v / 1024.0;
+        let s = if kb < 10.0 {
+            format!("{:.1}", kb)
+        } else {
+            format!("{:.0}", kb.round())
+        };
+        (s, "KB/s")
+    } else if v < 1024.0 * 1024.0 * 1024.0 {
+        let mb = v / (1024.0 * 1024.0);
+        let s = if mb < 10.0 {
+            format!("{:.2}", mb)
+        } else if mb < 100.0 {
+            format!("{:.1}", mb)
+        } else {
+            format!("{:.0}", mb.round())
+        };
+        (s, "MB/s")
+    } else {
+        (format!("{:.2}", v / (1024.0 * 1024.0 * 1024.0)), "GB/s")
     }
 }
 
@@ -1353,6 +1488,13 @@ pub struct WidgetRenderer {
     fmt_micro_label: IDWriteTextFormat,
     fmt_ring_initial: IDWriteTextFormat,
     fmt_exp_hero: IDWriteTextFormat,
+    fmt_exp_weather_hero: IDWriteTextFormat,
+    fmt_exp_card_num: IDWriteTextFormat,
+    fmt_exp_unit: IDWriteTextFormat,
+    fmt_exp_hdr_bold: IDWriteTextFormat,
+    fmt_exp_meta_center: IDWriteTextFormat,
+    fmt_exp_right_sub: IDWriteTextFormat,
+    fmt_exp_tiny_center: IDWriteTextFormat,
     fmt_exp_title: IDWriteTextFormat,
     fmt_exp_sub: IDWriteTextFormat,
     fmt_exp_center: IDWriteTextFormat,
@@ -1437,6 +1579,62 @@ impl WidgetRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
+        let fmt_exp_weather_hero = gpu.create_text_format(
+            font,
+            32.0,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_exp_card_num = gpu.create_text_format(
+            font,
+            21.5,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_exp_unit = gpu.create_text_format(
+            font,
+            10.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_exp_hdr_bold = gpu.create_text_format(
+            font,
+            12.2,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_exp_meta_center = gpu.create_text_format(
+            font,
+            10.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_exp_right_sub = gpu.create_text_format(
+            font,
+            9.6,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_exp_tiny_center = gpu.create_text_format(
+            font,
+            9.2,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
         let fmt_exp_title = gpu.create_text_format(
             font,
             12.5,
@@ -1481,6 +1679,13 @@ impl WidgetRenderer {
             fmt_micro_label,
             fmt_ring_initial,
             fmt_exp_hero,
+            fmt_exp_weather_hero,
+            fmt_exp_card_num,
+            fmt_exp_unit,
+            fmt_exp_hdr_bold,
+            fmt_exp_meta_center,
+            fmt_exp_right_sub,
+            fmt_exp_tiny_center,
             fmt_exp_title,
             fmt_exp_sub,
             fmt_exp_center,
@@ -1644,20 +1849,22 @@ impl WidgetRenderer {
         alpha: f32,
         anim_time: f32,
     ) {
-        // 1. Live atmospheric vector VFX layer (sun halo, falling rain, snow, clouds, stars)
+        // 1. Contextual multi-stop sky gradient (iOS Weather / ColorOS Luminous Atmosphere)
+        self.draw_weather_sky_backdrop(dc, w.icon, pill, is_dark, alpha);
+        // 2. Live lightweight GPU vector weather VFX layer (sunbeams, stars, rain, clouds, snow, fog)
         self.draw_weather_atmosphere_vfx(dc, brush, w.icon, pill, is_dark, alpha, anim_time);
 
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
-        let pad_x = 15.0;
-        let inner_w = (pill.w - pad_x * 2.0).max(120.0);
+        let pad_x = 14.0;
+        let inner_w = (pill.w - pad_x * 2.0).max(160.0);
 
         if w.needs_key || !w.valid {
             self.draw_direct_text(
                 dc,
-                if w.needs_key { "天气源需要 API Key" } else { "正在获取天气…" },
-                &self.fmt_exp_title,
-                Rect { x: pill.x + pad_x, y: pill.y + 42.0, w: inner_w - 28.0, h: 20.0 },
+                if w.needs_key { "天气源需要 API Key" } else { "正在获取实时气象…" },
+                &self.fmt_exp_hdr_bold,
+                Rect { x: pill.x + pad_x, y: pill.y + 44.0, w: inner_w - 30.0, h: 20.0 },
                 brush,
                 text_pri,
             );
@@ -1674,8 +1881,8 @@ impl WidgetRenderer {
 
         let city = if w.city.is_empty() { "当前位置" } else { w.city.as_str() };
         let temp_str = format!("{:.0}°", w.temp_c.round());
-        let hl_str = match (w.temp_max_c, w.temp_min_c) {
-            (Some(hi), Some(lo)) => format!("最高 {:.0}° · 最低 {:.0}°", hi.round(), lo.round()),
+        let hl_compact = match (w.temp_max_c, w.temp_min_c) {
+            (Some(hi), Some(lo)) => format!("{:.0}° / {:.0}°", hi.round(), lo.round()),
             _ => format!("体感 {:.0}°", w.feels_like_c.round()),
         };
         let wind_str = if w.wind_dir.is_empty() {
@@ -1683,244 +1890,320 @@ impl WidgetRenderer {
         } else {
             format!("{} {:.0}km/h", w.wind_dir, w.wind_kmh.round())
         };
-        let third_label = if w.pressure_hpa.is_some() {
+        let extra_lbl = if w.pressure_hpa.is_some() {
             "气压"
         } else if w.visibility_km.is_some() {
             "能见度"
         } else {
-            "风速"
+            "体感"
         };
-        let third_val = if let Some(p) = w.pressure_hpa {
+        let extra_val = if let Some(p) = w.pressure_hpa {
             format!("{:.0} hPa", p.round())
         } else if let Some(vis) = w.visibility_km {
             format!("{:.0} km", vis.round())
         } else {
-            wind_str.clone()
+            format!("{:.0}°", w.feels_like_c.round())
         };
+        let sky_accent = weather_accent_rgb(w.icon, is_dark);
 
         match cfg.weather_expanded_style {
             WeatherExpandedStyle::Atmosphere => {
-                // Hero left: City + big temp + condition & H/L
+                // === WacDesign 2.0 Flagship iOS × ColorOS Hourly Weather Card ===
+                // Top-left: crisp location pin + city name + huge 32dp Bold Hero temperature
+                self.draw_location_pin(dc, brush, pill.x + pad_x + 4.5, pill.y + 18.5, text_pri);
                 self.draw_direct_text(
                     dc,
                     city,
-                    &self.fmt_exp_title,
-                    Rect { x: pill.x + pad_x, y: pill.y + 12.0, w: inner_w - 40.0, h: 18.0 },
+                    &self.fmt_exp_hdr_bold,
+                    Rect { x: pill.x + pad_x + 12.0, y: pill.y + 10.0, w: inner_w * 0.48, h: 17.0 },
                     brush,
                     text_pri,
                 );
                 self.draw_direct_text(
                     dc,
                     &temp_str,
-                    &self.fmt_exp_hero,
-                    Rect { x: pill.x + pad_x, y: pill.y + 30.0, w: 92.0, h: 32.0 },
+                    &self.fmt_exp_weather_hero,
+                    Rect { x: pill.x + pad_x - 1.0, y: pill.y + 27.0, w: 112.0, h: 38.0 },
+                    brush,
+                    text_pri,
+                );
+
+                // Top-right (safely left of settings gear at pill.w - 36): weather icon + condition + H/L
+                let right_end = pill.x + pill.w - 42.0;
+                self.draw_weather_icon(dc, brush, w.icon, right_end - 9.0, pill.y + 21.0, is_dark, alpha);
+                let cond_line = format!("{} · 体感 {:.0}°", w.condition, w.feels_like_c.round());
+                self.draw_direct_text(
+                    dc,
+                    &cond_line,
+                    &self.fmt_exp_right_sub,
+                    Rect { x: pill.x + pill.w * 0.42, y: pill.y + 33.0, w: right_end - (pill.x + pill.w * 0.42), h: 15.0 },
                     brush,
                     text_pri,
                 );
                 self.draw_direct_text(
                     dc,
-                    &w.condition,
-                    &self.fmt_exp_title,
-                    Rect { x: pill.x + pad_x + 76.0, y: pill.y + 33.0, w: 96.0, h: 16.0 },
-                    brush,
-                    text_pri,
-                );
-                self.draw_direct_text(
-                    dc,
-                    &hl_str,
-                    &self.fmt_exp_sub,
-                    Rect { x: pill.x + pad_x + 76.0, y: pill.y + 50.0, w: inner_w - 90.0, h: 15.0 },
+                    &hl_compact,
+                    &self.fmt_exp_right_sub,
+                    Rect { x: pill.x + pill.w * 0.48, y: pill.y + 49.0, w: right_end - (pill.x + pill.w * 0.48), h: 14.0 },
                     brush,
                     text_sec,
                 );
 
-                // Bottom 3 frosted metric capsules (100% real API fields)
-                let gap = 7.0;
-                let tile_w = (inner_w - gap * 2.0) / 3.0;
-                let tile_y = pill.y + 82.0;
-                let tile_h = 46.0;
-                let metrics = [
-                    ("体感", format!("{:.0}°", w.feels_like_c.round()), cpu_accent_color(30.0, is_dark, alpha)),
-                    ("湿度", format!("{}%", w.humidity), rgba(0.22, 0.74, 0.97, 0.96 * alpha)),
-                    (
-                        if w.wind_kmh > 0.0 || w.pressure_hpa.is_none() { "风力" } else { third_label },
-                        if w.wind_kmh > 0.0 || w.pressure_hpa.is_none() { wind_str } else { third_val },
-                        ram_accent_color(40.0, is_dark, alpha),
-                    ),
-                ];
-                for (i, (lbl, val, acc)) in metrics.iter().enumerate() {
-                    let tr = Rect {
-                        x: pill.x + pad_x + (i as f32) * (tile_w + gap),
-                        y: tile_y,
-                        w: tile_w,
-                        h: tile_h,
-                    };
-                    self.draw_sub_card(dc, brush, tr, is_dark, alpha);
-                    self.draw_direct_text(
-                        dc,
-                        lbl,
-                        &self.fmt_micro_label,
-                        Rect { x: tr.x + 4.0, y: tr.y + 7.0, w: tr.w - 8.0, h: 11.0 },
+                // Hairline glass divider
+                let div_y = pill.y + 69.5;
+                let div_col = if is_dark {
+                    rgba(1.0, 1.0, 1.0, 0.10 * alpha)
+                } else {
+                    rgba(0.08, 0.10, 0.15, 0.10 * alpha)
+                };
+                unsafe {
+                    brush.SetColor(&div_col);
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: pill.x + pad_x, y: div_y },
+                        D2D_POINT_2F { x: pill.x + pill.w - pad_x, y: div_y },
                         brush,
-                        *acc,
-                    );
-                    self.draw_direct_text(
-                        dc,
-                        val,
-                        &self.fmt_exp_center,
-                        Rect { x: tr.x + 4.0, y: tr.y + 21.0, w: tr.w - 8.0, h: 18.0 },
-                        brush,
-                        text_pri,
+                        0.75,
+                        None,
                     );
                 }
-            }
-            WeatherExpandedStyle::Hourly => {
-                // Top compact header
-                self.draw_weather_icon(dc, brush, w.icon, pill.x + pad_x + 9.0, pill.y + 28.0, is_dark, alpha);
-                let top_line = format!("{}  {}  {}", city, temp_str, w.condition);
-                self.draw_direct_text(
-                    dc,
-                    &top_line,
-                    &self.fmt_exp_title,
-                    Rect { x: pill.x + pad_x + 24.0, y: pill.y + 16.0, w: inner_w - 58.0, h: 18.0 },
-                    brush,
-                    text_pri,
-                );
-                let sub_line = format!("{}  ·  湿度 {}%  ·  {}", hl_str, w.humidity, wind_str);
-                self.draw_direct_text(
-                    dc,
-                    &sub_line,
-                    &self.fmt_exp_sub,
-                    Rect { x: pill.x + pad_x + 24.0, y: pill.y + 35.0, w: inner_w - 30.0, h: 15.0 },
-                    brush,
-                    text_sec,
-                );
 
-                // Bottom 4 real hourly slots (or 4 real detail metrics if provider does not return hourly)
-                let tile_y = pill.y + 62.0;
-                let tile_h = 66.0;
-                let gap = 6.0;
+                // Bottom zone: 5-column real hourly forecast (iOS/ColorOS signature strip)
                 if !w.hourly.is_empty() {
-                    let count = w.hourly.len().min(4);
-                    let tile_w = (inner_w - gap * ((count - 1) as f32)) / (count as f32);
-                    for (i, h) in w.hourly.iter().take(4).enumerate() {
-                        let tr = Rect {
-                            x: pill.x + pad_x + (i as f32) * (tile_w + gap),
-                            y: tile_y,
-                            w: tile_w,
-                            h: tile_h,
-                        };
-                        self.draw_sub_card(dc, brush, tr, is_dark, alpha);
+                    let count = w.hourly.len().min(5);
+                    let col_w = inner_w / (count as f32);
+                    for (i, h) in w.hourly.iter().take(5).enumerate() {
+                        let cx_left = pill.x + pad_x + (i as f32) * col_w;
+                        let cx_mid = cx_left + col_w * 0.5;
                         self.draw_direct_text(
                             dc,
                             &h.hour_label,
-                            &self.fmt_micro_label,
-                            Rect { x: tr.x + 2.0, y: tr.y + 6.0, w: tr.w - 4.0, h: 12.0 },
+                            &self.fmt_exp_tiny_center,
+                            Rect { x: cx_left, y: pill.y + 74.0, w: col_w, h: 13.0 },
                             brush,
                             text_sec,
                         );
-                        self.draw_weather_icon(
-                            dc,
-                            brush,
-                            h.icon,
-                            tr.x + tr.w * 0.5,
-                            tr.y + 33.0,
-                            is_dark,
-                            alpha,
-                        );
+                        self.draw_weather_icon(dc, brush, h.icon, cx_mid, pill.y + 98.5, is_dark, alpha);
                         let ht = format!("{:.0}°", h.temp_c.round());
                         self.draw_direct_text(
                             dc,
                             &ht,
                             &self.fmt_exp_center,
-                            Rect { x: tr.x + 2.0, y: tr.y + 46.0, w: tr.w - 4.0, h: 16.0 },
+                            Rect { x: cx_left, y: pill.y + 111.0, w: col_w, h: 16.0 },
                             brush,
                             text_pri,
                         );
                     }
                 } else {
-                    let tile_w = (inner_w - gap * 2.0) / 3.0;
-                    let fallback = [
-                        ("体感", format!("{:.0}°", w.feels_like_c.round())),
-                        ("湿度", format!("{}%", w.humidity)),
-                        (third_label, third_val),
+                    // Graceful 100%-real fallback for providers without hourly data
+                    let gap = 7.0;
+                    let tw = (inner_w - gap * 2.0) / 3.0;
+                    let tiles = [
+                        ("湿度", format!("{}%", w.humidity), [0.22, 0.74, 0.97]),
+                        ("风力", wind_str, [0.22, 0.89, 0.78]),
+                        (extra_lbl, extra_val, [0.98, 0.75, 0.14]),
                     ];
-                    for (i, (lbl, val)) in fallback.iter().enumerate() {
+                    for (i, (lbl, val, acc)) in tiles.iter().enumerate() {
                         let tr = Rect {
-                            x: pill.x + pad_x + (i as f32) * (tile_w + gap),
-                            y: tile_y + 10.0,
-                            w: tile_w,
-                            h: 54.0,
+                            x: pill.x + pad_x + (i as f32) * (tw + gap),
+                            y: pill.y + 77.0,
+                            w: tw,
+                            h: 51.0,
                         };
-                        self.draw_sub_card(dc, brush, tr, is_dark, alpha);
+                        self.draw_luminous_bento_card(dc, brush, tr, 12.0, *acc, is_dark, alpha);
                         self.draw_direct_text(
                             dc,
                             lbl,
-                            &self.fmt_micro_label,
-                            Rect { x: tr.x + 4.0, y: tr.y + 9.0, w: tr.w - 8.0, h: 12.0 },
+                            &self.fmt_exp_tiny_center,
+                            Rect { x: tr.x + 4.0, y: tr.y + 8.0, w: tr.w - 8.0, h: 12.0 },
                             brush,
-                            text_sec,
+                            rgba(acc[0], acc[1], acc[2], 0.92 * alpha),
                         );
                         self.draw_direct_text(
                             dc,
                             val,
                             &self.fmt_exp_center,
-                            Rect { x: tr.x + 4.0, y: tr.y + 26.0, w: tr.w - 8.0, h: 18.0 },
+                            Rect { x: tr.x + 4.0, y: tr.y + 23.0, w: tr.w - 8.0, h: 18.0 },
                             brush,
                             text_pri,
                         );
                     }
                 }
             }
+            WeatherExpandedStyle::Hourly => {
+                // === WacDesign 2.0 ColorOS 5-Day Dual-Curve Temperature Trend Card ===
+                self.draw_location_pin(dc, brush, pill.x + pad_x + 4.5, pill.y + 18.5, text_pri);
+                let hdr = format!("{}  {}  {}", city, temp_str, w.condition);
+                self.draw_direct_text(
+                    dc,
+                    &hdr,
+                    &self.fmt_exp_hdr_bold,
+                    Rect { x: pill.x + pad_x + 12.0, y: pill.y + 10.0, w: inner_w - 46.0, h: 17.0 },
+                    brush,
+                    text_pri,
+                );
+                let sub = format!("{} · 湿度 {}% · {}", hl_compact, w.humidity, wind_str);
+                self.draw_direct_text(
+                    dc,
+                    &sub,
+                    &self.fmt_exp_tiny_center,
+                    Rect { x: pill.x + pad_x, y: pill.y + 27.5, w: inner_w - 30.0, h: 13.0 },
+                    brush,
+                    text_sec,
+                );
+
+                let trend_box = Rect {
+                    x: pill.x + pad_x,
+                    y: pill.y + 44.0,
+                    w: inner_w,
+                    h: 86.0,
+                };
+                self.draw_luminous_bento_card(dc, brush, trend_box, 14.0, sky_accent, is_dark, alpha);
+
+                if w.daily.len() >= 2 {
+                    let count = w.daily.len().min(5);
+                    let col_w = (trend_box.w - 10.0) / (count as f32);
+                    let x0 = trend_box.x + 5.0;
+
+                    let mut t_max = f32::NEG_INFINITY;
+                    let mut t_min = f32::INFINITY;
+                    for d in w.daily.iter().take(count) {
+                        t_max = t_max.max(d.temp_max_c);
+                        t_min = t_min.min(d.temp_min_c);
+                    }
+                    let span = (t_max - t_min).max(4.0);
+                    let curve_top = trend_box.y + 47.0;
+                    let curve_h = 20.0;
+
+                    let mut hi_pts = [D2D_POINT_2F::default(); 5];
+                    let mut lo_pts = [D2D_POINT_2F::default(); 5];
+                    for (i, d) in w.daily.iter().take(count).enumerate() {
+                        let cx_left = x0 + (i as f32) * col_w;
+                        let cx_mid = cx_left + col_w * 0.5;
+                        self.draw_direct_text(
+                            dc,
+                            &d.day_label,
+                            &self.fmt_exp_tiny_center,
+                            Rect { x: cx_left, y: trend_box.y + 4.0, w: col_w, h: 12.0 },
+                            brush,
+                            if i == 0 { text_pri } else { text_sec },
+                        );
+                        self.draw_weather_icon(dc, brush, d.icon, cx_mid, trend_box.y + 23.0, is_dark, alpha);
+                        let hi_s = format!("{:.0}°", d.temp_max_c.round());
+                        self.draw_direct_text(
+                            dc,
+                            &hi_s,
+                            &self.fmt_exp_tiny_center,
+                            Rect { x: cx_left, y: trend_box.y + 33.0, w: col_w, h: 12.0 },
+                            brush,
+                            text_pri,
+                        );
+                        let lo_s = format!("{:.0}°", d.temp_min_c.round());
+                        self.draw_direct_text(
+                            dc,
+                            &lo_s,
+                            &self.fmt_exp_tiny_center,
+                            Rect { x: cx_left, y: trend_box.y + 70.0, w: col_w, h: 12.0 },
+                            brush,
+                            text_sec,
+                        );
+                        let hi_norm = ((d.temp_max_c - t_min) / span).clamp(0.0, 1.0);
+                        let lo_norm = ((d.temp_min_c - t_min) / span).clamp(0.0, 1.0);
+                        hi_pts[i] = D2D_POINT_2F { x: cx_mid, y: curve_top + (1.0 - hi_norm) * curve_h };
+                        lo_pts[i] = D2D_POINT_2F { x: cx_mid, y: curve_top + (1.0 - lo_norm) * curve_h };
+                    }
+
+                    // Dual luminous high (warm amber) & low (sky cyan) curves with glowing white-cored nodes
+                    let hi_col = rgba(0.98, 0.75, 0.24, 0.90 * alpha);
+                    let lo_col = rgba(0.28, 0.78, 0.98, 0.88 * alpha);
+                    let node_core = if is_dark {
+                        rgba(1.0, 1.0, 1.0, 0.96 * alpha)
+                    } else {
+                        rgba(0.10, 0.12, 0.16, 0.94 * alpha)
+                    };
+                    let stroke = self.round_stroke.as_ref();
+                    unsafe {
+                        for k in 1..count {
+                            brush.SetColor(&hi_col);
+                            dc.DrawLine(hi_pts[k - 1], hi_pts[k], brush, 1.6, stroke);
+                            brush.SetColor(&lo_col);
+                            dc.DrawLine(lo_pts[k - 1], lo_pts[k], brush, 1.5, stroke);
+                        }
+                        for k in 0..count {
+                            brush.SetColor(&hi_col);
+                            dc.FillEllipse(&D2D1_ELLIPSE { point: hi_pts[k], radiusX: 3.1, radiusY: 3.1 }, brush);
+                            brush.SetColor(&node_core);
+                            dc.FillEllipse(&D2D1_ELLIPSE { point: hi_pts[k], radiusX: 1.5, radiusY: 1.5 }, brush);
+
+                            brush.SetColor(&lo_col);
+                            dc.FillEllipse(&D2D1_ELLIPSE { point: lo_pts[k], radiusX: 2.9, radiusY: 2.9 }, brush);
+                            brush.SetColor(&node_core);
+                            dc.FillEllipse(&D2D1_ELLIPSE { point: lo_pts[k], radiusX: 1.4, radiusY: 1.4 }, brush);
+                        }
+                    }
+                } else {
+                    // Fallback if provider has no multi-day array: show real detail grid
+                    let sub_msg = format!("体感 {:.0}° · 湿度 {}% · {} · {}", w.feels_like_c.round(), w.humidity, wind_str, extra_val);
+                    self.draw_direct_text(
+                        dc,
+                        &sub_msg,
+                        &self.fmt_exp_center,
+                        Rect { x: trend_box.x + 8.0, y: trend_box.y + 32.0, w: trend_box.w - 16.0, h: 20.0 },
+                        brush,
+                        text_pri,
+                    );
+                }
+            }
             WeatherExpandedStyle::Detailed => {
-                // Left summary column + Right 2x2 real meteorological grid
-                let left_w = (inner_w * 0.36).clamp(92.0, 126.0);
+                // === WacDesign 2.0 Immersive Hero + 2x2 Luminous Bento Grid ===
+                let left_w = (inner_w * 0.37).clamp(96.0, 134.0);
+                self.draw_location_pin(dc, brush, pill.x + pad_x + 4.5, pill.y + 20.5, text_pri);
                 self.draw_direct_text(
                     dc,
                     city,
-                    &self.fmt_exp_title,
-                    Rect { x: pill.x + pad_x, y: pill.y + 16.0, w: left_w, h: 18.0 },
+                    &self.fmt_exp_hdr_bold,
+                    Rect { x: pill.x + pad_x + 12.0, y: pill.y + 12.0, w: left_w - 12.0, h: 17.0 },
                     brush,
                     text_pri,
                 );
                 self.draw_direct_text(
                     dc,
                     &temp_str,
-                    &self.fmt_exp_hero,
-                    Rect { x: pill.x + pad_x, y: pill.y + 38.0, w: left_w, h: 34.0 },
+                    &self.fmt_exp_weather_hero,
+                    Rect { x: pill.x + pad_x - 1.0, y: pill.y + 34.0, w: left_w, h: 38.0 },
                     brush,
                     text_pri,
                 );
+                self.draw_weather_icon(dc, brush, w.icon, pill.x + pad_x + 8.0, pill.y + 88.0, is_dark, alpha);
                 self.draw_direct_text(
                     dc,
                     &w.condition,
                     &self.fmt_exp_sub,
-                    Rect { x: pill.x + pad_x, y: pill.y + 78.0, w: left_w, h: 16.0 },
+                    Rect { x: pill.x + pad_x + 20.0, y: pill.y + 80.0, w: left_w - 20.0, h: 16.0 },
                     brush,
                     text_pri,
                 );
                 self.draw_direct_text(
                     dc,
-                    &hl_str,
+                    &hl_compact,
                     &self.fmt_exp_sub,
-                    Rect { x: pill.x + pad_x, y: pill.y + 98.0, w: left_w, h: 16.0 },
+                    Rect { x: pill.x + pad_x, y: pill.y + 102.0, w: left_w, h: 15.0 },
                     brush,
                     text_sec,
                 );
 
                 let grid_x = pill.x + pad_x + left_w + 8.0;
                 let grid_w = (inner_w - left_w - 8.0).max(120.0);
-                let gap = 6.0;
+                let gap = 7.0;
                 let cw = (grid_w - gap) * 0.5;
                 let ch = 46.0;
-                let grid_y = pill.y + 34.0;
+                let grid_y = pill.y + 35.0;
                 let cells = [
-                    ("体感温度", format!("{:.0}°C", w.feels_like_c.round())),
-                    ("相对湿度", format!("{}%", w.humidity)),
-                    ("风速风向", wind_str),
-                    (third_label, third_val),
+                    ("体感温度", format!("{:.0}°", w.feels_like_c.round()), [0.98, 0.75, 0.14], None),
+                    ("相对湿度", format!("{}%", w.humidity), [0.22, 0.74, 0.97], Some(w.humidity as f32 / 100.0)),
+                    ("风速风向", wind_str, [0.22, 0.89, 0.78], None),
+                    (extra_lbl, extra_val, [0.65, 0.55, 0.98], None),
                 ];
-                for (idx, (lbl, val)) in cells.iter().enumerate() {
+                for (idx, (lbl, val, acc, bar_frac)) in cells.iter().enumerate() {
                     let col = (idx % 2) as f32;
                     let row = (idx / 2) as f32;
                     let tr = Rect {
@@ -1929,25 +2212,133 @@ impl WidgetRenderer {
                         w: cw,
                         h: ch,
                     };
-                    self.draw_sub_card(dc, brush, tr, is_dark, alpha);
+                    self.draw_luminous_bento_card(dc, brush, tr, 12.0, *acc, is_dark, alpha);
                     self.draw_direct_text(
                         dc,
                         lbl,
-                        &self.fmt_micro_label,
-                        Rect { x: tr.x + 4.0, y: tr.y + 7.0, w: tr.w - 8.0, h: 11.0 },
+                        &self.fmt_exp_tiny_center,
+                        Rect { x: tr.x + 5.0, y: tr.y + 6.0, w: tr.w - 10.0, h: 12.0 },
                         brush,
-                        text_sec,
+                        rgba(acc[0], acc[1], acc[2], 0.92 * alpha),
                     );
                     self.draw_direct_text(
                         dc,
                         val,
                         &self.fmt_exp_center,
-                        Rect { x: tr.x + 4.0, y: tr.y + 21.0, w: tr.w - 8.0, h: 18.0 },
+                        Rect {
+                            x: tr.x + 5.0,
+                            y: tr.y + if bar_frac.is_some() { 18.0 } else { 21.0 },
+                            w: tr.w - 10.0,
+                            h: 17.0,
+                        },
                         brush,
                         text_pri,
                     );
+                    if let Some(frac) = bar_frac {
+                        self.draw_luminous_hbar(
+                            dc,
+                            brush,
+                            Rect { x: tr.x + 10.0, y: tr.y + 37.5, w: tr.w - 20.0, h: 3.5 },
+                            *frac,
+                            *acc,
+                            is_dark,
+                            alpha,
+                        );
+                    }
                 }
             }
+        }
+    }
+
+    fn draw_weather_sky_backdrop(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        icon: WeatherIcon,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let (top_rgb, bot_rgb, top_a, bot_a) = match (icon, is_dark) {
+            (WeatherIcon::ClearDay, true) => ([0.16, 0.48, 0.86], [0.96, 0.66, 0.18], 0.24, 0.10),
+            (WeatherIcon::ClearDay, false) => ([0.20, 0.58, 0.96], [0.98, 0.78, 0.34], 0.20, 0.12),
+            (WeatherIcon::ClearNight, true) => ([0.18, 0.22, 0.58], [0.06, 0.08, 0.22], 0.30, 0.14),
+            (WeatherIcon::ClearNight, false) => ([0.26, 0.32, 0.68], [0.46, 0.52, 0.78], 0.18, 0.08),
+            (WeatherIcon::Rain | WeatherIcon::Storm, true) => ([0.12, 0.32, 0.56], [0.06, 0.14, 0.26], 0.28, 0.12),
+            (WeatherIcon::Rain | WeatherIcon::Storm, false) => ([0.24, 0.44, 0.66], [0.42, 0.56, 0.72], 0.18, 0.08),
+            (WeatherIcon::Snow, true) => ([0.34, 0.54, 0.74], [0.16, 0.26, 0.40], 0.24, 0.10),
+            (WeatherIcon::Snow, false) => ([0.52, 0.74, 0.94], [0.76, 0.88, 0.98], 0.20, 0.10),
+            (_, true) => ([0.24, 0.32, 0.46], [0.10, 0.14, 0.22], 0.22, 0.08),
+            (_, false) => ([0.44, 0.56, 0.70], [0.64, 0.72, 0.82], 0.16, 0.06),
+        };
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(top_rgb[0], top_rgb[1], top_rgb[2], top_a * alpha),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(bot_rgb[0], bot_rgb[1], bot_rgb[2], bot_a * alpha),
+            },
+        ];
+        unsafe {
+            if let Ok(stop_col) = ID2D1RenderTarget::CreateGradientStopCollection(
+                dc,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: pill.x, y: pill.y },
+                    endPoint: D2D_POINT_2F { x: pill.x + pill.w * 0.6, y: pill.y + pill.h },
+                };
+                if let Ok(lg) = dc.CreateLinearGradientBrush(&props, None, &stop_col) {
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: pill.d2d(),
+                            radiusX: 28.0,
+                            radiusY: 28.0,
+                        },
+                        &lg,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_location_pin(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            brush.SetColor(&color);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy - 1.2 }, radiusX: 3.1, radiusY: 3.1 },
+                brush,
+            );
+            dc.DrawLine(
+                D2D_POINT_2F { x: cx - 1.8, y: cy + 0.6 },
+                D2D_POINT_2F { x: cx, y: cy + 4.0 },
+                brush,
+                1.4,
+                self.round_stroke.as_ref(),
+            );
+            dc.DrawLine(
+                D2D_POINT_2F { x: cx + 1.8, y: cy + 0.6 },
+                D2D_POINT_2F { x: cx, y: cy + 4.0 },
+                brush,
+                1.4,
+                self.round_stroke.as_ref(),
+            );
+            let hole = rgba(0.08, 0.10, 0.14, 0.85 * color.a);
+            brush.SetColor(&hole);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy - 1.2 }, radiusX: 1.2, radiusY: 1.2 },
+                brush,
+            );
         }
     }
 
@@ -2157,240 +2548,305 @@ impl WidgetRenderer {
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
         let track_col = track_bg_color(is_dark, alpha);
-        let pad_x = 15.0;
-        let inner_w = (pill.w - pad_x * 2.0).max(120.0);
+        let pad_x = 12.0;
+        let inner_w = (pill.w - pad_x * 2.0).max(160.0);
 
-        let cpu_col = cpu_accent_color(snap.cpu_percent, is_dark, alpha);
-        let gpu_col = gpu_accent_color(snap.gpu_percent, is_dark, alpha);
-        let ram_col = ram_accent_color(snap.ram_percent, is_dark, alpha);
+        let cpu_rgb = if is_dark { [0.22, 0.89, 0.78] } else { [0.05, 0.58, 0.53] };
+        let gpu_rgb = if is_dark { [0.65, 0.55, 0.98] } else { [0.49, 0.23, 0.93] };
+        let ram_rgb = if is_dark { [0.98, 0.75, 0.14] } else { [0.85, 0.47, 0.02] };
+        let cpu_col = rgba(cpu_rgb[0], cpu_rgb[1], cpu_rgb[2], 0.96 * alpha);
+        let gpu_col = rgba(gpu_rgb[0], gpu_rgb[1], gpu_rgb[2], 0.96 * alpha);
+        let ram_col = rgba(ram_rgb[0], ram_rgb[1], ram_rgb[2], 0.96 * alpha);
 
-        // Header strip
-        let hw_sub = if snap.logical_cores > 0 {
-            format!("{} 逻辑核 · {}", snap.logical_cores, gpu.gpu_name)
+        // Unified WacDesign 2.0 two-tone semantic header
+        let gpu_lbl = if !snap.gpu_short_name.is_empty() {
+            snap.gpu_short_name.as_str()
         } else {
-            gpu.gpu_name.clone()
+            gpu.gpu_name.as_str()
         };
-        self.draw_direct_text(
-            dc,
-            "系统资源",
-            &self.fmt_exp_title,
-            Rect { x: pill.x + pad_x, y: pill.y + 11.0, w: 72.0, h: 18.0 },
-            brush,
-            text_pri,
-        );
-        self.draw_direct_text(
-            dc,
-            &hw_sub,
-            &self.fmt_exp_sub,
-            Rect { x: pill.x + pad_x + 62.0, y: pill.y + 12.0, w: (inner_w - 94.0).max(40.0), h: 16.0 },
-            brush,
-            text_sec,
-        );
+        let center_meta = if snap.logical_cores > 0 {
+            format!("{} 核 · {}", snap.logical_cores, gpu_lbl)
+        } else {
+            gpu_lbl.to_string()
+        };
+        self.draw_card_header(dc, brush, pill, "系统", "性能", cpu_rgb, &center_meta, is_dark, alpha);
+
+        let card_y = pill.y + 33.0;
+        let card_h = (pill.h - 44.0).max(88.0);
 
         match cfg.resource_expanded_style {
             ResourceExpandedStyle::TriRings => {
-                let gap = 8.0;
+                // === WacDesign 2.0 Flagship Luminous 3-Card Bento Dashboard ===
+                let gap = 7.0;
                 let card_w = (inner_w - gap * 2.0) / 3.0;
-                let card_y = pill.y + 36.0;
-                let card_h = 92.0;
-                let ram_detail = if snap.ram_total_gb > 0.1 {
+
+                let cpu_sub = if snap.logical_cores > 0 {
+                    format!("{} 逻辑核", snap.logical_cores)
+                } else {
+                    "处理器".to_string()
+                };
+                let gpu_sub = if snap.vram_total_gb > 0.2 {
+                    format!("{:.1}/{:.0}G", snap.vram_used_gb, snap.vram_total_gb.round())
+                } else {
+                    "WDDM".to_string()
+                };
+                let ram_sub = if snap.ram_total_gb > 0.2 {
                     format!("{:.1}/{:.0}G", snap.ram_used_gb, snap.ram_total_gb.round())
                 } else {
-                    "内存".to_string()
+                    "物理内存".to_string()
                 };
-                let cards = [
-                    (0usize, "C", "处理器", snap.cpu_percent, format!("{:.0}%", snap.cpu_percent.round()), cpu_col),
-                    (1usize, "G", "显卡", snap.gpu_percent, format!("{:.0}%", snap.gpu_percent.round()), gpu_col),
-                    (2usize, "R", &ram_detail, snap.ram_percent, format!("{:.0}%", snap.ram_percent.round()), ram_col),
+
+                let items: [(&str, f32, f32, &str, [f32; 3], &[f32; CPU_PULSE_POINTS]); 3] = [
+                    ("CPU", snap.cpu_percent, snap.cpu_peak_percent, &cpu_sub, cpu_rgb, &snap.cpu_history),
+                    ("显卡", snap.gpu_percent, snap.gpu_peak_percent, &gpu_sub, gpu_rgb, &snap.gpu_history),
+                    ("内存", snap.ram_percent, snap.ram_peak_percent, &ram_sub, ram_rgb, &snap.ram_history),
                 ];
-                for (idx, initial, sub, pct, val_str, col) in cards {
+
+                for (idx, (title, pct, peak, sub, rgb, hist)) in items.iter().enumerate() {
                     let cr = Rect {
                         x: pill.x + pad_x + (idx as f32) * (card_w + gap),
                         y: card_y,
                         w: card_w,
                         h: card_h,
                     };
-                    self.draw_sub_card(dc, brush, cr, is_dark, alpha);
-                    let r = 18.5;
-                    let rcx = cr.x + cr.w * 0.5;
-                    let rcy = cr.y + 31.0;
-                    self.draw_expanded_ring(dc, brush, rcx, rcy, r, 3.0, pct / 100.0, track_col, col);
+                    self.draw_luminous_bento_card(dc, brush, cr, 14.0, *rgb, is_dark, alpha);
+                    let acc = rgba(rgb[0], rgb[1], rgb[2], 0.96 * alpha);
+
+                    // Top row inside Bento card: semantic dot + label | right peak badge
+                    unsafe {
+                        brush.SetColor(&acc);
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cr.x + 10.5, y: cr.y + 13.0 },
+                                radiusX: 2.6,
+                                radiusY: 2.6,
+                            },
+                            brush,
+                        );
+                    }
                     self.draw_direct_text(
                         dc,
-                        initial,
-                        &self.fmt_exp_center,
-                        Rect { x: rcx - r, y: rcy - r - 0.5, w: r * 2.0, h: r * 2.0 },
-                        brush,
-                        col,
-                    );
-                    self.draw_direct_text(
-                        dc,
-                        &val_str,
-                        &self.fmt_exp_center,
-                        Rect { x: cr.x + 4.0, y: cr.y + 55.0, w: cr.w - 8.0, h: 16.0 },
+                        title,
+                        &self.fmt_exp_sub,
+                        Rect { x: cr.x + 16.0, y: cr.y + 6.0, w: 38.0, h: 14.0 },
                         brush,
                         text_pri,
+                    );
+                    let pk_s = format!("峰{:.0}%", peak.max(*pct).round());
+                    self.draw_direct_text(
+                        dc,
+                        &pk_s,
+                        &self.fmt_exp_right_sub,
+                        Rect { x: cr.x + 42.0, y: cr.y + 6.5, w: (cr.w - 50.0).max(20.0), h: 13.0 },
+                        brush,
+                        text_sec,
+                    );
+
+                    // Right side: Luminous vertical liquid gauge with glowing meniscus
+                    let bar_w = 11.5;
+                    let vbar = Rect {
+                        x: cr.x + cr.w - 8.5 - bar_w,
+                        y: cr.y + 24.0,
+                        w: bar_w,
+                        h: cr.h - 32.0,
+                    };
+                    self.draw_luminous_vbar(dc, brush, vbar, (*pct / 100.0).clamp(0.0, 1.0), *rgb, is_dark, alpha);
+
+                    // Left side: HUGE Hero number + small % unit + hardware subtitle + micro luminous sparkline
+                    let left_w = (vbar.x - cr.x - 12.0).max(40.0);
+                    let num_s = format!("{:.0}", pct.round());
+                    self.draw_direct_text(
+                        dc,
+                        &num_s,
+                        &self.fmt_exp_card_num,
+                        Rect { x: cr.x + 8.5, y: cr.y + 22.0, w: left_w, h: 26.0 },
+                        brush,
+                        text_pri,
+                    );
+                    let num_w = if pct.round() >= 100.0 {
+                        37.0
+                    } else if pct.round() >= 10.0 {
+                        25.5
+                    } else {
+                        14.0
+                    };
+                    self.draw_direct_text(
+                        dc,
+                        "%",
+                        &self.fmt_exp_unit,
+                        Rect { x: cr.x + 8.5 + num_w, y: cr.y + 32.5, w: 14.0, h: 13.0 },
+                        brush,
+                        text_sec,
                     );
                     self.draw_direct_text(
                         dc,
                         sub,
-                        &self.fmt_micro_label,
-                        Rect { x: cr.x + 4.0, y: cr.y + 73.0, w: cr.w - 8.0, h: 12.0 },
+                        &self.fmt_exp_unit,
+                        Rect { x: cr.x + 8.5, y: cr.y + 49.0, w: left_w + 2.0, h: 13.0 },
                         brush,
                         text_sec,
                     );
+
+                    // Micro area-filled sparkline tucked cleanly at card bottom-left
+                    let spark = Rect {
+                        x: cr.x + 8.5,
+                        y: cr.y + cr.h - 27.0,
+                        w: (left_w - 2.0).max(26.0),
+                        h: 19.0,
+                    };
+                    self.draw_luminous_sparkline(dc, brush, spark, hist, snap.cpu_history_len, *rgb, alpha);
                 }
             }
             ResourceExpandedStyle::CoreWave => {
-                // Top compact summary row
-                let sum_y = pill.y + 34.0;
-                let summary = format!(
-                    "CPU {:.0}%   ·   GPU {:.0}%   ·   内存 {:.0}% ({:.1}/{:.0}G)",
-                    snap.cpu_percent.round(),
-                    snap.gpu_percent.round(),
-                    snap.ram_percent.round(),
-                    snap.ram_used_gb,
-                    snap.ram_total_gb.round()
-                );
-                self.draw_direct_text(
-                    dc,
-                    &summary,
-                    &self.fmt_exp_sub,
-                    Rect { x: pill.x + pad_x, y: sum_y, w: inner_w, h: 15.0 },
-                    brush,
-                    text_pri,
-                );
-
-                // Bottom 2 cards: Left per-core LED matrix, Right live CPU+GPU trend chart
+                // === WacDesign 2.0 Per-Core Luminous Equalizer + Dual Area Waveform ===
                 let gap = 8.0;
-                let half_w = (inner_w - gap) * 0.5;
-                let box_y = pill.y + 54.0;
-                let box_h = 74.0;
+                let left_w = (inner_w - gap) * 0.52;
+                let right_w = inner_w - gap - left_w;
 
-                let left_r = Rect { x: pill.x + pad_x, y: box_y, w: half_w, h: box_h };
-                self.draw_sub_card(dc, brush, left_r, is_dark, alpha);
+                let left_r = Rect { x: pill.x + pad_x, y: card_y, w: left_w, h: card_h };
+                self.draw_luminous_bento_card(dc, brush, left_r, 14.0, cpu_rgb, is_dark, alpha);
+                let cpu_hdr = format!("CPU {:.0}%", snap.cpu_percent.round());
                 self.draw_direct_text(
                     dc,
-                    "核心负载点阵",
-                    &self.fmt_micro_label,
-                    Rect { x: left_r.x + 6.0, y: left_r.y + 6.0, w: left_r.w - 12.0, h: 11.0 },
+                    &cpu_hdr,
+                    &self.fmt_exp_sub,
+                    Rect { x: left_r.x + 10.0, y: left_r.y + 7.0, w: 80.0, h: 14.0 },
+                    brush,
+                    cpu_col,
+                );
+                let cores_lbl = format!("{} 核 · 峰 {:.0}%", snap.logical_cores.max(snap.core_bar_count), snap.cpu_peak_percent.max(snap.cpu_percent).round());
+                self.draw_direct_text(
+                    dc,
+                    &cores_lbl,
+                    &self.fmt_exp_right_sub,
+                    Rect { x: left_r.x + 68.0, y: left_r.y + 7.5, w: left_r.w - 78.0, h: 13.0 },
                     brush,
                     text_sec,
                 );
                 let bars = snap.core_bar_count.clamp(4, CORE_MATRIX_MAX_BARS);
-                let bgap = 3.5;
-                let bw = ((left_r.w - 20.0 - bgap * ((bars - 1) as f32)) / (bars as f32)).clamp(3.0, 7.0);
-                let bh = 42.0;
-                let bx0 = left_r.x + (left_r.w - (bw * bars as f32 + bgap * (bars - 1) as f32)) * 0.5;
-                let btop = left_r.y + 22.0;
-                let bbot = btop + bh;
-                unsafe {
-                    for b in 0..bars {
-                        let bx = bx0 + b as f32 * (bw + bgap);
-                        brush.SetColor(&track_col);
-                        dc.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: bx, top: btop, right: bx + bw, bottom: bbot },
-                                radiusX: bw * 0.5,
-                                radiusY: bw * 0.5,
-                            },
-                            brush,
-                        );
-                        let load = snap.core_loads[b].clamp(0.0, 1.0);
-                        let lh = (bh * load).max(bw);
-                        brush.SetColor(&cpu_accent_color(load * 100.0, is_dark, alpha));
-                        dc.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: bx, top: (bbot - lh).max(btop), right: bx + bw, bottom: bbot },
-                                radiusX: bw * 0.5,
-                                radiusY: bw * 0.5,
-                            },
-                            brush,
-                        );
-                    }
+                let bgap = 4.0;
+                let bw = ((left_r.w - 20.0 - bgap * ((bars - 1) as f32)) / (bars as f32)).clamp(4.0, 11.0);
+                let total_bw = bw * (bars as f32) + bgap * ((bars - 1) as f32);
+                let bx0 = left_r.x + (left_r.w - total_bw) * 0.5;
+                let btop = left_r.y + 26.0;
+                let bh = left_r.h - 35.0;
+                for b in 0..bars {
+                    let bx = bx0 + (b as f32) * (bw + bgap);
+                    let load = snap.core_loads[b].clamp(0.0, 1.0);
+                    self.draw_luminous_vbar(
+                        dc,
+                        brush,
+                        Rect { x: bx, y: btop, w: bw, h: bh },
+                        load,
+                        cpu_rgb,
+                        is_dark,
+                        alpha,
+                    );
                 }
 
-                let right_r = Rect { x: left_r.x + half_w + gap, y: box_y, w: half_w, h: box_h };
-                self.draw_sub_card(dc, brush, right_r, is_dark, alpha);
+                let right_r = Rect { x: left_r.x + left_w + gap, y: card_y, w: right_w, h: card_h };
+                self.draw_luminous_bento_card(dc, brush, right_r, 14.0, gpu_rgb, is_dark, alpha);
+                let g_lbl = format!("GPU {:.0}%", snap.gpu_percent.round());
+                let r_lbl = format!("内存 {:.0}%", snap.ram_percent.round());
                 self.draw_direct_text(
                     dc,
-                    "CPU / GPU 实时曲线",
-                    &self.fmt_micro_label,
-                    Rect { x: right_r.x + 6.0, y: right_r.y + 6.0, w: right_r.w - 12.0, h: 11.0 },
+                    &g_lbl,
+                    &self.fmt_exp_sub,
+                    Rect { x: right_r.x + 10.0, y: right_r.y + 7.0, w: 68.0, h: 14.0 },
+                    brush,
+                    gpu_col,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &r_lbl,
+                    &self.fmt_exp_right_sub,
+                    Rect { x: right_r.x + 64.0, y: right_r.y + 7.0, w: right_r.w - 74.0, h: 14.0 },
+                    brush,
+                    ram_col,
+                );
+                let gr = Rect {
+                    x: right_r.x + 10.0,
+                    y: right_r.y + 27.0,
+                    w: right_r.w - 20.0,
+                    h: right_r.h - 49.0,
+                };
+                self.draw_luminous_sparkline(dc, brush, gr, &snap.gpu_history, snap.cpu_history_len, gpu_rgb, alpha);
+                self.draw_luminous_sparkline(dc, brush, gr, &snap.cpu_history, snap.cpu_history_len, cpu_rgb, alpha);
+                let mem_line = if snap.ram_total_gb > 0.2 {
+                    format!("可用 {:.1} GB / 共 {:.0} GB", (snap.ram_total_gb - snap.ram_used_gb).max(0.0), snap.ram_total_gb.round())
+                } else {
+                    "实时硬件负载曲线".to_string()
+                };
+                self.draw_direct_text(
+                    dc,
+                    &mem_line,
+                    &self.fmt_exp_tiny_center,
+                    Rect { x: right_r.x + 6.0, y: right_r.y + right_r.h - 18.0, w: right_r.w - 12.0, h: 13.0 },
                     brush,
                     text_sec,
                 );
-                let gr = Rect { x: right_r.x + 10.0, y: right_r.y + 22.0, w: right_r.w - 20.0, h: 42.0 };
-                self.draw_sparkline(dc, brush, gr, &snap.gpu_history, snap.cpu_history_len, gpu_col);
-                self.draw_sparkline(dc, brush, gr, &snap.cpu_history, snap.cpu_history_len, cpu_col);
             }
             ResourceExpandedStyle::MetricBars => {
-                let rows = [
-                    ("CPU 处理器", format!("{:.0}%", snap.cpu_percent.round()), snap.cpu_percent / 100.0, cpu_col),
-                    ("GPU 显卡", format!("{:.0}%", snap.gpu_percent.round()), snap.gpu_percent / 100.0, gpu_col),
-                    (
-                        "RAM 内存",
-                        if snap.ram_total_gb > 0.1 {
-                            format!("{:.0}% ({:.1}/{:.0} GB)", snap.ram_percent.round(), snap.ram_used_gb, snap.ram_total_gb.round())
-                        } else {
-                            format!("{:.0}%", snap.ram_percent.round())
-                        },
-                        snap.ram_percent / 100.0,
-                        ram_col,
-                    ),
+                // === WacDesign 2.0 Luminous Tri-Ring Gauges ===
+                let gap = 7.0;
+                let card_w = (inner_w - gap * 2.0) / 3.0;
+                let ram_detail = if snap.ram_total_gb > 0.2 {
+                    format!("{:.1}/{:.0}G", snap.ram_used_gb, snap.ram_total_gb.round())
+                } else {
+                    "内存".to_string()
+                };
+                let gpu_detail = if snap.vram_total_gb > 0.2 {
+                    format!("显存 {:.1}G", snap.vram_used_gb)
+                } else {
+                    "显卡".to_string()
+                };
+                let cpu_detail = if snap.logical_cores > 0 {
+                    format!("{} 核", snap.logical_cores)
+                } else {
+                    "处理器".to_string()
+                };
+                let cards = [
+                    ("CPU", &cpu_detail, snap.cpu_percent, cpu_rgb, cpu_col),
+                    ("GPU", &gpu_detail, snap.gpu_percent, gpu_rgb, gpu_col),
+                    ("RAM", &ram_detail, snap.ram_percent, ram_rgb, ram_col),
                 ];
-                let row_h = 28.0;
-                for (i, (lbl, val, frac, col)) in rows.iter().enumerate() {
-                    let ry = pill.y + 38.0 + i as f32 * (row_h + 4.0);
+                for (idx, (lbl, sub, pct, rgb, col)) in cards.iter().enumerate() {
+                    let cr = Rect {
+                        x: pill.x + pad_x + (idx as f32) * (card_w + gap),
+                        y: card_y,
+                        w: card_w,
+                        h: card_h,
+                    };
+                    self.draw_luminous_bento_card(dc, brush, cr, 14.0, *rgb, is_dark, alpha);
+                    let r = 21.0;
+                    let rcx = cr.x + cr.w * 0.5;
+                    let rcy = cr.y + 34.0;
+                    self.draw_expanded_ring(dc, brush, rcx, rcy, r, 3.4, *pct / 100.0, track_col, *col);
+                    let val_s = format!("{:.0}%", pct.round());
                     self.draw_direct_text(
                         dc,
-                        lbl,
-                        &self.fmt_exp_sub,
-                        Rect { x: pill.x + pad_x, y: ry, w: 96.0, h: 14.0 },
+                        &val_s,
+                        &self.fmt_exp_center,
+                        Rect { x: rcx - r, y: rcy - 9.0, w: r * 2.0, h: 17.0 },
                         brush,
                         text_pri,
                     );
                     self.draw_direct_text(
                         dc,
-                        val,
-                        &self.fmt_dual_trail,
-                        Rect { x: pill.x + pad_x + 96.0, y: ry, w: inner_w - 96.0, h: 14.0 },
+                        lbl,
+                        &self.fmt_exp_tiny_center,
+                        Rect { x: cr.x + 4.0, y: cr.y + 62.0, w: cr.w - 8.0, h: 13.0 },
+                        brush,
+                        *col,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        sub,
+                        &self.fmt_exp_tiny_center,
+                        Rect { x: cr.x + 4.0, y: cr.y + 77.0, w: cr.w - 8.0, h: 13.0 },
                         brush,
                         text_sec,
                     );
-                    let bar_y = ry + 18.0;
-                    let bar_h = 5.5;
-                    unsafe {
-                        brush.SetColor(&track_col);
-                        dc.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: pill.x + pad_x,
-                                    top: bar_y,
-                                    right: pill.x + pad_x + inner_w,
-                                    bottom: bar_y + bar_h,
-                                },
-                                radiusX: bar_h * 0.5,
-                                radiusY: bar_h * 0.5,
-                            },
-                            brush,
-                        );
-                        let fw = (inner_w * frac.clamp(0.0, 1.0)).max(bar_h);
-                        brush.SetColor(col);
-                        dc.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: pill.x + pad_x,
-                                    top: bar_y,
-                                    right: pill.x + pad_x + fw.min(inner_w),
-                                    bottom: bar_y + bar_h,
-                                },
-                                radiusX: bar_h * 0.5,
-                                radiusY: bar_h * 0.5,
-                            },
-                            brush,
-                        );
-                    }
                 }
             }
         }
@@ -2409,231 +2865,483 @@ impl WidgetRenderer {
     ) {
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
-        let track_col = track_bg_color(is_dark, alpha);
-        let dl_col = if is_dark {
-            rgba(0.13, 0.83, 0.93, 0.96 * alpha)
-        } else {
-            rgba(0.03, 0.57, 0.70, 0.96 * alpha)
-        };
-        let ul_col = if is_dark {
-            rgba(0.20, 0.83, 0.60, 0.96 * alpha)
-        } else {
-            rgba(0.02, 0.59, 0.41, 0.96 * alpha)
-        };
-        let pad_x = 15.0;
-        let inner_w = (pill.w - pad_x * 2.0).max(120.0);
+        let dl_rgb = if is_dark { [0.22, 0.74, 0.97] } else { [0.01, 0.52, 0.78] };
+        let ul_rgb = if is_dark { [0.20, 0.83, 0.60] } else { [0.02, 0.59, 0.41] };
+        let dl_col = rgba(dl_rgb[0], dl_rgb[1], dl_rgb[2], 0.96 * alpha);
+        let ul_col = rgba(ul_rgb[0], ul_rgb[1], ul_rgb[2], 0.96 * alpha);
+        let pad_x = 12.0;
+        let inner_w = (pill.w - pad_x * 2.0).max(160.0);
 
-        let dl_s = format!("{}/s", format_speed_compact(snap.rx_bps));
-        let ul_s = format!("{}/s", format_speed_compact(snap.tx_bps));
+        let (dl_num, dl_unit) = split_speed_num_unit(snap.rx_bps);
+        let (ul_num, ul_unit) = split_speed_num_unit(snap.tx_bps);
+        let dl_s = format!("{} {}", dl_num, dl_unit);
+        let ul_s = format!("{} {}", ul_num, ul_unit);
         let tot_dl = format_bytes_total(snap.session_rx_bytes);
         let tot_ul = format_bytes_total(snap.session_tx_bytes);
         let peak_dl = format!("{}/s", format_speed_compact(snap.peak_rx_bps));
         let peak_ul = format!("{}/s", format_speed_compact(snap.peak_tx_bps));
 
-        // Header
-        let hdr_sub = format!("{} · {} 活跃接口", snap.net_link_label, snap.net_active_ifaces);
-        self.draw_direct_text(
-            dc,
-            "网络监控",
-            &self.fmt_exp_title,
-            Rect { x: pill.x + pad_x, y: pill.y + 11.0, w: 68.0, h: 18.0 },
-            brush,
-            text_pri,
-        );
-        self.draw_direct_text(
-            dc,
-            &hdr_sub,
-            &self.fmt_exp_sub,
-            Rect { x: pill.x + pad_x + 62.0, y: pill.y + 12.0, w: (inner_w - 94.0).max(40.0), h: 16.0 },
-            brush,
-            text_sec,
-        );
+        let center_meta = format!("{} · {} 活跃接口", snap.net_link_label, snap.net_active_ifaces);
+        self.draw_card_header(dc, brush, pill, "网络", "监控", dl_rgb, &center_meta, is_dark, alpha);
+
+        let card_y = pill.y + 33.0;
+        let card_h = (pill.h - 44.0).max(88.0);
 
         match cfg.network_expanded_style {
             NetworkExpandedStyle::LiveGraph => {
-                // Top live download / upload readouts
-                let top_line = format!("↓ {}      ↑ {}", dl_s, ul_s);
-                self.draw_direct_text(
-                    dc,
-                    &top_line,
-                    &self.fmt_exp_title,
-                    Rect { x: pill.x + pad_x, y: pill.y + 33.0, w: inner_w, h: 18.0 },
-                    brush,
-                    text_pri,
-                );
-                // Middle dual-color waveform card
-                let graph_card = Rect { x: pill.x + pad_x, y: pill.y + 55.0, w: inner_w, h: 50.0 };
-                self.draw_sub_card(dc, brush, graph_card, is_dark, alpha);
-                let gr = Rect {
-                    x: graph_card.x + 8.0,
-                    y: graph_card.y + 7.0,
-                    w: graph_card.w - 16.0,
-                    h: graph_card.h - 14.0,
-                };
-                self.draw_sparkline(dc, brush, gr, &snap.tx_history, snap.net_history_len, ul_col);
-                self.draw_sparkline(dc, brush, gr, &snap.rx_history, snap.net_history_len, dl_col);
+                // === WacDesign 2.0 Flagship Luminous Twin Download / Upload Bento Cards ===
+                let gap = 8.0;
+                let cw = (inner_w - gap) * 0.5;
+                let items: [(&str, &str, &str, &str, &str, [f32; 3], &[f32; CPU_PULSE_POINTS]); 2] = [
+                    ("↓ 下行", &dl_num, dl_unit, &peak_dl, &tot_dl, dl_rgb, &snap.rx_history),
+                    ("↑ 上行", &ul_num, ul_unit, &peak_ul, &tot_ul, ul_rgb, &snap.tx_history),
+                ];
+                for (i, (title, num, unit, pk, tot, rgb, hist)) in items.iter().enumerate() {
+                    let cr = Rect {
+                        x: pill.x + pad_x + (i as f32) * (cw + gap),
+                        y: card_y,
+                        w: cw,
+                        h: card_h,
+                    };
+                    self.draw_luminous_bento_card(dc, brush, cr, 14.0, *rgb, is_dark, alpha);
+                    let acc = rgba(rgb[0], rgb[1], rgb[2], 0.96 * alpha);
 
-                // Bottom session totals & peak
-                let bot = format!("累计 ↓ {} · ↑ {}   峰值 ↓ {}", tot_dl, tot_ul, peak_dl);
+                    // Header inside card: arrow + label | peak
+                    self.draw_direct_text(
+                        dc,
+                        title,
+                        &self.fmt_exp_sub,
+                        Rect { x: cr.x + 10.0, y: cr.y + 6.5, w: 54.0, h: 14.0 },
+                        brush,
+                        acc,
+                    );
+                    let pk_lbl = format!("峰 {}", pk);
+                    self.draw_direct_text(
+                        dc,
+                        &pk_lbl,
+                        &self.fmt_exp_right_sub,
+                        Rect { x: cr.x + 56.0, y: cr.y + 7.0, w: (cr.w - 66.0).max(28.0), h: 13.0 },
+                        brush,
+                        text_sec,
+                    );
+
+                    // Hero speed number + unit
+                    self.draw_direct_text(
+                        dc,
+                        num,
+                        &self.fmt_exp_card_num,
+                        Rect { x: cr.x + 10.0, y: cr.y + 21.0, w: cr.w - 48.0, h: 25.0 },
+                        brush,
+                        text_pri,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        unit,
+                        &self.fmt_exp_right_sub,
+                        Rect { x: cr.x + cr.w - 48.0, y: cr.y + 30.5, w: 38.0, h: 14.0 },
+                        brush,
+                        text_sec,
+                    );
+
+                    // Area-filled luminous live throughput sparkline
+                    let spark = Rect {
+                        x: cr.x + 10.0,
+                        y: cr.y + 50.0,
+                        w: cr.w - 20.0,
+                        h: (cr.h - 68.0).max(18.0),
+                    };
+                    self.draw_luminous_sparkline(dc, brush, spark, hist, snap.net_history_len, *rgb, alpha);
+
+                    // Footer: cumulative session total
+                    let tot_lbl = format!("累计 {}", tot);
+                    self.draw_direct_text(
+                        dc,
+                        &tot_lbl,
+                        &self.fmt_exp_unit,
+                        Rect { x: cr.x + 10.0, y: cr.y + cr.h - 17.0, w: cr.w - 20.0, h: 13.0 },
+                        brush,
+                        text_sec,
+                    );
+                }
+            }
+            NetworkExpandedStyle::DualCards => {
+                // === WacDesign 2.0 Panoramic Dual-Color Waveform Dashboard ===
+                let top_h = 22.0;
                 self.draw_direct_text(
                     dc,
-                    &bot,
-                    &self.fmt_exp_sub,
-                    Rect { x: pill.x + pad_x, y: pill.y + 112.0, w: inner_w, h: 16.0 },
+                    &format!("↓ {}", dl_s),
+                    &self.fmt_exp_hdr_bold,
+                    Rect { x: pill.x + pad_x, y: card_y - 1.0, w: inner_w * 0.36, h: top_h },
+                    brush,
+                    dl_col,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &format!("↑ {}", ul_s),
+                    &self.fmt_exp_hdr_bold,
+                    Rect { x: pill.x + pad_x + inner_w * 0.34, y: card_y - 1.0, w: inner_w * 0.34, h: top_h },
+                    brush,
+                    ul_col,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &format!("累计 ↓{}", tot_dl),
+                    &self.fmt_exp_right_sub,
+                    Rect { x: pill.x + pad_x + inner_w * 0.62, y: card_y + 2.0, w: inner_w * 0.38, h: 16.0 },
+                    brush,
+                    text_sec,
+                );
+
+                let graph_card = Rect {
+                    x: pill.x + pad_x,
+                    y: card_y + 22.0,
+                    w: inner_w,
+                    h: (card_h - 22.0).max(60.0),
+                };
+                self.draw_luminous_bento_card(dc, brush, graph_card, 14.0, dl_rgb, is_dark, alpha);
+
+                // Subtle horizontal reference guide lines
+                let grid_col = if is_dark {
+                    rgba(1.0, 1.0, 1.0, 0.055 * alpha)
+                } else {
+                    rgba(0.0, 0.0, 0.0, 0.055 * alpha)
+                };
+                unsafe {
+                    brush.SetColor(&grid_col);
+                    for g in 1..=2 {
+                        let gy = graph_card.y + graph_card.h * (g as f32 / 3.0);
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: graph_card.x + 10.0, y: gy },
+                            D2D_POINT_2F { x: graph_card.x + graph_card.w - 10.0, y: gy },
+                            brush,
+                            0.75,
+                            None,
+                        );
+                    }
+                }
+
+                let gr = Rect {
+                    x: graph_card.x + 10.0,
+                    y: graph_card.y + 8.0,
+                    w: graph_card.w - 20.0,
+                    h: graph_card.h - 24.0,
+                };
+                self.draw_luminous_sparkline(dc, brush, gr, &snap.tx_history, snap.net_history_len, ul_rgb, alpha);
+                self.draw_luminous_sparkline(dc, brush, gr, &snap.rx_history, snap.net_history_len, dl_rgb, alpha);
+
+                let foot = format!("峰值 ↓ {} · ↑ {}   |   累计 ↑ {}", peak_dl, peak_ul, tot_ul);
+                self.draw_direct_text(
+                    dc,
+                    &foot,
+                    &self.fmt_exp_tiny_center,
+                    Rect { x: graph_card.x + 8.0, y: graph_card.y + graph_card.h - 15.5, w: graph_card.w - 16.0, h: 12.0 },
                     brush,
                     text_sec,
                 );
             }
-            NetworkExpandedStyle::DualCards => {
-                let gap = 8.0;
-                let cw = (inner_w - gap) * 0.5;
-                let cy = pill.y + 36.0;
-                let ch = 92.0;
-                let cols = [
-                    ("实时下载", dl_s, format!("峰值 {}", peak_dl), format!("累计 {}", tot_dl), dl_col),
-                    ("实时上传", ul_s, format!("峰值 {}", peak_ul), format!("累计 {}", tot_ul), ul_col),
+            NetworkExpandedStyle::CompactStats => {
+                // === WacDesign 2.0 Stacked Horizontal Luminous Fluid Meters ===
+                let gap = 7.0;
+                let row_h = (card_h - gap) * 0.5;
+                let rows = [
+                    ("↓ 下载", &dl_s, speed_log_norm(snap.rx_bps), format!("峰 {} · 累计 {}", peak_dl, tot_dl), dl_rgb, dl_col),
+                    ("↑ 上传", &ul_s, speed_log_norm(snap.tx_bps), format!("峰 {} · 累计 {}", peak_ul, tot_ul), ul_rgb, ul_col),
                 ];
-                for (i, (title, rate, pk, tot, col)) in cols.iter().enumerate() {
-                    let cr = Rect { x: pill.x + pad_x + i as f32 * (cw + gap), y: cy, w: cw, h: ch };
-                    self.draw_sub_card(dc, brush, cr, is_dark, alpha);
+                for (i, (lbl, rate, norm, sub, rgb, col)) in rows.iter().enumerate() {
+                    let rr = Rect {
+                        x: pill.x + pad_x,
+                        y: card_y + (i as f32) * (row_h + gap),
+                        w: inner_w,
+                        h: row_h,
+                    };
+                    self.draw_luminous_bento_card(dc, brush, rr, 13.0, *rgb, is_dark, alpha);
                     self.draw_direct_text(
                         dc,
-                        title,
-                        &self.fmt_micro_label,
-                        Rect { x: cr.x + 8.0, y: cr.y + 9.0, w: cr.w - 16.0, h: 12.0 },
+                        lbl,
+                        &self.fmt_exp_sub,
+                        Rect { x: rr.x + 11.0, y: rr.y + 6.5, w: 54.0, h: 14.0 },
                         brush,
                         *col,
                     );
                     self.draw_direct_text(
                         dc,
                         rate,
-                        &self.fmt_exp_center,
-                        Rect { x: cr.x + 6.0, y: cr.y + 26.0, w: cr.w - 12.0, h: 22.0 },
+                        &self.fmt_exp_hdr_bold,
+                        Rect { x: rr.x + 62.0, y: rr.y + 5.5, w: 96.0, h: 16.0 },
                         brush,
                         text_pri,
                     );
                     self.draw_direct_text(
                         dc,
-                        pk,
-                        &self.fmt_micro_label,
-                        Rect { x: cr.x + 6.0, y: cr.y + 54.0, w: cr.w - 12.0, h: 13.0 },
+                        sub,
+                        &self.fmt_exp_right_sub,
+                        Rect { x: rr.x + 148.0, y: rr.y + 7.0, w: (rr.w - 158.0).max(40.0), h: 13.0 },
                         brush,
                         text_sec,
                     );
-                    self.draw_direct_text(
+                    self.draw_luminous_hbar(
                         dc,
-                        tot,
-                        &self.fmt_micro_label,
-                        Rect { x: cr.x + 6.0, y: cr.y + 70.0, w: cr.w - 12.0, h: 13.0 },
                         brush,
-                        text_sec,
-                    );
-                }
-            }
-            NetworkExpandedStyle::CompactStats => {
-                let bars = [
-                    ("下行速率", &dl_s, speed_log_norm(snap.rx_bps), dl_col),
-                    ("上行速率", &ul_s, speed_log_norm(snap.tx_bps), ul_col),
-                ];
-                for (i, (lbl, val, norm, col)) in bars.iter().enumerate() {
-                    let ry = pill.y + 36.0 + i as f32 * 26.0;
-                    self.draw_direct_text(
-                        dc,
-                        lbl,
-                        &self.fmt_exp_sub,
-                        Rect { x: pill.x + pad_x, y: ry, w: 66.0, h: 14.0 },
-                        brush,
-                        *col,
-                    );
-                    self.draw_direct_text(
-                        dc,
-                        val,
-                        &self.fmt_dual_trail,
-                        Rect { x: pill.x + pad_x + 66.0, y: ry, w: inner_w - 66.0, h: 14.0 },
-                        brush,
-                        text_pri,
-                    );
-                    let by = ry + 16.0;
-                    unsafe {
-                        brush.SetColor(&track_col);
-                        dc.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: pill.x + pad_x, top: by, right: pill.x + pad_x + inner_w, bottom: by + 4.5 },
-                                radiusX: 2.25,
-                                radiusY: 2.25,
-                            },
-                            brush,
-                        );
-                        let fw = (inner_w * norm.clamp(0.0, 1.0)).max(if *norm > 0.01 { 4.5 } else { 0.0 });
-                        if fw > 0.0 {
-                            brush.SetColor(col);
-                            dc.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: D2D_RECT_F { left: pill.x + pad_x, top: by, right: pill.x + pad_x + fw.min(inner_w), bottom: by + 4.5 },
-                                    radiusX: 2.25,
-                                    radiusY: 2.25,
-                                },
-                                brush,
-                            );
-                        }
-                    }
-                }
-                let gap = 7.0;
-                let tw = (inner_w - gap * 2.0) / 3.0;
-                let ty = pill.y + 92.0;
-                let tiles = [("会话下载", tot_dl), ("会话上传", tot_ul), ("峰值下载", peak_dl)];
-                for (i, (lbl, val)) in tiles.iter().enumerate() {
-                    let tr = Rect { x: pill.x + pad_x + i as f32 * (tw + gap), y: ty, w: tw, h: 36.0 };
-                    self.draw_sub_card(dc, brush, tr, is_dark, alpha);
-                    self.draw_direct_text(
-                        dc,
-                        lbl,
-                        &self.fmt_micro_label,
-                        Rect { x: tr.x + 3.0, y: tr.y + 4.0, w: tr.w - 6.0, h: 11.0 },
-                        brush,
-                        text_sec,
-                    );
-                    self.draw_direct_text(
-                        dc,
-                        val,
-                        &self.fmt_exp_center,
-                        Rect { x: tr.x + 3.0, y: tr.y + 16.0, w: tr.w - 6.0, h: 16.0 },
-                        brush,
-                        text_pri,
+                        Rect { x: rr.x + 11.0, y: rr.y + rr.h - 14.0, w: rr.w - 22.0, h: 6.5 },
+                        *norm,
+                        *rgb,
+                        is_dark,
+                        alpha,
                     );
                 }
             }
         }
     }
 
-    fn draw_sub_card(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_card_header(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        pill: Rect,
+        lead_plain: &str,
+        lead_accent: &str,
+        accent_rgb: [f32; 3],
+        center_meta: &str,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let text_pri = primary_text_color(is_dark, alpha);
+        let text_sec = secondary_text_color(is_dark, alpha);
+        let acc = rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.96 * alpha);
+        let pad_x = 14.0;
+        let y = pill.y + 10.5;
+        self.draw_direct_text(
+            dc,
+            lead_plain,
+            &self.fmt_exp_hdr_bold,
+            Rect { x: pill.x + pad_x, y, w: 30.0, h: 17.0 },
+            brush,
+            text_pri,
+        );
+        self.draw_direct_text(
+            dc,
+            lead_accent,
+            &self.fmt_exp_hdr_bold,
+            Rect { x: pill.x + pad_x + 25.0, y, w: 36.0, h: 17.0 },
+            brush,
+            acc,
+        );
+        self.draw_direct_text(
+            dc,
+            center_meta,
+            &self.fmt_exp_meta_center,
+            Rect { x: pill.x + 76.0, y: y + 1.0, w: (pill.w - 122.0).max(40.0), h: 15.0 },
+            brush,
+            text_sec,
+        );
+    }
+
+    /// WacDesign 2.0 Luminous Glass Bento Card (ColorOS Luminous Light-Field × iOS Concentric Glass).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_luminous_bento_card(
         &self,
         dc: &ID2D1DeviceContext5,
         brush: &ID2D1SolidColorBrush,
         rect: Rect,
+        radius: f32,
+        accent_rgb: [f32; 3],
         is_dark: bool,
         alpha: f32,
     ) {
         let rr = D2D1_ROUNDED_RECT {
             rect: rect.d2d(),
-            radiusX: 10.0,
-            radiusY: 10.0,
+            radiusX: radius,
+            radiusY: radius,
         };
-        let fill = if is_dark {
+        let top_col = if is_dark {
+            rgba(
+                accent_rgb[0] * 0.45 + 0.08,
+                accent_rgb[1] * 0.45 + 0.08,
+                accent_rgb[2] * 0.45 + 0.10,
+                0.15 * alpha,
+            )
+        } else {
+            rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.085 * alpha)
+        };
+        let bot_col = if is_dark {
+            rgba(0.06, 0.07, 0.10, 0.24 * alpha)
+        } else {
+            rgba(0.06, 0.08, 0.12, 0.035 * alpha)
+        };
+        let rim_col = if is_dark {
+            rgba(
+                accent_rgb[0] * 0.65 + 0.35,
+                accent_rgb[1] * 0.65 + 0.35,
+                accent_rgb[2] * 0.65 + 0.35,
+                0.24 * alpha,
+            )
+        } else {
+            rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.22 * alpha)
+        };
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: top_col },
+            D2D1_GRADIENT_STOP { position: 1.0, color: bot_col },
+        ];
+        unsafe {
+            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: rect.x, y: rect.y },
+                    endPoint: D2D_POINT_2F { x: rect.x, y: rect.y + rect.h },
+                };
+                if let Ok(lg) = dc.CreateLinearGradientBrush(&props, None, &sc) {
+                    dc.FillRoundedRectangle(&rr, &lg);
+                }
+            } else {
+                brush.SetColor(&top_col);
+                dc.FillRoundedRectangle(&rr, brush);
+            }
+            brush.SetColor(&rim_col);
+            dc.DrawRoundedRectangle(&rr, brush, 0.9, None);
+        }
+    }
+
+    /// WacDesign 2.0 Luminous Vertical Liquid Gauge with glowing bright meniscus cap.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_luminous_vbar(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        rect: Rect,
+        frac: f32,
+        accent_rgb: [f32; 3],
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let r = (rect.w * 0.38).min(5.0);
+        let track_fill = if is_dark {
             rgba(1.0, 1.0, 1.0, 0.055 * alpha)
         } else {
-            rgba(0.08, 0.09, 0.12, 0.045 * alpha)
+            rgba(0.0, 0.0, 0.0, 0.065 * alpha)
         };
-        let border = if is_dark {
-            rgba(1.0, 1.0, 1.0, 0.085 * alpha)
+        let track_rim = rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.24 * alpha);
+        let rr = D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: r, radiusY: r };
+        unsafe {
+            brush.SetColor(&track_fill);
+            dc.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&track_rim);
+            dc.DrawRoundedRectangle(&rr, brush, 0.75, None);
+
+            let clamped = frac.clamp(0.0, 1.0);
+            let fill_h = (rect.h * clamped).max(if clamped > 0.01 { 5.0 } else { 2.5 }).min(rect.h);
+            let fill_top = rect.y + rect.h - fill_h;
+            let fill_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.x + 0.6,
+                    top: fill_top,
+                    right: rect.x + rect.w - 0.6,
+                    bottom: rect.y + rect.h - 0.6,
+                },
+                radiusX: (r - 0.5).max(1.5),
+                radiusY: (r - 0.5).max(1.5),
+            };
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.62 * alpha),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.16 * alpha),
+                },
+            ];
+            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: rect.x, y: fill_top },
+                    endPoint: D2D_POINT_2F { x: rect.x, y: rect.y + rect.h },
+                };
+                if let Ok(lg) = dc.CreateLinearGradientBrush(&props, None, &sc) {
+                    dc.FillRoundedRectangle(&fill_rr, &lg);
+                }
+            }
+            // Soft glow halo + crisp bright meniscus cap line
+            let halo = rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.24 * alpha);
+            brush.SetColor(&halo);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: rect.x + rect.w * 0.5, y: fill_top + 1.0 },
+                    radiusX: rect.w * 0.65,
+                    radiusY: 4.5,
+                },
+                brush,
+            );
+            let cap = rgba(
+                (accent_rgb[0] + 0.45).min(1.0),
+                (accent_rgb[1] + 0.45).min(1.0),
+                (accent_rgb[2] + 0.45).min(1.0),
+                0.96 * alpha,
+            );
+            brush.SetColor(&cap);
+            dc.DrawLine(
+                D2D_POINT_2F { x: rect.x + 1.5, y: fill_top + 0.8 },
+                D2D_POINT_2F { x: rect.x + rect.w - 1.5, y: fill_top + 0.8 },
+                brush,
+                1.6,
+                self.round_stroke.as_ref(),
+            );
+        }
+    }
+
+    /// WacDesign 2.0 Luminous Horizontal Fluid Gauge with glowing right tip.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_luminous_hbar(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        rect: Rect,
+        frac: f32,
+        accent_rgb: [f32; 3],
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let r = rect.h * 0.5;
+        let track_fill = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.08 * alpha)
         } else {
-            rgba(0.08, 0.09, 0.12, 0.085 * alpha)
+            rgba(0.0, 0.0, 0.0, 0.08 * alpha)
         };
         unsafe {
-            brush.SetColor(&fill);
-            dc.FillRoundedRectangle(&rr, brush);
-            brush.SetColor(&border);
-            dc.DrawRoundedRectangle(&rr, brush, 0.85, None);
+            brush.SetColor(&track_fill);
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: r, radiusY: r }, brush);
+            let clamped = frac.clamp(0.0, 1.0);
+            if clamped <= 0.005 {
+                return;
+            }
+            let fw = (rect.w * clamped).max(rect.h).min(rect.w);
+            let fr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: rect.x, top: rect.y, right: rect.x + fw, bottom: rect.y + rect.h },
+                radiusX: r,
+                radiusY: r,
+            };
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.35 * alpha),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(
+                        (accent_rgb[0] + 0.25).min(1.0),
+                        (accent_rgb[1] + 0.25).min(1.0),
+                        (accent_rgb[2] + 0.25).min(1.0),
+                        0.95 * alpha,
+                    ),
+                },
+            ];
+            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: rect.x, y: rect.y },
+                    endPoint: D2D_POINT_2F { x: rect.x + fw, y: rect.y },
+                };
+                if let Ok(lg) = dc.CreateLinearGradientBrush(&props, None, &sc) {
+                    dc.FillRoundedRectangle(&fr, &lg);
+                }
+            }
         }
     }
 
@@ -2662,7 +3370,15 @@ impl WidgetRenderer {
             if clamped <= 0.005 {
                 return;
             }
+            let glow_col = rgba(accent_col.r, accent_col.g, accent_col.b, accent_col.a * 0.22);
             if clamped >= 0.995 {
+                brush.SetColor(&glow_col);
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r },
+                    brush,
+                    stroke_w + 3.2,
+                    None,
+                );
                 brush.SetColor(&accent_col);
                 dc.DrawEllipse(
                     &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r },
@@ -2680,6 +3396,8 @@ impl WidgetRenderer {
                     M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: cx, M32: cy,
                 };
                 dc.SetTransform(&(tr * prev));
+                brush.SetColor(&glow_col);
+                dc.DrawGeometry(&geo, brush, stroke_w + 3.2, self.round_stroke.as_ref());
                 brush.SetColor(&accent_col);
                 dc.DrawGeometry(&geo, brush, stroke_w, self.round_stroke.as_ref());
                 dc.SetTransform(&prev);
@@ -2687,41 +3405,82 @@ impl WidgetRenderer {
         }
     }
 
-    fn draw_sparkline(
+    /// WacDesign 2.0 Area-Filled Luminous Sparkline with soft vertical gradient & glowing terminal dot.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_luminous_sparkline(
         &self,
         dc: &ID2D1DeviceContext5,
         brush: &ID2D1SolidColorBrush,
         rect: Rect,
         values: &[f32; CPU_PULSE_POINTS],
         len: usize,
-        color: D2D1_COLOR_F,
+        accent_rgb: [f32; 3],
+        alpha: f32,
     ) {
         let len = len.min(CPU_PULSE_POINTS);
         let stroke = self.round_stroke.as_ref();
         let bot = rect.y + rect.h;
+        let line_col = rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.94 * alpha);
         unsafe {
-            brush.SetColor(&color);
             if len >= 2 {
                 let step = rect.w / ((CPU_PULSE_POINTS - 1) as f32);
                 let start_idx = CPU_PULSE_POINTS - len;
-                let mut prev = D2D_POINT_2F {
-                    x: rect.x + start_idx as f32 * step,
-                    y: bot - values[0].clamp(0.0, 1.0) * rect.h,
-                };
-                for k in 1..len {
-                    let pt = D2D_POINT_2F {
+                let mut pts = [D2D_POINT_2F::default(); CPU_PULSE_POINTS];
+                for k in 0..len {
+                    pts[k] = D2D_POINT_2F {
                         x: rect.x + (start_idx + k) as f32 * step,
                         y: bot - values[k].clamp(0.0, 1.0) * rect.h,
                     };
-                    dc.DrawLine(prev, pt, brush, 1.6, stroke);
-                    prev = pt;
                 }
-                dc.FillEllipse(
-                    &D2D1_ELLIPSE { point: prev, radiusX: 2.2, radiusY: 2.2 },
-                    brush,
-                );
+
+                // Soft translucent area fill beneath curve
+                if let Some(factory) = &self.d2d_factory {
+                    if let Ok(geo) = factory.CreatePathGeometry() {
+                        if let Ok(sink) = geo.Open() {
+                            sink.BeginFigure(D2D_POINT_2F { x: pts[0].x, y: bot }, D2D1_FIGURE_BEGIN_FILLED);
+                            for pt in pts.iter().take(len) {
+                                sink.AddLine(*pt);
+                            }
+                            sink.AddLine(D2D_POINT_2F { x: pts[len - 1].x, y: bot });
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                let stops = [
+                                    D2D1_GRADIENT_STOP {
+                                        position: 0.0,
+                                        color: rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.24 * alpha),
+                                    },
+                                    D2D1_GRADIENT_STOP {
+                                        position: 1.0,
+                                        color: rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.01 * alpha),
+                                    },
+                                ];
+                                if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                        startPoint: D2D_POINT_2F { x: rect.x, y: rect.y },
+                                        endPoint: D2D_POINT_2F { x: rect.x, y: bot },
+                                    };
+                                    if let Ok(lg) = dc.CreateLinearGradientBrush(&props, None, &sc) {
+                                        dc.FillGeometry(&geo, &lg, None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                brush.SetColor(&line_col);
+                for k in 1..len {
+                    dc.DrawLine(pts[k - 1], pts[k], brush, 1.55, stroke);
+                }
+                let last = pts[len - 1];
+                let halo = rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.28 * alpha);
+                brush.SetColor(&halo);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: last, radiusX: 3.8, radiusY: 3.8 }, brush);
+                brush.SetColor(&line_col);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: last, radiusX: 1.9, radiusY: 1.9 }, brush);
             } else {
                 let y = bot - 1.5;
+                brush.SetColor(&rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.45 * alpha));
                 dc.DrawLine(
                     D2D_POINT_2F { x: rect.x, y },
                     D2D_POINT_2F { x: rect.x + rect.w, y },

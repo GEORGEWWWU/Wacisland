@@ -145,9 +145,9 @@ impl WeatherExpandedStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Atmosphere => "全景氛围卡（默认）",
-            Self::Hourly => "逐时预报卡",
-            Self::Detailed => "气象仪表盘",
+            Self::Atmosphere => "逐时气象卡（默认）",
+            Self::Hourly => "多日温差趋势卡",
+            Self::Detailed => "沉浸气象宫格",
         }
     }
 }
@@ -156,6 +156,14 @@ impl WeatherExpandedStyle {
 pub struct HourlyForecast {
     pub hour_label: String,
     pub temp_c: f32,
+    pub icon: WeatherIcon,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailyForecast {
+    pub day_label: String,
+    pub temp_max_c: f32,
+    pub temp_min_c: f32,
     pub icon: WeatherIcon,
 }
 
@@ -175,6 +183,7 @@ pub struct WeatherData {
     pub pressure_hpa: Option<f32>,
     pub visibility_km: Option<f32>,
     pub hourly: Vec<HourlyForecast>,
+    pub daily: Vec<DailyForecast>,
     pub status_note: String,
     pub needs_key: bool,
 }
@@ -196,6 +205,7 @@ impl Default for WeatherData {
             pressure_hpa: None,
             visibility_km: None,
             hourly: Vec::new(),
+            daily: Vec::new(),
             status_note: "等待获取天气…".to_string(),
             needs_key: false,
         }
@@ -939,7 +949,7 @@ fn fetch_open_meteo(
     deadline: Instant,
 ) -> Result<WeatherData, String> {
     let path = format!(
-        "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure&hourly=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&forecast_days=2&timezone=auto",
+        "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=5&timezone=auto",
         lat, lon
     );
     let headers = format!("User-Agent: {USER_AGENT}\r\nAccept: application/json\r\n");
@@ -998,9 +1008,9 @@ fn fetch_open_meteo(
         .and_then(Value::as_f64)
         .map(|x| x as f32);
 
-    // Extract next 4 real hourly forecasts strictly after current time
+    // Extract next 5 real hourly forecasts strictly after current time
     let cur_time = cur.get("time").and_then(Value::as_str).unwrap_or("");
-    let mut hourly = Vec::with_capacity(4);
+    let mut hourly = Vec::with_capacity(5);
     if let Some(h_obj) = v.get("hourly") {
         if let (Some(times), Some(temps), Some(codes)) = (
             h_obj.get("time").and_then(Value::as_array),
@@ -1025,16 +1035,46 @@ fn fetch_open_meteo(
                     .split('T')
                     .nth(1)
                     .and_then(|t| t.split(':').next())
-                    .map(|hh| format!("{}时", hh))
+                    .map(|hh| format!("{}:00", hh))
                     .unwrap_or_else(|| ts.to_string());
                 hourly.push(HourlyForecast {
                     hour_label,
                     temp_c: ht as f32,
                     icon: h_icon,
                 });
-                if hourly.len() >= 4 {
+                if hourly.len() >= 5 {
                     break;
                 }
+            }
+        }
+    }
+
+    // Extract 5 real daily forecasts (今天 / 明天 / 周X) from the same single request
+    let mut daily = Vec::with_capacity(5);
+    if let Some(d_obj) = v.get("daily") {
+        if let (Some(dates), Some(maxs), Some(mins), Some(codes)) = (
+            d_obj.get("time").and_then(Value::as_array),
+            d_obj.get("temperature_2m_max").and_then(Value::as_array),
+            d_obj.get("temperature_2m_min").and_then(Value::as_array),
+            d_obj.get("weather_code").and_then(Value::as_array),
+        ) {
+            let n = dates.len().min(maxs.len()).min(mins.len()).min(codes.len()).min(5);
+            for i in 0..n {
+                let Some(ds) = dates[i].as_str() else { continue };
+                let (Some(hi), Some(lo)) = (maxs[i].as_f64(), mins[i].as_f64()) else { continue };
+                let dc = codes[i].as_u64().unwrap_or(0) as u32;
+                let (_, d_icon) = wmo_code_to_zh_and_icon(dc, true);
+                let day_label = match i {
+                    0 => "今天".to_string(),
+                    1 => "明天".to_string(),
+                    _ => weekday_label_from_ymd(ds),
+                };
+                daily.push(DailyForecast {
+                    day_label,
+                    temp_max_c: hi as f32,
+                    temp_min_c: lo as f32,
+                    icon: d_icon,
+                });
             }
         }
     }
@@ -1042,12 +1082,13 @@ fn fetch_open_meteo(
     logger::info(
         "WEATHER",
         &format!(
-            "Open-Meteo updated: {} {} {:.0}°C (hum={}%, hourly={})",
+            "Open-Meteo updated: {} {} {:.0}°C (hum={}%, hourly={}, daily={})",
             city,
             cond,
             temp,
             humidity,
-            hourly.len()
+            hourly.len(),
+            daily.len()
         ),
     );
     Ok(WeatherData {
@@ -1065,6 +1106,7 @@ fn fetch_open_meteo(
         pressure_hpa,
         visibility_km: None,
         hourly,
+        daily,
         status_note: format!("已更新 · {} {} {:.0}°C", city, cond, temp.round()),
         needs_key: false,
     })
@@ -1155,6 +1197,7 @@ fn fetch_qweather(
         pressure_hpa,
         visibility_km,
         hourly: Vec::new(),
+        daily: Vec::new(),
         status_note: format!("已更新 · {} {} {:.0}°C", city, text, temp.round()),
         needs_key: false,
     })
@@ -1238,9 +1281,31 @@ fn fetch_openweathermap(
         pressure_hpa,
         visibility_km,
         hourly: Vec::new(),
+        daily: Vec::new(),
         status_note: format!("已更新 · {} {} {:.0}°C", city, cond, temp.round()),
         needs_key: false,
     })
+}
+
+fn weekday_label_from_ymd(ymd: &str) -> String {
+    let mut parts = ymd.split('-');
+    let (Some(y), Some(m), Some(d)) = (
+        parts.next().and_then(|s| s.parse::<i32>().ok()),
+        parts.next().and_then(|s| s.parse::<i32>().ok()),
+        parts.next().and_then(|s| s.parse::<i32>().ok()),
+    ) else {
+        return ymd.to_string();
+    };
+    // Sakamoto's algorithm (0 = Sunday .. 6 = Saturday)
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let mut yy = y;
+    if m < 3 {
+        yy -= 1;
+    }
+    let idx = ((yy + yy / 4 - yy / 100 + yy / 400 + T[(m - 1).clamp(0, 11) as usize] + d) % 7 + 7)
+        % 7;
+    const LABELS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+    LABELS[idx as usize].to_string()
 }
 
 fn degrees_to_wind_dir_zh(deg: f32) -> &'static str {
