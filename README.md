@@ -37,8 +37,6 @@
 
 <img width="1920" height="1080" alt="Wacisland-0 5 0-Liquid-Glass-Poster" src="https://github.com/user-attachments/assets/7b5674df-d3bc-42d3-a758-a2137898eaff" />
 
-<img width="1920" height="1080" alt="Wacisland-0 3 0-Lyric-Transitions" src="https://github.com/user-attachments/assets/9bdfdfee-94fe-4642-baa6-57095d65608f" />
-
 
 
 </div>
