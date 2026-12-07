@@ -20,7 +20,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter3, IDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory2, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
     DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
@@ -277,6 +278,8 @@ pub struct WidgetMonitor {
     prev_cpu: Option<(u64, u64, u64)>,
     prev_cores: [(i64, i64, i64); 64],
     prev_cores_len: usize,
+    dxgi_factory: IDXGIFactory2,
+    active_gpu_id: String,
     gpu_luid: Option<(LUID, u32)>,
     gpu_adapter3: Option<IDXGIAdapter3>,
     prev_gpu_nodes: [i64; 64],
@@ -289,16 +292,22 @@ pub struct WidgetMonitor {
 
 impl WidgetMonitor {
     pub fn new(dxgi_factory: &IDXGIFactory2) -> Self {
-        let (gpu_adapter3, gpu_short_name) = probe_primary_gpu_adapter3(dxgi_factory);
         let mut snapshot = WidgetSnapshot::default();
-        snapshot.gpu_short_name = gpu_short_name;
+        let (gpu_luid, gpu_adapter3) = if let Some(resolved) = probe_gpu_target(dxgi_factory, "") {
+            snapshot.gpu_short_name = resolved.short_name;
+            (Some((resolved.luid, resolved.node_count)), resolved.adapter3)
+        } else {
+            (None, None)
+        };
         Self {
             snapshot,
             last_sample_at: None,
             prev_cpu: None,
             prev_cores: [(0, 0, 0); 64],
             prev_cores_len: 0,
-            gpu_luid: probe_primary_gpu_luid(dxgi_factory),
+            dxgi_factory: dxgi_factory.clone(),
+            active_gpu_id: String::new(),
+            gpu_luid,
             gpu_adapter3,
             prev_gpu_nodes: [0; 64],
             prev_gpu_nodes_len: 0,
@@ -349,6 +358,28 @@ impl WidgetMonitor {
             self.prev_net = None;
             self.primed = false;
             return weather_changed;
+        }
+
+        // 當使用者於設定頁切換監控顯卡時，立即同步更新 WDDM LUID、IDXGIAdapter3 與展開態顯卡簡稱。
+        if want_gpu && !self.active_gpu_id.eq_ignore_ascii_case(&cfg.resource_gpu_id) {
+            if let Some(resolved) = probe_gpu_target(&self.dxgi_factory, &cfg.resource_gpu_id) {
+                self.gpu_luid = Some((resolved.luid, resolved.node_count));
+                self.gpu_adapter3 = resolved.adapter3;
+                self.snapshot.gpu_short_name = resolved.short_name;
+            } else {
+                self.gpu_luid = None;
+                self.gpu_adapter3 = None;
+                self.snapshot.gpu_short_name.clear();
+            }
+            self.active_gpu_id = cfg.resource_gpu_id.clone();
+            self.prev_gpu_nodes_len = 0;
+            self.prev_gpu_at = None;
+            self.snapshot.gpu_percent = 0.0;
+            self.snapshot.gpu_peak_percent = 0.0;
+            self.snapshot.vram_used_gb = 0.0;
+            self.snapshot.vram_total_gb = 0.0;
+            self.last_sample_at = None;
+            self.primed = false;
         }
 
         let now = Instant::now();
@@ -678,35 +709,278 @@ impl Default for D3dkmtQueryStatistics {
     }
 }
 
+#[repr(C)]
+struct D3dkmtOpenAdapterFromLuid {
+    adapter_luid: LUID,
+    h_adapter: u32,
+}
+
+#[repr(C)]
+struct D3dkmtCloseAdapter {
+    h_adapter: u32,
+}
+
+#[repr(C)]
+struct D3dkmtQueryAdapterInfo {
+    h_adapter: u32,
+    query_type: u32,
+    p_private_driver_data: *mut std::ffi::c_void,
+    private_driver_data_size: u32,
+}
+
 #[link(name = "gdi32")]
 extern "system" {
     fn D3DKMTQueryStatistics(stats: *mut D3dkmtQueryStatistics) -> i32;
+    fn D3DKMTOpenAdapterFromLuid(data: *mut D3dkmtOpenAdapterFromLuid) -> i32;
+    fn D3DKMTCloseAdapter(data: *const D3dkmtCloseAdapter) -> i32;
+    fn D3DKMTQueryAdapterInfo(data: *mut D3dkmtQueryAdapterInfo) -> i32;
 }
 
-/// Reuses the existing `GpuContext::dxgi_factory` to get `IDXGIAdapter3` for zero-overhead local VRAM queries.
-fn probe_primary_gpu_adapter3(factory: &IDXGIFactory2) -> (Option<IDXGIAdapter3>, String) {
-    unsafe {
-        let mut idx = 0u32;
-        while let Ok(adapter) = factory.EnumAdapters1(idx) {
-            idx += 1;
-            let Ok(desc) = adapter.GetDesc1() else {
-                continue;
-            };
-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                continue;
-            }
-            let raw_name = String::from_utf16_lossy(
-                &desc.Description[..desc
-                    .Description
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(desc.Description.len())],
-            );
-            let short = shorten_gpu_name(&raw_name);
-            return (adapter.cast::<IDXGIAdapter3>().ok(), short);
+/// WDDM `KMTQAITYPE_ADAPTERTYPE`（type = 15）核心位元旗標解析結果。
+#[derive(Debug, Clone, Copy, Default)]
+struct WddmAdapterType {
+    render_supported: bool,
+    software_device: bool,
+    hybrid_discrete: bool,
+    hybrid_integrated: bool,
+    indirect_display: bool,
+    paravirtualized: bool,
+    compute_only: bool,
+}
+
+impl WddmAdapterType {
+    fn from_bits(bits: u32) -> Self {
+        Self {
+            render_supported: (bits & (1 << 0)) != 0,
+            software_device: (bits & (1 << 2)) != 0,
+            hybrid_discrete: (bits & (1 << 4)) != 0,
+            hybrid_integrated: (bits & (1 << 5)) != 0,
+            indirect_display: (bits & (1 << 6)) != 0,
+            paravirtualized: (bits & (1 << 7)) != 0,
+            compute_only: (bits & (1 << 11)) != 0,
         }
     }
-    (None, String::new())
+
+    /// 排除軟體卡、Indirect Display 虛擬螢幕分身（如串流／虛擬顯示驅動）、半虛擬化與非渲染介面。
+    fn is_excluded_virtual_or_non_render(self) -> bool {
+        self.software_device
+            || self.indirect_display
+            || self.paravirtualized
+            || (!self.render_supported && !self.compute_only)
+    }
+}
+
+fn query_wddm_adapter_type(luid: LUID) -> Option<WddmAdapterType> {
+    const KMTQAITYPE_ADAPTERTYPE: u32 = 15;
+    let mut open = D3dkmtOpenAdapterFromLuid {
+        adapter_luid: luid,
+        h_adapter: 0,
+    };
+    let st_open = unsafe { D3DKMTOpenAdapterFromLuid(&mut open) };
+    if st_open != 0 || open.h_adapter == 0 {
+        return None;
+    }
+
+    let mut bits = 0u32;
+    let mut query = D3dkmtQueryAdapterInfo {
+        h_adapter: open.h_adapter,
+        query_type: KMTQAITYPE_ADAPTERTYPE,
+        p_private_driver_data: (&mut bits as *mut u32).cast(),
+        private_driver_data_size: std::mem::size_of::<u32>() as u32,
+    };
+    let st_query = unsafe { D3DKMTQueryAdapterInfo(&mut query) };
+
+    let close = D3dkmtCloseAdapter {
+        h_adapter: open.h_adapter,
+    };
+    unsafe {
+        let _ = D3DKMTCloseAdapter(&close);
+    }
+
+    if st_query == 0 {
+        Some(WddmAdapterType::from_bits(bits))
+    } else {
+        None
+    }
+}
+
+/// 設定頁「监控显卡」預設自動選項文字。
+pub const GPU_AUTO_LABEL: &str = "自动（最高性能显卡）";
+
+#[derive(Debug, Clone)]
+struct RawGpuAdapter {
+    vendor_id: u32,
+    device_id: u32,
+    subsys_id: u32,
+    revision: u32,
+    description: String,
+    luid: LUID,
+    dedicated_video_memory: usize,
+    node_count: u32,
+    high_perf_rank: Option<u32>,
+    hybrid_discrete: bool,
+    hybrid_integrated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct GpuAdapterInfo {
+    /// 跨重開機穩定的硬體識別碼，格式：`"{vendor:04x}:{device:04x}:{subsys:08x}:{rev:02x}#{ordinal}"`。
+    id: String,
+    name: String,
+    luid: LUID,
+    dedicated_video_memory: usize,
+    node_count: u32,
+    high_perf_rank: Option<u32>,
+    hybrid_discrete: bool,
+    hybrid_integrated: bool,
+}
+
+struct ResolvedGpu {
+    luid: LUID,
+    node_count: u32,
+    adapter3: Option<IDXGIAdapter3>,
+    short_name: String,
+}
+
+/// 依效能優先順序產生升序排序鍵（越小越優先）：
+/// 1. WDDM 核心標註為獨立顯卡（`hybrid_discrete`）者最優先；
+/// 2. 明確標註為整合核顯（`hybrid_integrated`）者靠後；
+/// 3. 專屬顯存 >= 1 GiB 優先於 < 1 GiB（避免未標記 hybrid 或系統省電偏好誤把核顯排前）；
+/// 4. `IDXGIFactory6` `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` 順位越小越優先；
+/// 5. 專屬顯存越大越優先；
+/// 6. WDDM 引擎節點較多者優先。
+fn gpu_perf_sort_key(gpu: &GpuAdapterInfo) -> (bool, bool, bool, u32, usize, u32) {
+    const DISCRETE_VRAM_THRESHOLD: usize = 1024 * 1024 * 1024;
+    let below_1gib = gpu.dedicated_video_memory < DISCRETE_VRAM_THRESHOLD;
+    (
+        !gpu.hybrid_discrete,
+        gpu.hybrid_integrated,
+        below_1gib,
+        gpu.high_perf_rank.unwrap_or(u32::MAX),
+        usize::MAX - gpu.dedicated_video_memory,
+        u32::MAX - gpu.node_count,
+    )
+}
+
+fn build_sorted_gpu_adapters(raw: Vec<RawGpuAdapter>) -> Vec<GpuAdapterInfo> {
+    let mut sig_counts: Vec<((u32, u32, u32, u32), usize)> = Vec::new();
+    let mut name_totals: Vec<(String, usize)> = Vec::new();
+    let mut out: Vec<GpuAdapterInfo> = Vec::with_capacity(raw.len());
+
+    for item in raw {
+        let sig = (item.vendor_id, item.device_id, item.subsys_id, item.revision);
+        let ordinal = if let Some((_, count)) = sig_counts.iter_mut().find(|(k, _)| *k == sig) {
+            let cur = *count;
+            *count += 1;
+            cur
+        } else {
+            sig_counts.push((sig, 1));
+            0
+        };
+        let id = format!(
+            "{:04x}:{:04x}:{:08x}:{:02x}#{}",
+            item.vendor_id, item.device_id, item.subsys_id, item.revision, ordinal
+        );
+        let base_name = {
+            let trimmed = item.description.trim();
+            if trimmed.is_empty() {
+                format!("GPU {:04X}:{:04X}", item.vendor_id, item.device_id)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        if let Some((_, count)) = name_totals.iter_mut().find(|(n, _)| *n == base_name) {
+            *count += 1;
+        } else {
+            name_totals.push((base_name.clone(), 1));
+        }
+        out.push(GpuAdapterInfo {
+            id,
+            name: base_name,
+            luid: item.luid,
+            dedicated_video_memory: item.dedicated_video_memory,
+            node_count: item.node_count,
+            high_perf_rank: item.high_perf_rank,
+            hybrid_discrete: item.hybrid_discrete,
+            hybrid_integrated: item.hybrid_integrated,
+        });
+    }
+
+    let mut name_seen: Vec<(String, usize)> = Vec::new();
+    for gpu in &mut out {
+        let total = name_totals
+            .iter()
+            .find(|(n, _)| *n == gpu.name)
+            .map_or(1, |(_, c)| *c);
+        if total > 1 {
+            let idx = if let Some((_, seen)) = name_seen.iter_mut().find(|(n, _)| *n == gpu.name) {
+                *seen += 1;
+                *seen
+            } else {
+                name_seen.push((gpu.name.clone(), 1));
+                1
+            };
+            gpu.name = format!("{} ({})", gpu.name, idx);
+        }
+    }
+
+    out.sort_by_key(gpu_perf_sort_key);
+    out
+}
+
+fn resolve_gpu_target<'a>(gpus: &'a [GpuAdapterInfo], selected_id: &str) -> Option<&'a GpuAdapterInfo> {
+    if !selected_id.is_empty() {
+        if let Some(hit) = gpus
+            .iter()
+            .find(|g| g.id.eq_ignore_ascii_case(selected_id))
+        {
+            return Some(hit);
+        }
+    }
+    gpus.first()
+}
+
+fn format_gpu_dropdown_choices(gpus: &[GpuAdapterInfo]) -> Vec<(String, String)> {
+    let mut choices = Vec::with_capacity(gpus.len() + 1);
+    choices.push((String::new(), GPU_AUTO_LABEL.to_string()));
+    for gpu in gpus {
+        choices.push((gpu.id.clone(), gpu.name.clone()));
+    }
+    choices
+}
+
+fn query_wddm_adapter_node_count(luid: LUID) -> Option<u32> {
+    const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
+    let mut stats = D3dkmtQueryStatistics {
+        query_type: D3DKMT_QUERYSTATISTICS_ADAPTER,
+        adapter_luid: luid,
+        ..Default::default()
+    };
+    let status = unsafe { D3DKMTQueryStatistics(&mut stats) };
+    if status != 0 {
+        return None;
+    }
+    let node_count = u32::from_ne_bytes([
+        stats.query_result[4],
+        stats.query_result[5],
+        stats.query_result[6],
+        stats.query_result[7],
+    ]);
+    if node_count > 0 && node_count <= 64 {
+        Some(node_count)
+    } else {
+        None
+    }
+}
+
+fn is_software_or_basic_adapter(vendor_id: u32, device_id: u32, flags: u32) -> bool {
+    (flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
+        || (vendor_id == 0x1414 && device_id == 0x008C)
+}
+
+fn utf16_null_terminated_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
 }
 
 fn shorten_gpu_name(raw: &str) -> String {
@@ -726,9 +1000,38 @@ fn shorten_gpu_name(raw: &str) -> String {
     }
 }
 
-/// Reuses the existing `GpuContext::dxgi_factory` (zero extra DXGI factory allocation).
-fn probe_primary_gpu_luid(factory: &IDXGIFactory2) -> Option<(LUID, u32)> {
-    const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
+/// 複用既有 `GpuContext::dxgi_factory`（零額外 DXGI Factory 配置），枚舉所有有效 WDDM 硬體顯卡並依效能排序。
+fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec<((i32, u32), IDXGIAdapter3)>) {
+    let mut high_perf_ranks: Vec<((i32, u32), u32)> = Vec::new();
+    if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
+        unsafe {
+            let mut idx = 0u32;
+            let mut rank = 0u32;
+            while let Ok(adapter) = factory6
+                .EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    idx,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                )
+            {
+                idx += 1;
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if is_software_or_basic_adapter(desc.VendorId, desc.DeviceId, desc.Flags) {
+                    continue;
+                }
+                let key = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+                if !high_perf_ranks.iter().any(|(k, _)| *k == key) {
+                    high_perf_ranks.push((key, rank));
+                    rank += 1;
+                }
+            }
+        }
+    }
+
+    let mut seen_luids: Vec<(i32, u32)> = Vec::new();
+    let mut raw: Vec<RawGpuAdapter> = Vec::new();
+    let mut adapter3_map: Vec<((i32, u32), IDXGIAdapter3)> = Vec::new();
     unsafe {
         let mut idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
@@ -736,28 +1039,68 @@ fn probe_primary_gpu_luid(factory: &IDXGIFactory2) -> Option<(LUID, u32)> {
             let Ok(desc) = adapter.GetDesc1() else {
                 continue;
             };
-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            if is_software_or_basic_adapter(desc.VendorId, desc.DeviceId, desc.Flags) {
                 continue;
             }
-            let mut stats = D3dkmtQueryStatistics {
-                query_type: D3DKMT_QUERYSTATISTICS_ADAPTER,
-                adapter_luid: desc.AdapterLuid,
-                ..Default::default()
-            };
-            if D3DKMTQueryStatistics(&mut stats) == 0 {
-                let node_count = u32::from_ne_bytes([
-                    stats.query_result[4],
-                    stats.query_result[5],
-                    stats.query_result[6],
-                    stats.query_result[7],
-                ]);
-                if node_count > 0 && node_count <= 64 {
-                    return Some((desc.AdapterLuid, node_count));
-                }
+            let key = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+            if seen_luids.contains(&key) {
+                continue;
             }
+            let adapter_type = query_wddm_adapter_type(desc.AdapterLuid);
+            if adapter_type.is_some_and(WddmAdapterType::is_excluded_virtual_or_non_render) {
+                continue;
+            }
+            let Some(node_count) = query_wddm_adapter_node_count(desc.AdapterLuid) else {
+                continue;
+            };
+            seen_luids.push(key);
+            if let Ok(a3) = adapter.cast::<IDXGIAdapter3>() {
+                adapter3_map.push((key, a3));
+            }
+            let high_perf_rank = high_perf_ranks
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, r)| *r);
+            raw.push(RawGpuAdapter {
+                vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                subsys_id: desc.SubSysId,
+                revision: desc.Revision,
+                description: utf16_null_terminated_to_string(&desc.Description),
+                luid: desc.AdapterLuid,
+                dedicated_video_memory: desc.DedicatedVideoMemory,
+                node_count,
+                high_perf_rank,
+                hybrid_discrete: adapter_type.is_some_and(|t| t.hybrid_discrete),
+                hybrid_integrated: adapter_type.is_some_and(|t| t.hybrid_integrated),
+            });
         }
     }
-    None
+
+    (build_sorted_gpu_adapters(raw), adapter3_map)
+}
+
+/// 依使用者指定 `selected_id` 一次解析目標顯卡的 WDDM LUID、`IDXGIAdapter3` 與展開態顯卡簡稱。
+fn probe_gpu_target(factory: &IDXGIFactory2, selected_id: &str) -> Option<ResolvedGpu> {
+    let (gpus, adapter3_map) = enumerate_hardware_gpus(factory);
+    let target = resolve_gpu_target(&gpus, selected_id)?;
+    let key = (target.luid.HighPart, target.luid.LowPart);
+    let adapter3 = adapter3_map
+        .into_iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, a3)| a3);
+    Some(ResolvedGpu {
+        luid: target.luid,
+        node_count: target.node_count,
+        adapter3,
+        short_name: shorten_gpu_name(&target.name),
+    })
+}
+
+/// 回傳設定頁「监控显卡」下拉選項 `(id, label)` 清單；第 0 項固定為自動最高效能顯卡。
+pub fn gpu_dropdown_choices(factory: &IDXGIFactory2) -> Vec<(String, String)> {
+    let (gpus, _) = enumerate_hardware_gpus(factory);
+    format_gpu_dropdown_choices(&gpus)
 }
 
 fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64]) -> usize {
@@ -4941,26 +5284,130 @@ mod tests {
         let n = read_per_core_times(&mut cores);
         assert!(n > 0);
 
-        // Verify x64 D3DKMT_QUERYSTATISTICS layout: QueryNode.NodeId starts at offset 800 (24 + 776).
+        // Verify x64 D3DKMT_QUERYSTATISTICS layout: QueryNode.NodeId starts at offset 800 (24 + 776),
+        // and D3DKMT_QUERYADAPTERINFO is 24 bytes on x64.
         let stats = D3dkmtQueryStatistics::default();
         let base = (&stats as *const D3dkmtQueryStatistics) as usize;
         let param_off = (&stats.query_param as *const [u32; 8]) as usize - base;
         assert_eq!(param_off, 800);
+        assert_eq!(std::mem::size_of::<D3dkmtQueryAdapterInfo>(), 24);
 
         // Verify WDDM GPU node queries succeed on machines with a hardware GPU (skipped on headless CI).
         if let Ok(factory) = unsafe {
             windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory2>()
         } {
-            if let Some((luid, node_count)) = probe_primary_gpu_luid(&factory) {
+            let choices = gpu_dropdown_choices(&factory);
+            assert!(!choices.is_empty());
+            assert_eq!(choices[0], (String::new(), GPU_AUTO_LABEL.to_string()));
+
+            if let Some(resolved) = probe_gpu_target(&factory, "") {
                 let mut nodes = [0i64; 64];
-                let ok_count = read_gpu_node_running_times(luid, node_count, &mut nodes);
+                let ok_count =
+                    read_gpu_node_running_times(resolved.luid, resolved.node_count, &mut nodes);
                 assert!(
                     ok_count > 0,
                     "D3DKMTQueryStatistics NODE query failed for all {} nodes",
-                    node_count
+                    resolved.node_count
                 );
             }
         }
+    }
+
+    #[test]
+    fn gpu_selection_prefers_high_performance_and_honors_manual_choice() {
+        // 0. WDDM AdapterType 位元解析：實體獨顯放行、IndirectDisplay 虛擬螢幕分身排除
+        let real_dgpu = WddmAdapterType::from_bits(0x0000_231B);
+        assert!(real_dgpu.render_supported);
+        assert!(real_dgpu.hybrid_discrete);
+        assert!(!real_dgpu.is_excluded_virtual_or_non_render());
+
+        let indirect_virtual = WddmAdapterType::from_bits(0x0000_0342);
+        assert!(!indirect_virtual.render_supported);
+        assert!(indirect_virtual.indirect_display);
+        assert!(indirect_virtual.is_excluded_virtual_or_non_render());
+
+        let mk = |vendor_id,
+                  device_id,
+                  desc: &str,
+                  low_luid,
+                  vram_mb: usize,
+                  nodes,
+                  rank,
+                  hybrid_discrete,
+                  hybrid_integrated| {
+            RawGpuAdapter {
+                vendor_id,
+                device_id,
+                subsys_id: 0x1000_0001,
+                revision: 0x01,
+                description: desc.to_string(),
+                luid: LUID {
+                    LowPart: low_luid,
+                    HighPart: 0,
+                },
+                dedicated_video_memory: vram_mb * 1024 * 1024,
+                node_count: nodes,
+                high_perf_rank: rank,
+                hybrid_discrete,
+                hybrid_integrated,
+            }
+        };
+
+        // 1. 雙顯卡筆電（Intel 128MB 核顯在 EnumAdapters idx=0、RTX 8GB 獨顯在 idx=1）→ 預設必選獨顯
+        let hybrid = build_sorted_gpu_adapters(vec![
+            mk(0x8086, 0x46A6, "Intel(R) Iris(R) Xe Graphics", 10, 128, 6, Some(1), false, true),
+            mk(0x10DE, 0x28E0, "NVIDIA GeForce RTX 4060 Laptop GPU", 20, 8192, 10, Some(0), true, false),
+        ]);
+        let auto_hit = resolve_gpu_target(&hybrid, "").expect("auto gpu");
+        assert_eq!(auto_hit.luid.LowPart, 20);
+        assert_eq!(auto_hit.name, "NVIDIA GeForce RTX 4060 Laptop GPU");
+
+        // 2. 即使系統省電偏好把核顯排成 rank=0，>=1GiB 獨顯仍優先於 128MB 核顯
+        let power_save_pref = build_sorted_gpu_adapters(vec![
+            mk(0x8086, 0x46A6, "Intel(R) UHD Graphics", 11, 128, 6, Some(0), false, false),
+            mk(0x10DE, 0x2782, "NVIDIA GeForce RTX 4070 Ti", 21, 12288, 12, Some(1), false, false),
+        ]);
+        assert_eq!(resolve_gpu_target(&power_save_pref, "").unwrap().luid.LowPart, 21);
+
+        // 3. AMD 8GB 大 UMA 核顯（hybrid_integrated=true）+ RTX 8GB 獨顯（hybrid_discrete=true）→ 必選獨顯
+        let uma_and_dgpu = build_sorted_gpu_adapters(vec![
+            mk(0x1002, 0x15BF, "AMD Radeon 780M Graphics", 12, 8192, 8, Some(0), false, true),
+            mk(0x10DE, 0x28E0, "NVIDIA GeForce RTX 4060 Laptop GPU", 22, 8192, 10, Some(1), true, false),
+        ]);
+        assert_eq!(resolve_gpu_target(&uma_and_dgpu, "").unwrap().luid.LowPart, 22);
+
+        // 4. 純核顯筆電 → 正常選中唯一核顯
+        let igpu_only = build_sorted_gpu_adapters(vec![
+            mk(0x8086, 0x9A49, "Intel(R) Iris(R) Xe Graphics", 30, 128, 6, Some(0), false, true),
+        ]);
+        assert_eq!(resolve_gpu_target(&igpu_only, "").unwrap().luid.LowPart, 30);
+
+        // 5. 同型號雙獨顯 → 名稱附 (1)/(2) 且 id 以 #0/#1 區分
+        let dual_same = build_sorted_gpu_adapters(vec![
+            mk(0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", 40, 24576, 12, Some(0), true, false),
+            mk(0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", 41, 24576, 12, Some(1), true, false),
+        ]);
+        assert_eq!(dual_same[0].name, "NVIDIA GeForce RTX 4090 (1)");
+        assert_eq!(dual_same[1].name, "NVIDIA GeForce RTX 4090 (2)");
+        assert_ne!(dual_same[0].id, dual_same[1].id);
+
+        // 6. 手動指定核顯 ID → 準確鎖定核顯；指定無效／已拔除 ID → 安全回退最高效能顯卡
+        let igpu_id = hybrid[1].id.clone();
+        assert_eq!(resolve_gpu_target(&hybrid, &igpu_id).unwrap().luid.LowPart, 10);
+        assert_eq!(
+            resolve_gpu_target(&hybrid, "dead:beef:00000000:00#0")
+                .unwrap()
+                .luid
+                .LowPart,
+            20
+        );
+
+        // 7. 下拉清單格式：第 0 項為自動最高效能，其後依效能順序列出硬體顯卡
+        let choices = format_gpu_dropdown_choices(&hybrid);
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0], (String::new(), GPU_AUTO_LABEL.to_string()));
+        assert_eq!(choices[1].1, "NVIDIA GeForce RTX 4060 Laptop GPU");
+        assert_eq!(choices[2].1, "Intel(R) Iris(R) Xe Graphics");
     }
 
     #[test]

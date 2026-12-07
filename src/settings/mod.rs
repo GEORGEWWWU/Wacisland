@@ -21,7 +21,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
-use windows::Win32::Graphics::Dxgi::{IDXGISwapChain1, DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -109,6 +111,7 @@ pub enum DropdownKind {
     ResourceExpandedStyle,
     NetworkExpandedStyle,
     WeatherExpandedStyle,
+    ResourceGpu,
 }
 
 impl DropdownKind {
@@ -185,6 +188,7 @@ impl DropdownKind {
                 "多日温差趋势卡（默认）",
                 "沉浸气象宫格",
             ],
+            Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
         }
     }
 
@@ -293,6 +297,7 @@ impl DropdownKind {
                 .iter()
                 .position(|&s| s == cfg.weather_expanded_style)
                 .unwrap_or(0),
+            Self::ResourceGpu => 0,
         }
     }
 
@@ -418,7 +423,7 @@ impl DropdownKind {
                     return true;
                 }
             }
-            Self::TargetMonitor | Self::SmtcSession => {}
+            Self::TargetMonitor | Self::SmtcSession | Self::ResourceGpu => {}
             Self::LyricSourceMode => {
                 let v = if idx == 0 {
                     LyricSourceMode::Auto
@@ -570,6 +575,7 @@ pub enum ResetField {
     ResourceWidgetEnabled,
     ResourceShowCpu,
     ResourceShowGpu,
+    ResourceGpu,
     ResourceShowRam,
     ResourceStyle,
     ResourceExpandedStyle,
@@ -673,6 +679,7 @@ impl ResetField {
             }
             Self::ResourceShowCpu => cfg.resource_show_cpu != def.resource_show_cpu,
             Self::ResourceShowGpu => cfg.resource_show_gpu != def.resource_show_gpu,
+            Self::ResourceGpu => !cfg.resource_gpu_id.is_empty(),
             Self::ResourceShowRam => cfg.resource_show_ram != def.resource_show_ram,
             Self::ResourceStyle => cfg.resource_style != def.resource_style,
             Self::ResourceExpandedStyle => {
@@ -782,6 +789,7 @@ impl ResetField {
             }
             Self::ResourceShowCpu => cfg.resource_show_cpu = def.resource_show_cpu,
             Self::ResourceShowGpu => cfg.resource_show_gpu = def.resource_show_gpu,
+            Self::ResourceGpu => cfg.resource_gpu_id = def.resource_gpu_id,
             Self::ResourceShowRam => cfg.resource_show_ram = def.resource_show_ram,
             Self::ResourceStyle => cfg.resource_style = def.resource_style,
             Self::ResourceExpandedStyle => {
@@ -942,6 +950,8 @@ pub struct SettingsWindow {
     open_dropdown: Option<(DropdownKind, Rect)>,
     smtc_session_choices: Vec<(String, String)>,
     monitor_choices: Vec<(String, String)>,
+    dxgi_factory: IDXGIFactory2,
+    gpu_choices: Vec<(String, String)>,
     reset_confirm_pending: bool,
     last_dark_applied: bool,
     last_activity_at: Instant,
@@ -1147,6 +1157,8 @@ impl SettingsWindow {
                 open_dropdown: None,
                 smtc_session_choices: Vec::new(),
                 monitor_choices: crate::display::monitor_dropdown_choices(),
+                dxgi_factory: gpu.dxgi_factory.clone(),
+                gpu_choices: crate::widgets::gpu_dropdown_choices(&gpu.dxgi_factory),
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
                 last_activity_at: Instant::now(),
@@ -1197,6 +1209,10 @@ impl SettingsWindow {
 
     pub fn refresh_monitors(&mut self) {
         self.monitor_choices = crate::display::monitor_dropdown_choices();
+    }
+
+    fn refresh_gpus(&mut self) {
+        self.gpu_choices = crate::widgets::gpu_dropdown_choices(&self.dxgi_factory);
     }
 
     pub fn focus(&mut self) {
@@ -1493,6 +1509,24 @@ impl SettingsWindow {
                 }
                 return SettingsAction::None;
             }
+            if kind == DropdownKind::ResourceGpu {
+                if let Some((gpu_id, label)) = self.gpu_choices.get(idx) {
+                    if !cfg.resource_gpu_id.eq_ignore_ascii_case(gpu_id) {
+                        cfg.resource_gpu_id = gpu_id.clone();
+                        cfg.save();
+                        logger::info(
+                            "SETTINGS",
+                            &format!(
+                                "Resource GPU -> {} ({})",
+                                label,
+                                if gpu_id.is_empty() { "auto" } else { gpu_id }
+                            ),
+                        );
+                        return SettingsAction::ConfigChanged;
+                    }
+                }
+                return SettingsAction::None;
+            }
             if kind.apply_index(idx, cfg) {
                 cfg.save();
                 logger::info(
@@ -1509,6 +1543,8 @@ impl SettingsWindow {
             } else if let Some(anchor) = self.slider_rect(hit) {
                 if kind == DropdownKind::TargetMonitor {
                     self.refresh_monitors();
+                } else if kind == DropdownKind::ResourceGpu {
+                    self.refresh_gpus();
                 }
                 self.open_dropdown = Some((kind, anchor));
             }
@@ -2400,8 +2436,6 @@ impl SettingsWindow {
                     );
                 }
                 SettingsTab::WidgetResource => {
-                    self.max_scroll_y = 0.0;
-                    self.scroll_y = 0.0;
                     self.render_resource_widget_tab(content_x, content_w, cfg, &theme);
                 }
                 SettingsTab::WidgetNetwork => {
@@ -2456,16 +2490,27 @@ impl SettingsWindow {
                             .map(|(_, label)| label.clone())
                             .collect()
                     }
+                } else if kind == DropdownKind::ResourceGpu {
+                    if self.gpu_choices.is_empty() {
+                        vec![crate::widgets::GPU_AUTO_LABEL.to_string()]
+                    } else {
+                        self.gpu_choices
+                            .iter()
+                            .map(|(_, label)| label.clone())
+                            .collect()
+                    }
                 } else {
                     Vec::new()
                 };
                 let label_refs: Vec<&str> = dynamic_labels.iter().map(String::as_str).collect();
-                let options: &[&str] =
-                    if kind == DropdownKind::SmtcSession || kind == DropdownKind::TargetMonitor {
-                        &label_refs
-                    } else {
-                        kind.options()
-                    };
+                let options: &[&str] = if kind == DropdownKind::SmtcSession
+                    || kind == DropdownKind::TargetMonitor
+                    || kind == DropdownKind::ResourceGpu
+                {
+                    &label_refs
+                } else {
+                    kind.options()
+                };
                 let multi_selected: Vec<usize> = if kind == DropdownKind::SmtcSession {
                     display_order
                         .iter()
@@ -2491,6 +2536,17 @@ impl SettingsWindow {
                             .iter()
                             .position(|(id, _)| {
                                 !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id)
+                            })
+                            .unwrap_or(usize::MAX)
+                    }
+                } else if kind == DropdownKind::ResourceGpu {
+                    if cfg.resource_gpu_id.is_empty() {
+                        0
+                    } else {
+                        self.gpu_choices
+                            .iter()
+                            .position(|(id, _)| {
+                                !id.is_empty() && id.eq_ignore_ascii_case(&cfg.resource_gpu_id)
                             })
                             .unwrap_or(usize::MAX)
                     }
@@ -4304,15 +4360,29 @@ impl SettingsWindow {
             theme.text_primary,
         );
 
+        let clip_top = 48.0;
+        let clip_bottom = SETTINGS_H_DIP - 10.0;
+        unsafe {
+            self.dc.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: cx - 2.0,
+                    top: clip_top,
+                    right: cx + cw + 2.0,
+                    bottom: clip_bottom,
+                },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
         let row_h = 44.0;
         let card1 = Rect {
             x: cx,
-            y: 50.0,
+            y: 50.0 - self.scroll_y,
             w: cw,
-            h: row_h * 4.0,
+            h: row_h * 5.0,
         };
         draw_card(&self.dc, card1, theme);
-        let rows = [
+        let top_rows = [
             (
                 IconKind::Gauge,
                 "开启资源监控",
@@ -4337,16 +4407,8 @@ impl SettingsWindow {
                 ResetField::ResourceShowGpu,
                 cfg.resource_show_gpu,
             ),
-            (
-                IconKind::Layers,
-                "显示内存占用",
-                "实时采样物理内存占用百分比（圆环显示 R）",
-                ControlId::ToggleResourceRam,
-                ResetField::ResourceShowRam,
-                cfg.resource_show_ram,
-            ),
         ];
-        for (i, (icon, title, desc, control, reset, enabled)) in rows.into_iter().enumerate() {
+        for (i, (icon, title, desc, control, reset, enabled)) in top_rows.into_iter().enumerate() {
             let row = Rect {
                 y: card1.y + row_h * i as f32,
                 h: row_h,
@@ -4373,10 +4435,12 @@ impl SettingsWindow {
                 w: 38.0,
                 h: 20.0,
             };
-            self.zones.push(HitZone {
-                id: control,
-                rect: toggle,
-            });
+            if toggle.y + toggle.h > clip_top && toggle.y < clip_bottom {
+                self.zones.push(HitZone {
+                    id: control,
+                    rect: toggle,
+                });
+            }
             draw_toggle(
                 &self.dc,
                 toggle,
@@ -4384,8 +4448,112 @@ impl SettingsWindow {
                 self.hovered == Some(control),
                 theme,
             );
-            self.push_reset_btn(row, reset, cfg, theme);
+            self.push_reset_btn_clipped(row, reset, cfg, theme, clip_top);
         }
+
+        // Row 3: 监控显卡选择（位于「显示 GPU 占用」正下方，默认自动最高性能显卡）
+        let gpu_row = Rect {
+            y: card1.y + row_h * 3.0,
+            h: row_h,
+            ..card1
+        };
+        self.draw_divider(card1.x + 12.0, gpu_row.y, card1.w - 24.0, theme);
+        let gpu_match = if cfg.resource_gpu_id.is_empty() {
+            Some(crate::widgets::GPU_AUTO_LABEL)
+        } else {
+            self.gpu_choices
+                .iter()
+                .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&cfg.resource_gpu_id))
+                .map(|(_, label)| label.as_str())
+        };
+        let gpu_missing = !cfg.resource_gpu_id.is_empty() && gpu_match.is_none();
+        let gpu_label = gpu_match.unwrap_or("原显卡不可用（已回退自动）");
+        let gpu_sub = if gpu_missing {
+            "原选显卡不可用，已自动回退最高性能显卡".to_string()
+        } else if cfg.resource_gpu_id.is_empty() {
+            if let Some((_, default_name)) = self.gpu_choices.get(1) {
+                format!("当前自动选中：{}", default_name)
+            } else {
+                "默认自动选择最高性能显卡，可手动指定监控目标".to_string()
+            }
+        } else {
+            "已手动指定监控显卡，点右侧重置可恢复自动".to_string()
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            gpu_row,
+            IconKind::Monitor,
+            "监控显卡",
+            &gpu_sub,
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            274.0,
+        );
+        let dd_gpu = Rect {
+            x: gpu_row.x + gpu_row.w - 264.0,
+            y: gpu_row.y + (row_h - 26.0) * 0.5,
+            w: 224.0,
+            h: 26.0,
+        };
+        if dd_gpu.y + dd_gpu.h > clip_top && dd_gpu.y < clip_bottom {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::ResourceGpu),
+                rect: dd_gpu,
+            });
+        }
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_gpu,
+            gpu_label,
+            matches!(self.open_dropdown, Some((DropdownKind::ResourceGpu, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::ResourceGpu)),
+            theme,
+            &self.fmt_nav,
+        );
+        self.push_reset_btn_clipped(gpu_row, ResetField::ResourceGpu, cfg, theme, clip_top);
+
+        // Row 4: 显示内存占用
+        let ram_row = Rect {
+            y: card1.y + row_h * 4.0,
+            h: row_h,
+            ..card1
+        };
+        self.draw_divider(card1.x + 12.0, ram_row.y, card1.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            ram_row,
+            IconKind::Layers,
+            "显示内存占用",
+            "实时采样物理内存占用百分比（圆环显示 R）",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            88.0,
+        );
+        let ram_toggle = Rect {
+            x: ram_row.x + ram_row.w - 78.0,
+            y: ram_row.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        if ram_toggle.y + ram_toggle.h > clip_top && ram_toggle.y < clip_bottom {
+            self.zones.push(HitZone {
+                id: ControlId::ToggleResourceRam,
+                rect: ram_toggle,
+            });
+        }
+        draw_toggle(
+            &self.dc,
+            ram_toggle,
+            cfg.resource_show_ram,
+            self.hovered == Some(ControlId::ToggleResourceRam),
+            theme,
+        );
+        self.push_reset_btn_clipped(ram_row, ResetField::ResourceShowRam, cfg, theme, clip_top);
 
         // Style selector card (3x2 grid: 4 classic styles + CoreMatrix + CpuPulse)
         let style_card = Rect {
@@ -4413,7 +4581,7 @@ impl SettingsWindow {
             &self.fmt_row_sub,
             48.0,
         );
-        self.push_reset_btn(style_hdr, ResetField::ResourceStyle, cfg, theme);
+        self.push_reset_btn_clipped(style_hdr, ResetField::ResourceStyle, cfg, theme, clip_top);
 
         let pad_x = 12.0;
         let gap = 7.0;
@@ -4430,7 +4598,9 @@ impl SettingsWindow {
                 h: tile_h,
             };
             let id = ControlId::SelectResourceStyle(*style);
-            self.zones.push(HitZone { id, rect: tr });
+            if tr.y + tr.h > clip_top && tr.y < clip_bottom {
+                self.zones.push(HitZone { id, rect: tr });
+            }
             let selected = cfg.resource_style == *style;
             let hovered = self.hovered == Some(id);
             fill_rr(
@@ -4519,32 +4689,42 @@ impl SettingsWindow {
             w: 170.0,
             h: 26.0,
         };
-        self.zones.push(HitZone {
-            id: ControlId::Dropdown(DropdownKind::ResourceExpandedStyle),
-            rect: dd_res_exp,
-        });
+        if dd_res_exp.y + dd_res_exp.h > clip_top && dd_res_exp.y < clip_bottom {
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::ResourceExpandedStyle),
+                rect: dd_res_exp,
+            });
+        }
         draw_dropdown(
             &self.dc,
             &mut self.svg,
             dd_res_exp,
             cfg.resource_expanded_style.label_zh(),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ResourceExpandedStyle)),
             self.open_dropdown
                 .is_some_and(|(k, _)| k == DropdownKind::ResourceExpandedStyle),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::ResourceExpandedStyle)),
             theme,
             &self.fmt_btn,
         );
-        self.push_reset_btn(exp_card, ResetField::ResourceExpandedStyle, cfg, theme);
+        self.push_reset_btn_clipped(exp_card, ResetField::ResourceExpandedStyle, cfg, theme, clip_top);
 
         // Order control card (< >)
+        let order_y = exp_card.y + exp_card.h + 10.0;
         self.render_widget_order_card(
             cx,
-            exp_card.y + exp_card.h + 10.0,
+            order_y,
             cw,
             WidgetKind::Resource,
             cfg,
             theme,
         );
+        let total_bottom = order_y + 48.0 + self.scroll_y;
+        self.max_scroll_y = (total_bottom - (SETTINGS_H_DIP - 20.0)).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        unsafe {
+            self.dc.PopAxisAlignedClip();
+        }
     }
 
     fn render_network_widget_tab(

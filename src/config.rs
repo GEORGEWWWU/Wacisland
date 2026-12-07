@@ -260,6 +260,7 @@ pub struct AppConfig {
     pub resource_widget_enabled: bool,
     pub resource_show_cpu: bool,
     pub resource_show_gpu: bool,
+    pub resource_gpu_id: String,
     pub resource_show_ram: bool,
     pub resource_style: ResourceWidgetStyle,
     pub resource_expanded_style: ResourceExpandedStyle,
@@ -347,6 +348,7 @@ impl Default for AppConfig {
             resource_widget_enabled: false,
             resource_show_cpu: true,
             resource_show_gpu: true,
+            resource_gpu_id: String::new(),
             resource_show_ram: true,
             resource_style: ResourceWidgetStyle::Rings,
             resource_expanded_style: ResourceExpandedStyle::TriRings,
@@ -794,5 +796,18 @@ mod tests {
         assert_eq!(parsed.widget_order, vec![WidgetKind::Network]);
         parsed.set_widget_enabled(WidgetKind::Resource, true);
         assert_eq!(parsed.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
+    }
+
+    #[test]
+    fn resource_gpu_id_defaults_empty_and_round_trips() {
+        let legacy: AppConfig = serde_json::from_str("{}").expect("deserialize legacy config");
+        assert!(legacy.resource_gpu_id.is_empty());
+
+        let mut cfg = AppConfig::default();
+        assert!(cfg.resource_gpu_id.is_empty());
+        cfg.resource_gpu_id = "10de:2782:12345678:a1#0".to_string();
+        let json = serde_json::to_string(&cfg).expect("serialize resource_gpu_id");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize resource_gpu_id");
+        assert_eq!(parsed.resource_gpu_id, "10de:2782:12345678:a1#0");
     }
 }
