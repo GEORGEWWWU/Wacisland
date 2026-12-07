@@ -2402,13 +2402,44 @@ fn idle_pill_dimensions(cfg: &AppConfig) -> (f32, f32, f32) {
     let r = h * 0.5;
     let w = match cfg.idle_content {
         IdleContent::Blank => 90.0, // ~3.46:1 authentic iOS cutout proportion
-        IdleContent::Time => {
-            if cfg.use_24h_time {
-                120.0 // e.g. "12月2日 00:42" (-34px vs old 154px)
-            } else {
-                134.0 // e.g. "12月2日 12:42 AM" (-20px vs old 154px)
+        IdleContent::Time => match cfg.idle_time_style {
+            crate::config::IdleTimeStyle::MonthDayCn => {
+                if cfg.use_24h_time {
+                    120.0 // e.g. "12月2日 00:42"
+                } else {
+                    134.0 // e.g. "12月2日 12:42 AM"
+                }
             }
-        }
+            crate::config::IdleTimeStyle::YearMonthDaySlash
+            | crate::config::IdleTimeStyle::YearMonthDayDash => {
+                if cfg.use_24h_time {
+                    138.0 // e.g. "2026/12/07 00:42"
+                } else {
+                    156.0 // e.g. "2026/12/07 12:42 AM"
+                }
+            }
+            crate::config::IdleTimeStyle::MonthDaySlash => {
+                if cfg.use_24h_time {
+                    104.0 // e.g. "12/07 00:42"
+                } else {
+                    122.0 // e.g. "12/07 12:42 AM"
+                }
+            }
+            crate::config::IdleTimeStyle::MonthDayWeek => {
+                if cfg.use_24h_time {
+                    150.0 // e.g. "12月7日 周一 00:42"
+                } else {
+                    168.0 // e.g. "12月7日 周一 12:42 AM"
+                }
+            }
+            crate::config::IdleTimeStyle::TimeOnly => {
+                if cfg.use_24h_time {
+                    90.0 // e.g. "00:42"
+                } else {
+                    98.0 // e.g. "12:42 AM"
+                }
+            }
+        },
         IdleContent::Xiaoyu => XIAOYU_COMPACT_REST_W,
     };
     (w, h, r)

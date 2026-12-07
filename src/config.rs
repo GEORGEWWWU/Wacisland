@@ -109,6 +109,16 @@ pub enum SideIdleContent {
     Blank,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdleTimeStyle {
+    MonthDayCn,
+    YearMonthDaySlash,
+    MonthDaySlash,
+    YearMonthDayDash,
+    MonthDayWeek,
+    TimeOnly,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LyricSourceMode {
     Auto,
@@ -180,6 +190,7 @@ pub struct AppConfig {
     pub idle_content: IdleContent,
     pub side_idle_content: SideIdleContent,
     pub use_24h_time: bool,
+    pub idle_time_style: IdleTimeStyle,
     pub show_compact_title: bool,
     pub show_when_idle: bool,
     pub show_visualizer: bool,
@@ -264,6 +275,7 @@ impl Default for AppConfig {
             idle_content: IdleContent::Xiaoyu,
             side_idle_content: SideIdleContent::Xiaoyu,
             use_24h_time: true,
+            idle_time_style: IdleTimeStyle::MonthDayCn,
             show_compact_title: true,
             show_when_idle: true,
             show_visualizer: true,

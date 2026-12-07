@@ -3139,7 +3139,7 @@ impl IslandRenderer {
         }
     }
     fn draw_idle_clock(&self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, pill: Rect, alpha: f32) {
-        let (clock, _) = current_local_time_strings(cfg.use_24h_time);
+        let (clock, _) = current_local_time_strings(cfg.use_24h_time, cfg.idle_time_style);
         let tone = if cfg.is_dark_effective() { 0.96 } else { 0.09 };
         let center_x = pill.x + pill.w * 0.5;
         unsafe {
@@ -4424,7 +4424,8 @@ impl IslandRenderer {
                     }
                 }
             } else if !side_mode {
-                let (time_str, date_str) = current_local_time_strings(cfg.use_24h_time);
+                let (time_str, date_str) =
+                    current_local_time_strings(cfg.use_24h_time, cfg.idle_time_style);
                 unsafe {
                     self.solid_brush.SetColor(&fg_primary);
                     let r1 = D2D_RECT_F {
@@ -4866,25 +4867,17 @@ fn format_mmss(secs: f64) -> String {
     format!("{:02}:{:02}", m, s)
 }
 
-fn current_local_time_strings(use_24h: bool) -> (String, String) {
-    let st = unsafe { GetLocalTime() };
-    let compact = if use_24h {
-        format!(
-            "{}月{}日 {:02}:{:02}",
-            st.wMonth, st.wDay, st.wHour, st.wMinute
-        )
-    } else {
-        let h12 = match st.wHour % 12 {
-            0 => 12,
-            h => h,
-        };
-        let meridiem = if st.wHour < 12 { "AM" } else { "PM" };
-        format!(
-            "{}月{}日 {:02}:{:02} {}",
-            st.wMonth, st.wDay, h12, st.wMinute, meridiem
-        )
-    };
-    let week = match st.wDayOfWeek {
+fn format_local_time_strings(
+    year: u16,
+    month: u16,
+    day: u16,
+    day_of_week: u16,
+    hour: u16,
+    minute: u16,
+    use_24h: bool,
+    style: crate::config::IdleTimeStyle,
+) -> (String, String) {
+    let week = match day_of_week {
         0 => "周日",
         1 => "周一",
         2 => "周二",
@@ -4893,8 +4886,51 @@ fn current_local_time_strings(use_24h: bool) -> (String, String) {
         5 => "周五",
         _ => "周六",
     };
-    let date = format!("{}月{}日 {}", st.wMonth, st.wDay, week);
+    let time_part = if use_24h {
+        format!("{:02}:{:02}", hour, minute)
+    } else {
+        let h12 = match hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        let meridiem = if hour < 12 { "AM" } else { "PM" };
+        format!("{:02}:{:02} {}", h12, minute, meridiem)
+    };
+    let compact = match style {
+        crate::config::IdleTimeStyle::MonthDayCn => format!("{}月{}日 {}", month, day, time_part),
+        crate::config::IdleTimeStyle::YearMonthDaySlash => {
+            format!("{:04}/{:02}/{:02} {}", year, month, day, time_part)
+        }
+        crate::config::IdleTimeStyle::MonthDaySlash => {
+            format!("{:02}/{:02} {}", month, day, time_part)
+        }
+        crate::config::IdleTimeStyle::YearMonthDayDash => {
+            format!("{:04}-{:02}-{:02} {}", year, month, day, time_part)
+        }
+        crate::config::IdleTimeStyle::MonthDayWeek => {
+            format!("{}月{}日 {} {}", month, day, week, time_part)
+        }
+        crate::config::IdleTimeStyle::TimeOnly => time_part,
+    };
+    let date = format!("{}月{}日 {}", month, day, week);
     (compact, date)
+}
+
+fn current_local_time_strings(
+    use_24h: bool,
+    style: crate::config::IdleTimeStyle,
+) -> (String, String) {
+    let st = unsafe { GetLocalTime() };
+    format_local_time_strings(
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wDayOfWeek,
+        st.wHour,
+        st.wMinute,
+        use_24h,
+        style,
+    )
 }
 
 /// Clean non-duplicated local date + weekday + clock subline for Xiaoyu's expanded idle card.
@@ -5083,4 +5119,34 @@ unsafe fn set_effect_u32(effect: &ID2D1Effect, prop: u32, val: u32) -> windows::
         windows::Win32::Graphics::Direct2D::D2D1_PROPERTY_TYPE_UINT32,
         &val.to_le_bytes(),
     )
+}
+
+#[cfg(test)]
+mod idle_time_tests {
+    use super::*;
+    use crate::config::IdleTimeStyle;
+
+    #[test]
+    fn format_local_time_strings_supports_all_idle_time_styles() {
+        let cases = [
+            (IdleTimeStyle::MonthDayCn, true, "12月7日 14:05"),
+            (IdleTimeStyle::MonthDayCn, false, "12月7日 02:05 PM"),
+            (IdleTimeStyle::YearMonthDaySlash, true, "2026/12/07 14:05"),
+            (IdleTimeStyle::YearMonthDaySlash, false, "2026/12/07 02:05 PM"),
+            (IdleTimeStyle::MonthDaySlash, true, "12/07 14:05"),
+            (IdleTimeStyle::MonthDaySlash, false, "12/07 02:05 PM"),
+            (IdleTimeStyle::YearMonthDayDash, true, "2026-12-07 14:05"),
+            (IdleTimeStyle::YearMonthDayDash, false, "2026-12-07 02:05 PM"),
+            (IdleTimeStyle::MonthDayWeek, true, "12月7日 周一 14:05"),
+            (IdleTimeStyle::MonthDayWeek, false, "12月7日 周一 02:05 PM"),
+            (IdleTimeStyle::TimeOnly, true, "14:05"),
+            (IdleTimeStyle::TimeOnly, false, "02:05 PM"),
+        ];
+        for (style, use_24h, expected) in cases {
+            let (compact, date) =
+                format_local_time_strings(2026, 12, 7, 1, 14, 5, use_24h, style);
+            assert_eq!(compact, expected);
+            assert_eq!(date, "12月7日 周一");
+        }
+    }
 }

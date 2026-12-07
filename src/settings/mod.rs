@@ -35,13 +35,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IslandPosition,
-    LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode, ToastSound,
-    ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP, ACRYLIC_TINT_OPACITY_MAX,
-    ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX, LIQUID_GLASS_BG_OPACITY_MIN,
-    LIQUID_GLASS_MAGNIFY_MAX, LIQUID_GLASS_MAGNIFY_MIN, LIQUID_GLASS_REFRACTION_MAX,
-    LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX, LIQUID_GLASS_SPECULAR_MIN,
-    MAX_SPRING_BOUNCE,
+    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
+    IslandPosition, LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode,
+    ToastSound, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
+    ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX,
+    LIQUID_GLASS_BG_OPACITY_MIN, LIQUID_GLASS_MAGNIFY_MAX, LIQUID_GLASS_MAGNIFY_MIN,
+    LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX,
+    LIQUID_GLASS_SPECULAR_MIN, MAX_SPRING_BOUNCE,
 };
 use crate::gfx::backdrop::{
     set_win10_swca_acrylic, CompositionHost, WindowSwapChainComposition,
@@ -90,6 +90,7 @@ pub enum DropdownKind {
     IdleContent,
     SideIdleContent,
     TimeFormat,
+    IdleTimeStyle,
     ToastSound,
     ToastVolume,
     IslandPosition,
@@ -117,6 +118,14 @@ impl DropdownKind {
             Self::IdleContent => &["日期与时间", "纯空白胶囊", "小雨助手"],
             Self::SideIdleContent => &["小雨助手", "空白"],
             Self::TimeFormat => &["24 小时制", "12 小时制"],
+            Self::IdleTimeStyle => &[
+                "XX月XX日 XX:XX",
+                "20XX/XX/XX XX:XX",
+                "XX/XX XX:XX",
+                "20XX-XX-XX XX:XX",
+                "XX月XX日 周X XX:XX",
+                "仅时间 XX:XX",
+            ],
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
             Self::IslandPosition => &["顶部", "底部", "屏幕左边", "屏幕右边"],
@@ -190,6 +199,14 @@ impl DropdownKind {
             Self::TimeFormat => {
                 if cfg.use_24h_time { 0 } else { 1 }
             }
+            Self::IdleTimeStyle => match cfg.idle_time_style {
+                IdleTimeStyle::MonthDayCn => 0,
+                IdleTimeStyle::YearMonthDaySlash => 1,
+                IdleTimeStyle::MonthDaySlash => 2,
+                IdleTimeStyle::YearMonthDayDash => 3,
+                IdleTimeStyle::MonthDayWeek => 4,
+                IdleTimeStyle::TimeOnly => 5,
+            },
             Self::ToastSound => match cfg.toast_sound {
                 ToastSound::Telegram => 0,
                 ToastSound::Crisp => 1,
@@ -302,6 +319,21 @@ impl DropdownKind {
                 let v = idx == 0;
                 if cfg.use_24h_time != v {
                     cfg.use_24h_time = v;
+                    return true;
+                }
+            }
+            Self::IdleTimeStyle => {
+                let v = match idx {
+                    0 => IdleTimeStyle::MonthDayCn,
+                    1 => IdleTimeStyle::YearMonthDaySlash,
+                    2 => IdleTimeStyle::MonthDaySlash,
+                    3 => IdleTimeStyle::YearMonthDayDash,
+                    4 => IdleTimeStyle::MonthDayWeek,
+                    5 => IdleTimeStyle::TimeOnly,
+                    _ => return false,
+                };
+                if cfg.idle_time_style != v {
+                    cfg.idle_time_style = v;
                     return true;
                 }
             }
@@ -453,6 +485,7 @@ pub enum ResetField {
     Visualizer,
     ShowIdle,
     IdleContent,
+    IdleDateTime,
     LyricsEnabled,
     WordByWordLyrics,
     LyricsOffset,
@@ -542,8 +575,12 @@ impl ResetField {
                 if cfg.island_position.is_side() {
                     cfg.side_idle_content != def.side_idle_content
                 } else {
-                    cfg.idle_content != def.idle_content || cfg.use_24h_time != def.use_24h_time
+                    cfg.idle_content != def.idle_content
                 }
+            }
+            Self::IdleDateTime => {
+                cfg.use_24h_time != def.use_24h_time
+                    || cfg.idle_time_style != def.idle_time_style
             }
             Self::LyricsEnabled => cfg.lyrics_enabled != def.lyrics_enabled,
             Self::WordByWordLyrics => cfg.word_by_word_lyrics != def.word_by_word_lyrics,
@@ -640,8 +677,11 @@ impl ResetField {
                     cfg.side_idle_content = def.side_idle_content;
                 } else {
                     cfg.idle_content = def.idle_content;
-                    cfg.use_24h_time = def.use_24h_time;
                 }
+            }
+            Self::IdleDateTime => {
+                cfg.use_24h_time = def.use_24h_time;
+                cfg.idle_time_style = def.idle_time_style;
             }
             Self::LyricsEnabled => cfg.lyrics_enabled = def.lyrics_enabled,
             Self::WordByWordLyrics => cfg.word_by_word_lyrics = def.word_by_word_lyrics,
@@ -2921,9 +2961,12 @@ impl SettingsWindow {
         );
 
         let row_h = 44.0;
+        let show_datetime_row =
+            cfg.show_when_idle && !cfg.island_position.is_side() && cfg.idle_content == IdleContent::Time;
         let media_rows = 4.0
             + (if cfg.smtc_auto_select { 0.0 } else { 1.0 })
-            + (if cfg.show_when_idle { 1.0 } else { 0.0 });
+            + (if cfg.show_when_idle { 1.0 } else { 0.0 })
+            + (if show_datetime_row { 1.0 } else { 0.0 });
         let lyric_rows = if !cfg.lyrics_enabled {
             1.0
         } else if cfg.lyrics_source_mode == LyricSourceMode::Manual {
@@ -3257,8 +3300,7 @@ impl SettingsWindow {
             } else {
                 DropdownKind::IdleContent
             };
-            let show_time_fmt = !side && cfg.idle_content == IdleContent::Time;
-            let right_reserve = if show_time_fmt { 286.0 } else { 174.0 };
+            let right_reserve = 174.0;
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r4, IconKind::Clock,
                 "待机显示内容",
@@ -3279,17 +3321,6 @@ impl SettingsWindow {
                 &self.fmt_tag,
             );
             let dd_idle = Rect { x: r4.x + r4.w - 164.0, y: r4.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
-            if show_time_fmt {
-                let dd_time = Rect { x: dd_idle.x - 112.0, y: r4.y + (row_h - 26.0) * 0.5, w: 104.0, h: 26.0 };
-                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::TimeFormat), dd_time);
-                draw_dropdown(
-                    &self.dc, &mut self.svg, dd_time,
-                    DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
-                    matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
-                    theme, &self.fmt_nav,
-                );
-            }
             push_zone_clipped(&mut self.zones, ControlId::Dropdown(idle_kind), dd_idle);
             draw_dropdown(
                 &self.dc, &mut self.svg, dd_idle,
@@ -3299,6 +3330,37 @@ impl SettingsWindow {
                 theme, &self.fmt_nav,
             );
             self.push_reset_btn_clipped(r4, ResetField::IdleContent, cfg, theme, view_top);
+            idx += 1.0;
+
+            if show_datetime_row {
+                self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+                let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+                draw_setting_row_header(
+                    &self.dc, &mut self.svg, r5, IconKind::Clock,
+                    "时间与日期",
+                    "选择待机时间制式与灵动岛日期时间布局样式",
+                    theme, &self.fmt_row_title, &self.fmt_row_sub, 308.0,
+                );
+                let dd_style = Rect { x: r5.x + r5.w - 196.0, y: r5.y + (row_h - 26.0) * 0.5, w: 156.0, h: 26.0 };
+                let dd_time = Rect { x: dd_style.x - 104.0, y: r5.y + (row_h - 26.0) * 0.5, w: 96.0, h: 26.0 };
+                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::TimeFormat), dd_time);
+                draw_dropdown(
+                    &self.dc, &mut self.svg, dd_time,
+                    DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
+                    matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
+                    theme, &self.fmt_nav,
+                );
+                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::IdleTimeStyle), dd_style);
+                draw_dropdown(
+                    &self.dc, &mut self.svg, dd_style,
+                    DropdownKind::IdleTimeStyle.options()[DropdownKind::IdleTimeStyle.selected_index(cfg)],
+                    matches!(self.open_dropdown, Some((DropdownKind::IdleTimeStyle, _))),
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleTimeStyle)),
+                    theme, &self.fmt_nav,
+                );
+                self.push_reset_btn_clipped(r5, ResetField::IdleDateTime, cfg, theme, view_top);
+            }
         }
 
         unsafe {
@@ -5633,5 +5695,47 @@ mod tests {
         assert!(ResetField::LiquidGlassMagnify.reset(&mut cfg));
         assert!(cfg.liquid_glass_magnify_enabled);
         assert_eq!(cfg.liquid_glass_magnify_scale, def.liquid_glass_magnify_scale);
+    }
+
+    #[test]
+    fn idle_datetime_dropdown_and_reset_work_independently() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.idle_time_style, IdleTimeStyle::MonthDayCn);
+        assert!(cfg.use_24h_time);
+
+        let style_dd = DropdownKind::IdleTimeStyle;
+        assert_eq!(style_dd.options().len(), 6);
+        assert_eq!(style_dd.selected_index(&cfg), 0);
+
+        for (idx, expected) in [
+            (0, IdleTimeStyle::MonthDayCn),
+            (1, IdleTimeStyle::YearMonthDaySlash),
+            (2, IdleTimeStyle::MonthDaySlash),
+            (3, IdleTimeStyle::YearMonthDayDash),
+            (4, IdleTimeStyle::MonthDayWeek),
+            (5, IdleTimeStyle::TimeOnly),
+        ] {
+            if idx == 0 {
+                assert!(!style_dd.apply_index(idx, &mut cfg));
+            } else {
+                assert!(style_dd.apply_index(idx, &mut cfg));
+            }
+            assert_eq!(cfg.idle_time_style, expected);
+            assert_eq!(style_dd.selected_index(&cfg), idx);
+        }
+        assert!(!style_dd.apply_index(6, &mut cfg));
+
+        assert!(DropdownKind::TimeFormat.apply_index(1, &mut cfg));
+        assert!(!cfg.use_24h_time);
+
+        let saved: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.idle_time_style, IdleTimeStyle::TimeOnly);
+        assert!(!saved.use_24h_time);
+
+        assert!(!ResetField::IdleContent.is_modified(&cfg));
+        assert!(ResetField::IdleDateTime.is_modified(&cfg));
+        assert!(ResetField::IdleDateTime.reset(&mut cfg));
+        assert_eq!(cfg.idle_time_style, IdleTimeStyle::MonthDayCn);
+        assert!(cfg.use_24h_time);
     }
 }
