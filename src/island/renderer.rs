@@ -1030,6 +1030,8 @@ pub struct IslandRenderer {
     toast_measure_id: u64,
     toast_measured_w: f32,
     toast_measured_right_w: f32,
+    idle_clock_measure_text: String,
+    idle_clock_measured_w: f32,
     accent_rgb: [f32; 3],
     cover_glow_transition: f32,
     background_glow: Option<([u32; 4], ID2D1RadialGradientBrush)>,
@@ -1216,6 +1218,8 @@ impl IslandRenderer {
             toast_measure_id: 0,
             toast_measured_w: 230.0,
             toast_measured_right_w: 44.0,
+            idle_clock_measure_text: String::new(),
+            idle_clock_measured_w: 0.0,
             accent_rgb: NEUTRAL_ACCENT,
             cover_glow_transition: 0.0,
             background_glow: None,
@@ -1265,6 +1269,18 @@ impl IslandRenderer {
             }
         }
         0.0
+    }
+
+    pub fn measure_idle_clock_width(&mut self, gpu: &GpuContext, cfg: &AppConfig) -> f32 {
+        let (clock, _) = current_local_time_strings(cfg.use_24h_time, cfg.idle_time_style);
+        if self.idle_clock_measure_text == clock && self.idle_clock_measured_w > 0.0 {
+            return self.idle_clock_measured_w;
+        }
+        let text_w = Self::measure_text_width_with_format(gpu, &self.fmt_idle_time, &clock);
+        let pill_w = (text_w.ceil() + 24.0).max(56.0);
+        self.idle_clock_measure_text = clock;
+        self.idle_clock_measured_w = pill_w;
+        pill_w
     }
 
     pub fn measure_toast_width(&mut self, gpu: &GpuContext, notif: &ToastNotification) -> f32 {

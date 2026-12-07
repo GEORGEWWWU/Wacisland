@@ -1838,6 +1838,9 @@ impl IslandWindow {
                 XIAOYU_COMPACT_REST_W
             };
             (w, XIAOYU_COMPACT_H, XIAOYU_COMPACT_H * 0.5)
+        } else if !side_mode && cfg.idle_content == IdleContent::Time {
+            let w = self.renderer.measure_idle_clock_width(gpu, cfg);
+            (w, 26.0, 13.0)
         } else {
             idle_pill_dimensions(cfg)
         };
