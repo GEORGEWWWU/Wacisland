@@ -23,6 +23,9 @@ pub const LIQUID_GLASS_SPECULAR_DEFAULT: f32 = 0.70;
 pub const LIQUID_GLASS_REFRACTION_MIN: f32 = 0.05;
 pub const LIQUID_GLASS_REFRACTION_MAX: f32 = 1.0;
 pub const LIQUID_GLASS_REFRACTION_DEFAULT: f32 = 0.80;
+pub const LIQUID_GLASS_MAGNIFY_MIN: f32 = 1.00;
+pub const LIQUID_GLASS_MAGNIFY_MAX: f32 = 1.50;
+pub const LIQUID_GLASS_MAGNIFY_DEFAULT: f32 = 1.12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassMaterial {
@@ -157,6 +160,8 @@ pub struct AppConfig {
     pub liquid_glass_specular_strength: f32,
     pub liquid_glass_refraction_enabled: bool,
     pub liquid_glass_refraction_strength: f32,
+    pub liquid_glass_magnify_enabled: bool,
+    pub liquid_glass_magnify_scale: f32,
     pub solid_opacity: f32,
     pub accent_from_cover: bool,
     pub transition_blur: bool,
@@ -238,6 +243,8 @@ impl Default for AppConfig {
             liquid_glass_specular_strength: LIQUID_GLASS_SPECULAR_DEFAULT,
             liquid_glass_refraction_enabled: true,
             liquid_glass_refraction_strength: LIQUID_GLASS_REFRACTION_DEFAULT,
+            liquid_glass_magnify_enabled: true,
+            liquid_glass_magnify_scale: LIQUID_GLASS_MAGNIFY_DEFAULT,
             solid_opacity: 1.0,
             accent_from_cover: true,
             transition_blur: true,
@@ -422,6 +429,16 @@ impl AppConfig {
                 / 100.0
         } else {
             LIQUID_GLASS_REFRACTION_DEFAULT
+        };
+        self.liquid_glass_magnify_scale = if self.liquid_glass_magnify_scale.is_finite() {
+            (self
+                .liquid_glass_magnify_scale
+                .clamp(LIQUID_GLASS_MAGNIFY_MIN, LIQUID_GLASS_MAGNIFY_MAX)
+                * 100.0)
+                .round()
+                / 100.0
+        } else {
+            LIQUID_GLASS_MAGNIFY_DEFAULT
         };
         self.solid_opacity = self.solid_opacity.clamp(0.05, 1.0);
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
@@ -618,12 +635,16 @@ mod tests {
         assert_eq!(cfg.liquid_glass_specular_strength, 0.70);
         assert!(cfg.liquid_glass_refraction_enabled);
         assert_eq!(cfg.liquid_glass_refraction_strength, 0.80);
+        assert!(cfg.liquid_glass_magnify_enabled);
+        assert_eq!(cfg.liquid_glass_magnify_scale, 1.12);
 
         cfg.material = GlassMaterial::LiquidGlass;
         cfg.liquid_glass_bg_enabled = false;
         cfg.liquid_glass_bg_opacity = 0.25;
         cfg.liquid_glass_specular_strength = 0.55;
         cfg.liquid_glass_refraction_strength = 0.95;
+        cfg.liquid_glass_magnify_enabled = false;
+        cfg.liquid_glass_magnify_scale = 1.24;
         assert_eq!(cfg.material.label_zh(), "液态玻璃");
         let json = serde_json::to_string(&cfg).expect("serialize liquid glass");
         assert!(json.contains("\"LiquidGlass\""));
@@ -634,6 +655,8 @@ mod tests {
         assert_eq!(parsed.liquid_glass_bg_opacity, 0.25);
         assert_eq!(parsed.liquid_glass_specular_strength, 0.55);
         assert_eq!(parsed.liquid_glass_refraction_strength, 0.95);
+        assert!(!parsed.liquid_glass_magnify_enabled);
+        assert_eq!(parsed.liquid_glass_magnify_scale, 1.24);
     }
 
     #[test]

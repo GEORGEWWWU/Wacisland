@@ -39,8 +39,9 @@ use crate::config::{
     LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode, ToastSound,
     ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP, ACRYLIC_TINT_OPACITY_MAX,
     ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX, LIQUID_GLASS_BG_OPACITY_MIN,
-    LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX,
-    LIQUID_GLASS_SPECULAR_MIN, MAX_SPRING_BOUNCE,
+    LIQUID_GLASS_MAGNIFY_MAX, LIQUID_GLASS_MAGNIFY_MIN, LIQUID_GLASS_REFRACTION_MAX,
+    LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX, LIQUID_GLASS_SPECULAR_MIN,
+    MAX_SPRING_BOUNCE,
 };
 use crate::gfx::backdrop::{
     set_win10_swca_acrylic, CompositionHost, WindowSwapChainComposition,
@@ -439,6 +440,7 @@ pub enum ResetField {
     LiquidGlassBg,
     LiquidGlassSpecular,
     LiquidGlassRefraction,
+    LiquidGlassMagnify,
     SolidOpacity,
     TransitionBlur,
     CoverAccent,
@@ -518,6 +520,11 @@ impl ResetField {
                     || (cfg.liquid_glass_refraction_strength
                         - def.liquid_glass_refraction_strength)
                         .abs()
+                        > 0.005
+            }
+            Self::LiquidGlassMagnify => {
+                cfg.liquid_glass_magnify_enabled != def.liquid_glass_magnify_enabled
+                    || (cfg.liquid_glass_magnify_scale - def.liquid_glass_magnify_scale).abs()
                         > 0.005
             }
             Self::SolidOpacity => (cfg.solid_opacity - def.solid_opacity).abs() > 0.005,
@@ -612,6 +619,10 @@ impl ResetField {
             Self::LiquidGlassRefraction => {
                 cfg.liquid_glass_refraction_enabled = def.liquid_glass_refraction_enabled;
                 cfg.liquid_glass_refraction_strength = def.liquid_glass_refraction_strength;
+            }
+            Self::LiquidGlassMagnify => {
+                cfg.liquid_glass_magnify_enabled = def.liquid_glass_magnify_enabled;
+                cfg.liquid_glass_magnify_scale = def.liquid_glass_magnify_scale;
             }
             Self::SolidOpacity => cfg.solid_opacity = def.solid_opacity,
             Self::TransitionBlur => cfg.transition_blur = def.transition_blur,
@@ -714,10 +725,12 @@ pub enum ControlId {
     SliderLiquidGlassBgOpacity,
     SliderLiquidGlassSpecular,
     SliderLiquidGlassRefraction,
+    SliderLiquidGlassMagnify,
     ToggleAcrylicBorder,
     ToggleLiquidGlassBg,
     ToggleLiquidGlassSpecular,
     ToggleLiquidGlassRefraction,
+    ToggleLiquidGlassMagnify,
     ToggleTransitionBlur,
     ToggleCoverAccent,
     ToggleAutoScale,
@@ -1151,6 +1164,7 @@ impl SettingsWindow {
                     | ControlId::ToggleLiquidGlassBg
                     | ControlId::ToggleLiquidGlassSpecular
                     | ControlId::ToggleLiquidGlassRefraction
+                    | ControlId::ToggleLiquidGlassMagnify
                     | ControlId::ToggleCoverAccent
                     | ControlId::ToggleAutoScale
                     | ControlId::ToggleCompactTitle
@@ -1186,6 +1200,7 @@ impl SettingsWindow {
                     | ControlId::SliderLiquidGlassBgOpacity
                     | ControlId::SliderLiquidGlassSpecular
                     | ControlId::SliderLiquidGlassRefraction
+                    | ControlId::SliderLiquidGlassMagnify
                     | ControlId::SliderExpandDelay
                     | ControlId::SliderCollapseDelay
                     | ControlId::SliderTopOffset
@@ -1425,6 +1440,7 @@ impl SettingsWindow {
             | ControlId::SliderLiquidGlassBgOpacity
             | ControlId::SliderLiquidGlassSpecular
             | ControlId::SliderLiquidGlassRefraction
+            | ControlId::SliderLiquidGlassMagnify
             | ControlId::SliderExpandDelay
             | ControlId::SliderCollapseDelay
             | ControlId::SliderTopOffset
@@ -1460,6 +1476,11 @@ impl SettingsWindow {
             }
             ControlId::ToggleLiquidGlassRefraction => {
                 cfg.liquid_glass_refraction_enabled = !cfg.liquid_glass_refraction_enabled;
+                cfg.save();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleLiquidGlassMagnify => {
+                cfg.liquid_glass_magnify_enabled = !cfg.liquid_glass_magnify_enabled;
                 cfg.save();
                 SettingsAction::ConfigChanged
             }
@@ -2538,14 +2559,14 @@ impl SettingsWindow {
         if !is_acrylic && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
             self.open_dropdown = None;
         }
-        let row_h = 44.0;
         let material_rows = match cfg.material {
             GlassMaterial::Acrylic => 3.0,
-            GlassMaterial::LiquidGlass => 3.0,
+            GlassMaterial::LiquidGlass => 4.0,
             GlassMaterial::Solid => 1.0,
         };
         let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
         let row_count = material_rows + 4.0 + scale_rows;
+        let row_h = if row_count >= 9.0 { 41.0 } else { 44.0 };
         let card = Rect {
             x: cx,
             y: 176.0,
@@ -2694,6 +2715,18 @@ impl SettingsWindow {
                     ControlId::SliderLiquidGlassRefraction,
                     ControlId::ToggleLiquidGlassRefraction,
                     ResetField::LiquidGlassRefraction,
+                ),
+                (
+                    IconKind::Sliders,
+                    "放大镜效果",
+                    "开启并调节液态玻璃凸透镜放大倍率",
+                    cfg.liquid_glass_magnify_enabled,
+                    (cfg.liquid_glass_magnify_scale - LIQUID_GLASS_MAGNIFY_MIN)
+                        / (LIQUID_GLASS_MAGNIFY_MAX - LIQUID_GLASS_MAGNIFY_MIN),
+                    format!("{:.2}x", cfg.liquid_glass_magnify_scale),
+                    ControlId::SliderLiquidGlassMagnify,
+                    ControlId::ToggleLiquidGlassMagnify,
+                    ResetField::LiquidGlassMagnify,
                 ),
             ];
             for (i, (icon, title, sub, enabled, ratio, badge, slider_id, toggle_id, reset_field)) in
@@ -5298,6 +5331,15 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
                 return true;
             }
         }
+        ControlId::SliderLiquidGlassMagnify => {
+            let raw = LIQUID_GLASS_MAGNIFY_MIN
+                + r * (LIQUID_GLASS_MAGNIFY_MAX - LIQUID_GLASS_MAGNIFY_MIN);
+            let v = (raw * 100.0).round() / 100.0;
+            if (cfg.liquid_glass_magnify_scale - v).abs() > 0.005 {
+                cfg.liquid_glass_magnify_scale = v;
+                return true;
+            }
+        }
         ControlId::SliderExpandDelay => {
             let v = ((r * 800.0) / 10.0).round() as u32 * 10;
             if cfg.expand_delay_ms != v {
@@ -5582,5 +5624,14 @@ mod tests {
         assert_eq!(cfg.liquid_glass_refraction_strength, 1.0);
         assert!(ResetField::LiquidGlassRefraction.reset(&mut cfg));
         assert_eq!(cfg.liquid_glass_refraction_strength, def.liquid_glass_refraction_strength);
+
+        assert!(cfg.liquid_glass_magnify_enabled);
+        assert_eq!(cfg.liquid_glass_magnify_scale, 1.12);
+        assert!(apply_slider_ratio(ControlId::SliderLiquidGlassMagnify, 0.5, &mut cfg));
+        assert_eq!(cfg.liquid_glass_magnify_scale, 1.25);
+        cfg.liquid_glass_magnify_enabled = false;
+        assert!(ResetField::LiquidGlassMagnify.reset(&mut cfg));
+        assert!(cfg.liquid_glass_magnify_enabled);
+        assert_eq!(cfg.liquid_glass_magnify_scale, def.liquid_glass_magnify_scale);
     }
 }
