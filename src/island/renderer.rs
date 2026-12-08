@@ -40,6 +40,7 @@ pub const MIN_CANVAS_W_DIP: f32 = 680.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
 pub const CANVAS_H_DIP: f32 = 224.0;
 pub const LYRIC_COUNTDOWN_CONTENT_W: f32 = 38.0;
+pub const DUAL_LYRIC_COMPACT_H: f32 = 36.0;
 pub const LYRIC_GAP_LEFT: f32 = 5.5;
 pub const LYRIC_GAP_RIGHT_VIZ: f32 = 6.0;
 pub const LYRIC_GAP_RIGHT_PLAIN: f32 = 8.5;
@@ -329,6 +330,10 @@ pub struct LyricRenderState<'a> {
     pub horizontal_offset: f32,
     /// Optional word-by-word Karaoke scan `(utf16_start, utf16_end, frac)` for `current` line.
     pub karaoke_scan: Option<(usize, usize, f32)>,
+    /// Optional second line (translation or upcoming next line) when dual-line lyrics are active.
+    pub secondary: Option<&'a str>,
+    pub outgoing_secondary: Option<&'a str>,
+    pub dual_active: bool,
 }
 
 impl Default for LyricRenderState<'_> {
@@ -343,6 +348,9 @@ impl Default for LyricRenderState<'_> {
             countdown_remaining: 0.0,
             horizontal_offset: 0.0,
             karaoke_scan: None,
+            secondary: None,
+            outgoing_secondary: None,
+            dual_active: false,
         }
     }
 }
@@ -382,7 +390,10 @@ fn lyric_transition_kinematics(
             1.0 - smoothstep(0.0, 0.24, t),
             smoothstep(0.09, 0.34, t),
         ),
-        LyricTransition::Slide | LyricTransition::SlideWave | LyricTransition::SlideWaveBlur => (
+        LyricTransition::Slide
+        | LyricTransition::SlideWave
+        | LyricTransition::SlideWaveBlur
+        | LyricTransition::LineCarousel => (
             1.0 - smoothstep(0.0, 0.22, t),
             smoothstep(0.05, 0.26, t),
         ),
@@ -674,8 +685,8 @@ impl MediaHeader {
         show_visualizer: bool,
         has_metadata: bool,
     ) -> Self {
-        // Keep the compact layout fixed around the spring's final crossing.
-        let t = smoothstep(32.0, 142.0, pill.h);
+        // Keep the compact layout fixed around the spring's final crossing (above 36dp dual-line height).
+        let t = smoothstep(38.0, 142.0, pill.h);
         // Only apply gentle rebound inset on small collapse undershoots (<= 6dp),
         // never on large compact-to-compact lyric width changes.
         let undershoot = compact_width - pill.w;
@@ -684,10 +695,12 @@ impl MediaHeader {
         } else {
             0.0
         };
+        let compact_h_clamped = pill.h.clamp(28.0, DUAL_LYRIC_COMPACT_H);
+        let compact_cy = compact_h_clamped * 0.5;
         let art_size = lerp(COMPACT_ART_SIZE, 50.0, t);
         let art = Rect {
             x: pill.x + lerp(6.0, 16.0, t) - inset,
-            y: pill.y + lerp(5.0, 15.0, t),
+            y: pill.y + lerp(compact_cy - COMPACT_ART_SIZE * 0.5, 15.0, t),
             w: art_size,
             h: art_size,
         };
@@ -699,9 +712,7 @@ impl MediaHeader {
         let compact_lane = (compact_width - 31.0 - compact_reserve).max(1.0);
         let expanded_title_lane = (expanded_width - 78.0 - 44.0).max(40.0);
         let title_lane = lerp(compact_lane, pill.w.max(compact_lane), t) * title_scale;
-        // Anchor compact vertical center to the fixed 28dp compact height (14dp)
-        // so height-spring rebound never jitters the title or cover vertically.
-        let compact_title_y = pill.y + 14.0 - 17.0 * 0.5;
+        let compact_title_y = pill.y + compact_cy - 17.0 * 0.5;
         let expanded_title_y =
             pill.y + 15.0 + 25.0 - if has_metadata { 8.0 } else { 0.0 } - (17.0 * 1.2) * 0.5;
         let title = Rect {
@@ -712,7 +723,7 @@ impl MediaHeader {
         };
         let visualizer = Rect {
             x: pill.x + pill.w - lerp(27.0, 36.0, t) + inset,
-            y: pill.y + lerp(14.0, 56.0, t),
+            y: pill.y + lerp(compact_cy, 56.0, t),
             w: lerp(COMPACT_VIZ_W, 22.0, t),
             h: 0.0,
         };
@@ -1004,6 +1015,8 @@ pub struct IslandRenderer {
     fmt_compact_title: IDWriteTextFormat,
     fmt_compact_lyric: IDWriteTextFormat,
     fmt_compact_lyric_leading: IDWriteTextFormat,
+    fmt_dual_lyric_primary: IDWriteTextFormat,
+    fmt_dual_lyric_secondary: IDWriteTextFormat,
     fmt_idle_time: IDWriteTextFormat,
     fmt_idle_sub: IDWriteTextFormat,
     fmt_exp_title: IDWriteTextFormat,
@@ -1096,6 +1109,22 @@ impl IslandRenderer {
             11.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_dual_lyric_primary = gpu.create_text_format(
+            font,
+            10.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_dual_lyric_secondary = gpu.create_text_format(
+            font,
+            7.8,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
@@ -1194,6 +1223,8 @@ impl IslandRenderer {
             fmt_compact_title,
             fmt_compact_lyric,
             fmt_compact_lyric_leading,
+            fmt_dual_lyric_primary,
+            fmt_dual_lyric_secondary,
             fmt_idle_time,
             fmt_idle_sub,
             fmt_exp_title,
@@ -4258,6 +4289,115 @@ impl IslandRenderer {
             dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
+        // Dual-line lyrics mode (36dp pill: 10.5pt Line 1 + 7.8pt Line 2)
+        if lyrics.dual_active {
+            let y_line1 = lane.y + 12.0;
+            let y_line2 = lane.y + 25.5;
+            if lyrics.transition_mode == LyricTransition::LineCarousel && lyrics.transitioning {
+                let s = clamp01(lyrics.spring_value);
+                let is_promote = lyrics.outgoing_secondary.is_some()
+                    && matches!(lyrics.current, LyricContent::Text(cur) if lyrics.outgoing_secondary == Some(cur));
+                if is_promote {
+                    // Classic carousel: old Line 1 exits UP; old Line 2 glides UP into Line 1 with silky GPU font-scale morph; new Line 2 enters from below!
+                    if let LyricContent::Text(out_txt) = lyrics.outgoing {
+                        let out_a = 0.97 * alpha * (1.0 - smoothstep(0.0, 0.55, s));
+                        self.draw_dual_text_scaled(
+                            dc, out_txt, &self.fmt_dual_lyric_primary, tone, out_a,
+                            lane_center_x, lerp(y_line1, lane.y - 2.0, s), 1.0, None,
+                        );
+                    }
+                    if let LyricContent::Text(cur_txt) = lyrics.current {
+                        let scale = lerp(7.8 / 10.5, 1.0, s);
+                        let cur_a = lerp(0.66, 0.97, s) * alpha;
+                        self.draw_dual_text_scaled(
+                            dc, cur_txt, &self.fmt_dual_lyric_primary, tone, cur_a,
+                            incoming_x, lerp(y_line2, y_line1, s), scale, lyrics.karaoke_scan,
+                        );
+                    }
+                    if let Some(sec_txt) = lyrics.secondary {
+                        let sec_a = 0.66 * alpha * smoothstep(0.15, 0.85, s);
+                        self.draw_dual_text_scaled(
+                            dc, sec_txt, &self.fmt_dual_lyric_secondary, tone, sec_a,
+                            incoming_x, lerp(lane.y + 37.5, y_line2, s), 1.0, None,
+                        );
+                    }
+                } else {
+                    // Translation pair carousel: outgoing (L1, L2) glides UP, incoming (L1, L2) glides UP from below
+                    let out_a = alpha * (1.0 - smoothstep(0.0, 0.60, s));
+                    let in_a = alpha * smoothstep(0.12, 0.85, s);
+                    let out_dy = -13.0 * s;
+                    let in_dy = 13.0 * (1.0 - s);
+                    if let LyricContent::Text(out_txt) = lyrics.outgoing {
+                        self.draw_dual_text_scaled(
+                            dc, out_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * out_a,
+                            lane_center_x, y_line1 + out_dy, 1.0, None,
+                        );
+                    }
+                    if let Some(out_sec) = lyrics.outgoing_secondary {
+                        self.draw_dual_text_scaled(
+                            dc, out_sec, &self.fmt_dual_lyric_secondary, tone, 0.66 * out_a,
+                            lane_center_x, y_line2 + out_dy, 1.0, None,
+                        );
+                    }
+                    if let LyricContent::Text(cur_txt) = lyrics.current {
+                        self.draw_dual_text_scaled(
+                            dc, cur_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * in_a,
+                            incoming_x, y_line1 + in_dy, 1.0, lyrics.karaoke_scan,
+                        );
+                    }
+                    if let Some(sec_txt) = lyrics.secondary {
+                        self.draw_dual_text_scaled(
+                            dc, sec_txt, &self.fmt_dual_lyric_secondary, tone, 0.66 * in_a,
+                            incoming_x, y_line2 + in_dy, 1.0, None,
+                        );
+                    }
+                }
+            } else if lyrics.transitioning {
+                // Non-carousel transition modes in dual-line layout
+                if let LyricContent::Text(out_txt) = lyrics.outgoing {
+                    self.draw_dual_text_scaled(
+                        dc, out_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * alpha * kin_out.alpha,
+                        lane_center_x, y_line1 + kin_out.dy * 0.75, 1.0, None,
+                    );
+                }
+                if let Some(out_sec) = lyrics.outgoing_secondary {
+                    self.draw_dual_text_scaled(
+                        dc, out_sec, &self.fmt_dual_lyric_secondary, tone, 0.66 * alpha * kin_out.alpha,
+                        lane_center_x, y_line2 + kin_out.dy * 0.75, 1.0, None,
+                    );
+                }
+                if let LyricContent::Text(cur_txt) = lyrics.current {
+                    self.draw_dual_text_scaled(
+                        dc, cur_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * alpha * kin_in.alpha,
+                        incoming_x, y_line1 + kin_in.dy * 0.75, 1.0, lyrics.karaoke_scan,
+                    );
+                }
+                if let Some(sec_txt) = lyrics.secondary {
+                    self.draw_dual_text_scaled(
+                        dc, sec_txt, &self.fmt_dual_lyric_secondary, tone, 0.66 * alpha * kin_in.alpha,
+                        incoming_x, y_line2 + kin_in.dy * 0.75, 1.0, None,
+                    );
+                }
+            } else {
+                if let LyricContent::Text(cur_txt) = lyrics.current {
+                    self.draw_dual_text_scaled(
+                        dc, cur_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * alpha,
+                        incoming_x, y_line1, 1.0, lyrics.karaoke_scan,
+                    );
+                }
+                if let Some(sec_txt) = lyrics.secondary {
+                    self.draw_dual_text_scaled(
+                        dc, sec_txt, &self.fmt_dual_lyric_secondary, tone, 0.66 * alpha,
+                        incoming_x, y_line2, 1.0, None,
+                    );
+                }
+            }
+            unsafe {
+                dc.PopAxisAlignedClip();
+            }
+            return;
+        }
+
         if lyrics.transitioning
             && matches!(
                 lyrics.transition_mode,
@@ -4396,6 +4536,90 @@ impl IslandRenderer {
 
         unsafe {
             dc.PopAxisAlignedClip();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dual_text_scaled(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        tone: f32,
+        alpha: f32,
+        center_x: f32,
+        center_y: f32,
+        scale: f32,
+        karaoke_scan: Option<(usize, usize, f32)>,
+    ) {
+        if alpha <= 0.006 || text.is_empty() {
+            return;
+        }
+        let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
+        let rect = D2D_RECT_F {
+            left: center_x - 3000.0,
+            top: text_cy - 8.0,
+            right: center_x + 3000.0,
+            bottom: text_cy + 8.0,
+        };
+        let use_scale = (scale - 1.0).abs() > 0.002;
+        if use_scale {
+            let m = Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: center_x * (1.0 - scale),
+                M32: text_cy * (1.0 - scale),
+            };
+            unsafe {
+                dc.SetTransform(&m);
+            }
+        }
+        if let Some((u16_s, u16_e, frac)) = karaoke_scan {
+            if self.wave_in_cache.text == text && self.wave_in_cache.total_width > 0.5 {
+                // Scale cluster width from 11.5pt to 10.5pt dual-line primary font ratio
+                let font_ratio = 10.5 / 11.5;
+                let total_w = self.wave_in_cache.total_width * font_ratio;
+                let scan_dx = self.wave_in_cache.x_for_utf16_scan(u16_s, u16_e, frac) * font_ratio;
+                let line_left = center_x - total_w * 0.5;
+                unsafe {
+                    self.solid_brush
+                        .SetColor(&rgba(tone, tone, tone, alpha * 0.42));
+                }
+                draw_text_no_snap(dc, text, fmt, rect, &self.solid_brush);
+                if scan_dx > 0.25 {
+                    let sung_clip = D2D_RECT_F {
+                        left: line_left - 2.0,
+                        top: text_cy - 9.0,
+                        right: line_left + scan_dx,
+                        bottom: text_cy + 9.0,
+                    };
+                    unsafe {
+                        dc.PushAxisAlignedClip(&sung_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
+                    }
+                    draw_text_no_snap(dc, text, fmt, rect, &self.solid_brush);
+                    unsafe {
+                        dc.PopAxisAlignedClip();
+                    }
+                }
+                if use_scale {
+                    unsafe {
+                        dc.SetTransform(&identity_matrix());
+                    }
+                }
+                return;
+            }
+        }
+        unsafe {
+            self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
+        }
+        draw_text_no_snap(dc, text, fmt, rect, &self.solid_brush);
+        if use_scale {
+            unsafe {
+                dc.SetTransform(&identity_matrix());
+            }
         }
     }
 

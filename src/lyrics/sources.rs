@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::config::LyricSource;
 use crate::lyrics::http::{http_get, http_post, url_encode};
 use crate::lyrics::lrc::{
-    evaluate_lyric_quality, has_word_by_word_data, parse_lrc, parse_netease_yrc, parse_qq_yrc,
-    unescape_lrc_entities, LyricLine,
+    attach_translations, evaluate_lyric_quality, has_word_by_word_data, parse_lrc,
+    parse_netease_yrc, parse_qq_yrc, unescape_lrc_entities, LyricLine,
 };
 use crate::lyrics::scoring::{parse_cn_interval_secs, score_candidate, CandidateMeta, TrackQuery};
 
@@ -319,10 +319,17 @@ fn fetch_qq_music(
                     if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline)
                     {
                         if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                            let raw_trans = json
+                                .pointer("/data/trans")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
                             if let Some(raw_yrc) = json.pointer("/data/yrc").and_then(|v| v.as_str())
                             {
-                                let yrc_lines = parse_qq_yrc(raw_yrc);
+                                let mut yrc_lines = parse_qq_yrc(raw_yrc);
                                 if has_word_by_word_data(&yrc_lines) {
+                                    if !raw_trans.is_empty() {
+                                        attach_translations(&mut yrc_lines, raw_trans);
+                                    }
                                     if let Some(res) = finish_match_lines(
                                         LyricSource::QqMusic,
                                         picked.score,
@@ -337,10 +344,14 @@ fn fetch_qq_music(
                             }
                             if let Some(raw_lrc) = json.pointer("/data/lrc").and_then(|v| v.as_str())
                             {
-                                if let Some(res) = finish_match(
+                                let mut lines = parse_lrc(raw_lrc);
+                                if !raw_trans.is_empty() {
+                                    attach_translations(&mut lines, raw_trans);
+                                }
+                                if let Some(res) = finish_match_lines(
                                     LyricSource::QqMusic,
                                     picked.score,
-                                    raw_lrc,
+                                    lines,
                                     picked.meta.duration_secs,
                                     picked.meta.title.clone(),
                                     picked.meta.artist.clone(),
@@ -367,11 +378,16 @@ fn fetch_qq_music(
                     deadline,
                 ) {
                     if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                        let raw_trans = json.get("trans").and_then(|v| v.as_str()).unwrap_or("");
                         if let Some(raw_lrc) = json.get("lyric").and_then(|v| v.as_str()) {
-                            if let Some(res) = finish_match(
+                            let mut lines = parse_lrc(raw_lrc);
+                            if !raw_trans.is_empty() {
+                                attach_translations(&mut lines, raw_trans);
+                            }
+                            if let Some(res) = finish_match_lines(
                                 LyricSource::QqMusic,
                                 picked.score,
-                                raw_lrc,
+                                lines,
                                 picked.meta.duration_secs,
                                 picked.meta.title.clone(),
                                 picked.meta.artist.clone(),
@@ -551,10 +567,17 @@ fn fetch_netease(
                 http_get("music.163.com", &lyric_path, &lyric_headers, cancel, deadline)
             {
                 if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                    let raw_trans = json
+                        .pointer("/tlyric/lyric")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     if want_wbw {
                         if let Some(raw_yrc) = json.pointer("/yrc/lyric").and_then(|v| v.as_str()) {
-                            let yrc_lines = parse_netease_yrc(raw_yrc);
+                            let mut yrc_lines = parse_netease_yrc(raw_yrc);
                             if has_word_by_word_data(&yrc_lines) {
+                                if !raw_trans.is_empty() {
+                                    attach_translations(&mut yrc_lines, raw_trans);
+                                }
                                 if let Some(res) = finish_match_lines(
                                     LyricSource::Netease,
                                     picked.score,
@@ -569,10 +592,14 @@ fn fetch_netease(
                         }
                     }
                     if let Some(raw_lrc) = json.pointer("/lrc/lyric").and_then(|v| v.as_str()) {
-                        if let Some(res) = finish_match(
+                        let mut lines = parse_lrc(raw_lrc);
+                        if !raw_trans.is_empty() {
+                            attach_translations(&mut lines, raw_trans);
+                        }
+                        if let Some(res) = finish_match_lines(
                             LyricSource::Netease,
                             picked.score,
-                            raw_lrc,
+                            lines,
                             picked.meta.duration_secs,
                             picked.meta.title.clone(),
                             picked.meta.artist.clone(),
@@ -588,12 +615,19 @@ fn fetch_netease(
                 let path = format!("/v2/music/netease/lyric?id={}", picked.id);
                 if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
                     if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                        let raw_trans = json
+                            .pointer("/data/trans")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
                         if want_wbw {
                             if let Some(raw_yrc) =
                                 json.pointer("/data/yrc").and_then(|v| v.as_str())
                             {
-                                let yrc_lines = parse_netease_yrc(raw_yrc);
+                                let mut yrc_lines = parse_netease_yrc(raw_yrc);
                                 if has_word_by_word_data(&yrc_lines) {
+                                    if !raw_trans.is_empty() {
+                                        attach_translations(&mut yrc_lines, raw_trans);
+                                    }
                                     if let Some(res) = finish_match_lines(
                                         LyricSource::Netease,
                                         picked.score,
@@ -613,10 +647,14 @@ fn fetch_netease(
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         if !raw_lrc.is_empty() {
-                            if let Some(res) = finish_match(
+                            let mut lines = parse_lrc(raw_lrc);
+                            if !raw_trans.is_empty() {
+                                attach_translations(&mut lines, raw_trans);
+                            }
+                            if let Some(res) = finish_match_lines(
                                 LyricSource::Netease,
                                 picked.score,
-                                raw_lrc,
+                                lines,
                                 picked.meta.duration_secs,
                                 picked.meta.title,
                                 picked.meta.artist,
@@ -1112,6 +1150,7 @@ fn finalize_lyric_lines(mut raw_entries: Vec<(f64, String)>) -> Vec<LyricLine> {
             text: trimmed.to_string(),
             explicit_interlude_after: false,
             words: Vec::new(),
+            translation: None,
         });
     }
     lines

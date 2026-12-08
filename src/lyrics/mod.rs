@@ -65,6 +65,10 @@ pub enum LyricDisplayCue<'a> {
         text: &'a str,
         /// Optional Karaoke scan cursor `(utf16_start, utf16_end, frac_in_word)` when word-by-word data exists.
         karaoke_scan: Option<(usize, usize, f32)>,
+        /// Optional second line (translation if available, else next vocal line when dual-line is enabled).
+        secondary: Option<&'a str>,
+        /// True if `secondary` is a translation of `text`, false if it is the upcoming next lyric line.
+        secondary_is_translation: bool,
     },
     /// KTV-style 3-dot countdown before intro or interlude vocal entry.
     Countdown { remaining_secs: f32 },
@@ -116,20 +120,50 @@ impl LyricTrack {
     /// - Holds the current sung line until the next line arrives (never clears/switches early).
     /// - Shows a 3-dot KTV countdown during the final `3.2s` before intro or interlude vocals.
     /// - Computes crisp per-word Karaoke scan progress when `allow_wbw` is true and word timings exist.
+    #[allow(dead_code)]
     pub fn display_cue_at(&self, effective_secs: f64, allow_wbw: bool) -> LyricDisplayCue<'_> {
-        self.display_cue_at_with_offset(effective_secs, 0.0, allow_wbw)
+        self.display_cue_at_with_options(effective_secs, 0.0, allow_wbw, false)
     }
 
-    /// 依真實播放時間 `raw_pos_secs` 與偏移 `offset_secs` 解析靈動島應顯示的歌詞狀態：
-    /// - 歌詞行定位與 KTV 倒數以 `effective_secs = raw_pos_secs + offset_secs` 計算（不強制 `.max(0.0)`，
-    ///   確保負偏移期間能正確延後 `[00:00.00]` 歌詞行）；
-    /// - 片尾殘留清空防護改以未加偏移的真實時間 `raw_pos_secs` 判斷，避免大正偏移提前清空末句。
     #[allow(dead_code)]
     pub fn display_cue_at_with_offset(
         &self,
         raw_pos_secs: f64,
         offset_secs: f64,
         allow_wbw: bool,
+    ) -> LyricDisplayCue<'_> {
+        self.display_cue_at_with_options(raw_pos_secs, offset_secs, allow_wbw, false)
+    }
+
+    fn resolve_secondary(&self, idx: usize, allow_dual: bool) -> (Option<&str>, bool) {
+        if !allow_dual {
+            return (None, false);
+        }
+        if let Some(ref tr) = self.lines[idx].translation {
+            let trimmed = tr.trim();
+            if !trimmed.is_empty() {
+                return (Some(trimmed), true);
+            }
+        }
+        if let Some(next) = self.lines.get(idx + 1) {
+            let trimmed = next.text.trim();
+            if !trimmed.is_empty() && !is_credit_line(trimmed) {
+                return (Some(trimmed), false);
+            }
+        }
+        (None, false)
+    }
+
+    /// 依真實播放時間 `raw_pos_secs` 與偏移 `offset_secs` 解析靈動島應顯示的歌詞狀態：
+    /// - 歌詞行定位與 KTV 倒數以 `effective_secs = raw_pos_secs + offset_secs` 計算；
+    /// - 片尾殘留清空防護以未加偏移的真實時間 `raw_pos_secs` 判斷；
+    /// - 開啟 `allow_dual` 時，第二行優先顯示譯文，無譯文則回退顯示下一句正歌歌詞；若兩者皆無則回傳 `None`（靈動島平滑退回原高度）。
+    pub fn display_cue_at_with_options(
+        &self,
+        raw_pos_secs: f64,
+        offset_secs: f64,
+        allow_wbw: bool,
+        allow_dual: bool,
     ) -> LyricDisplayCue<'_> {
         if self.lines.is_empty() || !raw_pos_secs.is_finite() {
             return LyricDisplayCue::None;
@@ -159,13 +193,19 @@ impl LyricTrack {
                 };
             }
             return cur_idx
-                .map(|i| LyricDisplayCue::Line {
-                    text: self.lines[i].text.as_str(),
-                    karaoke_scan: if allow_wbw {
-                        self.lines[i].karaoke_scan_at(effective_secs)
-                    } else {
-                        None
-                    },
+                .map(|i| {
+                    let (secondary, secondary_is_translation) =
+                        self.resolve_secondary(i, allow_dual);
+                    LyricDisplayCue::Line {
+                        text: self.lines[i].text.as_str(),
+                        karaoke_scan: if allow_wbw {
+                            self.lines[i].karaoke_scan_at(effective_secs)
+                        } else {
+                            None
+                        },
+                        secondary,
+                        secondary_is_translation,
+                    }
                 })
                 .unwrap_or(LyricDisplayCue::None);
         }
@@ -197,6 +237,7 @@ impl LyricTrack {
             }
         }
 
+        let (secondary, secondary_is_translation) = self.resolve_secondary(i, allow_dual);
         // Hold current line cleanly until the next line starts
         LyricDisplayCue::Line {
             text: self.lines[i].text.as_str(),
@@ -205,6 +246,8 @@ impl LyricTrack {
             } else {
                 None
             },
+            secondary,
+            secondary_is_translation,
         }
     }
 }
@@ -1272,8 +1315,8 @@ mod tests {
             source,
             score,
             lines: vec![
-                LyricLine { time_secs: 1.0, text: "line 1".into(), explicit_interlude_after: false, words: Vec::new() },
-                LyricLine { time_secs: 5.0, text: "line 2".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 1.0, text: "line 1".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
+                LyricLine { time_secs: 5.0, text: "line 2".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
             ],
             duration_secs: Some(200.0),
             matched_title: "Song".into(),
@@ -1363,9 +1406,9 @@ mod tests {
             source: LyricSource::QqMusic,
             score: 90,
             lines: vec![
-                LyricLine { time_secs: 10.0, text: "A".into(), explicit_interlude_after: false, words: Vec::new() },
-                LyricLine { time_secs: 20.0, text: "B".into(), explicit_interlude_after: false, words: Vec::new() },
-                LyricLine { time_secs: 30.0, text: "C".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 10.0, text: "A".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
+                LyricLine { time_secs: 20.0, text: "B".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
+                LyricLine { time_secs: 30.0, text: "C".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
             ],
             duration_secs: Some(200.0),
         };
@@ -1383,23 +1426,23 @@ mod tests {
             source: LyricSource::QqMusic,
             score: 100,
             lines: vec![
-                LyricLine { time_secs: 0.0, text: "晴天 - 周杰伦".into(), explicit_interlude_after: false, words: Vec::new() },
-                LyricLine { time_secs: 28.0, text: "故事的小黄花".into(), explicit_interlude_after: false, words: Vec::new() },
-                LyricLine { time_secs: 33.0, text: "从出生那年就飘着".into(), explicit_interlude_after: false, words: Vec::new() },
-                LyricLine { time_secs: 50.0, text: "刮风这天我试过握着你手".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 0.0, text: "晴天 - 周杰伦".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
+                LyricLine { time_secs: 28.0, text: "故事的小黄花".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
+                LyricLine { time_secs: 33.0, text: "从出生那年就飘着".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
+                LyricLine { time_secs: 50.0, text: "刮风这天我试过握着你手".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
             ],
             duration_secs: Some(269.0),
         };
         // Early intro shows credit line; final 3.2s triggers KTV countdown
-        assert_eq!(track.display_cue_at(10.0, true), LyricDisplayCue::Line { text: "晴天 - 周杰伦", karaoke_scan: None });
+        assert_eq!(track.display_cue_at(10.0, true), LyricDisplayCue::Line { text: "晴天 - 周杰伦", karaoke_scan: None, secondary: None, secondary_is_translation: false });
         assert!(matches!(track.display_cue_at(25.5, true), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.5).abs() < 0.01));
         // Normal singing gap (5s < 10.5s): holds current line all the way until next line arrives
-        assert_eq!(track.display_cue_at(28.0, true), LyricDisplayCue::Line { text: "故事的小黄花", karaoke_scan: None });
-        assert_eq!(track.display_cue_at(32.9, true), LyricDisplayCue::Line { text: "故事的小黄花", karaoke_scan: None });
+        assert_eq!(track.display_cue_at(28.0, true), LyricDisplayCue::Line { text: "故事的小黄花", karaoke_scan: None, secondary: None, secondary_is_translation: false });
+        assert_eq!(track.display_cue_at(32.9, true), LyricDisplayCue::Line { text: "故事的小黄花", karaoke_scan: None, secondary: None, secondary_is_translation: false });
         // Interlude gap (17s >= 10.5s): holds last sung line until 3.2s before chorus, then countdown
-        assert_eq!(track.display_cue_at(45.0, true), LyricDisplayCue::Line { text: "从出生那年就飘着", karaoke_scan: None });
+        assert_eq!(track.display_cue_at(45.0, true), LyricDisplayCue::Line { text: "从出生那年就飘着", karaoke_scan: None, secondary: None, secondary_is_translation: false });
         assert!(matches!(track.display_cue_at(48.0, true), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.0).abs() < 0.01));
-        assert_eq!(track.display_cue_at(50.0, true), LyricDisplayCue::Line { text: "刮风这天我试过握着你手", karaoke_scan: None });
+        assert_eq!(track.display_cue_at(50.0, true), LyricDisplayCue::Line { text: "刮风这天我试过握着你手", karaoke_scan: None, secondary: None, secondary_is_translation: false });
         // End-of-song outro residue guard: clears final lyric once track reaches end
         assert_eq!(track.display_cue_at(268.8, true), LyricDisplayCue::None);
     }
@@ -1412,8 +1455,8 @@ mod tests {
             source: LyricSource::QqMusic,
             score: 100,
             lines: vec![
-                LyricLine { time_secs: 0.0, text: "起唱第一句".into(), explicit_interlude_after: false, words: Vec::new() },
-                LyricLine { time_secs: 180.0, text: "最後一句歌詞".into(), explicit_interlude_after: false, words: Vec::new() },
+                LyricLine { time_secs: 0.0, text: "起唱第一句".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
+                LyricLine { time_secs: 180.0, text: "最後一句歌詞".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
             ],
             duration_secs: Some(200.0),
         };
@@ -1422,13 +1465,13 @@ mod tests {
         assert_eq!(track.display_cue_at_with_offset(1.0, -2.0, true), LyricDisplayCue::None);
         assert_eq!(
             track.display_cue_at_with_offset(2.1, -2.0, true),
-            LyricDisplayCue::Line { text: "起唱第一句", karaoke_scan: None }
+            LyricDisplayCue::Line { text: "起唱第一句", karaoke_scan: None, secondary: None, secondary_is_translation: false }
         );
 
         // 大正偏移 +8.0s：真實時間 194.0s（距曲尾仍有 6 秒）時不可因 effective=202.0 提前清空最後一句
         assert_eq!(
             track.display_cue_at_with_offset(194.0, 8.0, true),
-            LyricDisplayCue::Line { text: "最後一句歌詞", karaoke_scan: None }
+            LyricDisplayCue::Line { text: "最後一句歌詞", karaoke_scan: None, secondary: None, secondary_is_translation: false }
         );
         // 真實時間達曲尾（>= 199.65s）才清空最後一句
         assert_eq!(track.display_cue_at_with_offset(199.7, 8.0, true), LyricDisplayCue::None);

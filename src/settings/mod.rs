@@ -166,6 +166,7 @@ impl DropdownKind {
                 "模糊过渡",
                 "上滑位移 + 逐字滑入滑出",
                 "上滑位移 + 逐字 + 模糊",
+                "逐句轮播",
             ],
             Self::WeatherProvider => &[
                 "Open-Meteo（免费免密钥）",
@@ -289,6 +290,7 @@ impl DropdownKind {
                 LyricTransition::Blur => 2,
                 LyricTransition::SlideWave => 3,
                 LyricTransition::SlideWaveBlur => 4,
+                LyricTransition::LineCarousel => 5,
             },
             Self::WeatherProvider => WeatherProvider::ALL
                 .iter()
@@ -489,10 +491,14 @@ impl DropdownKind {
                     2 => LyricTransition::Blur,
                     3 => LyricTransition::SlideWave,
                     4 => LyricTransition::SlideWaveBlur,
+                    5 if cfg.dual_line_lyrics => LyricTransition::LineCarousel,
                     _ => LyricTransition::SlideBlur,
                 };
                 if cfg.lyric_transition != v {
                     cfg.lyric_transition = v;
+                    if v != LyricTransition::LineCarousel {
+                        cfg.lyric_transition_fallback = v;
+                    }
                     return true;
                 }
             }
@@ -588,6 +594,7 @@ pub enum ResetField {
     IdleDateTime,
     LyricsEnabled,
     WordByWordLyrics,
+    DualLineLyrics,
     LyricsOffset,
     LyricSourceMode,
     LyricManualSource,
@@ -687,6 +694,7 @@ impl ResetField {
             }
             Self::LyricsEnabled => cfg.lyrics_enabled != def.lyrics_enabled,
             Self::WordByWordLyrics => cfg.word_by_word_lyrics != def.word_by_word_lyrics,
+            Self::DualLineLyrics => cfg.dual_line_lyrics != def.dual_line_lyrics,
             Self::LyricsOffset => (cfg.lyrics_offset_secs - def.lyrics_offset_secs).abs() > 0.01,
             Self::LyricSourceMode => cfg.lyrics_source_mode != def.lyrics_source_mode,
             Self::LyricManualSource => cfg.lyrics_manual_source != def.lyrics_manual_source,
@@ -798,6 +806,7 @@ impl ResetField {
             }
             Self::LyricsEnabled => cfg.lyrics_enabled = def.lyrics_enabled,
             Self::WordByWordLyrics => cfg.word_by_word_lyrics = def.word_by_word_lyrics,
+            Self::DualLineLyrics => cfg.dual_line_lyrics = def.dual_line_lyrics,
             Self::LyricsOffset => cfg.lyrics_offset_secs = def.lyrics_offset_secs,
             Self::LyricSourceMode => cfg.lyrics_source_mode = def.lyrics_source_mode,
             Self::LyricManualSource => cfg.lyrics_manual_source = def.lyrics_manual_source,
@@ -904,6 +913,7 @@ pub enum ControlId {
     ToggleShowIdle,
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
+    ToggleDualLineLyrics,
     ToggleMousePassthrough,
     ToggleWidgetExpand,
     ToggleResourceWidget,
@@ -1346,6 +1356,7 @@ impl SettingsWindow {
                     | ControlId::ToggleShowIdle
                     | ControlId::ToggleLyricsEnabled
                     | ControlId::ToggleWordByWordLyrics
+                    | ControlId::ToggleDualLineLyrics
                     | ControlId::ToggleMousePassthrough
                     | ControlId::ToggleWidgetExpand
                     | ControlId::ToggleResourceWidget
@@ -1792,6 +1803,22 @@ impl SettingsWindow {
                 logger::info(
                     "SETTINGS",
                     &format!("Word-by-word lyrics -> {}", cfg.word_by_word_lyrics),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleDualLineLyrics => {
+                cfg.dual_line_lyrics = !cfg.dual_line_lyrics;
+                if !cfg.dual_line_lyrics && cfg.lyric_transition == LyricTransition::LineCarousel {
+                    cfg.lyric_transition = if cfg.lyric_transition_fallback == LyricTransition::LineCarousel {
+                        LyricTransition::SlideBlur
+                    } else {
+                        cfg.lyric_transition_fallback
+                    };
+                }
+                cfg.save();
+                logger::info(
+                    "SETTINGS",
+                    &format!("Dual-line lyrics -> {}", cfg.dual_line_lyrics),
                 );
                 SettingsAction::ConfigChanged
             }
@@ -2556,6 +2583,8 @@ impl SettingsWindow {
                     || kind == DropdownKind::ResourceGpu
                 {
                     &label_refs
+                } else if kind == DropdownKind::LyricTransition && !cfg.dual_line_lyrics {
+                    &kind.options()[..5]
                 } else {
                     kind.options()
                 };
@@ -3333,9 +3362,9 @@ impl SettingsWindow {
         let lyric_rows = if !cfg.lyrics_enabled {
             1.0
         } else if cfg.lyrics_source_mode == LyricSourceMode::Manual {
-            6.0
+            7.0
         } else {
-            5.0
+            6.0
         };
 
         let view_top = 62.0;
@@ -3436,6 +3465,24 @@ impl SettingsWindow {
                 self.hovered == Some(ControlId::ToggleWordByWordLyrics), theme,
             );
             self.push_reset_btn_clipped(lrw, ResetField::WordByWordLyrics, cfg, theme, view_top);
+            lidx += 1.0;
+
+            // 1c) Dual-line lyrics (translation or next-line preview; default ON)
+            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
+            let lrd = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lrd, IconKind::Layers,
+                "双行歌词",
+                "有译文时显示译文，无译文时显示下一句；无第二行时自动退回原高度",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let ltd = Rect { x: lrd.x + lrd.w - 78.0, y: lrd.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+            push_zone_clipped(&mut self.zones, ControlId::ToggleDualLineLyrics, ltd);
+            draw_toggle(
+                &self.dc, ltd, cfg.dual_line_lyrics,
+                self.hovered == Some(ControlId::ToggleDualLineLyrics), theme,
+            );
+            self.push_reset_btn_clipped(lrd, ResetField::DualLineLyrics, cfg, theme, view_top);
             lidx += 1.0;
 
             // 2) Lyrics delay offset: [ - ]  0.0s  [ + ]  [ Reset ]

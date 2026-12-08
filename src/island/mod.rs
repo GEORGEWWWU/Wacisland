@@ -367,6 +367,8 @@ pub struct IslandWindow {
     lyric_track_key: String,
     lyric_current: LyricSlotOwned,
     lyric_outgoing: LyricSlotOwned,
+    lyric_secondary: Option<String>,
+    lyric_outgoing_secondary: Option<String>,
     side_lyric_scroll_since: Option<Instant>,
     lyric_slide_spring: Spring,
     lyric_elapsed: f32,
@@ -602,6 +604,8 @@ impl IslandWindow {
                 lyric_track_key: String::new(),
                 lyric_current: LyricSlotOwned::Empty,
                 lyric_outgoing: LyricSlotOwned::Empty,
+                lyric_secondary: None,
+                lyric_outgoing_secondary: None,
                 side_lyric_scroll_since: None,
                 lyric_slide_spring: Spring::new(1.0, 210.0, 0.0),
                 lyric_elapsed: 1.0,
@@ -1694,8 +1698,12 @@ impl IslandWindow {
                 && (frozen_outgoing.is_none() || track_key_matches(&t.track_key, displayed_media))
         });
         let next_cue = matched_lyric_track.map_or(LyricDisplayCue::None, |t| {
-            let eff = (lyric_pos_secs + cfg.lyrics_offset_secs as f64).max(0.0);
-            t.display_cue_at(eff, cfg.word_by_word_lyrics)
+            t.display_cue_at_with_options(
+                lyric_pos_secs,
+                cfg.lyrics_offset_secs as f64,
+                cfg.word_by_word_lyrics,
+                cfg.dual_line_lyrics && !side_mode,
+            )
         });
 
         let mut lyric_just_started = false;
@@ -1712,66 +1720,84 @@ impl IslandWindow {
                 LyricDisplayCue::Line { karaoke_scan, .. } => karaoke_scan,
                 _ => None,
             };
+            let next_secondary = match next_cue {
+                LyricDisplayCue::Line { secondary, .. } => secondary,
+                _ => None,
+            };
             let changed_track = displayed_media.track_revision != self.lyric_track_rev
                 || self.lyric_track_key != track.track_key;
-            if changed_track || !self.lyric_current.matches_cue(&next_cue) {
-                self.side_lyric_scroll_since = None;
-                let next_slot = match next_cue {
-                    LyricDisplayCue::None => LyricSlotOwned::Empty,
-                    LyricDisplayCue::Line { text, .. } => LyricSlotOwned::Text(text.to_owned()),
-                    LyricDisplayCue::Countdown { .. } => LyricSlotOwned::Countdown,
-                };
-                let prev = std::mem::replace(&mut self.lyric_current, next_slot);
-                if changed_track {
-                    self.lyric_track_rev = displayed_media.track_revision;
-                    self.lyric_track_key.clone_from(&track.track_key);
-                }
-                if !changed_track
-                    && lyric_lane_visible
-                    && self.motion_enabled
-                    && (!prev.is_empty() || !self.lyric_current.is_empty())
-                {
-                    self.lyric_outgoing = prev;
-                    let stiffness = if effective_transition == LyricTransition::Blur {
-                        180.0
-                    } else {
-                        210.0
+            let secondary_changed = self.lyric_secondary.as_deref() != next_secondary;
+            if changed_track || !self.lyric_current.matches_cue(&next_cue) || secondary_changed {
+                let line_changed = changed_track || !self.lyric_current.matches_cue(&next_cue);
+                let prev_secondary = std::mem::replace(
+                    &mut self.lyric_secondary,
+                    next_secondary.map(str::to_owned),
+                );
+                if line_changed {
+                    self.side_lyric_scroll_since = None;
+                    let next_slot = match next_cue {
+                        LyricDisplayCue::None => LyricSlotOwned::Empty,
+                        LyricDisplayCue::Line { text, .. } => LyricSlotOwned::Text(text.to_owned()),
+                        LyricDisplayCue::Countdown { .. } => LyricSlotOwned::Countdown,
                     };
-                    self.lyric_transition_min_secs = if matches!(
-                        effective_transition,
-                        LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
-                    ) {
-                        wave_transition_duration_secs(
-                            self.lyric_outgoing.char_count(),
-                            self.lyric_current.char_count(),
-                        )
+                    let prev = std::mem::replace(&mut self.lyric_current, next_slot);
+                    if changed_track {
+                        self.lyric_track_rev = displayed_media.track_revision;
+                        self.lyric_track_key.clone_from(&track.track_key);
+                    }
+                    if !changed_track
+                        && lyric_lane_visible
+                        && self.motion_enabled
+                        && (!prev.is_empty() || !self.lyric_current.is_empty())
+                    {
+                        self.lyric_outgoing = prev;
+                        self.lyric_outgoing_secondary = prev_secondary;
+                        let stiffness = if effective_transition == LyricTransition::Blur {
+                            180.0
+                        } else {
+                            210.0
+                        };
+                        self.lyric_transition_min_secs = if matches!(
+                            effective_transition,
+                            LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
+                        ) {
+                            wave_transition_duration_secs(
+                                self.lyric_outgoing.char_count(),
+                                self.lyric_current.char_count(),
+                            )
+                        } else {
+                            LYRIC_TRANSITION_MIN_SECS
+                        };
+                        self.lyric_slide_spring = Spring::new(0.0, stiffness, 0.0);
+                        self.lyric_slide_spring.set_target(1.0);
+                        self.lyric_elapsed = 0.0;
+                        self.lyric_transitioning = true;
+                        lyric_just_started = true;
                     } else {
-                        LYRIC_TRANSITION_MIN_SECS
-                    };
-                    self.lyric_slide_spring = Spring::new(0.0, stiffness, 0.0);
-                    self.lyric_slide_spring.set_target(1.0);
-                    self.lyric_elapsed = 0.0;
-                    self.lyric_transitioning = true;
-                    lyric_just_started = true;
-                } else {
-                    self.lyric_outgoing = LyricSlotOwned::Empty;
-                    self.lyric_transitioning = false;
-                    self.lyric_slide_spring.snap_to_target();
-                    self.lyric_elapsed = 1.0;
+                        self.lyric_outgoing = LyricSlotOwned::Empty;
+                        self.lyric_outgoing_secondary = None;
+                        self.lyric_transitioning = false;
+                        self.lyric_slide_spring.snap_to_target();
+                        self.lyric_elapsed = 1.0;
+                    }
                 }
                 self.dirty |= lyric_lane_visible;
             }
         } else {
             if !self.lyric_current.is_empty()
                 || !self.lyric_outgoing.is_empty()
+                || self.lyric_secondary.is_some()
                 || self.lyric_transitioning
             {
                 self.lyric_current = LyricSlotOwned::Empty;
                 self.lyric_outgoing = LyricSlotOwned::Empty;
+                self.lyric_secondary = None;
+                self.lyric_outgoing_secondary = None;
                 self.lyric_transitioning = false;
                 self.lyric_slide_spring.snap_to_target();
                 self.lyric_elapsed = 1.0;
                 self.lyric_countdown_remaining = 0.0;
+                self.lyric_karaoke_scan = None;
                 self.dirty |= lyric_lane_visible;
             }
             self.lyric_track_rev = displayed_media.track_revision;
@@ -1855,9 +1881,21 @@ impl IslandWindow {
             } else {
                 LYRIC_GAP_RIGHT_PLAIN
             };
+            let dual_active = cfg.lyrics_enabled
+                && cfg.dual_line_lyrics
+                && matches!(self.lyric_current, LyricSlotOwned::Text(_))
+                && self.lyric_secondary.is_some();
             let width = match (&self.lyric_current, cfg.lyrics_enabled) {
                 (LyricSlotOwned::Text(text), true) => {
-                    let lyric_w = self.renderer.measure_compact_lyric_width(gpu, text);
+                    let mut lyric_w = self.renderer.measure_compact_lyric_width(gpu, text);
+                    if dual_active {
+                        lyric_w *= 10.5 / 11.5;
+                        if let Some(ref sec) = self.lyric_secondary {
+                            let sec_w =
+                                self.renderer.measure_compact_lyric_width(gpu, sec) * (7.8 / 11.5);
+                            lyric_w = lyric_w.max(sec_w);
+                        }
+                    }
                     // Exact match to MediaHeader art_right (6+18=24) + LYRIC_GAP_LEFT and visualizer left (pill.w - 27)
                     let natural_width = 24.0 + LYRIC_GAP_LEFT + lyric_w + lyric_right_edge;
                     natural_width.clamp(100.0, MAX_LYRIC_CANVAS_W_DIP - 32.0)
@@ -1874,7 +1912,12 @@ impl IslandWindow {
                 _ if cfg.show_visualizer => 96.0,
                 _ => 72.0,
             };
-            (width, COMPACT_PILL_H, COMPACT_PILL_H * 0.5)
+            let h = if dual_active {
+                crate::island::renderer::DUAL_LYRIC_COMPACT_H
+            } else {
+                COMPACT_PILL_H
+            };
+            (width, h, h * 0.5)
         } else if self.xiaoyu.is_visible() {
             let w = if !self.xiaoyu.is_exiting() {
                 if let Some(greeting) = self.xiaoyu.compact_width_greeting() {
@@ -2248,6 +2291,13 @@ impl IslandWindow {
             countdown_remaining: self.lyric_countdown_remaining,
             horizontal_offset: side_lyric_offset,
             karaoke_scan: self.lyric_karaoke_scan,
+            secondary: self.lyric_secondary.as_deref(),
+            outgoing_secondary: self.lyric_outgoing_secondary.as_deref(),
+            dual_active: !side_mode
+                && cfg.lyrics_enabled
+                && cfg.dual_line_lyrics
+                && matches!(self.lyric_current, LyricSlotOwned::Text(_))
+                && self.lyric_secondary.is_some(),
         };
 
         let xiaoyu_frame = if !media.has_session
