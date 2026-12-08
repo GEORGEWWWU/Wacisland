@@ -45,7 +45,7 @@ pub fn fetch_from_source(
 /// 融合 `v0.6.0` 括號去噪與主歌手擷取，頻道名不污染關鍵字，同時納入 `alt_pair` 並去重（最多 4 組）。
 fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
     let mut keys: Vec<String> = Vec::with_capacity(4);
-    let mut push_unique = |kw: String| {
+    fn push_unique(keys: &mut Vec<String>, kw: String) {
         let trimmed = kw.trim();
         if trimmed.is_empty() || keys.len() >= 4 {
             return;
@@ -53,7 +53,7 @@ fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
         if !keys.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
             keys.push(trimmed.to_string());
         }
-    };
+    }
 
     let clean_kw_title = |raw: &str| -> String {
         let stripped = strip_search_noise(raw);
@@ -75,32 +75,36 @@ fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
 
     if !title_cn.is_empty() {
         if !artist_cn.is_empty() && !query.artist_is_channel {
-            push_unique(format!("{title_cn} {artist_cn}"));
+            push_unique(&mut keys, format!("{title_cn} {artist_cn}"));
         } else {
-            push_unique(title_cn.clone());
+            push_unique(&mut keys, title_cn.clone());
         }
     }
 
-    if let Some((alt_t_raw, alt_a_raw)) = query.alt_simplified_pair() {
-        let alt_t = clean_kw_title(alt_t_raw);
-        let alt_a = primary_artist_of(alt_a_raw);
-        if !alt_t.is_empty() {
-            if !alt_a.is_empty() {
-                push_unique(format!("{alt_t} {alt_a}"));
-            } else {
-                push_unique(alt_t);
+    // 先納入含歌手的反序／備援配對，再納入純歌名軟備援（最多 4 組）
+    for want_artist in [true, false] {
+        for (alt_t_raw, alt_a_raw) in query.alt_simplified_pairs() {
+            if keys.len() >= 4 { return keys; }
+            let alt_a = primary_artist_of(alt_a_raw);
+            if (!alt_a.is_empty()) != want_artist { continue; }
+            let alt_t = clean_kw_title(alt_t_raw);
+            if !alt_t.is_empty() {
+                push_unique(&mut keys, if want_artist { format!("{alt_t} {alt_a}") } else { alt_t });
             }
         }
     }
 
-    if query.is_browser && !title_cn.is_empty() {
-        push_unique(title_cn);
+    if query.is_browser && keys.len() < 4 && !title_cn.is_empty() {
+        push_unique(&mut keys, title_cn);
     }
     if query.is_browser {
-        if let Some((alt_t_raw, _)) = query.alt_simplified_pair() {
+        for (alt_t_raw, _) in query.alt_simplified_pairs() {
+            if keys.len() >= 4 {
+                break;
+            }
             let alt_t = clean_kw_title(alt_t_raw);
             if !alt_t.is_empty() {
-                push_unique(alt_t);
+                push_unique(&mut keys, alt_t);
             }
         }
     }
@@ -109,17 +113,20 @@ fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
 }
 
 fn strip_search_noise(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut depth = 0u32;
+    let (mut out, mut depth, mut space) = (String::with_capacity(s.len()), 0u32, false);
     for ch in s.chars() {
         match ch {
             '(' | '（' | '[' | '【' | '《' => depth += 1,
             ')' | '）' | ']' | '】' | '》' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(ch),
+            _ if depth == 0 && ch.is_whitespace() => space = !out.is_empty(),
+            _ if depth == 0 => {
+                if space { out.push(' '); space = false; }
+                out.push(ch);
+            }
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 fn finish_match_lines(
@@ -702,56 +709,54 @@ fn pseudo_cn_ip() -> String {
 // ---------------------------------------------------------------------------
 fn build_lrclib_search_paths(query: &TrackQuery) -> Vec<String> {
     let mut paths: Vec<String> = Vec::with_capacity(5);
-    let mut push_unique = |path: String| {
+    fn push_unique(paths: &mut Vec<String>, path: String) {
         if paths.len() < 5 && !paths.contains(&path) {
             paths.push(path);
         }
-    };
+    }
 
     let use_strict = !query.clean_artist.is_empty() && !query.artist_is_channel;
     if use_strict {
-        push_unique(format!(
-            "/api/search?track_name={}&artist_name={}",
-            url_encode(&query.clean_title),
-            url_encode(&query.clean_artist)
-        ));
+        push_unique(&mut paths, format!("/api/search?track_name={}&artist_name={}", url_encode(&query.clean_title), url_encode(&query.clean_artist)));
     } else if !query.clean_title.is_empty() {
-        push_unique(format!("/api/search?q={}", url_encode(&query.clean_title)));
+        push_unique(&mut paths, format!("/api/search?q={}", url_encode(&query.clean_title)));
     }
 
-    // 納入 alt_pair（反序配對或純歌名軟備援）
-    if let Some((ref alt_t, ref alt_a)) = query.alt_pair {
-        if !alt_t.is_empty() {
-            if !alt_a.is_empty() {
-                push_unique(format!(
-                    "/api/search?track_name={}&artist_name={}",
-                    url_encode(alt_t),
-                    url_encode(alt_a)
-                ));
-            } else {
-                push_unique(format!("/api/search?q={}", url_encode(alt_t)));
+    // 納入 alt_pairs（先含歌手的精準反序配對，再純歌名軟備援）
+    for want_artist in [true, false] {
+        for (alt_t, alt_a) in &query.alt_pairs {
+            if paths.len() >= 5 { return paths; }
+            if !alt_t.is_empty() && (!alt_a.is_empty()) == want_artist {
+                let p = if want_artist {
+                    format!("/api/search?track_name={}&artist_name={}", url_encode(alt_t), url_encode(alt_a))
+                } else {
+                    format!("/api/search?q={}", url_encode(alt_t))
+                };
+                push_unique(&mut paths, p);
             }
         }
     }
 
     // 嚴格欄位查不到時，退回寬鬆關鍵字查詢
-    if use_strict && !query.clean_title.is_empty() {
-        push_unique(format!("/api/search?q={}", url_encode(&query.clean_title)));
+    if paths.len() < 5 && use_strict && !query.clean_title.is_empty() {
+        push_unique(&mut paths, format!("/api/search?q={}", url_encode(&query.clean_title)));
     }
-    if let Some((ref alt_t, ref alt_a)) = query.alt_pair {
+    for (alt_t, alt_a) in &query.alt_pairs {
+        if paths.len() >= 5 { return paths; }
         if !alt_t.is_empty() && !alt_a.is_empty() {
-            push_unique(format!("/api/search?q={}", url_encode(alt_t)));
+            push_unique(&mut paths, format!("/api/search?q={}", url_encode(alt_t)));
         }
     }
 
     // 繁體歌名未命中時，再以預快取的簡體歌名補查
     let simp_title = query.simplified_title();
-    if !simp_title.is_empty() && simp_title != query.clean_title {
-        push_unique(format!("/api/search?q={}", url_encode(simp_title)));
+    if paths.len() < 5 && !simp_title.is_empty() && simp_title != query.clean_title {
+        push_unique(&mut paths, format!("/api/search?q={}", url_encode(simp_title)));
     }
-    if let Some((alt_simp_t, _)) = query.alt_simplified_pair() {
+    for (alt_simp_t, _) in query.alt_simplified_pairs() {
+        if paths.len() >= 5 { break; }
         if !alt_simp_t.is_empty() {
-            push_unique(format!("/api/search?q={}", url_encode(alt_simp_t)));
+            push_unique(&mut paths, format!("/api/search?q={}", url_encode(alt_simp_t)));
         }
     }
 
@@ -1306,6 +1311,15 @@ mod tests {
 
         let lrclib_paths = build_lrclib_search_paths(&q_pipe);
         assert!(lrclib_paths.iter().any(|p| p.contains("track_name=%E7%A7%9F%E8%B4%AD")));
+
+        // 驗證 【】 與 〖〗 原樣翻唱標題的中國曲庫關鍵字與 LRCLIB 路徑皆納入純歌名「周旋」且不超過上限
+        for raw_title in ["周旋（Hi-Res）【折原露露】", "周旋（Hi-Res）〖折原露露〗", "〖折原露露〗周旋"] {
+            let q = crate::lyrics::scoring::build_track_query_for_app("chrome.exe", raw_title, "", "", 220.0);
+            let keys = search_keywords_cn(&q);
+            assert!(keys.len() <= 4 && keys.iter().any(|k| k == "周旋"), "{raw_title}: {keys:?}");
+            let paths = build_lrclib_search_paths(&q);
+            assert!(paths.len() <= 5 && paths.iter().any(|p| p == "/api/search?q=%E5%91%A8%E6%97%8B"), "{raw_title}: {paths:?}");
+        }
     }
 
     #[test]

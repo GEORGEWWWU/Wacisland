@@ -829,14 +829,20 @@ fn lyrics_worker_loop(
         });
 
         if result_arc.is_none() {
+            let alts_suffix = if pending_job.query.alt_pairs.is_empty() {
+                String::new()
+            } else {
+                format!(", alts={}", pending_job.query.alt_pairs.len())
+            };
             logger::info(
                 "LYRICS",
                 &format!(
-                    "No synced lyrics for '{}' - '{}' (mode={:?}, browser={}, {}ms)",
+                    "No synced lyrics for '{}' - '{}' (mode={:?}, browser={}{}, {}ms)",
                     pending_job.query.clean_title,
                     pending_job.query.clean_artist,
                     pending_job.mode,
                     pending_job.query.is_browser,
+                    alts_suffix,
                     elapsed_ms
                 ),
             );
