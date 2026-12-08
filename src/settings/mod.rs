@@ -1,5 +1,6 @@
 pub mod components;
 mod sidebar;
+mod search;
 
 use std::time::{Duration, Instant};
 
@@ -913,6 +914,9 @@ pub enum ControlId {
     BtnClose,
     Nav(SettingsTab),
     SidebarGrip(WidgetKind),
+    SearchInput,
+    SearchClear,
+    SearchResult(usize),
     MaterialCard(GlassMaterial),
     ToggleStartAtSignIn,
     ToggleHideInFullscreen,
@@ -1026,6 +1030,8 @@ pub struct SettingsWindow {
     dragging_slider: Option<ControlId>,
     sidebar: sidebar::Sidebar,
     sidebar_tick: Instant,
+    search_text: String,
+    search_focused: bool,
     open_dropdown: Option<(DropdownKind, Rect)>,
     smtc_session_choices: Vec<(String, String)>,
     monitor_choices: Vec<(String, String)>,
@@ -1228,6 +1234,8 @@ impl SettingsWindow {
                 dragging_slider: None,
                 sidebar: sidebar::Sidebar::new(&cfg.sidebar_order),
                 sidebar_tick: Instant::now(),
+                search_text: String::new(),
+                search_focused: false,
                 open_dropdown: None,
                 smtc_session_choices: Vec::new(),
                 monitor_choices: crate::display::monitor_dropdown_choices(),
@@ -1367,6 +1375,9 @@ impl SettingsWindow {
             self.hovered,
             Some(
                 ControlId::Nav(_)
+                    | ControlId::SearchInput
+                    | ControlId::SearchClear
+                    | ControlId::SearchResult(_)
                     | ControlId::SidebarGrip(_)
                     | ControlId::MaterialCard(_)
                     | ControlId::ToggleToastEnabled
@@ -1505,6 +1516,9 @@ impl SettingsWindow {
             return SettingsAction::None;
         };
 
+        if !matches!(hit, ControlId::SearchInput | ControlId::SearchClear) {
+            self.search_focused = false;
+        }
         if hit != ControlId::BtnResetDefaults {
             self.reset_confirm_pending = false;
         }
@@ -1641,6 +1655,25 @@ impl SettingsWindow {
         }
 
         match hit {
+            ControlId::SearchInput => {
+                self.search_focused = true;
+                self.focused_input = None;
+                SettingsAction::None
+            }
+            ControlId::SearchClear => {
+                self.search_text.clear();
+                self.search_focused = true;
+                self.scroll_y = 0.0;
+                SettingsAction::None
+            }
+            ControlId::SearchResult(index) => {
+                self.active_tab = search::ITEMS[index].0;
+                self.search_text.clear();
+                self.search_focused = false;
+                self.scroll_y = 0.0;
+                self.sync_telemetry_timer();
+                SettingsAction::None
+            }
             ControlId::SidebarGrip(kind) => {
                 self.sidebar.begin(kind, ly);
                 self.sidebar_tick = Instant::now();
@@ -1662,6 +1695,8 @@ impl SettingsWindow {
                 SettingsAction::ConfigChanged
             }
             ControlId::Nav(tab) => {
+                self.search_text.clear();
+                self.search_focused = false;
                 self.open_dropdown = None;
                 self.active_tab = tab;
                 self.scroll_y = 0.0;
@@ -2089,6 +2124,54 @@ impl SettingsWindow {
         true
     }
 
+    fn render_search_box(&mut self, theme: Theme) {
+        let r = Rect { x: 8.0, y: 73.0, w: 156.0, h: 28.0 };
+        fill_rr(&self.dc, r, 6.0, theme.hover_bg);
+        stroke_rr(&self.dc, r, 6.0, 1.0, if self.search_focused { theme.accent } else { theme.card_border });
+        self.svg.draw(&self.dc, IconKind::Search, 22.0, 87.0, 13.0, theme.icon_muted, 1.0);
+        let text = if self.search_text.is_empty() { if self.search_focused { "|" } else { "搜索设置" } } else { &self.search_text };
+        draw_text_s(&self.dc, text, &self.fmt_nav, Rect { x: 34.0, y: 73.0, w: 103.0, h: 28.0 }, theme.text_secondary);
+        self.zones.push(HitZone { id: ControlId::SearchInput, rect: r });
+        if !self.search_text.is_empty() {
+            self.svg.draw(&self.dc, IconKind::Close, 150.0, 87.0, 11.0, theme.icon_muted, 1.0);
+            self.zones.push(HitZone { id: ControlId::SearchClear, rect: Rect { x: 138.0, y: 73.0, w: 26.0, h: 28.0 } });
+        }
+    }
+
+    fn render_search_results(&mut self, cx: f32, cw: f32, theme: Theme, cfg: &AppConfig) {
+        draw_text_s(&self.dc, "搜索设置", &self.fmt_page_title, Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary);
+        let query = search::normalize(&self.search_text);
+        let mut results: Vec<_> = search::ITEMS.iter().enumerate().filter(|(_, (_, title, desc))| search::matches(&query, title, desc)).collect();
+        results.sort_by_key(|(index, (tab, _, _))| {
+            let rank = match tab {
+                SettingsTab::General => 0, SettingsTab::Appearance => 1,
+                SettingsTab::Media => 2, SettingsTab::Layout => 3, SettingsTab::About => 4,
+                SettingsTab::WidgetResource | SettingsTab::WidgetNetwork | SettingsTab::WidgetWeather => {
+                    let kind = match tab { SettingsTab::WidgetResource => WidgetKind::Resource,
+                        SettingsTab::WidgetNetwork => WidgetKind::Network, _ => WidgetKind::Weather };
+                    5 + cfg.sidebar_order.iter().position(|k| *k == kind).unwrap_or(kind.index())
+                }
+            };
+            (rank, *index)
+        });
+        self.max_scroll_y = (results.len() as f32 * 58.0 - (SETTINGS_H_DIP - 64.0)).max(0.0);
+        self.scroll_y = self.scroll_y.min(self.max_scroll_y);
+        unsafe { self.dc.PushAxisAlignedClip(&Rect { x: cx, y: 48.0, w: cw, h: SETTINGS_H_DIP - 58.0 }.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
+        if results.is_empty() {
+            draw_text_s(&self.dc, "没有找到匹配的设置项", &self.fmt_row_title, Rect { x: cx, y: 64.0, w: cw, h: 36.0 }, theme.text_muted);
+        }
+        for (i, (index, (tab, title, desc))) in results.iter().enumerate() {
+            let r = Rect { x: cx, y: 52.0 + i as f32 * 58.0 - self.scroll_y, w: cw, h: 54.0 };
+            if r.y + r.h <= 48.0 || r.y >= SETTINGS_H_DIP - 10.0 { continue; }
+            fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
+            draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
+            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气" };
+            draw_text_s(&self.dc, &format!("{page} · {desc}"), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
+            self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
+        }
+        unsafe { self.dc.PopAxisAlignedClip(); }
+    }
+
     fn render_sidebar_features(&mut self, theme: Theme) {
         // Draw the lifted row last, above siblings and their hit zones.
         let mut order = [WidgetKind::Resource; WidgetKind::COUNT];
@@ -2299,7 +2382,8 @@ impl SettingsWindow {
                 (SettingsTab::Layout, IconKind::Layout, "布局与交互"),
                 (SettingsTab::About, IconKind::Gauge, "性能与关于"),
             ];
-            let nav_top = 72.0;
+            self.render_search_box(theme);
+            let nav_top = 110.0;
             let nav_step = 33.0;
             for (i, (tab, icon, label)) in nav_items.iter().enumerate() {
                 let nr = Rect {
@@ -2449,7 +2533,9 @@ impl SettingsWindow {
             let content_x = rail_w + 18.0;
             let content_w = SETTINGS_W_DIP - content_x - 18.0;
 
-            match self.active_tab {
+            if !search::normalize(&self.search_text).is_empty() {
+                self.render_search_results(content_x, content_w, theme, cfg);
+            } else { match self.active_tab {
                 SettingsTab::General => {
                     self.max_scroll_y = 0.0;
                     self.scroll_y = 0.0;
@@ -2494,6 +2580,8 @@ impl SettingsWindow {
                 SettingsTab::WidgetWeather => {
                     self.render_weather_widget_tab(content_x, content_w, cfg, &theme);
                 }
+            }
+
             }
 
             // Render active floating dropdown popup LAST so it layers above all cards & intercepts clicks
@@ -5137,6 +5225,14 @@ impl SettingsWindow {
     }
 
     pub fn on_char(&mut self, ch: char, cfg: &mut AppConfig) -> (bool, bool) {
+        if self.search_focused {
+            if (ch.is_alphanumeric() || ch == ' ') && self.search_text.chars().count() < 96 {
+                self.search_text.push(ch);
+                self.scroll_y = 0.0;
+                return (true, false);
+            }
+            return (false, false);
+        }
         let Some(field) = self.focused_input else {
             return (false, false);
         };
@@ -5176,6 +5272,20 @@ impl SettingsWindow {
     }
 
     pub fn on_keydown(&mut self, vk: u32, ctrl: bool, cfg: &mut AppConfig) -> (bool, bool) {
+        if self.search_focused {
+            match vk {
+                0x08 => { self.search_text.pop(); }
+                0x1B => { self.search_text.clear(); self.search_focused = false; }
+                0x56 if ctrl => {
+                    if let Some(text) = read_clipboard_unicode() {
+                        self.search_text = search::normalize(&format!("{}{}", self.search_text, text));
+                    }
+                }
+                _ => return (false, false),
+            }
+            self.scroll_y = 0.0;
+            return (true, false);
+        }
         if vk == 0x1B && self.cancel_sidebar_drag(cfg) { return (true, false); }
         let Some(field) = self.focused_input else {
             return (false, false);

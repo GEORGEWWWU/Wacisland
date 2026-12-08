@@ -11,6 +11,7 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconKind {
+    Search,
     Play,
     Pause,
     SkipPrev,
@@ -190,6 +191,7 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
     // Keep the original filled media controls independently of the interface icon set.
     let color = format!("#{:06X}", rgb_hex & 0x00ff_ffff);
     let body = match icon {
+        IconKind::Search => format!(r#"<circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="{color}" stroke-width="2"/><path d="m15.5 15.5 5 5" stroke="{color}" stroke-width="2" stroke-linecap="round"/>"#),
         IconKind::Play => format!(
             r#"<path d="M7.5 5.25C7.5 4.35 8.48 3.8 9.25 4.27L19.1 10.27C19.83 10.72 19.83 11.78 19.1 12.23L9.25 18.23C8.48 18.7 7.5 18.15 7.5 17.25Z" fill="{c}"/>"#,
             c = color

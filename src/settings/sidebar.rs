@@ -1,7 +1,7 @@
 //! Fixed-size, event-driven navigation drag state. No worker or idle polling.
 use crate::widgets::WidgetKind;
 
-pub(super) const TOP: f32 = 273.0;
+pub(super) const TOP: f32 = 311.0;
 pub(super) const STEP: f32 = 33.0;
 
 pub(super) struct Sidebar {
