@@ -2181,10 +2181,10 @@ impl SettingsWindow {
             // Nav items (tight 30dp rows, 5dp radius)
             let nav_items = [
                 (SettingsTab::General, IconKind::Settings, "通用设置"),
-                (SettingsTab::Appearance, IconKind::Sparkles, "外观与材质"),
+                (SettingsTab::Appearance, IconKind::Palette, "外观与材质"),
                 (SettingsTab::Media, IconKind::Music, "媒体与待机"),
-                (SettingsTab::Layout, IconKind::Sliders, "布局与交互"),
-                (SettingsTab::About, IconKind::Cpu, "性能与关于"),
+                (SettingsTab::Layout, IconKind::Layout, "布局与交互"),
+                (SettingsTab::About, IconKind::Gauge, "性能与关于"),
             ];
             let nav_top = 72.0;
             let nav_step = 33.0;
@@ -2283,7 +2283,7 @@ impl SettingsWindow {
 
             // Feature navigation shares the same list geometry and styling as the core pages.
             let feat_items = [
-                (SettingsTab::WidgetResource, IconKind::Gauge, WidgetKind::Resource.label_zh()),
+                (SettingsTab::WidgetResource, IconKind::Cpu, WidgetKind::Resource.label_zh()),
                 (SettingsTab::WidgetNetwork, IconKind::Network, WidgetKind::Network.label_zh()),
                 (SettingsTab::WidgetWeather, IconKind::Weather, WidgetKind::Weather.label_zh()),
             ];
@@ -2715,21 +2715,21 @@ impl SettingsWindow {
         draw_card(&self.dc, card, theme);
         let rows = [
             (
-                IconKind::Brand, "开机自启", "登录 Windows 后自动启动 Wacisland",
+                IconKind::Power, "开机自启", "登录 Windows 后自动启动 Wacisland",
                 ControlId::ToggleStartAtSignIn, ResetField::StartAtSignIn,
                 crate::desktop::starts_at_sign_in(),
             ),
             (
-                IconKind::Cpu, "性能模式",
+                IconKind::Gauge, "性能模式",
                 "开启后节能降帧并跳过离屏模糊",
                 ControlId::TogglePerformanceMode, ResetField::PerformanceMode, cfg.performance_mode,
             ),
             (
-                IconKind::Layers, "全屏时隐藏", "全屏游戏、视频或独占全屏期间隐藏灵动岛，退出全屏后恢复",
+                IconKind::Fullscreen, "全屏时隐藏", "全屏游戏、视频或独占全屏期间隐藏灵动岛，退出全屏后恢复",
                 ControlId::ToggleHideInFullscreen, ResetField::HideInFullscreen, cfg.hide_in_fullscreen,
             ),
             (
-                IconKind::Eye, "截图时隐藏",
+                IconKind::CaptureOff, "截图时隐藏",
                 if crate::desktop::supports_capture_exclusion() {
                     "从 Windows 屏幕捕获画面中排除灵动岛，桌面上仍可操作"
                 } else {
@@ -2768,13 +2768,13 @@ impl SettingsWindow {
             h: 28.0,
         };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, update_card, IconKind::Layers, "启动时自动检查更新",
+            &self.dc, &mut self.svg, update_card, IconKind::Update, "启动时自动检查更新",
             "发现新版时弹窗提示", theme, &self.fmt_row_title, &self.fmt_row_sub,
             update_card.x + update_card.w - button.x + 10.0,
         );
         self.zones.push(HitZone { id: ControlId::BtnCheckUpdates, rect: button });
         draw_action_button(
-            &self.dc, &mut self.svg, button, IconKind::Reset, "检查更新", false,
+            &self.dc, &mut self.svg, button, IconKind::Update, "检查更新", false,
             self.hovered == Some(ControlId::BtnCheckUpdates), theme, &self.fmt_btn,
         );
         self.zones.push(HitZone { id: ControlId::ToggleAutoCheckUpdates, rect: toggle });
@@ -2794,7 +2794,7 @@ impl SettingsWindow {
 
         let tr0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, tr0, IconKind::Sparkles,
+            &self.dc, &mut self.svg, tr0, IconKind::Bell,
             "系统通知",
             "在灵动岛上以紧凑卡片显示 Windows 系统通知",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -2809,7 +2809,7 @@ impl SettingsWindow {
 
             let tr1 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, tr1, IconKind::Music,
+                &self.dc, &mut self.svg, tr1, IconKind::BellRing,
                 "通知提示音",
                 "收到系统通知时播放的提示音",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -2830,7 +2830,7 @@ impl SettingsWindow {
 
                 let tr2 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
                 draw_setting_row_header(
-                    &self.dc, &mut self.svg, tr2, IconKind::Sliders,
+                    &self.dc, &mut self.svg, tr2, IconKind::Volume,
                     "提示音音量",
                     "调节系统通知提示音的播放音量",
                     theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -2942,7 +2942,7 @@ impl SettingsWindow {
         if is_acrylic {
             let r1 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, r1, IconKind::Layers,
+                &self.dc, &mut self.svg, r1, IconKind::Blur,
                 "亚克力模糊强度",
                 "调节桌面实时高斯模糊半径",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -2963,7 +2963,7 @@ impl SettingsWindow {
             self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let r2 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, r2, IconKind::Eye,
+                &self.dc, &mut self.svg, r2, IconKind::Droplet,
                 "亚克力着墨浓度",
                 "平衡背景通透度与前景文字的清晰对比度",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -2993,7 +2993,7 @@ impl SettingsWindow {
                 &self.dc,
                 &mut self.svg,
                 border_row,
-                IconKind::Layers,
+                IconKind::Border,
                 "亚克力边框",
                 "调节灵动岛白色描边的透明度",
                 theme,
@@ -3044,7 +3044,7 @@ impl SettingsWindow {
         } else if is_liquid_glass {
             let lg_rows = [
                 (
-                    IconKind::Eye,
+                    IconKind::Droplet,
                     "背景叠层",
                     "调节暗/浅色背景叠层透明度",
                     cfg.liquid_glass_bg_enabled,
@@ -3056,7 +3056,7 @@ impl SettingsWindow {
                     ResetField::LiquidGlassBg,
                 ),
                 (
-                    IconKind::Sparkles,
+                    IconKind::Sun,
                     "上下高光",
                     "开启并调节顶部主高光与底部次高光",
                     cfg.liquid_glass_specular_enabled,
@@ -3068,7 +3068,7 @@ impl SettingsWindow {
                     ResetField::LiquidGlassSpecular,
                 ),
                 (
-                    IconKind::Layers,
+                    IconKind::Refraction,
                     "内边缘折射",
                     "开启并调节胶囊内边缘真实折射强度",
                     cfg.liquid_glass_refraction_enabled,
@@ -3080,7 +3080,7 @@ impl SettingsWindow {
                     ResetField::LiquidGlassRefraction,
                 ),
                 (
-                    IconKind::Sliders,
+                    IconKind::Magnify,
                     "放大镜效果",
                     "开启并调节液态玻璃凸透镜放大倍率",
                     cfg.liquid_glass_magnify_enabled,
@@ -3162,7 +3162,7 @@ impl SettingsWindow {
         } else if is_solid {
             let rs = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, rs, IconKind::Eye,
+                &self.dc, &mut self.svg, rs, IconKind::BorderOpacity,
                 "背景透明度",
                 "调节实体纯色背景图层的透明度",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -3185,7 +3185,7 @@ impl SettingsWindow {
         }
         let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r3, IconKind::Sparkles,
+            &self.dc, &mut self.svg, r3, IconKind::Blur,
             "展开与切歌模糊过渡",
             "形态切换时启用 GPU 高斯模糊淡入淡出效果",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3199,7 +3199,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r4, IconKind::Music,
+            &self.dc, &mut self.svg, r4, IconKind::Palette,
             "封面流光取色",
             "仅将专辑封面的主色用于灵动岛背景流光",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3213,7 +3213,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r5, IconKind::Settings,
+            &self.dc, &mut self.svg, r5, IconKind::Theme,
             "主题外观",
             "灵动岛与设置窗口同步浅色、深色或跟随系统",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -3233,7 +3233,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r6 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r6, IconKind::Sliders,
+            &self.dc, &mut self.svg, r6, IconKind::AutoScale,
             "灵动岛自动缩放",
             "开启时自动适配当前屏幕 DPI；关闭后可手动指定 Windows DPI 缩放比例",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3248,7 +3248,7 @@ impl SettingsWindow {
             self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let r7 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, r7, IconKind::Layers,
+                &self.dc, &mut self.svg, r7, IconKind::Scale,
                 "灵动岛手动缩放",
                 "手动指定 Windows DPI 缩放百分比",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -3365,7 +3365,7 @@ impl SettingsWindow {
         // 1) Lyrics master switch
         let lr0 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, lr0, IconKind::Music,
+            &self.dc, &mut self.svg, lr0, IconKind::Lyrics,
             "实时同步歌词",
             "媒体常态单行同步显示实时歌词，展开态不显示歌词",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3384,7 +3384,7 @@ impl SettingsWindow {
             self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lrw = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lrw, IconKind::Sparkles,
+                &self.dc, &mut self.svg, lrw, IconKind::Karaoke,
                 "逐字歌词",
                 "卡拉OK扫描逐字高亮，与所有歌词过渡效果及延迟调整兼容",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3402,7 +3402,7 @@ impl SettingsWindow {
             self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lrd = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lrd, IconKind::Layers,
+                &self.dc, &mut self.svg, lrd, IconKind::DualLine,
                 "双行歌词",
                 "有译文时显示译文，无译文时显示下一句；无第二行时自动退回原高度",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3420,7 +3420,7 @@ impl SettingsWindow {
             self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lr1 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lr1, IconKind::Clock,
+                &self.dc, &mut self.svg, lr1, IconKind::Delay,
                 "歌词延迟调整",
                 "正值提前显示，负值延后显示（每次步进 0.1s）",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
@@ -3467,7 +3467,7 @@ impl SettingsWindow {
                 "手动指定下方单一歌词源进行检索与同步"
             };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lr2, IconKind::Layers,
+                &self.dc, &mut self.svg, lr2, IconKind::Source,
                 "歌词源选择",
                 src_sub,
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
@@ -3489,7 +3489,7 @@ impl SettingsWindow {
                 self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
                 let lr2b = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
                 draw_setting_row_header(
-                    &self.dc, &mut self.svg, lr2b, IconKind::Sliders,
+                    &self.dc, &mut self.svg, lr2b, IconKind::Music,
                     "手动歌词源",
                     "选择 QQ 音乐、网易云音乐、LRCLIB、酷狗音乐或酷我音乐",
                     theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
@@ -3518,7 +3518,7 @@ impl SettingsWindow {
                 "媒体常态逐句切换时的位移与柔和模糊过渡动画"
             };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lr3, IconKind::Sparkles,
+                &self.dc, &mut self.svg, lr3, IconKind::Motion,
                 "歌词过渡效果",
                 trans_sub,
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 226.0,
@@ -3560,7 +3560,7 @@ impl SettingsWindow {
 
         let ra = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, ra, IconKind::Cpu,
+            &self.dc, &mut self.svg, ra, IconKind::Session,
             "自动选择媒体会话",
             "自动优先跟踪正在播放的音乐与媒体会话",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3575,7 +3575,7 @@ impl SettingsWindow {
             self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let rm = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, rm, IconKind::Music,
+                &self.dc, &mut self.svg, rm, IconKind::Source,
                 "手动选择媒体会话",
                 "可勾选多个目标，自动跟随其中正在播放的会话",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
@@ -3618,7 +3618,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r1 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r1, IconKind::Music,
+            &self.dc, &mut self.svg, r1, IconKind::Lyrics,
             "胶囊态显示歌曲标题",
             "关闭后呈现紧凑的纯封面与频谱胶囊",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3632,7 +3632,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r2 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r2, IconKind::Sparkles,
+            &self.dc, &mut self.svg, r2, IconKind::Waveform,
             "WASAPI 实时音频频谱",
             "系统音频回环零分配 FFT 实时采样频段律动",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3680,7 +3680,7 @@ impl SettingsWindow {
             };
             let right_reserve = 174.0;
             draw_setting_row_header(
-                &self.dc, &mut self.svg, r4, IconKind::Clock,
+                &self.dc, &mut self.svg, r4, IconKind::Idle,
                 "待机显示内容",
                 if side { "选择侧边待机时显示小雨助手或空白" } else { "选择无媒体时显示日期时间、纯空白胶囊或小雨助手" },
                 theme, &self.fmt_row_title, &self.fmt_row_sub, right_reserve,
@@ -3714,7 +3714,7 @@ impl SettingsWindow {
                 self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
                 let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
                 draw_setting_row_header(
-                    &self.dc, &mut self.svg, r5, IconKind::Clock,
+                    &self.dc, &mut self.svg, r5, IconKind::Calendar,
                     "时间与日期",
                     "选择待机时间制式与灵动岛日期时间布局样式",
                     theme, &self.fmt_row_title, &self.fmt_row_sub, 308.0,
@@ -3862,7 +3862,7 @@ impl SettingsWindow {
 
         let r0 = Rect { x: card1.x, y: card1.y, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r0, IconKind::Eye,
+            &self.dc, &mut self.svg, r0, IconKind::Pointer,
             "鼠标穿透",
             "悬停灵动岛时瞬间穿透操作下层窗口，并渐隐暂避",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3887,7 +3887,7 @@ impl SettingsWindow {
 
         let r_we = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r_we, IconKind::Layers,
+            &self.dc, &mut self.svg, r_we, IconKind::WidgetExpand,
             "功能组件展开",
             "关闭后悬停或点击任意位置均只展开媒体控制或待机显示",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3912,7 +3912,7 @@ impl SettingsWindow {
 
         let r1 = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r1, IconKind::Sparkles,
+            &self.dc, &mut self.svg, r1, IconKind::Expand,
             "展开方式",
             "悬停或点击展开，可调节悬停展开延迟",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 282.0,
@@ -3941,7 +3941,7 @@ impl SettingsWindow {
 
         let r2 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r2, IconKind::Sliders,
+            &self.dc, &mut self.svg, r2, IconKind::Collapse,
             "收缩方式",
             "离开或点击岛外收缩，可调节离开收缩延迟",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 282.0,
@@ -3976,7 +3976,7 @@ impl SettingsWindow {
 
         let g0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, g0, IconKind::Layers,
+            &self.dc, &mut self.svg, g0, IconKind::Position,
             "灵动岛位置",
             "选择顶部、底部或贴附在屏幕两侧",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -4011,7 +4011,7 @@ impl SettingsWindow {
                 &self.dc,
                 &mut self.svg,
                 g1,
-                IconKind::Sliders,
+                IconKind::Offset,
                 if is_bottom {
                     "屏幕底部距离"
                 } else {
@@ -4071,7 +4071,7 @@ impl SettingsWindow {
             h: row_h,
         };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, g3, IconKind::Layers,
+            &self.dc, &mut self.svg, g3, IconKind::PanelWidth,
             "展开面板宽度",
             if side { "用于顶部和底部，侧边宽度随歌词伸缩" } else { "调整完整媒体控制卡片的展开宽度" },
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -4101,7 +4101,7 @@ impl SettingsWindow {
             h: row_h,
         };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, g4, IconKind::Sparkles,
+            &self.dc, &mut self.svg, g4, IconKind::Motion,
             "弹簧动画劲度",
             "数值越高，展开和收缩的动作越快",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -4131,7 +4131,7 @@ impl SettingsWindow {
             h: row_h,
         };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, g5, IconKind::Sparkles,
+            &self.dc, &mut self.svg, g5, IconKind::Bounce,
             "变形回弹幅度",
             "数值越高，展开和收缩到位后的回弹越明显",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -4266,7 +4266,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             btn_repo,
-            IconKind::Layers,
+            IconKind::Code,
             "源码仓库 (GitHub)",
             true,
             self.hovered == Some(ControlId::BtnOpenRepo),
@@ -4279,7 +4279,7 @@ impl SettingsWindow {
         draw_card(&self.dc, c_dev, theme);
         self.svg.draw(
             &self.dc,
-            IconKind::Sparkles,
+            IconKind::User,
             c_dev.x + 26.0,
             c_dev.y + 30.0,
             22.0,
@@ -4327,7 +4327,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             btn_home,
-            IconKind::Eye,
+            IconKind::Globe,
             "个人主页",
             false,
             self.hovered == Some(ControlId::BtnOpenHomepage),
@@ -4338,7 +4338,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             btn_blog,
-            IconKind::Info,
+            IconKind::Log,
             "个人博客",
             false,
             self.hovered == Some(ControlId::BtnOpenBlog),
@@ -4355,7 +4355,7 @@ impl SettingsWindow {
         self.zones.push(HitZone { id: ControlId::BtnOpenLogFile, rect: btn_log });
         self.zones.push(HitZone { id: ControlId::BtnResetDefaults, rect: btn_reset });
         draw_action_button(&self.dc, &mut self.svg, btn_dir, IconKind::Folder, "打开配置目录", false, self.hovered == Some(ControlId::BtnOpenConfigDir), theme, &self.fmt_btn);
-        draw_action_button(&self.dc, &mut self.svg, btn_log, IconKind::Info, "打开运行日志", false, self.hovered == Some(ControlId::BtnOpenLogFile), theme, &self.fmt_btn);
+        draw_action_button(&self.dc, &mut self.svg, btn_log, IconKind::Log, "打开运行日志", false, self.hovered == Some(ControlId::BtnOpenLogFile), theme, &self.fmt_btn);
         if self.reset_confirm_pending {
             draw_danger_button(
                 &self.dc,
@@ -4442,7 +4442,7 @@ impl SettingsWindow {
                 cfg.resource_show_cpu,
             ),
             (
-                IconKind::Sparkles,
+                IconKind::Gpu,
                 "显示 GPU 占用",
                 "WDDM 硬件引擎实时采样显卡占用率（圆环显示 G）",
                 ControlId::ToggleResourceGpu,
@@ -4525,7 +4525,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             gpu_row,
-            IconKind::Monitor,
+            IconKind::Gpu,
             "监控显卡",
             &gpu_sub,
             theme,
@@ -4568,7 +4568,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             ram_row,
-            IconKind::Layers,
+            IconKind::Memory,
             "显示内存占用",
             "实时采样物理内存占用百分比（圆环显示 R）",
             theme,
@@ -4615,7 +4615,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             style_hdr,
-            IconKind::Sparkles,
+            IconKind::Style,
             "灵动岛显示样式",
             "选择资源监控在灵动岛上的形态与布局",
             theme,
@@ -4717,7 +4717,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             exp_card,
-            IconKind::Layers,
+            IconKind::Layout,
             "展开态卡片布局",
             "悬停或点击资源区域时展开的详细硬件卡片样式",
             theme,
@@ -4827,7 +4827,7 @@ impl SettingsWindow {
                 cfg.network_widget_enabled,
             ),
             (
-                IconKind::ChevronDown,
+                IconKind::Download,
                 "显示下载速度",
                 "实时显示当前活跃网卡的下行吞吐速率",
                 ControlId::ToggleNetworkDownload,
@@ -4835,7 +4835,7 @@ impl SettingsWindow {
                 cfg.network_show_download,
             ),
             (
-                IconKind::Sliders,
+                IconKind::Upload,
                 "显示上传速度",
                 "实时显示当前活跃网卡的上行吞吐速率",
                 ControlId::ToggleNetworkUpload,
@@ -4902,7 +4902,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             style_hdr,
-            IconKind::Sparkles,
+            IconKind::Style,
             "灵动岛显示样式",
             "选择网络监控在灵动岛上的形态与布局",
             theme,
@@ -5002,7 +5002,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             exp_card,
-            IconKind::Layers,
+            IconKind::Layout,
             "展开态卡片布局",
             "悬停或点击网络区域时展开的流量与吞吐卡片样式",
             theme,
@@ -5303,7 +5303,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             r1,
-            IconKind::Layers,
+            IconKind::Globe,
             "天气数据来源",
             "默认 Open-Meteo 免费直连；如需和风/付费源请切换并填 Key",
             theme,
@@ -5425,7 +5425,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             loc_row,
-            IconKind::Eye,
+            IconKind::Locate,
             "定位城市",
             &loc_sub,
             theme,
@@ -5541,7 +5541,7 @@ impl SettingsWindow {
                 &self.dc,
                 &mut self.svg,
                 btn_r,
-                IconKind::Eye,
+                IconKind::City,
                 if self.city_search_pending { "检索中" } else { "检索" },
                 false,
                 self.hovered == Some(ControlId::BtnWeatherSearchCity),
@@ -5614,7 +5614,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             p_row,
-            IconKind::Sparkles,
+            IconKind::Style,
             "灵动岛主显示组合",
             "自由选择图标、城市、天气状况与温度的搭配形态",
             theme,
@@ -5657,7 +5657,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             e_row,
-            IconKind::Sliders,
+            IconKind::Metric,
             "附加气象数据",
             "可叠加显示湿度、风速或体感温度",
             theme,
@@ -5700,7 +5700,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             wexp_row,
-            IconKind::Layers,
+            IconKind::Layout,
             "展开态天气卡片布局",
             "悬停或点击天气区域时展开的动态气象卡片样式",
             theme,
@@ -5770,7 +5770,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             row,
-            IconKind::Settings,
+            match field { WeatherInputField::CityQuery => IconKind::City, WeatherInputField::QWeatherHost => IconKind::Globe, _ => IconKind::Key },
             title,
             sub,
             theme,
@@ -5864,7 +5864,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             card,
-            IconKind::Sliders,
+            IconKind::Order,
             "灵动岛显示排序",
             &subtitle,
             theme,

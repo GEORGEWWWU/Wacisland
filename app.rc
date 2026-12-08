@@ -1,6 +1,7 @@
 #include "wacisland-version.h"
 
 1 ICON "assets/wacisland.ico"
+2 RCDATA "assets/interface/LICENSE"
 1 24 "app.manifest"
 
 1 VERSIONINFO

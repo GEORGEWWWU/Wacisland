@@ -160,7 +160,7 @@ impl TrayMenuWindow {
             },
             MenuEntry::Item {
                 cmd_id: MENU_TOGGLE_EXPAND,
-                icon: IconKind::Sparkles,
+                icon: if expanded { IconKind::Collapse } else { IconKind::Expand },
                 label: if expanded {
                     "收起灵动岛"
                 } else {
@@ -172,21 +172,21 @@ impl TrayMenuWindow {
             MenuEntry::Separator,
             MenuEntry::Item {
                 cmd_id: MENU_MAT_SOLID,
-                icon: IconKind::Layers,
+                icon: IconKind::Solid,
                 label: "材质：实体纯色",
                 checked: cfg.material == GlassMaterial::Solid,
                 danger: false,
             },
             MenuEntry::Item {
                 cmd_id: MENU_MAT_ACRYLIC,
-                icon: IconKind::Layers,
+                icon: IconKind::Acrylic,
                 label: "材质：亚克力磨砂",
                 checked: cfg.material == GlassMaterial::Acrylic,
                 danger: false,
             },
             MenuEntry::Item {
                 cmd_id: MENU_MAT_LIQUID_GLASS,
-                icon: IconKind::Sparkles,
+                icon: IconKind::Glass,
                 label: "材质：液态玻璃",
                 checked: cfg.material == GlassMaterial::LiquidGlass,
                 danger: false,
@@ -194,7 +194,7 @@ impl TrayMenuWindow {
             MenuEntry::Separator,
             MenuEntry::Item {
                 cmd_id: MENU_TOGGLE_PERF,
-                icon: IconKind::Cpu,
+                icon: IconKind::Gauge,
                 label: "性能模式（节能降帧）",
                 checked: cfg.performance_mode,
                 danger: false,
@@ -215,7 +215,7 @@ impl TrayMenuWindow {
             },
             MenuEntry::Item {
                 cmd_id: MENU_OPEN_LOG,
-                icon: IconKind::Info,
+                icon: IconKind::Log,
                 label: "打开运行日志",
                 checked: false,
                 danger: false,
@@ -223,7 +223,7 @@ impl TrayMenuWindow {
             MenuEntry::Separator,
             MenuEntry::Item {
                 cmd_id: MENU_EXIT,
-                icon: IconKind::Close,
+                icon: IconKind::Quit,
                 label: "退出 Wacisland",
                 checked: false,
                 danger: true,
