@@ -12,6 +12,7 @@ mod physics;
 mod power;
 mod settings;
 mod smtc;
+mod system_events;
 mod toast;
 mod tray;
 mod update;
@@ -80,6 +81,7 @@ struct AppState {
     active_lyric: Option<std::sync::Arc<LyricTrack>>,
     toast: ToastController,
     power: PowerMonitor,
+    system_events: system_events::SystemMonitor,
     audio: AudioSpectrum,
     island: IslandWindow,
     settings: Option<SettingsWindow>,
@@ -168,6 +170,10 @@ fn main() {
     let Some(update_startup) = update::Startup::from_args() else {
         return;
     };
+    if let Some(preview) = system_events::preview_args(std::env::args()) {
+        system_events::send_preview(&preview);
+        return;
+    }
     if let Some(preview) = parse_preview_args(std::env::args()) {
         unsafe {
             if let Ok(existing_hwnd) = FindWindowW(w!("Wacisland_MainPill_Class"), None) {
@@ -309,7 +315,9 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         // Allow non-elevated secondary instances to wake an elevated primary instance across UIPI
         let _ = ChangeWindowMessageFilterEx(island.hwnd, activate_msg, MSGFLT_ALLOW, None);
         let _ = ChangeWindowMessageFilterEx(island.hwnd, WM_APP_POWER_PREVIEW, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(island.hwnd, windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA, MSGFLT_ALLOW, None);
     }
+    let system_events = system_events::SystemMonitor::new(island.hwnd);
     smtc.set_notify_hwnd(island.hwnd);
     lyrics.set_notify_hwnd(island.hwnd);
     toast.set_notify_hwnd(island.hwnd);
@@ -328,6 +336,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         active_lyric: None,
         toast,
         power,
+        system_events,
         audio,
         island,
         settings: None,
@@ -618,6 +627,22 @@ fn handle_island_event(
     }
 }
 
+fn present_system_notices(app: &mut AppState, mut notices: Vec<system_events::SystemNotice>) {
+    if notices.is_empty() { return; }
+    let mut notice = notices.remove(0);
+    // A multi-volume USB or network handoff is one event; retain every changed name.
+    for next in notices { notice.text.push_str(" · "); notice.text.push_str(&next.text); notice.kind = next.kind; }
+    present_system_notice(app, notice);
+}
+
+fn present_system_notice(app: &mut AppState, notice: system_events::SystemNotice) {
+    logger::info("SYSTEM", &format!("{:?}: {} {}% muted={}", notice.kind, notice.text, notice.percent, notice.muted));
+    app.island.show_system_notice(notice, &app.gpu);
+    let snap = app.smtc.snapshot();
+    render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio, app.active_lyric.as_deref());
+    app.schedule_memory_trim(5);
+}
+
 fn loword_i32(lp: LPARAM) -> i32 {
     (lp.0 & 0xFFFF) as i16 as i32
 }
@@ -698,7 +723,11 @@ unsafe extern "system" fn island_wndproc(
                 }
             }
             WM_TIMER => {
-                if wparam.0 == TIMER_CURSOR_POLL_ID {
+                if wparam.0 == system_events::TIMER_INPUT_SETTLE {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, system_events::TIMER_INPUT_SETTLE);
+                    if let Some(notice) = app.system_events.input_changed() { present_system_notice(app, notice); }
+                    handled = true;
+                } else if wparam.0 == TIMER_CURSOR_POLL_ID {
                     app.island.refresh_fullscreen(&app.cfg);
                     let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
                     app.island.poll_topmost(own_overlay);
@@ -782,6 +811,32 @@ unsafe extern "system" fn island_wndproc(
                         app.active_lyric.as_deref(),
                     );
                 }
+                handled = true;
+            }
+            system_events::WM_VOLUME_NOTICE => {
+                if let Some(notice) = app.system_events.volume_changed(wparam.0) { present_system_notice(app, notice); }
+                handled = true;
+            }
+            system_events::WM_AUDIO_DEVICE => {
+                app.system_events.rebind_audio();
+                handled = true;
+            }
+            system_events::WM_NETWORK_NOTICE => {
+                let notices = app.system_events.network_changed();
+                present_system_notices(app, notices);
+                handled = true;
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE => {
+                let notices = app.system_events.device_changed(wparam.0, lparam);
+                present_system_notices(app, notices);
+                // Let DefWindowProc return TRUE for device broadcasts.
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA => {
+                if let Some(notice) = system_events::receive_preview(lparam) { present_system_notice(app, notice); }
+                handled = true;
+            }
+            m if m == system_events::WM_INPUT_NOTICE || (m == app.system_events.shell_message && wparam.0 == 8) => {
+                app.system_events.schedule_input_check();
                 handled = true;
             }
             WM_APP_SMTC_UPDATED => {

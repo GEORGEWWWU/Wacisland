@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets/wacisland.ico");
+    println!("cargo:rerun-if-changed=assets/interface/LICENSE");
     println!("cargo:rerun-if-changed=src/gfx/liquid_glass.hlsl");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));

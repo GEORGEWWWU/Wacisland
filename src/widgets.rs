@@ -67,9 +67,9 @@ impl WidgetKind {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Resource => "资源",
-            Self::Network => "网络",
-            Self::Weather => "天气",
+            Self::Resource => "资源监控",
+            Self::Network => "网络监控",
+            Self::Weather => "实时天气",
         }
     }
 }
@@ -1816,6 +1816,7 @@ impl CachedText {
 /// Ultra-low-overhead Direct2D renderer for all functional widgets on the island.
 /// At 280 Hz steady state: 0 heap allocations, 1 GPU `DrawGeometry` per ring, cached `TextLayout`s.
 pub struct WidgetRenderer {
+    weather_svg: std::cell::RefCell<crate::gfx::svg::SvgIconCache>,
     d2d_factory: Option<ID2D1Factory>,
     fmt_single_lead: IDWriteTextFormat,
     fmt_single_trail: IDWriteTextFormat,
@@ -1989,6 +1990,7 @@ impl WidgetRenderer {
         });
 
         Ok(Self {
+            weather_svg: std::cell::RefCell::new(crate::gfx::svg::SvgIconCache::new()),
             d2d_factory,
             fmt_single_lead,
             fmt_single_trail,
@@ -4617,212 +4619,15 @@ impl WidgetRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_weather_icon(
-        &self,
-        dc: &ID2D1DeviceContext5,
-        brush: &ID2D1SolidColorBrush,
-        icon: WeatherIcon,
-        cx: f32,
-        cy: f32,
-        is_dark: bool,
-        alpha: f32,
-    ) {
-        let sun_col = if is_dark {
-            rgba(0.99, 0.78, 0.24, 0.98 * alpha)
-        } else {
-            rgba(0.92, 0.55, 0.05, 0.98 * alpha)
+    fn draw_weather_icon(&self, dc: &ID2D1DeviceContext5, _brush: &ID2D1SolidColorBrush, icon: WeatherIcon, cx:f32, cy:f32, _is_dark:bool, alpha:f32) {
+        use crate::gfx::svg::IconKind;
+        let kind=match icon {
+            WeatherIcon::ClearDay=>IconKind::Sunny, WeatherIcon::ClearNight=>IconKind::Moon,
+            WeatherIcon::PartlyCloudy=>IconKind::PartlyCloudy, WeatherIcon::Cloudy=>IconKind::Cloudy,
+            WeatherIcon::Rain=>IconKind::Rain, WeatherIcon::Storm=>IconKind::Storm,
+            WeatherIcon::Snow=>IconKind::Snow, WeatherIcon::Fog=>IconKind::Fog,
         };
-        let moon_col = if is_dark {
-            rgba(0.60, 0.78, 0.99, 0.96 * alpha)
-        } else {
-            rgba(0.24, 0.45, 0.86, 0.96 * alpha)
-        };
-        let cloud_col = if is_dark {
-            rgba(0.92, 0.95, 0.99, 0.92 * alpha)
-        } else {
-            rgba(0.32, 0.37, 0.45, 0.90 * alpha)
-        };
-        let rain_col = if is_dark {
-            rgba(0.22, 0.74, 0.97, 0.96 * alpha)
-        } else {
-            rgba(0.02, 0.52, 0.78, 0.96 * alpha)
-        };
-        let snow_col = if is_dark {
-            rgba(0.74, 0.90, 0.99, 0.96 * alpha)
-        } else {
-            rgba(0.16, 0.56, 0.82, 0.96 * alpha)
-        };
-        let stroke = self.round_stroke.as_ref();
-
-        let draw_cloud = |ox: f32, oy: f32, s: f32, col: D2D1_COLOR_F| unsafe {
-            brush.SetColor(&col);
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: ox - 2.3 * s, y: oy + 0.8 * s },
-                    radiusX: 2.6 * s,
-                    radiusY: 2.4 * s,
-                },
-                brush,
-            );
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: ox + 0.5 * s, y: oy - 0.8 * s },
-                    radiusX: 3.1 * s,
-                    radiusY: 2.9 * s,
-                },
-                brush,
-            );
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: ox + 3.0 * s, y: oy + 0.9 * s },
-                    radiusX: 2.3 * s,
-                    radiusY: 2.2 * s,
-                },
-                brush,
-            );
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: ox - 4.6 * s,
-                        top: oy + 0.4 * s,
-                        right: ox + 5.1 * s,
-                        bottom: oy + 3.1 * s,
-                    },
-                    radiusX: 1.4 * s,
-                    radiusY: 1.4 * s,
-                },
-                brush,
-            );
-        };
-
-        unsafe {
-            match icon {
-                WeatherIcon::ClearDay => {
-                    brush.SetColor(&sun_col);
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: 3.5,
-                            radiusY: 3.5,
-                        },
-                        brush,
-                    );
-                    for i in 0..8 {
-                        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                        let p0 = D2D_POINT_2F {
-                            x: cx + 5.1 * a.cos(),
-                            y: cy + 5.1 * a.sin(),
-                        };
-                        let p1 = D2D_POINT_2F {
-                            x: cx + 6.5 * a.cos(),
-                            y: cy + 6.5 * a.sin(),
-                        };
-                        dc.DrawLine(p0, p1, brush, 1.3, stroke);
-                    }
-                }
-                WeatherIcon::ClearNight => {
-                    brush.SetColor(&moon_col);
-                    dc.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: 4.5,
-                            radiusY: 4.5,
-                        },
-                        brush,
-                        1.6,
-                        None,
-                    );
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx - 1.2, y: cy + 0.6 },
-                            radiusX: 2.6,
-                            radiusY: 2.6,
-                        },
-                        brush,
-                    );
-                }
-                WeatherIcon::PartlyCloudy => {
-                    brush.SetColor(&sun_col);
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx - 2.4, y: cy - 2.3 },
-                            radiusX: 2.9,
-                            radiusY: 2.9,
-                        },
-                        brush,
-                    );
-                    draw_cloud(cx + 1.0, cy + 1.4, 0.92, cloud_col);
-                }
-                WeatherIcon::Cloudy => {
-                    draw_cloud(cx, cy + 0.2, 1.05, cloud_col);
-                }
-                WeatherIcon::Fog => {
-                    draw_cloud(cx, cy - 1.8, 0.85, cloud_col);
-                    brush.SetColor(&cloud_col);
-                    for dy in [3.2_f32, 5.4] {
-                        dc.DrawLine(
-                            D2D_POINT_2F { x: cx - 4.5, y: cy + dy },
-                            D2D_POINT_2F { x: cx + 4.5, y: cy + dy },
-                            brush,
-                            1.2,
-                            stroke,
-                        );
-                    }
-                }
-                WeatherIcon::Rain => {
-                    draw_cloud(cx, cy - 2.0, 0.92, cloud_col);
-                    brush.SetColor(&rain_col);
-                    for dx in [-2.6_f32, 0.4, 3.2] {
-                        dc.DrawLine(
-                            D2D_POINT_2F { x: cx + dx, y: cy + 2.4 },
-                            D2D_POINT_2F { x: cx + dx - 1.0, y: cy + 5.2 },
-                            brush,
-                            1.3,
-                            stroke,
-                        );
-                    }
-                }
-                WeatherIcon::Storm => {
-                    draw_cloud(cx, cy - 2.2, 0.92, cloud_col);
-                    brush.SetColor(&sun_col);
-                    dc.DrawLine(
-                        D2D_POINT_2F { x: cx + 0.8, y: cy + 1.4 },
-                        D2D_POINT_2F { x: cx - 1.2, y: cy + 3.8 },
-                        brush,
-                        1.4,
-                        stroke,
-                    );
-                    dc.DrawLine(
-                        D2D_POINT_2F { x: cx - 1.2, y: cy + 3.8 },
-                        D2D_POINT_2F { x: cx + 1.0, y: cy + 3.8 },
-                        brush,
-                        1.4,
-                        stroke,
-                    );
-                    dc.DrawLine(
-                        D2D_POINT_2F { x: cx + 1.0, y: cy + 3.8 },
-                        D2D_POINT_2F { x: cx - 0.8, y: cy + 6.0 },
-                        brush,
-                        1.4,
-                        stroke,
-                    );
-                }
-                WeatherIcon::Snow => {
-                    draw_cloud(cx, cy - 2.0, 0.92, cloud_col);
-                    brush.SetColor(&snow_col);
-                    for dx in [-2.8_f32, 0.2, 3.2] {
-                        dc.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: D2D_POINT_2F { x: cx + dx, y: cy + 4.0 },
-                                radiusX: 1.0,
-                                radiusY: 1.0,
-                            },
-                            brush,
-                        );
-                    }
-                }
-            }
-        }
+        self.weather_svg.borrow_mut().draw(dc,kind,cx,cy,17.0,0xffffff,alpha);
     }
 
     #[allow(clippy::too_many_arguments)]

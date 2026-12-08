@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
+    AppConfig, AutoHideAction, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
     IslandPosition, LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode,
     ToastSound, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
     ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX,
@@ -107,6 +107,7 @@ pub enum DropdownKind {
     CollapseTrigger,
     CollapseDelay,
     IdleContent,
+    AutoHideAction,
     SideIdleContent,
     TimeFormat,
     IdleTimeStyle,
@@ -140,6 +141,7 @@ impl DropdownKind {
             Self::ExpandDelay => &["0 ms", "50 ms", "100 ms", "150 ms", "200 ms", "300 ms", "500 ms", "800 ms"],
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
             Self::CollapseDelay => &["0 ms", "150 ms", "300 ms", "500 ms", "800 ms", "1000 ms", "1500 ms"],
+            Self::AutoHideAction => &["切换至待机", "暂停媒体后隐藏", "无媒体时隐藏"],
             Self::IdleContent => &["日期与时间", "纯空白胶囊", "小雨助手"],
             Self::SideIdleContent => &["小雨助手", "空白"],
             Self::TimeFormat => &["24 小时制", "12 小时制"],
@@ -236,6 +238,11 @@ impl DropdownKind {
                 if cfg.collapse_trigger == CollapseTrigger::Leave { 0 } else { 1 }
             }
             Self::CollapseDelay => nearest_preset_index(&COLLAPSE_DELAY_PRESETS_MS, cfg.collapse_delay_ms),
+            Self::AutoHideAction => match cfg.auto_hide_action {
+                AutoHideAction::SwitchToIdle => 0,
+                AutoHideAction::HideWhenPaused => 1,
+                AutoHideAction::HideWithoutMedia => 2,
+            },
             Self::IdleContent => match cfg.idle_content {
                 IdleContent::Time => 0,
                 IdleContent::Blank => 1,
@@ -377,6 +384,18 @@ impl DropdownKind {
                 let v = COLLAPSE_DELAY_PRESETS_MS.get(idx).copied().unwrap_or(300);
                 if cfg.collapse_delay_ms != v {
                     cfg.collapse_delay_ms = v;
+                    return true;
+                }
+            }
+            Self::AutoHideAction => {
+                let action = match idx {
+                    0 => AutoHideAction::SwitchToIdle,
+                    1 => AutoHideAction::HideWhenPaused,
+                    2 => AutoHideAction::HideWithoutMedia,
+                    _ => return false,
+                };
+                if cfg.auto_hide_action != action {
+                    cfg.auto_hide_action = action;
                     return true;
                 }
             }
@@ -594,7 +613,7 @@ pub enum ResetField {
     SmtcAutoSelect,
     SmtcManualSession,
     Visualizer,
-    ShowIdle,
+    AutoHideAction,
     IdleContent,
     IdleDateTime,
     LyricsEnabled,
@@ -685,7 +704,7 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select != def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
-            Self::ShowIdle => cfg.show_when_idle != def.show_when_idle,
+            Self::AutoHideAction => cfg.auto_hide_action != def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
                     cfg.side_idle_content != def.side_idle_content
@@ -799,7 +818,7 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select = def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids.clone_from(&def.smtc_manual_source_ids),
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
-            Self::ShowIdle => cfg.show_when_idle = def.show_when_idle,
+            Self::AutoHideAction => cfg.auto_hide_action = def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
                     cfg.side_idle_content = def.side_idle_content;
@@ -917,7 +936,6 @@ pub enum ControlId {
     ToggleCompactTitle,
     ToggleSmtcAutoSelect,
     ToggleVisualizer,
-    ToggleShowIdle,
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
@@ -988,7 +1006,6 @@ pub struct SettingsWindow {
 
     fmt_brand: IDWriteTextFormat,
     fmt_page_title: IDWriteTextFormat,
-    fmt_section: IDWriteTextFormat,
     fmt_row_title: IDWriteTextFormat,
     fmt_row_sub: IDWriteTextFormat,
     fmt_nav: IDWriteTextFormat,
@@ -1115,14 +1132,6 @@ impl SettingsWindow {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
-            let fmt_section = gpu.create_text_format(
-                font,
-                12.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
             let fmt_row_title = gpu.create_text_format(
                 font,
                 12.8,
@@ -1196,7 +1205,6 @@ impl SettingsWindow {
                 svg: SvgIconCache::new(),
                 fmt_brand,
                 fmt_page_title,
-                fmt_section,
                 fmt_row_title,
                 fmt_row_sub,
                 fmt_nav,
@@ -1360,7 +1368,6 @@ impl SettingsWindow {
                     | ControlId::ToggleCompactTitle
                     | ControlId::ToggleSmtcAutoSelect
                     | ControlId::ToggleVisualizer
-                    | ControlId::ToggleShowIdle
                     | ControlId::ToggleLyricsEnabled
                     | ControlId::ToggleWordByWordLyrics
                     | ControlId::ToggleDualLineLyrics
@@ -1793,11 +1800,6 @@ impl SettingsWindow {
                 cfg.save();
                 SettingsAction::ConfigChanged
             }
-            ControlId::ToggleShowIdle => {
-                cfg.show_when_idle = !cfg.show_when_idle;
-                cfg.save();
-                SettingsAction::ConfigChanged
-            }
             ControlId::ToggleLyricsEnabled => {
                 cfg.lyrics_enabled = !cfg.lyrics_enabled;
                 cfg.save();
@@ -2179,10 +2181,10 @@ impl SettingsWindow {
             // Nav items (tight 30dp rows, 5dp radius)
             let nav_items = [
                 (SettingsTab::General, IconKind::Settings, "通用设置"),
-                (SettingsTab::Appearance, IconKind::Sparkles, "外观与材质"),
+                (SettingsTab::Appearance, IconKind::Palette, "外观与材质"),
                 (SettingsTab::Media, IconKind::Music, "媒体与待机"),
-                (SettingsTab::Layout, IconKind::Sliders, "布局与交互"),
-                (SettingsTab::About, IconKind::Cpu, "性能与关于"),
+                (SettingsTab::Layout, IconKind::Layout, "布局与交互"),
+                (SettingsTab::About, IconKind::Gauge, "性能与关于"),
             ];
             let nav_top = 72.0;
             let nav_step = 33.0;
@@ -2279,40 +2281,19 @@ impl SettingsWindow {
                 theme.text_muted,
             );
 
-            // Two-column grid layout for Feature Zone widget buttons
+            // Feature navigation shares the same list geometry and styling as the core pages.
             let feat_items = [
-                (
-                    SettingsTab::WidgetResource,
-                    IconKind::Gauge,
-                    WidgetKind::Resource.label_zh(),
-                    cfg.resource_widget_enabled,
-                ),
-                (
-                    SettingsTab::WidgetNetwork,
-                    IconKind::Network,
-                    WidgetKind::Network.label_zh(),
-                    cfg.network_widget_enabled,
-                ),
-                (
-                    SettingsTab::WidgetWeather,
-                    IconKind::Weather,
-                    WidgetKind::Weather.label_zh(),
-                    cfg.weather_widget_enabled,
-                ),
+                (SettingsTab::WidgetResource, IconKind::Cpu, WidgetKind::Resource.label_zh()),
+                (SettingsTab::WidgetNetwork, IconKind::Network, WidgetKind::Network.label_zh()),
+                (SettingsTab::WidgetWeather, IconKind::Weather, WidgetKind::Weather.label_zh()),
             ];
-            let grid_top = feat_header_y + 20.0;
-            let col_gap = 6.0;
-            let row_gap = 6.0;
-            let col_w = (rail_w - 16.0 - col_gap) * 0.5;
-            let cell_h = 32.0;
-            for (idx, (tab, icon, label, is_enabled)) in feat_items.iter().enumerate() {
-                let col = (idx % 2) as f32;
-                let row = (idx / 2) as f32;
+            let feat_top = feat_header_y + 20.0;
+            for (i, (tab, icon, label)) in feat_items.iter().enumerate() {
                 let nr = Rect {
-                    x: 8.0 + col * (col_w + col_gap),
-                    y: grid_top + row * (cell_h + row_gap),
-                    w: col_w,
-                    h: cell_h,
+                    x: 8.0,
+                    y: feat_top + (i as f32) * nav_step,
+                    w: rail_w - 16.0,
+                    h: 30.0,
                 };
                 self.zones.push(HitZone {
                     id: ControlId::Nav(*tab),
@@ -2322,16 +2303,15 @@ impl SettingsWindow {
                 let hovered = self.hovered == Some(ControlId::Nav(*tab));
                 if active {
                     fill_rr(&self.dc, nr, 5.0, theme.active_bg);
-                    stroke_rr(&self.dc, nr, 5.0, 1.0, theme.card_border);
                     fill_rr(
                         &self.dc,
                         Rect {
                             x: nr.x + 1.5,
-                            y: nr.y + 8.0,
-                            w: 2.2,
-                            h: 16.0,
+                            y: nr.y + 7.5,
+                            w: 2.5,
+                            h: 15.0,
                         },
-                        1.1,
+                        1.25,
                         theme.accent,
                     );
                 } else if hovered {
@@ -2340,9 +2320,9 @@ impl SettingsWindow {
                 self.svg.draw(
                     &self.dc,
                     *icon,
-                    nr.x + 17.5,
+                    nr.x + 18.0,
                     nr.y + nr.h * 0.5,
-                    13.5,
+                    14.0,
                     if active {
                         theme.icon_primary
                     } else {
@@ -2355,9 +2335,9 @@ impl SettingsWindow {
                     label,
                     &self.fmt_nav,
                     Rect {
-                        x: nr.x + 30.0,
+                        x: nr.x + 34.0,
                         y: nr.y,
-                        w: nr.w - 34.0,
+                        w: nr.w - 40.0,
                         h: nr.h,
                     },
                     if active {
@@ -2366,74 +2346,7 @@ impl SettingsWindow {
                         theme.text_secondary
                     },
                 );
-                if *is_enabled {
-                    // Subtle live status indicator dot on top-right when widget is active on island
-                    let dot_col = if theme.dark {
-                        rgba(0.20, 0.83, 0.60, 0.92)
-                    } else {
-                        rgba(0.02, 0.59, 0.41, 0.92)
-                    };
-                    fill_rr(
-                        &self.dc,
-                        Rect {
-                            x: nr.x + nr.w - 8.5,
-                            y: nr.y + 5.0,
-                            w: 4.5,
-                            h: 4.5,
-                        },
-                        2.25,
-                        dot_col,
-                    );
-                }
             }
-
-            // Compact Bottom Telemetry Card on Rail
-            let tele = Rect {
-                x: 8.0,
-                y: SETTINGS_H_DIP - 54.0,
-                w: rail_w - 16.0,
-                h: 44.0,
-            };
-            draw_card(&self.dc, tele, &theme);
-            fill_rr(
-                &self.dc,
-                Rect {
-                    x: tele.x + 10.0,
-                    y: tele.y + 11.0,
-                    w: 6.0,
-                    h: 6.0,
-                },
-                3.0,
-                rgba(0.18, 0.80, 0.48, 0.95),
-            );
-            draw_text_s(
-                &self.dc,
-                &format!("内存 {:.1} MB", ws_mb),
-                &self.fmt_section,
-                Rect {
-                    x: tele.x + 21.0,
-                    y: tele.y + 6.0,
-                    w: tele.w - 26.0,
-                    h: 16.0,
-                },
-                theme.text_primary,
-            );
-            draw_text_s(
-                &self.dc,
-                if gpu.is_hardware {
-                    "GPU 硬件加速"
-                } else {
-                    "WARP 回退"
-                },
-                &self.fmt_row_sub,
-                Rect {
-                    x: tele.x + 10.0,
-                    y: tele.y + 23.0,
-                    w: tele.w - 16.0,
-                    h: 15.0,
-                },
-                theme.text_muted,
-            );
 
             // --- Window Caption Buttons (Top-Right, crisp 5dp) ---
             let min_r = Rect {
@@ -2802,21 +2715,21 @@ impl SettingsWindow {
         draw_card(&self.dc, card, theme);
         let rows = [
             (
-                IconKind::Brand, "开机自启", "登录 Windows 后自动启动 Wacisland",
+                IconKind::Power, "开机自启", "登录 Windows 后自动启动 Wacisland",
                 ControlId::ToggleStartAtSignIn, ResetField::StartAtSignIn,
                 crate::desktop::starts_at_sign_in(),
             ),
             (
-                IconKind::Cpu, "性能模式",
+                IconKind::Gauge, "性能模式",
                 "开启后节能降帧并跳过离屏模糊",
                 ControlId::TogglePerformanceMode, ResetField::PerformanceMode, cfg.performance_mode,
             ),
             (
-                IconKind::Layers, "全屏时隐藏", "全屏游戏、视频或独占全屏期间隐藏灵动岛，退出全屏后恢复",
+                IconKind::Fullscreen, "全屏时隐藏", "全屏游戏、视频或独占全屏期间隐藏灵动岛，退出全屏后恢复",
                 ControlId::ToggleHideInFullscreen, ResetField::HideInFullscreen, cfg.hide_in_fullscreen,
             ),
             (
-                IconKind::Eye, "截图时隐藏",
+                IconKind::CaptureOff, "截图时隐藏",
                 if crate::desktop::supports_capture_exclusion() {
                     "从 Windows 屏幕捕获画面中排除灵动岛，桌面上仍可操作"
                 } else {
@@ -2855,13 +2768,13 @@ impl SettingsWindow {
             h: 28.0,
         };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, update_card, IconKind::Layers, "启动时自动检查更新",
+            &self.dc, &mut self.svg, update_card, IconKind::Update, "启动时自动检查更新",
             "发现新版时弹窗提示", theme, &self.fmt_row_title, &self.fmt_row_sub,
             update_card.x + update_card.w - button.x + 10.0,
         );
         self.zones.push(HitZone { id: ControlId::BtnCheckUpdates, rect: button });
         draw_action_button(
-            &self.dc, &mut self.svg, button, IconKind::Reset, "检查更新", false,
+            &self.dc, &mut self.svg, button, IconKind::Update, "检查更新", false,
             self.hovered == Some(ControlId::BtnCheckUpdates), theme, &self.fmt_btn,
         );
         self.zones.push(HitZone { id: ControlId::ToggleAutoCheckUpdates, rect: toggle });
@@ -2881,7 +2794,7 @@ impl SettingsWindow {
 
         let tr0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, tr0, IconKind::Sparkles,
+            &self.dc, &mut self.svg, tr0, IconKind::Bell,
             "系统通知",
             "在灵动岛上以紧凑卡片显示 Windows 系统通知",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -2896,7 +2809,7 @@ impl SettingsWindow {
 
             let tr1 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, tr1, IconKind::Music,
+                &self.dc, &mut self.svg, tr1, IconKind::BellRing,
                 "通知提示音",
                 "收到系统通知时播放的提示音",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -2917,7 +2830,7 @@ impl SettingsWindow {
 
                 let tr2 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
                 draw_setting_row_header(
-                    &self.dc, &mut self.svg, tr2, IconKind::Sliders,
+                    &self.dc, &mut self.svg, tr2, IconKind::Volume,
                     "提示音音量",
                     "调节系统通知提示音的播放音量",
                     theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -3029,7 +2942,7 @@ impl SettingsWindow {
         if is_acrylic {
             let r1 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, r1, IconKind::Layers,
+                &self.dc, &mut self.svg, r1, IconKind::Blur,
                 "亚克力模糊强度",
                 "调节桌面实时高斯模糊半径",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -3050,7 +2963,7 @@ impl SettingsWindow {
             self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let r2 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, r2, IconKind::Eye,
+                &self.dc, &mut self.svg, r2, IconKind::Droplet,
                 "亚克力着墨浓度",
                 "平衡背景通透度与前景文字的清晰对比度",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -3080,7 +2993,7 @@ impl SettingsWindow {
                 &self.dc,
                 &mut self.svg,
                 border_row,
-                IconKind::Layers,
+                IconKind::Border,
                 "亚克力边框",
                 "调节灵动岛白色描边的透明度",
                 theme,
@@ -3131,7 +3044,7 @@ impl SettingsWindow {
         } else if is_liquid_glass {
             let lg_rows = [
                 (
-                    IconKind::Eye,
+                    IconKind::Droplet,
                     "背景叠层",
                     "调节暗/浅色背景叠层透明度",
                     cfg.liquid_glass_bg_enabled,
@@ -3143,7 +3056,7 @@ impl SettingsWindow {
                     ResetField::LiquidGlassBg,
                 ),
                 (
-                    IconKind::Sparkles,
+                    IconKind::Sun,
                     "上下高光",
                     "开启并调节顶部主高光与底部次高光",
                     cfg.liquid_glass_specular_enabled,
@@ -3155,7 +3068,7 @@ impl SettingsWindow {
                     ResetField::LiquidGlassSpecular,
                 ),
                 (
-                    IconKind::Layers,
+                    IconKind::Refraction,
                     "内边缘折射",
                     "开启并调节胶囊内边缘真实折射强度",
                     cfg.liquid_glass_refraction_enabled,
@@ -3167,7 +3080,7 @@ impl SettingsWindow {
                     ResetField::LiquidGlassRefraction,
                 ),
                 (
-                    IconKind::Sliders,
+                    IconKind::Magnify,
                     "放大镜效果",
                     "开启并调节液态玻璃凸透镜放大倍率",
                     cfg.liquid_glass_magnify_enabled,
@@ -3249,7 +3162,7 @@ impl SettingsWindow {
         } else if is_solid {
             let rs = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, rs, IconKind::Eye,
+                &self.dc, &mut self.svg, rs, IconKind::BorderOpacity,
                 "背景透明度",
                 "调节实体纯色背景图层的透明度",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -3272,7 +3185,7 @@ impl SettingsWindow {
         }
         let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r3, IconKind::Sparkles,
+            &self.dc, &mut self.svg, r3, IconKind::Blur,
             "展开与切歌模糊过渡",
             "形态切换时启用 GPU 高斯模糊淡入淡出效果",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3286,7 +3199,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r4, IconKind::Music,
+            &self.dc, &mut self.svg, r4, IconKind::Palette,
             "封面流光取色",
             "仅将专辑封面的主色用于灵动岛背景流光",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3300,7 +3213,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r5, IconKind::Settings,
+            &self.dc, &mut self.svg, r5, IconKind::Theme,
             "主题外观",
             "灵动岛与设置窗口同步浅色、深色或跟随系统",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -3320,7 +3233,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r6 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r6, IconKind::Sliders,
+            &self.dc, &mut self.svg, r6, IconKind::AutoScale,
             "灵动岛自动缩放",
             "开启时自动适配当前屏幕 DPI；关闭后可手动指定 Windows DPI 缩放比例",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3335,7 +3248,7 @@ impl SettingsWindow {
             self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let r7 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, r7, IconKind::Layers,
+                &self.dc, &mut self.svg, r7, IconKind::Scale,
                 "灵动岛手动缩放",
                 "手动指定 Windows DPI 缩放百分比",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -3372,10 +3285,10 @@ impl SettingsWindow {
 
         let row_h = 44.0;
         let show_datetime_row =
-            cfg.show_when_idle && !cfg.island_position.is_side() && cfg.idle_content == IdleContent::Time;
+            cfg.auto_hide_action.keeps_idle() && !cfg.island_position.is_side() && cfg.idle_content == IdleContent::Time;
         let media_rows = 4.0
             + (if cfg.smtc_auto_select { 0.0 } else { 1.0 })
-            + (if cfg.show_when_idle { 1.0 } else { 0.0 })
+            + (if cfg.auto_hide_action.keeps_idle() { 1.0 } else { 0.0 })
             + (if show_datetime_row { 1.0 } else { 0.0 });
         let lyric_rows = if !cfg.lyrics_enabled {
             1.0
@@ -3452,7 +3365,7 @@ impl SettingsWindow {
         // 1) Lyrics master switch
         let lr0 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, lr0, IconKind::Music,
+            &self.dc, &mut self.svg, lr0, IconKind::Lyrics,
             "实时同步歌词",
             "媒体常态单行同步显示实时歌词，展开态不显示歌词",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3471,7 +3384,7 @@ impl SettingsWindow {
             self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lrw = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lrw, IconKind::Sparkles,
+                &self.dc, &mut self.svg, lrw, IconKind::Karaoke,
                 "逐字歌词",
                 "卡拉OK扫描逐字高亮，与所有歌词过渡效果及延迟调整兼容",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3489,7 +3402,7 @@ impl SettingsWindow {
             self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lrd = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lrd, IconKind::Layers,
+                &self.dc, &mut self.svg, lrd, IconKind::DualLine,
                 "双行歌词",
                 "有译文时显示译文，无译文时显示下一句；无第二行时自动退回原高度",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3507,7 +3420,7 @@ impl SettingsWindow {
             self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lr1 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lr1, IconKind::Clock,
+                &self.dc, &mut self.svg, lr1, IconKind::Delay,
                 "歌词延迟调整",
                 "正值提前显示，负值延后显示（每次步进 0.1s）",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 152.0,
@@ -3554,7 +3467,7 @@ impl SettingsWindow {
                 "手动指定下方单一歌词源进行检索与同步"
             };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lr2, IconKind::Layers,
+                &self.dc, &mut self.svg, lr2, IconKind::Source,
                 "歌词源选择",
                 src_sub,
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
@@ -3576,7 +3489,7 @@ impl SettingsWindow {
                 self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
                 let lr2b = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
                 draw_setting_row_header(
-                    &self.dc, &mut self.svg, lr2b, IconKind::Sliders,
+                    &self.dc, &mut self.svg, lr2b, IconKind::Music,
                     "手动歌词源",
                     "选择 QQ 音乐、网易云音乐、LRCLIB、酷狗音乐或酷我音乐",
                     theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
@@ -3605,7 +3518,7 @@ impl SettingsWindow {
                 "媒体常态逐句切换时的位移与柔和模糊过渡动画"
             };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, lr3, IconKind::Sparkles,
+                &self.dc, &mut self.svg, lr3, IconKind::Motion,
                 "歌词过渡效果",
                 trans_sub,
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 226.0,
@@ -3647,7 +3560,7 @@ impl SettingsWindow {
 
         let ra = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, ra, IconKind::Cpu,
+            &self.dc, &mut self.svg, ra, IconKind::Session,
             "自动选择媒体会话",
             "自动优先跟踪正在播放的音乐与媒体会话",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3662,7 +3575,7 @@ impl SettingsWindow {
             self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let rm = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
-                &self.dc, &mut self.svg, rm, IconKind::Music,
+                &self.dc, &mut self.svg, rm, IconKind::Source,
                 "手动选择媒体会话",
                 "可勾选多个目标，自动跟随其中正在播放的会话",
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
@@ -3705,7 +3618,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r1 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r1, IconKind::Music,
+            &self.dc, &mut self.svg, r1, IconKind::Lyrics,
             "胶囊态显示歌曲标题",
             "关闭后呈现紧凑的纯封面与频谱胶囊",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3719,7 +3632,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r2 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r2, IconKind::Sparkles,
+            &self.dc, &mut self.svg, r2, IconKind::Waveform,
             "WASAPI 实时音频频谱",
             "系统音频回环零分配 FFT 实时采样频段律动",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3734,17 +3647,28 @@ impl SettingsWindow {
         let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r3, IconKind::Eye,
-            "无媒体时保留待机胶囊",
-            "关闭后在无音频播放时自动完全隐藏灵动岛",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            "自动隐藏操作",
+            match cfg.auto_hide_action {
+                AutoHideAction::SwitchToIdle => "无媒体时显示所选待机内容",
+                AutoHideAction::HideWhenPaused => "暂停、停止或无媒体时隐藏，播放后恢复",
+                AutoHideAction::HideWithoutMedia => "无媒体时隐藏，暂停时仍显示媒体卡片",
+            },
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 198.0,
         );
-        let t3 = Rect { x: r3.x + r3.w - 78.0, y: r3.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        push_zone_clipped(&mut self.zones, ControlId::ToggleShowIdle, t3);
-        draw_toggle(&self.dc, t3, cfg.show_when_idle, self.hovered == Some(ControlId::ToggleShowIdle), theme);
-        self.push_reset_btn_clipped(r3, ResetField::ShowIdle, cfg, theme, view_top);
+        let t3 = Rect { x: r3.x + r3.w - 188.0, y: r3.y + (row_h - 26.0) * 0.5, w: 148.0, h: 26.0 };
+        let hide_kind = DropdownKind::AutoHideAction;
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(hide_kind), t3);
+        draw_dropdown(
+            &self.dc, &mut self.svg, t3,
+            hide_kind.options()[hide_kind.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::AutoHideAction, _))),
+            self.hovered == Some(ControlId::Dropdown(hide_kind)),
+            theme, &self.fmt_nav,
+        );
+        self.push_reset_btn_clipped(r3, ResetField::AutoHideAction, cfg, theme, view_top);
         idx += 1.0;
 
-        if cfg.show_when_idle {
+        if cfg.auto_hide_action.keeps_idle() {
             self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
 
             let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
@@ -3756,7 +3680,7 @@ impl SettingsWindow {
             };
             let right_reserve = 174.0;
             draw_setting_row_header(
-                &self.dc, &mut self.svg, r4, IconKind::Clock,
+                &self.dc, &mut self.svg, r4, IconKind::Idle,
                 "待机显示内容",
                 if side { "选择侧边待机时显示小雨助手或空白" } else { "选择无媒体时显示日期时间、纯空白胶囊或小雨助手" },
                 theme, &self.fmt_row_title, &self.fmt_row_sub, right_reserve,
@@ -3790,7 +3714,7 @@ impl SettingsWindow {
                 self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
                 let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
                 draw_setting_row_header(
-                    &self.dc, &mut self.svg, r5, IconKind::Clock,
+                    &self.dc, &mut self.svg, r5, IconKind::Calendar,
                     "时间与日期",
                     "选择待机时间制式与灵动岛日期时间布局样式",
                     theme, &self.fmt_row_title, &self.fmt_row_sub, 308.0,
@@ -3938,7 +3862,7 @@ impl SettingsWindow {
 
         let r0 = Rect { x: card1.x, y: card1.y, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r0, IconKind::Eye,
+            &self.dc, &mut self.svg, r0, IconKind::Pointer,
             "鼠标穿透",
             "悬停灵动岛时瞬间穿透操作下层窗口，并渐隐暂避",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3963,7 +3887,7 @@ impl SettingsWindow {
 
         let r_we = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r_we, IconKind::Layers,
+            &self.dc, &mut self.svg, r_we, IconKind::WidgetExpand,
             "功能组件展开",
             "关闭后悬停或点击任意位置均只展开媒体控制或待机显示",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3988,7 +3912,7 @@ impl SettingsWindow {
 
         let r1 = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r1, IconKind::Sparkles,
+            &self.dc, &mut self.svg, r1, IconKind::Expand,
             "展开方式",
             "悬停或点击展开，可调节悬停展开延迟",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 282.0,
@@ -4017,7 +3941,7 @@ impl SettingsWindow {
 
         let r2 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, r2, IconKind::Sliders,
+            &self.dc, &mut self.svg, r2, IconKind::Collapse,
             "收缩方式",
             "离开或点击岛外收缩，可调节离开收缩延迟",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 282.0,
@@ -4052,7 +3976,7 @@ impl SettingsWindow {
 
         let g0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, g0, IconKind::Layers,
+            &self.dc, &mut self.svg, g0, IconKind::Position,
             "灵动岛位置",
             "选择顶部、底部或贴附在屏幕两侧",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
@@ -4087,7 +4011,7 @@ impl SettingsWindow {
                 &self.dc,
                 &mut self.svg,
                 g1,
-                IconKind::Sliders,
+                IconKind::Offset,
                 if is_bottom {
                     "屏幕底部距离"
                 } else {
@@ -4147,7 +4071,7 @@ impl SettingsWindow {
             h: row_h,
         };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, g3, IconKind::Layers,
+            &self.dc, &mut self.svg, g3, IconKind::PanelWidth,
             "展开面板宽度",
             if side { "用于顶部和底部，侧边宽度随歌词伸缩" } else { "调整完整媒体控制卡片的展开宽度" },
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -4177,7 +4101,7 @@ impl SettingsWindow {
             h: row_h,
         };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, g4, IconKind::Sparkles,
+            &self.dc, &mut self.svg, g4, IconKind::Motion,
             "弹簧动画劲度",
             "数值越高，展开和收缩的动作越快",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -4207,7 +4131,7 @@ impl SettingsWindow {
             h: row_h,
         };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, g5, IconKind::Sparkles,
+            &self.dc, &mut self.svg, g5, IconKind::Bounce,
             "变形回弹幅度",
             "数值越高，展开和收缩到位后的回弹越明显",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
@@ -4342,7 +4266,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             btn_repo,
-            IconKind::Layers,
+            IconKind::Code,
             "源码仓库 (GitHub)",
             true,
             self.hovered == Some(ControlId::BtnOpenRepo),
@@ -4355,7 +4279,7 @@ impl SettingsWindow {
         draw_card(&self.dc, c_dev, theme);
         self.svg.draw(
             &self.dc,
-            IconKind::Sparkles,
+            IconKind::User,
             c_dev.x + 26.0,
             c_dev.y + 30.0,
             22.0,
@@ -4403,7 +4327,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             btn_home,
-            IconKind::Eye,
+            IconKind::Globe,
             "个人主页",
             false,
             self.hovered == Some(ControlId::BtnOpenHomepage),
@@ -4414,7 +4338,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             btn_blog,
-            IconKind::Info,
+            IconKind::Log,
             "个人博客",
             false,
             self.hovered == Some(ControlId::BtnOpenBlog),
@@ -4431,7 +4355,7 @@ impl SettingsWindow {
         self.zones.push(HitZone { id: ControlId::BtnOpenLogFile, rect: btn_log });
         self.zones.push(HitZone { id: ControlId::BtnResetDefaults, rect: btn_reset });
         draw_action_button(&self.dc, &mut self.svg, btn_dir, IconKind::Folder, "打开配置目录", false, self.hovered == Some(ControlId::BtnOpenConfigDir), theme, &self.fmt_btn);
-        draw_action_button(&self.dc, &mut self.svg, btn_log, IconKind::Info, "打开运行日志", false, self.hovered == Some(ControlId::BtnOpenLogFile), theme, &self.fmt_btn);
+        draw_action_button(&self.dc, &mut self.svg, btn_log, IconKind::Log, "打开运行日志", false, self.hovered == Some(ControlId::BtnOpenLogFile), theme, &self.fmt_btn);
         if self.reset_confirm_pending {
             draw_danger_button(
                 &self.dc,
@@ -4518,7 +4442,7 @@ impl SettingsWindow {
                 cfg.resource_show_cpu,
             ),
             (
-                IconKind::Sparkles,
+                IconKind::Gpu,
                 "显示 GPU 占用",
                 "WDDM 硬件引擎实时采样显卡占用率（圆环显示 G）",
                 ControlId::ToggleResourceGpu,
@@ -4601,7 +4525,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             gpu_row,
-            IconKind::Monitor,
+            IconKind::Gpu,
             "监控显卡",
             &gpu_sub,
             theme,
@@ -4644,7 +4568,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             ram_row,
-            IconKind::Layers,
+            IconKind::Memory,
             "显示内存占用",
             "实时采样物理内存占用百分比（圆环显示 R）",
             theme,
@@ -4691,7 +4615,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             style_hdr,
-            IconKind::Sparkles,
+            IconKind::Style,
             "灵动岛显示样式",
             "选择资源监控在灵动岛上的形态与布局",
             theme,
@@ -4793,7 +4717,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             exp_card,
-            IconKind::Layers,
+            IconKind::Layout,
             "展开态卡片布局",
             "悬停或点击资源区域时展开的详细硬件卡片样式",
             theme,
@@ -4903,7 +4827,7 @@ impl SettingsWindow {
                 cfg.network_widget_enabled,
             ),
             (
-                IconKind::ChevronDown,
+                IconKind::Download,
                 "显示下载速度",
                 "实时显示当前活跃网卡的下行吞吐速率",
                 ControlId::ToggleNetworkDownload,
@@ -4911,7 +4835,7 @@ impl SettingsWindow {
                 cfg.network_show_download,
             ),
             (
-                IconKind::Sliders,
+                IconKind::Upload,
                 "显示上传速度",
                 "实时显示当前活跃网卡的上行吞吐速率",
                 ControlId::ToggleNetworkUpload,
@@ -4978,7 +4902,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             style_hdr,
-            IconKind::Sparkles,
+            IconKind::Style,
             "灵动岛显示样式",
             "选择网络监控在灵动岛上的形态与布局",
             theme,
@@ -5078,7 +5002,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             exp_card,
-            IconKind::Layers,
+            IconKind::Layout,
             "展开态卡片布局",
             "悬停或点击网络区域时展开的流量与吞吐卡片样式",
             theme,
@@ -5379,7 +5303,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             r1,
-            IconKind::Layers,
+            IconKind::Globe,
             "天气数据来源",
             "默认 Open-Meteo 免费直连；如需和风/付费源请切换并填 Key",
             theme,
@@ -5501,7 +5425,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             loc_row,
-            IconKind::Eye,
+            IconKind::Locate,
             "定位城市",
             &loc_sub,
             theme,
@@ -5617,7 +5541,7 @@ impl SettingsWindow {
                 &self.dc,
                 &mut self.svg,
                 btn_r,
-                IconKind::Eye,
+                IconKind::City,
                 if self.city_search_pending { "检索中" } else { "检索" },
                 false,
                 self.hovered == Some(ControlId::BtnWeatherSearchCity),
@@ -5690,7 +5614,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             p_row,
-            IconKind::Sparkles,
+            IconKind::Style,
             "灵动岛主显示组合",
             "自由选择图标、城市、天气状况与温度的搭配形态",
             theme,
@@ -5733,7 +5657,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             e_row,
-            IconKind::Sliders,
+            IconKind::Metric,
             "附加气象数据",
             "可叠加显示湿度、风速或体感温度",
             theme,
@@ -5776,7 +5700,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             wexp_row,
-            IconKind::Layers,
+            IconKind::Layout,
             "展开态天气卡片布局",
             "悬停或点击天气区域时展开的动态气象卡片样式",
             theme,
@@ -5846,7 +5770,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             row,
-            IconKind::Settings,
+            match field { WeatherInputField::CityQuery => IconKind::City, WeatherInputField::QWeatherHost => IconKind::Globe, _ => IconKind::Key },
             title,
             sub,
             theme,
@@ -5940,7 +5864,7 @@ impl SettingsWindow {
             &self.dc,
             &mut self.svg,
             card,
-            IconKind::Sliders,
+            IconKind::Order,
             "灵动岛显示排序",
             &subtitle,
             theme,
@@ -6292,6 +6216,30 @@ fn format_lyric_offset(secs: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_hide_dropdown_persists_modes_and_resets_without_losing_idle_content() {
+        let mut cfg = AppConfig::default();
+        cfg.idle_content = IdleContent::Time;
+        let kind = DropdownKind::AutoHideAction;
+        assert_eq!(kind.options(), &["切换至待机", "暂停媒体后隐藏", "无媒体时隐藏"]);
+        assert_eq!(kind.selected_index(&cfg), 0);
+        assert!(!ResetField::AutoHideAction.is_modified(&cfg));
+        for index in [1, 2, 0] {
+            assert!(kind.apply_index(index, &mut cfg));
+            assert_eq!(kind.selected_index(&cfg), index);
+            assert_eq!(cfg.auto_hide_action.keeps_idle(), index == 0);
+            assert_eq!(ResetField::AutoHideAction.is_modified(&cfg), index != 0);
+            let saved: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(kind.selected_index(&saved), index);
+            assert!(!kind.apply_index(index, &mut cfg));
+        }
+        assert!(!kind.apply_index(3, &mut cfg));
+        assert!(kind.apply_index(1, &mut cfg));
+        assert!(ResetField::AutoHideAction.reset(&mut cfg));
+        assert_eq!(kind.selected_index(&cfg), 0);
+        assert_eq!(cfg.idle_content, IdleContent::Time);
+    }
 
     #[test]
     fn acrylic_defaults_and_resets_match_the_slider_minimums() {
