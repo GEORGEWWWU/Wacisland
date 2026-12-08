@@ -12,6 +12,26 @@ use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::island::renderer::Rect;
 use crate::physics::clamp01;
 
+// Only populated while locating a search result; no retained strings or row registry.
+thread_local! {
+    static SEARCH_TRACE: std::cell::Cell<Option<(&'static str, Option<Rect>)>> = const { std::cell::Cell::new(None) };
+}
+pub(super) fn begin_search_trace(title: Option<&'static str>) {
+    SEARCH_TRACE.with(|state| state.set(title.map(|title| (title, None))));
+}
+pub(super) fn search_trace_rect() -> Option<Rect> {
+    SEARCH_TRACE.with(|state| state.replace(None).and_then(|(_, rect)| rect))
+}
+fn trace_search_row(title: &str, rect: Rect) {
+    SEARCH_TRACE.with(|state| {
+        if let Some((wanted, previous)) = state.get() {
+            if title == wanted && previous.is_none_or(|r| rect.h > r.h) {
+                state.set(Some((wanted, Some(rect))));
+            }
+        }
+    });
+}
+
 /// Modern neutral graphite / alabaster theme (zero AI cyan-purple gradients).
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
@@ -122,6 +142,7 @@ pub fn draw_text_s(
     rect: Rect,
     color: D2D1_COLOR_F,
 ) {
+    trace_search_row(text, rect);
     let wide = HSTRING::from(text);
     unsafe {
         if let Ok(br) = dc.CreateSolidColorBrush(&color, None) {
@@ -158,6 +179,7 @@ pub fn draw_setting_row_header(
     fmt_sub: &IDWriteTextFormat,
     right_reserve: f32,
 ) {
+    trace_search_row(title, row);
     svg.draw(
         dc,
         icon,
@@ -996,4 +1018,23 @@ pub fn draw_danger_button(
         },
         text_col,
     );
+}
+
+#[cfg(test)]
+mod search_location_tests {
+    use super::*;
+    #[test]
+    fn locates_the_full_offscreen_row_and_clears_after_render() {
+        begin_search_trace(Some("测试设置"));
+        trace_search_row("其他设置", Rect { x: 0.0, y: 1.0, w: 50.0, h: 100.0 });
+        trace_search_row("测试设置", Rect { x: 200.0, y: 1008.0, w: 90.0, h: 18.0 });
+        trace_search_row("测试设置", Rect { x: 190.0, y: 1000.0, w: 552.0, h: 46.0 });
+        let row = search_trace_rect().unwrap();
+        assert_eq!(row.y, 1000.0);
+        assert_eq!(row.w, 552.0);
+        assert_eq!(row.h, 46.0);
+        assert!(search_trace_rect().is_none());
+        trace_search_row("测试设置", row);
+        assert!(search_trace_rect().is_none());
+    }
 }

@@ -364,3 +364,19 @@ mod tests {
         assert_eq!(first.1, "实时同步歌词");
     }
 }
+
+/// Two soft pulses, followed by a complete fade; never leaves a border behind.
+pub(super) fn highlight_alpha(age: f32) -> f32 {
+    if !(0.0..1.6).contains(&age) { return 0.0; }
+    let pulse = 0.45 + 0.55 * (age * std::f32::consts::PI / 0.8).cos().powi(2);
+    pulse * ((1.6 - age) / 0.3).clamp(0.0, 1.0)
+}
+#[cfg(test)]
+mod highlight_tests {
+    #[test]
+    fn pulse_is_bounded_and_expires() {
+        assert_eq!(super::highlight_alpha(1.6), 0.0);
+        assert_eq!(super::highlight_alpha(2.0), 0.0);
+        for i in 0..160 { assert!((0.0..=1.0).contains(&super::highlight_alpha(i as f32/100.0))); }
+    }
+}

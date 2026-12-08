@@ -1032,6 +1032,7 @@ pub struct SettingsWindow {
     sidebar_tick: Instant,
     search_text: String,
     search_focused: bool,
+    search_highlight: Option<(usize, Instant, Option<Instant>)>,
     open_dropdown: Option<(DropdownKind, Rect)>,
     smtc_session_choices: Vec<(String, String)>,
     monitor_choices: Vec<(String, String)>,
@@ -1236,6 +1237,7 @@ impl SettingsWindow {
                 sidebar_tick: Instant::now(),
                 search_text: String::new(),
                 search_focused: false,
+                search_highlight: None,
                 open_dropdown: None,
                 smtc_session_choices: Vec::new(),
                 monitor_choices: crate::display::monitor_dropdown_choices(),
@@ -1656,6 +1658,7 @@ impl SettingsWindow {
 
         match hit {
             ControlId::SearchInput => {
+                self.search_highlight = None;
                 self.search_focused = true;
                 self.focused_input = None;
                 SettingsAction::None
@@ -1668,6 +1671,7 @@ impl SettingsWindow {
             }
             ControlId::SearchResult(index) => {
                 self.active_tab = search::ITEMS[index].0;
+                self.search_highlight = Some((index, Instant::now(), None));
                 self.search_text.clear();
                 self.search_focused = false;
                 self.scroll_y = 0.0;
@@ -1695,6 +1699,7 @@ impl SettingsWindow {
                 SettingsAction::ConfigChanged
             }
             ControlId::Nav(tab) => {
+                self.search_highlight = None;
                 self.search_text.clear();
                 self.search_focused = false;
                 self.open_dropdown = None;
@@ -2124,17 +2129,55 @@ impl SettingsWindow {
         true
     }
 
+    fn render_search_highlight(&mut self, cx: f32, cw: f32, located: Option<Rect>, theme: Theme) {
+        let Some((index, requested, started)) = self.search_highlight else { return; };
+        let title = search::ITEMS[index].1;
+        let located = located.or_else(|| if title == "材质" {
+            Some(Rect { x: cx, y: 66.0, w: cw, h: 102.0 })
+        } else { None });
+        let Some(mut row) = located else {
+            // Conditional controls stay discoverable without silently changing user preferences.
+            draw_text_s(&self.dc, "该设置在启用对应功能或选择相应模式后显示", &self.fmt_row_sub,
+                Rect { x: cx, y: 40.0, w: cw, h: 20.0 }, theme.text_secondary);
+            if requested.elapsed().as_secs_f32() > 2.0 { self.search_highlight = None; }
+            return;
+        };
+        if row.h < 36.0 { row.y -= 8.0; row.h = 38.0; }
+        row.x = cx; row.w = cw;
+        if row.y < 52.0 || row.y + row.h > SETTINGS_H_DIP - 14.0 {
+            let next = (self.scroll_y + row.y - 80.0).clamp(0.0, self.max_scroll_y);
+            if (next - self.scroll_y).abs() > 0.5 {
+                self.scroll_y = next;
+                return;
+            }
+        }
+        let started = started.unwrap_or_else(Instant::now);
+        self.search_highlight = Some((index, requested, Some(started)));
+        let age = started.elapsed().as_secs_f32();
+        if age >= 1.6 { self.search_highlight = None; return; }
+        let alpha = search::highlight_alpha(age);
+        unsafe { self.dc.PushAxisAlignedClip(&Rect { x: cx - 7.0, y: 48.0, w: cw + 14.0, h: SETTINGS_H_DIP - 58.0 }.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
+        for pad in (1..=5).rev() {
+            let p = pad as f32;
+            stroke_rr(&self.dc, Rect { x: row.x-p, y: row.y-p+1.0, w: row.w+2.0*p, h: row.h+2.0*p },
+                6.0+p, 2.0, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: 0.018*alpha, ..theme.accent });
+        }
+        stroke_rr(&self.dc, row, 6.0, 2.5,
+            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: alpha, ..theme.text_primary });
+        unsafe { self.dc.PopAxisAlignedClip(); }
+    }
+
     fn render_search_box(&mut self, theme: Theme) {
-        let r = Rect { x: 8.0, y: 73.0, w: 156.0, h: 28.0 };
+        let r = Rect { x: 8.0, y: 54.0, w: 156.0, h: 28.0 };
         fill_rr(&self.dc, r, 6.0, theme.hover_bg);
         stroke_rr(&self.dc, r, 6.0, 1.0, if self.search_focused { theme.accent } else { theme.card_border });
-        self.svg.draw(&self.dc, IconKind::Search, 22.0, 87.0, 13.0, theme.icon_muted, 1.0);
+        self.svg.draw(&self.dc, IconKind::Search, 22.0, 68.0, 13.0, theme.icon_muted, 1.0);
         let text = if self.search_text.is_empty() { if self.search_focused { "|" } else { "搜索设置" } } else { &self.search_text };
-        draw_text_s(&self.dc, text, &self.fmt_nav, Rect { x: 34.0, y: 73.0, w: 103.0, h: 28.0 }, theme.text_secondary);
+        draw_text_s(&self.dc, text, &self.fmt_nav, Rect { x: 34.0, y: 54.0, w: 103.0, h: 28.0 }, theme.text_secondary);
         self.zones.push(HitZone { id: ControlId::SearchInput, rect: r });
         if !self.search_text.is_empty() {
-            self.svg.draw(&self.dc, IconKind::Close, 150.0, 87.0, 11.0, theme.icon_muted, 1.0);
-            self.zones.push(HitZone { id: ControlId::SearchClear, rect: Rect { x: 138.0, y: 73.0, w: 26.0, h: 28.0 } });
+            self.svg.draw(&self.dc, IconKind::Close, 150.0, 68.0, 11.0, theme.icon_muted, 1.0);
+            self.zones.push(HitZone { id: ControlId::SearchClear, rect: Rect { x: 138.0, y: 54.0, w: 26.0, h: 28.0 } });
         }
     }
 
@@ -2248,7 +2291,7 @@ impl SettingsWindow {
         let moving = self.sidebar.advance(now.duration_since(self.sidebar_tick).as_secs_f32());
         self.sidebar_tick = now;
         unsafe {
-            if moving { SetTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID, 16, None); }
+            if moving || self.search_highlight.is_some() { SetTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID, 16, None); }
             else { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
         }
         self.resize_for_dpi(gpu, unsafe { GetDpiForWindow(self.hwnd) }, None);
@@ -2367,7 +2410,7 @@ impl SettingsWindow {
                 &self.fmt_row_sub,
                 Rect {
                     x: 14.0,
-                    y: 54.0,
+                    y: 90.0,
                     w: rail_w - 28.0,
                     h: 14.0,
                 },
@@ -2533,6 +2576,11 @@ impl SettingsWindow {
             let content_x = rail_w + 18.0;
             let content_w = SETTINGS_W_DIP - content_x - 18.0;
 
+            let target_title = self.search_highlight.map(|(index, _, _)| match search::ITEMS[index].1 {
+                "展开延迟" => "展开方式", "收缩延迟" => "收缩方式",
+                "组件排序" => "灵动岛显示排序", title => title,
+            });
+            components::begin_search_trace(target_title);
             if !search::normalize(&self.search_text).is_empty() {
                 self.render_search_results(content_x, content_w, theme, cfg);
             } else { match self.active_tab {
@@ -2583,6 +2631,9 @@ impl SettingsWindow {
             }
 
             }
+
+            let located = components::search_trace_rect();
+            self.render_search_highlight(content_x, content_w, located, theme);
 
             // Render active floating dropdown popup LAST so it layers above all cards & intercepts clicks
             if let Some((kind, anchor)) = self.open_dropdown {
