@@ -6,7 +6,8 @@ pub mod svg;
 use std::mem::size_of;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
-use windows::core::{s, Interface, Result, HSTRING};
+use windows::core::{s, w, Interface, Result, HSTRING};
+use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -24,7 +25,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -392,6 +394,59 @@ impl WindowsVersion {
     }
 }
 
+/// Enumerate every font family installed for the current user and the machine
+/// via DirectWrite (including fonts installed by the user after login).
+/// Returns localized-or-English family names, sorted case-insensitively.
+pub fn installed_font_families() -> Vec<String> {
+    let mut names = Vec::new();
+    unsafe {
+        let factory: IDWriteFactory = match DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) {
+            Ok(f) => f,
+            Err(_) => return names,
+        };
+        let mut collection: Option<IDWriteFontCollection> = None;
+        if factory.GetSystemFontCollection(&mut collection, false).is_err() {
+            return names;
+        }
+        let Some(collection) = collection else {
+            return names;
+        };
+        for i in 0..collection.GetFontFamilyCount() {
+            let Ok(family) = collection.GetFontFamily(i) else {
+                continue;
+            };
+            let Ok(strings) = family.GetFamilyNames() else {
+                continue;
+            };
+            // Prefer English family name for stable DirectWrite lookups; fall
+            // back to the first localized name for CJK-only fonts.
+            let mut idx = 0u32;
+            let mut exists = BOOL(0);
+            let _ = strings.FindLocaleName(w!("en-US"), &mut idx, &mut exists);
+            if !exists.as_bool() {
+                idx = 0;
+            }
+            let Ok(len) = strings.GetStringLength(idx) else {
+                continue;
+            };
+            if len == 0 || len > 256 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            if strings.GetString(idx, &mut buf).is_err() {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if !name.trim().is_empty() {
+                names.push(name);
+            }
+        }
+    }
+    names.sort_by_key(|n| n.to_ascii_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
 #[repr(C)]
 struct RtlOsVersionInfoW {
     dw_os_version_info_size: u32,
@@ -446,7 +501,6 @@ pub fn system_uses_dark_theme() -> bool {
 }
 
 pub fn refresh_system_theme() -> bool {
-    use windows::core::w;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let dark = unsafe {
         let mut val: u32 = 0;

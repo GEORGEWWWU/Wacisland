@@ -32,6 +32,46 @@ pub const LIQUID_GLASS_MAGNIFY_MIN: f32 = 1.00;
 pub const LIQUID_GLASS_MAGNIFY_MAX: f32 = 1.50;
 pub const LIQUID_GLASS_MAGNIFY_DEFAULT: f32 = 1.12;
 
+/// Empty config value means "system default" (Microsoft YaHei UI), matching the
+/// original hardcoded font. Any font family installed on the system is allowed.
+pub const DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
+/// Base font size in px. All individual DirectWrite sizes are scaled by px / 12,
+/// so the default (12 px) reproduces the original typography exactly.
+pub const FONT_SIZE_PX_MIN: u32 = 8;
+pub const FONT_SIZE_PX_MAX: u32 = 24;
+pub const DEFAULT_FONT_SIZE_PX: u32 = 12;
+
+/// Resolve a configured font family to the actual DirectWrite family name.
+pub fn effective_font_family(configured: &str) -> &str {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        DEFAULT_FONT_FAMILY
+    } else {
+        trimmed
+    }
+}
+
+/// Convert a configured base size in px into a multiplier (12 px => 1.0).
+pub fn font_size_scale(px: u32) -> f32 {
+    px as f32 / DEFAULT_FONT_SIZE_PX as f32
+}
+
+/// Accept both the new `*_font_size_px` key and the legacy percentage key.
+/// Legacy percentages (80-140) are converted to the equivalent px value.
+fn deserialize_font_size_px<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = u32::deserialize(deserializer)?;
+    let px = if raw > FONT_SIZE_PX_MAX {
+        ((raw as f32 * DEFAULT_FONT_SIZE_PX as f32 / 100.0).round() as u32)
+            .clamp(FONT_SIZE_PX_MIN, FONT_SIZE_PX_MAX)
+    } else {
+        raw.clamp(FONT_SIZE_PX_MIN, FONT_SIZE_PX_MAX)
+    };
+    Ok(px)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassMaterial {
     #[serde(alias = "Obsidian")]
@@ -220,6 +260,20 @@ pub struct AppConfig {
     pub expanded_width: f32,
     pub auto_scale: bool,
     pub manual_scale_percent: u32,
+    /// Empty = system default (Microsoft YaHei UI). Any installed family is accepted.
+    /// Base font size in px scales every individual text size (12 px = original).
+    pub island_font_family: String,
+    #[serde(
+        alias = "island_font_size_percent",
+        deserialize_with = "deserialize_font_size_px"
+    )]
+    pub island_font_size_px: u32,
+    pub settings_font_family: String,
+    #[serde(
+        alias = "settings_font_size_percent",
+        deserialize_with = "deserialize_font_size_px"
+    )]
+    pub settings_font_size_px: u32,
     pub expand_trigger: ExpandTrigger,
     pub collapse_trigger: CollapseTrigger,
     pub expand_delay_ms: u32,
@@ -319,6 +373,10 @@ impl Default for AppConfig {
             expanded_width: 326.0,
             auto_scale: true,
             manual_scale_percent: 100,
+            island_font_family: String::new(),
+            island_font_size_px: DEFAULT_FONT_SIZE_PX,
+            settings_font_family: String::new(),
+            settings_font_size_px: DEFAULT_FONT_SIZE_PX,
             expand_trigger: ExpandTrigger::Hover,
             collapse_trigger: CollapseTrigger::Leave,
             expand_delay_ms: 100,
@@ -473,6 +531,14 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
+        // Base font sizes are whole pixels inside the supported range.
+        self.island_font_size_px = self
+            .island_font_size_px
+            .clamp(FONT_SIZE_PX_MIN, FONT_SIZE_PX_MAX);
+        self.settings_font_size_px = self
+            .settings_font_size_px
+            .clamp(FONT_SIZE_PX_MIN, FONT_SIZE_PX_MAX);
+
         // Keep manual SMTC targets unique and non-empty (case-insensitive AUMIDs).
         let mut seen_ids = HashSet::new();
         self.smtc_manual_source_ids.retain(|id| {
@@ -786,6 +852,42 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize mouse_passthrough");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize mouse_passthrough");
         assert!(parsed.mouse_passthrough);
+    }
+
+    #[test]
+    fn font_preferences_default_to_system_and_round_trip() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.island_font_family.is_empty());
+        assert_eq!(cfg.island_font_size_px, DEFAULT_FONT_SIZE_PX);
+        assert!(cfg.settings_font_family.is_empty());
+        assert_eq!(cfg.settings_font_size_px, DEFAULT_FONT_SIZE_PX);
+        assert_eq!(effective_font_family(&cfg.island_font_family), DEFAULT_FONT_FAMILY);
+        assert_eq!(font_size_scale(cfg.island_font_size_px), 1.0);
+
+        cfg.island_font_family = "DengXian".to_string();
+        cfg.island_font_size_px = 15;
+        cfg.settings_font_family = "SimHei".to_string();
+        cfg.settings_font_size_px = 11;
+        cfg.sanitize();
+        assert_eq!(cfg.island_font_size_px, 15);
+        assert_eq!(cfg.settings_font_size_px, 11);
+
+        let json = serde_json::to_string(&cfg).expect("serialize font preferences");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize font preferences");
+        assert_eq!(parsed.island_font_family, "DengXian");
+        assert_eq!(parsed.island_font_size_px, 15);
+        assert_eq!(parsed.settings_font_family, "SimHei");
+        assert_eq!(parsed.settings_font_size_px, 11);
+    }
+
+    #[test]
+    fn legacy_font_size_percent_config_converts_to_px() {
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{"island_font_size_percent":110,"settings_font_size_percent":80}"#,
+        )
+        .expect("legacy percent font config");
+        assert_eq!(cfg.island_font_size_px, 13);
+        assert_eq!(cfg.settings_font_size_px, 10);
     }
 
     #[test]

@@ -38,8 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{
     AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
-    IslandPosition, LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode,
-    ToastSound, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
+    IslandPosition, LyricSource, LyricSourceMode, LyricTransition,
+    SideIdleContent, ThemeMode, ToastSound, FONT_SIZE_PX_MAX,
+    FONT_SIZE_PX_MIN, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
     ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX,
     LIQUID_GLASS_BG_OPACITY_MIN, LIQUID_GLASS_MAGNIFY_MAX, LIQUID_GLASS_MAGNIFY_MIN,
     LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX,
@@ -126,6 +127,8 @@ pub enum DropdownKind {
     NetworkExpandedStyle,
     WeatherExpandedStyle,
     ResourceGpu,
+    IslandFont,
+    SettingsFont,
 }
 
 impl DropdownKind {
@@ -206,6 +209,9 @@ impl DropdownKind {
                 "沉浸气象宫格",
             ],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
+            // Font families are enumerated from DirectWrite at runtime; see
+            // `font_choices` and the dynamic popup labels in SettingsWindow.
+            Self::IslandFont | Self::SettingsFont => &["系统默认"],
         }
     }
 
@@ -318,6 +324,7 @@ impl DropdownKind {
                 .position(|&s| s == cfg.weather_expanded_style)
                 .unwrap_or(0),
             Self::ResourceGpu => 0,
+            Self::IslandFont | Self::SettingsFont => 0,
         }
     }
 
@@ -458,6 +465,8 @@ impl DropdownKind {
                 }
             }
             Self::TargetMonitor | Self::SmtcSession | Self::ResourceGpu => {}
+            // Font families are dynamic; handled in SettingsWindow::on_lbutton_down.
+            Self::IslandFont | Self::SettingsFont => {}
             Self::LyricSourceMode => {
                 let v = if idx == 0 {
                     LyricSourceMode::Auto
@@ -590,6 +599,8 @@ pub enum ResetField {
     ThemeMode,
     AutoScale,
     ManualScale,
+    IslandFont,
+    SettingsFont,
     CompactTitle,
     SmtcAutoSelect,
     SmtcManualSession,
@@ -681,6 +692,14 @@ impl ResetField {
             Self::ThemeMode => cfg.theme_mode != def.theme_mode,
             Self::AutoScale => cfg.auto_scale != def.auto_scale,
             Self::ManualScale => cfg.manual_scale_percent != def.manual_scale_percent,
+            Self::IslandFont => {
+                cfg.island_font_family != def.island_font_family
+                    || cfg.island_font_size_px != def.island_font_size_px
+            }
+            Self::SettingsFont => {
+                cfg.settings_font_family != def.settings_font_family
+                    || cfg.settings_font_size_px != def.settings_font_size_px
+            }
             Self::CompactTitle => cfg.show_compact_title != def.show_compact_title,
             Self::SmtcAutoSelect => cfg.smtc_auto_select != def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
@@ -795,6 +814,14 @@ impl ResetField {
             Self::ThemeMode => cfg.theme_mode = def.theme_mode,
             Self::AutoScale => cfg.auto_scale = def.auto_scale,
             Self::ManualScale => cfg.manual_scale_percent = def.manual_scale_percent,
+            Self::IslandFont => {
+                cfg.island_font_family.clone_from(&def.island_font_family);
+                cfg.island_font_size_px = def.island_font_size_px;
+            }
+            Self::SettingsFont => {
+                cfg.settings_font_family.clone_from(&def.settings_font_family);
+                cfg.settings_font_size_px = def.settings_font_size_px;
+            }
             Self::CompactTitle => cfg.show_compact_title = def.show_compact_title,
             Self::SmtcAutoSelect => cfg.smtc_auto_select = def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids.clone_from(&def.smtc_manual_source_ids),
@@ -949,6 +976,10 @@ pub enum ControlId {
     SliderExpandedWidth,
     SliderStiffness,
     SliderBounce,
+    BtnIslandFontMinus,
+    BtnIslandFontPlus,
+    BtnSettingsFontMinus,
+    BtnSettingsFontPlus,
     BtnOpenRepo,
     BtnOpenHomepage,
     BtnOpenBlog,
@@ -972,6 +1003,44 @@ pub enum SettingsAction {
     CheckUpdates,
 }
 
+/// DirectWrite formats used by the settings window, rebuilt when the user
+/// changes the settings font family or size percentage.
+struct SettingsTextFormats {
+    brand: IDWriteTextFormat,
+    page_title: IDWriteTextFormat,
+    section: IDWriteTextFormat,
+    row_title: IDWriteTextFormat,
+    row_sub: IDWriteTextFormat,
+    nav: IDWriteTextFormat,
+    badge: IDWriteTextFormat,
+    tag: IDWriteTextFormat,
+    stat_val: IDWriteTextFormat,
+    btn: IDWriteTextFormat,
+}
+
+impl SettingsTextFormats {
+    fn create(gpu: &GpuContext, cfg: &AppConfig) -> windows::core::Result<Self> {
+        use crate::config::{effective_font_family, font_size_scale};
+        let scale = font_size_scale(cfg.settings_font_size_px);
+        let custom = !cfg.settings_font_family.trim().is_empty();
+        let font = effective_font_family(&cfg.settings_font_family);
+        let display_font = if custom { font } else { windows_version().ui_display_font() };
+        let text_font = if custom { font } else { windows_version().ui_text_font() };
+        Ok(Self {
+            brand: gpu.create_text_format(display_font, 14.5 * scale, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            page_title: gpu.create_text_format(font, 18.0 * scale, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            section: gpu.create_text_format(font, 12.0 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            row_title: gpu.create_text_format(font, 12.8 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            row_sub: gpu.create_text_format(font, 11.2 * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            nav: gpu.create_text_format(font, 12.5 * scale, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            badge: gpu.create_text_format(text_font, 10.8 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            tag: gpu.create_text_format(font, 10.2 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            stat_val: gpu.create_text_format(display_font, 18.0 * scale, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            btn: gpu.create_text_format(font, 12.0 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+        })
+    }
+}
+
 /// On-demand modern Fluent 2 / Glass Settings Window.
 /// Completely destroyed when closed -> 0 bytes resident RAM when idle!
 pub struct SettingsWindow {
@@ -986,6 +1055,7 @@ pub struct SettingsWindow {
     _comp: WindowSwapChainComposition,
     svg: SvgIconCache,
 
+    font_signature: String,
     fmt_brand: IDWriteTextFormat,
     fmt_page_title: IDWriteTextFormat,
     fmt_section: IDWriteTextFormat,
@@ -1004,7 +1074,12 @@ pub struct SettingsWindow {
     hovered: Option<ControlId>,
     dragging_slider: Option<ControlId>,
     open_dropdown: Option<(DropdownKind, Rect)>,
+    /// First visible option row in the floating dropdown (wheel scrolling).
+    dropdown_scroll: usize,
+    dropdown_option_count: usize,
     smtc_session_choices: Vec<(String, String)>,
+    /// Installed font families plus the "system default" sentinel at index 0.
+    font_choices: Vec<String>,
     monitor_choices: Vec<(String, String)>,
     dxgi_factory: IDXGIFactory2,
     gpu_choices: Vec<(String, String)>,
@@ -1023,6 +1098,62 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
+    fn font_signature(cfg: &AppConfig) -> String {
+        format!("{}|{}", cfg.settings_font_family.trim(), cfg.settings_font_size_px)
+    }
+
+    /// Build the font dropdown list: "系统默认" first, then every family
+    /// installed on the machine (including user-installed fonts).
+    fn build_font_choices(cfg: &AppConfig) -> Vec<String> {
+        let mut choices = vec!["系统默认".to_string()];
+        choices.extend(crate::gfx::installed_font_families());
+        // Keep a configured (possibly renamed/removed) family selectable so it
+        // stays visible and can be explicitly reset by the user.
+        for family in [&cfg.island_font_family, &cfg.settings_font_family] {
+            let f = family.trim();
+            if !f.is_empty() && !choices.iter().any(|c| c.eq_ignore_ascii_case(f)) {
+                choices.push(f.to_string());
+            }
+        }
+        choices
+    }
+
+    fn refresh_font_choices(&mut self, cfg: &AppConfig) {
+        self.font_choices = Self::build_font_choices(cfg);
+    }
+
+    /// Resolve the currently selected font dropdown row for display.
+    fn font_choice_label<'a>(&self, configured: &'a str) -> &'a str {
+        let trimmed = configured.trim();
+        if trimmed.is_empty() {
+            "系统默认"
+        } else {
+            trimmed
+        }
+    }
+
+    /// Rebuild settings text formats after a font family / size change so the
+    /// UI reflects the new preference on the very next frame.
+    fn sync_fonts(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
+        let sig = Self::font_signature(cfg);
+        if sig == self.font_signature {
+            return;
+        }
+        if let Ok(f) = SettingsTextFormats::create(gpu, cfg) {
+            self.fmt_brand = f.brand;
+            self.fmt_page_title = f.page_title;
+            self.fmt_section = f.section;
+            self.fmt_row_title = f.row_title;
+            self.fmt_row_sub = f.row_sub;
+            self.fmt_nav = f.nav;
+            self.fmt_badge = f.badge;
+            self.fmt_tag = f.tag;
+            self.fmt_stat_val = f.stat_val;
+            self.fmt_btn = f.btn;
+            self.font_signature = sig;
+        }
+    }
+
     pub fn create(
         gpu: &GpuContext,
         comp_host: &CompositionHost,
@@ -1096,89 +1227,18 @@ impl SettingsWindow {
             let is_dark = cfg.is_dark_effective();
             apply_window_glass_frame(hwnd, is_dark, comp.has_host_backdrop);
 
-            let font = "Microsoft YaHei UI";
-            let display_font = windows_version().ui_display_font();
-            let text_font = windows_version().ui_text_font();
-            let fmt_brand = gpu.create_text_format(
-                display_font,
-                14.5,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_page_title = gpu.create_text_format(
-                font,
-                18.0,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
-            let fmt_section = gpu.create_text_format(
-                font,
-                12.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_row_title = gpu.create_text_format(
-                font,
-                12.8,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_row_sub = gpu.create_text_format(
-                font,
-                11.2,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_nav = gpu.create_text_format(
-                font,
-                12.5,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
-            let fmt_badge = gpu.create_text_format(
-                text_font,
-                10.8,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
-            let fmt_tag = gpu.create_text_format(
-                font,
-                10.2,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
-            let fmt_stat_val = gpu.create_text_format(
-                display_font,
-                18.0,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_btn = gpu.create_text_format(
-                font,
-                12.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
+            let SettingsTextFormats {
+                brand: fmt_brand,
+                page_title: fmt_page_title,
+                section: fmt_section,
+                row_title: fmt_row_title,
+                row_sub: fmt_row_sub,
+                nav: fmt_nav,
+                badge: fmt_badge,
+                tag: fmt_tag,
+                stat_val: fmt_stat_val,
+                btn: fmt_btn,
+            } = SettingsTextFormats::create(gpu, cfg)?;
 
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -1194,6 +1254,7 @@ impl SettingsWindow {
                 general_error: None,
                 _comp: comp,
                 svg: SvgIconCache::new(),
+                font_signature: Self::font_signature(cfg),
                 fmt_brand,
                 fmt_page_title,
                 fmt_section,
@@ -1211,7 +1272,10 @@ impl SettingsWindow {
                 hovered: None,
                 dragging_slider: None,
                 open_dropdown: None,
+                dropdown_scroll: 0,
+                dropdown_option_count: 0,
                 smtc_session_choices: Vec::new(),
+                font_choices: Self::build_font_choices(cfg),
                 monitor_choices: crate::display::monitor_dropdown_choices(),
                 dxgi_factory: gpu.dxgi_factory.clone(),
                 gpu_choices: Vec::new(),
@@ -1293,6 +1357,17 @@ impl SettingsWindow {
     }
 
     pub fn on_mouse_wheel(&mut self, delta: i16) -> bool {
+        // A long dropdown (installed fonts) scrolls its own option list while open.
+        if self.open_dropdown.is_some() && self.dropdown_option_count > 12 {
+            let max_scroll = self.dropdown_option_count - 12;
+            let step = if delta > 0 { -3isize } else { 3 };
+            let next = (self.dropdown_scroll as isize + step).clamp(0, max_scroll as isize) as usize;
+            if next != self.dropdown_scroll {
+                self.dropdown_scroll = next;
+                self.last_activity_at = Instant::now();
+            }
+            return true;
+        }
         if self.max_scroll_y <= 0.5 {
             return false;
         }
@@ -1398,6 +1473,10 @@ impl SettingsWindow {
                     | ControlId::SliderExpandedWidth
                     | ControlId::SliderStiffness
                     | ControlId::SliderBounce
+                    | ControlId::BtnIslandFontMinus
+                    | ControlId::BtnIslandFontPlus
+                    | ControlId::BtnSettingsFontMinus
+                    | ControlId::BtnSettingsFontPlus
                     | ControlId::BtnOpenRepo
                     | ControlId::BtnOpenHomepage
                     | ControlId::BtnOpenBlog
@@ -1547,6 +1626,28 @@ impl SettingsWindow {
                 return SettingsAction::None;
             }
             self.open_dropdown = None;
+            if kind == DropdownKind::IslandFont || kind == DropdownKind::SettingsFont {
+                let family = if idx == 0 {
+                    String::new()
+                } else {
+                    self.font_choices.get(idx).cloned().unwrap_or_default()
+                };
+                let target = if kind == DropdownKind::IslandFont {
+                    &mut cfg.island_font_family
+                } else {
+                    &mut cfg.settings_font_family
+                };
+                if *target != family {
+                    *target = family.clone();
+                    cfg.save();
+                    logger::info(
+                        "SETTINGS",
+                        &format!("Font family -> {}", if family.is_empty() { "system default" } else { &family }),
+                    );
+                    return SettingsAction::ConfigChanged;
+                }
+                return SettingsAction::None;
+            }
             if kind == DropdownKind::TargetMonitor {
                 if let Some((mon_id, label)) = self.monitor_choices.get(idx) {
                     if !cfg.target_monitor_id.eq_ignore_ascii_case(mon_id) {
@@ -1601,8 +1702,11 @@ impl SettingsWindow {
                     self.refresh_monitors();
                 } else if kind == DropdownKind::ResourceGpu {
                     self.refresh_gpus();
+                } else if kind == DropdownKind::IslandFont || kind == DropdownKind::SettingsFont {
+                    self.refresh_font_choices(cfg);
                 }
                 self.open_dropdown = Some((kind, anchor));
+                self.dropdown_scroll = 0;
             }
             return SettingsAction::None;
         }
@@ -1952,6 +2056,36 @@ impl SettingsWindow {
                 }
                 SettingsAction::None
             }
+            ControlId::BtnIslandFontMinus
+            | ControlId::BtnIslandFontPlus
+            | ControlId::BtnSettingsFontMinus
+            | ControlId::BtnSettingsFontPlus => {
+                let settings_font = matches!(
+                    hit,
+                    ControlId::BtnSettingsFontMinus | ControlId::BtnSettingsFontPlus
+                );
+                let plus = matches!(hit, ControlId::BtnIslandFontPlus | ControlId::BtnSettingsFontPlus);
+                let field = if settings_font {
+                    &mut cfg.settings_font_size_px
+                } else {
+                    &mut cfg.island_font_size_px
+                };
+                let next = if plus {
+                    (*field + 1).min(FONT_SIZE_PX_MAX)
+                } else {
+                    (*field - 1).max(FONT_SIZE_PX_MIN)
+                };
+                if next != *field {
+                    *field = next;
+                    cfg.save();
+                    logger::info(
+                        "SETTINGS",
+                        &format!("{} font size -> {} px", if settings_font { "Settings" } else { "Island" }, next),
+                    );
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
             ControlId::BtnLyricOffsetMinus => {
                 cfg.lyrics_offset_secs -= 0.1;
                 cfg.sanitize();
@@ -2054,6 +2188,7 @@ impl SettingsWindow {
             return;
         }
         self.resize_for_dpi(gpu, unsafe { GetDpiForWindow(self.hwnd) }, None);
+        self.sync_fonts(gpu, cfg);
         let Some(target_bitmap) = &self.target_bitmap else { return };
         let is_dark = cfg.is_dark_effective();
         if is_dark != self.last_dark_applied {
@@ -2586,6 +2721,12 @@ impl SettingsWindow {
                             .map(|(_, label)| label.clone())
                             .collect()
                     }
+                } else if kind == DropdownKind::IslandFont || kind == DropdownKind::SettingsFont {
+                    if self.font_choices.is_empty() {
+                        vec!["系统默认".to_string()]
+                    } else {
+                        self.font_choices.clone()
+                    }
                 } else {
                     Vec::new()
                 };
@@ -2593,6 +2734,8 @@ impl SettingsWindow {
                 let options: &[&str] = if kind == DropdownKind::SmtcSession
                     || kind == DropdownKind::TargetMonitor
                     || kind == DropdownKind::ResourceGpu
+                    || kind == DropdownKind::IslandFont
+                    || kind == DropdownKind::SettingsFont
                 {
                     &label_refs
                 } else if kind == DropdownKind::LyricTransition {
@@ -2604,6 +2747,16 @@ impl SettingsWindow {
                 } else {
                     kind.options()
                 };
+                // Window long lists (installed fonts) into at most 12 visible rows.
+                let total_options = options.len();
+                self.dropdown_option_count = total_options;
+                let max_scroll = total_options.saturating_sub(12);
+                if self.dropdown_scroll > max_scroll {
+                    self.dropdown_scroll = max_scroll;
+                }
+                let scroll = self.dropdown_scroll;
+                let visible_count = total_options.min(12);
+                let visible_options = &options[scroll..scroll + visible_count];
                 let multi_selected: Vec<usize> = if kind == DropdownKind::SmtcSession {
                     display_order
                         .iter()
@@ -2643,6 +2796,20 @@ impl SettingsWindow {
                             })
                             .unwrap_or(usize::MAX)
                     }
+                } else if kind == DropdownKind::IslandFont || kind == DropdownKind::SettingsFont {
+                    let configured = if kind == DropdownKind::IslandFont {
+                        cfg.island_font_family.trim()
+                    } else {
+                        cfg.settings_font_family.trim()
+                    };
+                    if configured.is_empty() {
+                        0
+                    } else {
+                        self.font_choices
+                            .iter()
+                            .position(|f| f.eq_ignore_ascii_case(configured))
+                            .unwrap_or(usize::MAX)
+                    }
                 } else if kind == DropdownKind::LyricTransition && cfg.dual_line_lyrics {
                     0
                 } else {
@@ -2654,7 +2821,7 @@ impl SettingsWindow {
                 } else {
                     28.0
                 };
-                let popup_h = options.len() as f32 * item_h + 6.0;
+                let popup_h = visible_count as f32 * item_h + 6.0;
                 let py = if anchor.y + anchor.h + 4.0 + popup_h <= SETTINGS_H_DIP - 8.0 {
                     anchor.y + anchor.h + 4.0
                 } else {
@@ -2662,6 +2829,8 @@ impl SettingsWindow {
                 };
                 let popup_w = if kind == DropdownKind::SmtcSession {
                     anchor.w.max(216.0)
+                } else if kind == DropdownKind::IslandFont || kind == DropdownKind::SettingsFont {
+                    anchor.w.max(230.0)
                 } else {
                     anchor.w
                 };
@@ -2686,18 +2855,47 @@ impl SettingsWindow {
                     }
                     _ => None,
                 };
+                let vis_selected = selected_idx.checked_sub(scroll).filter(|i| *i < visible_count).unwrap_or(usize::MAX);
+                let vis_hov = hov_idx.and_then(|i| i.checked_sub(scroll)).filter(|i| *i < visible_count);
+                let vis_multi: Vec<usize> = multi_selected
+                    .iter()
+                    .filter_map(|i| i.checked_sub(scroll))
+                    .filter(|i| *i < visible_count)
+                    .collect();
                 draw_dropdown_popup(
                     &self.dc,
                     &mut self.svg,
                     popup_rect,
-                    options,
+                    visible_options,
                     item_h,
-                    selected_idx,
-                    hov_idx,
+                    vis_selected,
+                    vis_hov,
                     &theme,
                     &self.fmt_nav,
-                    &multi_selected,
+                    &vis_multi,
                 );
+                // Scroll affordance for long lists (installed fonts).
+                // Font pickers intentionally omit the strip so it never overlaps family names.
+                if total_options > 12
+                    && !matches!(kind, DropdownKind::IslandFont | DropdownKind::SettingsFont)
+                {
+                    let strip = Rect {
+                        x: popup_rect.x + 2.0,
+                        y: popup_rect.y + 3.0,
+                        w: 16.0,
+                        h: popup_h - 6.0,
+                    };
+                    fill_rr(&self.dc, strip, 3.0, theme.pill_bg);
+                    let thumb_h = (strip.h * 12.0 / total_options as f32).max(16.0);
+                    let thumb_y = strip.y
+                        + (strip.h - thumb_h) * (scroll as f32 / max_scroll.max(1) as f32);
+                    fill_rr(
+                        &self.dc,
+                        Rect { x: strip.x + 2.0, y: thumb_y, w: strip.w - 4.0, h: thumb_h },
+                        2.0,
+                        theme.accent,
+                    );
+                }
                 // When 2+ SMTC targets are selected, draw centered ↑/↓ reorder buttons.
                 let show_reorder =
                     kind == DropdownKind::SmtcSession && multi_selected.len() > 1;
@@ -2706,8 +2904,14 @@ impl SettingsWindow {
                 let right = popup_rect.x + popup_rect.w - 7.0;
                 if show_reorder {
                     let total = multi_selected.len();
-                    for (row, &choice_idx) in display_order.iter().take(total).enumerate() {
-                        let row_y = popup_rect.y + 3.0 + (row as f32) * item_h;
+                    for (row, &choice_idx) in display_order
+                        .iter()
+                        .take(total)
+                        .enumerate()
+                        .skip(scroll)
+                        .take(visible_count)
+                    {
+                        let row_y = popup_rect.y + 3.0 + ((row - scroll) as f32) * item_h;
                         let up = Rect {
                             x: right - btn * 2.0 - gap,
                             y: row_y + 3.0,
@@ -2741,9 +2945,10 @@ impl SettingsWindow {
                     }
                 }
 
-                for row in 0..options.len() {
+                for vis_row in 0..visible_count {
+                    let row = scroll + vis_row;
                     // Hit zones keep the original choices index as id so the
-                    // click handlers stay valid after display reordering.
+                    // click handlers stay valid after display reordering/scrolling.
                     let choice_idx = if kind == DropdownKind::SmtcSession {
                         display_order.get(row).copied().unwrap_or(row)
                     } else {
@@ -2753,13 +2958,13 @@ impl SettingsWindow {
                         id: ControlId::DropdownOption(kind, choice_idx),
                         rect: Rect {
                             x: popup_rect.x + 3.0,
-                            y: popup_rect.y + 3.0 + (row as f32) * item_h,
+                            y: popup_rect.y + 3.0 + (vis_row as f32) * item_h,
                             w: popup_rect.w - 6.0,
                             h: item_h,
                         },
                     });
-                    if show_reorder && row < multi_selected.len() {
-                        let row_y = popup_rect.y + 3.0 + (row as f32) * item_h;
+                    if show_reorder && vis_row < vis_multi.len() {
+                        let row_y = popup_rect.y + 3.0 + (vis_row as f32) * item_h;
                         // Push arrows AFTER the row zone so hit_test (reverse
                         // iteration) resolves arrows before the whole row.
                         self.zones.push(HitZone {
@@ -2935,12 +3140,104 @@ impl SettingsWindow {
             }
         }
 
+        // Font family and base size, tuned independently for island and UI.
+        let font_card = Rect {
+            x: cx,
+            y: card2.y + card2.h + 12.0,
+            w: cw,
+            h: 88.0,
+        };
+        draw_card(&self.dc, font_card, theme);
+
+        let fr0 = Rect { x: font_card.x, y: font_card.y, w: font_card.w, h: 44.0 };
+        self.draw_font_row(
+            fr0, IconKind::Sparkles, "灵动岛字体",
+            "字体族从本机已安装字体中选择，基准字号单位为 px",
+            DropdownKind::IslandFont,
+            ControlId::BtnIslandFontMinus, ControlId::BtnIslandFontPlus,
+            self.font_choice_label(&cfg.island_font_family).to_string(),
+            cfg.island_font_size_px, ResetField::IslandFont, cfg, theme,
+        );
+        self.draw_divider(font_card.x + 12.0, font_card.y + 44.0, font_card.w - 24.0, theme);
+
+        let fr1 = Rect { x: font_card.x, y: font_card.y + 44.0, w: font_card.w, h: 44.0 };
+        self.draw_font_row(
+            fr1, IconKind::Settings, "设置界面字体",
+            "字体族从本机已安装字体中选择，基准字号单位为 px",
+            DropdownKind::SettingsFont,
+            ControlId::BtnSettingsFontMinus, ControlId::BtnSettingsFontPlus,
+            self.font_choice_label(&cfg.settings_font_family).to_string(),
+            cfg.settings_font_size_px, ResetField::SettingsFont, cfg, theme,
+        );
+
         if let Some(error) = self.general_error {
             draw_text_s(
                 &self.dc, error, &self.fmt_row_title,
-                Rect { x: cx, y: card2.y + card2.h + 10.0, w: cw, h: 22.0 }, theme.text_primary,
+                Rect { x: cx, y: font_card.y + font_card.h + 4.0, w: cw, h: 16.0 }, theme.text_primary,
             );
         }
+    }
+
+    /// One "font family + px stepper" row inside the General tab.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_font_row(
+        &mut self,
+        row: Rect,
+        icon: IconKind,
+        title: &str,
+        sub: &str,
+        dd_kind: DropdownKind,
+        minus_id: ControlId,
+        plus_id: ControlId,
+        family_label: String,
+        size_px: u32,
+        reset: ResetField,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, row, icon, title, sub,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 270.0,
+        );
+        let dd = Rect {
+            x: row.x + row.w - 262.0,
+            y: row.y + (row.h - 26.0) * 0.5,
+            w: 112.0,
+            h: 26.0,
+        };
+        self.zones.push(HitZone { id: ControlId::Dropdown(dd_kind), rect: dd });
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd, &family_label,
+            matches!(self.open_dropdown, Some((kind, _)) if kind == dd_kind),
+            self.hovered == Some(ControlId::Dropdown(dd_kind)),
+            theme, &self.fmt_nav,
+        );
+        let minus = Rect {
+            x: row.x + row.w - 142.0,
+            y: row.y + (row.h - 24.0) * 0.5,
+            w: 24.0,
+            h: 24.0,
+        };
+        let value = Rect {
+            x: row.x + row.w - 114.0,
+            y: row.y + (row.h - 24.0) * 0.5,
+            w: 48.0,
+            h: 24.0,
+        };
+        let plus = Rect {
+            x: row.x + row.w - 62.0,
+            y: row.y + (row.h - 24.0) * 0.5,
+            w: 24.0,
+            h: 24.0,
+        };
+        self.zones.push(HitZone { id: minus_id, rect: minus });
+        self.zones.push(HitZone { id: plus_id, rect: plus });
+        draw_stepper_button(&self.dc, minus, "-", self.hovered == Some(minus_id), theme, &self.fmt_btn);
+        draw_text_s(
+            &self.dc, &format!("{} px", size_px), &self.fmt_badge, value, theme.text_primary,
+        );
+        draw_stepper_button(&self.dc, plus, "+", self.hovered == Some(plus_id), theme, &self.fmt_btn);
+        self.push_reset_btn(row, reset, cfg, theme);
     }
 
     fn render_appearance_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
@@ -2969,6 +3266,21 @@ impl SettingsWindow {
             theme.text_muted,
         );
 
+        let is_acrylic = cfg.material == GlassMaterial::Acrylic;
+        let is_liquid_glass = cfg.material == GlassMaterial::LiquidGlass;
+        let is_solid = cfg.material == GlassMaterial::Solid;
+        let border_opacity_kind = DropdownKind::AcrylicBorderOpacity;
+        if !is_acrylic && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
+            self.open_dropdown = None;
+        }
+        let material_rows = match cfg.material {
+            GlassMaterial::Acrylic => 3.0,
+            GlassMaterial::LiquidGlass => 4.0,
+            GlassMaterial::Solid => 1.0,
+        };
+        let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
+        let row_count = material_rows + 4.0 + scale_rows;
+        let row_h = if row_count >= 9.0 { 41.0 } else { 44.0 };
         // 3 Compact Material Preview Cards: Solid | Acrylic | LiquidGlass
         let gap = 10.0;
         let card_w = (cw - gap * 2.0) / 3.0;
@@ -3002,21 +3314,6 @@ impl SettingsWindow {
         }
 
         // Material controls, theme and island scaling.
-        let is_acrylic = cfg.material == GlassMaterial::Acrylic;
-        let is_liquid_glass = cfg.material == GlassMaterial::LiquidGlass;
-        let is_solid = cfg.material == GlassMaterial::Solid;
-        let border_opacity_kind = DropdownKind::AcrylicBorderOpacity;
-        if !is_acrylic && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
-            self.open_dropdown = None;
-        }
-        let material_rows = match cfg.material {
-            GlassMaterial::Acrylic => 3.0,
-            GlassMaterial::LiquidGlass => 4.0,
-            GlassMaterial::Solid => 1.0,
-        };
-        let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
-        let row_count = material_rows + 4.0 + scale_rows;
-        let row_h = if row_count >= 9.0 { 41.0 } else { 44.0 };
         let card = Rect {
             x: cx,
             y: 176.0,

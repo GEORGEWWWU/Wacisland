@@ -460,7 +460,7 @@ impl IslandWindow {
                 w_px as f32,
                 h_px as f32,
             )?;
-            let renderer = IslandRenderer::new(gpu, &dc, dpi)?;
+            let renderer = IslandRenderer::new(gpu, &dc, dpi, cfg)?;
             let initial = place_pill(
                 cfg,
                 (w_px as f32 / scale, h_px as f32 / scale),
@@ -1588,6 +1588,8 @@ impl IslandWindow {
         spectrum_levels: [f32; SPECTRUM_BANDS],
         lyric_track: Option<&LyricTrack>,
     ) {
+        // Pick up font family / size changes without recreating the window.
+        let _ = self.renderer.sync_fonts(gpu, cfg);
         let side = Side::from_position(cfg.island_position);
         let side_mode = side.is_some();
         if self.last_target_monitor_id != cfg.target_monitor_id {

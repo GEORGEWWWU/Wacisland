@@ -1085,149 +1085,124 @@ pub struct IslandRenderer {
     wave_out_cache: CachedWaveLayout,
     wave_in_cache: CachedWaveLayout,
 
+    font_signature: String,
     pub layout: IslandLayout,
 }
 
+/// All DirectWrite formats used by the island, rebuilt when the user changes
+/// the configured font family or size percentage.
+struct IslandTextFormats {
+    compact_title: IDWriteTextFormat,
+    compact_lyric: IDWriteTextFormat,
+    compact_lyric_leading: IDWriteTextFormat,
+    dual_lyric_primary: IDWriteTextFormat,
+    dual_lyric_secondary: IDWriteTextFormat,
+    idle_time: IDWriteTextFormat,
+    idle_sub: IDWriteTextFormat,
+    exp_title: IDWriteTextFormat,
+    exp_artist: IDWriteTextFormat,
+    time_left: IDWriteTextFormat,
+    time_right: IDWriteTextFormat,
+    timeline_unavailable: IDWriteTextFormat,
+    toast_title: IDWriteTextFormat,
+    toast_body: IDWriteTextFormat,
+    toast_app: IDWriteTextFormat,
+    toast_time: IDWriteTextFormat,
+}
+
+impl IslandTextFormats {
+    fn create(gpu: &GpuContext, cfg: &AppConfig) -> windows::core::Result<Self> {
+        use crate::config::{effective_font_family, font_size_scale};
+        let scale = font_size_scale(cfg.island_font_size_px);
+        let custom = !cfg.island_font_family.trim().is_empty();
+        let font = effective_font_family(&cfg.island_font_family);
+        let text_font = if custom {
+            font
+        } else {
+            crate::gfx::windows_version().ui_text_font()
+        };
+        Ok(Self {
+            compact_title: gpu.create_text_format(font, 11.5 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            compact_lyric: gpu.create_text_format(font, 11.5 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            compact_lyric_leading: gpu.create_text_format(font, 11.5 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            dual_lyric_primary: gpu.create_text_format(font, 11.2 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            dual_lyric_secondary: gpu.create_text_format(font, 8.6 * scale, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            idle_time: gpu.create_text_format(font, 11.6 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            idle_sub: gpu.create_text_format(font, 11.2 * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            exp_title: gpu.create_text_format(font, 13.8 * scale, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            exp_artist: gpu.create_text_format(font, 11.4 * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            time_left: gpu.create_text_format(text_font, 10.2 * scale, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            time_right: gpu.create_text_format(text_font, 10.2 * scale, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            timeline_unavailable: gpu.create_text_format(font, 8.5 * scale, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            toast_title: gpu.create_text_format(font, 13.2 * scale, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            toast_body: gpu.create_text_format(font, 11.4 * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            toast_app: gpu.create_text_format(font, 11.0 * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            toast_time: gpu.create_text_format(text_font, 10.5 * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+        })
+    }
+}
+
 impl IslandRenderer {
+    fn font_signature(cfg: &AppConfig) -> String {
+        format!("{}|{}", cfg.island_font_family.trim(), cfg.island_font_size_px)
+    }
+
+    /// Rebuild text formats when the user changes the island font or size.
+    pub fn sync_fonts(&mut self, gpu: &GpuContext, cfg: &AppConfig) -> windows::core::Result<()> {
+        let sig = Self::font_signature(cfg);
+        if sig == self.font_signature {
+            return Ok(());
+        }
+        let f = IslandTextFormats::create(gpu, cfg)?;
+        self.fmt_compact_title = f.compact_title;
+        self.fmt_compact_lyric = f.compact_lyric;
+        self.fmt_compact_lyric_leading = f.compact_lyric_leading;
+        self.fmt_dual_lyric_primary = f.dual_lyric_primary;
+        self.fmt_dual_lyric_secondary = f.dual_lyric_secondary;
+        self.fmt_idle_time = f.idle_time;
+        self.fmt_idle_sub = f.idle_sub;
+        self.fmt_exp_title = f.exp_title;
+        self.fmt_exp_artist = f.exp_artist;
+        self.fmt_time_left = f.time_left;
+        self.fmt_time_right = f.time_right;
+        self.fmt_timeline_unavailable = f.timeline_unavailable;
+        self.fmt_toast_title = f.toast_title;
+        self.fmt_toast_body = f.toast_body;
+        self.fmt_toast_app = f.toast_app;
+        self.fmt_toast_time = f.toast_time;
+        self.font_signature = sig;
+        Ok(())
+    }
+
     pub fn new(
         gpu: &GpuContext,
         dc: &ID2D1DeviceContext5,
         dpi: f32,
+        cfg: &AppConfig,
     ) -> windows::core::Result<Self> {
-        let font = "Microsoft YaHei UI";
-        let text_font = crate::gfx::windows_version().ui_text_font();
-        let fmt_compact_title = gpu.create_text_format(
-            font,
-            11.5,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
-        let fmt_compact_lyric = gpu.create_text_format(
-            font,
-            11.5,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_compact_lyric_leading = gpu.create_text_format(
-            font,
-            11.5,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_dual_lyric_primary = gpu.create_text_format(
-            font,
-            11.2,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_dual_lyric_secondary = gpu.create_text_format(
-            font,
-            8.6,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_idle_time = gpu.create_text_format(
-            font,
-            11.6,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_idle_sub = gpu.create_text_format(
-            font,
-            11.2,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
-        let fmt_exp_title = gpu.create_text_format(
-            font,
-            13.8,
-            DWRITE_FONT_WEIGHT_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
-        let fmt_exp_artist = gpu.create_text_format(
-            font,
-            11.4,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
-        let fmt_time_left = gpu.create_text_format(
-            text_font,
-            10.2,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_time_right = gpu.create_text_format(
-            text_font,
-            10.2,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_timeline_unavailable = gpu.create_text_format(
-            font,
-            8.5,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let fmt_toast_title = gpu.create_text_format(
-            font,
-            13.2,
-            DWRITE_FONT_WEIGHT_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
-        let fmt_toast_body = gpu.create_text_format(
-            font,
-            11.4,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
-        let fmt_toast_app = gpu.create_text_format(
-            font,
-            11.0,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
-        let fmt_toast_time = gpu.create_text_format(
-            text_font,
-            10.5,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            true,
-        )?;
+        let IslandTextFormats {
+            compact_title: fmt_compact_title,
+            compact_lyric: fmt_compact_lyric,
+            compact_lyric_leading: fmt_compact_lyric_leading,
+            dual_lyric_primary: fmt_dual_lyric_primary,
+            dual_lyric_secondary: fmt_dual_lyric_secondary,
+            idle_time: fmt_idle_time,
+            idle_sub: fmt_idle_sub,
+            exp_title: fmt_exp_title,
+            exp_artist: fmt_exp_artist,
+            time_left: fmt_time_left,
+            time_right: fmt_time_right,
+            timeline_unavailable: fmt_timeline_unavailable,
+            toast_title: fmt_toast_title,
+            toast_body: fmt_toast_body,
+            toast_app: fmt_toast_app,
+            toast_time: fmt_toast_time,
+        } = IslandTextFormats::create(gpu, cfg)?;
 
         let solid_brush = unsafe { dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)? };
 
         Ok(Self {
+            font_signature: Self::font_signature(cfg),
             fmt_compact_title,
             fmt_compact_lyric,
             fmt_compact_lyric_leading,
