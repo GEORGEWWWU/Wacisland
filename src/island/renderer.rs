@@ -1056,6 +1056,8 @@ pub struct IslandRenderer {
     cached_art_clip_key: (i32, i32, i32, i32, i32),
     cached_art_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
     svg: SvgIconCache,
+    notice_text: String,
+    notice_text_width:f32,
 
     album_art: Option<ID2D1Bitmap1>,
     album_art_key: Option<(u64, u64)>,
@@ -1263,6 +1265,8 @@ impl IslandRenderer {
             cached_art_clip_key: (-1, -1, -1, -1, -1),
             cached_art_clip_geo: None,
             svg: SvgIconCache::new(),
+            notice_text:String::new(),
+            notice_text_width:0.0,
             album_art: None,
             album_art_key: None,
             toast_art_id: 0,
@@ -1404,20 +1408,22 @@ impl IslandRenderer {
         }
     }
 
-    pub fn measure_system_notice_width(&self, gpu: &GpuContext, notice: &SystemNotice) -> f32 {
-        if notice.kind == NoticeKind::Volume { return 228.0; }
-        (Self::measure_text_width_with_format(gpu, &self.fmt_compact_lyric_leading, &notice.text) + 56.0).clamp(160.0, 440.0)
-    }
-
-    fn draw_system_notice_content(&mut self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, notice: &SystemNotice, pill: Rect) {
+    fn draw_system_notice_content(&mut self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, notice: &SystemNotice, pill: Rect, gpu:&GpuContext) {
         let dark = cfg.is_dark_effective();
         let tone = if dark { 0.96 } else { 0.10 };
         let cy = pill.y + pill.h * 0.5;
-        self.svg.draw(dc, notice.icon(), pill.x + 23.0, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
+        if self.notice_text != notice.text {
+            self.notice_text.clone_from(&notice.text);
+            self.notice_text_width=Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text);
+        }
+        let desired = if notice.kind == NoticeKind::Volume { 220.0 } else { self.notice_text_width + 24.0 };
+        let width = desired.min((pill.w-16.0).max(32.0));
+        let pill = Rect { x: pill.x+(pill.w-width-16.0)*0.5,w:width+16.0,..pill };
+        self.svg.draw(dc, notice.icon(), pill.x + 16.0, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
         unsafe { self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96)); }
         if notice.kind == NoticeKind::Volume {
-            let x = pill.x + 46.0;
-            let w = (pill.w - 62.0).max(0.0);
+            let x = pill.x + 34.0;
+            let w = (pill.w - 88.0).max(4.0);
             let rect = |width| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 3.0, right: x + width, bottom: cy + 3.0 }, radiusX: 3.0, radiusY: 3.0 };
             unsafe {
                 self.solid_brush.SetColor(&rgba(tone, tone, tone, if dark { 0.20 } else { 0.14 }));
@@ -1428,9 +1434,11 @@ impl IslandRenderer {
                     dc.FillRoundedRectangle(&rect((w * amount).max(2.0)), &self.solid_brush);
                 }
             }
+            unsafe { self.solid_brush.SetColor(&rgba(tone,tone,tone,0.96)); }
+            draw_text(dc,&format!("{}%",notice.percent),&self.fmt_compact_lyric_leading,Rect{x:x+w+8.0,y:pill.y-0.3,w:42.0,h:pill.h}.d2d(),&self.solid_brush);
         } else {
             draw_text(dc, &notice.text, &self.fmt_compact_lyric_leading,
-                Rect { x: pill.x + 42.0, y: pill.y - 0.3, w: (pill.w - 56.0).max(0.0), h: pill.h }.d2d(), &self.solid_brush);
+                Rect { x: pill.x + 32.0, y: pill.y - 0.3, w: (pill.w - 40.0).max(0.0), h: pill.h }.d2d(), &self.solid_brush);
         }
     }
 
@@ -1441,6 +1449,8 @@ impl IslandRenderer {
         banner: PowerBanner,
         pill: Rect,
     ) {
+        let width=pill.w.min(228.0);
+        let pill=Rect{x:pill.x+(pill.w-width)*0.5,w:width,..pill};
         let is_dark = cfg.is_dark_effective();
         let primary = if is_dark {
             rgba(0.98, 0.98, 1.0, 0.98)
@@ -2855,8 +2865,15 @@ impl IslandRenderer {
         let paint_content = |renderer: &mut Self| {
             if let Some(banner) = power_banner {
                 match banner {
-                    Banner::Power(power) => renderer.draw_power_banner_content(dc, cfg, *power, pill),
-                    Banner::System(notice) => renderer.draw_system_notice_content(dc, cfg, notice, pill),
+                    Banner::Power(power) => {
+                        let scale=(pill.w/228.0).min(1.0);
+                        let cx=pill.x+pill.w*0.5; let cy=pill.y+pill.h*0.5;
+                        let mut previous=Matrix3x2::default();
+                        unsafe { dc.GetTransform(&mut previous); dc.SetTransform(&(Matrix3x2{M11:scale,M12:0.0,M21:0.0,M22:scale,M31:cx*(1.0-scale),M32:cy*(1.0-scale)}*previous)); }
+                        renderer.draw_power_banner_content(dc,cfg,*power,Rect{x:cx-114.0,w:228.0,..pill});
+                        unsafe { dc.SetTransform(&previous); }
+                    },
+                    Banner::System(notice) => renderer.draw_system_notice_content(dc, cfg, notice, pill, gpu),
                 }
                 return;
             }

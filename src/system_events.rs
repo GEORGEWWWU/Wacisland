@@ -114,6 +114,26 @@ unsafe extern "system" fn input_event(
     }
 }
 
+#[implement(ITfLangBarEventSink)]
+struct LanguageEvents { hwnd: isize }
+impl ITfLangBarEventSink_Impl for LanguageEvents_Impl {
+ fn OnSetFocus(&self,_:u32)->Result<()> { post(self.hwnd,WM_INPUT_NOTICE,0); Ok(()) }
+ fn OnThreadItemChange(&self,_:u32)->Result<()> { post(self.hwnd,WM_INPUT_NOTICE,0); Ok(()) }
+ fn OnThreadTerminate(&self,_:u32)->Result<()> { Ok(()) }
+ fn OnModalInput(&self,_:u32,_:u32,_:WPARAM,_:LPARAM)->Result<()> { Ok(()) }
+ fn ShowFloating(&self,_:u32)->Result<()> { Ok(()) }
+ fn GetItemFloatingRect(&self,_:u32,_:*const GUID)->Result<windows::Win32::Foundation::RECT> { Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_NOTIMPL)) }
+}
+unsafe extern "system" fn keyboard_event(code:i32,wp:WPARAM,lp:LPARAM)->windows::Win32::Foundation::LRESULT {
+ if code>=0 && (wp.0==WM_KEYUP as usize || wp.0==WM_SYSKEYUP as usize) {
+  let key=(*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode;
+  if matches!(key,0x10|0x11|0x12|0x5b|0x5c|0xa0..=0xa5) || (key==0x20 && windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x5b)<0) {
+   let hwnd=INPUT_HWND.load(Ordering::Relaxed); if hwnd!=0 { post(hwnd,WM_INPUT_NOTICE,0); }
+  }
+ }
+ CallNextHookEx(None,code,wp,lp)
+}
+
 #[implement(IAudioEndpointVolumeCallback, IMMNotificationClient)]
 struct AudioEvents {
     hwnd: isize,
@@ -180,6 +200,8 @@ pub struct SystemMonitor {
     hwnd: HWND,
     hooks: Vec<HWINEVENTHOOK>,
     langbar: Option<ITfLangBarMgr>,
+    language_cookie: Option<u32>,
+    keyboard_hook: HHOOK,
     last_input: String,
     enumerator: Option<IMMDeviceEnumerator>,
     audio_events: IMMNotificationClient,
@@ -202,6 +224,8 @@ impl SystemMonitor {
             hwnd,
             hooks: Vec::new(),
             langbar: None,
+            language_cookie: None,
+            keyboard_hook: HHOOK::default(),
             last_input: String::new(),
             enumerator: None,
             audio_events,
@@ -214,6 +238,13 @@ impl SystemMonitor {
         };
         unsafe {
             INPUT_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+            mon.keyboard_hook=SetWindowsHookExW(WH_KEYBOARD_LL,Some(keyboard_event),windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default(),0).unwrap_or_default();
+            mon.langbar=CoCreateInstance(&CLSID_TF_LangBarMgr,None,CLSCTX_INPROC_SERVER).ok();
+            if let Some(bar)=&mon.langbar {
+                let sink: ITfLangBarEventSink=LanguageEvents{hwnd:hwnd.0 as isize}.into();
+                let mut cookie=0u32;
+                if bar.AdviseEventSink(&sink,hwnd,0,&mut cookie).is_ok() { mon.language_cookie=Some(cookie); }
+            }
             if !RegisterShellHookWindow(hwnd).as_bool() {
                 logger::warn(
                     "SYSTEM",
@@ -621,6 +652,8 @@ impl Drop for SystemMonitor {
             for hook in self.hooks.drain(..) {
                 let _ = UnhookWinEvent(hook);
             }
+            if !self.keyboard_hook.0.is_null() { let _=UnhookWindowsHookEx(self.keyboard_hook); }
+            if let (Some(bar),Some(cookie))=(&self.langbar,self.language_cookie) { let _=bar.UnadviseEventSink(cookie); }
             let _ = DeregisterShellHookWindow(self.hwnd);
             let _ = KillTimer(self.hwnd, TIMER_INPUT_SETTLE);
             if let Some((cp, cookie)) = self.network_subscription.take() {

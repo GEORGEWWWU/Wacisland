@@ -43,6 +43,7 @@ pub enum IconKind {
     VolumeMuted,
     Usb,
     NetworkOff,
+    Sunny, Moon, PartlyCloudy, Cloudy, Rain, Snow, Storm, Fog,
 }
 
 /// GPU-native SVG icon cache backed by Direct2D 1.3 `ID2D1SvgDocument`.
@@ -136,6 +137,14 @@ impl SvgIconCache {
 fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
     let color = format!("#{:06X}", rgb_hex & 0x00FF_FFFF);
     let body = match icon {
+        IconKind::Sunny => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><g stroke="#FFB52D" stroke-width="2" stroke-linecap="round"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g><circle cx="12" cy="12" r="6" fill="#FFC83D"/><circle cx="10.5" cy="10.5" r="3.5" fill="#FFE075"/>"##),
+        IconKind::Moon => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><path d="M18 3A9.5 9.5 0 1 0 21 17 10 10 0 0 1 18 3Z" fill="#F7D96B"/><path d="m5 3 .7 1.3L7 5l-1.3.7L5 7l-.7-1.3L3 5l1.3-.7Z" fill="#DCEBFF"/>"##),
+        IconKind::PartlyCloudy => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><circle cx="7" cy="7" r="5.5" fill="#FFC83D"/><path d="M6 18h12a4 4 0 0 0 .4-8 6 6 0 0 0-11-1A4.6 4.6 0 0 0 6 18Z" fill="url(#cloud)" stroke="#8FA9C1" stroke-width=".6"/>"##),
+        IconKind::Cloudy => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><path d="M3 12h13a4 4 0 0 0-1-7 6 6 0 0 0-10 0 4 4 0 0 0-2 7" fill="#8FA9C1"/><path d="M6 18h12a4 4 0 0 0 .4-8 6 6 0 0 0-11-1A4.6 4.6 0 0 0 6 18Z" fill="url(#cloud)" stroke="#8FA9C1" stroke-width=".6"/>"##),
+        IconKind::Rain => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><path d="M6 18h12a4 4 0 0 0 .4-8 6 6 0 0 0-11-1A4.6 4.6 0 0 0 6 18Z" fill="url(#cloud)" stroke="#8FA9C1" stroke-width=".6"/><path d="m7 19-1 3m6-3-1 3m6-3-1 3" stroke="#36AFFF" stroke-width="2" stroke-linecap="round"/>"##),
+        IconKind::Snow => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><path d="M6 18h12a4 4 0 0 0 .4-8 6 6 0 0 0-11-1A4.6 4.6 0 0 0 6 18Z" fill="url(#cloud)" stroke="#8FA9C1" stroke-width=".6"/><g fill="#64C8F7"><circle cx="6" cy="21" r="1.5"/><circle cx="12" cy="21" r="1.5"/><circle cx="18" cy="21" r="1.5"/></g>"##),
+        IconKind::Storm => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><path d="M6 18h12a4 4 0 0 0 .4-8 6 6 0 0 0-11-1A4.6 4.6 0 0 0 6 18Z" fill="url(#cloud)" stroke="#8FA9C1" stroke-width=".6"/><path d="m13 12-6 8h5l-1 4 7-9h-5l2-3Z" fill="#FFD43B" stroke="#EFA12B" stroke-width=".5"/>"##),
+        IconKind::Fog => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><path d="M6 18h12a4 4 0 0 0 .4-8 6 6 0 0 0-11-1A4.6 4.6 0 0 0 6 18Z" fill="url(#cloud)" stroke="#8FA9C1" stroke-width=".6"/><path d="M3 19h14M7 22h14" stroke="#AFC2CF" stroke-width="2" stroke-linecap="round"/>"##),
         IconKind::Play => format!(
             r#"<path d="M7.5 5.25C7.5 4.35 8.48 3.8 9.25 4.27L19.1 10.27C19.83 10.72 19.83 11.78 19.1 12.23L9.25 18.23C8.48 18.7 7.5 18.15 7.5 17.25Z" fill="{c}"/>"#,
             c = color

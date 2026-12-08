@@ -360,7 +360,7 @@ pub struct IslandWindow {
     active_toast: Option<ToastNotification>,
     toast_expires_at: Option<Instant>,
     active_banner: Option<Banner>,
-    banner_width: f32,
+    banner_width:f32,
     banner_expires_at: Option<Instant>,
 
     // Real-time synced lyrics timeline & nonlinear spring transition state
@@ -600,7 +600,7 @@ impl IslandWindow {
                 active_toast: None,
                 toast_expires_at: None,
                 active_banner: None,
-                banner_width: 228.0,
+                banner_width:0.0,
                 banner_expires_at: None,
                 lyric_timeline: LyricTimeline::new(),
                 lyric_track_rev: 0,
@@ -640,16 +640,16 @@ impl IslandWindow {
     }
 
     pub fn show_power_banner(&mut self, banner: PowerBanner) {
-        self.banner_width = 228.0;
         self.show_banner(Banner::Power(banner));
     }
 
     pub fn show_system_notice(&mut self, notice: SystemNotice, gpu: &GpuContext) {
-        self.banner_width = self.renderer.measure_system_notice_width(gpu, &notice);
+        let _ = gpu;
         self.show_banner(Banner::System(notice));
     }
 
     fn show_banner(&mut self, banner: Banner) {
+        if self.active_banner.is_none() { self.banner_width=self.width_spring.value; }
         if self.dragging_seek {
             unsafe { let _ = ReleaseCapture(); }
             self.dragging_seek = false;
