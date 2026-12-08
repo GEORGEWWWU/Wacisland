@@ -187,7 +187,28 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
     if let Some(svg) = interface_svg(icon) {
         return Cow::Owned(svg.replace("currentColor", &format!("#{:06X}",rgb_hex & 0x00ff_ffff)));
     }
+    // Keep the original filled media controls independently of the interface icon set.
+    let color = format!("#{:06X}", rgb_hex & 0x00ff_ffff);
     let body = match icon {
+        IconKind::Play => format!(
+            r#"<path d="M7.5 5.25C7.5 4.35 8.48 3.8 9.25 4.27L19.1 10.27C19.83 10.72 19.83 11.78 19.1 12.23L9.25 18.23C8.48 18.7 7.5 18.15 7.5 17.25Z" fill="{c}"/>"#,
+            c = color
+        ),
+        IconKind::Pause => format!(
+            r#"<rect x="6.5" y="4.5" width="4" height="15" rx="1.6" fill="{c}"/><rect x="13.5" y="4.5" width="4" height="15" rx="1.6" fill="{c}"/>"#,
+            c = color
+        ),
+        IconKind::SkipPrev | IconKind::SkipNext => {
+            let transform = if icon == IconKind::SkipPrev {
+                "matrix(-1 0 0 1 24 0)"
+            } else {
+                "matrix(1 0 0 1 0 0)"
+            };
+            format!(
+                r#"<path transform="{transform}" d="M1.5 6.8Q1.5 5.4 2.8 6.1L11.5 11.1Q12.8 12 11.5 12.9L2.8 17.9Q1.5 18.6 1.5 17.2ZM12 6.8Q12 5.4 13.3 6.1L22 11.1Q23.3 12 22 12.9L13.3 17.9Q12 18.6 12 17.2Z" fill="{color}"/>"#
+            )
+        }
+
         IconKind::Sunny => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><g stroke="#FFB52D" stroke-width="2" stroke-linecap="round"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g><circle cx="12" cy="12" r="6" fill="#FFC83D"/><circle cx="10.5" cy="10.5" r="3.5" fill="#FFE075"/>"##),
         IconKind::Moon => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><path d="M18 3A9.5 9.5 0 1 0 21 17 10 10 0 0 1 18 3Z" fill="#F7D96B"/><path d="m5 3 .7 1.3L7 5l-1.3.7L5 7l-.7-1.3L3 5l1.3-.7Z" fill="#DCEBFF"/>"##),
         IconKind::PartlyCloudy => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><circle cx="7" cy="7" r="5.5" fill="#FFC83D"/><path d="M6 18h12a4 4 0 0 0 .4-8 6 6 0 0 0-11-1A4.6 4.6 0 0 0 6 18Z" fill="url(#cloud)" stroke="#8FA9C1" stroke-width=".6"/>"##),
@@ -204,10 +225,6 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
 
 fn interface_svg(icon: IconKind) -> Option<&'static str> {
     match icon {
-        IconKind::Play => Some(include_str!("../../assets/interface/play.svg")),
-        IconKind::Pause => Some(include_str!("../../assets/interface/pause.svg")),
-        IconKind::SkipPrev => Some(include_str!("../../assets/interface/skip-back.svg")),
-        IconKind::SkipNext => Some(include_str!("../../assets/interface/skip-forward.svg")),
         IconKind::Music => Some(include_str!("../../assets/interface/music-2.svg")),
         IconKind::Settings => Some(include_str!("../../assets/interface/settings.svg")),
         IconKind::Sparkles => Some(include_str!("../../assets/interface/sparkles.svg")),
