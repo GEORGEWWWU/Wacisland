@@ -3036,7 +3036,7 @@ impl IslandRenderer {
         unsafe {
             let mut blurred_source = None;
             if sigma > 0.0
-                && (media.has_session
+                && (power_banner.is_some() || media.has_session
                     || (!side_mode && cfg.idle_content == IdleContent::Time)
                     || xiaoyu.is_some()
                     || show_widgets

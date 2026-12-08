@@ -361,6 +361,11 @@ pub struct IslandWindow {
     toast_expires_at: Option<Instant>,
     active_banner: Option<Banner>,
     banner_width:f32,
+    pending_banner: Option<Banner>,
+    banner_phase: u8,
+    banner_phase_at: Instant,
+    banner_opacity: f32,
+    banner_fade_from: f32,
     banner_expires_at: Option<Instant>,
 
     // Real-time synced lyrics timeline & nonlinear spring transition state
@@ -601,6 +606,11 @@ impl IslandWindow {
                 toast_expires_at: None,
                 active_banner: None,
                 banner_width:0.0,
+                pending_banner:None,
+                banner_phase:0,
+                banner_phase_at:Instant::now(),
+                banner_opacity:1.0,
+                banner_fade_from:1.0,
                 banner_expires_at: None,
                 lyric_timeline: LyricTimeline::new(),
                 lyric_track_rev: 0,
@@ -659,8 +669,26 @@ impl IslandWindow {
         self.pressed_target = HitTarget::None;
         self.hover_enter_at = None;
         self.hover_leave_at = None;
-        self.banner_expires_at = Some(Instant::now() + Duration::from_millis(banner.duration_ms()));
-        self.active_banner = Some(banner);
+        // Live volume updates must not restart the transition on every notch.
+        let volume_update = matches!((&self.active_banner, &banner),
+            (Some(Banner::System(old)), Banner::System(new)) if old.kind == crate::system_events::NoticeKind::Volume && new.kind == old.kind);
+        if volume_update && self.banner_phase != 1 {
+            self.banner_expires_at=Some(Instant::now()+Duration::from_millis(banner.duration_ms()));
+            self.active_banner=Some(banner);
+        } else {
+            self.pending_banner=Some(banner);
+            self.banner_expires_at=None;
+            if self.banner_phase != 1 {
+                self.banner_fade_from=self.banner_opacity;
+                self.banner_phase=if self.is_visible { 1 } else { 2 };
+                self.banner_phase_at=Instant::now();
+                if !self.is_visible {
+                    self.active_banner=self.pending_banner.take();
+                    self.banner_expires_at=self.active_banner.as_ref().map(|b| Instant::now()+Duration::from_millis(b.duration_ms()));
+                    self.banner_opacity=0.0;
+                }
+            }
+        }
         self.expanded = false;
         self.expand_hover_bridge = None;
         self.dirty = true;
@@ -869,7 +897,7 @@ impl IslandWindow {
             && !self.fullscreen_blocked
             && (cfg.auto_hide_action.allows_media_visibility(media.has_session, media.is_playing)
                 || self.active_toast.is_some()
-                || self.active_banner.is_some());
+                || self.active_banner.is_some() || self.banner_phase != 0);
         if should_show != self.is_visible {
             self.is_visible = should_show;
             self.dirty = true;
@@ -1099,6 +1127,7 @@ impl IslandWindow {
             || self.pager.is_active()
             || self.widget_anim.is_active()
             || self.cover_transition > 0.0
+            || self.banner_phase != 0
             || self.track_blur_pulse > 0.0
             || self.lyric_transitioning
             || self.lyric_countdown_visible()
@@ -1508,7 +1537,11 @@ impl IslandWindow {
         cfg: &AppConfig,
         media: &MediaSnapshot,
     ) -> IslandEvent {
-        if self.active_banner.take().is_some() {
+        if self.active_banner.is_some() || self.pending_banner.is_some() {
+            self.pending_banner=None;
+            self.banner_fade_from=self.banner_opacity;
+            self.banner_phase=1;
+            self.banner_phase_at=Instant::now();
             self.banner_expires_at = None;
             self.dirty = true;
             return IslandEvent::None;
@@ -1668,10 +1701,32 @@ impl IslandWindow {
         }
         if let Some(exp) = self.banner_expires_at {
             if Instant::now() >= exp {
-                self.active_banner = None;
+                self.pending_banner=None;
+                self.banner_fade_from=self.banner_opacity;
+                self.banner_phase=1;
+                self.banner_phase_at=Instant::now();
                 self.banner_expires_at = None;
                 self.dirty = true;
             }
+        }
+        if self.banner_phase != 0 {
+            let duration=if self.motion_enabled { 0.16 } else { 0.001 };
+            let u=(self.banner_phase_at.elapsed().as_secs_f32()/duration).clamp(0.0,1.0);
+            let eased=u*u*(3.0-2.0*u);
+            self.banner_opacity=if self.banner_phase==1 { self.banner_fade_from*(1.0-eased) } else { eased };
+            if u>=1.0 {
+                if self.banner_phase==1 {
+                    self.active_banner=self.pending_banner.take();
+                    self.banner_expires_at=self.active_banner.as_ref().map(|b| Instant::now()+Duration::from_millis(b.duration_ms()));
+                    if self.active_banner.is_none() && self.active_toast.is_none()
+                        && !cfg.auto_hide_action.allows_media_visibility(media.has_session,media.is_playing) {
+                        self.banner_phase=0;
+                        self.banner_opacity=1.0;
+                    } else { self.banner_phase=2; }
+                    self.banner_phase_at=Instant::now();
+                } else { self.banner_phase=0; self.banner_opacity=1.0; }
+            }
+            self.dirty=true;
         }
         self.apply_config_visibility(cfg, media);
         self.renderer.expire_blur_surface();
@@ -2143,6 +2198,7 @@ impl IslandWindow {
         self.dirty |= was_morph_active && !morph_active;
         let fast_animating = morph_active
             || self.cover_transition > 0.0
+            || self.banner_phase != 0
             || self.track_blur_pulse > 0.0
             || self.lyric_transitioning
             || self.lyric_countdown_visible()
@@ -2405,8 +2461,8 @@ impl IslandWindow {
             self.active_toast.as_ref(),
             self.active_banner.as_ref(),
             self.pager.slide_spring.value,
-            self.pager.opacity,
-            self.pager.blur_pulse,
+            self.pager.opacity * self.banner_opacity,
+            self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0-self.banner_opacity } else { 0.0 }),
             lyric_render,
             xiaoyu_frame.as_ref(),
             expanded_width,
