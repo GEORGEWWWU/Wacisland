@@ -67,9 +67,9 @@ impl WidgetKind {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Resource => "资源",
-            Self::Network => "网络",
-            Self::Weather => "天气",
+            Self::Resource => "资源监控",
+            Self::Network => "网络监控",
+            Self::Weather => "实时天气",
         }
     }
 }

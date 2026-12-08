@@ -38,6 +38,11 @@ pub enum IconKind {
     ChevronLeft,
     ChevronRight,
     Pointer,
+    Keyboard,
+    Volume,
+    VolumeMuted,
+    Usb,
+    NetworkOff,
 }
 
 /// GPU-native SVG icon cache backed by Direct2D 1.3 `ID2D1SvgDocument`.
@@ -215,17 +220,21 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
             c = color
         ),
         IconKind::Gauge => format!(
-            r#"<path d="M4.6 16.8A8.5 8.5 0 1 1 19.4 16.8" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><line x1="12" y1="13" x2="16.2" y2="8.8" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="13" r="1.7" fill="{c}"/>"#,
+            r#"<rect x="3" y="3" width="18" height="18" rx="4" fill="none" stroke="{c}" stroke-width="1.9"/><path d="M7 16v-4m5 4V7m5 9v-6" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/>"#,
             c = color
         ),
         IconKind::Network => format!(
-            r#"<path d="M5.2 10.6A9.8 9.8 0 0 1 18.8 10.6" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><path d="M8.1 13.7A5.6 5.6 0 0 1 15.9 13.7" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="17.2" r="1.45" fill="{c}"/>"#,
+            r#"<path d="M3 8a14 14 0 0 1 18 0M6 12a9 9 0 0 1 12 0M9 16a4.5 4.5 0 0 1 6 0" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="20" r="1" fill="{c}"/>"#,
             c = color
         ),
         IconKind::Weather => format!(
-            r#"<circle cx="9.2" cy="9.2" r="3.1" fill="none" stroke="{c}" stroke-width="1.8"/><line x1="9.2" y1="3.4" x2="9.2" y2="4.6" stroke="{c}" stroke-width="1.7" stroke-linecap="round"/><line x1="3.4" y1="9.2" x2="4.6" y2="9.2" stroke="{c}" stroke-width="1.7" stroke-linecap="round"/><line x1="5.1" y1="5.1" x2="6" y2="6" stroke="{c}" stroke-width="1.7" stroke-linecap="round"/><path d="M9.5 18.5H17.2A3.3 3.3 0 0 0 17.5 11.9A4.4 4.4 0 0 0 9.1 13.1A2.8 2.8 0 0 0 9.5 18.5Z" fill="none" stroke="{c}" stroke-width="1.8" stroke-linejoin="round"/>"#,
+            r#"<path d="M8 3v1M3 8h1M4.4 4.4l.8.8M12 4l-.7.8" fill="none" stroke="{c}" stroke-width="1.9" stroke-linecap="round"/><circle cx="8" cy="8" r="3" fill="none" stroke="{c}" stroke-width="1.9"/><path d="M7 20h10a4 4 0 0 0 .5-8 5.5 5.5 0 0 0-10-1A4.5 4.5 0 0 0 7 20Z" fill="none" stroke="{c}" stroke-width="1.9" stroke-linejoin="round"/>"#,
             c = color
         ),
+        IconKind::Keyboard => format!(r#"<g fill="none" stroke="{color}" stroke-width="1.9" stroke-linecap="round"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M7 15.5h10"/></g>"#),
+        IconKind::Volume | IconKind::VolumeMuted => format!(r#"<g fill="none" stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-5v16l-5-5H3Z"/>{}</g>"#, if icon == IconKind::VolumeMuted { r#"<path d="m16 9 5 6m0-6-5 6"/>"# } else { r#"<path d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>"# }),
+        IconKind::Usb => format!(r#"<g fill="none" stroke="{color}" stroke-width="1.9" stroke-linejoin="round"><path d="M8 9V3h8v6"/><rect x="6" y="9" width="12" height="12" rx="3"/><path d="M11 5v2m2-2v2"/></g>"#),
+        IconKind::NetworkOff => format!(r#"<g fill="none" stroke="{color}" stroke-width="1.9" stroke-linecap="round"><path d="m3 3 18 18M4 8a14 14 0 0 1 3-1.7m4-1a14 14 0 0 1 10 2.7M6 12a9 9 0 0 1 4-1.8m5.5.5 2.5 1.3M9 16a4.5 4.5 0 0 1 6 0"/><circle cx="12" cy="20" r=".6"/></g>"#),
         IconKind::ChevronLeft => format!(
             r#"<polyline points="14.5,6.5 9,12 14.5,17.5" fill="none" stroke="{c}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
             c = color

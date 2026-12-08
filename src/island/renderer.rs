@@ -30,6 +30,9 @@ use crate::gfx::{rgba, GpuContext};
 use crate::physics::{clamp01, lerp, smoothstep};
 use crate::smtc::MediaSnapshot;
 use crate::power::{PowerBanner, PowerBannerKind};
+use crate::system_events::{Banner, NoticeKind, SystemNotice};
+
+pub const IDLE_WIDGET_RIGHT_TRIM: f32 = 5.0;
 use crate::toast::ToastNotification;
 use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
 
@@ -1401,6 +1404,36 @@ impl IslandRenderer {
         }
     }
 
+    pub fn measure_system_notice_width(&self, gpu: &GpuContext, notice: &SystemNotice) -> f32 {
+        if notice.kind == NoticeKind::Volume { return 228.0; }
+        (Self::measure_text_width_with_format(gpu, &self.fmt_compact_lyric_leading, &notice.text) + 56.0).clamp(160.0, 440.0)
+    }
+
+    fn draw_system_notice_content(&mut self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, notice: &SystemNotice, pill: Rect) {
+        let dark = cfg.is_dark_effective();
+        let tone = if dark { 0.96 } else { 0.10 };
+        let cy = pill.y + pill.h * 0.5;
+        self.svg.draw(dc, notice.icon(), pill.x + 23.0, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
+        unsafe { self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96)); }
+        if notice.kind == NoticeKind::Volume {
+            let x = pill.x + 46.0;
+            let w = (pill.w - 62.0).max(0.0);
+            let rect = |width| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 3.0, right: x + width, bottom: cy + 3.0 }, radiusX: 3.0, radiusY: 3.0 };
+            unsafe {
+                self.solid_brush.SetColor(&rgba(tone, tone, tone, if dark { 0.20 } else { 0.14 }));
+                dc.FillRoundedRectangle(&rect(w), &self.solid_brush);
+                let amount = if notice.muted { 0.0 } else { f32::from(notice.percent) / 100.0 };
+                if amount > 0.0 {
+                    self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96));
+                    dc.FillRoundedRectangle(&rect((w * amount).max(2.0)), &self.solid_brush);
+                }
+            }
+        } else {
+            draw_text(dc, &notice.text, &self.fmt_compact_lyric_leading,
+                Rect { x: pill.x + 42.0, y: pill.y - 0.3, w: (pill.w - 56.0).max(0.0), h: pill.h }.d2d(), &self.solid_brush);
+        }
+    }
+
     fn draw_power_banner_content(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -2273,7 +2306,7 @@ impl IslandRenderer {
         pressed_target: HitTarget,
         seek_preview: Option<f32>,
         toast: Option<&ToastNotification>,
-        power_banner: Option<PowerBanner>,
+        power_banner: Option<&Banner>,
         page_slide_x: f32,
         page_opacity: f32,
         page_blur_pulse: f32,
@@ -2821,7 +2854,10 @@ impl IslandRenderer {
         // the blur effect, so it keeps the shared header and stable title measurement.
         let paint_content = |renderer: &mut Self| {
             if let Some(banner) = power_banner {
-                renderer.draw_power_banner_content(dc, cfg, banner, pill);
+                match banner {
+                    Banner::Power(power) => renderer.draw_power_banner_content(dc, cfg, *power, pill),
+                    Banner::System(notice) => renderer.draw_system_notice_content(dc, cfg, notice, pill),
+                }
                 return;
             }
             if let Some(notif) = toast {
@@ -2890,7 +2926,7 @@ impl IslandRenderer {
                     if compact_text_alpha > 0.01 {
                         let xy_pill = if widget_anim.ext_width > 0.1 {
                             Rect {
-                                w: (pill.w - widget_anim.ext_width).max(60.0),
+                                w: (pill.w - widget_anim.ext_width + IDLE_WIDGET_RIGHT_TRIM).max(60.0),
                                 ..pill
                             }
                         } else {
@@ -2915,7 +2951,7 @@ impl IslandRenderer {
                 if !side_mode && compact_alpha > 0.01 && cfg.idle_content == IdleContent::Time {
                     let clock_pill = if widget_anim.ext_width > 0.1 {
                         Rect {
-                            w: (pill.w - widget_anim.ext_width).max(60.0),
+                            w: (pill.w - widget_anim.ext_width + IDLE_WIDGET_RIGHT_TRIM).max(60.0),
                             ..pill
                         }
                     } else {

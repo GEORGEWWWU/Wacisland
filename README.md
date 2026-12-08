@@ -129,6 +129,28 @@
 
 在「媒体与待机 → 自动隐藏操作」中，可选择「切换至待机」（默认，无媒体时显示待机内容）、「暂停媒体后隐藏」（暂停、停止或无媒体时隐藏，播放后恢复），或「无媒体时隐藏」（暂停时保留媒体卡片）。旧版待机开关会自动迁移为对应选项。
 
+系统感知提示复用充电、电量提示的胶囊、材质与弹簧动画：切换输入法显示系统名称，音量变化显示扬声器与音量条，USB 存储卷插拔显示卷名和盘符，网络连接变化显示网络名称。启动只建立状态基线，不补报已有设备；拔出和断开时保留之前缓存的名称。连续调整音量更新同一提示，多卷设备和网络切换合并显示。手动隐藏与全屏隐藏仍优先。
+
+先手动启动新版 Wacisland，随后可在项目目录的 PowerShell 中运行以下命令。预览只发送测试提示，不会更改输入法、音量、磁盘或网络；也不会启动新的常驻实例。
+
+```powershell
+$app = '.\dist\Wacisland-Windows-amd64.exe'
+& $app --preview-system input '微信输入法'
+& $app --preview-system volume 65
+& $app --preview-system mute
+& $app --preview-system usb-in '我的U盘 (E:)'
+& $app --preview-system usb-out '我的U盘 (E:)'
+& $app --preview-system network-on '家庭 Wi-Fi'
+& $app --preview-system network-off '家庭 Wi-Fi'
+& $app --preview-power charging 82
+& $app --preview-power unplugged 68
+& $app --preview-power low 15
+# 每隔 4 秒依次预览以上所有提示
+.\scripts\Test-SystemNotices.ps1 -Kind all
+```
+
+监听使用 [Core Audio 音量回调](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nn-endpointvolume-iaudioendpointvolumecallback)、[NLM 网络事件](https://learn.microsoft.com/en-us/windows/win32/api/netlistmgr/nn-netlistmgr-inetworkevents)、Win32 卷设备广播及前台线程 TSF/键盘接口，无新增轮询线程。
+
 启动时默认自动检查更新。在「通用设置」中可以关闭自动检查或手动检查更新。「跳过」仅关闭本次提示，「忽略此版本」会跳过该版本的启动提示，手动检查仍可安装。下载使用 Windows 系统代理。下载期间可以取消，安装后应用会自动重启，启动验证失败时会尝试恢复旧版。便携配置沿用原目录中的 `wacisland.json`。
 
 ### 🎮 交互一览
