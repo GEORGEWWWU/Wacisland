@@ -302,6 +302,8 @@ pub struct AppConfig {
     pub lyric_transition_fallback: LyricTransition,
     // Functional widgets on the island (abstract, extensible, FIFO + manual ordering)
     pub widget_order: Vec<WidgetKind>,
+    /// Settings navigation order, including disabled widgets; independent of island layout.
+    pub sidebar_order: Vec<WidgetKind>,
     pub resource_widget_enabled: bool,
     pub resource_show_cpu: bool,
     pub resource_show_gpu: bool,
@@ -393,6 +395,7 @@ impl Default for AppConfig {
             lyric_transition: LyricTransition::SlideBlur,
             lyric_transition_fallback: LyricTransition::SlideBlur,
             widget_order: Vec::new(),
+            sidebar_order: WidgetKind::ALL.to_vec(),
             resource_widget_enabled: false,
             resource_show_cpu: true,
             resource_show_gpu: true,
@@ -597,6 +600,11 @@ impl AppConfig {
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
         self.sync_widget_order();
+        let mut order = Vec::with_capacity(WidgetKind::COUNT);
+        for kind in self.sidebar_order.iter().copied().chain(WidgetKind::ALL) {
+            if !order.contains(&kind) { order.push(kind); }
+        }
+        self.sidebar_order = order;
     }
 
     pub fn is_widget_enabled(&self, kind: WidgetKind) -> bool {
@@ -676,6 +684,21 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_order_persists_independently_of_enabled_widgets() {
+        let mut cfg: AppConfig = serde_json::from_str(r#"{"sidebar_order":["Weather","Weather"]}"#).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.sidebar_order, [WidgetKind::Weather, WidgetKind::Resource, WidgetKind::Network]);
+        cfg.set_widget_enabled(WidgetKind::Resource, true);
+        cfg.set_widget_enabled(WidgetKind::Resource, false);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let mut restored: AppConfig = serde_json::from_str(&json).unwrap();
+        restored.sanitize();
+        assert_eq!(restored.sidebar_order, cfg.sidebar_order);
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.sidebar_order, WidgetKind::ALL);
+    }
 
     #[test]
     fn auto_hide_action_migrates_legacy_switch_and_round_trips() {

@@ -63,7 +63,7 @@ use crate::power::{
     parse_preview_args, PowerBanner, PowerBannerKind, PowerMonitor, PBT_APMPOWERSTATUSCHANGE,
     WM_APP_POWER_PREVIEW, WM_POWERBROADCAST,
 };
-use crate::settings::{SettingsAction, SettingsWindow, SETTINGS_TELEMETRY_TIMER_ID};
+use crate::settings::{SettingsAction, SettingsWindow, SETTINGS_TELEMETRY_TIMER_ID, SETTINGS_SIDEBAR_TIMER_ID};
 use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
 use crate::tray::{
@@ -1249,14 +1249,27 @@ unsafe extern "system" fn settings_wndproc(
                 handled = true;
             }
             WM_LBUTTONUP => {
-                if sw.on_lbutton_up(&app.cfg) {
+                if sw.on_lbutton_up(&mut app.cfg) {
                     let snap = app.smtc.snapshot();
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                     app.schedule_memory_trim(4);
                 }
                 handled = true;
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED
+            | windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE => {
+                if sw.cancel_sidebar_drag(&app.cfg) {
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    handled = true;
+                }
+            }
             WM_TIMER => {
+                if wparam.0 == SETTINGS_SIDEBAR_TIMER_ID {
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    handled = true;
+                }
                 if wparam.0 == SETTINGS_TELEMETRY_TIMER_ID {
                     let (city_ui, city_cfg) = sw.poll_city_search(&mut app.cfg);
                     if city_cfg {

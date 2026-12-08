@@ -1,4 +1,5 @@
 pub mod components;
+mod sidebar;
 
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetSystemMetrics, GetWindowRect, IsIconic, KillTimer,
     LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
-    HCURSOR, IDC_ARROW, IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    HCURSOR, IDC_ARROW, IDC_HAND, IDC_SIZENS, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     WNDCLASSEXW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
     WS_VISIBLE,
 };
@@ -72,6 +73,7 @@ use crate::widgets::{
 pub const SETTINGS_W_DIP: f32 = 760.0;
 pub const SETTINGS_H_DIP: f32 = 564.0;
 pub const SETTINGS_TELEMETRY_TIMER_ID: usize = 10;
+pub const SETTINGS_SIDEBAR_TIMER_ID: usize = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -910,6 +912,7 @@ pub enum ControlId {
     BtnMinimize,
     BtnClose,
     Nav(SettingsTab),
+    SidebarGrip(WidgetKind),
     MaterialCard(GlassMaterial),
     ToggleStartAtSignIn,
     ToggleHideInFullscreen,
@@ -997,6 +1000,7 @@ pub struct SettingsWindow {
     dpi: f32,
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
+    cursor_drag: HCURSOR,
     swap_chain: IDXGISwapChain1,
     dc: ID2D1DeviceContext5,
     target_bitmap: Option<ID2D1Bitmap1>,
@@ -1020,6 +1024,8 @@ pub struct SettingsWindow {
     zones: Vec<HitZone>,
     hovered: Option<ControlId>,
     dragging_slider: Option<ControlId>,
+    sidebar: sidebar::Sidebar,
+    sidebar_tick: Instant,
     open_dropdown: Option<(DropdownKind, Rect)>,
     smtc_session_choices: Vec<(String, String)>,
     monitor_choices: Vec<(String, String)>,
@@ -1052,6 +1058,7 @@ impl SettingsWindow {
             let hicon = LoadIconW(hinst, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
             let cursor_arrow = LoadCursorW(None, IDC_ARROW)?;
             let cursor_hand = LoadCursorW(None, IDC_HAND)?;
+            let cursor_drag = LoadCursorW(None, IDC_SIZENS)?;
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(wndproc),
@@ -1197,6 +1204,7 @@ impl SettingsWindow {
                 dpi,
                 cursor_arrow,
                 cursor_hand,
+                cursor_drag,
                 swap_chain,
                 dc,
                 target_bitmap: Some(target_bitmap),
@@ -1218,6 +1226,8 @@ impl SettingsWindow {
                 zones: Vec::with_capacity(64),
                 hovered: None,
                 dragging_slider: None,
+                sidebar: sidebar::Sidebar::new(&cfg.sidebar_order),
+                sidebar_tick: Instant::now(),
                 open_dropdown: None,
                 smtc_session_choices: Vec::new(),
                 monitor_choices: crate::display::monitor_dropdown_choices(),
@@ -1295,7 +1305,8 @@ impl SettingsWindow {
         if unsafe { IsIconic(self.hwnd).as_bool() } {
             return true;
         }
-        self.dragging_slider.is_none()
+        !self.sidebar.dragging && self.sidebar.floating.is_none()
+            && self.dragging_slider.is_none()
             && self.open_dropdown.is_none()
             && self.last_activity_at.elapsed() >= Duration::from_secs(3)
     }
@@ -1348,10 +1359,15 @@ impl SettingsWindow {
     }
 
     pub fn apply_cursor(&self) {
+        if self.sidebar.dragging || matches!(self.hovered, Some(ControlId::SidebarGrip(_))) {
+            unsafe { SetCursor(self.cursor_drag); }
+            return;
+        }
         let pointer = matches!(
             self.hovered,
             Some(
                 ControlId::Nav(_)
+                    | ControlId::SidebarGrip(_)
                     | ControlId::MaterialCard(_)
                     | ControlId::ToggleToastEnabled
                     | ControlId::TogglePerformanceMode
@@ -1449,6 +1465,12 @@ impl SettingsWindow {
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
+
+        if self.sidebar.dragging {
+            self.last_activity_at = Instant::now();
+            self.sidebar.move_to(ly);
+            return (SettingsAction::None, true);
+        }
 
         if let Some(sid) = self.dragging_slider {
             self.last_activity_at = Instant::now();
@@ -1619,6 +1641,12 @@ impl SettingsWindow {
         }
 
         match hit {
+            ControlId::SidebarGrip(kind) => {
+                self.sidebar.begin(kind, ly);
+                self.sidebar_tick = Instant::now();
+                unsafe { SetCapture(self.hwnd); }
+                SettingsAction::None
+            }
             ControlId::TitleBar => SettingsAction::StartDragTitleBar,
             ControlId::BtnMinimize => {
                 unsafe {
@@ -2033,7 +2061,16 @@ impl SettingsWindow {
         }
     }
 
-    pub fn on_lbutton_up(&mut self, cfg: &AppConfig) -> bool {
+    pub fn on_lbutton_up(&mut self, cfg: &mut AppConfig) -> bool {
+        if self.sidebar.dragging {
+            self.sidebar.finish();
+            if cfg.sidebar_order != self.sidebar.order {
+                cfg.sidebar_order.clone_from(&self.sidebar.order);
+                cfg.save();
+            }
+            unsafe { let _ = ReleaseCapture(); }
+            return true;
+        }
         if self.dragging_slider.take().is_some() {
             self.last_activity_at = Instant::now();
             unsafe {
@@ -2045,6 +2082,71 @@ impl SettingsWindow {
         false
     }
 
+    pub fn cancel_sidebar_drag(&mut self, cfg: &AppConfig) -> bool {
+        if !self.sidebar.dragging { return false; }
+        self.sidebar.cancel(&cfg.sidebar_order);
+        unsafe { let _ = ReleaseCapture(); }
+        true
+    }
+
+    fn render_sidebar_features(&mut self, theme: Theme) {
+        // Draw the lifted row last, above siblings and their hit zones.
+        let mut order = [WidgetKind::Resource; WidgetKind::COUNT];
+        let mut n = 0;
+        for &kind in &self.sidebar.order {
+            if self.sidebar.floating != Some(kind) { order[n] = kind; n += 1; }
+        }
+        if let Some(kind) = self.sidebar.floating { order[n] = kind; }
+        for kind in order {
+            let (tab, icon) = match kind {
+                WidgetKind::Resource => (SettingsTab::WidgetResource, IconKind::Cpu),
+                WidgetKind::Network => (SettingsTab::WidgetNetwork, IconKind::Network),
+                WidgetKind::Weather => (SettingsTab::WidgetWeather, IconKind::Weather),
+            };
+            let lift = if self.sidebar.floating == Some(kind) { self.sidebar.lift } else { 0.0 };
+            let nr = Rect { x: 8.0, y: self.sidebar.y[kind.index()], w: 156.0, h: 30.0 };
+            let active = self.active_tab == tab;
+            let hovered = self.hovered == Some(ControlId::Nav(tab))
+                || self.hovered == Some(ControlId::SidebarGrip(kind));
+            if lift > 0.0 {
+                // Small layered falloff avoids a blur bitmap/effect allocation.
+                for pad in (1..=5).rev() {
+                    let p = pad as f32;
+                    fill_rr(&self.dc, Rect { x: nr.x - p, y: nr.y - p + 2.0,
+                        w: nr.w + 2.0*p, h: nr.h + 2.0*p }, 6.0 + p,
+                        windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                            a: 0.008 * lift, ..theme.accent });
+                }
+                fill_rr(&self.dc, nr, 6.0, if theme.dark { rgba(0.12,0.12,0.135,1.0) }
+                    else { rgba(0.99,0.99,0.995,1.0) });
+            }
+            if active { fill_rr(&self.dc, nr, 5.0, theme.active_bg); }
+            else if hovered { fill_rr(&self.dc, nr, 5.0, theme.hover_bg); }
+            if active {
+                fill_rr(&self.dc, Rect { x: nr.x + 1.5, y: nr.y + 7.5, w: 2.5, h: 15.0 },
+                    1.25, theme.accent);
+            }
+            if lift > 0.0 {
+                stroke_rr(&self.dc, nr, 6.0, 2.5,
+                    windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                        a: lift, ..theme.text_primary });
+            }
+            self.svg.draw(&self.dc, icon, nr.x + 18.0, nr.y + 15.0, 14.0,
+                if active { theme.icon_primary } else { theme.icon_muted }, 1.0);
+            draw_text_s(&self.dc, kind.label_zh(), &self.fmt_nav,
+                Rect { x: nr.x + 34.0, y: nr.y, w: nr.w - 62.0, h: nr.h },
+                if active { theme.text_primary } else { theme.text_secondary });
+            // Two rounded bars with a generous 26 DIP grab target.
+            for offset in [-2.0, 2.0] {
+                fill_rr(&self.dc, Rect { x: nr.x + nr.w - 19.0,
+                    y: nr.y + 14.3 + offset, w: 10.0, h: 1.4 }, 0.7, theme.text_muted);
+            }
+            self.zones.push(HitZone { id: ControlId::Nav(tab), rect: nr });
+            self.zones.push(HitZone { id: ControlId::SidebarGrip(kind),
+                rect: Rect { x: nr.x + nr.w - 26.0, y: nr.y, w: 26.0, h: nr.h } });
+        }
+    }
+
     pub fn render(
         &mut self,
         gpu: &GpuContext,
@@ -2053,7 +2155,18 @@ impl SettingsWindow {
         current_fps: f32,
     ) {
         if unsafe { IsIconic(self.hwnd).as_bool() } {
+            unsafe { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
             return;
+        }
+        if self.sidebar.floating.is_none() && self.sidebar.order != cfg.sidebar_order {
+            self.sidebar = sidebar::Sidebar::new(&cfg.sidebar_order);
+        }
+        let now = Instant::now();
+        let moving = self.sidebar.advance(now.duration_since(self.sidebar_tick).as_secs_f32());
+        self.sidebar_tick = now;
+        unsafe {
+            if moving { SetTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID, 16, None); }
+            else { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
         }
         self.resize_for_dpi(gpu, unsafe { GetDpiForWindow(self.hwnd) }, None);
         let Some(target_bitmap) = &self.target_bitmap else { return };
@@ -2281,72 +2394,7 @@ impl SettingsWindow {
                 theme.text_muted,
             );
 
-            // Feature navigation shares the same list geometry and styling as the core pages.
-            let feat_items = [
-                (SettingsTab::WidgetResource, IconKind::Cpu, WidgetKind::Resource.label_zh()),
-                (SettingsTab::WidgetNetwork, IconKind::Network, WidgetKind::Network.label_zh()),
-                (SettingsTab::WidgetWeather, IconKind::Weather, WidgetKind::Weather.label_zh()),
-            ];
-            let feat_top = feat_header_y + 20.0;
-            for (i, (tab, icon, label)) in feat_items.iter().enumerate() {
-                let nr = Rect {
-                    x: 8.0,
-                    y: feat_top + (i as f32) * nav_step,
-                    w: rail_w - 16.0,
-                    h: 30.0,
-                };
-                self.zones.push(HitZone {
-                    id: ControlId::Nav(*tab),
-                    rect: nr,
-                });
-                let active = self.active_tab == *tab;
-                let hovered = self.hovered == Some(ControlId::Nav(*tab));
-                if active {
-                    fill_rr(&self.dc, nr, 5.0, theme.active_bg);
-                    fill_rr(
-                        &self.dc,
-                        Rect {
-                            x: nr.x + 1.5,
-                            y: nr.y + 7.5,
-                            w: 2.5,
-                            h: 15.0,
-                        },
-                        1.25,
-                        theme.accent,
-                    );
-                } else if hovered {
-                    fill_rr(&self.dc, nr, 5.0, theme.hover_bg);
-                }
-                self.svg.draw(
-                    &self.dc,
-                    *icon,
-                    nr.x + 18.0,
-                    nr.y + nr.h * 0.5,
-                    14.0,
-                    if active {
-                        theme.icon_primary
-                    } else {
-                        theme.icon_muted
-                    },
-                    if active { 1.0 } else { 0.85 },
-                );
-                draw_text_s(
-                    &self.dc,
-                    label,
-                    &self.fmt_nav,
-                    Rect {
-                        x: nr.x + 34.0,
-                        y: nr.y,
-                        w: nr.w - 40.0,
-                        h: nr.h,
-                    },
-                    if active {
-                        theme.text_primary
-                    } else {
-                        theme.text_secondary
-                    },
-                );
-            }
+            self.render_sidebar_features(theme);
 
             // --- Window Caption Buttons (Top-Right, crisp 5dp) ---
             let min_r = Rect {
@@ -5128,6 +5176,7 @@ impl SettingsWindow {
     }
 
     pub fn on_keydown(&mut self, vk: u32, ctrl: bool, cfg: &mut AppConfig) -> (bool, bool) {
+        if vk == 0x1B && self.cancel_sidebar_drag(cfg) { return (true, false); }
         let Some(field) = self.focused_input else {
             return (false, false);
         };
@@ -5993,6 +6042,7 @@ impl Drop for SettingsWindow {
     fn drop(&mut self) {
         self.svg.clear();
         unsafe {
+            let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID);
             self.dc.SetTarget(None);
             let _ = self.dc.Flush(None, None);
             let _ = DestroyWindow(self.hwnd);
