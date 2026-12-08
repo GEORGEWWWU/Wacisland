@@ -280,6 +280,7 @@ pub struct WidgetMonitor {
     prev_cores_len: usize,
     dxgi_factory: IDXGIFactory2,
     active_gpu_id: String,
+    gpu_probed: bool,
     gpu_luid: Option<(LUID, u32)>,
     gpu_adapter3: Option<IDXGIAdapter3>,
     prev_gpu_nodes: [i64; 64],
@@ -292,23 +293,17 @@ pub struct WidgetMonitor {
 
 impl WidgetMonitor {
     pub fn new(dxgi_factory: &IDXGIFactory2) -> Self {
-        let mut snapshot = WidgetSnapshot::default();
-        let (gpu_luid, gpu_adapter3) = if let Some(resolved) = probe_gpu_target(dxgi_factory, "") {
-            snapshot.gpu_short_name = resolved.short_name;
-            (Some((resolved.luid, resolved.node_count)), resolved.adapter3)
-        } else {
-            (None, None)
-        };
         Self {
-            snapshot,
+            snapshot: WidgetSnapshot::default(),
             last_sample_at: None,
             prev_cpu: None,
             prev_cores: [(0, 0, 0); 64],
             prev_cores_len: 0,
             dxgi_factory: dxgi_factory.clone(),
             active_gpu_id: String::new(),
-            gpu_luid,
-            gpu_adapter3,
+            gpu_probed: false,
+            gpu_luid: None,
+            gpu_adapter3: None,
             prev_gpu_nodes: [0; 64],
             prev_gpu_nodes_len: 0,
             prev_gpu_at: None,
@@ -360,8 +355,8 @@ impl WidgetMonitor {
             return weather_changed;
         }
 
-        // 當使用者於設定頁切換監控顯卡時，立即同步更新 WDDM LUID、IDXGIAdapter3 與展開態顯卡簡稱。
-        if want_gpu && !self.active_gpu_id.eq_ignore_ascii_case(&cfg.resource_gpu_id) {
+        // 首次需要 GPU 或使用者於設定頁切換監控顯卡時，即時同步更新 WDDM LUID、IDXGIAdapter3 與展開態顯卡簡稱。
+        if want_gpu && (!self.gpu_probed || !self.active_gpu_id.eq_ignore_ascii_case(&cfg.resource_gpu_id)) {
             if let Some(resolved) = probe_gpu_target(&self.dxgi_factory, &cfg.resource_gpu_id) {
                 self.gpu_luid = Some((resolved.luid, resolved.node_count));
                 self.gpu_adapter3 = resolved.adapter3;
@@ -371,11 +366,13 @@ impl WidgetMonitor {
                 self.gpu_adapter3 = None;
                 self.snapshot.gpu_short_name.clear();
             }
+            self.gpu_probed = true;
             self.active_gpu_id = cfg.resource_gpu_id.clone();
             self.prev_gpu_nodes_len = 0;
             self.prev_gpu_at = None;
             self.snapshot.gpu_percent = 0.0;
             self.snapshot.gpu_peak_percent = 0.0;
+            self.snapshot.gpu_history = [0.0; CPU_PULSE_POINTS];
             self.snapshot.vram_used_gb = 0.0;
             self.snapshot.vram_total_gb = 0.0;
             self.last_sample_at = None;
@@ -761,11 +758,11 @@ impl WddmAdapterType {
         }
     }
 
-    /// 排除軟體卡、Indirect Display 虛擬螢幕分身（如串流／虛擬顯示驅動）、半虛擬化與非渲染介面。
+    /// 排除軟體卡、Indirect Display 虛擬螢幕分身（如串流／虛擬顯示驅動）與非渲染介面。
+    /// 半虛擬化卡（`paravirtualized`）在實體機存在物理卡時剔除，在 GPU-PV / 雲桌面等純虛擬化環境保留兜底。
     fn is_excluded_virtual_or_non_render(self) -> bool {
         self.software_device
             || self.indirect_display
-            || self.paravirtualized
             || (!self.render_supported && !self.compute_only)
     }
 }
@@ -906,6 +903,8 @@ fn build_sorted_gpu_adapters(raw: Vec<RawGpuAdapter>) -> Vec<GpuAdapterInfo> {
         });
     }
 
+    out.sort_by_key(gpu_perf_sort_key);
+
     let mut name_seen: Vec<(String, usize)> = Vec::new();
     for gpu in &mut out {
         let total = name_totals
@@ -924,7 +923,6 @@ fn build_sorted_gpu_adapters(raw: Vec<RawGpuAdapter>) -> Vec<GpuAdapterInfo> {
         }
     }
 
-    out.sort_by_key(gpu_perf_sort_key);
     out
 }
 
@@ -1030,7 +1028,7 @@ fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec
     }
 
     let mut seen_luids: Vec<(i32, u32)> = Vec::new();
-    let mut raw: Vec<RawGpuAdapter> = Vec::new();
+    let mut raw: Vec<(RawGpuAdapter, bool)> = Vec::new();
     let mut adapter3_map: Vec<((i32, u32), IDXGIAdapter3)> = Vec::new();
     unsafe {
         let mut idx = 0u32;
@@ -1061,23 +1059,33 @@ fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec
                 .iter()
                 .find(|(k, _)| *k == key)
                 .map(|(_, r)| *r);
-            raw.push(RawGpuAdapter {
-                vendor_id: desc.VendorId,
-                device_id: desc.DeviceId,
-                subsys_id: desc.SubSysId,
-                revision: desc.Revision,
-                description: utf16_null_terminated_to_string(&desc.Description),
-                luid: desc.AdapterLuid,
-                dedicated_video_memory: desc.DedicatedVideoMemory,
-                node_count,
-                high_perf_rank,
-                hybrid_discrete: adapter_type.is_some_and(|t| t.hybrid_discrete),
-                hybrid_integrated: adapter_type.is_some_and(|t| t.hybrid_integrated),
-            });
+            let is_paravirt = adapter_type.is_some_and(|t| t.paravirtualized);
+            raw.push((
+                RawGpuAdapter {
+                    vendor_id: desc.VendorId,
+                    device_id: desc.DeviceId,
+                    subsys_id: desc.SubSysId,
+                    revision: desc.Revision,
+                    description: utf16_null_terminated_to_string(&desc.Description),
+                    luid: desc.AdapterLuid,
+                    dedicated_video_memory: desc.DedicatedVideoMemory,
+                    node_count,
+                    high_perf_rank,
+                    hybrid_discrete: adapter_type.is_some_and(|t| t.hybrid_discrete),
+                    hybrid_integrated: adapter_type.is_some_and(|t| t.hybrid_integrated),
+                },
+                is_paravirt,
+            ));
         }
     }
 
-    (build_sorted_gpu_adapters(raw), adapter3_map)
+    let has_physical = raw.iter().any(|(_, pv)| !*pv);
+    let filtered: Vec<RawGpuAdapter> = raw
+        .into_iter()
+        .filter(|(_, pv)| !has_physical || !*pv)
+        .map(|(item, _)| item)
+        .collect();
+    (build_sorted_gpu_adapters(filtered), adapter3_map)
 }
 
 /// 依使用者指定 `selected_id` 一次解析目標顯卡的 WDDM LUID、`IDXGIAdapter3` 與展開態顯卡簡稱。

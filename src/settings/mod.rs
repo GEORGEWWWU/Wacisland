@@ -1158,7 +1158,7 @@ impl SettingsWindow {
                 smtc_session_choices: Vec::new(),
                 monitor_choices: crate::display::monitor_dropdown_choices(),
                 dxgi_factory: gpu.dxgi_factory.clone(),
-                gpu_choices: crate::widgets::gpu_dropdown_choices(&gpu.dxgi_factory),
+                gpu_choices: Vec::new(),
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
                 last_activity_at: Instant::now(),
@@ -2436,6 +2436,9 @@ impl SettingsWindow {
                     );
                 }
                 SettingsTab::WidgetResource => {
+                    if self.gpu_choices.is_empty() {
+                        self.refresh_gpus();
+                    }
                     self.render_resource_widget_tab(content_x, content_w, cfg, &theme);
                 }
                 SettingsTab::WidgetNetwork => {
@@ -4725,6 +4728,26 @@ impl SettingsWindow {
         unsafe {
             self.dc.PopAxisAlignedClip();
         }
+
+        if self.max_scroll_y > 0.5 {
+            let view_h = clip_bottom - clip_top;
+            let content_h = (total_bottom - clip_top).max(view_h);
+            let track_h = view_h - 8.0;
+            let thumb_h = (track_h * (view_h / content_h)).clamp(28.0, track_h);
+            let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
+            let thumb_y = clip_top + 4.0 + (track_h - thumb_h) * frac;
+            fill_rr(
+                &self.dc,
+                Rect {
+                    x: SETTINGS_W_DIP - 7.0,
+                    y: thumb_y,
+                    w: 3.5,
+                    h: thumb_h,
+                },
+                1.75,
+                theme.card_border,
+            );
+        }
     }
 
     fn render_network_widget_tab(
@@ -5844,7 +5867,7 @@ impl SettingsWindow {
                 can_next,
             ),
         ] {
-            if enabled {
+            if enabled && rect.y + rect.h > 48.0 && rect.y < SETTINGS_H_DIP - 10.0 {
                 self.zones.push(HitZone { id, rect });
             }
             let hovered = enabled && self.hovered == Some(id);
