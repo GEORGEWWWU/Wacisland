@@ -11,6 +11,8 @@ pub struct LyricWord {
 pub struct LyricLine {
     pub time_secs: f64,
     pub text: String,
+    /// Optional translated lyric text aligned to this line's timestamp (from QQ/NetEase `trans`/`tlyric`).
+    pub translation: Option<String>,
     /// True when the LRC explicitly marked an empty instrumental gap (>=4.5s) before the next line.
     pub explicit_interlude_after: bool,
     /// Optional word-by-word Karaoke timestamps (empty for standard line-by-line LRC).
@@ -146,6 +148,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         lines.push(LyricLine {
             time_secs: ts,
             text: body,
+            translation: None,
             explicit_interlude_after: false,
             words: Vec::new(),
         });
@@ -337,6 +340,7 @@ pub fn parse_qq_yrc(raw: &str) -> Vec<LyricLine> {
         lines.push(LyricLine {
             time_secs,
             text: clean_text,
+            translation: None,
             explicit_interlude_after: false,
             words,
         });
@@ -419,6 +423,7 @@ pub fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
         lines.push(LyricLine {
             time_secs,
             text: clean_text,
+            translation: None,
             explicit_interlude_after: false,
             words,
         });
@@ -426,6 +431,44 @@ pub fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
     lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
     lines.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 0.005 && a.text == b.text);
     lines
+}
+
+/// Aligns a translated LRC payload onto existing parsed lyric lines by timestamp proximity (`<= 0.35s`).
+pub fn attach_translations(lines: &mut [LyricLine], raw_trans_lrc: &str) {
+    if lines.is_empty() || raw_trans_lrc.trim().is_empty() {
+        return;
+    }
+    let trans_lines = parse_lrc(raw_trans_lrc);
+    if trans_lines.is_empty() {
+        return;
+    }
+    for tl in &trans_lines {
+        let trimmed = tl.text.trim();
+        if trimmed.is_empty() || trimmed == "//" || is_credit_line(trimmed) {
+            continue;
+        }
+        let pos = lines.partition_point(|l| l.time_secs < tl.time_secs);
+        let mut best_idx: Option<usize> = None;
+        let mut best_diff = 0.35_f64;
+        for cand in [pos.checked_sub(1), Some(pos)] {
+            if let Some(idx) = cand {
+                if let Some(line) = lines.get(idx) {
+                    let diff = (line.time_secs - tl.time_secs).abs();
+                    if diff <= best_diff {
+                        best_diff = diff;
+                        best_idx = Some(idx);
+                    }
+                }
+            }
+        }
+        if let Some(idx) = best_idx {
+            if lines[idx].translation.is_none()
+                && !lines[idx].text.eq_ignore_ascii_case(trimmed)
+            {
+                lines[idx].translation = Some(trimmed.to_string());
+            }
+        }
+    }
 }
 
 /// Returns true if the parsed lyric lines contain genuine word-by-word timestamps.

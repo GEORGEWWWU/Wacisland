@@ -166,6 +166,7 @@ pub enum LyricTransition {
     Blur,
     SlideWave,
     SlideWaveBlur,
+    LineCarousel,
 }
 
 /// Accepts both the new list form and the legacy single-string form of manual SMTC sessions.
@@ -252,10 +253,13 @@ pub struct AppConfig {
     pub toast_volume_percent: u32,
     pub lyrics_enabled: bool,
     pub word_by_word_lyrics: bool,
+    pub dual_line_lyrics: bool,
     pub lyrics_offset_secs: f32,
     pub lyrics_source_mode: LyricSourceMode,
     pub lyrics_manual_source: LyricSource,
     pub lyric_transition: LyricTransition,
+    /// Remembered non-carousel transition restored automatically when dual-line lyrics is turned off.
+    pub lyric_transition_fallback: LyricTransition,
     // Functional widgets on the island (abstract, extensible, FIFO + manual ordering)
     pub widget_order: Vec<WidgetKind>,
     pub resource_widget_enabled: bool,
@@ -342,10 +346,12 @@ impl Default for AppConfig {
             toast_volume_percent: 50,
             lyrics_enabled: true,
             word_by_word_lyrics: true,
+            dual_line_lyrics: true,
             lyrics_offset_secs: 0.0,
             lyrics_source_mode: LyricSourceMode::Auto,
             lyrics_manual_source: LyricSource::QqMusic,
             lyric_transition: LyricTransition::SlideBlur,
+            lyric_transition_fallback: LyricTransition::SlideBlur,
             widget_order: Vec::new(),
             resource_widget_enabled: false,
             resource_show_cpu: true,
@@ -386,10 +392,17 @@ impl AppConfig {
         }
     }
 
-    /// Effective lyric transition mode: Performance Mode forces Slide-only (no blur).
+    /// Effective lyric transition mode: Performance Mode forces Slide-only (no blur), and
+    /// disabling dual-line lyrics automatically restores the previous non-carousel transition.
     pub fn effective_lyric_transition(&self) -> LyricTransition {
         if self.performance_mode {
             LyricTransition::Slide
+        } else if !self.dual_line_lyrics && self.lyric_transition == LyricTransition::LineCarousel {
+            if self.lyric_transition_fallback == LyricTransition::LineCarousel {
+                LyricTransition::SlideBlur
+            } else {
+                self.lyric_transition_fallback
+            }
         } else {
             self.lyric_transition
         }
