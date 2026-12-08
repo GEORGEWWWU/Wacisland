@@ -669,6 +669,7 @@ impl SideMediaHeader {
 
 struct MediaHeader {
     art: Rect,
+    art_radius: f32,
     title: Rect,
     title_scale: f32,
     /// Constant final DirectWrite width for expanded title & artist (immune to spring overshoot!).
@@ -697,10 +698,16 @@ impl MediaHeader {
         };
         let compact_h_clamped = pill.h.clamp(28.0, DUAL_LYRIC_COMPACT_H);
         let compact_cy = compact_h_clamped * 0.5;
-        let art_size = lerp(COMPACT_ART_SIZE, 50.0, t);
+        // Scale compact album cover smoothly from 18dp (single-line 28dp pill) to 26dp (dual-line 36dp pill)
+        // for optical balance with stacked dual-line lyrics while keeping identical 5dp top/bottom margins.
+        let dual_t = clamp01((compact_h_clamped - 28.0) / (DUAL_LYRIC_COMPACT_H - 28.0));
+        let compact_art_size = lerp(COMPACT_ART_SIZE, 26.0, dual_t);
+        let compact_art_radius = lerp(COMPACT_ART_RADIUS, 9.0, dual_t);
+        let art_size = lerp(compact_art_size, 50.0, t);
+        let art_radius = lerp(compact_art_radius, 16.0, t);
         let art = Rect {
             x: pill.x + lerp(6.0, 16.0, t) - inset,
-            y: pill.y + lerp(compact_cy - COMPACT_ART_SIZE * 0.5, 15.0, t),
+            y: pill.y + lerp(compact_cy - compact_art_size * 0.5, 15.0, t),
             w: art_size,
             h: art_size,
         };
@@ -729,6 +736,7 @@ impl MediaHeader {
         };
         Self {
             art,
+            art_radius,
             title,
             title_scale,
             expanded_title_lane,
@@ -1114,7 +1122,7 @@ impl IslandRenderer {
         )?;
         let fmt_dual_lyric_primary = gpu.create_text_format(
             font,
-            10.5,
+            11.2,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1122,7 +1130,7 @@ impl IslandRenderer {
         )?;
         let fmt_dual_lyric_secondary = gpu.create_text_format(
             font,
-            7.8,
+            8.6,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -3986,7 +3994,7 @@ impl IslandRenderer {
         self.draw_album_art(
             dc,
             header.art,
-            lerp(COMPACT_ART_RADIUS, 16.0, t),
+            header.art_radius,
             header.cover_opacity(media.is_playing, cover_transition),
             is_dark,
         );
@@ -4289,10 +4297,10 @@ impl IslandRenderer {
             dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
-        // Dual-line lyrics mode (36dp pill: 10.5pt Line 1 + 7.8pt Line 2)
+        // Dual-line lyrics mode (36dp pill: 11.2pt Line 1 + 8.6pt Line 2, tight 11.8dp center-to-center spacing)
         if lyrics.dual_active {
-            let y_line1 = lane.y + 12.0;
-            let y_line2 = lane.y + 25.5;
+            let y_line1 = lane.y + 12.4;
+            let y_line2 = lane.y + 24.2;
             if lyrics.transition_mode == LyricTransition::LineCarousel && lyrics.transitioning {
                 let s = clamp01(lyrics.spring_value);
                 let is_promote = lyrics.outgoing_secondary.is_some()
@@ -4307,7 +4315,7 @@ impl IslandRenderer {
                         );
                     }
                     if let LyricContent::Text(cur_txt) = lyrics.current {
-                        let scale = lerp(7.8 / 10.5, 1.0, s);
+                        let scale = lerp(8.6 / 11.2, 1.0, s);
                         let cur_a = lerp(0.66, 0.97, s) * alpha;
                         self.draw_dual_text_scaled(
                             dc, cur_txt, &self.fmt_dual_lyric_primary, tone, cur_a,
@@ -4318,7 +4326,7 @@ impl IslandRenderer {
                         let sec_a = 0.66 * alpha * smoothstep(0.15, 0.85, s);
                         self.draw_dual_text_scaled(
                             dc, sec_txt, &self.fmt_dual_lyric_secondary, tone, sec_a,
-                            incoming_x, lerp(lane.y + 37.5, y_line2, s), 1.0, None,
+                            incoming_x, lerp(lane.y + 36.5, y_line2, s), 1.0, None,
                         );
                     }
                 } else {
@@ -4558,9 +4566,9 @@ impl IslandRenderer {
         let text_cy = center_y + LYRIC_TEXT_OPTICAL_Y_OFFSET;
         let rect = D2D_RECT_F {
             left: center_x - 3000.0,
-            top: text_cy - 8.0,
+            top: text_cy - 9.0,
             right: center_x + 3000.0,
-            bottom: text_cy + 8.0,
+            bottom: text_cy + 9.0,
         };
         let use_scale = (scale - 1.0).abs() > 0.002;
         if use_scale {
@@ -4578,8 +4586,8 @@ impl IslandRenderer {
         }
         if let Some((u16_s, u16_e, frac)) = karaoke_scan {
             if self.wave_in_cache.text == text && self.wave_in_cache.total_width > 0.5 {
-                // Scale cluster width from 11.5pt to 10.5pt dual-line primary font ratio
-                let font_ratio = 10.5 / 11.5;
+                // Scale cluster width from 11.5pt to 11.2pt dual-line primary font ratio
+                let font_ratio = 11.2 / 11.5;
                 let total_w = self.wave_in_cache.total_width * font_ratio;
                 let scan_dx = self.wave_in_cache.x_for_utf16_scan(u16_s, u16_e, frac) * font_ratio;
                 let line_left = center_x - total_w * 0.5;
@@ -4591,9 +4599,9 @@ impl IslandRenderer {
                 if scan_dx > 0.25 {
                     let sung_clip = D2D_RECT_F {
                         left: line_left - 2.0,
-                        top: text_cy - 9.0,
+                        top: text_cy - 10.0,
                         right: line_left + scan_dx,
-                        bottom: text_cy + 9.0,
+                        bottom: text_cy + 10.0,
                     };
                     unsafe {
                         dc.PushAxisAlignedClip(&sung_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);

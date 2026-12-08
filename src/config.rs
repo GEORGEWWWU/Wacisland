@@ -392,12 +392,15 @@ impl AppConfig {
         }
     }
 
-    /// Effective lyric transition mode: Performance Mode forces Slide-only (no blur), and
-    /// disabling dual-line lyrics automatically restores the previous non-carousel transition.
+    /// Effective lyric transition mode: Performance Mode forces Slide-only (no blur);
+    /// Dual-line mode locks to LineCarousel; disabling dual-line lyrics automatically restores
+    /// the previous non-carousel transition.
     pub fn effective_lyric_transition(&self) -> LyricTransition {
         if self.performance_mode {
             LyricTransition::Slide
-        } else if !self.dual_line_lyrics && self.lyric_transition == LyricTransition::LineCarousel {
+        } else if self.dual_line_lyrics {
+            LyricTransition::LineCarousel
+        } else if self.lyric_transition == LyricTransition::LineCarousel {
             if self.lyric_transition_fallback == LyricTransition::LineCarousel {
                 LyricTransition::SlideBlur
             } else {
@@ -660,10 +663,16 @@ mod tests {
     fn lyrics_defaults_and_performance_mode_override() {
         let mut cfg = AppConfig::default();
         assert!(cfg.lyrics_enabled);
+        assert!(cfg.dual_line_lyrics);
         assert_eq!(cfg.lyrics_offset_secs, 0.0);
         assert_eq!(cfg.lyrics_source_mode, LyricSourceMode::Auto);
         assert_eq!(cfg.lyrics_manual_source, LyricSource::QqMusic);
         assert_eq!(cfg.lyric_transition, LyricTransition::SlideBlur);
+        // Dual-line lyrics mode locks effective transition to LineCarousel
+        assert_eq!(cfg.effective_lyric_transition(), LyricTransition::LineCarousel);
+
+        // Disabling dual-line lyrics restores single-line transition selection
+        cfg.dual_line_lyrics = false;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::SlideBlur);
 
         cfg.lyric_transition = LyricTransition::SlideWave;

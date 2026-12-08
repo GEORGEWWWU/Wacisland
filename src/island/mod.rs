@@ -1885,23 +1885,34 @@ impl IslandWindow {
                 && cfg.dual_line_lyrics
                 && matches!(self.lyric_current, LyricSlotOwned::Text(_))
                 && self.lyric_secondary.is_some();
+            // Keep 36dp dual-line height during KTV 3-dot countdown so the pill never bounces vertically
+            let track_supports_dual = matched_lyric_track.is_some_and(|t| {
+                t.lines.len() >= 2 || t.lines.iter().any(|l| l.translation.is_some())
+            });
+            let dual_height_active = dual_active
+                || (cfg.lyrics_enabled
+                    && cfg.dual_line_lyrics
+                    && matches!(self.lyric_current, LyricSlotOwned::Countdown)
+                    && track_supports_dual);
+            // Match MediaHeader art_right (6 + 18 = 24dp in single-line, 6 + 26 = 32dp in dual-line)
+            let art_right = if dual_height_active { 32.0 } else { 24.0 };
             let width = match (&self.lyric_current, cfg.lyrics_enabled) {
                 (LyricSlotOwned::Text(text), true) => {
                     let mut lyric_w = self.renderer.measure_compact_lyric_width(gpu, text);
                     if dual_active {
-                        lyric_w *= 10.5 / 11.5;
+                        lyric_w *= 11.2 / 11.5;
                         if let Some(ref sec) = self.lyric_secondary {
                             let sec_w =
-                                self.renderer.measure_compact_lyric_width(gpu, sec) * (7.8 / 11.5);
+                                self.renderer.measure_compact_lyric_width(gpu, sec) * (8.6 / 11.5);
                             lyric_w = lyric_w.max(sec_w);
                         }
                     }
-                    // Exact match to MediaHeader art_right (6+18=24) + LYRIC_GAP_LEFT and visualizer left (pill.w - 27)
-                    let natural_width = 24.0 + LYRIC_GAP_LEFT + lyric_w + lyric_right_edge;
+                    let natural_width = art_right + LYRIC_GAP_LEFT + lyric_w + lyric_right_edge;
                     natural_width.clamp(100.0, MAX_LYRIC_CANVAS_W_DIP - 32.0)
                 }
                 (LyricSlotOwned::Countdown, true) => {
-                    let natural_width = 24.0 + LYRIC_GAP_LEFT + LYRIC_COUNTDOWN_CONTENT_W + lyric_right_edge;
+                    let natural_width =
+                        art_right + LYRIC_GAP_LEFT + LYRIC_COUNTDOWN_CONTENT_W + lyric_right_edge;
                     natural_width.max(100.0)
                 }
                 _ if cfg.show_compact_title && !media.title.trim().is_empty() => {
@@ -1912,7 +1923,7 @@ impl IslandWindow {
                 _ if cfg.show_visualizer => 96.0,
                 _ => 72.0,
             };
-            let h = if dual_active {
+            let h = if dual_height_active {
                 crate::island::renderer::DUAL_LYRIC_COMPACT_H
             } else {
                 COMPACT_PILL_H

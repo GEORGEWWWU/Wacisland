@@ -486,19 +486,24 @@ impl DropdownKind {
                 if cfg.performance_mode {
                     return false;
                 }
+                if cfg.dual_line_lyrics {
+                    // Dual-line lyrics mode only exposes and selects "逐句轮播"
+                    if cfg.lyric_transition != LyricTransition::LineCarousel {
+                        cfg.lyric_transition = LyricTransition::LineCarousel;
+                        return true;
+                    }
+                    return false;
+                }
                 let v = match idx {
                     1 => LyricTransition::Slide,
                     2 => LyricTransition::Blur,
                     3 => LyricTransition::SlideWave,
                     4 => LyricTransition::SlideWaveBlur,
-                    5 if cfg.dual_line_lyrics => LyricTransition::LineCarousel,
                     _ => LyricTransition::SlideBlur,
                 };
                 if cfg.lyric_transition != v {
                     cfg.lyric_transition = v;
-                    if v != LyricTransition::LineCarousel {
-                        cfg.lyric_transition_fallback = v;
-                    }
+                    cfg.lyric_transition_fallback = v;
                     return true;
                 }
             }
@@ -699,7 +704,9 @@ impl ResetField {
             Self::LyricSourceMode => cfg.lyrics_source_mode != def.lyrics_source_mode,
             Self::LyricManualSource => cfg.lyrics_manual_source != def.lyrics_manual_source,
             Self::LyricTransition => {
-                !cfg.performance_mode && cfg.lyric_transition != def.lyric_transition
+                !cfg.performance_mode
+                    && !cfg.dual_line_lyrics
+                    && cfg.lyric_transition != def.lyric_transition
             }
             Self::ExpandTrigger => {
                 cfg.expand_trigger != def.expand_trigger || cfg.expand_delay_ms != def.expand_delay_ms
@@ -811,7 +818,7 @@ impl ResetField {
             Self::LyricSourceMode => cfg.lyrics_source_mode = def.lyrics_source_mode,
             Self::LyricManualSource => cfg.lyrics_manual_source = def.lyrics_manual_source,
             Self::LyricTransition => {
-                if cfg.performance_mode {
+                if cfg.performance_mode || cfg.dual_line_lyrics {
                     return false;
                 }
                 cfg.lyric_transition = def.lyric_transition;
@@ -1808,7 +1815,12 @@ impl SettingsWindow {
             }
             ControlId::ToggleDualLineLyrics => {
                 cfg.dual_line_lyrics = !cfg.dual_line_lyrics;
-                if !cfg.dual_line_lyrics && cfg.lyric_transition == LyricTransition::LineCarousel {
+                if cfg.dual_line_lyrics {
+                    if cfg.lyric_transition != LyricTransition::LineCarousel {
+                        cfg.lyric_transition_fallback = cfg.lyric_transition;
+                    }
+                    cfg.lyric_transition = LyricTransition::LineCarousel;
+                } else if cfg.lyric_transition == LyricTransition::LineCarousel {
                     cfg.lyric_transition = if cfg.lyric_transition_fallback == LyricTransition::LineCarousel {
                         LyricTransition::SlideBlur
                     } else {
@@ -2583,8 +2595,12 @@ impl SettingsWindow {
                     || kind == DropdownKind::ResourceGpu
                 {
                     &label_refs
-                } else if kind == DropdownKind::LyricTransition && !cfg.dual_line_lyrics {
-                    &kind.options()[..5]
+                } else if kind == DropdownKind::LyricTransition {
+                    if cfg.dual_line_lyrics {
+                        &kind.options()[5..6]
+                    } else {
+                        &kind.options()[..5]
+                    }
                 } else {
                     kind.options()
                 };
@@ -2627,6 +2643,8 @@ impl SettingsWindow {
                             })
                             .unwrap_or(usize::MAX)
                     }
+                } else if kind == DropdownKind::LyricTransition && cfg.dual_line_lyrics {
+                    0
                 } else {
                     kind.selected_index(cfg)
                 };
@@ -3581,6 +3599,8 @@ impl SettingsWindow {
             let lr3 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             let trans_sub = if cfg.performance_mode {
                 "性能模式已自动锁定为向上位移滑入滑出，关闭性能模式后可选"
+            } else if cfg.dual_line_lyrics {
+                "双行歌词模式下专属使用逐句轮播，关闭双行歌词后恢复原有过渡效果"
             } else {
                 "媒体常态逐句切换时的位移与柔和模糊过渡动画"
             };
