@@ -1,6 +1,6 @@
 use super::SettingsTab;
 
-// Settings in page/row order, including conditional rows.
+// Settings in page/row order; visible() mirrors the page render conditions.
 pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (
         SettingsTab::General,
@@ -328,6 +328,52 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::WidgetWeather, "组件排序", "灵动岛组件显示顺序"),
 ];
 
+/// Visibility means rendered on the page, including rows reached by scrolling.
+/// A disabled control is still visible; do not confuse it with an omitted row.
+pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &str) -> bool {
+    use crate::config::{GlassMaterial, IdleContent, IslandPosition, LyricSourceMode, ToastSound};
+    use crate::weather::WeatherProvider;
+    match (tab, title) {
+        (SettingsTab::General, "通知提示音") => cfg.toast_enabled,
+        (SettingsTab::General, "提示音音量") => {
+            cfg.toast_enabled && cfg.toast_sound != ToastSound::Mute
+        }
+        (SettingsTab::Appearance, "亚克力模糊强度" | "亚克力着墨浓度" | "亚克力边框") => {
+            cfg.material == GlassMaterial::Acrylic
+        }
+        (SettingsTab::Appearance, "背景叠层" | "上下高光" | "内边缘折射" | "放大镜效果") => {
+            cfg.material == GlassMaterial::LiquidGlass
+        }
+        (SettingsTab::Appearance, "背景透明度") => cfg.material == GlassMaterial::Solid,
+        (SettingsTab::Appearance, "灵动岛手动缩放") => !cfg.auto_scale,
+        (
+            SettingsTab::Media,
+            "逐字歌词" | "双行歌词" | "歌词延迟调整" | "歌词源选择" | "歌词过渡效果",
+        ) => cfg.lyrics_enabled,
+        (SettingsTab::Media, "手动歌词源") => {
+            cfg.lyrics_enabled && cfg.lyrics_source_mode == LyricSourceMode::Manual
+        }
+        (SettingsTab::Media, "手动选择媒体会话") => !cfg.smtc_auto_select,
+        (SettingsTab::Media, "待机显示内容") => cfg.auto_hide_action.keeps_idle(),
+        (SettingsTab::Media, "时间与日期") => {
+            cfg.auto_hide_action.keeps_idle()
+                && !cfg.island_position.is_side()
+                && cfg.idle_content == IdleContent::Time
+        }
+        (SettingsTab::Layout, "屏幕底部距离") => {
+            cfg.island_position == IslandPosition::Bottom
+        }
+        (SettingsTab::Layout, "屏幕顶部距离") => cfg.island_position == IslandPosition::Top,
+        (SettingsTab::WidgetWeather, "和风 API Host" | "和风 API Key") => {
+            cfg.weather_provider == WeatherProvider::QWeather
+        }
+        (SettingsTab::WidgetWeather, "OpenWeatherMap Key") => {
+            cfg.weather_provider == WeatherProvider::OpenWeatherMap
+        }
+        _ => true,
+    }
+}
+
 pub(super) fn normalize(text: &str) -> String {
     text.chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
@@ -367,7 +413,9 @@ mod tests {
 
 /// Two soft pulses, followed by a complete fade; never leaves a border behind.
 pub(super) fn highlight_alpha(age: f32) -> f32 {
-    if !(0.0..1.6).contains(&age) { return 0.0; }
+    if !(0.0..1.6).contains(&age) {
+        return 0.0;
+    }
     let pulse = 0.45 + 0.55 * (age * std::f32::consts::PI / 0.8).cos().powi(2);
     pulse * ((1.6 - age) / 0.3).clamp(0.0, 1.0)
 }
@@ -377,6 +425,87 @@ mod highlight_tests {
     fn pulse_is_bounded_and_expires() {
         assert_eq!(super::highlight_alpha(1.6), 0.0);
         assert_eq!(super::highlight_alpha(2.0), 0.0);
-        for i in 0..160 { assert!((0.0..=1.0).contains(&super::highlight_alpha(i as f32/100.0))); }
+        for i in 0..160 {
+            assert!((0.0..=1.0).contains(&super::highlight_alpha(i as f32 / 100.0)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use crate::config::{
+        AppConfig, AutoHideAction, GlassMaterial, IdleContent, IslandPosition, LyricSourceMode,
+        ToastSound,
+    };
+    use crate::weather::WeatherProvider;
+    #[test]
+    fn hidden_rows_follow_current_material_and_feature_modes() {
+        let mut cfg = AppConfig::default();
+        for material in [
+            GlassMaterial::Solid,
+            GlassMaterial::Acrylic,
+            GlassMaterial::LiquidGlass,
+        ] {
+            cfg.material = material;
+            assert_eq!(
+                visible(&cfg, SettingsTab::Appearance, "亚克力边框"),
+                material == GlassMaterial::Acrylic
+            );
+            assert_eq!(
+                visible(&cfg, SettingsTab::Appearance, "背景透明度"),
+                material == GlassMaterial::Solid
+            );
+            assert_eq!(
+                visible(&cfg, SettingsTab::Appearance, "放大镜效果"),
+                material == GlassMaterial::LiquidGlass
+            );
+        }
+        cfg.lyrics_enabled = false;
+        cfg.lyrics_source_mode = LyricSourceMode::Manual;
+        assert!(!visible(&cfg, SettingsTab::Media, "手动歌词源"));
+        cfg.lyrics_enabled = true;
+        assert!(visible(&cfg, SettingsTab::Media, "手动歌词源"));
+        cfg.lyrics_source_mode = LyricSourceMode::Auto;
+        assert!(!visible(&cfg, SettingsTab::Media, "手动歌词源"));
+        cfg.toast_enabled = false;
+        assert!(!visible(&cfg, SettingsTab::General, "通知提示音"));
+        cfg.toast_enabled = true;
+        cfg.toast_sound = ToastSound::Mute;
+        assert!(visible(&cfg, SettingsTab::General, "通知提示音"));
+        assert!(!visible(&cfg, SettingsTab::General, "提示音音量"));
+        cfg.auto_scale = true;
+        assert!(!visible(&cfg, SettingsTab::Appearance, "灵动岛手动缩放"));
+    }
+    #[test]
+    fn provider_position_and_idle_visibility_preserve_scrollable_and_disabled_rows() {
+        let mut cfg = AppConfig::default();
+        for provider in [
+            WeatherProvider::OpenMeteo,
+            WeatherProvider::QWeather,
+            WeatherProvider::OpenWeatherMap,
+        ] {
+            cfg.weather_provider = provider;
+            assert_eq!(
+                visible(&cfg, SettingsTab::WidgetWeather, "和风 API Key"),
+                provider == WeatherProvider::QWeather
+            );
+            assert_eq!(
+                visible(&cfg, SettingsTab::WidgetWeather, "OpenWeatherMap Key"),
+                provider == WeatherProvider::OpenWeatherMap
+            );
+        }
+        cfg.island_position = IslandPosition::Bottom;
+        assert!(!visible(&cfg, SettingsTab::Layout, "屏幕顶部距离"));
+        assert!(visible(&cfg, SettingsTab::Layout, "屏幕底部距离"));
+        cfg.idle_content = IdleContent::Time;
+        cfg.auto_hide_action = AutoHideAction::SwitchToIdle;
+        assert!(visible(&cfg, SettingsTab::Media, "时间与日期"));
+        cfg.auto_hide_action = AutoHideAction::HideWhenPaused;
+        assert!(!visible(&cfg, SettingsTab::Media, "待机显示内容"));
+        assert!(!visible(&cfg, SettingsTab::Media, "时间与日期"));
+        cfg.resource_widget_enabled = false;
+        assert!(visible(&cfg, SettingsTab::WidgetResource, "显示 CPU 占用"));
+        assert!(visible(&cfg, SettingsTab::WidgetWeather, "组件排序"));
     }
 }

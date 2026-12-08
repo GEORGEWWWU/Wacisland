@@ -1670,6 +1670,8 @@ impl SettingsWindow {
                 SettingsAction::None
             }
             ControlId::SearchResult(index) => {
+                let (tab, title, _) = search::ITEMS[index];
+                if !search::visible(cfg, tab, title) { return SettingsAction::None; }
                 self.active_tab = search::ITEMS[index].0;
                 self.search_highlight = Some((index, Instant::now(), None));
                 self.search_text.clear();
@@ -2184,7 +2186,7 @@ impl SettingsWindow {
     fn render_search_results(&mut self, cx: f32, cw: f32, theme: Theme, cfg: &AppConfig) {
         draw_text_s(&self.dc, "搜索设置", &self.fmt_page_title, Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary);
         let query = search::normalize(&self.search_text);
-        let mut results: Vec<_> = search::ITEMS.iter().enumerate().filter(|(_, (_, title, desc))| search::matches(&query, title, desc)).collect();
+        let mut results: Vec<_> = search::ITEMS.iter().enumerate().filter(|(_, (tab, title, desc))| search::visible(cfg, *tab, title) && search::matches(&query, title, desc)).collect();
         results.sort_by_key(|(index, (tab, _, _))| {
             let rank = match tab {
                 SettingsTab::General => 0, SettingsTab::Appearance => 1,
