@@ -44,8 +44,8 @@ pub const DUAL_LYRIC_COMPACT_H: f32 = 36.0;
 pub const LYRIC_GAP_LEFT: f32 = 5.5;
 pub const LYRIC_GAP_RIGHT_VIZ: f32 = 6.0;
 pub const LYRIC_GAP_RIGHT_PLAIN: f32 = 8.5;
-/// Visual optical-center compensation for Microsoft YaHei UI CJK/Latin metrics inside 28dp pill.
-const LYRIC_TEXT_OPTICAL_Y_OFFSET: f32 = -0.85;
+/// Visual optical-center compensation for Microsoft YaHei UI CJK/Latin metrics inside compact pill.
+const LYRIC_TEXT_OPTICAL_Y_OFFSET: f32 = -0.35;
 const NEUTRAL_ACCENT: [f32; 3] = [0.34, 0.74, 1.0];
 const LYRIC_BLUR_PAD_X: f32 = 10.0;
 const LYRIC_BLUR_LANE_H: f32 = COMPACT_PILL_H;
@@ -4048,7 +4048,7 @@ impl IslandRenderer {
                     x: lane_left,
                     y: pill.y,
                     w: lane_right - lane_left,
-                    h: 28.0,
+                    h: pill.h.clamp(COMPACT_PILL_H, DUAL_LYRIC_COMPACT_H),
                 };
                 self.draw_lyric_lane(
                     dc,
@@ -4297,10 +4297,11 @@ impl IslandRenderer {
             dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
-        // Dual-line lyrics mode (36dp pill: 11.2pt Line 1 + 8.6pt Line 2, tight 11.8dp center-to-center spacing)
+        // Dual-line lyrics mode (36dp pill: 11.2pt Line 1 + 8.6pt Line 2, tight 11.8dp spacing,
+        // optically centered on lane_center_y to match the 26dp album cover and visualizer)
         if lyrics.dual_active {
-            let y_line1 = lane.y + 12.4;
-            let y_line2 = lane.y + 24.2;
+            let y_line1 = lane_center_y - 5.6;
+            let y_line2 = lane_center_y + 6.2;
             if lyrics.transition_mode == LyricTransition::LineCarousel && lyrics.transitioning {
                 let s = clamp01(lyrics.spring_value);
                 let is_promote = lyrics.outgoing_secondary.is_some()
@@ -4406,6 +4407,7 @@ impl IslandRenderer {
             return;
         }
 
+        let blur_dest_y = lane_center_y - LYRIC_BLUR_LANE_H * 0.5;
         if lyrics.transitioning
             && matches!(
                 lyrics.transition_mode,
@@ -4422,7 +4424,7 @@ impl IslandRenderer {
                             *s,
                             *src_w,
                             lane_left - LYRIC_BLUR_PAD_X,
-                            lane.y,
+                            blur_dest_y,
                         )
                     });
                 let pass = if drew_blur {
@@ -4455,7 +4457,7 @@ impl IslandRenderer {
                             *s,
                             *src_w,
                             lane_left - LYRIC_BLUR_PAD_X,
-                            lane.y,
+                            blur_dest_y,
                         )
                     });
                 let pass = if drew_blur {
@@ -4488,7 +4490,7 @@ impl IslandRenderer {
                         *s,
                         *src_w,
                         lane_left - LYRIC_BLUR_PAD_X,
-                        lane.y,
+                        blur_dest_y,
                     )
                 });
                 if !drew_blur {
@@ -4513,7 +4515,7 @@ impl IslandRenderer {
                         *s,
                         *src_w,
                         lane_left - LYRIC_BLUR_PAD_X,
-                        lane.y,
+                        blur_dest_y,
                     )
                 });
                 if !drew_blur {

@@ -1384,7 +1384,7 @@ pub const WIDGET_STRIP_RIGHT_PAD: f32 = 13.0;
 /// Matches `LYRIC_TEXT_OPTICAL_Y_OFFSET` (-0.85dp) and lyric 17dp line box 1:1
 /// so every single-line widget text sits on the exact same optical baseline as lyrics!
 const SINGLE_LINE_H: f32 = 17.0;
-const SINGLE_LINE_OPTICAL_Y: f32 = -0.85;
+const SINGLE_LINE_OPTICAL_Y: f32 = -0.35;
 
 #[inline]
 fn single_line_y(cy: f32) -> f32 {
