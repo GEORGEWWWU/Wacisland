@@ -85,13 +85,27 @@ pub enum SettingsTab {
     WidgetWeather = 7,
 }
 
+const EXPAND_DELAY_PRESETS_MS: [u32; 8] = [0, 50, 100, 150, 200, 300, 500, 800];
+const COLLAPSE_DELAY_PRESETS_MS: [u32; 7] = [0, 150, 300, 500, 800, 1000, 1500];
+
+fn nearest_preset_index(presets: &[u32], value: u32) -> usize {
+    presets
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, &p)| p.abs_diff(value))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropdownKind {
     ThemeMode,
     AcrylicBorderOpacity,
     ManualScale,
     ExpandTrigger,
+    ExpandDelay,
     CollapseTrigger,
+    CollapseDelay,
     IdleContent,
     SideIdleContent,
     TimeFormat,
@@ -123,7 +137,9 @@ impl DropdownKind {
             ],
             Self::ManualScale => &["100%", "125%", "150%", "175%", "200%", "225%", "250%"],
             Self::ExpandTrigger => &["悬停展开", "点击展开"],
+            Self::ExpandDelay => &["0 ms", "50 ms", "100 ms", "150 ms", "200 ms", "300 ms", "500 ms", "800 ms"],
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
+            Self::CollapseDelay => &["0 ms", "150 ms", "300 ms", "500 ms", "800 ms", "1000 ms", "1500 ms"],
             Self::IdleContent => &["日期与时间", "纯空白胶囊", "小雨助手"],
             Self::SideIdleContent => &["小雨助手", "空白"],
             Self::TimeFormat => &["24 小时制", "12 小时制"],
@@ -214,9 +230,11 @@ impl DropdownKind {
             Self::ExpandTrigger => {
                 if cfg.expand_trigger == ExpandTrigger::Hover { 0 } else { 1 }
             }
+            Self::ExpandDelay => nearest_preset_index(&EXPAND_DELAY_PRESETS_MS, cfg.expand_delay_ms),
             Self::CollapseTrigger => {
                 if cfg.collapse_trigger == CollapseTrigger::Leave { 0 } else { 1 }
             }
+            Self::CollapseDelay => nearest_preset_index(&COLLAPSE_DELAY_PRESETS_MS, cfg.collapse_delay_ms),
             Self::IdleContent => match cfg.idle_content {
                 IdleContent::Time => 0,
                 IdleContent::Blank => 1,
@@ -339,10 +357,24 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::ExpandDelay => {
+                let v = EXPAND_DELAY_PRESETS_MS.get(idx).copied().unwrap_or(100);
+                if cfg.expand_delay_ms != v {
+                    cfg.expand_delay_ms = v;
+                    return true;
+                }
+            }
             Self::CollapseTrigger => {
                 let v = if idx == 0 { CollapseTrigger::Leave } else { CollapseTrigger::ClickOutside };
                 if cfg.collapse_trigger != v {
                     cfg.collapse_trigger = v;
+                    return true;
+                }
+            }
+            Self::CollapseDelay => {
+                let v = COLLAPSE_DELAY_PRESETS_MS.get(idx).copied().unwrap_or(300);
+                if cfg.collapse_delay_ms != v {
+                    cfg.collapse_delay_ms = v;
                     return true;
                 }
             }
@@ -562,8 +594,6 @@ pub enum ResetField {
     LyricTransition,
     ExpandTrigger,
     CollapseTrigger,
-    ExpandDelay,
-    CollapseDelay,
     MousePassthrough,
     TargetMonitor,
     IslandPosition,
@@ -662,10 +692,13 @@ impl ResetField {
             Self::LyricTransition => {
                 !cfg.performance_mode && cfg.lyric_transition != def.lyric_transition
             }
-            Self::ExpandTrigger => cfg.expand_trigger != def.expand_trigger,
-            Self::CollapseTrigger => cfg.collapse_trigger != def.collapse_trigger,
-            Self::ExpandDelay => cfg.expand_delay_ms != def.expand_delay_ms,
-            Self::CollapseDelay => cfg.collapse_delay_ms != def.collapse_delay_ms,
+            Self::ExpandTrigger => {
+                cfg.expand_trigger != def.expand_trigger || cfg.expand_delay_ms != def.expand_delay_ms
+            }
+            Self::CollapseTrigger => {
+                cfg.collapse_trigger != def.collapse_trigger
+                    || cfg.collapse_delay_ms != def.collapse_delay_ms
+            }
             Self::MousePassthrough => cfg.mouse_passthrough != def.mouse_passthrough,
             Self::TargetMonitor => !cfg.target_monitor_id.is_empty(),
             Self::IslandPosition => cfg.island_position != def.island_position,
@@ -772,10 +805,14 @@ impl ResetField {
                 }
                 cfg.lyric_transition = def.lyric_transition;
             }
-            Self::ExpandTrigger => cfg.expand_trigger = def.expand_trigger,
-            Self::CollapseTrigger => cfg.collapse_trigger = def.collapse_trigger,
-            Self::ExpandDelay => cfg.expand_delay_ms = def.expand_delay_ms,
-            Self::CollapseDelay => cfg.collapse_delay_ms = def.collapse_delay_ms,
+            Self::ExpandTrigger => {
+                cfg.expand_trigger = def.expand_trigger;
+                cfg.expand_delay_ms = def.expand_delay_ms;
+            }
+            Self::CollapseTrigger => {
+                cfg.collapse_trigger = def.collapse_trigger;
+                cfg.collapse_delay_ms = def.collapse_delay_ms;
+            }
             Self::MousePassthrough => cfg.mouse_passthrough = def.mouse_passthrough,
             Self::TargetMonitor => cfg.target_monitor_id = def.target_monitor_id,
             Self::IslandPosition => cfg.island_position = def.island_position,
@@ -887,8 +924,6 @@ pub enum ControlId {
     /// Reorder a selected SMTC session: (row index, -1 = move up, +1 = move down).
     SmtcSessionMove(usize, i32),
     ResetParam(ResetField),
-    SliderExpandDelay,
-    SliderCollapseDelay,
     SliderTopOffset,
     SliderExpandedWidth,
     SliderStiffness,
@@ -1336,8 +1371,6 @@ impl SettingsWindow {
                     | ControlId::SliderLiquidGlassSpecular
                     | ControlId::SliderLiquidGlassRefraction
                     | ControlId::SliderLiquidGlassMagnify
-                    | ControlId::SliderExpandDelay
-                    | ControlId::SliderCollapseDelay
                     | ControlId::SliderTopOffset
                     | ControlId::SliderExpandedWidth
                     | ControlId::SliderStiffness
@@ -1649,8 +1682,6 @@ impl SettingsWindow {
             | ControlId::SliderLiquidGlassSpecular
             | ControlId::SliderLiquidGlassRefraction
             | ControlId::SliderLiquidGlassMagnify
-            | ControlId::SliderExpandDelay
-            | ControlId::SliderCollapseDelay
             | ControlId::SliderTopOffset
             | ControlId::SliderExpandedWidth
             | ControlId::SliderStiffness
@@ -3743,7 +3774,7 @@ impl SettingsWindow {
         let side = cfg.island_position.is_side();
         let width_row = if side { 1.0 } else { 2.0 };
         let card_mon_h = row_h;
-        let card1_h = row_h * 5.0;
+        let card1_h = row_h * 3.0;
         let card2_h = row_h * (width_row + 3.0);
 
         let view_top = 62.0;
@@ -3853,10 +3884,19 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, r1, IconKind::Sparkles,
             "展开方式",
-            "选择鼠标悬停自动展开，或点击灵动岛胶囊展开",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+            "悬停或点击展开，可调节悬停展开延迟",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 282.0,
         );
         let dd_exp = Rect { x: r1.x + r1.w - 172.0, y: r1.y + 10.0, w: 132.0, h: 28.0 };
+        let dd_exp_delay = Rect { x: dd_exp.x - 100.0, y: r1.y + 10.0, w: 92.0, h: 28.0 };
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::ExpandDelay), dd_exp_delay);
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd_exp_delay,
+            DropdownKind::ExpandDelay.options()[DropdownKind::ExpandDelay.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::ExpandDelay, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::ExpandDelay)),
+            theme, &self.fmt_nav,
+        );
         push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::ExpandTrigger), dd_exp);
         draw_dropdown(
             &self.dc, &mut self.svg, dd_exp,
@@ -3873,10 +3913,19 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, r2, IconKind::Sliders,
             "收缩方式",
-            "选择鼠标离开灵动岛自动收缩，或点击岛外任意区域收缩",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+            "离开或点击岛外收缩，可调节离开收缩延迟",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 282.0,
         );
         let dd_col = Rect { x: r2.x + r2.w - 172.0, y: r2.y + 10.0, w: 132.0, h: 28.0 };
+        let dd_col_delay = Rect { x: dd_col.x - 100.0, y: r2.y + 10.0, w: 92.0, h: 28.0 };
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::CollapseDelay), dd_col_delay);
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd_col_delay,
+            DropdownKind::CollapseDelay.options()[DropdownKind::CollapseDelay.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::CollapseDelay, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::CollapseDelay)),
+            theme, &self.fmt_nav,
+        );
         push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::CollapseTrigger), dd_col);
         draw_dropdown(
             &self.dc, &mut self.svg, dd_col,
@@ -3886,46 +3935,6 @@ impl SettingsWindow {
             theme, &self.fmt_nav,
         );
         self.push_reset_btn_clipped(r2, ResetField::CollapseTrigger, cfg, theme, view_top);
-
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
-
-        let r3 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r3, IconKind::Clock,
-            "悬停展开延迟",
-            "鼠标移入胶囊后等待多久触发展开",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
-        );
-        let sd1 = Rect { x: r3.x + r3.w - 226.0, y: r3.y + 12.0, w: 128.0, h: 24.0 };
-        push_zone_clipped(&mut self.zones, ControlId::SliderExpandDelay, sd1);
-        draw_slider(
-            &self.dc, sd1, (cfg.expand_delay_ms as f32) / 800.0,
-            &format!("{} ms", cfg.expand_delay_ms),
-            self.hovered == Some(ControlId::SliderExpandDelay),
-            self.dragging_slider == Some(ControlId::SliderExpandDelay),
-            theme, &self.fmt_badge,
-        );
-        self.push_reset_btn_clipped(r3, ResetField::ExpandDelay, cfg, theme, view_top);
-
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 4.0, card1.w - 24.0, theme);
-
-        let r4 = Rect { x: card1.x, y: card1.y + row_h * 4.0, w: card1.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r4, IconKind::Clock,
-            "离开收缩延迟",
-            "鼠标离开灵动岛后等待多久自动收缩",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0,
-        );
-        let sd2 = Rect { x: r4.x + r4.w - 226.0, y: r4.y + 12.0, w: 128.0, h: 24.0 };
-        push_zone_clipped(&mut self.zones, ControlId::SliderCollapseDelay, sd2);
-        draw_slider(
-            &self.dc, sd2, (cfg.collapse_delay_ms as f32) / 1500.0,
-            &format!("{} ms", cfg.collapse_delay_ms),
-            self.hovered == Some(ControlId::SliderCollapseDelay),
-            self.dragging_slider == Some(ControlId::SliderCollapseDelay),
-            theme, &self.fmt_badge,
-        );
-        self.push_reset_btn_clipped(r4, ResetField::CollapseDelay, cfg, theme, view_top);
 
         let card2 = Rect {
             x: cx,
@@ -6020,20 +6029,6 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             let v = (raw * 100.0).round() / 100.0;
             if (cfg.liquid_glass_magnify_scale - v).abs() > 0.005 {
                 cfg.liquid_glass_magnify_scale = v;
-                return true;
-            }
-        }
-        ControlId::SliderExpandDelay => {
-            let v = ((r * 800.0) / 10.0).round() as u32 * 10;
-            if cfg.expand_delay_ms != v {
-                cfg.expand_delay_ms = v;
-                return true;
-            }
-        }
-        ControlId::SliderCollapseDelay => {
-            let v = ((r * 1500.0) / 25.0).round() as u32 * 25;
-            if cfg.collapse_delay_ms != v {
-                cfg.collapse_delay_ms = v;
                 return true;
             }
         }
