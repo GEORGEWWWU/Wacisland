@@ -130,6 +130,7 @@ pub enum DropdownKind {
     NetworkExpandedStyle,
     WeatherExpandedStyle,
     ResourceGpu,
+    UiFont,
 }
 
 impl DropdownKind {
@@ -211,6 +212,7 @@ impl DropdownKind {
                 "沉浸气象宫格",
             ],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
+            Self::UiFont => &["系统默认"],
         }
     }
 
@@ -284,6 +286,8 @@ impl DropdownKind {
                 .unwrap_or(0),
             Self::TargetMonitor => 0,
             Self::SmtcSession => 0,
+            // Dynamic font list is resolved against SettingsWindow::font_choices.
+            Self::UiFont => 0,
             Self::LyricSourceMode => {
                 if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
             }
@@ -584,6 +588,8 @@ impl DropdownKind {
                     }
                 }
             }
+            // Handled by SettingsWindow::on_lbutton_down with the dynamic font list.
+            Self::UiFont => {}
         }
         false
     }
@@ -595,6 +601,7 @@ pub enum ResetField {
     HideInFullscreen,
     HideFromCapture,
     AutoCheckUpdates,
+    UiFont,
     ToastEnabled,
     ToastSound,
     ToastVolume,
@@ -665,6 +672,10 @@ impl ResetField {
             Self::HideInFullscreen => cfg.hide_in_fullscreen,
             Self::HideFromCapture => cfg.hide_from_capture,
             Self::AutoCheckUpdates => cfg.auto_check_updates != def.auto_check_updates,
+            Self::UiFont => {
+                cfg.ui_font_family != def.ui_font_family
+                    || cfg.ui_font_size_px != def.ui_font_size_px
+            }
             Self::ToastEnabled => cfg.toast_enabled != def.toast_enabled,
             Self::ToastSound => cfg.toast_sound != def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent != def.toast_volume_percent,
@@ -785,6 +796,10 @@ impl ResetField {
             Self::StartAtSignIn | Self::HideFromCapture => return false,
             Self::HideInFullscreen => cfg.hide_in_fullscreen = false,
             Self::AutoCheckUpdates => cfg.auto_check_updates = def.auto_check_updates,
+            Self::UiFont => {
+                cfg.ui_font_family = def.ui_font_family;
+                cfg.ui_font_size_px = def.ui_font_size_px;
+            }
             Self::ToastEnabled => cfg.toast_enabled = def.toast_enabled,
             Self::ToastSound => cfg.toast_sound = def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent = def.toast_volume_percent,
@@ -965,6 +980,8 @@ pub enum ControlId {
     BtnWidgetOrderNext(WidgetKind),
     BtnLyricOffsetMinus,
     BtnLyricOffsetPlus,
+    BtnUiFontSizeMinus,
+    BtnUiFontSizePlus,
     Dropdown(DropdownKind),
     DropdownOption(DropdownKind, usize),
     /// Reorder a selected SMTC session: (row index, -1 = move up, +1 = move down).
@@ -1021,9 +1038,101 @@ mod persistence_tests {
 
 /// On-demand modern Fluent 2 / Glass Settings Window.
 /// Completely destroyed when closed -> 0 bytes resident RAM when idle!
+/// Builds all settings-window text formats from the current shared UI font.
+/// Kept in one place so a runtime font change can rebuild every cached format.
+fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 9]> {
+    let font = "Microsoft YaHei UI";
+    let display_font = windows_version().ui_display_font();
+    let text_font = windows_version().ui_text_font();
+    let fmt_brand = gpu.create_text_format(
+        display_font,
+        14.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        true,
+    )?;
+    let fmt_page_title = gpu.create_text_format(
+        font,
+        18.0,
+        DWRITE_FONT_WEIGHT_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let fmt_row_title = gpu.create_text_format(
+        font,
+        12.8,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        true,
+    )?;
+    let fmt_row_sub = gpu.create_text_format(
+        font,
+        11.2,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        true,
+    )?;
+    let fmt_nav = gpu.create_text_format(
+        font,
+        12.5,
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let fmt_badge = gpu.create_text_format(
+        text_font,
+        10.8,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let fmt_tag = gpu.create_text_format(
+        font,
+        10.2,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let fmt_stat_val = gpu.create_text_format(
+        display_font,
+        18.0,
+        DWRITE_FONT_WEIGHT_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        true,
+    )?;
+    let fmt_btn = gpu.create_text_format(
+        font,
+        12.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    Ok([
+        fmt_brand,
+        fmt_page_title,
+        fmt_row_title,
+        fmt_row_sub,
+        fmt_nav,
+        fmt_badge,
+        fmt_tag,
+        fmt_stat_val,
+        fmt_btn,
+    ])
+}
+
 pub struct SettingsWindow {
     pub hwnd: HWND,
     dpi: f32,
+    font_gen: u32,
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
     cursor_drag: HCURSOR,
@@ -1060,6 +1169,8 @@ pub struct SettingsWindow {
     monitor_choices: Vec<(String, String)>,
     dxgi_factory: IDXGIFactory2,
     gpu_choices: Vec<(String, String)>,
+    font_choices: Vec<String>,
+    dropdown_scroll: usize,
     reset_confirm_pending: bool,
     last_dark_applied: bool,
     last_activity_at: Instant,
@@ -1149,81 +1260,17 @@ impl SettingsWindow {
             let is_dark = cfg.is_dark_effective();
             apply_window_glass_frame(hwnd, is_dark, comp.has_host_backdrop);
 
-            let font = "Microsoft YaHei UI";
-            let display_font = windows_version().ui_display_font();
-            let text_font = windows_version().ui_text_font();
-            let fmt_brand = gpu.create_text_format(
-                display_font,
-                14.5,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_page_title = gpu.create_text_format(
-                font,
-                18.0,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
-            let fmt_row_title = gpu.create_text_format(
-                font,
-                12.8,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_row_sub = gpu.create_text_format(
-                font,
-                11.2,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_nav = gpu.create_text_format(
-                font,
-                12.5,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
-            let fmt_badge = gpu.create_text_format(
-                text_font,
-                10.8,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
-            let fmt_tag = gpu.create_text_format(
-                font,
-                10.2,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
-            let fmt_stat_val = gpu.create_text_format(
-                display_font,
-                18.0,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_btn = gpu.create_text_format(
-                font,
-                12.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?;
+            let [
+                fmt_brand,
+                fmt_page_title,
+                fmt_row_title,
+                fmt_row_sub,
+                fmt_nav,
+                fmt_badge,
+                fmt_tag,
+                fmt_stat_val,
+                fmt_btn,
+            ] = create_settings_text_formats(gpu)?;
 
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -1265,6 +1312,9 @@ impl SettingsWindow {
                 monitor_choices: crate::display::monitor_dropdown_choices(),
                 dxgi_factory: gpu.dxgi_factory.clone(),
                 gpu_choices: Vec::new(),
+                font_choices: Vec::new(),
+                font_gen: crate::gfx::ui_font_generation(),
+                dropdown_scroll: 0,
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
                 last_activity_at: Instant::now(),
@@ -1321,6 +1371,18 @@ impl SettingsWindow {
         self.gpu_choices = crate::widgets::gpu_dropdown_choices(&self.dxgi_factory);
     }
 
+    fn refresh_fonts(&mut self, cfg: &AppConfig) {
+        let mut choices = vec!["系统默认".to_string()];
+        choices.extend(crate::gfx::installed_font_families());
+        let configured = cfg.ui_font_family.trim();
+        if !configured.is_empty()
+            && !choices.iter().any(|name| name.eq_ignore_ascii_case(configured))
+        {
+            choices.push(configured.to_string());
+        }
+        self.font_choices = choices;
+    }
+
     pub fn focus(&mut self) {
         self.last_activity_at = Instant::now();
         unsafe {
@@ -1344,6 +1406,18 @@ impl SettingsWindow {
     }
 
     pub fn on_mouse_wheel(&mut self, delta: i16) -> bool {
+        if matches!(self.open_dropdown, Some((DropdownKind::UiFont, _))) {
+            let max_scroll = self.font_choices.len().saturating_sub(12);
+            if max_scroll > 0 {
+                let step = if delta > 0 { -1isize } else { 1isize };
+                let next = (self.dropdown_scroll as isize + step).clamp(0, max_scroll as isize) as usize;
+                if next != self.dropdown_scroll {
+                    self.dropdown_scroll = next;
+                    self.last_activity_at = Instant::now();
+                    return true;
+                }
+            }
+        }
         if self.max_scroll_y <= 0.5 {
             return false;
         }
@@ -1441,6 +1515,8 @@ impl SettingsWindow {
                     | ControlId::BtnWidgetOrderNext(_)
                     | ControlId::BtnLyricOffsetMinus
                     | ControlId::BtnLyricOffsetPlus
+                    | ControlId::BtnUiFontSizeMinus
+                    | ControlId::BtnUiFontSizePlus
                     | ControlId::Dropdown(_)
                     | ControlId::DropdownOption(_, _)
                     | ControlId::SmtcSessionMove(_, _)
@@ -1658,6 +1734,17 @@ impl SettingsWindow {
                 }
                 return SettingsAction::None;
             }
+            if kind == DropdownKind::UiFont {
+                if let Some(name) = self.font_choices.get(idx) {
+                    let next = if idx == 0 { "" } else { name.as_str() };
+                    if !cfg.ui_font_family.eq_ignore_ascii_case(next) {
+                        cfg.ui_font_family = next.to_string();
+                        logger::info("SETTINGS", &format!("UI font -> {}", next));
+                        return SettingsAction::ConfigChanged;
+                    }
+                }
+                return SettingsAction::None;
+            }
             if kind.apply_index(idx, cfg) {
 
                 logger::info(
@@ -1676,6 +1763,19 @@ impl SettingsWindow {
                     self.refresh_monitors();
                 } else if kind == DropdownKind::ResourceGpu {
                     self.refresh_gpus();
+                } else if kind == DropdownKind::UiFont {
+                    self.refresh_fonts(cfg);
+                    let selected = if cfg.ui_font_family.is_empty() {
+                        0
+                    } else {
+                        self.font_choices
+                            .iter()
+                            .position(|name| name.eq_ignore_ascii_case(cfg.ui_font_family.trim()))
+                            .unwrap_or(0)
+                    };
+                    self.dropdown_scroll = selected.saturating_sub(11).min(
+                        self.font_choices.len().saturating_sub(12),
+                    );
                 }
                 self.open_dropdown = Some((kind, anchor));
             }
@@ -2068,6 +2168,18 @@ impl SettingsWindow {
                 logger::info("SETTINGS", &format!("Lyrics offset -> {:.1}s", cfg.lyrics_offset_secs));
                 SettingsAction::ConfigChanged
             }
+            ControlId::BtnUiFontSizeMinus => {
+                cfg.ui_font_size_px = cfg.ui_font_size_px.saturating_sub(1);
+                cfg.sanitize();
+                logger::info("SETTINGS", &format!("UI font size -> {}px", cfg.ui_font_size_px));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnUiFontSizePlus => {
+                cfg.ui_font_size_px = cfg.ui_font_size_px.saturating_add(1);
+                cfg.sanitize();
+                logger::info("SETTINGS", &format!("UI font size -> {}px", cfg.ui_font_size_px));
+                SettingsAction::ConfigChanged
+            }
             ControlId::Dropdown(_)
             | ControlId::DropdownOption(_, _)
             | ControlId::SmtcSessionMove(_, _) => SettingsAction::None,
@@ -2305,6 +2417,37 @@ impl SettingsWindow {
         }
     }
 
+    /// Rebuilds cached DirectWrite formats when the shared UI font changed at runtime.
+    fn refresh_text_formats(&mut self, gpu: &GpuContext) {
+        let gen = crate::gfx::ui_font_generation();
+        if self.font_gen == gen {
+            return;
+        }
+        if let Ok([
+            fmt_brand,
+            fmt_page_title,
+            fmt_row_title,
+            fmt_row_sub,
+            fmt_nav,
+            fmt_badge,
+            fmt_tag,
+            fmt_stat_val,
+            fmt_btn,
+        ]) = create_settings_text_formats(gpu)
+        {
+            self.font_gen = gen;
+            self.fmt_brand = fmt_brand;
+            self.fmt_page_title = fmt_page_title;
+            self.fmt_row_title = fmt_row_title;
+            self.fmt_row_sub = fmt_row_sub;
+            self.fmt_nav = fmt_nav;
+            self.fmt_badge = fmt_badge;
+            self.fmt_tag = fmt_tag;
+            self.fmt_stat_val = fmt_stat_val;
+            self.fmt_btn = fmt_btn;
+        }
+    }
+
     pub fn render(
         &mut self,
         gpu: &GpuContext,
@@ -2312,6 +2455,8 @@ impl SettingsWindow {
         media: &MediaSnapshot,
         current_fps: f32,
     ) {
+        crate::gfx::set_ui_font(&cfg.ui_font_family, cfg.ui_font_size_px);
+        self.refresh_text_formats(gpu);
         if unsafe { IsIconic(self.hwnd).as_bool() } {
             unsafe { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
             return;
@@ -2718,6 +2863,12 @@ impl SettingsWindow {
                             .map(|(_, label)| label.clone())
                             .collect()
                     }
+                } else if kind == DropdownKind::UiFont {
+                    if self.font_choices.is_empty() {
+                        vec!["系统默认".to_string()]
+                    } else {
+                        self.font_choices.clone()
+                    }
                 } else {
                     Vec::new()
                 };
@@ -2725,6 +2876,7 @@ impl SettingsWindow {
                 let options: &[&str] = if kind == DropdownKind::SmtcSession
                     || kind == DropdownKind::TargetMonitor
                     || kind == DropdownKind::ResourceGpu
+                    || kind == DropdownKind::UiFont
                 {
                     &label_refs
                 } else if kind == DropdownKind::LyricTransition {
@@ -2775,6 +2927,15 @@ impl SettingsWindow {
                             })
                             .unwrap_or(usize::MAX)
                     }
+                } else if kind == DropdownKind::UiFont {
+                    if cfg.ui_font_family.is_empty() {
+                        0
+                    } else {
+                        self.font_choices
+                            .iter()
+                            .position(|name| name.eq_ignore_ascii_case(cfg.ui_font_family.trim()))
+                            .unwrap_or(0)
+                    }
                 } else if kind == DropdownKind::LyricTransition && cfg.dual_line_lyrics {
                     0
                 } else {
@@ -2786,7 +2947,21 @@ impl SettingsWindow {
                 } else {
                     28.0
                 };
-                let popup_h = options.len() as f32 * item_h + 6.0;
+                // Installed fonts can be hundreds of families: cap the popup to
+                // 12 rows and scroll with the wheel (no visual scrollbar).
+                let visible_count = if kind == DropdownKind::UiFont {
+                    options.len().min(12)
+                } else {
+                    options.len()
+                };
+                let scroll = if kind == DropdownKind::UiFont {
+                    self.dropdown_scroll
+                        .min(options.len().saturating_sub(visible_count))
+                } else {
+                    0
+                };
+                let visible_options = &options[scroll..scroll + visible_count];
+                let popup_h = visible_count as f32 * item_h + 6.0;
                 let py = if anchor.y + anchor.h + 4.0 + popup_h <= SETTINGS_H_DIP - 8.0 {
                     anchor.y + anchor.h + 4.0
                 } else {
@@ -2818,17 +2993,29 @@ impl SettingsWindow {
                     }
                     _ => None,
                 };
+                let vis_selected = selected_idx
+                    .checked_sub(scroll)
+                    .filter(|i| *i < visible_count)
+                    .unwrap_or(usize::MAX);
+                let vis_hov = hov_idx
+                    .and_then(|i| i.checked_sub(scroll))
+                    .filter(|i| *i < visible_count);
+                let vis_multi: Vec<usize> = multi_selected
+                    .iter()
+                    .filter_map(|i| i.checked_sub(scroll))
+                    .filter(|i| *i < visible_count)
+                    .collect();
                 draw_dropdown_popup(
                     &self.dc,
                     &mut self.svg,
                     popup_rect,
-                    options,
+                    visible_options,
                     item_h,
-                    selected_idx,
-                    hov_idx,
+                    vis_selected,
+                    vis_hov,
                     &theme,
                     &self.fmt_nav,
-                    &multi_selected,
+                    &vis_multi,
                 );
                 // When 2+ SMTC targets are selected, draw centered ↑/↓ reorder buttons.
                 let show_reorder =
@@ -2873,11 +3060,13 @@ impl SettingsWindow {
                     }
                 }
 
-                for row in 0..options.len() {
+                for row in 0..visible_count {
                     // Hit zones keep the original choices index as id so the
-                    // click handlers stay valid after display reordering.
+                    // click handlers stay valid after display reordering/scrolling.
                     let choice_idx = if kind == DropdownKind::SmtcSession {
                         display_order.get(row).copied().unwrap_or(row)
+                    } else if kind == DropdownKind::UiFont {
+                        scroll + row
                     } else {
                         row
                     };
@@ -2930,7 +3119,7 @@ impl SettingsWindow {
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         let row_h = 46.0;
-        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 4.0 };
+        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 5.0 };
         draw_card(&self.dc, card, theme);
         let rows = [
             (
@@ -2971,6 +3160,62 @@ impl SettingsWindow {
             draw_toggle(&self.dc, toggle, enabled, self.hovered == Some(control), theme);
             self.push_reset_btn(row, reset, cfg, theme);
         }
+
+        // One shared font keeps the island and settings typography consistent.
+        // Size scaling stays inside the fixed capsule height envelope.
+        let font_row = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
+        self.draw_divider(card.x + 12.0, font_row.y, card.w - 24.0, theme);
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, font_row, IconKind::Lyrics,
+            "界面字体", "同时应用于灵动岛与设置界面，即时生效",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 296.0,
+        );
+        let btn_plus = Rect {
+            x: font_row.x + font_row.w - 60.0,
+            y: font_row.y + (row_h - 24.0) * 0.5,
+            w: 24.0,
+            h: 24.0,
+        };
+        let val_rect = Rect {
+            x: btn_plus.x - 52.0,
+            y: btn_plus.y,
+            w: 50.0,
+            h: 24.0,
+        };
+        let btn_minus = Rect { x: val_rect.x - 26.0, y: btn_plus.y, w: 24.0, h: 24.0 };
+        let dd_font = Rect {
+            x: btn_minus.x - 148.0,
+            y: font_row.y + (row_h - 26.0) * 0.5,
+            w: 140.0,
+            h: 26.0,
+        };
+        self.zones.push(HitZone { id: ControlId::BtnUiFontSizeMinus, rect: btn_minus });
+        self.zones.push(HitZone { id: ControlId::BtnUiFontSizePlus, rect: btn_plus });
+        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::UiFont), rect: dd_font });
+        let font_label = if cfg.ui_font_family.is_empty() {
+            "系统默认"
+        } else {
+            cfg.ui_font_family.as_str()
+        };
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd_font, font_label,
+            matches!(self.open_dropdown, Some((DropdownKind::UiFont, _))),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::UiFont)),
+            theme, &self.fmt_nav,
+        );
+        draw_stepper_button(
+            &self.dc, btn_minus, "-",
+            self.hovered == Some(ControlId::BtnUiFontSizeMinus), theme, &self.fmt_btn,
+        );
+        draw_text_s(
+            &self.dc, &format!("{} px", cfg.ui_font_size_px), &self.fmt_badge,
+            val_rect, theme.text_primary,
+        );
+        draw_stepper_button(
+            &self.dc, btn_plus, "+",
+            self.hovered == Some(ControlId::BtnUiFontSizePlus), theme, &self.fmt_btn,
+        );
+        self.push_reset_btn(font_row, ResetField::UiFont, cfg, theme);
 
         let update_card = Rect { x: cx, y: card.y + card.h + 12.0, w: cw, h: row_h };
         draw_card(&self.dc, update_card, theme);

@@ -5,8 +5,9 @@ pub mod svg;
 
 use std::mem::size_of;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
-use windows::core::{s, Interface, Result, HSTRING};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use windows::core::{s, w, Interface, Result, HSTRING};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -23,8 +24,10 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
+use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -39,6 +42,96 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::GetCurrentProcess;
+
+use crate::config::{
+    UI_FONT_SIZE_PX_DEFAULT, UI_FONT_SIZE_PX_MAX, UI_FONT_SIZE_PX_MIN,
+};
+
+static UI_FONT_FAMILY: RwLock<String> = RwLock::new(String::new());
+static UI_FONT_SIZE_PX: AtomicU32 = AtomicU32::new(UI_FONT_SIZE_PX_DEFAULT);
+/// Bumped whenever the shared font actually changes; windows rebuild cached formats on change.
+static UI_FONT_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// Current font generation (monotonic). Cached DirectWrite formats must be rebuilt on change.
+pub fn ui_font_generation() -> u32 {
+    UI_FONT_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Sets the shared UI font used by newly created DirectWrite formats (island + settings).
+/// Empty family keeps each caller's native default; size scales the WacDesign type scale.
+pub fn set_ui_font(family: &str, size_px: u32) {
+    let size = size_px.clamp(UI_FONT_SIZE_PX_MIN, UI_FONT_SIZE_PX_MAX);
+    let trimmed = family.trim();
+    // Cheap no-op path: render entry points call this every frame.
+    let unchanged = UI_FONT_SIZE_PX.load(Ordering::Relaxed) == size
+        && UI_FONT_FAMILY
+            .read()
+            .map(|guard| guard.as_str() == trimmed)
+            .unwrap_or(true);
+    if unchanged {
+        return;
+    }
+    let mut changed = UI_FONT_SIZE_PX.swap(size, Ordering::Relaxed) != size;
+    if let Ok(mut guard) = UI_FONT_FAMILY.write() {
+        if guard.as_str() != trimmed {
+            guard.clear();
+            guard.push_str(trimmed);
+            changed = true;
+        }
+    }
+    if changed {
+        UI_FONT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Enumerates installed font families (en-US name preferred) for the settings dropdown.
+pub fn installed_font_families() -> Vec<String> {
+    let mut names = Vec::new();
+    unsafe {
+        let factory: IDWriteFactory = match DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) {
+            Ok(factory) => factory,
+            Err(_) => return names,
+        };
+        let mut collection: Option<IDWriteFontCollection> = None;
+        if factory.GetSystemFontCollection(&mut collection, false).is_err() {
+            return names;
+        }
+        let Some(collection) = collection else {
+            return names;
+        };
+        for i in 0..collection.GetFontFamilyCount() {
+            let Ok(family) = collection.GetFontFamily(i) else {
+                continue;
+            };
+            let Ok(strings) = family.GetFamilyNames() else {
+                continue;
+            };
+            let mut idx = 0u32;
+            let mut exists = BOOL(0);
+            let _ = strings.FindLocaleName(w!("en-US"), &mut idx, &mut exists);
+            if !exists.as_bool() {
+                idx = 0;
+            }
+            let Ok(len) = strings.GetStringLength(idx) else {
+                continue;
+            };
+            if len == 0 || len > 256 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            if strings.GetString(idx, &mut buf).is_err() {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if !name.trim().is_empty() {
+                names.push(name);
+            }
+        }
+    }
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
 
 /// Shared hardware-accelerated GPU engine (D3D11 + DXGI + Direct2D 1.3 + DirectWrite).
 pub struct GpuContext {
@@ -243,6 +336,19 @@ impl GpuContext {
         v_align: DWRITE_PARAGRAPH_ALIGNMENT,
         ellipsis: bool,
     ) -> Result<IDWriteTextFormat> {
+        let font_override = UI_FONT_FAMILY
+            .read()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let family = if font_override.is_empty() {
+            family
+        } else {
+            font_override.as_str()
+        };
+        let scale = UI_FONT_SIZE_PX.load(Ordering::Relaxed) as f32
+            / UI_FONT_SIZE_PX_DEFAULT as f32;
+        let size = size * scale;
         unsafe {
             let fmt = self.dwrite_factory.CreateTextFormat(
                 &HSTRING::from(family),
@@ -484,4 +590,59 @@ pub fn get_process_memory_mb() -> (f32, f32) {
         }
     }
     (0.0, 0.0)
+}
+
+#[cfg(test)]
+mod ui_font_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    // Font settings are process-global; serialize tests that mutate them.
+    static FONT_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn generation_bumps_only_on_actual_font_change() {
+        let _guard = FONT_LOCK.lock().unwrap();
+        set_ui_font("", UI_FONT_SIZE_PX_DEFAULT);
+        let base = ui_font_generation();
+
+        set_ui_font("", UI_FONT_SIZE_PX_DEFAULT);
+        assert_eq!(
+            ui_font_generation(),
+            base,
+            "identical font must not trigger a rebuild"
+        );
+
+        set_ui_font("Consolas", UI_FONT_SIZE_PX_DEFAULT);
+        assert_eq!(
+            ui_font_generation(),
+            base + 1,
+            "family change must trigger a rebuild"
+        );
+
+        set_ui_font("Consolas", UI_FONT_SIZE_PX_DEFAULT + 1);
+        assert_eq!(
+            ui_font_generation(),
+            base + 2,
+            "size change must trigger a rebuild"
+        );
+
+        set_ui_font("Consolas", UI_FONT_SIZE_PX_DEFAULT + 1);
+        assert_eq!(
+            ui_font_generation(),
+            base + 2,
+            "identical values must not trigger a rebuild"
+        );
+
+        set_ui_font("", UI_FONT_SIZE_PX_MAX + 10);
+        assert_eq!(
+            UI_FONT_SIZE_PX.load(Ordering::Relaxed),
+            UI_FONT_SIZE_PX_MAX,
+            "size is clamped"
+        );
+        assert_eq!(ui_font_generation(), base + 3);
+
+        // Restore process-global defaults for other tests.
+        set_ui_font("", UI_FONT_SIZE_PX_DEFAULT);
+    }
 }
