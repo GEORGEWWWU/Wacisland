@@ -1408,6 +1408,16 @@ impl IslandRenderer {
         }
     }
 
+    pub fn system_notice_min_width(&self, gpu:&GpuContext, notice:&SystemNotice)->f32 {
+        let minimum=match notice.kind {
+            NoticeKind::Input=>160.0, NoticeKind::Volume=>228.0,
+            NoticeKind::UsbInserted|NoticeKind::UsbRemoved=>220.0,
+            NoticeKind::NetworkConnected|NoticeKind::NetworkDisconnected=>200.0,
+        };
+        if notice.kind==NoticeKind::Volume { return minimum; }
+        (Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text)+48.0).clamp(minimum,440.0)
+    }
+
     fn draw_system_notice_content(&mut self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, notice: &SystemNotice, pill: Rect, gpu:&GpuContext) {
         let dark = cfg.is_dark_effective();
         let tone = if dark { 0.96 } else { 0.10 };
@@ -1423,7 +1433,7 @@ impl IslandRenderer {
         unsafe { self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96)); }
         if notice.kind == NoticeKind::Volume {
             let x = pill.x + 34.0;
-            let w = (pill.w - 88.0).max(4.0);
+            let w = (pill.w - 92.0).max(4.0);
             let rect = |width| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 3.0, right: x + width, bottom: cy + 3.0 }, radiusX: 3.0, radiusY: 3.0 };
             unsafe {
                 self.solid_brush.SetColor(&rgba(tone, tone, tone, if dark { 0.20 } else { 0.14 }));
@@ -1435,7 +1445,7 @@ impl IslandRenderer {
                 }
             }
             unsafe { self.solid_brush.SetColor(&rgba(tone,tone,tone,0.96)); }
-            draw_text(dc,&format!("{}%",notice.percent),&self.fmt_compact_lyric_leading,Rect{x:x+w+8.0,y:pill.y-0.3,w:42.0,h:pill.h}.d2d(),&self.solid_brush);
+            draw_text(dc,&format!("{}%",notice.percent),&self.fmt_toast_app,Rect{x:pill.x+pill.w-50.0,y:pill.y-0.3,w:38.0,h:pill.h}.d2d(),&self.solid_brush);
         } else {
             draw_text(dc, &notice.text, &self.fmt_compact_lyric_leading,
                 Rect { x: pill.x + 32.0, y: pill.y - 0.3, w: (pill.w - 40.0).max(0.0), h: pill.h }.d2d(), &self.solid_brush);

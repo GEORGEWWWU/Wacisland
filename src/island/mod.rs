@@ -361,6 +361,8 @@ pub struct IslandWindow {
     toast_expires_at: Option<Instant>,
     active_banner: Option<Banner>,
     banner_width:f32,
+    banner_min_width:f32,
+    pending_banner_min_width:f32,
     pending_banner: Option<Banner>,
     banner_phase: u8,
     banner_phase_at: Instant,
@@ -606,6 +608,8 @@ impl IslandWindow {
                 toast_expires_at: None,
                 active_banner: None,
                 banner_width:0.0,
+                banner_min_width:0.0,
+                pending_banner_min_width:0.0,
                 pending_banner:None,
                 banner_phase:0,
                 banner_phase_at:Instant::now(),
@@ -650,15 +654,15 @@ impl IslandWindow {
     }
 
     pub fn show_power_banner(&mut self, banner: PowerBanner) {
-        self.show_banner(Banner::Power(banner));
+        self.show_banner(Banner::Power(banner),228.0);
     }
 
     pub fn show_system_notice(&mut self, notice: SystemNotice, gpu: &GpuContext) {
-        let _ = gpu;
-        self.show_banner(Banner::System(notice));
+        let minimum=self.renderer.system_notice_min_width(gpu,&notice);
+        self.show_banner(Banner::System(notice),minimum);
     }
 
-    fn show_banner(&mut self, banner: Banner) {
+    fn show_banner(&mut self, banner: Banner, minimum:f32) {
         if self.active_banner.is_none() { self.banner_width=self.width_spring.value; }
         if self.dragging_seek {
             unsafe { let _ = ReleaseCapture(); }
@@ -674,8 +678,10 @@ impl IslandWindow {
             (Some(Banner::System(old)), Banner::System(new)) if old.kind == crate::system_events::NoticeKind::Volume && new.kind == old.kind);
         if volume_update && self.banner_phase != 1 {
             self.banner_expires_at=Some(Instant::now()+Duration::from_millis(banner.duration_ms()));
+            self.banner_min_width=minimum;
             self.active_banner=Some(banner);
         } else {
+            self.pending_banner_min_width=minimum;
             self.pending_banner=Some(banner);
             self.banner_expires_at=None;
             if self.banner_phase != 1 {
@@ -683,6 +689,7 @@ impl IslandWindow {
                 self.banner_phase=if self.is_visible { 1 } else { 2 };
                 self.banner_phase_at=Instant::now();
                 if !self.is_visible {
+                    self.banner_min_width=self.pending_banner_min_width;
                     self.active_banner=self.pending_banner.take();
                     self.banner_expires_at=self.active_banner.as_ref().map(|b| Instant::now()+Duration::from_millis(b.duration_ms()));
                     self.banner_opacity=0.0;
@@ -1716,6 +1723,7 @@ impl IslandWindow {
             self.banner_opacity=if self.banner_phase==1 { self.banner_fade_from*(1.0-eased) } else { eased };
             if u>=1.0 {
                 if self.banner_phase==1 {
+                    self.banner_min_width=self.pending_banner_min_width;
                     self.active_banner=self.pending_banner.take();
                     self.banner_expires_at=self.active_banner.as_ref().map(|b| Instant::now()+Duration::from_millis(b.duration_ms()));
                     if self.active_banner.is_none() && self.active_toast.is_none()
@@ -2142,7 +2150,7 @@ impl IslandWindow {
             (0.0, false)
         };
         let (mut target_w, target_h, target_r, target_morph) = if self.active_banner.is_some() {
-            (self.banner_width, 36.0, 18.0, 0.0)
+            (self.banner_width.max(self.banner_min_width), 36.0, 18.0, 0.0)
         } else if let Some(ref notif) = self.active_toast {
             let max_toast_w = if side_mode { SIDE_CANVAS_W - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
             let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
