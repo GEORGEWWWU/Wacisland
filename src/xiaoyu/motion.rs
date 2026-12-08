@@ -87,15 +87,15 @@ pub enum XiaoyuChatWave {
 /// Snapshot passed to `IslandRenderer` for zero-allocation GPU drawing.
 /// Represents ONE single continuous Xiaoyu across compact, morphing, and expanded states.
 #[derive(Debug, Clone, Copy)]
-pub struct XiaoyuFrame {
+pub struct XiaoyuFrame<'a> {
     pub visible: bool,
     pub rig: SolvedRig,
     pub expression: Expression,
     pub eye_openness: f32,
     pub vfx_time: f32,
     pub vfx_pop: f32,
-    pub greeting: Option<&'static str>,
-    pub expanded_greeting: Option<&'static str>,
+    pub greeting: Option<&'a str>,
+    pub expanded_greeting: Option<&'a str>,
     pub chat_wave: XiaoyuChatWave,
     pub chat_wave_elapsed: f32,
 }
@@ -139,6 +139,12 @@ impl TinyRng {
 /// - Simulates organic mood inertia, 1-minute inactivity sleep -> wake yawn -> stretch -> chat
 /// - Coordinates time-of-day greetings & continuous periodic companionship chatting
 pub struct XiaoyuController {
+    agent: super::agent::OfflineAgent,
+    context_text: String,
+    context_active: bool,
+    context_expanded: String,
+    context_requested: bool,
+    context_checked_chat: bool,
     lifecycle: XiaoyuLifecycle,
     rig: XiaoyuRig,
     expr: ExpressionState,
@@ -182,6 +188,9 @@ pub struct XiaoyuController {
 impl XiaoyuController {
     pub fn new(seed: u64) -> Self {
         Self {
+            agent: super::agent::OfflineAgent::default(),
+            context_text:String::new(), context_active:false,
+            context_expanded:String::new(),context_requested:false,context_checked_chat:false,
             lifecycle: XiaoyuLifecycle::Hidden,
             rig: XiaoyuRig::new(),
             expr: ExpressionState::new(Expression::Neutral),
@@ -237,11 +246,12 @@ impl XiaoyuController {
         self.expr.current
     }
 
-    pub fn active_greeting(&self) -> Option<&'static str> {
-        self.greeting_text
+    pub fn active_greeting(&self) -> Option<&str> {
+        self.greeting_text.map(|text| if self.context_active { self.context_text.as_str() } else { text })
     }
 
-    pub fn expanded_greeting(&self) -> Option<&'static str> {
+    pub fn expanded_greeting(&self) -> Option<&str> {
+        if !self.context_expanded.is_empty() { return Some(&self.context_expanded); }
         self.expanded_greeting_text
     }
 
@@ -249,8 +259,12 @@ impl XiaoyuController {
     /// Picks a fresh personal greeting when expanded ("Hi~ 还忙吗？", "你总算来看我啦~", etc.).
     pub fn on_expanded_changed(&mut self, expanded: bool) {
         self.notify_user_activity();
+        self.context_expanded.clear();
+        self.context_requested=expanded;
         if !expanded {
             self.expanded_greeting_text = None;
+        self.context_expanded.clear();
+        self.context_requested=false;
             return;
         }
         if !self.is_visible() || self.is_exiting() {
@@ -280,11 +294,39 @@ impl XiaoyuController {
         }
     }
 
+    /// Invoked from the existing animation tick, but decisions run only at a chat
+    /// boundary or in response to expansion. No per-frame fact clones/allocations.
+    pub fn offer_context(&mut self, context:&super::agent::AgentContext<'_>) {
+        use super::agent::{DecisionProvider,Trigger};
+        if self.lifecycle!=XiaoyuLifecycle::Active {return;}
+        let asked=self.context_requested;
+        let ready= !matches!(self.action,ActionKind::DeepSleep|ActionKind::WakeYawn|ActionKind::Stretch|ActionKind::WaveGreet{..})
+            && self.wake_follow_up==WakeFollowUp::None
+            && (self.chat_cooldown<=0.0 || !self.greeted_since_enter)
+            && self.action==ActionKind::IdleBreathe && self.phase_elapsed>=1.5;
+        if !asked && (!ready || self.context_checked_chat) {return;}
+        if !asked { self.context_checked_chat=true; }
+        self.context_requested=false;
+        if let Some(reply)=self.agent.decide(context,if asked {Trigger::Asked}else{Trigger::Ambient}) {
+            if asked {
+                self.context_expanded=reply.text;
+                self.expr.set(reply.expression);
+            } else {
+                self.start_chat("",reply.expression);
+                self.context_text=reply.text;
+                self.phase_duration=(2.4+self.context_text.chars().count() as f32*0.13).clamp(4.65,7.5);
+                self.context_active=true;
+                self.chat_cooldown=self.rng.range(20.0,30.0);
+                self.greeted_since_enter=true;
+            }
+        }
+    }
+
     /// Greeting phrase that should currently hold the compact pill widened.
     /// Releases slightly after wave-out begins so pill contraction and character peel stay in sync.
-    pub fn compact_width_greeting(&self) -> Option<&'static str> {
+    pub fn compact_width_greeting(&self) -> Option<&str> {
         if self.pill_wants_chat_width {
-            self.greeting_text
+            self.active_greeting()
         } else {
             None
         }
@@ -325,6 +367,8 @@ impl XiaoyuController {
         self.lifecycle = XiaoyuLifecycle::Hidden;
         self.greeting_text = None;
         self.expanded_greeting_text = None;
+        self.context_expanded.clear();
+        self.context_requested=false;
         self.chat_wave = XiaoyuChatWave::None;
         self.chat_wave_elapsed = 0.0;
         self.pill_wants_chat_width = false;
@@ -354,6 +398,8 @@ impl XiaoyuController {
         self.phase_elapsed = 0.0;
         self.greeting_text = None;
         self.expanded_greeting_text = None;
+        self.context_expanded.clear();
+        self.context_requested=false;
         self.chat_wave = XiaoyuChatWave::None;
         self.chat_wave_elapsed = 0.0;
         self.pill_wants_chat_width = false;
@@ -442,6 +488,8 @@ impl XiaoyuController {
         self.phase_elapsed = 0.0;
         self.greeting_text = None;
         self.expanded_greeting_text = None;
+        self.context_expanded.clear();
+        self.context_requested=false;
         self.chat_wave = XiaoyuChatWave::None;
         self.chat_wave_elapsed = 0.0;
         self.pill_wants_chat_width = false;
@@ -520,7 +568,7 @@ impl XiaoyuController {
         pill_h: f32,
         morph_t: f32,
         side_stage: Option<(f32, bool)>,
-    ) -> XiaoyuFrame {
+    ) -> XiaoyuFrame<'_> {
         let p = smoothstep(0.0, 1.0, clamp01(morph_t));
         let unit_dip = if side_stage.is_some() {
             XIAOYU_COMPACT_UNIT_DIP
@@ -591,8 +639,8 @@ impl XiaoyuController {
             eye_openness: self.expr.eye_openness,
             vfx_time: self.expr.vfx_time,
             vfx_pop: self.expr.vfx_pop(),
-            greeting: self.greeting_text,
-            expanded_greeting: self.expanded_greeting_text,
+            greeting: self.active_greeting(),
+            expanded_greeting: self.expanded_greeting(),
             chat_wave: self.chat_wave,
             chat_wave_elapsed: self.chat_wave_elapsed,
         }
@@ -606,7 +654,7 @@ impl XiaoyuController {
         stage_origin_y: f32,
         unit_dip: f32,
         x_motion_scale: f32,
-    ) -> XiaoyuFrame {
+    ) -> XiaoyuFrame<'_> {
         let y_scale = unit_dip / XIAOYU_COMPACT_UNIT_DIP;
         let solved = self.rig.solve_current(
             stage_origin_x,
@@ -622,8 +670,8 @@ impl XiaoyuController {
             eye_openness: self.expr.eye_openness,
             vfx_time: self.expr.vfx_time,
             vfx_pop: self.expr.vfx_pop(),
-            greeting: self.greeting_text,
-            expanded_greeting: self.expanded_greeting_text,
+            greeting: self.active_greeting(),
+            expanded_greeting: self.expanded_greeting(),
             chat_wave: self.chat_wave,
             chat_wave_elapsed: self.chat_wave_elapsed,
         }
@@ -1229,6 +1277,8 @@ impl XiaoyuController {
     }
 
     fn start_chat(&mut self, text: &'static str, expr: Expression) {
+        self.context_active=false;
+        self.context_checked_chat=false;
         self.greeting_text = Some(text);
         self.chat_wave = XiaoyuChatWave::Entering;
         self.chat_wave_elapsed = 0.0;
@@ -1643,7 +1693,7 @@ mod tests {
             // Keep awake with periodic activity
             ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 14, 15, false);
             if let Some(msg) = ctrl.active_greeting() {
-                distinct_chats.insert(msg);
+                distinct_chats.insert(msg.to_owned());
             }
         }
         assert!(
@@ -1651,6 +1701,35 @@ mod tests {
             "expected Xiaoyu to chat again after initial greeting, only saw {:?}",
             distinct_chats
         );
+    }
+
+    #[test]
+    fn offline_context_reaches_compact_and_expanded_speech_without_leaking_old_text() {
+        use crate::xiaoyu::agent::AgentContext;
+        let now=std::time::Instant::now();
+        let mut cfg=crate::config::AppConfig::default();cfg.weather_widget_enabled=true;
+        let mut widgets=crate::widgets::WidgetSnapshot::default();
+        widgets.weather=crate::weather::WeatherData{valid:true,fetched_at:Some(now),city:"屯昌".into(),
+            icon:crate::weather::WeatherIcon::Rain,temp_c:24.0,feels_like_c:24.0,humidity:65,..Default::default()};
+        let media=crate::smtc::MediaSnapshot::default();
+        let mut ctrl=XiaoyuController::new(789);
+        ctrl.start_enter_with_style(EnterStyle::JumpScare,XIAOYU_COMPACT_REST_W);
+        let mut spoke=false;
+        for i in 0..3600 {
+            ctrl.offer_context(&AgentContext{now:now+std::time::Duration::from_secs_f32(i as f32/60.0),day:20261208,
+                hour:9,minute:30,config:&cfg,widgets:&widgets,media:&media});
+            ctrl.tick(1.0/60.0,XIAOYU_COMPACT_REST_W,9,30,false);
+            spoke|=ctrl.active_greeting().is_some_and(|s|s.contains("屯昌"));
+        }
+        assert!(spoke,"weather reply must flow through the actual chat scheduler");
+        ctrl.on_expanded_changed(true);
+        ctrl.offer_context(&AgentContext{now:now+std::time::Duration::from_secs(180),day:20261208,
+            hour:9,minute:33,config:&cfg,widgets:&widgets,media:&media});
+        assert!(ctrl.expanded_greeting().unwrap().contains("屯昌"));
+        ctrl.on_expanded_changed(false);
+        assert!(ctrl.expanded_greeting().is_none());
+        ctrl.hide_immediately();
+        assert!(ctrl.active_greeting().is_none());
     }
 
     #[test]

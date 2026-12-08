@@ -1078,10 +1078,10 @@ pub struct IslandRenderer {
     cached_lyric_text: String,
     cached_lyric_utf16: Vec<u16>,
     cached_lyric_width: f32,
-    cached_xiaoyu_greeting: &'static str,
+    cached_xiaoyu_greeting: String,
     cached_xiaoyu_greeting_utf16: Vec<u16>,
     cached_xiaoyu_greeting_width: f32,
-    cached_xiaoyu_exp_headline: &'static str,
+    cached_xiaoyu_exp_headline: String,
     cached_xiaoyu_exp_subline: String,
     cached_xiaoyu_exp_width: f32,
     xiaoyu_wave_cache: CachedWaveLayout,
@@ -1286,10 +1286,10 @@ impl IslandRenderer {
             cached_lyric_text: String::new(),
             cached_lyric_utf16: Vec::new(),
             cached_lyric_width: 0.0,
-            cached_xiaoyu_greeting: "",
+            cached_xiaoyu_greeting: String::new(),
             cached_xiaoyu_greeting_utf16: Vec::new(),
             cached_xiaoyu_greeting_width: 0.0,
-            cached_xiaoyu_exp_headline: "",
+            cached_xiaoyu_exp_headline: String::new(),
             cached_xiaoyu_exp_subline: String::new(),
             cached_xiaoyu_exp_width: 312.0,
             xiaoyu_wave_cache: CachedWaveLayout::default(),
@@ -2101,7 +2101,7 @@ impl IslandRenderer {
     }
 
     /// Measures and caches the horizontal width (in DIPs) and UTF-16 buffer of a Xiaoyu greeting phrase.
-    pub fn measure_xiaoyu_greeting_width(&mut self, gpu: &GpuContext, text: &'static str) -> f32 {
+    pub fn measure_xiaoyu_greeting_width(&mut self, gpu: &GpuContext, text: &str) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
@@ -2128,7 +2128,7 @@ impl IslandRenderer {
                 (text.chars().count() as f32) * 11.5
             }
         };
-        self.cached_xiaoyu_greeting = text;
+        self.cached_xiaoyu_greeting.clear(); self.cached_xiaoyu_greeting.push_str(text);
         self.cached_xiaoyu_greeting_width = w;
         w
     }
@@ -2138,7 +2138,7 @@ impl IslandRenderer {
     pub fn measure_xiaoyu_expanded_width(
         &mut self,
         gpu: &GpuContext,
-        headline: &'static str,
+        headline: &str,
         subline: &str,
     ) -> f32 {
         if self.cached_xiaoyu_exp_headline == headline
@@ -2162,8 +2162,8 @@ impl IslandRenderer {
         let hw = measure(headline, &self.fmt_exp_title, 14.0);
         let sw = measure(subline, &self.fmt_idle_sub, 10.5);
         // Left Xiaoyu showcase lane (78dp) + full text width + 14dp breathing + right gear lane (46dp)
-        let needed = (78.0 + hw.max(sw) + 60.0).clamp(306.0, 420.0);
-        self.cached_xiaoyu_exp_headline = headline;
+        let needed = (78.0 + hw.max(sw) + 60.0).clamp(306.0, 580.0);
+        self.cached_xiaoyu_exp_headline.clear(); self.cached_xiaoyu_exp_headline.push_str(headline);
         self.cached_xiaoyu_exp_subline.clear();
         self.cached_xiaoyu_exp_subline.push_str(subline);
         self.cached_xiaoyu_exp_width = needed;
@@ -2173,11 +2173,11 @@ impl IslandRenderer {
     /// Releases cached Xiaoyu vector geometries & buffers immediately when Xiaoyu becomes dormant.
     pub fn release_xiaoyu_resources(&mut self) {
         self.xiaoyu_renderer.clear();
-        self.cached_xiaoyu_greeting = "";
+        self.cached_xiaoyu_greeting.clear();
         self.cached_xiaoyu_greeting_utf16.clear();
         self.cached_xiaoyu_greeting_utf16.shrink_to_fit();
         self.cached_xiaoyu_greeting_width = 0.0;
-        self.cached_xiaoyu_exp_headline = "";
+        self.cached_xiaoyu_exp_headline.clear();
         self.cached_xiaoyu_exp_subline.clear();
         self.cached_xiaoyu_exp_subline.shrink_to_fit();
         self.cached_xiaoyu_exp_width = 312.0;
@@ -3411,7 +3411,7 @@ impl IslandRenderer {
                         .SetColor(&rgba(tone, tone, tone, 0.95 * alpha));
                 }
                 if self.cached_xiaoyu_greeting != greeting {
-                    self.cached_xiaoyu_greeting = greeting;
+                    self.cached_xiaoyu_greeting.clear(); self.cached_xiaoyu_greeting.push_str(greeting);
                     self.cached_xiaoyu_greeting_utf16.clear();
                     self.cached_xiaoyu_greeting_utf16
                         .extend(greeting.encode_utf16());

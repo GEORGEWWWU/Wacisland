@@ -1151,11 +1151,11 @@ impl IslandWindow {
             && matches!(self.lyric_current, LyricSlotOwned::Countdown)
     }
 
-    fn xiaoyu_headline(&self) -> &'static str {
-        self.xiaoyu
+    fn xiaoyu_headline(xiaoyu: &crate::xiaoyu::XiaoyuController) -> &str {
+        xiaoyu
             .expanded_greeting()
-            .or_else(|| self.xiaoyu.active_greeting())
-            .unwrap_or_else(|| self.xiaoyu.current_expression().expanded_title_zh())
+            .or_else(|| xiaoyu.active_greeting())
+            .unwrap_or_else(|| xiaoyu.current_expression().expanded_title_zh())
     }
 
     /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
@@ -1950,11 +1950,18 @@ impl IslandWindow {
 
         if self.xiaoyu.is_visible() {
             let st = unsafe { GetLocalTime() };
+            if self.active_banner.is_none() && !self.xiaoyu.is_exiting() {
+                self.xiaoyu.offer_context(&crate::xiaoyu::agent::AgentContext {
+                    now, day: u32::from(st.wYear)*10000+u32::from(st.wMonth)*100+u32::from(st.wDay),
+                    hour:st.wHour, minute:st.wMinute, config:cfg,
+                    widgets:self.widget_monitor.snapshot(),media,
+                });
+            }
             // Always feed COMPACT width (never expanded width!) so Xiaoyu never roams past compact pill edges
             let compact_stage_w = if !side_mode && !self.xiaoyu.is_exiting() {
                 if let Some(greeting) = self.xiaoyu.compact_width_greeting() {
                     let gw = self.renderer.measure_xiaoyu_greeting_width(gpu, greeting);
-                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 260.0)
+                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 480.0)
                 } else {
                     XIAOYU_COMPACT_REST_W
                 }
@@ -2034,7 +2041,7 @@ impl IslandWindow {
             let w = if !self.xiaoyu.is_exiting() {
                 if let Some(greeting) = self.xiaoyu.compact_width_greeting() {
                     let gw = self.renderer.measure_xiaoyu_greeting_width(gpu, greeting);
-                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 260.0)
+                    (42.0 + gw + 14.0).clamp(XIAOYU_COMPACT_REST_W, 480.0)
                 } else {
                     XIAOYU_COMPACT_REST_W
                 }
@@ -2112,7 +2119,7 @@ impl IslandWindow {
                 };
                 side_media_width(content_w, cfg.show_visualizer)
                     .min((side_canvas_limit - 2.0).max(MINI_SIZE))
-            } else if let Some(headline) = self.xiaoyu.is_visible().then(|| self.xiaoyu_headline())
+            } else if let Some(headline) = self.xiaoyu.is_visible().then(|| Self::xiaoyu_headline(&self.xiaoyu))
             {
                 82.0 + self.renderer.measure_xiaoyu_greeting_width(gpu, headline)
             } else {
@@ -2129,7 +2136,7 @@ impl IslandWindow {
         } else if media.has_session {
             (cfg.expanded_width, 142.0, 28.0)
         } else if self.xiaoyu.is_visible() {
-            let headline = self.xiaoyu_headline();
+            let headline = Self::xiaoyu_headline(&self.xiaoyu);
             let subline = current_xiaoyu_subline(cfg.use_24h_time);
             let ew = self
                 .renderer

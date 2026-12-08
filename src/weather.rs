@@ -170,6 +170,7 @@ pub struct DailyForecast {
 #[derive(Debug, Clone)]
 pub struct WeatherData {
     pub valid: bool,
+    pub fetched_at: Option<Instant>,
     pub city: String,
     pub condition: String,
     pub icon: WeatherIcon,
@@ -192,6 +193,7 @@ impl Default for WeatherData {
     fn default() -> Self {
         Self {
             valid: false,
+            fetched_at: None,
             city: String::new(),
             condition: String::new(),
             icon: WeatherIcon::ClearDay,
@@ -370,7 +372,8 @@ impl WeatherService {
                     if let Ok(mut guard) = shared.lock() {
                         guard.in_flight = false;
                         match result {
-                            Ok(data) => {
+                            Ok(mut data) => {
+                                data.fetched_at=Some(Instant::now());
                                 guard.data = data;
                                 guard.last_fetched_at = Some(Instant::now());
                                 guard.last_failed_at = None;
@@ -1093,6 +1096,7 @@ fn fetch_open_meteo(
     );
     Ok(WeatherData {
         valid: true,
+        fetched_at: None,
         city: city.to_string(),
         condition: cond.to_string(),
         icon,
@@ -1184,6 +1188,7 @@ fn fetch_qweather(
 
     Ok(WeatherData {
         valid: true,
+        fetched_at: None,
         city: city.to_string(),
         condition: text.to_string(),
         icon,
@@ -1268,6 +1273,7 @@ fn fetch_openweathermap(
 
     Ok(WeatherData {
         valid: true,
+        fetched_at: None,
         city: city.to_string(),
         condition: cond.to_string(),
         icon,
@@ -1375,6 +1381,7 @@ mod tests {
     fn formats_weather_combinations_cleanly() {
         let data = WeatherData {
             valid: true,
+        fetched_at: None,
             city: "上海".to_string(),
             condition: "晴".to_string(),
             icon: WeatherIcon::ClearDay,
