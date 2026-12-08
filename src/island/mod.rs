@@ -1305,10 +1305,14 @@ impl IslandWindow {
 
         if inside || self.dragging_seek {
             self.outside_mouse_down = false;
-            let hovered_target = if !self.expanded && !cfg.island_position.is_side() {
-                layout
-                    .widget_at(lx, ly)
-                    .map_or(crate::widgets::ExpandedTarget::Base, crate::widgets::ExpandedTarget::Widget)
+            let hovered_target = if !self.expanded {
+                if !cfg.island_position.is_side() && cfg.widget_expand_enabled {
+                    layout
+                        .widget_at(lx, ly)
+                        .map_or(crate::widgets::ExpandedTarget::Base, crate::widgets::ExpandedTarget::Widget)
+                } else {
+                    crate::widgets::ExpandedTarget::Base
+                }
             } else {
                 self.pending_expand_target
             };
@@ -1543,7 +1547,7 @@ impl IslandWindow {
             }
             HitTarget::PillBody => {
                 if !self.expanded {
-                    self.expanded_target = if cfg.island_position.is_side() {
+                    self.expanded_target = if cfg.island_position.is_side() || !cfg.widget_expand_enabled {
                         crate::widgets::ExpandedTarget::Base
                     } else {
                         self.renderer.layout.widget_at(lx, ly).map_or(
@@ -1898,7 +1902,7 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Network => cfg.network_widget_enabled,
                 crate::widgets::WidgetKind::Weather => cfg.weather_widget_enabled,
             };
-            if side_mode || !enabled {
+            if side_mode || !enabled || !cfg.widget_expand_enabled {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
             }
         }

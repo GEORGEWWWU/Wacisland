@@ -224,6 +224,7 @@ pub struct AppConfig {
     pub expand_delay_ms: u32,
     pub collapse_delay_ms: u32,
     pub mouse_passthrough: bool,
+    pub widget_expand_enabled: bool,
     pub idle_content: IdleContent,
     pub side_idle_content: SideIdleContent,
     pub use_24h_time: bool,
@@ -319,6 +320,7 @@ impl Default for AppConfig {
             expand_delay_ms: 100,
             collapse_delay_ms: 300,
             mouse_passthrough: false,
+            widget_expand_enabled: true,
             idle_content: IdleContent::Xiaoyu,
             side_idle_content: SideIdleContent::Xiaoyu,
             use_24h_time: true,
@@ -762,6 +764,17 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize mouse_passthrough");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize mouse_passthrough");
         assert!(parsed.mouse_passthrough);
+    }
+
+    #[test]
+    fn widget_expand_enabled_defaults_on_and_round_trips() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.widget_expand_enabled);
+        cfg.widget_expand_enabled = false;
+        let json = serde_json::to_string(&cfg).expect("serialize widget_expand_enabled");
+        let parsed: AppConfig =
+            serde_json::from_str(&json).expect("deserialize widget_expand_enabled");
+        assert!(!parsed.widget_expand_enabled);
     }
 
     #[test]
