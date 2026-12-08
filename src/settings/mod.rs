@@ -997,6 +997,28 @@ pub enum SettingsAction {
     CheckUpdates,
 }
 
+// All click mutations commit here, including early returns from dropdown/reset paths.
+// Sliders retain their existing one-write-on-release behavior.
+fn persist_click_change(action: SettingsAction, dragging_slider: bool, save: impl FnOnce()) {
+    if matches!(action, SettingsAction::ConfigChanged) && !dragging_slider { save(); }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    #[test]
+    fn click_changes_save_once_while_navigation_and_slider_motion_do_not() {
+        let writes = std::cell::Cell::new(0);
+        for action in [SettingsAction::None, SettingsAction::CheckUpdates, SettingsAction::CloseRequested] {
+            persist_click_change(action, false, || writes.set(writes.get()+1));
+        }
+        persist_click_change(SettingsAction::ConfigChanged, true, || writes.set(writes.get()+1));
+        assert_eq!(writes.get(), 0);
+        persist_click_change(SettingsAction::ConfigChanged, false, || writes.set(writes.get()+1));
+        assert_eq!(writes.get(), 1);
+    }
+}
+
 /// On-demand modern Fluent 2 / Glass Settings Window.
 /// Completely destroyed when closed -> 0 bytes resident RAM when idle!
 pub struct SettingsWindow {
@@ -1508,6 +1530,14 @@ impl SettingsWindow {
     pub fn on_lbutton_down(
         &mut self, x_px: i32, y_px: i32, cfg: &mut AppConfig, island: HWND,
     ) -> SettingsAction {
+        let action = self.apply_lbutton_down(x_px, y_px, cfg, island);
+        persist_click_change(action, self.dragging_slider.is_some(), || cfg.save());
+        action
+    }
+
+    fn apply_lbutton_down(
+        &mut self, x_px: i32, y_px: i32, cfg: &mut AppConfig, island: HWND,
+    ) -> SettingsAction {
         self.last_activity_at = Instant::now();
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
@@ -1549,7 +1579,7 @@ impl SettingsWindow {
                     };
                     if target != pos {
                         cfg.smtc_manual_source_ids.swap(pos, target);
-                        cfg.save();
+
                         logger::info(
                             "SETTINGS",
                             &format!("SMTC target priority -> {} moved to #{}", source_id, target + 1),
@@ -1584,7 +1614,7 @@ impl SettingsWindow {
                             &format!("Manual SMTC session added -> {} ({})", label, source_id),
                         );
                     }
-                    cfg.save();
+
                     return SettingsAction::ConfigChanged;
                 }
                 // Clicking the empty-state placeholder dismisses the popup.
@@ -1596,7 +1626,7 @@ impl SettingsWindow {
                 if let Some((mon_id, label)) = self.monitor_choices.get(idx) {
                     if !cfg.target_monitor_id.eq_ignore_ascii_case(mon_id) {
                         cfg.target_monitor_id = mon_id.clone();
-                        cfg.save();
+
                         logger::info(
                             "SETTINGS",
                             &format!(
@@ -1614,7 +1644,7 @@ impl SettingsWindow {
                 if let Some((gpu_id, label)) = self.gpu_choices.get(idx) {
                     if !cfg.resource_gpu_id.eq_ignore_ascii_case(gpu_id) {
                         cfg.resource_gpu_id = gpu_id.clone();
-                        cfg.save();
+
                         logger::info(
                             "SETTINGS",
                             &format!(
@@ -1629,7 +1659,7 @@ impl SettingsWindow {
                 return SettingsAction::None;
             }
             if kind.apply_index(idx, cfg) {
-                cfg.save();
+
                 logger::info(
                     "SETTINGS",
                     &format!("Dropdown {:?} -> {}", kind, kind.options()[idx]),
@@ -1697,7 +1727,7 @@ impl SettingsWindow {
             ControlId::BtnCheckUpdates => SettingsAction::CheckUpdates,
             ControlId::ToggleAutoCheckUpdates => {
                 cfg.auto_check_updates = !cfg.auto_check_updates;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::Nav(tab) => {
@@ -1714,7 +1744,7 @@ impl SettingsWindow {
             ControlId::MaterialCard(mat) => {
                 if cfg.material != mat {
                     cfg.material = mat;
-                    cfg.save();
+
                     logger::info("SETTINGS", &format!("Material changed -> {:?}", mat));
                     return SettingsAction::ConfigChanged;
                 }
@@ -1738,7 +1768,7 @@ impl SettingsWindow {
             }
             ControlId::ToggleHideInFullscreen => {
                 cfg.hide_in_fullscreen = !cfg.hide_in_fullscreen;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleHideFromCapture | ControlId::ResetParam(ResetField::HideFromCapture) => {
@@ -1755,7 +1785,7 @@ impl SettingsWindow {
                 }
                 self.general_error = None;
                 cfg.hide_from_capture = enabled;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleToastEnabled => {
@@ -1768,7 +1798,7 @@ impl SettingsWindow {
             }
             ControlId::TogglePerformanceMode => {
                 cfg.performance_mode = !cfg.performance_mode;
-                cfg.save();
+
                 logger::info(
                     "SETTINGS",
                     &format!("Performance mode -> {}", cfg.performance_mode),
@@ -1800,42 +1830,42 @@ impl SettingsWindow {
             }
             ControlId::ToggleAcrylicBorder => {
                 cfg.acrylic_border = !cfg.acrylic_border;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLiquidGlassBg => {
                 cfg.liquid_glass_bg_enabled = !cfg.liquid_glass_bg_enabled;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLiquidGlassSpecular => {
                 cfg.liquid_glass_specular_enabled = !cfg.liquid_glass_specular_enabled;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLiquidGlassRefraction => {
                 cfg.liquid_glass_refraction_enabled = !cfg.liquid_glass_refraction_enabled;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLiquidGlassMagnify => {
                 cfg.liquid_glass_magnify_enabled = !cfg.liquid_glass_magnify_enabled;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleTransitionBlur => {
                 cfg.transition_blur = !cfg.transition_blur;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleCoverAccent => {
                 cfg.accent_from_cover = !cfg.accent_from_cover;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleAutoScale => {
                 cfg.auto_scale = !cfg.auto_scale;
-                cfg.save();
+
                 logger::info(
                     "SETTINGS",
                     &format!("Auto scale -> {} (manual={}%)", cfg.auto_scale, cfg.manual_scale_percent),
@@ -1844,7 +1874,7 @@ impl SettingsWindow {
             }
             ControlId::ResetParam(field) => {
                 if field.reset(cfg) {
-                    cfg.save();
+
                     logger::info("SETTINGS", &format!("Reset parameter {:?}", field));
                     return SettingsAction::ConfigChanged;
                 }
@@ -1862,23 +1892,23 @@ impl SettingsWindow {
             }
             ControlId::ToggleCompactTitle => {
                 cfg.show_compact_title = !cfg.show_compact_title;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleVisualizer => {
                 cfg.show_visualizer = !cfg.show_visualizer;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLyricsEnabled => {
                 cfg.lyrics_enabled = !cfg.lyrics_enabled;
-                cfg.save();
+
                 logger::info("SETTINGS", &format!("Lyrics enabled -> {}", cfg.lyrics_enabled));
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleWordByWordLyrics => {
                 cfg.word_by_word_lyrics = !cfg.word_by_word_lyrics;
-                cfg.save();
+
                 logger::info(
                     "SETTINGS",
                     &format!("Word-by-word lyrics -> {}", cfg.word_by_word_lyrics),
@@ -1899,7 +1929,7 @@ impl SettingsWindow {
                         cfg.lyric_transition_fallback
                     };
                 }
-                cfg.save();
+
                 logger::info(
                     "SETTINGS",
                     &format!("Dual-line lyrics -> {}", cfg.dual_line_lyrics),
@@ -1908,7 +1938,7 @@ impl SettingsWindow {
             }
             ControlId::ToggleMousePassthrough => {
                 cfg.mouse_passthrough = !cfg.mouse_passthrough;
-                cfg.save();
+
                 logger::info(
                     "SETTINGS",
                     &format!("Mouse passthrough -> {}", cfg.mouse_passthrough),
@@ -1917,7 +1947,7 @@ impl SettingsWindow {
             }
             ControlId::ToggleWidgetExpand => {
                 cfg.widget_expand_enabled = !cfg.widget_expand_enabled;
-                cfg.save();
+
                 logger::info(
                     "SETTINGS",
                     &format!("Widget expand enabled -> {}", cfg.widget_expand_enabled),
@@ -1927,29 +1957,29 @@ impl SettingsWindow {
             ControlId::ToggleResourceWidget => {
                 let next = !cfg.resource_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Resource, next);
-                cfg.save();
+
                 logger::info("SETTINGS", &format!("Resource widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleResourceCpu => {
                 cfg.resource_show_cpu = !cfg.resource_show_cpu;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleResourceGpu => {
                 cfg.resource_show_gpu = !cfg.resource_show_gpu;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleResourceRam => {
                 cfg.resource_show_ram = !cfg.resource_show_ram;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::SelectResourceStyle(style) => {
                 if cfg.resource_style != style {
                     cfg.resource_style = style;
-                    cfg.save();
+
                     return SettingsAction::ConfigChanged;
                 }
                 SettingsAction::None
@@ -1957,24 +1987,24 @@ impl SettingsWindow {
             ControlId::ToggleNetworkWidget => {
                 let next = !cfg.network_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Network, next);
-                cfg.save();
+
                 logger::info("SETTINGS", &format!("Network widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleNetworkDownload => {
                 cfg.network_show_download = !cfg.network_show_download;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleNetworkUpload => {
                 cfg.network_show_upload = !cfg.network_show_upload;
-                cfg.save();
+
                 SettingsAction::ConfigChanged
             }
             ControlId::SelectNetworkStyle(style) => {
                 if cfg.network_style != style {
                     cfg.network_style = style;
-                    cfg.save();
+
                     return SettingsAction::ConfigChanged;
                 }
                 SettingsAction::None
@@ -1982,7 +2012,7 @@ impl SettingsWindow {
             ControlId::ToggleWeatherWidget => {
                 let next = !cfg.weather_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Weather, next);
-                cfg.save();
+
                 logger::info("SETTINGS", &format!("Weather widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
@@ -2005,21 +2035,21 @@ impl SettingsWindow {
                     self.city_candidates.clear();
                     self.city_search_status = format!("已锁定城市：{}（{}）", cand.name, cand.subtitle);
                     self.focused_input = None;
-                    cfg.save();
+
                     return SettingsAction::ConfigChanged;
                 }
                 SettingsAction::None
             }
             ControlId::BtnWidgetOrderPrev(kind) => {
                 if cfg.move_widget_order(kind, -1) {
-                    cfg.save();
+
                     return SettingsAction::ConfigChanged;
                 }
                 SettingsAction::None
             }
             ControlId::BtnWidgetOrderNext(kind) => {
                 if cfg.move_widget_order(kind, 1) {
-                    cfg.save();
+
                     return SettingsAction::ConfigChanged;
                 }
                 SettingsAction::None
@@ -2027,14 +2057,14 @@ impl SettingsWindow {
             ControlId::BtnLyricOffsetMinus => {
                 cfg.lyrics_offset_secs -= 0.1;
                 cfg.sanitize();
-                cfg.save();
+
                 logger::info("SETTINGS", &format!("Lyrics offset -> {:.1}s", cfg.lyrics_offset_secs));
                 SettingsAction::ConfigChanged
             }
             ControlId::BtnLyricOffsetPlus => {
                 cfg.lyrics_offset_secs += 0.1;
                 cfg.sanitize();
-                cfg.save();
+
                 logger::info("SETTINGS", &format!("Lyrics offset -> {:.1}s", cfg.lyrics_offset_secs));
                 SettingsAction::ConfigChanged
             }
@@ -2096,7 +2126,7 @@ impl SettingsWindow {
                 }
                 self.general_error = None;
                 *cfg = AppConfig::default();
-                cfg.save();
+
                 logger::info("SETTINGS", "Reset all settings to defaults (double-confirmed)");
                 SettingsAction::ConfigChanged
             }

@@ -464,11 +464,16 @@ impl AppConfig {
     }
     /// Portable config path next to Wacisland.exe (never touches C: when portable).
     pub fn config_path() -> PathBuf {
-        if let Ok(mut exe) = std::env::current_exe() {
-            exe.set_file_name("wacisland.json");
-            return exe;
-        }
-        PathBuf::from("wacisland.json")
+        // Pin the portable directory before an updater renames the running executable.
+        static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            if let Ok(mut exe) = std::env::current_exe() {
+                exe.set_file_name("wacisland.json");
+                exe
+            } else {
+                PathBuf::from("wacisland.json")
+            }
+        }).clone()
     }
 
     pub fn load() -> Self {
@@ -499,20 +504,23 @@ impl AppConfig {
 
     pub fn save(&self) {
         let path = Self::config_path();
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let staged = path.with_extension(format!("json-{}.tmp", std::process::id()));
-            let result = (|| {
-                let mut file = fs::File::create(&staged)?;
-                file.write_all(text.as_bytes())?;
-                file.sync_all()?;
-                drop(file);
-                fs::rename(&staged, &path)
-            })();
-            if let Err(err) = result {
-                let _ = fs::remove_file(&staged);
-                logger::error("CONFIG", &format!("Failed to save {:?}: {}", path, err));
-            }
+        if let Err(err) = self.save_to(&path) {
+            logger::error("CONFIG", &format!("Failed to save {:?}: {}", path, err));
         }
+    }
+
+    fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self)?;
+        let staged = path.with_extension(format!("json-{}.tmp", std::process::id()));
+        let result = (|| {
+            let mut file = fs::File::create(&staged)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&staged, path)
+        })();
+        if result.is_err() { let _ = fs::remove_file(&staged); }
+        result
     }
 
     pub fn sanitize(&mut self) {
@@ -684,6 +692,31 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_selection_and_related_switches_survive_atomic_replacement_and_restart() {
+        let dir = std::env::temp_dir().join(format!("wacisland-config-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wacisland.json");
+        let mut cfg = AppConfig::default();
+        cfg.smtc_manual_source_ids = vec!["Player.A".into(), "Player.B".into()];
+        for enabled in [false, true, false, true] {
+            cfg.smtc_auto_select = enabled;
+            cfg.toast_enabled = enabled;
+            cfg.dual_line_lyrics = enabled;
+            cfg.save_to(&path).unwrap();
+            let mut loaded: AppConfig = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            loaded.sanitize();
+            assert_eq!(loaded.smtc_auto_select, enabled);
+            assert_eq!(loaded.toast_enabled, enabled);
+            assert_eq!(loaded.dual_line_lyrics, enabled);
+            assert_eq!(loaded.smtc_manual_source_ids, cfg.smtc_manual_source_ids);
+            assert!(!path.with_extension(format!("json-{}.tmp", std::process::id())).exists());
+            cfg = loaded;
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn sidebar_order_persists_independently_of_enabled_widgets() {
