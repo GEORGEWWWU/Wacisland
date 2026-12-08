@@ -29,7 +29,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PIXEL_GEOMETRY_FLAT,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -252,14 +253,18 @@ impl GpuContext {
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetDpi(dpi, dpi);
             dc.SetUnitMode(D2D1_UNIT_MODE_DIPS);
-            // Enable vertical pixel-grid stem hinting (NATURAL) + crisp contrast so 8.6-11.5pt
-            // CJK/Latin glyphs stay razor-sharp even on 100% 1080p displays (0 KB binary bloat).
+            // The swap chain is premultiplied-alpha, so D2D cannot use ClearType here and
+            // every glyph is rasterized with grayscale AA (1x horizontal resolution).
+            // Hinting stems to whole pixels (RENDERING_MODE_NATURAL) plus high enhanced
+            // contrast turns small CJK glyph edges into hard stair-steps under grayscale AA.
+            // RENDERING_MODE_NATURAL_SYMMETRIC antialiases outlines on both axes, and a
+            // lower contrast keeps those soft edges from being sharpened back into jaggies.
             if let Ok(params) = self.dwrite_factory.CreateCustomRenderingParams(
                 1.8,
-                0.75,
+                0.45,
                 0.0,
                 DWRITE_PIXEL_GEOMETRY_FLAT,
-                DWRITE_RENDERING_MODE_NATURAL,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
             ) {
                 dc.SetTextRenderingParams(&params);
             }
