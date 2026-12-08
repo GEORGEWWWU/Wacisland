@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    AppConfig, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
+    AppConfig, AutoHideAction, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
     IslandPosition, LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode,
     ToastSound, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
     ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX,
@@ -107,6 +107,7 @@ pub enum DropdownKind {
     CollapseTrigger,
     CollapseDelay,
     IdleContent,
+    AutoHideAction,
     SideIdleContent,
     TimeFormat,
     IdleTimeStyle,
@@ -140,6 +141,7 @@ impl DropdownKind {
             Self::ExpandDelay => &["0 ms", "50 ms", "100 ms", "150 ms", "200 ms", "300 ms", "500 ms", "800 ms"],
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
             Self::CollapseDelay => &["0 ms", "150 ms", "300 ms", "500 ms", "800 ms", "1000 ms", "1500 ms"],
+            Self::AutoHideAction => &["切换至待机", "暂停媒体后隐藏", "无媒体时隐藏"],
             Self::IdleContent => &["日期与时间", "纯空白胶囊", "小雨助手"],
             Self::SideIdleContent => &["小雨助手", "空白"],
             Self::TimeFormat => &["24 小时制", "12 小时制"],
@@ -236,6 +238,11 @@ impl DropdownKind {
                 if cfg.collapse_trigger == CollapseTrigger::Leave { 0 } else { 1 }
             }
             Self::CollapseDelay => nearest_preset_index(&COLLAPSE_DELAY_PRESETS_MS, cfg.collapse_delay_ms),
+            Self::AutoHideAction => match cfg.auto_hide_action {
+                AutoHideAction::SwitchToIdle => 0,
+                AutoHideAction::HideWhenPaused => 1,
+                AutoHideAction::HideWithoutMedia => 2,
+            },
             Self::IdleContent => match cfg.idle_content {
                 IdleContent::Time => 0,
                 IdleContent::Blank => 1,
@@ -377,6 +384,18 @@ impl DropdownKind {
                 let v = COLLAPSE_DELAY_PRESETS_MS.get(idx).copied().unwrap_or(300);
                 if cfg.collapse_delay_ms != v {
                     cfg.collapse_delay_ms = v;
+                    return true;
+                }
+            }
+            Self::AutoHideAction => {
+                let action = match idx {
+                    0 => AutoHideAction::SwitchToIdle,
+                    1 => AutoHideAction::HideWhenPaused,
+                    2 => AutoHideAction::HideWithoutMedia,
+                    _ => return false,
+                };
+                if cfg.auto_hide_action != action {
+                    cfg.auto_hide_action = action;
                     return true;
                 }
             }
@@ -594,7 +613,7 @@ pub enum ResetField {
     SmtcAutoSelect,
     SmtcManualSession,
     Visualizer,
-    ShowIdle,
+    AutoHideAction,
     IdleContent,
     IdleDateTime,
     LyricsEnabled,
@@ -685,7 +704,7 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select != def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
-            Self::ShowIdle => cfg.show_when_idle != def.show_when_idle,
+            Self::AutoHideAction => cfg.auto_hide_action != def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
                     cfg.side_idle_content != def.side_idle_content
@@ -799,7 +818,7 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select = def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids.clone_from(&def.smtc_manual_source_ids),
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
-            Self::ShowIdle => cfg.show_when_idle = def.show_when_idle,
+            Self::AutoHideAction => cfg.auto_hide_action = def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
                     cfg.side_idle_content = def.side_idle_content;
@@ -917,7 +936,6 @@ pub enum ControlId {
     ToggleCompactTitle,
     ToggleSmtcAutoSelect,
     ToggleVisualizer,
-    ToggleShowIdle,
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
@@ -988,7 +1006,6 @@ pub struct SettingsWindow {
 
     fmt_brand: IDWriteTextFormat,
     fmt_page_title: IDWriteTextFormat,
-    fmt_section: IDWriteTextFormat,
     fmt_row_title: IDWriteTextFormat,
     fmt_row_sub: IDWriteTextFormat,
     fmt_nav: IDWriteTextFormat,
@@ -1115,14 +1132,6 @@ impl SettingsWindow {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?;
-            let fmt_section = gpu.create_text_format(
-                font,
-                12.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
             let fmt_row_title = gpu.create_text_format(
                 font,
                 12.8,
@@ -1196,7 +1205,6 @@ impl SettingsWindow {
                 svg: SvgIconCache::new(),
                 fmt_brand,
                 fmt_page_title,
-                fmt_section,
                 fmt_row_title,
                 fmt_row_sub,
                 fmt_nav,
@@ -1360,7 +1368,6 @@ impl SettingsWindow {
                     | ControlId::ToggleCompactTitle
                     | ControlId::ToggleSmtcAutoSelect
                     | ControlId::ToggleVisualizer
-                    | ControlId::ToggleShowIdle
                     | ControlId::ToggleLyricsEnabled
                     | ControlId::ToggleWordByWordLyrics
                     | ControlId::ToggleDualLineLyrics
@@ -1790,11 +1797,6 @@ impl SettingsWindow {
             }
             ControlId::ToggleVisualizer => {
                 cfg.show_visualizer = !cfg.show_visualizer;
-                cfg.save();
-                SettingsAction::ConfigChanged
-            }
-            ControlId::ToggleShowIdle => {
-                cfg.show_when_idle = !cfg.show_when_idle;
                 cfg.save();
                 SettingsAction::ConfigChanged
             }
@@ -2279,40 +2281,19 @@ impl SettingsWindow {
                 theme.text_muted,
             );
 
-            // Two-column grid layout for Feature Zone widget buttons
+            // Feature navigation shares the same list geometry and styling as the core pages.
             let feat_items = [
-                (
-                    SettingsTab::WidgetResource,
-                    IconKind::Gauge,
-                    WidgetKind::Resource.label_zh(),
-                    cfg.resource_widget_enabled,
-                ),
-                (
-                    SettingsTab::WidgetNetwork,
-                    IconKind::Network,
-                    WidgetKind::Network.label_zh(),
-                    cfg.network_widget_enabled,
-                ),
-                (
-                    SettingsTab::WidgetWeather,
-                    IconKind::Weather,
-                    WidgetKind::Weather.label_zh(),
-                    cfg.weather_widget_enabled,
-                ),
+                (SettingsTab::WidgetResource, IconKind::Gauge, WidgetKind::Resource.label_zh()),
+                (SettingsTab::WidgetNetwork, IconKind::Network, WidgetKind::Network.label_zh()),
+                (SettingsTab::WidgetWeather, IconKind::Weather, WidgetKind::Weather.label_zh()),
             ];
-            let grid_top = feat_header_y + 20.0;
-            let col_gap = 6.0;
-            let row_gap = 6.0;
-            let col_w = (rail_w - 16.0 - col_gap) * 0.5;
-            let cell_h = 32.0;
-            for (idx, (tab, icon, label, is_enabled)) in feat_items.iter().enumerate() {
-                let col = (idx % 2) as f32;
-                let row = (idx / 2) as f32;
+            let feat_top = feat_header_y + 20.0;
+            for (i, (tab, icon, label)) in feat_items.iter().enumerate() {
                 let nr = Rect {
-                    x: 8.0 + col * (col_w + col_gap),
-                    y: grid_top + row * (cell_h + row_gap),
-                    w: col_w,
-                    h: cell_h,
+                    x: 8.0,
+                    y: feat_top + (i as f32) * nav_step,
+                    w: rail_w - 16.0,
+                    h: 30.0,
                 };
                 self.zones.push(HitZone {
                     id: ControlId::Nav(*tab),
@@ -2322,16 +2303,15 @@ impl SettingsWindow {
                 let hovered = self.hovered == Some(ControlId::Nav(*tab));
                 if active {
                     fill_rr(&self.dc, nr, 5.0, theme.active_bg);
-                    stroke_rr(&self.dc, nr, 5.0, 1.0, theme.card_border);
                     fill_rr(
                         &self.dc,
                         Rect {
                             x: nr.x + 1.5,
-                            y: nr.y + 8.0,
-                            w: 2.2,
-                            h: 16.0,
+                            y: nr.y + 7.5,
+                            w: 2.5,
+                            h: 15.0,
                         },
-                        1.1,
+                        1.25,
                         theme.accent,
                     );
                 } else if hovered {
@@ -2340,9 +2320,9 @@ impl SettingsWindow {
                 self.svg.draw(
                     &self.dc,
                     *icon,
-                    nr.x + 17.5,
+                    nr.x + 18.0,
                     nr.y + nr.h * 0.5,
-                    13.5,
+                    14.0,
                     if active {
                         theme.icon_primary
                     } else {
@@ -2355,9 +2335,9 @@ impl SettingsWindow {
                     label,
                     &self.fmt_nav,
                     Rect {
-                        x: nr.x + 30.0,
+                        x: nr.x + 34.0,
                         y: nr.y,
-                        w: nr.w - 34.0,
+                        w: nr.w - 40.0,
                         h: nr.h,
                     },
                     if active {
@@ -2366,74 +2346,7 @@ impl SettingsWindow {
                         theme.text_secondary
                     },
                 );
-                if *is_enabled {
-                    // Subtle live status indicator dot on top-right when widget is active on island
-                    let dot_col = if theme.dark {
-                        rgba(0.20, 0.83, 0.60, 0.92)
-                    } else {
-                        rgba(0.02, 0.59, 0.41, 0.92)
-                    };
-                    fill_rr(
-                        &self.dc,
-                        Rect {
-                            x: nr.x + nr.w - 8.5,
-                            y: nr.y + 5.0,
-                            w: 4.5,
-                            h: 4.5,
-                        },
-                        2.25,
-                        dot_col,
-                    );
-                }
             }
-
-            // Compact Bottom Telemetry Card on Rail
-            let tele = Rect {
-                x: 8.0,
-                y: SETTINGS_H_DIP - 54.0,
-                w: rail_w - 16.0,
-                h: 44.0,
-            };
-            draw_card(&self.dc, tele, &theme);
-            fill_rr(
-                &self.dc,
-                Rect {
-                    x: tele.x + 10.0,
-                    y: tele.y + 11.0,
-                    w: 6.0,
-                    h: 6.0,
-                },
-                3.0,
-                rgba(0.18, 0.80, 0.48, 0.95),
-            );
-            draw_text_s(
-                &self.dc,
-                &format!("内存 {:.1} MB", ws_mb),
-                &self.fmt_section,
-                Rect {
-                    x: tele.x + 21.0,
-                    y: tele.y + 6.0,
-                    w: tele.w - 26.0,
-                    h: 16.0,
-                },
-                theme.text_primary,
-            );
-            draw_text_s(
-                &self.dc,
-                if gpu.is_hardware {
-                    "GPU 硬件加速"
-                } else {
-                    "WARP 回退"
-                },
-                &self.fmt_row_sub,
-                Rect {
-                    x: tele.x + 10.0,
-                    y: tele.y + 23.0,
-                    w: tele.w - 16.0,
-                    h: 15.0,
-                },
-                theme.text_muted,
-            );
 
             // --- Window Caption Buttons (Top-Right, crisp 5dp) ---
             let min_r = Rect {
@@ -3372,10 +3285,10 @@ impl SettingsWindow {
 
         let row_h = 44.0;
         let show_datetime_row =
-            cfg.show_when_idle && !cfg.island_position.is_side() && cfg.idle_content == IdleContent::Time;
+            cfg.auto_hide_action.keeps_idle() && !cfg.island_position.is_side() && cfg.idle_content == IdleContent::Time;
         let media_rows = 4.0
             + (if cfg.smtc_auto_select { 0.0 } else { 1.0 })
-            + (if cfg.show_when_idle { 1.0 } else { 0.0 })
+            + (if cfg.auto_hide_action.keeps_idle() { 1.0 } else { 0.0 })
             + (if show_datetime_row { 1.0 } else { 0.0 });
         let lyric_rows = if !cfg.lyrics_enabled {
             1.0
@@ -3734,17 +3647,28 @@ impl SettingsWindow {
         let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r3, IconKind::Eye,
-            "无媒体时保留待机胶囊",
-            "关闭后在无音频播放时自动完全隐藏灵动岛",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            "自动隐藏操作",
+            match cfg.auto_hide_action {
+                AutoHideAction::SwitchToIdle => "无媒体时显示所选待机内容",
+                AutoHideAction::HideWhenPaused => "暂停、停止或无媒体时隐藏，播放后恢复",
+                AutoHideAction::HideWithoutMedia => "无媒体时隐藏，暂停时仍显示媒体卡片",
+            },
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 198.0,
         );
-        let t3 = Rect { x: r3.x + r3.w - 78.0, y: r3.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        push_zone_clipped(&mut self.zones, ControlId::ToggleShowIdle, t3);
-        draw_toggle(&self.dc, t3, cfg.show_when_idle, self.hovered == Some(ControlId::ToggleShowIdle), theme);
-        self.push_reset_btn_clipped(r3, ResetField::ShowIdle, cfg, theme, view_top);
+        let t3 = Rect { x: r3.x + r3.w - 188.0, y: r3.y + (row_h - 26.0) * 0.5, w: 148.0, h: 26.0 };
+        let hide_kind = DropdownKind::AutoHideAction;
+        push_zone_clipped(&mut self.zones, ControlId::Dropdown(hide_kind), t3);
+        draw_dropdown(
+            &self.dc, &mut self.svg, t3,
+            hide_kind.options()[hide_kind.selected_index(cfg)],
+            matches!(self.open_dropdown, Some((DropdownKind::AutoHideAction, _))),
+            self.hovered == Some(ControlId::Dropdown(hide_kind)),
+            theme, &self.fmt_nav,
+        );
+        self.push_reset_btn_clipped(r3, ResetField::AutoHideAction, cfg, theme, view_top);
         idx += 1.0;
 
-        if cfg.show_when_idle {
+        if cfg.auto_hide_action.keeps_idle() {
             self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
 
             let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
@@ -6292,6 +6216,30 @@ fn format_lyric_offset(secs: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_hide_dropdown_persists_modes_and_resets_without_losing_idle_content() {
+        let mut cfg = AppConfig::default();
+        cfg.idle_content = IdleContent::Time;
+        let kind = DropdownKind::AutoHideAction;
+        assert_eq!(kind.options(), &["切换至待机", "暂停媒体后隐藏", "无媒体时隐藏"]);
+        assert_eq!(kind.selected_index(&cfg), 0);
+        assert!(!ResetField::AutoHideAction.is_modified(&cfg));
+        for index in [1, 2, 0] {
+            assert!(kind.apply_index(index, &mut cfg));
+            assert_eq!(kind.selected_index(&cfg), index);
+            assert_eq!(cfg.auto_hide_action.keeps_idle(), index == 0);
+            assert_eq!(ResetField::AutoHideAction.is_modified(&cfg), index != 0);
+            let saved: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(kind.selected_index(&saved), index);
+            assert!(!kind.apply_index(index, &mut cfg));
+        }
+        assert!(!kind.apply_index(3, &mut cfg));
+        assert!(kind.apply_index(1, &mut cfg));
+        assert!(ResetField::AutoHideAction.reset(&mut cfg));
+        assert_eq!(kind.selected_index(&cfg), 0);
+        assert_eq!(cfg.idle_content, IdleContent::Time);
+    }
 
     #[test]
     fn acrylic_defaults_and_resets_match_the_slider_minimums() {

@@ -78,6 +78,45 @@ pub enum IdleContent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoHideAction {
+    SwitchToIdle,
+    HideWhenPaused,
+    HideWithoutMedia,
+}
+
+impl AutoHideAction {
+    pub fn keeps_idle(self) -> bool {
+        self == Self::SwitchToIdle
+    }
+
+    pub fn allows_media_visibility(self, has_session: bool, is_playing: bool) -> bool {
+        match self {
+            Self::SwitchToIdle => true,
+            Self::HideWhenPaused => has_session && is_playing,
+            Self::HideWithoutMedia => has_session,
+        }
+    }
+}
+
+/// Upgrade the old idle-capsule switch without changing its saved behavior.
+fn deserialize_auto_hide_action<'de, D>(deserializer: D) -> Result<AutoHideAction, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Action(AutoHideAction),
+        Legacy(bool),
+    }
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Action(action) => action,
+        Value::Legacy(true) => AutoHideAction::SwitchToIdle,
+        Value::Legacy(false) => AutoHideAction::HideWithoutMedia,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
     Auto,
     Dark,
@@ -231,7 +270,8 @@ pub struct AppConfig {
     pub use_24h_time: bool,
     pub idle_time_style: IdleTimeStyle,
     pub show_compact_title: bool,
-    pub show_when_idle: bool,
+    #[serde(alias = "show_when_idle", deserialize_with = "deserialize_auto_hide_action")]
+    pub auto_hide_action: AutoHideAction,
     pub show_visualizer: bool,
     pub smtc_auto_select: bool,
     /// Multiple target SMTC sessions. Legacy `smtc_manual_source_id` (single string) is
@@ -330,7 +370,7 @@ impl Default for AppConfig {
             use_24h_time: true,
             idle_time_style: IdleTimeStyle::MonthDayCn,
             show_compact_title: true,
-            show_when_idle: true,
+            auto_hide_action: AutoHideAction::SwitchToIdle,
             show_visualizer: true,
             smtc_auto_select: true,
             smtc_manual_source_ids: Vec::new(),
@@ -636,6 +676,44 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_hide_action_migrates_legacy_switch_and_round_trips() {
+        let default: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.auto_hide_action, AutoHideAction::SwitchToIdle);
+        for (legacy, expected) in [
+            (true, AutoHideAction::SwitchToIdle),
+            (false, AutoHideAction::HideWithoutMedia),
+        ] {
+            let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+                "show_when_idle": legacy, "idle_content": "Time"
+            })).unwrap();
+            assert_eq!(cfg.auto_hide_action, expected);
+            assert_eq!(cfg.idle_content, IdleContent::Time);
+        }
+        for action in [AutoHideAction::SwitchToIdle, AutoHideAction::HideWhenPaused, AutoHideAction::HideWithoutMedia] {
+            let cfg = AppConfig { auto_hide_action: action, ..AppConfig::default() };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert!(json.get("show_when_idle").is_none());
+            let saved: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(saved.auto_hide_action, action);
+        }
+    }
+
+    #[test]
+    fn auto_hide_action_handles_play_pause_stop_and_absent_sessions() {
+        // No session, a paused/stopped session, a playing session, inconsistent stale play flag.
+        let states = [(false, false), (true, false), (true, true), (false, true)];
+        for (action, expected) in [
+            (AutoHideAction::SwitchToIdle, [true, true, true, true]),
+            (AutoHideAction::HideWhenPaused, [false, false, true, false]),
+            (AutoHideAction::HideWithoutMedia, [false, true, true, false]),
+        ] {
+            for ((has_session, is_playing), visible) in states.into_iter().zip(expected) {
+                assert_eq!(action.allows_media_visibility(has_session, is_playing), visible);
+            }
+        }
+    }
 
     #[test]
     fn manual_smtc_sessions_migrate_from_legacy_string_and_dedupe() {

@@ -843,8 +843,12 @@ impl IslandWindow {
         }
     }
 
-    fn apply_config_visibility(&mut self, cfg: &AppConfig, has_media: bool) {
-        let should_show = !cfg.hidden && !self.fullscreen_blocked && (has_media || cfg.show_when_idle);
+    fn apply_config_visibility(&mut self, cfg: &AppConfig, media: &MediaSnapshot) {
+        let should_show = !cfg.hidden
+            && !self.fullscreen_blocked
+            && (cfg.auto_hide_action.allows_media_visibility(media.has_session, media.is_playing)
+                || self.active_toast.is_some()
+                || self.active_power_banner.is_some());
         if should_show != self.is_visible {
             self.is_visible = should_show;
             self.dirty = true;
@@ -1632,10 +1636,7 @@ impl IslandWindow {
                 self.dirty = true;
             }
         }
-        self.apply_config_visibility(
-            cfg,
-            media.has_session || self.active_toast.is_some() || self.active_power_banner.is_some(),
-        );
+        self.apply_config_visibility(cfg, media);
         self.renderer.expire_blur_surface();
         if !self.is_visible {
             self.set_frame_timer(0);
