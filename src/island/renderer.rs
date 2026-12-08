@@ -334,6 +334,13 @@ pub struct LyricRenderState<'a> {
     pub secondary: Option<&'a str>,
     pub outgoing_secondary: Option<&'a str>,
     pub dual_active: bool,
+    /// 展開媒體頁是否啟用左右分欄互動歌詞模式（左移微縮封面＋右側三句歌詞）。
+    pub expanded_split: bool,
+    pub expanded_prev: Option<&'a str>,
+    pub expanded_current: Option<&'a str>,
+    pub expanded_next: Option<&'a str>,
+    /// 單曲臨時手動歌詞偏移（秒），非 0 時於右側當前句旁顯示歸零標籤。
+    pub manual_offset_secs: f32,
 }
 
 impl Default for LyricRenderState<'_> {
@@ -351,6 +358,11 @@ impl Default for LyricRenderState<'_> {
             secondary: None,
             outgoing_secondary: None,
             dual_active: false,
+            expanded_split: false,
+            expanded_prev: None,
+            expanded_current: None,
+            expanded_next: None,
+            manual_offset_secs: 0.0,
         }
     }
 }
@@ -446,6 +458,9 @@ pub enum HitTarget {
     PrevSession,
     NextSession,
     AlbumArt,
+    LyricPrevLine,
+    LyricNextLine,
+    LyricOffsetReset,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -501,6 +516,9 @@ pub struct IslandLayout {
     pub btn_page_prev: Rect,
     pub btn_page_next: Rect,
     pub art_hit: Rect,
+    pub lyric_prev_hit: Rect,
+    pub lyric_next_hit: Rect,
+    pub lyric_offset_reset_hit: Rect,
     pub widget_hits: [Rect; crate::widgets::WidgetKind::COUNT],
     panel_opacity: f32,
     side_shape: Option<SideShape>,
@@ -667,6 +685,11 @@ impl SideMediaHeader {
     }
 }
 
+/// 計算展開媒體頁左右分欄時左半歌曲資訊區的寬度（含封面、歌名、歌手與內距）。
+fn expanded_split_left_width(expanded_width: f32) -> f32 {
+    (expanded_width * 0.42).clamp(118.0, 174.0)
+}
+
 struct MediaHeader {
     art: Rect,
     art_radius: f32,
@@ -674,6 +697,7 @@ struct MediaHeader {
     title_scale: f32,
     /// Constant final DirectWrite width for expanded title & artist (immune to spring overshoot!).
     expanded_title_lane: f32,
+    expanded_split: bool,
     visualizer: Rect,
     progress: f32,
 }
@@ -685,6 +709,7 @@ impl MediaHeader {
         expanded_width: f32,
         show_visualizer: bool,
         has_metadata: bool,
+        expanded_lyrics_split: bool,
     ) -> Self {
         // Keep the compact layout fixed around the spring's final crossing (above 36dp dual-line height).
         let t = smoothstep(38.0, 142.0, pill.h);
@@ -703,25 +728,47 @@ impl MediaHeader {
         let dual_t = clamp01((compact_h_clamped - 28.0) / (DUAL_LYRIC_COMPACT_H - 28.0));
         let compact_art_size = lerp(COMPACT_ART_SIZE, 26.0, dual_t);
         let compact_art_radius = lerp(COMPACT_ART_RADIUS, 9.0, dual_t);
-        let art_size = lerp(compact_art_size, 50.0, t);
-        let art_radius = lerp(compact_art_radius, 16.0, t);
+        let (art_target_size, art_target_radius, art_target_x, art_target_y) =
+            if expanded_lyrics_split {
+                (42.0, 12.5, 12.0, 18.0)
+            } else {
+                (50.0, 16.0, 16.0, 15.0)
+            };
+        let art_size = lerp(compact_art_size, art_target_size, t);
+        let art_radius = lerp(compact_art_radius, art_target_radius, t);
         let art = Rect {
-            x: pill.x + lerp(6.0, 16.0, t) - inset,
-            y: pill.y + lerp(compact_cy - compact_art_size * 0.5, 15.0, t),
+            x: pill.x + lerp(6.0, art_target_x, t) - inset,
+            y: pill.y + lerp(compact_cy - compact_art_size * 0.5, art_target_y, t),
             w: art_size,
             h: art_size,
         };
-        let title_x = art.x + art.w + lerp(7.0, 12.0, t);
-        let title_scale = lerp(1.0, 1.2, t);
+        let title_x = art.x + art.w + lerp(7.0, if expanded_lyrics_split { 8.0 } else { 12.0 }, t);
+        let target_title_scale = if expanded_lyrics_split { 0.96 } else { 1.2 };
+        let title_scale = lerp(1.0, target_title_scale, t);
         let title_h = 17.0 * title_scale;
         let compact_reserve = if show_visualizer { 32.0 } else { 8.0 };
-        let reserve = lerp(compact_reserve, 44.0, t) - inset;
+        let (expanded_reserve, expanded_title_lane, expanded_title_y) = if expanded_lyrics_split {
+            let split_w = expanded_split_left_width(expanded_width);
+            (
+                (pill.w - split_w + 6.0).max(44.0),
+                (split_w - 62.0 - 6.0).max(38.0),
+                pill.y + 18.0 + 21.0
+                    - if has_metadata { 7.0 } else { 0.0 }
+                    - (17.0 * 0.96) * 0.5,
+            )
+        } else {
+            (
+                44.0,
+                (expanded_width - 78.0 - 44.0).max(40.0),
+                pill.y + 15.0 + 25.0
+                    - if has_metadata { 8.0 } else { 0.0 }
+                    - (17.0 * 1.2) * 0.5,
+            )
+        };
+        let reserve = lerp(compact_reserve, expanded_reserve, t) - inset;
         let compact_lane = (compact_width - 31.0 - compact_reserve).max(1.0);
-        let expanded_title_lane = (expanded_width - 78.0 - 44.0).max(40.0);
         let title_lane = lerp(compact_lane, pill.w.max(compact_lane), t) * title_scale;
         let compact_title_y = pill.y + compact_cy - 17.0 * 0.5;
-        let expanded_title_y =
-            pill.y + 15.0 + 25.0 - if has_metadata { 8.0 } else { 0.0 } - (17.0 * 1.2) * 0.5;
         let title = Rect {
             x: title_x,
             y: lerp(compact_title_y, expanded_title_y, t),
@@ -740,6 +787,7 @@ impl MediaHeader {
             title,
             title_scale,
             expanded_title_lane,
+            expanded_split: expanded_lyrics_split,
             visualizer,
             progress: t,
         }
@@ -892,6 +940,7 @@ mod tests {
                         326.0,
                         visualizer,
                         true,
+                        false,
                     );
                     let dt = 1.0 / fps as f32;
                     for _ in 0..fps {
@@ -910,6 +959,7 @@ mod tests {
                             326.0,
                             visualizer,
                             true,
+                            false,
                         );
                         if height.value <= 28.0 && compact <= 326.0 {
                             assert!((header.title.w - settled.title.w).abs() < 0.001);
@@ -1017,6 +1067,32 @@ mod tests {
         assert_eq!(end_a, 1.0);
         assert_eq!(end_bw, 0.0);
     }
+
+    #[test]
+    fn expanded_split_header_and_lyrics_pane_never_overlap() {
+        for expanded_w in [280.0_f32, 326.0, 420.0] {
+            let pill = Rect {
+                x: 100.0,
+                y: 10.0,
+                w: expanded_w,
+                h: 142.0,
+            };
+            let header = MediaHeader::new(pill, 160.0, expanded_w, true, true, true);
+            let split_w = super::expanded_split_left_width(expanded_w);
+            let split_x = pill.x + split_w;
+            let lyric_left = split_x + 6.0;
+            let lyric_right = pill.x + pill.w - 42.0;
+            let settings_left = pill.x + pill.w - 36.0;
+
+            assert!(header.expanded_split);
+            assert!((header.art.x - (pill.x + 12.0)).abs() < 0.01);
+            assert!((header.art.w - 42.0).abs() < 0.01);
+            assert!(header.title.x + header.title.w <= split_x + 0.01);
+            assert!(header.expanded_title_lane >= 38.0);
+            assert!(lyric_right - lyric_left >= 100.0);
+            assert!(lyric_right < settings_left);
+        }
+    }
 }
 
 pub struct IslandRenderer {
@@ -1029,6 +1105,10 @@ pub struct IslandRenderer {
     fmt_idle_sub: IDWriteTextFormat,
     fmt_exp_title: IDWriteTextFormat,
     fmt_exp_artist: IDWriteTextFormat,
+    fmt_exp_artist_compact: IDWriteTextFormat,
+    fmt_exp_lyric_cur: IDWriteTextFormat,
+    fmt_exp_lyric_adj: IDWriteTextFormat,
+    fmt_exp_lyric_badge: IDWriteTextFormat,
     fmt_time_left: IDWriteTextFormat,
     fmt_time_right: IDWriteTextFormat,
     fmt_timeline_unavailable: IDWriteTextFormat,
@@ -1168,6 +1248,38 @@ impl IslandRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true,
         )?;
+        let fmt_exp_artist_compact = gpu.create_text_format(
+            font,
+            9.6,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_exp_lyric_cur = gpu.create_text_format(
+            font,
+            10.8,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_exp_lyric_adj = gpu.create_text_format(
+            font,
+            9.2,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_exp_lyric_badge = gpu.create_text_format(
+            text_font,
+            8.4,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
         let fmt_time_left = gpu.create_text_format(
             text_font,
             10.2,
@@ -1237,6 +1349,10 @@ impl IslandRenderer {
             fmt_idle_sub,
             fmt_exp_title,
             fmt_exp_artist,
+            fmt_exp_artist_compact,
+            fmt_exp_lyric_cur,
+            fmt_exp_lyric_adj,
+            fmt_exp_lyric_badge,
             fmt_time_left,
             fmt_time_right,
             fmt_timeline_unavailable,
@@ -2165,6 +2281,9 @@ impl IslandRenderer {
         if layout.panel_opacity > 0.01 {
             for (area, target) in [
                 (layout.btn_settings, HitTarget::BtnSettings),
+                (layout.lyric_offset_reset_hit, HitTarget::LyricOffsetReset),
+                (layout.lyric_prev_hit, HitTarget::LyricPrevLine),
+                (layout.lyric_next_hit, HitTarget::LyricNextLine),
                 (layout.btn_play, HitTarget::BtnPlayPause),
                 (layout.btn_prev, HitTarget::BtnPrev),
                 (layout.btn_next, HitTarget::BtnNext),
@@ -2323,6 +2442,9 @@ impl IslandRenderer {
             self.layout.progress_bar = Rect::default();
             self.layout.btn_page_prev = Rect::default();
             self.layout.btn_page_next = Rect::default();
+            self.layout.lyric_prev_hit = Rect::default();
+            self.layout.lyric_next_hit = Rect::default();
+            self.layout.lyric_offset_reset_hit = Rect::default();
         } else if media.has_session {
             self.layout.btn_settings = Rect {
                 x: pill.x + pill.w - 36.0,
@@ -2402,6 +2524,56 @@ impl IslandRenderer {
                 self.layout.btn_page_prev = Rect::default();
                 self.layout.btn_page_next = Rect::default();
             }
+            if !side_mode && lyrics.expanded_split {
+                let split_w = expanded_split_left_width(cfg.expanded_width);
+                let lyric_left = pill.x + split_w + 6.0;
+                let lyric_right = pill.x + pill.w - 42.0;
+                let lyric_w = (lyric_right - lyric_left).max(0.0);
+                if lyric_w >= 40.0 {
+                    let prev_rect = Rect {
+                        x: lyric_left,
+                        y: pill.y + 12.0,
+                        w: lyric_w,
+                        h: 17.0,
+                    };
+                    let cur_y = pill.y + 29.0;
+                    let next_rect = Rect {
+                        x: lyric_left,
+                        y: pill.y + 49.0,
+                        w: lyric_w,
+                        h: 17.0,
+                    };
+                    self.layout.lyric_prev_hit =
+                        if lyrics.expanded_prev.is_some() || lyrics.expanded_current.is_some() {
+                            prev_rect
+                        } else {
+                            Rect::default()
+                        };
+                    self.layout.lyric_next_hit = if lyrics.expanded_next.is_some() {
+                        next_rect
+                    } else {
+                        Rect::default()
+                    };
+                    self.layout.lyric_offset_reset_hit = if lyrics.manual_offset_secs.abs() >= 0.05 {
+                        Rect {
+                            x: (lyric_right - 36.0).max(lyric_left),
+                            y: cur_y + 2.5,
+                            w: 36.0,
+                            h: 15.0,
+                        }
+                    } else {
+                        Rect::default()
+                    };
+                } else {
+                    self.layout.lyric_prev_hit = Rect::default();
+                    self.layout.lyric_next_hit = Rect::default();
+                    self.layout.lyric_offset_reset_hit = Rect::default();
+                }
+            } else {
+                self.layout.lyric_prev_hit = Rect::default();
+                self.layout.lyric_next_hit = Rect::default();
+                self.layout.lyric_offset_reset_hit = Rect::default();
+            }
         } else {
             // Compact icon-only settings button on right of idle expanded card
             self.layout.btn_settings = Rect {
@@ -2417,10 +2589,16 @@ impl IslandRenderer {
             self.layout.progress_bar = Rect::default();
             self.layout.btn_page_prev = Rect::default();
             self.layout.btn_page_next = Rect::default();
+            self.layout.lyric_prev_hit = Rect::default();
+            self.layout.lyric_next_hit = Rect::default();
+            self.layout.lyric_offset_reset_hit = Rect::default();
         }
 
         if let Some(shape) = side_shape.filter(|_| media.has_session) {
             self.layout.layout_side_media_controls(shape.side, media);
+            self.layout.lyric_prev_hit = Rect::default();
+            self.layout.lyric_next_hit = Rect::default();
+            self.layout.lyric_offset_reset_hit = Rect::default();
         } else if side_mode {
             self.layout.btn_settings = Rect {
                 x: pill.x + pill.w - 32.0,
@@ -2428,6 +2606,9 @@ impl IslandRenderer {
                 w: 18.0,
                 h: 18.0,
             };
+            self.layout.lyric_prev_hit = Rect::default();
+            self.layout.lyric_next_hit = Rect::default();
+            self.layout.lyric_offset_reset_hit = Rect::default();
         }
 
         let panel_opacity = if side_mode {
@@ -2505,6 +2686,7 @@ impl IslandRenderer {
                 cfg.expanded_width,
                 cfg.show_visualizer,
                 !metadata.is_empty(),
+                lyrics.expanded_split && expanded_widget.is_none(),
             )
         });
         let side_header = side_shape.filter(|_| media.has_session).map(|shape| {
@@ -2965,6 +3147,7 @@ impl IslandRenderer {
                         seek_preview,
                         xiaoyu,
                         idle_expanded_width,
+                        lyrics,
                     );
                     if media.has_session {
                         renderer.draw_session_pager_bars(
@@ -4070,7 +4253,8 @@ impl IslandRenderer {
         // so spring bounce/overshoot NEVER flip-flops "..." truncation ("一二三四" <-> "一二三...").
         let title_str = media.title.trim();
         if !title_str.is_empty() && header.title.w > 0.0 {
-            let expanded_layout_w = header.expanded_title_lane / 1.2;
+            let target_scale = if header.expanded_split { 0.96 } else { 1.2 };
+            let expanded_layout_w = header.expanded_title_lane / target_scale;
             let title_clip = D2D_RECT_F {
                 left: header.title.x,
                 top: pill.y + 1.0,
@@ -4113,7 +4297,7 @@ impl IslandRenderer {
                 // Non-lyric mode: crossfade compact full title <-> fixed-width expanded title if title
                 // overflows expanded lane, eliminating any mid-morph ellipsis flip-flop.
                 let will_ellipsize_in_expanded = self.cached_title_text == title_str
-                    && self.cached_title_width * 1.2 > header.expanded_title_lane - 1.0;
+                    && self.cached_title_width * target_scale > header.expanded_title_lane - 1.0;
                 let scale = header.title_scale;
                 unsafe {
                     dc.PushAxisAlignedClip(&title_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -4196,11 +4380,17 @@ impl IslandRenderer {
             } else {
                 rgba(0.34, 0.36, 0.42, 0.94 * artist_alpha)
             };
+            let artist_h = if header.expanded_split { 14.0 } else { 16.0 };
+            let artist_fmt = if header.expanded_split {
+                &self.fmt_exp_artist_compact
+            } else {
+                &self.fmt_exp_artist
+            };
             let artist_clip = D2D_RECT_F {
                 left: header.title.x,
                 top: header.title.y + header.title.h,
                 right: header.title.x + header.title.w,
-                bottom: header.title.y + header.title.h + 16.0,
+                bottom: header.title.y + header.title.h + artist_h,
             };
             unsafe {
                 dc.PushAxisAlignedClip(&artist_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -4208,12 +4398,12 @@ impl IslandRenderer {
                 draw_text(
                     dc,
                     metadata,
-                    &self.fmt_exp_artist,
+                    artist_fmt,
                     D2D_RECT_F {
                         left: header.title.x,
                         top: header.title.y + header.title.h,
                         right: header.title.x + header.expanded_title_lane,
-                        bottom: header.title.y + header.title.h + 16.0,
+                        bottom: header.title.y + header.title.h + artist_h,
                     },
                     &self.solid_brush,
                 );
@@ -4752,6 +4942,7 @@ impl IslandRenderer {
         seek_preview: Option<f32>,
         xiaoyu: Option<&XiaoyuFrame>,
         idle_expanded_width: f32,
+        lyrics: LyricRenderState<'_>,
     ) {
         let is_dark = cfg.is_dark_effective();
         let side_mode = self.layout.side_shape.is_some();
@@ -5103,6 +5294,233 @@ impl IslandRenderer {
             alpha,
             is_dark,
         );
+
+        if !side_mode && lyrics.expanded_split {
+            self.draw_expanded_lyrics_pane(dc, cfg, pill, alpha, hover, pressed, lyrics, dx);
+        }
+    }
+
+    /// 繪製展開媒體頁右半邊的互動三行歌詞區（上一句／當前句＋偏移歸零標籤／下一句）。
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_lyrics_pane(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        pill: Rect,
+        alpha: f32,
+        hover: HitTarget,
+        pressed: HitTarget,
+        lyrics: LyricRenderState<'_>,
+        dx: f32,
+    ) {
+        let split_w = expanded_split_left_width(cfg.expanded_width);
+        let sep_x = pill.x + split_w;
+        let lyric_left = sep_x + 6.0;
+        let lyric_right = pill.x + pill.w - 42.0;
+        let lyric_w = lyric_right - lyric_left;
+        if lyric_w < 40.0 {
+            return;
+        }
+
+        let is_dark = cfg.is_dark_effective();
+        let [ar, ag, ab] = self.accent_rgb;
+        let shift = |r: Rect| Rect { x: r.x + dx, ..r };
+
+        let prev_rect = Rect {
+            x: lyric_left,
+            y: pill.y + 12.0,
+            w: lyric_w,
+            h: 17.0,
+        };
+        let cur_rect = Rect {
+            x: lyric_left,
+            y: pill.y + 29.0,
+            w: lyric_w,
+            h: 20.0,
+        };
+        let next_rect = Rect {
+            x: lyric_left,
+            y: pill.y + 49.0,
+            w: lyric_w,
+            h: 17.0,
+        };
+
+        unsafe {
+            // 1. 左半歌曲資訊與右半歌詞區的極淡垂直分隔線
+            let sep_color = if is_dark {
+                rgba(1.0, 1.0, 1.0, 0.10 * alpha)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.09 * alpha)
+            };
+            self.solid_brush.SetColor(&sep_color);
+            dc.FillRectangle(
+                &D2D_RECT_F {
+                    left: sep_x,
+                    top: pill.y + 18.0,
+                    right: sep_x + 1.0,
+                    bottom: pill.y + 60.0,
+                },
+                &self.solid_brush,
+            );
+
+            // 2. 上一句（可點擊往回跳一句；首句無上一句時若懸停則微高亮提示可對齊首句起點）
+            let prev_hover = hover == HitTarget::LyricPrevLine;
+            let prev_press = pressed == HitTarget::LyricPrevLine;
+            if (lyrics.expanded_prev.is_some() || lyrics.expanded_current.is_some())
+                && (prev_hover || prev_press)
+            {
+                let bg_a = if prev_press { 0.18 } else { 0.10 };
+                let bg = if is_dark {
+                    rgba(1.0, 1.0, 1.0, bg_a * alpha)
+                } else {
+                    rgba(0.0, 0.0, 0.0, bg_a * alpha)
+                };
+                self.solid_brush.SetColor(&bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: prev_rect.d2d(),
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    &self.solid_brush,
+                );
+            }
+            if let Some(prev_txt) = lyrics.expanded_prev {
+                let adj_alpha = if prev_hover || prev_press { 0.86 } else { 0.56 };
+                let prev_c = if is_dark {
+                    rgba(0.84, 0.86, 0.90, adj_alpha * alpha)
+                } else {
+                    rgba(0.28, 0.30, 0.36, (adj_alpha + 0.08).min(0.95) * alpha)
+                };
+                self.solid_brush.SetColor(&prev_c);
+                draw_text(
+                    dc,
+                    prev_txt,
+                    &self.fmt_exp_lyric_adj,
+                    D2D_RECT_F {
+                        left: prev_rect.x + 4.0,
+                        top: prev_rect.y,
+                        right: (prev_rect.x + prev_rect.w - 4.0).max(prev_rect.x + 8.0),
+                        bottom: prev_rect.y + prev_rect.h,
+                    },
+                    &self.solid_brush,
+                );
+            }
+
+            // 3. 當前句（高亮主色）＋ 若有手動偏移則於右側顯示可點擊歸零膠囊標籤
+            let mut cur_text_right = cur_rect.x + cur_rect.w - 4.0;
+            let has_offset_badge = lyrics.manual_offset_secs.abs() >= 0.05
+                && self.layout.lyric_offset_reset_hit.w > 1.0;
+            if has_offset_badge {
+                let badge = shift(self.layout.lyric_offset_reset_hit);
+                let b_hover = hover == HitTarget::LyricOffsetReset;
+                let b_press = pressed == HitTarget::LyricOffsetReset;
+                let bg_a = if b_press {
+                    0.34
+                } else if b_hover {
+                    0.26
+                } else {
+                    0.18
+                };
+                self.solid_brush.SetColor(&rgba(ar, ag, ab, bg_a * alpha));
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: badge.d2d(),
+                        radiusX: badge.h * 0.5,
+                        radiusY: badge.h * 0.5,
+                    },
+                    &self.solid_brush,
+                );
+                let badge_txt_c = if is_dark {
+                    rgba(0.97, 0.98, 1.0, (if b_hover { 1.0 } else { 0.90 }) * alpha)
+                } else {
+                    rgba(0.10, 0.12, 0.16, (if b_hover { 1.0 } else { 0.92 }) * alpha)
+                };
+                self.solid_brush.SetColor(&badge_txt_c);
+                let off = lyrics.manual_offset_secs;
+                let badge_label = if off.abs() >= 10.0 {
+                    format!("{:+.0}s", off)
+                } else {
+                    format!("{:+.1}s", off)
+                };
+                draw_text(
+                    dc,
+                    &badge_label,
+                    &self.fmt_exp_lyric_badge,
+                    badge.d2d(),
+                    &self.solid_brush,
+                );
+                cur_text_right = (badge.x - 4.0).max(cur_rect.x + 12.0);
+            }
+
+            let cur_txt = lyrics.expanded_current.unwrap_or("···");
+            let cur_c = if lyrics.expanded_current.is_some() {
+                if is_dark {
+                    rgba(0.98, 0.98, 1.0, 0.98 * alpha)
+                } else {
+                    rgba(0.08, 0.08, 0.11, 0.98 * alpha)
+                }
+            } else if is_dark {
+                rgba(0.76, 0.78, 0.84, 0.62 * alpha)
+            } else {
+                rgba(0.36, 0.38, 0.44, 0.66 * alpha)
+            };
+            self.solid_brush.SetColor(&cur_c);
+            draw_text(
+                dc,
+                cur_txt,
+                &self.fmt_exp_lyric_cur,
+                D2D_RECT_F {
+                    left: cur_rect.x + 4.0,
+                    top: cur_rect.y,
+                    right: cur_text_right,
+                    bottom: cur_rect.y + cur_rect.h,
+                },
+                &self.solid_brush,
+            );
+
+            // 4. 下一句（可點擊往前快轉一句）
+            if let Some(next_txt) = lyrics.expanded_next {
+                let next_hover = hover == HitTarget::LyricNextLine;
+                let next_press = pressed == HitTarget::LyricNextLine;
+                if next_hover || next_press {
+                    let bg_a = if next_press { 0.18 } else { 0.10 };
+                    let bg = if is_dark {
+                        rgba(1.0, 1.0, 1.0, bg_a * alpha)
+                    } else {
+                        rgba(0.0, 0.0, 0.0, bg_a * alpha)
+                    };
+                    self.solid_brush.SetColor(&bg);
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: next_rect.d2d(),
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        &self.solid_brush,
+                    );
+                }
+                let adj_alpha = if next_hover || next_press { 0.86 } else { 0.56 };
+                let next_c = if is_dark {
+                    rgba(0.84, 0.86, 0.90, adj_alpha * alpha)
+                } else {
+                    rgba(0.28, 0.30, 0.36, (adj_alpha + 0.08).min(0.95) * alpha)
+                };
+                self.solid_brush.SetColor(&next_c);
+                draw_text(
+                    dc,
+                    next_txt,
+                    &self.fmt_exp_lyric_adj,
+                    D2D_RECT_F {
+                        left: next_rect.x + 4.0,
+                        top: next_rect.y,
+                        right: (next_rect.x + next_rect.w - 4.0).max(next_rect.x + 8.0),
+                        bottom: next_rect.y + next_rect.h,
+                    },
+                    &self.solid_brush,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

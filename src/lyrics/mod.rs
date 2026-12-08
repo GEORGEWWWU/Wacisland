@@ -74,10 +74,20 @@ pub enum LyricDisplayCue<'a> {
     Countdown { remaining_secs: f32 },
 }
 
+/// 展開媒體頁右側互動歌詞區顯示用的相鄰三句視窗（上一句／當前句／下一句）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LyricWindow<'a> {
+    pub prev: Option<&'a str>,
+    pub current: Option<&'a str>,
+    pub next: Option<&'a str>,
+}
+
 /// Maximum number of concurrent SMTC sessions tracked for multi-session timeline keep-alive.
 const MAX_TRACKED_SESSIONS: usize = 8;
 /// Grace window before evicting a vanished SMTC session (absorbs transient WinRT hiccups).
 const SESSION_EVICT_GRACE: Duration = Duration::from_secs(3);
+/// 手動歌詞偏移快取上限（依曲目 track_key 的 LRU，避免跨視窗／跨工作階段切換遺失）。
+const MAX_MANUAL_OFFSETS: usize = 32;
 
 /// Canonical per-session track identity key used to prevent cross-track / cross-session residue.
 pub fn make_track_key(app_id: &str, title: &str, artist: &str) -> String {
@@ -249,6 +259,119 @@ impl LyricTrack {
             secondary,
             secondary_is_translation,
         }
+    }
+
+    /// 找出第一句正歌歌詞索引（略過空行與片頭詞曲資訊行），若皆無則退回第一個非空行。
+    fn first_vocal_index(&self) -> Option<usize> {
+        self.lines
+            .iter()
+            .position(|l| {
+                let t = l.text.trim();
+                !t.is_empty() && !is_credit_line(t)
+            })
+            .or_else(|| self.lines.iter().position(|l| !l.text.trim().is_empty()))
+    }
+
+    /// 找出目前索引前的上一句有效正歌歌詞索引（略過空行與片頭詞曲資訊行）。
+    fn prev_lyric_index(&self, cur_idx: Option<usize>) -> Option<usize> {
+        let i = cur_idx?;
+        if i == 0 {
+            return None;
+        }
+        (0..i).rev().find(|&idx| {
+            let t = self.lines[idx].text.trim();
+            !t.is_empty() && !is_credit_line(t)
+        })
+    }
+
+    /// 找出目前索引後的下一句有效歌詞索引；若處於前奏或詞曲資訊行則優先直接進第一句正歌。
+    fn next_lyric_index(&self, cur_idx: Option<usize>) -> Option<usize> {
+        let Some(i) = cur_idx else {
+            return self.first_vocal_index();
+        };
+        if is_credit_line(self.lines[i].text.trim()) {
+            return ((i + 1)..self.lines.len())
+                .find(|&idx| {
+                    let t = self.lines[idx].text.trim();
+                    !t.is_empty() && !is_credit_line(t)
+                })
+                .or_else(|| {
+                    ((i + 1)..self.lines.len())
+                        .find(|&idx| !self.lines[idx].text.trim().is_empty())
+                });
+        }
+        ((i + 1)..self.lines.len()).find(|&idx| !self.lines[idx].text.trim().is_empty())
+    }
+
+    /// 取得展開媒體頁右側互動歌詞區要顯示的上一句／當前句／下一句。
+    pub fn lyric_window_at(&self, raw_pos_secs: f64, total_offset_secs: f64) -> LyricWindow<'_> {
+        if self.lines.is_empty() || !raw_pos_secs.is_finite() {
+            return LyricWindow::default();
+        }
+        let offset = if total_offset_secs.is_finite() {
+            total_offset_secs
+        } else {
+            0.0
+        };
+        let effective_secs = raw_pos_secs + offset;
+        let cur_idx = self.line_index_at(effective_secs);
+        let prev = self
+            .prev_lyric_index(cur_idx)
+            .map(|i| self.lines[i].text.trim())
+            .filter(|s| !s.is_empty());
+        let current = cur_idx
+            .map(|i| self.lines[i].text.trim())
+            .filter(|s| !s.is_empty());
+        let next = self
+            .next_lyric_index(cur_idx)
+            .map(|i| self.lines[i].text.trim())
+            .filter(|s| !s.is_empty());
+        LyricWindow {
+            prev,
+            current,
+            next,
+        }
+    }
+
+    /// 計算單獨按句快轉（`dir > 0`）或回退（`dir < 0`）後應對齊的目標有效歌詞時間（秒）。
+    pub fn step_target_time_secs(
+        &self,
+        raw_pos_secs: f64,
+        total_offset_secs: f64,
+        dir: i32,
+    ) -> Option<f64> {
+        if self.lines.is_empty() || !raw_pos_secs.is_finite() || dir == 0 {
+            return None;
+        }
+        let offset = if total_offset_secs.is_finite() {
+            total_offset_secs
+        } else {
+            0.0
+        };
+        let effective_secs = raw_pos_secs + offset;
+        let cur_idx = self.line_index_at(effective_secs);
+        let target_idx = if dir > 0 {
+            self.next_lyric_index(cur_idx)?
+        } else if let Some(prev) = self.prev_lyric_index(cur_idx) {
+            prev
+        } else if let Some(i) = cur_idx {
+            // 若已在第一句且已唱過開頭超過 0.35s，允許點「上一句」將第一句重新對齊回開頭
+            if effective_secs > self.lines[i].time_secs + 0.35 {
+                i
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+
+        let base = self.lines[target_idx].time_secs;
+        let lead = self
+            .lines
+            .get(target_idx + 1)
+            .map(|next| ((next.time_secs - base) * 0.25).clamp(0.001, 0.02))
+            .unwrap_or(0.02);
+        Some(base + lead)
     }
 }
 
@@ -1116,6 +1239,8 @@ pub struct LyricTimeline {
     last_tick_at: Instant,
     /// Per-session timeline states kept alive across multi-session switches (bounded to 8).
     sessions: Vec<SessionTimelineState>,
+    /// 依 `(app_id, title, artist)` 快取最近曲目的手動歌詞偏移（秒），跨視窗切換與短暫工作階段移除後仍可保留。
+    manual_offsets: Vec<(String, f64)>,
 }
 
 impl Default for LyricTimeline {
@@ -1130,6 +1255,7 @@ impl LyricTimeline {
             active_app_id: String::new(),
             last_tick_at: Instant::now(),
             sessions: Vec::with_capacity(MAX_TRACKED_SESSIONS),
+            manual_offsets: Vec::new(),
         }
     }
 
@@ -1148,6 +1274,93 @@ impl LyricTimeline {
             s.seek_settle_until = Some(now + Duration::from_millis(1200));
         }
         self.last_tick_at = now;
+    }
+
+    fn set_manual_offset(&mut self, media: &MediaSnapshot, offset_secs: f64) {
+        if !media.has_session {
+            return;
+        }
+        if !offset_secs.is_finite() || offset_secs.abs() < 0.05 {
+            self.remove_manual_offset(media);
+            return;
+        }
+        if let Some(i) = self
+            .manual_offsets
+            .iter()
+            .position(|(k, _)| track_key_matches(k, media))
+        {
+            self.manual_offsets[i].1 = offset_secs;
+            self.manual_offsets[i..].rotate_left(1);
+            return;
+        }
+        if self.manual_offsets.len() >= MAX_MANUAL_OFFSETS {
+            self.manual_offsets.remove(0);
+        }
+        self.manual_offsets.push((
+            make_track_key(&media.app_id, &media.title, &media.artist),
+            offset_secs,
+        ));
+    }
+
+    fn remove_manual_offset(&mut self, media: &MediaSnapshot) -> bool {
+        if let Some(i) = self
+            .manual_offsets
+            .iter()
+            .position(|(k, _)| track_key_matches(k, media))
+        {
+            let (_, prev) = self.manual_offsets.remove(i);
+            return prev.abs() >= 0.01;
+        }
+        false
+    }
+
+    /// 取得目前媒體工作階段與曲目對應的單曲手動歌詞偏移（秒）。
+    pub fn manual_offset_secs(&self, media: &MediaSnapshot) -> f64 {
+        if !media.has_session {
+            return 0.0;
+        }
+        self.manual_offsets
+            .iter()
+            .rev()
+            .find(|(k, _)| track_key_matches(k, media))
+            .map_or(0.0, |(_, off)| *off)
+    }
+
+    /// 單獨將歌詞快轉下一句（`dir > 0`）或回退上一句（`dir < 0`），不改動音訊播放進度。
+    pub fn step_lyric_line(
+        &mut self,
+        media: &MediaSnapshot,
+        track: &LyricTrack,
+        dir: i32,
+        cfg_offset_secs: f64,
+    ) -> Option<f64> {
+        if !media.has_session || dir == 0 {
+            return None;
+        }
+        let raw_pos_secs = self.advance(media, Some(track));
+        let cur_manual = self.manual_offset_secs(media);
+        let cfg_off = if cfg_offset_secs.is_finite() {
+            cfg_offset_secs
+        } else {
+            0.0
+        };
+        let target_eff = track.step_target_time_secs(raw_pos_secs, cfg_off + cur_manual, dir)?;
+        let raw_manual = target_eff - raw_pos_secs - cfg_off;
+        let next_manual = if raw_manual.abs() < 0.05 {
+            0.0
+        } else {
+            raw_manual
+        };
+        self.set_manual_offset(media, next_manual);
+        Some(next_manual)
+    }
+
+    /// 將目前曲目的單曲手動歌詞偏移歸零；若有實際變更回傳 `true`。
+    pub fn reset_manual_offset(&mut self, media: &MediaSnapshot) -> bool {
+        if !media.has_session {
+            return false;
+        }
+        self.remove_manual_offset(media)
     }
 
     /// Advances the active session AND all background sessions in `media.available_sessions`,
@@ -1648,5 +1861,203 @@ mod tests {
         );
         assert_eq!(auto_jay.source, LyricSource::QqMusic);
         assert!(jay_ms <= 1050, "Auto concurrent Jay Chou fetch took too long: {jay_ms}ms");
+    }
+
+    #[test]
+    fn lyric_window_and_step_skips_credit_and_advances_cleanly() {
+        let track = LyricTrack {
+            track_revision: 1,
+            track_key: "chrome\0周旋\0".into(),
+            source: LyricSource::Netease,
+            score: 100,
+            duration_secs: Some(210.0),
+            lines: vec![
+                LyricLine {
+                    time_secs: 1.0,
+                    text: "作词 : 某人".into(),
+                    explicit_interlude_after: false,
+                    words: Vec::new(),
+                    translation: None,
+                },
+                LyricLine {
+                    time_secs: 10.0,
+                    text: "第一句主歌".into(),
+                    explicit_interlude_after: false,
+                    words: Vec::new(),
+                    translation: None,
+                },
+                LyricLine {
+                    time_secs: 20.0,
+                    text: "第二句主歌".into(),
+                    explicit_interlude_after: false,
+                    words: Vec::new(),
+                    translation: None,
+                },
+                LyricLine {
+                    time_secs: 30.0,
+                    text: "最后一句".into(),
+                    explicit_interlude_after: false,
+                    words: Vec::new(),
+                    translation: None,
+                },
+            ],
+        };
+
+        // 前奏尚未進詞：next 應直接略過詞曲資訊行指向第一句主歌
+        let intro_win = track.lyric_window_at(0.2, 0.0);
+        assert_eq!(intro_win.prev, None);
+        assert_eq!(intro_win.current, None);
+        assert_eq!(intro_win.next, Some("第一句主歌"));
+        let step_intro = track.step_target_time_secs(0.2, 0.0, 1).unwrap();
+        assert!((step_intro - 10.02).abs() < 0.001);
+
+        // 停在詞曲資訊行時，點下一句也應直接進第一句主歌
+        let credit_win = track.lyric_window_at(2.0, 0.0);
+        assert_eq!(credit_win.current, Some("作词 : 某人"));
+        assert_eq!(credit_win.next, Some("第一句主歌"));
+
+        // 第一句主歌唱到中段（15.0s）時，點上一句應允許對齊回第一句開頭（10.02s）
+        let first_back = track.step_target_time_secs(15.0, 0.0, -1).unwrap();
+        assert!((first_back - 10.02).abs() < 0.001);
+
+        // 第二句主歌時，上一句與下一句應分別對應第一句與最後一句
+        let mid_win = track.lyric_window_at(22.0, 0.0);
+        assert_eq!(mid_win.prev, Some("第一句主歌"));
+        assert_eq!(mid_win.current, Some("第二句主歌"));
+        assert_eq!(mid_win.next, Some("最后一句"));
+        let mid_next = track.step_target_time_secs(22.0, 0.0, 1).unwrap();
+        assert!((mid_next - 30.02).abs() < 0.001);
+
+        // 最後一句時再點下一句回傳 None
+        assert_eq!(track.step_target_time_secs(32.0, 0.0, 1), None);
+    }
+
+    #[test]
+    fn manual_offset_persists_per_session_and_resets_on_track_change() {
+        let mut tl = LyricTimeline::new();
+        let track = LyricTrack {
+            track_revision: 1,
+            track_key: make_track_key("chrome.exe", "周旋", "折原露露"),
+            source: LyricSource::Netease,
+            score: 100,
+            duration_secs: Some(210.0),
+            lines: vec![
+                LyricLine {
+                    time_secs: 10.0,
+                    text: "第一句".into(),
+                    explicit_interlude_after: false,
+                    words: Vec::new(),
+                    translation: None,
+                },
+                LyricLine {
+                    time_secs: 20.0,
+                    text: "第二句".into(),
+                    explicit_interlude_after: false,
+                    words: Vec::new(),
+                    translation: None,
+                },
+                LyricLine {
+                    time_secs: 30.0,
+                    text: "第三句".into(),
+                    explicit_interlude_after: false,
+                    words: Vec::new(),
+                    translation: None,
+                },
+            ],
+        };
+
+        let snap_chrome = MediaSnapshot {
+            has_session: true,
+            is_playing: false,
+            app_id: "chrome.exe".into(),
+            title: "周旋".into(),
+            artist: "折原露露".into(),
+            position_secs: 12.0,
+            duration_secs: 210.0,
+            track_revision: 1,
+            captured_at: Instant::now(),
+            available_sessions: vec![
+                crate::smtc::SmtcSessionEntry {
+                    source_id: "chrome.exe".into(),
+                    display_name: "Chrome".into(),
+                    is_playing: false,
+                },
+                crate::smtc::SmtcSessionEntry {
+                    source_id: "spotify.exe".into(),
+                    display_name: "Spotify".into(),
+                    is_playing: false,
+                },
+            ],
+            ..MediaSnapshot::default()
+        };
+
+        // 初始偏移為 0，點一下「下一句」應把 12.0s 對應到第二句 20.02s（偏移 +8.02s）
+        assert_eq!(tl.manual_offset_secs(&snap_chrome), 0.0);
+        let off = tl.step_lyric_line(&snap_chrome, &track, 1, 0.0).unwrap();
+        assert!((off - 8.02).abs() < 0.02);
+        assert!((tl.manual_offset_secs(&snap_chrome) - off).abs() < 0.001);
+
+        // 切換到另一個工作階段（Spotify）後，另一首歌偏移為 0，再切回 Chrome 偏移仍保留
+        let snap_spotify = MediaSnapshot {
+            has_session: true,
+            is_playing: false,
+            app_id: "spotify.exe".into(),
+            title: "晴天".into(),
+            artist: "周杰伦".into(),
+            position_secs: 5.0,
+            duration_secs: 200.0,
+            track_revision: 2,
+            captured_at: Instant::now(),
+            available_sessions: snap_chrome.available_sessions.clone(),
+            ..MediaSnapshot::default()
+        };
+        let _ = tl.advance(&snap_spotify, None);
+        assert_eq!(tl.manual_offset_secs(&snap_spotify), 0.0);
+        assert!((tl.manual_offset_secs(&snap_chrome) - off).abs() < 0.001);
+
+        // 同瀏覽器（相同 app_id）切到另一個分頁／視窗播別的歌，不串台；切回原曲後偏移仍保留
+        let mut snap_chrome_other_tab = snap_chrome.clone();
+        snap_chrome_other_tab.title = "另一首歌".into();
+        snap_chrome_other_tab.track_revision = 3;
+        let _ = tl.advance(&snap_chrome_other_tab, None);
+        assert_eq!(tl.manual_offset_secs(&snap_chrome_other_tab), 0.0);
+        let _ = tl.advance(&snap_chrome, Some(&track));
+        assert!((tl.manual_offset_secs(&snap_chrome) - off).abs() < 0.001);
+
+        // 切到別的播放器且原工作階段從 available_sessions 消失超過 SESSION_EVICT_GRACE（甚至全空清空 sessions）
+        let t0 = Instant::now();
+        let mut snap_spotify_only = snap_spotify.clone();
+        snap_spotify_only.available_sessions = vec![crate::smtc::SmtcSessionEntry {
+            source_id: "spotify.exe".into(),
+            display_name: "Spotify".into(),
+            is_playing: true,
+        }];
+        let _ = tl.advance_at(&snap_spotify_only, None, t0 + Duration::from_secs(10));
+        let empty_snap = MediaSnapshot::default();
+        let _ = tl.advance_at(&empty_snap, None, t0 + Duration::from_secs(12));
+        // 切回原本 Chrome 曲目，手動偏移仍完整保留
+        let _ = tl.advance_at(&snap_chrome, Some(&track), t0 + Duration::from_secs(15));
+        assert!((tl.manual_offset_secs(&snap_chrome) - off).abs() < 0.001);
+
+        // 手動歸零後，切走再切回來仍維持 0.0
+        assert!(tl.reset_manual_offset(&snap_chrome));
+        assert_eq!(tl.manual_offset_secs(&snap_chrome), 0.0);
+        assert!(!tl.reset_manual_offset(&snap_chrome));
+        let _ = tl.advance(&snap_spotify, None);
+        let _ = tl.advance(&snap_chrome, Some(&track));
+        assert_eq!(tl.manual_offset_secs(&snap_chrome), 0.0);
+
+        // LRU 上限保護：連續為超過 MAX_MANUAL_OFFSETS 首不同曲目設定偏移，最早一首被淘汰，最新曲目保留
+        let mut snaps: Vec<MediaSnapshot> = Vec::new();
+        for i in 0..=MAX_MANUAL_OFFSETS {
+            let mut s = snap_chrome.clone();
+            s.title = format!("Track {i}");
+            s.track_revision = 100 + i as u64;
+            let _ = tl.step_lyric_line(&s, &track, 1, 0.0).unwrap();
+            snaps.push(s);
+        }
+        assert!(tl.manual_offsets.len() <= MAX_MANUAL_OFFSETS);
+        assert_eq!(tl.manual_offset_secs(&snaps[0]), 0.0);
+        assert!(tl.manual_offset_secs(snaps.last().unwrap()).abs() > 1.0);
     }
 }

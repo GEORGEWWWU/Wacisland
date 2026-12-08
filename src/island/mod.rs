@@ -44,7 +44,7 @@ use crate::island::renderer::{
     LYRIC_GAP_RIGHT_PLAIN, LYRIC_GAP_RIGHT_VIZ, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
 };
 use crate::logger;
-use crate::lyrics::{track_key_matches, LyricDisplayCue, LyricTimeline, LyricTrack};
+use crate::lyrics::{track_key_matches, LyricDisplayCue, LyricTimeline, LyricTrack, LyricWindow};
 use crate::physics::{clamp01, Spring};
 use crate::xiaoyu::{
     XiaoyuController, XIAOYU_COMPACT_H, XIAOYU_COMPACT_REST_W, XIAOYU_EXPANDED_H,
@@ -660,6 +660,10 @@ impl IslandWindow {
 
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     fn current_pill_screen_rect(&self) -> Option<RECT> {
@@ -1405,7 +1409,10 @@ impl IslandWindow {
             | HitTarget::ProgressBar
             | HitTarget::PrevSession
             | HitTarget::NextSession
-            | HitTarget::AlbumArt => true,
+            | HitTarget::AlbumArt
+            | HitTarget::LyricPrevLine
+            | HitTarget::LyricNextLine
+            | HitTarget::LyricOffsetReset => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
@@ -1471,6 +1478,7 @@ impl IslandWindow {
         y_px: i32,
         cfg: &AppConfig,
         media: &MediaSnapshot,
+        lyric_track: Option<&LyricTrack>,
     ) -> IslandEvent {
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
@@ -1546,6 +1554,54 @@ impl IslandWindow {
                         &media.title,
                         &media.artist,
                     );
+                }
+                IslandEvent::None
+            }
+            HitTarget::LyricPrevLine => {
+                if let Some(track) = lyric_track.filter(|t| {
+                    cfg.lyrics_enabled
+                        && media.has_session
+                        && t.track_revision == media.track_revision
+                        && track_key_matches(&t.track_key, media)
+                }) {
+                    if let Some(off) = self.lyric_timeline.step_lyric_line(
+                        media,
+                        track,
+                        -1,
+                        cfg.lyrics_offset_secs as f64,
+                    ) {
+                        logger::info(
+                            "LYRICS",
+                            &format!("Manual lyric step prev -> offset {:+.2}s", off),
+                        );
+                    }
+                }
+                IslandEvent::None
+            }
+            HitTarget::LyricNextLine => {
+                if let Some(track) = lyric_track.filter(|t| {
+                    cfg.lyrics_enabled
+                        && media.has_session
+                        && t.track_revision == media.track_revision
+                        && track_key_matches(&t.track_key, media)
+                }) {
+                    if let Some(off) = self.lyric_timeline.step_lyric_line(
+                        media,
+                        track,
+                        1,
+                        cfg.lyrics_offset_secs as f64,
+                    ) {
+                        logger::info(
+                            "LYRICS",
+                            &format!("Manual lyric step next -> offset {:+.2}s", off),
+                        );
+                    }
+                }
+                IslandEvent::None
+            }
+            HitTarget::LyricOffsetReset => {
+                if self.lyric_timeline.reset_manual_offset(media) {
+                    logger::info("LYRICS", "Manual lyric offset reset to 0.00s");
                 }
                 IslandEvent::None
             }
@@ -1692,6 +1748,8 @@ impl IslandWindow {
         // Always advance timeline with the real live SMTC snapshot (never frozen pager outgoing)
         // so active & background sessions stay accurately synchronized across session switches.
         let lyric_pos_secs = self.lyric_timeline.advance(media, live_matched_lyric);
+        let manual_lyric_offset = self.lyric_timeline.manual_offset_secs(media);
+        let total_lyric_offset = cfg.lyrics_offset_secs as f64 + manual_lyric_offset;
         let matched_lyric_track = live_matched_lyric.filter(|t| {
             displayed_media.has_session
                 && t.track_revision == displayed_media.track_revision
@@ -1700,16 +1758,26 @@ impl IslandWindow {
         let next_cue = matched_lyric_track.map_or(LyricDisplayCue::None, |t| {
             t.display_cue_at_with_options(
                 lyric_pos_secs,
-                cfg.lyrics_offset_secs as f64,
+                total_lyric_offset,
                 cfg.word_by_word_lyrics,
                 cfg.dual_line_lyrics && !side_mode,
             )
         });
 
+        let expanded_lyrics_split = !side_mode
+            && cfg.lyrics_enabled
+            && cfg.dual_line_lyrics
+            && self.active_toast.is_none()
+            && self.active_power_banner.is_none()
+            && matches!(self.expanded_target, crate::widgets::ExpandedTarget::Base)
+            && matched_lyric_track.is_some_and(|t| !t.lines.is_empty());
+
         let mut lyric_just_started = false;
         let effective_transition = cfg.effective_lyric_transition();
-        let lyric_lane_visible =
+        let compact_lyric_lane_visible =
             self.active_toast.is_none() && self.active_power_banner.is_none() && side_mode == self.expanded;
+        let expanded_lyric_pane_visible = expanded_lyrics_split && self.expanded;
+        let lyric_lane_visible = compact_lyric_lane_visible || expanded_lyric_pane_visible;
 
         if let Some(track) = matched_lyric_track {
             self.lyric_countdown_remaining = match next_cue {
@@ -1746,7 +1814,7 @@ impl IslandWindow {
                         self.lyric_track_key.clone_from(&track.track_key);
                     }
                     if !changed_track
-                        && lyric_lane_visible
+                        && compact_lyric_lane_visible
                         && self.motion_enabled
                         && (!prev.is_empty() || !self.lyric_current.is_empty())
                     {
@@ -2117,7 +2185,7 @@ impl IslandWindow {
         let ambient_playing = (media.has_session
             && media.is_playing
             && (cfg.show_visualizer
-                || (lyric_lane_visible && self.lyric_karaoke_scan.is_some())
+                || (compact_lyric_lane_visible && self.lyric_karaoke_scan.is_some())
                 || (self.expanded && media.has_timeline())))
             || self.xiaoyu.is_visible()
             || side_scroll_active
@@ -2292,6 +2360,14 @@ impl IslandWindow {
             false
         };
 
+        let lyric_window = if expanded_lyrics_split {
+            matched_lyric_track
+                .map(|t| t.lyric_window_at(lyric_pos_secs, total_lyric_offset))
+                .unwrap_or_default()
+        } else {
+            LyricWindow::default()
+        };
+
         let lyric_render = LyricRenderState {
             current: self.lyric_current.as_content(),
             outgoing: self.lyric_outgoing.as_content(),
@@ -2309,6 +2385,11 @@ impl IslandWindow {
                 && cfg.dual_line_lyrics
                 && matches!(self.lyric_current, LyricSlotOwned::Text(_))
                 && self.lyric_secondary.is_some(),
+            expanded_split: expanded_lyrics_split,
+            expanded_prev: lyric_window.prev,
+            expanded_current: lyric_window.current,
+            expanded_next: lyric_window.next,
+            manual_offset_secs: manual_lyric_offset as f32,
         };
 
         let xiaoyu_frame = if !media.has_session

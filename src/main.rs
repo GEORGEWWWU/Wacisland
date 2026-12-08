@@ -856,8 +856,19 @@ unsafe extern "system" fn island_wndproc(
                     hiword_i32(lparam),
                     &app.cfg,
                     &snap,
+                    app.active_lyric.as_deref(),
                 );
                 handle_island_event(app, ev, &mut pending_menu);
+                if app.island.is_dirty() {
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
+                }
                 handled = true;
             }
             WM_RBUTTONUP => {
