@@ -32,7 +32,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PIXEL_GEOMETRY_FLAT,
     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_LINE_METRICS, DWRITE_TEXT_RANGE,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -353,9 +353,10 @@ impl GpuContext {
         };
         let scale = UI_FONT_SIZE_PX.load(Ordering::Relaxed) as f32
             / UI_FONT_SIZE_PX_DEFAULT as f32;
-        let size = size * scale;
+        let design_size = size;
+        let mut size = size * scale;
         unsafe {
-            let fmt = self.dwrite_factory.CreateTextFormat(
+            let mut fmt = self.dwrite_factory.CreateTextFormat(
                 &HSTRING::from(family),
                 None,
                 weight,
@@ -364,6 +365,29 @@ impl GpuContext {
                 size,
                 &HSTRING::from("zh-CN"),
             )?;
+            // Only font changes pay for measuring. Keep the native default exactly as before.
+            if !font_override.is_empty() || scale != 1.0 {
+                let height = design_size * 1.35;
+                let sample: Vec<u16> = "ÀÉÂÜAgjpqy 0123456789 字体说明测试".encode_utf16().collect();
+                let probe = self.dwrite_factory.CreateTextLayout(&sample, &fmt, 4096.0, height)?;
+                probe.SetParagraphAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                for _ in 0..3 {
+                    let ink = probe.GetOverhangMetrics()?;
+                    let ink_height = height + ink.top + ink.bottom;
+                    if ink_height <= height - 1.0 { break; }
+                    size *= (height - 1.0) / ink_height;
+                    probe.SetFontSize(size, DWRITE_TEXT_RANGE { startPosition: 0, length: sample.len() as u32 })?;
+                }
+                let ink = probe.GetOverhangMetrics()?;
+                let mut lines = [DWRITE_LINE_METRICS::default(); 1];
+                let mut count = 0;
+                probe.GetLineMetrics(Some(&mut lines), &mut count)?;
+                let baseline = (height - lines[0].height) * 0.5 + lines[0].baseline
+                    + (ink.top - ink.bottom) * 0.5;
+                fmt = self.dwrite_factory.CreateTextFormat(&HSTRING::from(family), None, weight,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &HSTRING::from("zh-CN"))?;
+                fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, height, baseline)?;
+            }
             fmt.SetTextAlignment(h_align)?;
             fmt.SetParagraphAlignment(v_align)?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -604,6 +628,31 @@ mod ui_font_tests {
 
     // Font settings are process-global; serialize tests that mutate them.
     static FONT_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn installed_fonts_fit_the_fixed_ui_rows_at_all_allowed_sizes() {
+        use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER};
+        let _guard = FONT_LOCK.lock().unwrap();
+        let gpu = GpuContext::new().unwrap();
+        let sample: Vec<u16> = "ÀÉÂÜAgjpqy 0123456789 字体说明测试".encode_utf16().collect();
+        let fonts = installed_font_families();
+        assert!(!fonts.is_empty());
+        for name in &fonts {
+            for size in UI_FONT_SIZE_PX_MIN..=UI_FONT_SIZE_PX_MAX {
+                set_ui_font(name, size);
+                for (base, height) in [(11.2, 16.0), (12.8, 18.0), (11.5, 17.0)] {
+                    let fmt = gpu.create_text_format("Microsoft YaHei UI", base, DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true).unwrap();
+                    let ink = unsafe { gpu.dwrite_factory.CreateTextLayout(&sample, &fmt, 4096.0, height)
+                        .unwrap().GetOverhangMetrics().unwrap() };
+                    assert!(ink.top <= 0.1 && ink.bottom <= 0.1,
+                        "{name} size={size} base={base} h={height}: {ink:?}");
+                }
+            }
+        }
+        set_ui_font("", UI_FONT_SIZE_PX_DEFAULT);
+    }
 
     #[test]
     fn generation_bumps_only_on_actual_font_change() {

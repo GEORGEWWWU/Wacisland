@@ -1671,14 +1671,13 @@ impl IslandWindow {
         spectrum_levels: [f32; SPECTRUM_BANDS],
         lyric_track: Option<&LyricTrack>,
     ) {
-        crate::gfx::set_ui_font(&cfg.ui_font_family, cfg.ui_font_size_px);
         let font_gen = crate::gfx::ui_font_generation();
         if self.font_gen != font_gen {
-            self.font_gen = font_gen;
             // DirectWrite formats are immutable once created, so rebuild the whole
             // renderer (and its widget caches) to apply the new font immediately.
             let rebuilt = IslandRenderer::new(gpu, &self.dc, self.dpi);
             if let Ok(renderer) = rebuilt {
+                self.font_gen = font_gen;
                 self.renderer = renderer;
                 self.dirty = true;
             }

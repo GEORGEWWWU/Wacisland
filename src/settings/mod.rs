@@ -1041,91 +1041,20 @@ mod persistence_tests {
 /// Builds all settings-window text formats from the current shared UI font.
 /// Kept in one place so a runtime font change can rebuild every cached format.
 fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 9]> {
-    let font = "Microsoft YaHei UI";
-    let display_font = windows_version().ui_display_font();
-    let text_font = windows_version().ui_text_font();
-    let fmt_brand = gpu.create_text_format(
-        display_font,
-        14.5,
-        DWRITE_FONT_WEIGHT_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        true,
-    )?;
-    let fmt_page_title = gpu.create_text_format(
-        font,
-        18.0,
-        DWRITE_FONT_WEIGHT_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
-    let fmt_row_title = gpu.create_text_format(
-        font,
-        12.8,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        true,
-    )?;
-    let fmt_row_sub = gpu.create_text_format(
-        font,
-        11.2,
-        DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        true,
-    )?;
-    let fmt_nav = gpu.create_text_format(
-        font,
-        12.5,
-        DWRITE_FONT_WEIGHT_MEDIUM,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
-    let fmt_badge = gpu.create_text_format(
-        text_font,
-        10.8,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
-    let fmt_tag = gpu.create_text_format(
-        font,
-        10.2,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
-    let fmt_stat_val = gpu.create_text_format(
-        display_font,
-        18.0,
-        DWRITE_FONT_WEIGHT_BOLD,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        true,
-    )?;
-    let fmt_btn = gpu.create_text_format(
-        font,
-        12.0,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-    )?;
+    let display = windows_version().ui_display_font();
+    let text = windows_version().ui_text_font();
+    let make = |family, size, weight, align, ellipsis| gpu.create_text_format(
+        family, size, weight, align, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, ellipsis);
     Ok([
-        fmt_brand,
-        fmt_page_title,
-        fmt_row_title,
-        fmt_row_sub,
-        fmt_nav,
-        fmt_badge,
-        fmt_tag,
-        fmt_stat_val,
-        fmt_btn,
+        make(display, 14.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+        make("Microsoft YaHei UI", 18.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
+        make("Microsoft YaHei UI", 12.8, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+        make("Microsoft YaHei UI", 11.2, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+        make("Microsoft YaHei UI", 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
+        make(text, 10.8, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
+        make("Microsoft YaHei UI", 10.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
+        make(display, 18.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+        make("Microsoft YaHei UI", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
     ])
 }
 
@@ -1764,7 +1693,7 @@ impl SettingsWindow {
                 } else if kind == DropdownKind::ResourceGpu {
                     self.refresh_gpus();
                 } else if kind == DropdownKind::UiFont {
-                    self.refresh_fonts(cfg);
+                    if self.font_choices.is_empty() { self.refresh_fonts(cfg); }
                     let selected = if cfg.ui_font_family.is_empty() {
                         0
                     } else {
@@ -2455,7 +2384,6 @@ impl SettingsWindow {
         media: &MediaSnapshot,
         current_fps: f32,
     ) {
-        crate::gfx::set_ui_font(&cfg.ui_font_family, cfg.ui_font_size_px);
         self.refresh_text_formats(gpu);
         if unsafe { IsIconic(self.hwnd).as_bool() } {
             unsafe { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
@@ -2863,17 +2791,19 @@ impl SettingsWindow {
                             .map(|(_, label)| label.clone())
                             .collect()
                     }
-                } else if kind == DropdownKind::UiFont {
-                    if self.font_choices.is_empty() {
-                        vec!["系统默认".to_string()]
-                    } else {
-                        self.font_choices.clone()
-                    }
                 } else {
                     Vec::new()
                 };
+                let font_scroll = self.dropdown_scroll.min(self.font_choices.len().saturating_sub(12));
+                let mut font_refs = [""; 12];
+                let font_count = self.font_choices.len().min(12);
+                for (slot, name) in font_refs.iter_mut().zip(self.font_choices.iter().skip(font_scroll)) {
+                    *slot = name;
+                }
                 let label_refs: Vec<&str> = dynamic_labels.iter().map(String::as_str).collect();
-                let options: &[&str] = if kind == DropdownKind::SmtcSession
+                let options: &[&str] = if kind == DropdownKind::UiFont {
+                    &font_refs[..font_count]
+                } else if kind == DropdownKind::SmtcSession
                     || kind == DropdownKind::TargetMonitor
                     || kind == DropdownKind::ResourceGpu
                     || kind == DropdownKind::UiFont
@@ -2955,12 +2885,11 @@ impl SettingsWindow {
                     options.len()
                 };
                 let scroll = if kind == DropdownKind::UiFont {
-                    self.dropdown_scroll
-                        .min(options.len().saturating_sub(visible_count))
+                    font_scroll
                 } else {
                     0
                 };
-                let visible_options = &options[scroll..scroll + visible_count];
+                let visible_options = if kind == DropdownKind::UiFont { options } else { &options[scroll..scroll + visible_count] };
                 let popup_h = visible_count as f32 * item_h + 6.0;
                 let py = if anchor.y + anchor.h + 4.0 + popup_h <= SETTINGS_H_DIP - 8.0 {
                     anchor.y + anchor.h + 4.0
@@ -3167,7 +3096,7 @@ impl SettingsWindow {
         self.draw_divider(card.x + 12.0, font_row.y, card.w - 24.0, theme);
         draw_setting_row_header(
             &self.dc, &mut self.svg, font_row, IconKind::Lyrics,
-            "界面字体", "同时应用于灵动岛与设置界面，即时生效",
+            "界面字体", "字形自动适配固定行高，即时生效",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 296.0,
         );
         let btn_plus = Rect {

@@ -25,7 +25,7 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (
         SettingsTab::General,
         "界面字体",
-        "同时应用于灵动岛与设置界面，重启后生效",
+        "同时应用于灵动岛与设置界面，即时生效",
     ),
     (
         SettingsTab::General,
