@@ -1,7 +1,7 @@
 use std::f32::consts::FRAC_PI_2;
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
-use windows::core::{Interface, HSTRING};
+use windows::core::Interface;
 use windows::Win32::Foundation::{FILETIME, LUID};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -1787,12 +1787,11 @@ impl CachedText {
         let key = (val_key, w_q, h_q, fmt_tag);
         if self.key != key || self.layout.is_none() {
             let s = text_fn();
-            let wide = HSTRING::from(s);
-            self.layout = unsafe {
+            self.layout = crate::gfx::with_utf16(&s, |wide| unsafe {
                 gpu.dwrite_factory
-                    .CreateTextLayout(wide.as_wide(), fmt, rect.w.max(8.0), rect.h.max(8.0))
+                    .CreateTextLayout(wide, fmt, rect.w.max(8.0), rect.h.max(8.0))
                     .ok()
-            };
+            });
             self.key = key;
         }
         if let Some(ref layout) = self.layout {
@@ -3890,12 +3889,12 @@ impl WidgetRenderer {
         brush: &ID2D1SolidColorBrush,
         color: D2D1_COLOR_F,
     ) {
-        let wide = HSTRING::from(text);
+        crate::gfx::with_utf16(text, |wide| {
         unsafe {
             brush.SetColor(&color);
             windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawText(
                 dc,
-                wide.as_wide(),
+                wide,
                 fmt,
                 &rect.d2d(),
                 brush,
@@ -3903,6 +3902,7 @@ impl WidgetRenderer {
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+            });
     }
 
     /// Blits the pre-rendered 1 Hz widget strip onto the main SwapChain in ONE single

@@ -1,7 +1,7 @@
-use windows::core::HSTRING;
+use windows::core::Interface;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DeviceContext5, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    ID2D1DeviceContext5, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL};
@@ -11,6 +11,50 @@ use crate::gfx::rgba;
 use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::island::renderer::Rect;
 use crate::physics::clamp01;
+
+// Share a brush only for this paint pass; no device resources survive the window/frame.
+struct PaintBrush {
+    key: usize,
+    brush: ID2D1SolidColorBrush,
+    bounds: Option<(f32, f32)>,
+}
+thread_local! {
+    static PAINT_BRUSH: std::cell::RefCell<Option<PaintBrush>> = const { std::cell::RefCell::new(None) };
+}
+pub(crate) struct PaintScope(Option<PaintBrush>, std::marker::PhantomData<std::rc::Rc<()>>);
+impl PaintScope {
+    pub(crate) fn begin(dc: &ID2D1DeviceContext5) -> Self {
+        let brush = unsafe { dc.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 1.0), None).ok() };
+        let size = unsafe { dc.GetSize() };
+        let mut transform = windows::Foundation::Numerics::Matrix3x2::default();
+        unsafe { dc.GetTransform(&mut transform); }
+        // These window paint passes use client coordinates. Disable culling for transformed targets.
+        let bounds = (size.width > 0.0 && size.height > 0.0
+            && transform.M11 == 1.0 && transform.M22 == 1.0 && transform.M12 == 0.0
+            && transform.M21 == 0.0 && transform.M31 == 0.0 && transform.M32 == 0.0)
+            .then_some((size.width, size.height));
+        let previous = PAINT_BRUSH.with(|slot| slot.replace(brush.map(|brush| PaintBrush { key: dc.as_raw() as usize, brush, bounds })));
+        Self(previous, std::marker::PhantomData)
+    }
+}
+impl Drop for PaintScope {
+    fn drop(&mut self) { PAINT_BRUSH.with(|slot| { slot.replace(self.0.take()); }); }
+}
+fn with_brush(dc: &ID2D1DeviceContext5, color: D2D1_COLOR_F, rect: Rect, padding: f32, draw: impl FnOnce(&ID2D1SolidColorBrush)) {
+    PAINT_BRUSH.with(|slot| {
+        let cached = slot.borrow();
+        if let Some(paint) = cached.as_ref().filter(|paint| paint.key == dc.as_raw() as usize) {
+            if paint.bounds.is_some_and(|(w, h)| rect.x + rect.w + padding < 0.0
+                || rect.y + rect.h + padding < 0.0 || rect.x - padding > w || rect.y - padding > h) {
+                return;
+            }
+            unsafe { paint.brush.SetColor(&color); }
+            draw(&paint.brush);
+        } else if let Ok(brush) = unsafe { dc.CreateSolidColorBrush(&color, None) } {
+            draw(&brush);
+        }
+    });
+}
 
 // Only populated while locating a search result; no retained strings or row registry.
 thread_local! {
@@ -105,33 +149,33 @@ impl Theme {
 
 pub fn fill_rr(dc: &ID2D1DeviceContext5, rect: Rect, r: f32, color: D2D1_COLOR_F) {
     unsafe {
-        if let Ok(br) = dc.CreateSolidColorBrush(&color, None) {
+        with_brush(dc, color, rect, 1.0, |br| {
             dc.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: rect.d2d(),
                     radiusX: r,
                     radiusY: r,
                 },
-                &br,
+                br,
             );
-        }
+        });
     }
 }
 
 pub fn stroke_rr(dc: &ID2D1DeviceContext5, rect: Rect, r: f32, width: f32, color: D2D1_COLOR_F) {
     unsafe {
-        if let Ok(br) = dc.CreateSolidColorBrush(&color, None) {
+        with_brush(dc, color, rect, width.abs() * 0.5 + 1.0, |br| {
             dc.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: rect.d2d(),
                     radiusX: r,
                     radiusY: r,
                 },
-                &br,
+                br,
                 width,
                 None,
             );
-        }
+        });
     }
 }
 
@@ -143,20 +187,21 @@ pub fn draw_text_s(
     color: D2D1_COLOR_F,
 ) {
     trace_search_row(text, rect);
-    let wide = HSTRING::from(text);
-    unsafe {
-        if let Ok(br) = dc.CreateSolidColorBrush(&color, None) {
-            let rt: &ID2D1RenderTarget = dc;
-            rt.DrawText(
-                wide.as_wide(),
-                fmt,
-                &rect.d2d(),
-                &br,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+    crate::gfx::with_utf16(text, |wide| {
+        unsafe {
+            with_brush(dc, color, rect, 1.0, |br| {
+                let rt: &ID2D1RenderTarget = dc;
+                rt.DrawText(
+                    wide,
+                    fmt,
+                    &rect.d2d(),
+                    br,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            });
         }
-    }
+    });
 }
 
 /// Crisp, tight desktop card (6dp radius, hairline 1px border).
@@ -1036,5 +1081,38 @@ mod search_location_tests {
         assert!(search_trace_rect().is_none());
         trace_search_row("测试设置", row);
         assert!(search_trace_rect().is_none());
+    }
+}
+
+#[cfg(test)]
+mod paint_scope_tests {
+    use super::*;
+    #[test]
+    fn brush_scope_restores_nested_contexts_and_releases_at_end_of_paint() {
+        let gpu = crate::gfx::GpuContext::new().unwrap();
+        let dc = gpu.create_device_context(96.0).unwrap();
+        let other = gpu.create_device_context(96.0).unwrap();
+        let target = gpu.create_offscreen_bitmap(&dc, 64, 64, 96.0).unwrap();
+        unsafe { dc.SetTarget(&target); }
+        assert!(PAINT_BRUSH.with(|slot| slot.borrow().is_none()));
+        {
+            let _outer = PaintScope::begin(&dc);
+            let outer = PAINT_BRUSH.with(|slot| slot.borrow().as_ref().unwrap().brush.as_raw());
+            {
+                let _inner = PaintScope::begin(&other);
+                // A nested paint on a different context must not reuse its brush for the outer DC.
+                with_brush(&dc, rgba(1.0, 0.0, 0.0, 1.0), Rect::default(), 1.0, |brush| {
+                    assert_eq!(unsafe { brush.GetColor() }.r, 1.0);
+                });
+                assert_eq!(PAINT_BRUSH.with(|slot| slot.borrow().as_ref().unwrap().key), other.as_raw() as usize);
+            }
+            assert_eq!(PAINT_BRUSH.with(|slot| slot.borrow().as_ref().unwrap().brush.as_raw()), outer);
+            let mut drawn = false;
+            with_brush(&dc, rgba(1.0, 0.0, 0.0, 1.0), Rect { x: 70.0, y: 0.0, w: 4.0, h: 4.0 }, 1.0, |_| drawn = true);
+            assert!(!drawn, "fully clipped geometry must not create draw work");
+            with_brush(&dc, rgba(1.0, 0.0, 0.0, 1.0), Rect { x: 63.5, y: 0.0, w: 4.0, h: 4.0 }, 1.0, |_| drawn = true);
+            assert!(drawn, "partially visible and antialiased edges must remain");
+        }
+        assert!(PAINT_BRUSH.with(|slot| slot.borrow().is_none()));
     }
 }

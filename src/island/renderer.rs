@@ -5463,20 +5463,7 @@ fn draw_text_no_snap(
     rect: D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let mut inline = [0u16; 128];
-    let long;
-    let wide = if text.len() > inline.len() {
-        long = text.encode_utf16().collect::<Vec<_>>();
-        long.as_slice()
-    } else {
-        let mut len = 0;
-        for unit in text.encode_utf16() {
-            inline[len] = unit;
-            len += 1;
-        }
-        &inline[..len]
-    };
-    draw_text_utf16_no_snap(dc, wide, fmt, rect, brush);
+    crate::gfx::with_utf16(text, |wide| draw_text_utf16_no_snap(dc, wide, fmt, rect, brush));
 }
 
 fn draw_text(
@@ -5486,30 +5473,19 @@ fn draw_text(
     rect: D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    let mut inline = [0u16; 128];
-    let long;
-    let wide = if text.len() > inline.len() {
-        long = text.encode_utf16().collect::<Vec<_>>();
-        long.as_slice()
-    } else {
-        let mut len = 0;
-        for unit in text.encode_utf16() {
-            inline[len] = unit;
-            len += 1;
+    crate::gfx::with_utf16(text, |wide| {
+        unsafe {
+            let rt: &ID2D1RenderTarget = dc;
+            rt.DrawText(
+                wide,
+                fmt,
+                &rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
-        &inline[..len]
-    };
-    unsafe {
-        let rt: &ID2D1RenderTarget = dc;
-        rt.DrawText(
-            wide,
-            fmt,
-            &rect,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
+    });
 }
 
 fn build_rounded_rect_geometry(

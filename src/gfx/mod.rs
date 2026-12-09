@@ -134,6 +134,26 @@ pub fn installed_font_families() -> Vec<String> {
     names
 }
 
+/// DrawText APIs consume a UTF-16 slice, not an owned Windows string.
+/// The common path stays on the stack; arbitrarily long strings retain full content.
+pub fn with_utf16<R>(text: &str, use_text: impl FnOnce(&[u16]) -> R) -> R {
+    let mut inline = [0u16; 128];
+    let mut len = 0;
+    let mut long = Vec::new();
+    for unit in text.encode_utf16() {
+        if len < inline.len() { inline[len] = unit; }
+        else {
+            if long.is_empty() {
+                long.reserve(text.encode_utf16().count());
+                long.extend_from_slice(&inline);
+            }
+            long.push(unit);
+        }
+        len += 1;
+    }
+    if len <= inline.len() { use_text(&inline[..len]) } else { use_text(&long) }
+}
+
 /// Shared hardware-accelerated GPU engine (D3D11 + DXGI + Direct2D 1.3 + DirectWrite).
 pub struct GpuContext {
     pub d3d_device: ID3D11Device,
@@ -368,7 +388,8 @@ impl GpuContext {
             // Only font changes pay for measuring. Keep the native default exactly as before.
             if !font_override.is_empty() || scale != 1.0 {
                 let height = design_size * 1.35;
-                let sample: Vec<u16> = "ÀÉÂÜAgjpqy 0123456789 字体说明测试".encode_utf16().collect();
+                let sample_text = w!("ÀÉÂÜAgjpqy 0123456789 字体说明测试");
+                let sample = sample_text.as_wide();
                 let probe = self.dwrite_factory.CreateTextLayout(&sample, &fmt, 4096.0, height)?;
                 probe.SetParagraphAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 for _ in 0..3 {
@@ -698,5 +719,16 @@ mod ui_font_tests {
 
         // Restore process-global defaults for other tests.
         set_ui_font("", UI_FONT_SIZE_PX_DEFAULT);
+    }
+}
+
+#[cfg(test)]
+mod utf16_regression_tests {
+    #[test]
+    fn stack_and_overflow_paths_preserve_all_utf16_units() {
+        for text in [String::new(), "ASCII\0text".into(), "😀𠀀中文".into(), "中".repeat(80), "😀".repeat(64), "😀".repeat(65), "混合abc😀".repeat(200)] {
+            let expected: Vec<_> = text.encode_utf16().collect();
+            super::with_utf16(&text, |actual| assert_eq!(actual, expected));
+        }
     }
 }

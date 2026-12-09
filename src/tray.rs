@@ -460,6 +460,7 @@ impl TrayMenuWindow {
     }
 
     pub fn render(&mut self) {
+        let _paint = crate::settings::components::PaintScope::begin(&self.dc);
         let theme = Theme::from_dark(self.is_dark);
         let bg = if self.is_dark {
             rgba(0.095, 0.095, 0.105, 0.90)

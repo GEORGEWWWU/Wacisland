@@ -186,7 +186,7 @@ impl SvgIconCache {
 
 fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
     if let Some(svg) = interface_svg(icon) {
-        return Cow::Owned(svg.replace("currentColor", &format!("#{:06X}",rgb_hex & 0x00ff_ffff)));
+        return Cow::Owned(interface_xml(svg, rgb_hex));
     }
     // Keep the original filled media controls independently of the interface icon set.
     let color = format!("#{:06X}", rgb_hex & 0x00ff_ffff);
@@ -227,82 +227,111 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
 
 fn interface_svg(icon: IconKind) -> Option<&'static str> {
     match icon {
-        IconKind::Music => Some(include_str!("../../assets/interface/music-2.svg")),
-        IconKind::Settings => Some(include_str!("../../assets/interface/settings.svg")),
-        IconKind::Sparkles => Some(include_str!("../../assets/interface/sparkles.svg")),
-        IconKind::Close => Some(include_str!("../../assets/interface/x.svg")),
-        IconKind::Minimize => Some(include_str!("../../assets/interface/minus.svg")),
-        IconKind::Reset => Some(include_str!("../../assets/interface/rotate-ccw.svg")),
-        IconKind::Check => Some(include_str!("../../assets/interface/check.svg")),
-        IconKind::Cpu => Some(include_str!("../../assets/interface/cpu.svg")),
-        IconKind::Folder => Some(include_str!("../../assets/interface/folder-open.svg")),
-        IconKind::Eye => Some(include_str!("../../assets/interface/eye.svg")),
-        IconKind::ChevronDown => Some(include_str!("../../assets/interface/chevron-down.svg")),
-        IconKind::Monitor => Some(include_str!("../../assets/interface/monitor.svg")),
-        IconKind::Gauge => Some(include_str!("../../assets/interface/gauge.svg")),
-        IconKind::Network => Some(include_str!("../../assets/interface/wifi.svg")),
-        IconKind::Weather => Some(include_str!("../../assets/interface/cloud-sun.svg")),
-        IconKind::ChevronLeft => Some(include_str!("../../assets/interface/chevron-left.svg")),
-        IconKind::ChevronRight => Some(include_str!("../../assets/interface/chevron-right.svg")),
-        IconKind::Pointer => Some(include_str!("../../assets/interface/mouse-pointer-2.svg")),
-        IconKind::Keyboard => Some(include_str!("../../assets/interface/keyboard.svg")),
-        IconKind::Volume => Some(include_str!("../../assets/interface/volume-2.svg")),
-        IconKind::VolumeMuted => Some(include_str!("../../assets/interface/volume-x.svg")),
-        IconKind::Usb => Some(include_str!("../../assets/interface/usb.svg")),
-        IconKind::NetworkOff => Some(include_str!("../../assets/interface/wifi-off.svg")),
-        IconKind::Power => Some(include_str!("../../assets/interface/power.svg")),
-        IconKind::Fullscreen => Some(include_str!("../../assets/interface/fullscreen.svg")),
-        IconKind::CaptureOff => Some(include_str!("../../assets/interface/scan-eye.svg")),
-        IconKind::Update => Some(include_str!("../../assets/interface/refresh-cw.svg")),
-        IconKind::Bell => Some(include_str!("../../assets/interface/bell.svg")),
-        IconKind::BellRing => Some(include_str!("../../assets/interface/bell-ring.svg")),
-        IconKind::Blur => Some(include_str!("../../assets/interface/blend.svg")),
-        IconKind::Droplet => Some(include_str!("../../assets/interface/droplet.svg")),
-        IconKind::Border => Some(include_str!("../../assets/interface/rectangle-horizontal.svg")),
-        IconKind::Sun => Some(include_str!("../../assets/interface/sun.svg")),
-        IconKind::Refraction => Some(include_str!("../../assets/interface/triangle.svg")),
-        IconKind::Magnify => Some(include_str!("../../assets/interface/zoom-in.svg")),
-        IconKind::Palette => Some(include_str!("../../assets/interface/palette.svg")),
-        IconKind::Theme => Some(include_str!("../../assets/interface/sun-moon.svg")),
-        IconKind::Scale => Some(include_str!("../../assets/interface/scan.svg")),
-        IconKind::Lyrics => Some(include_str!("../../assets/interface/captions.svg")),
-        IconKind::Karaoke => Some(include_str!("../../assets/interface/mic-vocal.svg")),
-        IconKind::DualLine => Some(include_str!("../../assets/interface/text-cursor.svg")),
-        IconKind::Delay => Some(include_str!("../../assets/interface/timer.svg")),
-        IconKind::Source => Some(include_str!("../../assets/interface/list-music.svg")),
-        IconKind::Waveform => Some(include_str!("../../assets/interface/audio-lines.svg")),
-        IconKind::Session => Some(include_str!("../../assets/interface/app-window.svg")),
-        IconKind::Idle => Some(include_str!("../../assets/interface/coffee.svg")),
-        IconKind::Calendar => Some(include_str!("../../assets/interface/calendar-days.svg")),
-        IconKind::WidgetExpand => Some(include_str!("../../assets/interface/panels-top-left.svg")),
-        IconKind::Expand => Some(include_str!("../../assets/interface/maximize-2.svg")),
-        IconKind::Collapse => Some(include_str!("../../assets/interface/minimize-2.svg")),
-        IconKind::Position => Some(include_str!("../../assets/interface/move.svg")),
-        IconKind::Offset => Some(include_str!("../../assets/interface/align-vertical-distribute-center.svg")),
-        IconKind::PanelWidth => Some(include_str!("../../assets/interface/columns-2.svg")),
-        IconKind::Motion => Some(include_str!("../../assets/interface/activity.svg")),
-        IconKind::Bounce => Some(include_str!("../../assets/interface/waypoints.svg")),
-        IconKind::Code => Some(include_str!("../../assets/interface/code.svg")),
-        IconKind::Globe => Some(include_str!("../../assets/interface/globe.svg")),
-        IconKind::User => Some(include_str!("../../assets/interface/user-round.svg")),
-        IconKind::Log => Some(include_str!("../../assets/interface/file-text.svg")),
-        IconKind::Gpu => Some(include_str!("../../assets/interface/circuit-board.svg")),
-        IconKind::Memory => Some(include_str!("../../assets/interface/memory-stick.svg")),
-        IconKind::Style => Some(include_str!("../../assets/interface/layout-template.svg")),
-        IconKind::Layout => Some(include_str!("../../assets/interface/panels-top-left.svg")),
-        IconKind::Download => Some(include_str!("../../assets/interface/arrow-down-to-line.svg")),
-        IconKind::Upload => Some(include_str!("../../assets/interface/arrow-up-from-line.svg")),
-        IconKind::Locate => Some(include_str!("../../assets/interface/locate-fixed.svg")),
-        IconKind::City => Some(include_str!("../../assets/interface/map-pin.svg")),
-        IconKind::Metric => Some(include_str!("../../assets/interface/chart-no-axes-combined.svg")),
-        IconKind::Order => Some(include_str!("../../assets/interface/list-ordered.svg")),
-        IconKind::Solid => Some(include_str!("../../assets/interface/square.svg")),
-        IconKind::Acrylic => Some(include_str!("../../assets/interface/gallery-vertical-end.svg")),
-        IconKind::Glass => Some(include_str!("../../assets/interface/gem.svg")),
-        IconKind::Quit => Some(include_str!("../../assets/interface/log-out.svg")),
-        IconKind::Key => Some(include_str!("../../assets/interface/key-round.svg")),
-        IconKind::BorderOpacity => Some(include_str!("../../assets/interface/contrast.svg")),
-        IconKind::AutoScale => Some(include_str!("../../assets/interface/scan-line.svg")),
+        IconKind::Music => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/music-2.svg"))),
+        IconKind::Settings => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/settings.svg"))),
+        IconKind::Sparkles => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/sparkles.svg"))),
+        IconKind::Close => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/x.svg"))),
+        IconKind::Minimize => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/minus.svg"))),
+        IconKind::Reset => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/rotate-ccw.svg"))),
+        IconKind::Check => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/check.svg"))),
+        IconKind::Cpu => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/cpu.svg"))),
+        IconKind::Folder => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/folder-open.svg"))),
+        IconKind::Eye => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/eye.svg"))),
+        IconKind::ChevronDown => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/chevron-down.svg"))),
+        IconKind::Monitor => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/monitor.svg"))),
+        IconKind::Gauge => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/gauge.svg"))),
+        IconKind::Network => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/wifi.svg"))),
+        IconKind::Weather => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/cloud-sun.svg"))),
+        IconKind::ChevronLeft => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/chevron-left.svg"))),
+        IconKind::ChevronRight => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/chevron-right.svg"))),
+        IconKind::Pointer => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/mouse-pointer-2.svg"))),
+        IconKind::Keyboard => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/keyboard.svg"))),
+        IconKind::Volume => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/volume-2.svg"))),
+        IconKind::VolumeMuted => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/volume-x.svg"))),
+        IconKind::Usb => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/usb.svg"))),
+        IconKind::NetworkOff => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/wifi-off.svg"))),
+        IconKind::Power => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/power.svg"))),
+        IconKind::Fullscreen => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/fullscreen.svg"))),
+        IconKind::CaptureOff => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/scan-eye.svg"))),
+        IconKind::Update => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/refresh-cw.svg"))),
+        IconKind::Bell => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/bell.svg"))),
+        IconKind::BellRing => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/bell-ring.svg"))),
+        IconKind::Blur => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/blend.svg"))),
+        IconKind::Droplet => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/droplet.svg"))),
+        IconKind::Border => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/rectangle-horizontal.svg"))),
+        IconKind::Sun => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/sun.svg"))),
+        IconKind::Refraction => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/triangle.svg"))),
+        IconKind::Magnify => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/zoom-in.svg"))),
+        IconKind::Palette => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/palette.svg"))),
+        IconKind::Theme => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/sun-moon.svg"))),
+        IconKind::Scale => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/scan.svg"))),
+        IconKind::Lyrics => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/captions.svg"))),
+        IconKind::Karaoke => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/mic-vocal.svg"))),
+        IconKind::DualLine => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/text-cursor.svg"))),
+        IconKind::Delay => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/timer.svg"))),
+        IconKind::Source => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/list-music.svg"))),
+        IconKind::Waveform => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/audio-lines.svg"))),
+        IconKind::Session => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/app-window.svg"))),
+        IconKind::Idle => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/coffee.svg"))),
+        IconKind::Calendar => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/calendar-days.svg"))),
+        IconKind::WidgetExpand => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/panels-top-left.svg"))),
+        IconKind::Expand => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/maximize-2.svg"))),
+        IconKind::Collapse => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/minimize-2.svg"))),
+        IconKind::Position => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/move.svg"))),
+        IconKind::Offset => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/align-vertical-distribute-center.svg"))),
+        IconKind::PanelWidth => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/columns-2.svg"))),
+        IconKind::Motion => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/activity.svg"))),
+        IconKind::Bounce => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/waypoints.svg"))),
+        IconKind::Code => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/code.svg"))),
+        IconKind::Globe => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/globe.svg"))),
+        IconKind::User => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/user-round.svg"))),
+        IconKind::Log => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/file-text.svg"))),
+        IconKind::Gpu => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/circuit-board.svg"))),
+        IconKind::Memory => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/memory-stick.svg"))),
+        IconKind::Style => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/layout-template.svg"))),
+        IconKind::Layout => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/panels-top-left.svg"))),
+        IconKind::Download => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/arrow-down-to-line.svg"))),
+        IconKind::Upload => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/arrow-up-from-line.svg"))),
+        IconKind::Locate => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/locate-fixed.svg"))),
+        IconKind::City => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/map-pin.svg"))),
+        IconKind::Metric => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/chart-no-axes-combined.svg"))),
+        IconKind::Order => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/list-ordered.svg"))),
+        IconKind::Solid => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/square.svg"))),
+        IconKind::Acrylic => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/gallery-vertical-end.svg"))),
+        IconKind::Glass => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/gem.svg"))),
+        IconKind::Quit => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/log-out.svg"))),
+        IconKind::Key => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/key-round.svg"))),
+        IconKind::BorderOpacity => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/contrast.svg"))),
+        IconKind::AutoScale => Some(include_str!(concat!(env!("OUT_DIR"), "/interface-icons/scan-line.svg"))),
         _ => None,
+    }
+}
+
+fn interface_xml(body: &str, rgb: u32) -> String {
+    const ROOT: &str = include_str!(concat!(env!("OUT_DIR"), "/interface-icons/root.txt"));
+    let color = format!("#{:06X}", rgb & 0x00ff_ffff);
+    let mut xml = String::with_capacity(ROOT.len() + body.len() + 6);
+    for section in [ROOT, body, "</svg>"] {
+        for (i, part) in section.split("currentColor").enumerate() {
+            if i != 0 { xml.push_str(&color); }
+            xml.push_str(part);
+        }
+    }
+    xml
+}
+
+#[cfg(test)]
+mod icon_regression_tests {
+    use super::*;
+    #[test]
+    fn every_embedded_icon_matches_original_svg_for_all_theme_colors() {
+        let icons: &[(&str, &str)] = &include!(concat!(env!("OUT_DIR"), "/interface-icons/roundtrip.rs"));
+        assert!(icons.len() >= 80);
+        for (original, body) in icons {
+            for color in [0x000000, 0xf4f4f5, 0x123456, 0xffabcdef] {
+                let expected = original.trim_end().replace("currentColor", &format!("#{:06X}", color & 0xffffff));
+                assert_eq!(interface_xml(body, color), expected);
+            }
+        }
     }
 }

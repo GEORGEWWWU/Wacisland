@@ -2407,6 +2407,7 @@ impl SettingsWindow {
             self.last_dark_applied = is_dark;
         }
 
+        let _paint = components::PaintScope::begin(&self.dc);
         let theme = Theme::from_dark(is_dark);
         self.zones.clear();
 

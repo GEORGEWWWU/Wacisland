@@ -8,9 +8,11 @@ fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets/wacisland.ico");
     println!("cargo:rerun-if-changed=assets/interface/LICENSE");
+    println!("cargo:rerun-if-changed=assets/interface");
     println!("cargo:rerun-if-changed=src/gfx/liquid_glass.hlsl");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));
+    prepare_interface_icons(&out_dir);
     compile_hlsl_shader(
         Path::new("src/gfx/liquid_glass.hlsl"),
         "vs_glass",
@@ -129,4 +131,31 @@ fn compile_hlsl_shader(src_path: &Path, entry: &str, target: &str, out_path: &Pa
         slice
     };
     fs::write(out_path, bytes).expect("failed to write compiled shader .cso");
+}
+
+// Keep source SVGs standalone. Embed their identical root just once in the EXE.
+fn prepare_interface_icons(out: &Path) {
+    let dest = out.join("interface-icons");
+    fs::create_dir_all(&dest).expect("icon output directory");
+    let mut root: Option<String> = None;
+    let mut cases = String::from("[\n");
+    for entry in fs::read_dir("assets/interface").expect("interface icons") {
+        let path = entry.expect("icon entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("svg") { continue; }
+        let xml = fs::read_to_string(&path).expect("read icon SVG");
+        let xml = xml.trim_end();
+        let split = xml.find('>').expect("SVG root") + 1;
+        let header = &xml[..split];
+        assert!(header.starts_with("<svg "), "unexpected SVG header: {}", path.display());
+        if let Some(ref common) = root { assert_eq!(common, header, "icon root changed: {}", path.display()); }
+        else { root = Some(header.to_string()); }
+        let body = xml[split..].strip_suffix("</svg>").expect("SVG closing tag");
+        let output = dest.join(path.file_name().unwrap());
+        fs::write(&output, body).expect("write icon body");
+        cases.push_str(&format!("(include_str!({:?}), include_str!({:?})),\n",
+            fs::canonicalize(&path).unwrap().to_string_lossy(), output.to_string_lossy()));
+    }
+    cases.push(']');
+    fs::write(dest.join("root.txt"), root.expect("no icons")).expect("write common SVG root");
+    fs::write(dest.join("roundtrip.rs"), cases).expect("write icon regression inputs");
 }
