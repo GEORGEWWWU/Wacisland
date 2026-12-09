@@ -2307,6 +2307,7 @@ impl IslandRenderer {
         dc: &ID2D1DeviceContext5,
         main_target: &ID2D1Bitmap1,
         compositor_clips_pill: bool,
+        acrylic_available: bool,
         cfg: &AppConfig,
         media: &MediaSnapshot,
         spectrum_levels: [f32; SPECTRUM_BANDS],
@@ -3121,6 +3122,7 @@ impl IslandRenderer {
             self.draw_pill_shell(
                 dc,
                 cfg,
+                effective_material(cfg.material, acrylic_available),
                 pill,
                 corner_r,
                 fill,
@@ -3163,7 +3165,7 @@ impl IslandRenderer {
                 }
             }
 
-            if cfg.material == GlassMaterial::Acrylic
+            if effective_material(cfg.material, acrylic_available) == GlassMaterial::Acrylic
                 && cfg.acrylic_border
                 && cfg.acrylic_border_opacity_percent > 0
             {
@@ -3247,6 +3249,7 @@ impl IslandRenderer {
         &mut self,
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
+        material: GlassMaterial,
         pill: Rect,
         radius: f32,
         fill: D2D_RECT_F,
@@ -3272,7 +3275,7 @@ impl IslandRenderer {
                 }
             };
 
-            match cfg.material {
+            match material {
                 GlassMaterial::Solid => {
                     let solid_a = cfg.solid_opacity.clamp(0.05, 1.0);
                     if is_dark {
@@ -3314,7 +3317,7 @@ impl IslandRenderer {
             if has_media && cfg.accent_from_cover && !cfg.performance_mode {
                 let [ar, ag, ab] = self.target_accent_rgb;
                 let glow_alpha = if is_dark {
-                    match cfg.material {
+                    match material {
                         GlassMaterial::Acrylic => 0.16,
                         GlassMaterial::Solid => 0.13,
                         GlassMaterial::LiquidGlass => 0.11,
@@ -5601,5 +5604,24 @@ mod idle_time_tests {
             assert_eq!(compact, expected);
             assert_eq!(date, "12月7日 周一");
         }
+    }
+}
+
+pub(super) fn effective_material(requested: GlassMaterial, acrylic_available: bool) -> GlassMaterial {
+    if requested == GlassMaterial::Acrylic && !acrylic_available { GlassMaterial::Solid } else { requested }
+}
+#[cfg(test)]
+mod material_fallback_tests {
+    use super::*;
+    #[test]
+    fn acrylic_failure_falls_back_without_changing_other_materials() {
+        assert_eq!(effective_material(GlassMaterial::Acrylic, false), GlassMaterial::Solid);
+        assert_eq!(effective_material(GlassMaterial::Acrylic, true), GlassMaterial::Acrylic);
+        assert_eq!(effective_material(GlassMaterial::Solid, false), GlassMaterial::Solid);
+        assert_eq!(effective_material(GlassMaterial::LiquidGlass, false), GlassMaterial::LiquidGlass);
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.material, GlassMaterial::Acrylic);
+        assert_eq!(cfg.acrylic_border_opacity_percent, 30);
+        assert!(!cfg.dual_line_lyrics);
     }
 }

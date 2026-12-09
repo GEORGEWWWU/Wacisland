@@ -6716,7 +6716,7 @@ mod tests {
     fn acrylic_border_opacity_options_match_saved_values_and_reset() {
         let mut cfg = AppConfig::default();
         let kind = DropdownKind::AcrylicBorderOpacity;
-        assert_eq!(kind.options()[kind.selected_index(&cfg)], "50%");
+        assert_eq!(kind.options()[kind.selected_index(&cfg)], "30%");
 
         for (idx, &label) in kind.options().iter().enumerate() {
             assert!(kind.apply_index(idx, &mut cfg));
@@ -6725,7 +6725,7 @@ mod tests {
         }
         assert!(!kind.apply_index(kind.options().len(), &mut cfg));
         assert!(ResetField::AcrylicBorder.reset(&mut cfg));
-        assert_eq!(cfg.acrylic_border_opacity_percent, 50);
+        assert_eq!(cfg.acrylic_border_opacity_percent, 30);
 
         cfg.material = GlassMaterial::Solid;
         assert!(!kind.apply_index(0, &mut cfg));

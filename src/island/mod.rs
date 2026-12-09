@@ -2468,6 +2468,7 @@ impl IslandWindow {
             } else {
                 self.composition.clips_pill()
             },
+            self.composition.acrylic_available(),
             cfg,
             displayed_media,
             spectrum_levels,

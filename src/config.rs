@@ -350,7 +350,7 @@ impl Default for AppConfig {
             blur_strength: ACRYLIC_BLUR_MIN,
             glass_opacity: ACRYLIC_TINT_OPACITY_MIN,
             acrylic_border: true,
-            acrylic_border_opacity_percent: 50,
+            acrylic_border_opacity_percent: 30,
             liquid_glass_bg_enabled: true,
             liquid_glass_bg_opacity: LIQUID_GLASS_BG_OPACITY_DEFAULT,
             liquid_glass_specular_enabled: true,
@@ -397,7 +397,7 @@ impl Default for AppConfig {
             toast_volume_percent: 50,
             lyrics_enabled: true,
             word_by_word_lyrics: true,
-            dual_line_lyrics: true,
+            dual_line_lyrics: false,
             lyrics_offset_secs: 0.0,
             lyrics_source_mode: LyricSourceMode::Auto,
             lyrics_manual_source: LyricSource::QqMusic,
@@ -829,12 +829,13 @@ mod tests {
     fn lyrics_defaults_and_performance_mode_override() {
         let mut cfg = AppConfig::default();
         assert!(cfg.lyrics_enabled);
-        assert!(cfg.dual_line_lyrics);
+        assert!(!cfg.dual_line_lyrics);
         assert_eq!(cfg.lyrics_offset_secs, 0.0);
         assert_eq!(cfg.lyrics_source_mode, LyricSourceMode::Auto);
         assert_eq!(cfg.lyrics_manual_source, LyricSource::QqMusic);
         assert_eq!(cfg.lyric_transition, LyricTransition::SlideBlur);
         // Dual-line lyrics mode locks effective transition to LineCarousel
+        cfg.dual_line_lyrics = true;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::LineCarousel);
 
         // Disabling dual-line lyrics restores single-line transition selection
@@ -895,7 +896,7 @@ mod tests {
     fn acrylic_border_uses_defaults_for_legacy_config_and_preserves_saved_settings() {
         let mut cfg: AppConfig = serde_json::from_str(r#"{"material":"Acrylic"}"#).unwrap();
         assert!(cfg.acrylic_border);
-        assert_eq!(cfg.acrylic_border_opacity_percent, 50);
+        assert_eq!(cfg.acrylic_border_opacity_percent, 30);
 
         cfg.acrylic_border = false;
         cfg.acrylic_border_opacity_percent = 70;

@@ -506,6 +506,11 @@ impl IslandCompositionSurface {
         self.clips_pill
     }
 
+    pub fn acrylic_available(&self) -> bool {
+        self.backdrop_brush.is_some()
+            || (self.use_win10_swca_fallback && self.last_visible == Some(true))
+    }
+
     pub fn uses_hwnd_acrylic(&self) -> bool {
         self.use_win10_swca_fallback
     }
