@@ -18,7 +18,7 @@ mod perf_bench {
     use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
     use windows::Win32::Graphics::Direct2D::{
         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
-        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
     };
     use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -55,7 +55,7 @@ mod perf_bench {
             unsafe {
                 dc.BeginDraw();
                 dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
                 dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
                 brush.SetColor(&rgba(0.055, 0.055, 0.065, 1.0));
                 dc.FillRoundedRectangle(

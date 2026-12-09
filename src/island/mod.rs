@@ -299,6 +299,7 @@ pub struct IslandWindow {
     target_bitmap: ID2D1Bitmap1,
     composition: IslandCompositionSurface,
     renderer: IslandRenderer,
+    font_gen: u32,
     liquid_glass: LiquidGlassEngine,
     capture_excluded: bool,
 
@@ -557,6 +558,7 @@ impl IslandWindow {
                 target_bitmap,
                 composition,
                 renderer,
+                font_gen: crate::gfx::ui_font_generation(),
                 liquid_glass: LiquidGlassEngine::new(),
                 capture_excluded,
                 width_spring: Spring::new(init_w, k, bounce),
@@ -1669,6 +1671,18 @@ impl IslandWindow {
         spectrum_levels: [f32; SPECTRUM_BANDS],
         lyric_track: Option<&LyricTrack>,
     ) {
+        crate::gfx::set_ui_font(&cfg.ui_font_family, cfg.ui_font_size_px);
+        let font_gen = crate::gfx::ui_font_generation();
+        if self.font_gen != font_gen {
+            self.font_gen = font_gen;
+            // DirectWrite formats are immutable once created, so rebuild the whole
+            // renderer (and its widget caches) to apply the new font immediately.
+            let rebuilt = IslandRenderer::new(gpu, &self.dc, self.dpi);
+            if let Ok(renderer) = rebuilt {
+                self.renderer = renderer;
+                self.dirty = true;
+            }
+        }
         let side = Side::from_position(cfg.island_position);
         let side_mode = side.is_some();
         if self.last_target_monitor_id != cfg.target_monitor_id {

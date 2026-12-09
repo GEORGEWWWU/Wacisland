@@ -31,6 +31,9 @@ pub const LIQUID_GLASS_REFRACTION_DEFAULT: f32 = 0.80;
 pub const LIQUID_GLASS_MAGNIFY_MIN: f32 = 1.00;
 pub const LIQUID_GLASS_MAGNIFY_MAX: f32 = 1.50;
 pub const LIQUID_GLASS_MAGNIFY_DEFAULT: f32 = 1.12;
+pub const UI_FONT_SIZE_PX_MIN: u32 = 9;
+pub const UI_FONT_SIZE_PX_MAX: u32 = 14;
+pub const UI_FONT_SIZE_PX_DEFAULT: u32 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassMaterial {
@@ -236,6 +239,10 @@ where
 #[serde(default)]
 pub struct AppConfig {
     pub material: GlassMaterial,
+    /// Empty means the Windows default UI font; otherwise an installed family name.
+    pub ui_font_family: String,
+    /// Base size in px (9..=14); scales the existing WacDesign type scale uniformly.
+    pub ui_font_size_px: u32,
     pub performance_mode: bool,
     pub blur_strength: f32,
     pub glass_opacity: f32,
@@ -337,6 +344,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             material: GlassMaterial::Acrylic,
+            ui_font_family: String::new(),
+            ui_font_size_px: UI_FONT_SIZE_PX_DEFAULT,
             performance_mode: false,
             blur_strength: ACRYLIC_BLUR_MIN,
             glass_opacity: ACRYLIC_TINT_OPACITY_MIN,
@@ -524,6 +533,12 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
+        // Keep the custom font inside the fixed island height envelope.
+        self.ui_font_family = self.ui_font_family.trim().to_string();
+        self.ui_font_size_px = self
+            .ui_font_size_px
+            .clamp(UI_FONT_SIZE_PX_MIN, UI_FONT_SIZE_PX_MAX);
+
         // Keep manual SMTC targets unique and non-empty (case-insensitive AUMIDs).
         let mut seen_ids = HashSet::new();
         self.smtc_manual_source_ids.retain(|id| {
@@ -692,6 +707,23 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_font_settings_default_to_system_and_sanitize_to_safe_sizes() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.ui_font_family, "");
+        assert_eq!(cfg.ui_font_size_px, UI_FONT_SIZE_PX_DEFAULT);
+
+        cfg.ui_font_family = "  Segoe UI  ".to_string();
+        cfg.ui_font_size_px = 24;
+        cfg.sanitize();
+        assert_eq!(cfg.ui_font_family, "Segoe UI");
+        assert_eq!(cfg.ui_font_size_px, UI_FONT_SIZE_PX_MAX);
+
+        cfg.ui_font_size_px = 0;
+        cfg.sanitize();
+        assert_eq!(cfg.ui_font_size_px, UI_FONT_SIZE_PX_MIN);
+    }
 
     #[test]
     fn media_selection_and_related_switches_survive_atomic_replacement_and_restart() {
