@@ -1175,7 +1175,7 @@ mod tests {
         use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
         use windows::Win32::Graphics::Direct2D::{
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT,
-            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
         };
 
         let gpu = GpuContext::new().expect("gpu");
@@ -1195,7 +1195,7 @@ mod tests {
             unsafe {
                 dc.BeginDraw();
                 dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
                 dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
