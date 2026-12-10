@@ -961,7 +961,9 @@ unsafe extern "system" fn island_wndproc(
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as u16) as i16;
-                app.island.on_mouse_wheel(delta);
+                let snap = app.smtc.snapshot();
+                let ev = app.island.on_mouse_wheel(delta, &app.cfg, &snap);
+                handle_island_event(app, ev, &mut pending_menu);
                 handled = true;
             }
             crate::clipboard::WM_CLIPBOARDUPDATE => {

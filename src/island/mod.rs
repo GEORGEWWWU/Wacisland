@@ -929,7 +929,14 @@ impl IslandWindow {
         }
     }
 
-    pub fn on_mouse_wheel(&mut self, delta: i16) {
+    /// Wheel scrolls clipboard/battery content first; on other expanded pages it drives
+    /// the same pager as the on-island arrows (down = next/right, up = previous/left).
+    pub fn on_mouse_wheel(
+        &mut self,
+        delta: i16,
+        cfg: &AppConfig,
+        media: &MediaSnapshot,
+    ) -> IslandEvent {
         if self.expanded
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
@@ -943,6 +950,7 @@ impl IslandWindow {
             if next != self.clipboard_scroll {
                 self.clipboard_scroll = next;
                 self.dirty = true;
+                return IslandEvent::None;
             }
         } else if self.expanded
             && self.expanded_target
@@ -958,8 +966,13 @@ impl IslandWindow {
             if next != self.battery_scroll {
                 self.battery_scroll = next;
                 self.dirty = true;
+                return IslandEvent::None;
             }
         }
+        if !self.expanded || delta == 0 {
+            return IslandEvent::None;
+        }
+        self.page_expanded(if delta < 0 { 1 } else { -1 }, cfg, media)
     }
 
     pub fn mark_dirty(&mut self) {
@@ -1824,6 +1837,89 @@ impl IslandWindow {
         self.dirty = true;
     }
 
+    /// Advance one page in the unified expanded pager, shared by the on-island
+    /// arrows and the mouse wheel so both paths keep identical transition behavior.
+    fn page_expanded(&mut self, dir: i32, cfg: &AppConfig, media: &MediaSnapshot) -> IslandEvent {
+        // If user rapidly pages mid-transition, advance from the pending destination.
+        if let Some(pending) = self.pager.pending_target.take() {
+            let was_base = self.expanded_target == crate::widgets::ExpandedTarget::Base;
+            let now_base = pending == crate::widgets::ExpandedTarget::Base;
+            self.expanded_target = pending;
+            if self.expanded && was_base != now_base {
+                self.xiaoyu.on_expanded_changed(now_base);
+            }
+        }
+        let side_mode = cfg.island_position.is_side();
+        let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
+        let standalone_widgets = widgets_visible
+            && !media.has_session
+            && !self.xiaoyu.is_visible()
+            && cfg.idle_content == IdleContent::Blank;
+        let pages = build_expanded_pages(
+            cfg,
+            media,
+            side_mode,
+            standalone_widgets,
+            self.expanded_target,
+        );
+        let cur_idx = current_expanded_page_index(&pages, self.expanded_target, media);
+        let Some(next_page) = step_expanded_page(&pages, cur_idx, dir) else {
+            return IslandEvent::None;
+        };
+        // Preserve current card footprint as hover bridge so paging from a wider/taller
+        // card to a smaller card never triggers accidental mouse-leave collapse.
+        if let Some(cur_rect) = self.current_pill_screen_rect() {
+            self.expand_hover_bridge = Some(match self.expand_hover_bridge {
+                Some(prev) => RECT {
+                    left: prev.left.min(cur_rect.left),
+                    top: prev.top.min(cur_rect.top),
+                    right: prev.right.max(cur_rect.right),
+                    bottom: prev.bottom.max(cur_rect.bottom),
+                },
+                None => cur_rect,
+            });
+        }
+        self.dirty = true;
+        match next_page {
+            ExpandedPage::MediaSession(source_id) => {
+                let need_smtc = !source_id.is_empty()
+                    && !source_id.eq_ignore_ascii_case(&media.app_id);
+                self.pager.start_transition(
+                    dir,
+                    media,
+                    self.expanded_target,
+                    crate::widgets::ExpandedTarget::Base,
+                    need_smtc,
+                );
+                if need_smtc {
+                    IslandEvent::SelectSession(source_id.clone())
+                } else {
+                    IslandEvent::None
+                }
+            }
+            ExpandedPage::Idle => {
+                self.pager.start_transition(
+                    dir,
+                    media,
+                    self.expanded_target,
+                    crate::widgets::ExpandedTarget::Base,
+                    false,
+                );
+                IslandEvent::None
+            }
+            ExpandedPage::Widget(wk) => {
+                self.pager.start_transition(
+                    dir,
+                    media,
+                    self.expanded_target,
+                    crate::widgets::ExpandedTarget::Widget(*wk),
+                    false,
+                );
+                IslandEvent::None
+            }
+        }
+    }
+
     pub fn on_lbutton_up(
         &mut self,
         x_px: i32,
@@ -1894,85 +1990,7 @@ impl IslandWindow {
             }
             HitTarget::PrevSession | HitTarget::NextSession => {
                 let dir = if hit == HitTarget::PrevSession { -1 } else { 1 };
-                // If user rapidly clicks mid-transition, advance from the pending destination.
-                if let Some(pending) = self.pager.pending_target.take() {
-                    let was_base = self.expanded_target == crate::widgets::ExpandedTarget::Base;
-                    let now_base = pending == crate::widgets::ExpandedTarget::Base;
-                    self.expanded_target = pending;
-                    if self.expanded && was_base != now_base {
-                        self.xiaoyu.on_expanded_changed(now_base);
-                    }
-                }
-                let side_mode = cfg.island_position.is_side();
-                let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
-                let standalone_widgets = widgets_visible
-                    && !media.has_session
-                    && !self.xiaoyu.is_visible()
-                    && cfg.idle_content == IdleContent::Blank;
-                let pages = build_expanded_pages(
-                    cfg,
-                    media,
-                    side_mode,
-                    standalone_widgets,
-                    self.expanded_target,
-                );
-                let cur_idx =
-                    current_expanded_page_index(&pages, self.expanded_target, media);
-                let Some(next_page) = step_expanded_page(&pages, cur_idx, dir) else {
-                    return IslandEvent::None;
-                };
-                // Preserve current card footprint as hover bridge so paging from a wider/taller
-                // card to a smaller card never triggers accidental mouse-leave collapse.
-                if let Some(cur_rect) = self.current_pill_screen_rect() {
-                    self.expand_hover_bridge = Some(match self.expand_hover_bridge {
-                        Some(prev) => RECT {
-                            left: prev.left.min(cur_rect.left),
-                            top: prev.top.min(cur_rect.top),
-                            right: prev.right.max(cur_rect.right),
-                            bottom: prev.bottom.max(cur_rect.bottom),
-                        },
-                        None => cur_rect,
-                    });
-                }
-                self.dirty = true;
-                match next_page {
-                    ExpandedPage::MediaSession(source_id) => {
-                        let need_smtc = !source_id.is_empty()
-                            && !source_id.eq_ignore_ascii_case(&media.app_id);
-                        self.pager.start_transition(
-                            dir,
-                            media,
-                            self.expanded_target,
-                            crate::widgets::ExpandedTarget::Base,
-                            need_smtc,
-                        );
-                        if need_smtc {
-                            IslandEvent::SelectSession(source_id.clone())
-                        } else {
-                            IslandEvent::None
-                        }
-                    }
-                    ExpandedPage::Idle => {
-                        self.pager.start_transition(
-                            dir,
-                            media,
-                            self.expanded_target,
-                            crate::widgets::ExpandedTarget::Base,
-                            false,
-                        );
-                        IslandEvent::None
-                    }
-                    ExpandedPage::Widget(wk) => {
-                        self.pager.start_transition(
-                            dir,
-                            media,
-                            self.expanded_target,
-                            crate::widgets::ExpandedTarget::Widget(*wk),
-                            false,
-                        );
-                        IslandEvent::None
-                    }
-                }
+                self.page_expanded(dir, cfg, media)
             }
             HitTarget::AlbumArt => {
                 if media.has_session && !media.app_id.trim().is_empty() {
