@@ -20,7 +20,7 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{E_ACCESSDENIED, HWND, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HWND, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
@@ -31,11 +31,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
     D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, IDXGISwapChain1,
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    IDXGIDevice, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    IDXGISwapChain1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_MOVE_RECT,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
@@ -53,6 +56,9 @@ const PS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liquid_glas
 
 /// Minimum retry interval after DXGI Desktop Duplication loses access (UAC, lock screen, fullscreen).
 const DDA_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Periodic refresh interval for Windows HDR "SDR content brightness" slider changes.
+const SDR_WHITE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Extra margin (in DIP) captured around the active pill so strong edge bevel refraction (up to 100%)
 /// outside the pill silhouette always samples genuine desktop pixels without clamping artifacts.
@@ -217,6 +223,35 @@ struct OutputDuplicator {
     duplication: IDXGIOutputDuplication,
     desktop_rect: RECT,
     has_desktop_frame: bool,
+    device_name: [u16; 32],
+    display_target: Option<(LUID, u32)>,
+    sdr_white_scale: f32,
+    sdr_white_checked_at: Option<Instant>,
+}
+
+impl OutputDuplicator {
+    /// HDR 模式下懶查詢並定期刷新 Windows「SDR 內容亮度」倍率；有變動時回傳 true。
+    fn refresh_sdr_white(&mut self) -> bool {
+        let first_check = self.sdr_white_checked_at.is_none();
+        if let Some(t) = self.sdr_white_checked_at {
+            if t.elapsed() < SDR_WHITE_REFRESH_INTERVAL {
+                return false;
+            }
+        }
+        self.sdr_white_checked_at = Some(Instant::now());
+        if first_check {
+            self.display_target = find_display_target_for_gdi_name(&self.device_name);
+        }
+        let Some((adapter_id, target_id)) = self.display_target else {
+            return false;
+        };
+        let Some(new_scale) = query_sdr_white_scale(adapter_id, target_id) else {
+            return false;
+        };
+        let changed = (new_scale - self.sdr_white_scale).abs() > 1e-4;
+        self.sdr_white_scale = new_scale;
+        changed
+    }
 }
 
 struct FrameGuard(IDXGIOutputDuplication);
@@ -240,6 +275,8 @@ pub struct LiquidGlassEngine {
     bg_tex: Option<ID3D11Texture2D>,
     bg_srv: Option<ID3D11ShaderResourceView>,
     bg_tex_size: (u32, u32),
+    bg_format: DXGI_FORMAT,
+    bg_sdr_white_scale: f32,
     bg_origin: (i32, i32),
     bg_valid_size: (u32, u32),
     has_valid_bg: bool,
@@ -260,6 +297,8 @@ impl LiquidGlassEngine {
             bg_tex: None,
             bg_srv: None,
             bg_tex_size: (0, 0),
+            bg_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            bg_sdr_white_scale: 1.0,
             bg_origin: (0, 0),
             bg_valid_size: (0, 0),
             has_valid_bg: false,
@@ -288,6 +327,8 @@ impl LiquidGlassEngine {
         self.bg_srv = None;
         self.bg_tex = None;
         self.bg_tex_size = (0, 0);
+        self.bg_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        self.bg_sdr_white_scale = 1.0;
         self.bg_valid_size = (0, 0);
         self.has_valid_bg = false;
         self.last_capture_rect = None;
@@ -398,6 +439,22 @@ impl LiquidGlassEngine {
         let Some(ctx) = self.ensure_context(gpu) else {
             return BackdropUpdate::Unavailable;
         };
+        // HDR 模式下定期檢查使用者是否調整了 Windows「SDR 內容亮度」滑桿（SDR 螢幕零開銷）。
+        let mut sdr_white_changed = false;
+        if self.bg_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            if let Some(dup) = self.duplicator.as_mut() {
+                if dup.refresh_sdr_white() {
+                    self.bg_sdr_white_scale = dup.sdr_white_scale;
+                    sdr_white_changed = true;
+                }
+            }
+        }
+        let unchanged = if sdr_white_changed {
+            BackdropUpdate::Updated
+        } else {
+            BackdropUpdate::Unchanged
+        };
+
         let Some((duplication, out_rect, mut has_desktop_frame)) = self
             .duplicator
             .as_ref()
@@ -459,18 +516,26 @@ impl LiquidGlassEngine {
                             &mut self.move_buf,
                         );
                     if !must_copy {
-                        return BackdropUpdate::Unchanged;
+                        return unchanged;
                     }
-                    let Some(res) = resource else {
-                        return BackdropUpdate::Unchanged;
+                    let Some(desktop_tex) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok())
+                    else {
+                        return unchanged;
                     };
-                    let Ok(desktop_tex) = res.cast::<ID3D11Texture2D>() else {
-                        return BackdropUpdate::Unchanged;
-                    };
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe {
+                        desktop_tex.GetDesc(&mut src_desc);
+                    }
                     let valid_w = (cap_rect.right - cap_rect.left) as u32;
                     let valid_h = (cap_rect.bottom - cap_rect.top) as u32;
-                    if !self.ensure_bg_texture(gpu, valid_w, valid_h) {
+                    if !self.ensure_bg_texture(gpu, valid_w, valid_h, src_desc.Format) {
                         return BackdropUpdate::Unavailable;
+                    }
+                    if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                        if let Some(dup) = self.duplicator.as_mut() {
+                            dup.refresh_sdr_white();
+                            self.bg_sdr_white_scale = dup.sdr_white_scale;
+                        }
                     }
                     let Some(bg_tex) = self.bg_tex.as_ref() else {
                         return BackdropUpdate::Unavailable;
@@ -502,7 +567,7 @@ impl LiquidGlassEngine {
                     return BackdropUpdate::Updated;
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    return BackdropUpdate::Unchanged;
+                    return unchanged;
                 }
                 Err(err)
                     if err.code() == DXGI_ERROR_ACCESS_LOST
@@ -531,7 +596,7 @@ impl LiquidGlassEngine {
                 }
             }
         }
-        BackdropUpdate::Unchanged
+        unchanged
     }
 
     fn ensure_duplicator(&mut self, gpu: &GpuContext, center_x: i32, center_y: i32) -> bool {
@@ -557,8 +622,8 @@ impl LiquidGlassEngine {
             return false;
         };
 
-        let mut chosen: Option<(u32, IDXGIOutput1, RECT)> = None;
-        let mut fallback: Option<(u32, IDXGIOutput1, RECT)> = None;
+        let mut chosen: Option<(u32, IDXGIOutput1, RECT, [u16; 32])> = None;
+        let mut fallback: Option<(u32, IDXGIOutput1, RECT, [u16; 32])> = None;
         let mut idx = 0u32;
         loop {
             let output = match unsafe { adapter.EnumOutputs(idx) } {
@@ -571,11 +636,11 @@ impl LiquidGlassEngine {
                     if let Ok(out1) = output.cast::<IDXGIOutput1>() {
                         let rect = desc.DesktopCoordinates;
                         if point_in_rect(center_x, center_y, rect) {
-                            chosen = Some((idx, out1, rect));
+                            chosen = Some((idx, out1, rect, desc.DeviceName));
                             break;
                         }
                         if fallback.is_none() {
-                            fallback = Some((idx, out1, rect));
+                            fallback = Some((idx, out1, rect, desc.DeviceName));
                         }
                     }
                 }
@@ -583,12 +648,25 @@ impl LiquidGlassEngine {
             idx += 1;
         }
 
-        let Some((output_index, output1, desktop_rect)) = chosen.or(fallback) else {
+        let Some((output_index, output1, desktop_rect, device_name)) = chosen.or(fallback) else {
             self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
             return false;
         };
 
-        match unsafe { output1.DuplicateOutput(&gpu.d3d_device) } {
+        // 優先使用 IDXGIOutput5::DuplicateOutput1 支援 HDR FP16 scRGB，避免 HDR 螢幕被強制降轉過曝；
+        // SDR 螢幕命中原生 B8G8R8A8_UNORM 不轉換，不支援 IDXGIOutput5 時退回舊版 DuplicateOutput。
+        const SUPPORTED_FORMATS: [DXGI_FORMAT; 2] = [
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ];
+        let dup_res = output1
+            .cast::<IDXGIOutput5>()
+            .and_then(|out5| unsafe {
+                out5.DuplicateOutput1(&gpu.d3d_device, 0, &SUPPORTED_FORMATS)
+            })
+            .or_else(|_| unsafe { output1.DuplicateOutput(&gpu.d3d_device) });
+
+        match dup_res {
             Ok(duplication) => {
                 logger::info(
                     "GFX",
@@ -605,6 +683,10 @@ impl LiquidGlassEngine {
                     duplication,
                     desktop_rect,
                     has_desktop_frame: false,
+                    device_name,
+                    display_target: None,
+                    sdr_white_scale: 1.0,
+                    sdr_white_checked_at: None,
                 });
                 self.retry_after = None;
                 self.logged_unavailable = false;
@@ -624,11 +706,18 @@ impl LiquidGlassEngine {
         }
     }
 
-    fn ensure_bg_texture(&mut self, gpu: &GpuContext, min_w: u32, min_h: u32) -> bool {
+    fn ensure_bg_texture(
+        &mut self,
+        gpu: &GpuContext,
+        min_w: u32,
+        min_h: u32,
+        format: DXGI_FORMAT,
+    ) -> bool {
         let target_w = bucket_align(min_w.max(1), 128);
         let target_h = bucket_align(min_h.max(1), 64);
         let (cur_w, cur_h) = self.bg_tex_size;
         let fits = self.bg_tex.is_some()
+            && self.bg_format == format
             && cur_w >= min_w
             && cur_h >= min_h
             && cur_w <= target_w.saturating_mul(2)
@@ -642,7 +731,7 @@ impl LiquidGlassEngine {
             Height: target_h,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -672,6 +761,7 @@ impl LiquidGlassEngine {
             self.bg_tex = Some(tex);
             self.bg_srv = srv;
             self.bg_tex_size = (target_w, target_h);
+            self.bg_format = format;
             true
         }
     }
@@ -771,6 +861,12 @@ impl LiquidGlassEngine {
             .magnify_scale
             .clamp(LIQUID_GLASS_MAGNIFY_MIN, LIQUID_GLASS_MAGNIFY_MAX);
 
+        let hdr_inv_sdr_white = if has_bg && self.bg_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            1.0 / self.bg_sdr_white_scale.max(0.5)
+        } else {
+            0.0
+        };
+
         let constants = GlassConstants {
             viewport: [
                 canvas_w_px as f32,
@@ -789,7 +885,7 @@ impl LiquidGlassEngine {
             ],
             // bg_overlay_alpha, specular_strength, top/bottom inner rim, top/bottom crisp hairline
             lighting: [bg_alpha, spec_s, spec_s * 0.20, spec_s * 0.22],
-            light_offset: [magnify, 0.0, canvas_to_bg_x, canvas_to_bg_y],
+            light_offset: [magnify, hdr_inv_sdr_white, canvas_to_bg_x, canvas_to_bg_y],
             bg_metrics: [
                 inv_bg_w,
                 inv_bg_h,
@@ -862,48 +958,177 @@ impl LiquidGlassEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_backdrop_bgra(
+    fn set_test_backdrop_raw(
         &mut self,
         gpu: &GpuContext,
         width: u32,
         height: u32,
-        bgra: &[u8],
+        format: DXGI_FORMAT,
+        pitch: u32,
+        data: *const c_void,
+        sdr_white_scale: f32,
     ) {
         use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
-        assert_eq!(bgra.len(), (width * height * 4) as usize);
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
-        let init = D3D11_SUBRESOURCE_DATA {
-            pSysMem: bgra.as_ptr().cast::<c_void>(),
-            SysMemPitch: width * 4,
-            SysMemSlicePitch: 0,
-        };
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: data, SysMemPitch: pitch, SysMemSlicePitch: 0 };
         unsafe {
             let mut tex: Option<ID3D11Texture2D> = None;
-            gpu.d3d_device
-                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
-                .expect("CreateTexture2D test backdrop");
+            gpu.d3d_device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)).unwrap();
             let tex = tex.unwrap();
             let mut srv: Option<ID3D11ShaderResourceView> = None;
-            gpu.d3d_device
-                .CreateShaderResourceView(&tex, None, Some(&mut srv))
-                .expect("CreateShaderResourceView test backdrop");
+            gpu.d3d_device.CreateShaderResourceView(&tex, None, Some(&mut srv)).unwrap();
             self.bg_tex = Some(tex);
             self.bg_srv = srv;
             self.bg_tex_size = (width, height);
+            self.bg_format = format;
+            self.bg_sdr_white_scale = sdr_white_scale;
             self.bg_origin = (0, 0);
             self.bg_valid_size = (width, height);
             self.has_valid_bg = true;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_backdrop_bgra(&mut self, gpu: &GpuContext, width: u32, height: u32, bgra: &[u8]) {
+        assert_eq!(bgra.len(), (width * height * 4) as usize);
+        self.set_test_backdrop_raw(gpu, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, width * 4, bgra.as_ptr().cast(), 1.0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_backdrop_hdr_f16(
+        &mut self,
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        rgba_f16: &[u16],
+        sdr_white_scale: f32,
+    ) {
+        assert_eq!(rgba_f16.len(), (width * height * 4) as usize);
+        self.set_test_backdrop_raw(gpu, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, width * 8, rgba_f16.as_ptr().cast(), sdr_white_scale);
+    }
+}
+
+// ---------------------------------------------------------------- Win32 DisplayConfig (HDR SDR White Level)
+
+const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
+const DISPLAYCONFIG_GET_SOURCE_NAME: i32 = 1;
+const DISPLAYCONFIG_GET_SDR_WHITE_LEVEL: i32 = 11;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigPathSourceInfo { adapter_id: LUID, id: u32, _pad: [u32; 2] }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigPathTargetInfo { adapter_id: LUID, id: u32, _pad: [u32; 9] }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigPathInfo { source: DisplayConfigPathSourceInfo, target: DisplayConfigPathTargetInfo, _flags: u32 }
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct DisplayConfigModeInfo([u64; 8]);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigDeviceInfoHeader { info_type: i32, size: u32, adapter_id: LUID, id: u32 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigSourceDeviceName { header: DisplayConfigDeviceInfoHeader, view_gdi_device_name: [u16; 32] }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigSdrWhiteLevel { header: DisplayConfigDeviceInfoHeader, sdr_white_level: u32 }
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetDisplayConfigBufferSizes(flags: u32, num_paths: *mut u32, num_modes: *mut u32) -> u32;
+    fn QueryDisplayConfig(
+        flags: u32,
+        num_paths: *mut u32,
+        paths: *mut DisplayConfigPathInfo,
+        num_modes: *mut u32,
+        modes: *mut DisplayConfigModeInfo,
+        topology_id: *mut c_void,
+    ) -> u32;
+    fn DisplayConfigGetDeviceInfo(packet: *mut DisplayConfigDeviceInfoHeader) -> i32;
+}
+
+fn utf16_z_slice(buf: &[u16]) -> &[u16] {
+    &buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]
+}
+
+fn find_display_target_for_gdi_name(device_name: &[u16; 32]) -> Option<(LUID, u32)> {
+    let target_name = utf16_z_slice(device_name);
+    if target_name.is_empty() {
+        return None;
+    }
+    let (mut paths, mut modes) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) } != 0 || np == 0 {
+            return None;
+        }
+        paths.resize(np as usize, unsafe { std::mem::zeroed() });
+        modes.resize(nm as usize, DisplayConfigModeInfo([0; 8]));
+        let status = unsafe {
+            QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), std::ptr::null_mut())
+        };
+        if status == 0 {
+            paths.truncate(np as usize);
+            break;
+        }
+        if status != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        paths.clear();
+    }
+    for path in &paths {
+        let mut src = DisplayConfigSourceDeviceName {
+            header: DisplayConfigDeviceInfoHeader {
+                info_type: DISPLAYCONFIG_GET_SOURCE_NAME,
+                size: size_of::<DisplayConfigSourceDeviceName>() as u32,
+                adapter_id: path.source.adapter_id,
+                id: path.source.id,
+            },
+            view_gdi_device_name: [0u16; 32],
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } == 0
+            && utf16_z_slice(&src.view_gdi_device_name) == target_name
+        {
+            return Some((path.target.adapter_id, path.target.id));
+        }
+    }
+    None
+}
+
+fn query_sdr_white_scale(adapter_id: LUID, target_id: u32) -> Option<f32> {
+    let mut white = DisplayConfigSdrWhiteLevel {
+        header: DisplayConfigDeviceInfoHeader {
+            info_type: DISPLAYCONFIG_GET_SDR_WHITE_LEVEL,
+            size: size_of::<DisplayConfigSdrWhiteLevel>() as u32,
+            adapter_id,
+            id: target_id,
+        },
+        sdr_white_level: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0 && white.sdr_white_level >= 500 {
+        Some((white.sdr_white_level as f32 / 1000.0).clamp(0.5, 20.0))
+    } else {
+        None
     }
 }
 
@@ -1078,56 +1303,12 @@ mod tests {
         let mut engine = LiquidGlassEngine::new();
         engine.set_test_backdrop_bgra(&gpu, w, h, &bgra);
 
-        let rt_desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            ..Default::default()
-        };
-        let stage_desc = D3D11_TEXTURE2D_DESC {
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            ..rt_desc
-        };
-
-        let (rt_tex, rtv, stage_tex) = unsafe {
-            let mut rt: Option<ID3D11Texture2D> = None;
-            gpu.d3d_device.CreateTexture2D(&rt_desc, None, Some(&mut rt)).unwrap();
-            let rt = rt.unwrap();
-            let mut rtv: Option<ID3D11RenderTargetView> = None;
-            gpu.d3d_device.CreateRenderTargetView(&rt, None, Some(&mut rtv)).unwrap();
-            let mut st: Option<ID3D11Texture2D> = None;
-            gpu.d3d_device.CreateTexture2D(&stage_desc, None, Some(&mut st)).unwrap();
-            (rt, rtv.unwrap(), st.unwrap())
-        };
-
+        let (rt_tex, rtv, stage_tex) = create_test_rt(&gpu, w, h);
         let pill = Rect { x: 60.0, y: 20.0, w: 200.0, h: 80.0 };
         let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
         let readback = |engine: &mut LiquidGlassEngine, style: LiquidGlassStyle| -> Vec<u8> {
             assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 24.0, style));
-            unsafe {
-                ctx.CopyResource(&stage_tex, &rt_tex);
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                ctx.Map(&stage_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
-                let mut out = vec![0u8; (w * h * 4) as usize];
-                let src = std::slice::from_raw_parts(
-                    mapped.pData.cast::<u8>(),
-                    (mapped.RowPitch * h) as usize,
-                );
-                for y in 0..h as usize {
-                    let row = &src[y * mapped.RowPitch as usize
-                        ..y * mapped.RowPitch as usize + (w as usize) * 4];
-                    out[y * (w as usize) * 4..(y + 1) * (w as usize) * 4].copy_from_slice(row);
-                }
-                ctx.Unmap(&stage_tex, 0);
-                out
-            }
+            readback_bgra(&ctx, &rt_tex, &stage_tex, w, h)
         };
         let px_of = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
             let i = ((y * w + x) * 4) as usize;
@@ -1208,6 +1389,104 @@ mod tests {
 
         engine.release_resources();
         assert!(!engine.is_active());
+    }
+
+    fn create_test_rt(gpu: &GpuContext, w: u32, h: u32) -> (ID3D11Texture2D, ID3D11RenderTargetView, ID3D11Texture2D) {
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..Default::default()
+        };
+        let stage_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..rt_desc
+        };
+        unsafe {
+            let (mut rt, mut rtv, mut st) = (None, None, None);
+            gpu.d3d_device.CreateTexture2D(&rt_desc, None, Some(&mut rt)).unwrap();
+            let rt = rt.unwrap();
+            gpu.d3d_device.CreateRenderTargetView(&rt, None, Some(&mut rtv)).unwrap();
+            gpu.d3d_device.CreateTexture2D(&stage_desc, None, Some(&mut st)).unwrap();
+            (rt, rtv.unwrap(), st.unwrap())
+        }
+    }
+
+    fn readback_bgra(ctx: &ID3D11DeviceContext, rt: &ID3D11Texture2D, stage: &ID3D11Texture2D, w: u32, h: u32) -> Vec<u8> {
+        unsafe {
+            ctx.CopyResource(stage, rt);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            let src = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), (mapped.RowPitch * h) as usize);
+            for y in 0..h as usize {
+                let row = &src[y * mapped.RowPitch as usize..y * mapped.RowPitch as usize + (w as usize) * 4];
+                out[y * (w as usize) * 4..(y + 1) * (w as usize) * 4].copy_from_slice(row);
+            }
+            ctx.Unmap(stage, 0);
+            out
+        }
+    }
+
+    fn f32_to_f16(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let (sign, exp, frac) = (((bits >> 16) & 0x8000) as u16, ((bits >> 23) & 0xff) as i32, bits & 0x007f_ffff);
+        if exp == 0xff { return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 }; }
+        let exp16 = exp - 127 + 15;
+        if exp16 >= 31 { return sign | 0x7c00; }
+        if exp16 <= 0 {
+            return if exp16 < -10 { sign } else { sign | (((frac | 0x0080_0000) >> (14 - exp16)) as u16) };
+        }
+        sign | ((exp16 as u16) << 10) | ((frac >> 13) as u16)
+    }
+
+    #[test]
+    fn display_config_structs_match_win32_abi() {
+        assert_eq!(size_of::<DisplayConfigPathSourceInfo>(), 20);
+        assert_eq!(size_of::<DisplayConfigPathTargetInfo>(), 48);
+        assert_eq!(size_of::<DisplayConfigPathInfo>(), 72);
+        assert_eq!(size_of::<DisplayConfigModeInfo>(), 64);
+        assert_eq!(size_of::<DisplayConfigDeviceInfoHeader>(), 20);
+        assert_eq!(size_of::<DisplayConfigSourceDeviceName>(), 84);
+        assert_eq!(size_of::<DisplayConfigSdrWhiteLevel>(), 24);
+    }
+
+    #[test]
+    fn liquid_glass_hdr_scrgb_backdrop_normalizes_by_sdr_white_without_overexposure() {
+        let gpu = GpuContext::new().expect("gpu");
+        let (w, h, sdr_white_scale) = (320u32, 120u32, 3.0f32);
+        let mut rgba_f16 = vec![0u16; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let (r, g, b) = if x < 120 {
+                    let v = 0.214_041_14 * sdr_white_scale; // SDR sRGB 0.5
+                    (v, v, v)
+                } else if x < 200 {
+                    (sdr_white_scale, sdr_white_scale, sdr_white_scale) // SDR 白
+                } else {
+                    (3.0 * sdr_white_scale, 1.5 * sdr_white_scale, 0.3 * sdr_white_scale) // HDR 高光
+                };
+                rgba_f16[idx..idx + 4].copy_from_slice(&[f32_to_f16(r), f32_to_f16(g), f32_to_f16(b), f32_to_f16(1.0)]);
+            }
+        }
+        let mut engine = LiquidGlassEngine::new();
+        engine.set_test_backdrop_hdr_f16(&gpu, w, h, &rgba_f16, sdr_white_scale);
+        let (rt_tex, rtv, stage_tex) = create_test_rt(&gpu, w, h);
+        let pill = Rect { x: 60.0, y: 20.0, w: 200.0, h: 80.0 };
+        let style = LiquidGlassStyle { is_dark: true, bg_overlay_alpha: 0.0, specular_strength: 0.0, refraction_strength: 0.0, magnify_scale: 1.0 };
+        assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 24.0, style));
+        let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
+        let out = readback_bgra(&ctx, &rt_tex, &stage_tex, w, h);
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [out[i], out[i + 1], out[i + 2], out[i + 3]]
+        };
+        let mid_gray = px(90, 60);
+        assert_eq!(mid_gray[3], 255);
+        assert!(mid_gray[..3].iter().all(|&c| (125..=131).contains(&c)), "mid_gray={mid_gray:?}");
+        assert_eq!(px(160, 60), [255, 255, 255, 255]);
+        let [b, g, r, a] = px(225, 60);
+        assert!(a == 255 && r >= 250 && (180..=196).contains(&g) && (80..=105).contains(&b) && r > g && g > b, "hdr_orange={:?}", [b, g, r, a]);
+        engine.release_resources();
     }
 
     #[test]
@@ -1292,7 +1571,7 @@ mod tests {
         let (ws0, priv0) = get_process_memory_mb();
         let mut engine = LiquidGlassEngine::new();
         let m_bg = {
-            assert!(engine.ensure_bg_texture(&gpu, 384, 128));
+            assert!(engine.ensure_bg_texture(&gpu, 384, 128, DXGI_FORMAT_B8G8R8A8_UNORM));
             let src_box = D3D11_BOX {
                 left: 0,
                 top: 0,
@@ -1410,6 +1689,46 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "HDR vs SDR liquid glass frame-time benchmark"]
+    fn benchmark_liquid_glass_hdr_vs_sdr_frame_time() {
+        let gpu = GpuContext::new().expect("gpu");
+        let (w, h) = (680u32, 224u32);
+        let (_rt_tex, rtv, _stage_tex) = create_test_rt(&gpu, w, h);
+        let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
+        let run_1800 = |engine: &mut LiquidGlassEngine| -> (f64, f64, f64) {
+            let mut us = Vec::with_capacity(1800);
+            for frame in 0..1800u32 {
+                let t = (frame as f32 * 0.02).sin() * 0.5 + 0.5;
+                let (pw, ph) = (196.0 + t * 130.0, 28.0 + t * 114.0);
+                let pill = Rect { x: (680.0 - pw) * 0.5, y: 10.0, w: pw, h: ph };
+                let t0 = Instant::now();
+                assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 14.0 + t * 18.0, LiquidGlassStyle::default_for_theme(frame % 2 == 0)));
+                unsafe { ctx.Flush() };
+                us.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (us.iter().sum::<f64>() / us.len() as f64, us[us.len() / 2], us[(us.len() * 95) / 100])
+        };
+
+        let mut engine = LiquidGlassEngine::new();
+        let sdr_buf = vec![128u8; (384 * 128 * 4) as usize];
+        engine.set_test_backdrop_bgra(&gpu, 384, 128, &sdr_buf);
+        let _ = run_1800(&mut engine); // warmup
+        let (s_avg, s_p50, s_p95) = run_1800(&mut engine);
+
+        let (m0_ws, m0_priv) = get_process_memory_mb();
+        let hdr_buf = vec![f32_to_f16(1.5); (384 * 128 * 4) as usize];
+        engine.set_test_backdrop_hdr_f16(&gpu, 384, 128, &hdr_buf, 3.0);
+        let (h_avg, h_p50, h_p95) = run_1800(&mut engine);
+        let (m1_ws, m1_priv) = get_process_memory_mb();
+        engine.release_resources();
+        eprintln!(
+            "LIQUID_GLASS_SDR_VS_HDR gpu={} sdr=(avg={:.1}us p50={:.1}us p95={:.1}us) hdr=(avg={:.1}us p50={:.1}us p95={:.1}us) hdr_mem_delta=({:+.3}MB WS, {:+.3}MB Priv)",
+            gpu.gpu_name, s_avg, s_p50, s_p95, h_avg, h_p50, h_p95, m1_ws - m0_ws, m1_priv - m0_priv,
+        );
+    }
+
+    #[test]
     #[ignore = "Live DXGI Desktop Duplication hardware check"]
     fn benchmark_liquid_glass_dda_live_capture() {
         use windows::Win32::UI::HiDpi::{
@@ -1436,18 +1755,22 @@ mod tests {
         }
         let (ws1, priv1) = get_process_memory_mb();
         let bg_size = engine.bg_tex_size;
+        let bg_fmt = engine.bg_format;
+        let sdr_white_nits = engine.bg_sdr_white_scale * 80.0;
         let has_bg = engine.has_valid_bg;
         let dup_attached = engine.duplicator.is_some();
         engine.release_resources();
         gpu.trim_gpu_memory();
         let (ws2, priv2) = get_process_memory_mb();
         eprintln!(
-            "LIQUID_GLASS_DDA gpu={} dup_attached={} updated={} has_bg={} bg_tex={:?} active_delta=({:+.3}MB WS, {:+.3}MB Priv) after_release=({:+.3}MB WS, {:+.3}MB Priv)",
+            "LIQUID_GLASS_DDA gpu={} dup_attached={} updated={} has_bg={} bg_tex={:?} bg_fmt={:?} sdr_white={:.0}nits active_delta=({:+.3}MB WS, {:+.3}MB Priv) after_release=({:+.3}MB WS, {:+.3}MB Priv)",
             gpu.gpu_name,
             dup_attached,
             updated,
             has_bg,
             bg_size,
+            bg_fmt,
+            sdr_white_nits,
             ws1 - ws0,
             priv1 - priv0,
             ws2 - ws0,

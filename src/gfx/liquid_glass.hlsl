@@ -6,7 +6,7 @@
 //
 // Streamlined for Wacisland's ultra-low-memory D3D11 + Direct2D composition pipeline:
 // - Single pass directly into the SwapChain back buffer (zero intermediate render target)
-// - Zero blur pyramid (reads cropped B8G8R8A8_UNORM desktop texture directly in sRGB space)
+// - Zero blur pyramid (reads cropped B8G8R8A8_UNORM sRGB or HDR R16G16B16A16_FLOAT scRGB desktop texture directly)
 // - Crisp inner-edge Snell refraction + subtle chromatic dispersion + light clear glass tone
 //   + dual-sided vibrant specular highlight & inner rim light.
 
@@ -16,7 +16,7 @@ cbuffer GlassParams : register(b0) {
     float4 shape_params;  // (corner_r_px, depth_px, scale_pt, corner_exponent)
     float4 optics;        // (refraction, dispersion, has_backdrop, is_dark)
     float4 lighting;      // (bg_overlay_alpha, specular_strength, rim_strength, hairline_strength)
-    float4 light_offset;  // (magnification, unused, canvas_to_bg_x_px, canvas_to_bg_y_px)
+    float4 light_offset;  // (magnification, hdr_inv_sdr_white, canvas_to_bg_x_px, canvas_to_bg_y_px)
     float4 bg_metrics;    // (1/bg_tex_w, 1/bg_tex_h, bg_valid_w_px, bg_valid_h_px)
 };
 
@@ -184,6 +184,16 @@ float4 fs_glass(float4 pos : SV_Position) : SV_Target {
         }
     } else {
         col = sample_bg(base_p, is_dark);
+    }
+
+    // HDR scRGB (linear, 1.0 = 80 nits): normalize once after dispersion merge, preserve hue
+    // on true HDR highlights (> 1.0), then encode to sRGB for our SDR swap chain.
+    if (has_backdrop > 0.5 && light_offset.y > 0.0) {
+        float3 lin = max(col, 0.0) * light_offset.y;
+        lin /= max(max(lin.r, max(lin.g, lin.b)), 1.0);
+        float3 lo = lin * 12.92;
+        float3 hi = 1.055 * pow(max(lin, 1e-7), 1.0 / 2.4) - 0.055;
+        col = saturate(lerp(hi, lo, step(lin, 0.0031308)));
     }
 
     // 2. Theme-matched ultra-low-opacity background overlay tint (user-adjustable).
