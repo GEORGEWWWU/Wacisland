@@ -314,14 +314,14 @@ impl ClipboardStore {
 
         match query {
             SystemHistoryQuery::Success(mut sys_entries) => {
-                // Assign stable local IDs and apply pinned ordering.
+                // Assign stable local IDs and preserve exact Windows system chronological order
+                // (pinned items are NOT hoisted to the top of `All`; they are accessed via `Pinned`).
                 for e in &mut sys_entries {
                     if e.id == 0 {
                         e.id = self.alloc_id();
                     }
                     e.pinned = self.pinned_ids.iter().any(|p| p == &e.system_id);
                 }
-                sort_pinned_first(&mut sys_entries);
                 self.snapshot.entries = sys_entries;
                 self.snapshot.system_history_enabled = true;
                 self.snapshot.using_system_history = true;
@@ -418,7 +418,6 @@ impl ClipboardStore {
                 self.pinned_ids.retain(|p| p != &sys_id);
             }
         }
-        sort_pinned_first(&mut self.snapshot.entries);
         self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
         true
     }
@@ -504,7 +503,6 @@ impl ClipboardStore {
         } else {
             self.snapshot.entries.insert(0, entry);
         }
-        sort_pinned_first(&mut self.snapshot.entries);
         while self.snapshot.entries.len() > max_items {
             if let Some(idx) = self.snapshot.entries.iter().rposition(|e| !e.pinned) {
                 self.snapshot.entries.remove(idx);
@@ -593,10 +591,6 @@ impl ClipboardStore {
         }
         false
     }
-}
-
-fn sort_pinned_first(entries: &mut [ClipboardEntry]) {
-    entries.sort_by_key(|e| !e.pinned);
 }
 
 fn image_label(thumb: Option<&ClipboardThumb>) -> String {
@@ -947,6 +941,96 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Strict web-only TLD allowlist for schemeless bare domains (explicitly excludes file extensions
+/// such as `.md`, `.exe`, `.rs`, `.py`, `.js`, `.ts`, `.go`, `.sh`, `.cc`, `.txt`, `.png`, `.zip`, etc.).
+const BARE_DOMAIN_TLDS: &[&str] = &[
+    "com", "cn", "net", "org", "gov", "edu", "io", "ai", "app", "dev", "co", "tv", "gg", "xyz",
+    "top", "vip", "info", "biz", "uk", "jp", "kr", "de", "fr", "hk", "tw", "sg", "au", "ca", "us",
+    "eu", "ru", "shop", "site", "online", "store", "tech", "cloud", "live", "blog", "wiki", "icu",
+    "fun", "club", "wang", "pub", "work", "ltd", "group", "team", "space", "page",
+];
+
+/// Common file extensions that must never be misclassified as links or passwords.
+const COMMON_FILE_EXTS: &[&str] = &[
+    "md", "exe", "dll", "msi", "bat", "cmd", "ps1", "sh", "lnk", "txt", "log", "ini", "cfg",
+    "conf", "env", "json", "yaml", "yml", "toml", "xml", "csv", "sql", "db", "bak", "tmp", "lock",
+    "html", "htm", "css", "scss", "js", "mjs", "cjs", "ts", "tsx", "jsx", "vue", "svelte", "rs",
+    "py", "go", "java", "kt", "c", "h", "cpp", "hpp", "cc", "cs", "rb", "php", "swift", "dart",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip", "rar", "7z", "tar", "gz", "bz2",
+    "xz", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "tiff", "mp3", "wav", "flac",
+    "aac", "ogg", "mp4", "mkv", "avi", "mov", "webm", "apk", "ipa", "dmg", "iso", "img",
+];
+
+fn has_common_file_extension(s: &str) -> bool {
+    let tail = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    if let Some((stem, ext)) = tail.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() && ext.len() <= 6 {
+            let ext_lower = ext.to_ascii_lowercase();
+            return COMMON_FILE_EXTS.contains(&ext_lower.as_str());
+        }
+    }
+    false
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let b = label.as_bytes();
+    (1..=63).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+}
+
+fn is_url_link(s: &str) -> bool {
+    if s.chars().any(char::is_whitespace) || s.len() < 4 {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    // 1. Explicit URL schemes with non-empty authority/target
+    for scheme in ["http://", "https://", "ftp://", "ftps://", "ws://", "wss://"] {
+        if let Some(rest) = lower.strip_prefix(scheme) {
+            return !rest.is_empty() && !rest.starts_with('/');
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return rest.contains('@') && rest.contains('.');
+    }
+    if lower.starts_with("magnet:?") {
+        return lower.len() > 12;
+    }
+
+    // 2. Reject Windows/Unix file paths, emails, and obvious filenames
+    if s.contains('\\') || s.starts_with('/') || s.starts_with('.') || s.contains('@') {
+        return false;
+    }
+
+    // 3. Extract host[:port] before first '/', '?', '#'
+    let host_port = s.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match host_port.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host_port,
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| is_valid_dns_label(l)) {
+        return false;
+    }
+    let tld = labels.last().unwrap().to_ascii_lowercase();
+    // Reject if the whole string has no path/query and matches a file extension
+    if !s.contains('/') && !s.contains('?') && COMMON_FILE_EXTS.contains(&tld.as_str()) {
+        return false;
+    }
+
+    // `www.<domain>.<tld>` with at least 3 labels
+    if labels[0].eq_ignore_ascii_case("www") && labels.len() >= 3 {
+        return (2..=12).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic());
+    }
+
+    // Bare domain without scheme: require curated web TLD allowlist + alphabetic domain body
+    let has_alpha_host = labels[..labels.len() - 1]
+        .iter()
+        .any(|l| l.bytes().any(|b| b.is_ascii_alphabetic()));
+    has_alpha_host && BARE_DOMAIN_TLDS.contains(&tld.as_str())
+}
+
 /// Classifies clipboard text into `Link`, `Password` (digits, 4/6/8-digit OTP codes, mixed secrets), or `Text`.
 pub fn classify_clipboard_text(raw: &str) -> ClipboardCategory {
     let s = raw.trim();
@@ -954,34 +1038,10 @@ pub fn classify_clipboard_text(raw: &str) -> ClipboardCategory {
         return ClipboardCategory::Text;
     }
 
-    // 1. Link detection (single-token URL or domain.tld/...)
-    if !s.chars().any(char::is_whitespace) {
-        let lower = s.to_ascii_lowercase();
-        if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("ftp://")
-            || lower.starts_with("www.")
-        {
-            return ClipboardCategory::Link;
-        }
-        // Bare domain like "github.com/user/repo" (no path drive like C:\)
-        if !s.contains('\\') && !s.starts_with('/') && !s.contains('@') {
-            let host = s.split('/').next().unwrap_or("");
-            if let Some((left, tld)) = host.rsplit_once('.') {
-                let valid_left = !left.is_empty()
-                    && left
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
-                let valid_tld = (2..=10).contains(&tld.len())
-                    && tld.bytes().all(|b| b.is_ascii_alphabetic());
-                if valid_left && valid_tld && left.bytes().any(|b| b.is_ascii_alphabetic()) {
-                    return ClipboardCategory::Link;
-                }
-            }
-        }
+    if is_url_link(s) {
+        return ClipboardCategory::Link;
     }
 
-    // 2. Password / OTP / numeric-code detection
     if is_password_or_otp(s) {
         return ClipboardCategory::Password;
     }
@@ -990,7 +1050,7 @@ pub fn classify_clipboard_text(raw: &str) -> ClipboardCategory {
 }
 
 fn is_password_or_otp(s: &str) -> bool {
-    // 2a. SMS / message containing explicit verification-code keyword + 4..8-char code token
+    // 1. SMS / message containing explicit verification-code keyword + 4..8-char code token
     let lower = s.to_ascii_lowercase();
     let has_otp_keyword = s.contains("验证码")
         || s.contains("校验码")
@@ -998,8 +1058,10 @@ fn is_password_or_otp(s: &str) -> bool {
         || s.contains("安全码")
         || s.contains("取件码")
         || s.contains("提取码")
+        || s.contains("登录码")
         || lower.contains("verification code")
         || lower.contains("security code")
+        || lower.contains("passcode")
         || lower.contains("otp");
     if has_otp_keyword {
         for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -1010,12 +1072,12 @@ fn is_password_or_otp(s: &str) -> bool {
         }
     }
 
-    // 2b. Exclude obvious ISO dates / times (e.g. 2026-12-10, 16:36:26)
-    if is_date_or_time(s) {
+    // 2. Exclude dates, times, IPv4, SemVer / versions, decimals, emails, paths, and filenames
+    if is_date_or_time(s) || is_ipv4_or_semver(s) || has_common_file_extension(s) {
         return false;
     }
 
-    // 2c. Pure digit string (4..=32 digits, allowing optional '-' or ' ' separators like "123 456" or "4829")
+    // 3. Pure digit string (4..=32 digits, allowing optional '-' or ' ' group separators like "4829", "839201", "123 456")
     let digit_count = s.bytes().filter(|b| b.is_ascii_digit()).count();
     let only_digits_and_sep = s
         .bytes()
@@ -1024,10 +1086,9 @@ fn is_password_or_otp(s: &str) -> bool {
         return true;
     }
 
-    // 2d. Single-token mixed secret / alphanumeric password (4..=64 ASCII printable chars, no whitespace)
+    // 4. Single-token mixed secret / alphanumeric password (6..=64 ASCII printable chars, or 4..=8 alphanumeric OTP)
     if !s.chars().any(char::is_whitespace) && (4..=64).contains(&s.len()) {
-        // Exclude file paths (C:\..., /usr/..., \\server\...) and email addresses
-        if s.contains('\\') || s.starts_with('/') || s.contains(":/") {
+        if s.contains('\\') || s.starts_with('/') || s.contains(":/") || is_email_address(s) {
             return false;
         }
         let all_ascii_printable = s.bytes().all(|b| (0x21..=0x7E).contains(&b));
@@ -1036,25 +1097,72 @@ fn is_password_or_otp(s: &str) -> bool {
             let has_alpha = s.bytes().any(|b| b.is_ascii_alphabetic());
             let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
             let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
-            let has_sym = s
-                .bytes()
-                .any(|b| matches!(b, b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'_' | b'-' | b'+' | b'=' | b'?' | b'~'));
+            let has_sym = s.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'_' | b'-' | b'+' | b'=' | b'?' | b'~'
+                )
+            });
 
-            // Mixed digits + letters (e.g. "aB39xK", "Pass2026", "4f9a2c") — exclude plain emails
-            if has_digit && has_alpha && !s.contains('@') {
-                return true;
+            // Mixed digits + letters:
+            // - length >= 6 (e.g. "Pass2026", "abc123", "aB39xK", "sk-abc12345")
+            // - OR 4..=5 char OTP codes with >= 2 digits or mixed case + digit (excludes e.g. "Win11" if only 1 upper + lower + 2 digits? Wait: "A3K9" has 2 digits & upper)
+            if has_digit && has_alpha {
+                if s.len() >= 6 {
+                    return true;
+                }
+                // Short 4-5 char alphanumeric code: require at least 2 digits and no normal TitleCase word pattern
+                let title_word = s.as_bytes()[0].is_ascii_uppercase()
+                    && s.bytes().skip(1).take_while(|b| b.is_ascii_alphabetic()).all(|b| b.is_ascii_lowercase())
+                    && s.bytes().skip(1).take_while(|b| b.is_ascii_alphabetic()).count() >= 2;
+                if digit_count >= 2 && !title_word {
+                    return true;
+                }
             }
             // Digits + symbols (e.g. "1234#5678")
             if has_digit && has_sym && s.len() >= 5 {
                 return true;
             }
             // Mixed-case letters + password symbols (e.g. "MyPass!@#", length >= 6)
-            if has_upper && has_lower && has_sym && s.len() >= 6 && !s.contains('@') {
+            if has_upper && has_lower && has_sym && s.len() >= 6 {
                 return true;
             }
         }
     }
 
+    false
+}
+
+fn is_email_address(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let local_ok = local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'));
+    let labels: Vec<&str> = domain.split('.').collect();
+    let domain_ok = labels.len() >= 2
+        && labels.iter().all(|l| is_valid_dns_label(l))
+        && labels
+            .last()
+            .is_some_and(|tld| (2..=12).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic()));
+    local_ok && domain_ok
+}
+
+fn is_ipv4_or_semver(s: &str) -> bool {
+    let trimmed = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    // Version numbers like 0.9.0 / v1.2.3 / 10.0.26200.1 or IPv4 like 192.168.1.1
+    if (2..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
     false
 }
 
@@ -1356,53 +1464,55 @@ mod tests {
     }
 
     #[test]
-    fn pinned_items_sort_before_unpinned_preserving_order() {
-        let mut entries = vec![
-            ClipboardEntry {
-                id: 1,
-                system_id: "a".into(),
-                content: ClipboardContent::Text {
-                    preview: "A".into(),
-                    char_count: 1,
-                    fallback_text: None,
+    fn all_filter_preserves_chronological_order_without_hoisting_pinned() {
+        let snap = ClipboardSnapshot {
+            entries: vec![
+                ClipboardEntry {
+                    id: 1,
+                    system_id: "a".into(),
+                    content: ClipboardContent::Text {
+                        preview: "Newest".into(),
+                        char_count: 6,
+                        fallback_text: None,
+                    },
+                    category: ClipboardCategory::Text,
+                    compact_preview: "Newest".into(),
+                    pinned: false,
                 },
-                category: ClipboardCategory::Text,
-                compact_preview: "A".into(),
-                pinned: false,
-            },
-            ClipboardEntry {
-                id: 2,
-                system_id: "b".into(),
-                content: ClipboardContent::Text {
-                    preview: "B".into(),
-                    char_count: 1,
-                    fallback_text: None,
+                ClipboardEntry {
+                    id: 2,
+                    system_id: "b".into(),
+                    content: ClipboardContent::Text {
+                        preview: "PinnedOld".into(),
+                        char_count: 9,
+                        fallback_text: None,
+                    },
+                    category: ClipboardCategory::Text,
+                    compact_preview: "Pinned".into(),
+                    pinned: true,
                 },
-                category: ClipboardCategory::Text,
-                compact_preview: "B".into(),
-                pinned: true,
-            },
-            ClipboardEntry {
-                id: 3,
-                system_id: "c".into(),
-                content: ClipboardContent::Text {
-                    preview: "C".into(),
-                    char_count: 1,
-                    fallback_text: None,
+                ClipboardEntry {
+                    id: 3,
+                    system_id: "c".into(),
+                    content: ClipboardContent::Text {
+                        preview: "Oldest".into(),
+                        char_count: 6,
+                        fallback_text: None,
+                    },
+                    category: ClipboardCategory::Text,
+                    compact_preview: "Oldest".into(),
+                    pinned: false,
                 },
-                category: ClipboardCategory::Text,
-                compact_preview: "C".into(),
-                pinned: false,
-            },
-        ];
-        sort_pinned_first(&mut entries);
-        assert_eq!(entries[0].id, 2);
-        assert_eq!(entries[1].id, 1);
-        assert_eq!(entries[2].id, 3);
+            ],
+            ..Default::default()
+        };
+        assert_eq!(snap.filtered_indices(ClipboardFilter::All), vec![0, 1, 2]);
+        assert_eq!(snap.filtered_indices(ClipboardFilter::Pinned), vec![1]);
     }
 
     #[test]
-    fn auto_classifies_links_passwords_otps_and_plain_text() {
+    fn auto_classifies_links_passwords_otps_and_excludes_filenames() {
+        // Real links
         assert_eq!(
             classify_clipboard_text("https://github.com/GEORGEWWWU/Wacisland"),
             ClipboardCategory::Link
@@ -1411,18 +1521,34 @@ mod tests {
             classify_clipboard_text("www.openai.com/docs"),
             ClipboardCategory::Link
         );
+        assert_eq!(
+            classify_clipboard_text("github.com/GEORGEWWWU/Wacisland"),
+            ClipboardCategory::Link
+        );
+        // Filenames must NEVER be classified as links or passwords!
+        assert_eq!(classify_clipboard_text("WacDesign.md"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("Wacisland.exe"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("Wacisland-0.9.0.exe"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("main.rs"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("Cargo.toml"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("config_v2.json"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("README.md"), ClipboardCategory::Text);
+        // Dates, versions, IPs, emails are plain text
+        assert_eq!(classify_clipboard_text("2026-12-10"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("v0.9.0"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("192.168.1.1"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("Win11"), ClipboardCategory::Text);
+        assert_eq!(classify_clipboard_text("user123@example.com"), ClipboardCategory::Text);
+        // Passwords & OTPs
         assert_eq!(classify_clipboard_text("4829"), ClipboardCategory::Password);
         assert_eq!(classify_clipboard_text("839201"), ClipboardCategory::Password);
         assert_eq!(classify_clipboard_text("12345678"), ClipboardCategory::Password);
         assert_eq!(classify_clipboard_text("Wac@2026!"), ClipboardCategory::Password);
         assert_eq!(classify_clipboard_text("aB39xK"), ClipboardCategory::Password);
+        assert_eq!(classify_clipboard_text("A3K9"), ClipboardCategory::Password);
         assert_eq!(
             classify_clipboard_text("【测试】您的验证码是 692418，5分钟内有效"),
             ClipboardCategory::Password
-        );
-        assert_eq!(
-            classify_clipboard_text("2026-12-10"),
-            ClipboardCategory::Text
         );
         assert_eq!(
             classify_clipboard_text("这是一段普通中文备忘录"),
