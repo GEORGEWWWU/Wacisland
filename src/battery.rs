@@ -323,6 +323,7 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("dualsense")
         || lower.contains("dualshock")
         || lower.contains("xbox")
+        || lower.contains("raikiri")
         || lower.contains("手柄")
         || (usage_page == 0x01 && (usage == 0x04 || usage == 0x05))
     {
@@ -701,6 +702,7 @@ const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const ERROR_IO_PENDING: u32 = 997;
 const WAIT_OBJECT_0: u32 = 0;
+const HIDP_REPORT_OUTPUT: i32 = 1;
 const HIDP_REPORT_FEATURE: i32 = 2;
 const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 
@@ -1059,7 +1061,7 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                         probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid)
                     }
                     0x1038 => probe_steelseries_hid(dev.0, &caps, &raw_name, pid),
-                    0x0B05 => probe_asus_rog_hid(dev.0, &caps, &raw_name, pid),
+                    0x0B05 => probe_asus_rog_hid(dev.0, preparsed, &caps, &raw_name, pid),
                     0x1B1C => probe_corsair_hid(dev.0, &caps, &raw_name, pid),
                     0x24AE => probe_rapoo_hid(dev.0, &caps, &raw_name, pid),
                     0x373B | 0x3554 | 0x248A | 0x3710 | 0x1D57 | 0x093A | 0x25A7 | 0x3151
@@ -1521,9 +1523,31 @@ fn probe_steelseries_hid(
     Vec::new()
 }
 
-/// ASUS ROG 2.4G wireless mouse HID protocol.
+fn rog_has_output_report_id(preparsed: *mut c_void, caps: &HidpCaps, target_id: u8) -> bool {
+    if caps.number_output_value_caps == 0 {
+        return false;
+    }
+    let mut count = caps.number_output_value_caps;
+    let mut vcaps = vec![HidpValueCaps::default(); count as usize];
+    (unsafe { HidP_GetValueCaps(HIDP_REPORT_OUTPUT, vcaps.as_mut_ptr(), &mut count, preparsed) }
+        == HIDP_STATUS_SUCCESS)
+        && vcaps.iter().take(count as usize).any(|vc| vc.report_id == target_id)
+}
+
+fn parse_asus_rog_gamepad_response(resp: &[u8]) -> Option<(u8, bool)> {
+    if resp.len() < 11 || resp[1] != 0x12 || resp[2] != 0x04 || resp[5] > 100 {
+        return None;
+    }
+    let mv = u16::from_le_bytes([resp[8], resp[9]]);
+    let charging = resp[10] != 0;
+    ((2500..=5000).contains(&mv) && resp[7] <= 80 && (resp[5] > 0 || charging))
+        .then_some((resp[5], charging))
+}
+
+/// ASUS ROG 2.4G wireless mouse & gamepad (Raikiri II) HID protocol.
 fn probe_asus_rog_hid(
     handle: isize,
+    preparsed: *mut c_void,
     caps: &HidpCaps,
     raw_name: &str,
     pid: u16,
@@ -1531,18 +1555,42 @@ fn probe_asus_rog_hid(
     if caps.usage_page < 0xFF00 || caps.output_report_byte_length < 8 || caps.input_report_byte_length < 8 {
         return Vec::new();
     }
+    let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
     let mut req = vec![0u8; caps.output_report_byte_length as usize];
+    let mut resp = vec![0u8; caps.input_report_byte_length as usize];
+
+    if caps.output_report_byte_length >= 16
+        && caps.input_report_byte_length >= 16
+        && rog_has_output_report_id(preparsed, caps, 0xB0)
+    {
+        req[0] = 0xB0;
+        req[1] = 0x12;
+        req[2] = 0x04;
+        if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+            if let Some((pct, chg)) = parse_asus_rog_gamepad_response(&resp[..n]) {
+                let gkind = if kind == BatteryDeviceKind::Generic { BatteryDeviceKind::Gamepad } else { kind };
+                return vec![BatteryDevice {
+                    id: format!("rog:{:04x}", pid),
+                    name: clean_device_name(raw_name, gkind),
+                    percent: pct,
+                    charging: chg,
+                    kind: gkind,
+                    transport: BatteryTransport::Wireless24G,
+                }];
+            }
+        }
+        return Vec::new();
+    }
+
+    req.fill(0);
     req[0] = 0x00;
     req[1] = 0x12;
     req[2] = 0x07;
-    let mut resp = vec![0u8; caps.input_report_byte_length as usize];
     if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
         if n >= 6 && resp[1] == 0x12 && resp[2] == 0x07 && resp[5] <= 100 {
-            let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
-            let name = clean_device_name(raw_name, kind);
             return vec![BatteryDevice {
                 id: format!("rog:{:04x}", pid),
-                name,
+                name: clean_device_name(raw_name, kind),
                 percent: resp[5],
                 charging: resp[4] != 0,
                 kind,
@@ -1722,6 +1770,17 @@ mod tests {
             probing: false,
         };
         assert_eq!(snap.primary_device().unwrap().id, "mouse");
+    }
+
+    #[test]
+    fn parses_rog_raikiri_gamepad_packet() {
+        let pad_pkt = [0xB0, 0x12, 0x04, 0x00, 0x00, 0x64, 0x00, 0x1E, 0x48, 0x10, 0x01];
+        assert_eq!(parse_asus_rog_gamepad_response(&pad_pkt), Some((100, true)));
+        let warm_pkt = [0xB0, 0x12, 0x04, 0x00, 0x00, 0x55, 0x00, 0x3C, 0x48, 0x10, 0x00];
+        assert_eq!(parse_asus_rog_gamepad_response(&warm_pkt), Some((85, false)));
+        let sleep_pkt = [0xB0, 0x12, 0x04, 0x00, 0x00, 0x00, 0x00, 0x1E, 0x48, 0x10, 0x00];
+        assert_eq!(parse_asus_rog_gamepad_response(&sleep_pkt), None);
+        assert_eq!(infer_device_kind("ROG RAIKIRI II XBOX WIRELESS", 0, 0), BatteryDeviceKind::Gamepad);
     }
 
     #[test]
