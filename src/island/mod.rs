@@ -560,7 +560,9 @@ pub struct IslandWindow {
     widget_monitor: crate::widgets::WidgetMonitor,
     widget_anim: crate::widgets::WidgetAnimator,
     clipboard_store: crate::clipboard::ClipboardStore,
-    clipboard_pinned_only: bool,
+    clipboard_filter: crate::clipboard::ClipboardFilter,
+    clipboard_cat_pos: Spring,
+    clipboard_cat_alpha: Spring,
     clipboard_scroll: usize,
     clipboard_was_expanded: bool,
     clipboard_was_enabled: bool,
@@ -815,7 +817,9 @@ impl IslandWindow {
                 widget_monitor,
                 widget_anim: crate::widgets::WidgetAnimator::new(cfg, k, bounce),
                 clipboard_store,
-                clipboard_pinned_only: false,
+                clipboard_filter: crate::clipboard::ClipboardFilter::All,
+                clipboard_cat_pos: Spring::new(0.0, 340.0, 0.08),
+                clipboard_cat_alpha: Spring::new(0.0, 320.0, 0.0),
                 clipboard_scroll: 0,
                 clipboard_was_expanded: false,
                 clipboard_was_enabled: cfg.clipboard_widget_enabled,
@@ -1962,16 +1966,49 @@ impl IslandWindow {
                 IslandEvent::None
             }
             HitTarget::Clipboard(clip_hit) => {
+                use crate::clipboard::ClipboardFilter;
                 use crate::widgets::ClipboardHit;
+                let set_filter = |this: &mut Self, next: ClipboardFilter| {
+                    let prev_cat = this.clipboard_filter.category_tab_index();
+                    let next_cat = next.category_tab_index();
+                    this.clipboard_filter = next;
+                    this.clipboard_scroll = 0;
+                    if let Some(target_idx) = next_cat {
+                        this.clipboard_cat_pos.set_target(target_idx);
+                        if prev_cat.is_none() || !this.motion_enabled {
+                            this.clipboard_cat_pos.snap_to_target();
+                        }
+                        this.clipboard_cat_alpha.set_target(1.0);
+                        if !this.motion_enabled {
+                            this.clipboard_cat_alpha.snap_to_target();
+                        }
+                    } else {
+                        this.clipboard_cat_alpha.set_target(0.0);
+                        if !this.motion_enabled {
+                            this.clipboard_cat_alpha.snap_to_target();
+                        }
+                    }
+                    this.dirty = true;
+                };
                 match clip_hit {
                     ClipboardHit::FilterAll => {
-                        self.clipboard_pinned_only = false;
-                        self.clipboard_scroll = 0;
+                        set_filter(self, ClipboardFilter::All);
                         IslandEvent::None
                     }
                     ClipboardHit::FilterPinned => {
-                        self.clipboard_pinned_only = true;
-                        self.clipboard_scroll = 0;
+                        set_filter(self, ClipboardFilter::Pinned);
+                        IslandEvent::None
+                    }
+                    ClipboardHit::FilterImage => {
+                        set_filter(self, ClipboardFilter::Image);
+                        IslandEvent::None
+                    }
+                    ClipboardHit::FilterLink => {
+                        set_filter(self, ClipboardFilter::Link);
+                        IslandEvent::None
+                    }
+                    ClipboardHit::FilterPassword => {
+                        set_filter(self, ClipboardFilter::Password);
                         IslandEvent::None
                     }
                     ClipboardHit::ClearUnpinned => {
@@ -2645,6 +2682,8 @@ impl IslandWindow {
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
+        let a_clip_pos = self.clipboard_cat_pos.update(dt, 0.002);
+        let a_clip_alpha = self.clipboard_cat_alpha.update(dt, 0.002);
         let (widget_anim_frame, widget_anim_active) = self.widget_anim.update(
             cfg,
             &self.widget_monitor.snapshot().weather,
@@ -2654,8 +2693,15 @@ impl IslandWindow {
             dt,
             self.motion_enabled,
         );
-        let morph_active =
-            a1 || a2 || a3 || a4 || pager_active || passthrough_animating || widget_anim_active;
+        let morph_active = a1
+            || a2
+            || a3
+            || a4
+            || a_clip_pos
+            || a_clip_alpha
+            || pager_active
+            || passthrough_animating
+            || widget_anim_active;
         self.dirty |= was_morph_active && !morph_active;
         let fast_animating = morph_active
             || self.cover_transition > 0.0
@@ -2925,7 +2971,9 @@ impl IslandWindow {
             } else {
                 (false, false)
             },
-            self.clipboard_pinned_only,
+            self.clipboard_filter,
+            self.clipboard_cat_pos.value,
+            self.clipboard_cat_alpha.value,
             self.clipboard_scroll,
             self.created_at.elapsed().as_secs_f32(),
             self.cover_transition,

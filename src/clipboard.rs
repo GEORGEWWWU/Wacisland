@@ -110,12 +110,44 @@ pub enum ClipboardContent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardCategory {
+    #[default]
+    Text,
+    Image,
+    Link,
+    Password,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardFilter {
+    #[default]
+    All,
+    Pinned,
+    Image,
+    Link,
+    Password,
+}
+
+impl ClipboardFilter {
+    /// Returns the segmented tab index (`0.0` Image, `1.0` Link, `2.0` Password) when a category tab is active.
+    pub fn category_tab_index(self) -> Option<f32> {
+        match self {
+            Self::Image => Some(0.0),
+            Self::Link => Some(1.0),
+            Self::Password => Some(2.0),
+            Self::All | Self::Pinned => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ClipboardEntry {
     pub id: u64,
     /// Native Windows `ClipboardHistoryItem::Id()` (empty only in Win32 fallback mode).
     pub system_id: String,
     pub content: ClipboardContent,
+    pub category: ClipboardCategory,
     pub compact_preview: String,
     pub pinned: bool,
 }
@@ -176,11 +208,17 @@ impl ClipboardSnapshot {
             .is_some_and(|until| Instant::now() < until)
     }
 
-    pub fn filtered_indices(&self, pinned_only: bool) -> Vec<usize> {
+    pub fn filtered_indices(&self, filter: ClipboardFilter) -> Vec<usize> {
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| !pinned_only || e.pinned)
+            .filter(|(_, e)| match filter {
+                ClipboardFilter::All => true,
+                ClipboardFilter::Pinned => e.pinned,
+                ClipboardFilter::Image => e.category == ClipboardCategory::Image,
+                ClipboardFilter::Link => e.category == ClipboardCategory::Link,
+                ClipboardFilter::Password => e.category == ClipboardCategory::Password,
+            })
             .map(|(i, _)| i)
             .collect()
     }
@@ -483,6 +521,7 @@ impl ClipboardStore {
         match live {
             LiveClipboardData::Text(raw) => {
                 let char_count = raw.chars().count();
+                let category = classify_clipboard_text(&raw);
                 let preview = build_preview(&raw, MAX_PREVIEW_CHARS);
                 let compact_preview = build_compact_preview(&raw);
                 let fallback_text = Some(truncate_chars(&raw, MAX_FALLBACK_TEXT_CHARS));
@@ -494,6 +533,7 @@ impl ClipboardStore {
                         char_count,
                         fallback_text,
                     },
+                    category,
                     compact_preview,
                     pinned: false,
                 }
@@ -508,6 +548,7 @@ impl ClipboardStore {
                         label,
                         fallback_dib: Some(dib),
                     },
+                    category: ClipboardCategory::Image,
                     compact_preview: "图片".to_string(),
                     pinned: false,
                 }
@@ -671,6 +712,7 @@ fn query_system_clipboard_history(
                     label,
                     fallback_dib: None,
                 },
+                category: ClipboardCategory::Image,
                 compact_preview: "图片".to_string(),
                 pinned: false,
             });
@@ -685,6 +727,7 @@ fn query_system_clipboard_history(
                     continue;
                 }
                 let char_count = raw.chars().count();
+                let category = classify_clipboard_text(&raw);
                 let preview = build_preview(&raw, MAX_PREVIEW_CHARS);
                 let compact_preview = build_compact_preview(&raw);
                 out.push(ClipboardEntry {
@@ -695,6 +738,7 @@ fn query_system_clipboard_history(
                         char_count,
                         fallback_text: None,
                     },
+                    category,
                     compact_preview,
                     pinned: false,
                 });
@@ -901,6 +945,142 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         s.chars().take(max_chars).collect()
     }
+}
+
+/// Classifies clipboard text into `Link`, `Password` (digits, 4/6/8-digit OTP codes, mixed secrets), or `Text`.
+pub fn classify_clipboard_text(raw: &str) -> ClipboardCategory {
+    let s = raw.trim();
+    if s.is_empty() {
+        return ClipboardCategory::Text;
+    }
+
+    // 1. Link detection (single-token URL or domain.tld/...)
+    if !s.chars().any(char::is_whitespace) {
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ftp://")
+            || lower.starts_with("www.")
+        {
+            return ClipboardCategory::Link;
+        }
+        // Bare domain like "github.com/user/repo" (no path drive like C:\)
+        if !s.contains('\\') && !s.starts_with('/') && !s.contains('@') {
+            let host = s.split('/').next().unwrap_or("");
+            if let Some((left, tld)) = host.rsplit_once('.') {
+                let valid_left = !left.is_empty()
+                    && left
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+                let valid_tld = (2..=10).contains(&tld.len())
+                    && tld.bytes().all(|b| b.is_ascii_alphabetic());
+                if valid_left && valid_tld && left.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    return ClipboardCategory::Link;
+                }
+            }
+        }
+    }
+
+    // 2. Password / OTP / numeric-code detection
+    if is_password_or_otp(s) {
+        return ClipboardCategory::Password;
+    }
+
+    ClipboardCategory::Text
+}
+
+fn is_password_or_otp(s: &str) -> bool {
+    // 2a. SMS / message containing explicit verification-code keyword + 4..8-char code token
+    let lower = s.to_ascii_lowercase();
+    let has_otp_keyword = s.contains("验证码")
+        || s.contains("校验码")
+        || s.contains("动态码")
+        || s.contains("安全码")
+        || s.contains("取件码")
+        || s.contains("提取码")
+        || lower.contains("verification code")
+        || lower.contains("security code")
+        || lower.contains("otp");
+    if has_otp_keyword {
+        for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let len = tok.len();
+            if (4..=8).contains(&len) && tok.bytes().any(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+
+    // 2b. Exclude obvious ISO dates / times (e.g. 2026-12-10, 16:36:26)
+    if is_date_or_time(s) {
+        return false;
+    }
+
+    // 2c. Pure digit string (4..=32 digits, allowing optional '-' or ' ' separators like "123 456" or "4829")
+    let digit_count = s.bytes().filter(|b| b.is_ascii_digit()).count();
+    let only_digits_and_sep = s
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'-' || b == b' ');
+    if only_digits_and_sep && (4..=32).contains(&digit_count) && s.len() <= 40 {
+        return true;
+    }
+
+    // 2d. Single-token mixed secret / alphanumeric password (4..=64 ASCII printable chars, no whitespace)
+    if !s.chars().any(char::is_whitespace) && (4..=64).contains(&s.len()) {
+        // Exclude file paths (C:\..., /usr/..., \\server\...) and email addresses
+        if s.contains('\\') || s.starts_with('/') || s.contains(":/") {
+            return false;
+        }
+        let all_ascii_printable = s.bytes().all(|b| (0x21..=0x7E).contains(&b));
+        if all_ascii_printable {
+            let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+            let has_alpha = s.bytes().any(|b| b.is_ascii_alphabetic());
+            let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
+            let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
+            let has_sym = s
+                .bytes()
+                .any(|b| matches!(b, b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'_' | b'-' | b'+' | b'=' | b'?' | b'~'));
+
+            // Mixed digits + letters (e.g. "aB39xK", "Pass2026", "4f9a2c") — exclude plain emails
+            if has_digit && has_alpha && !s.contains('@') {
+                return true;
+            }
+            // Digits + symbols (e.g. "1234#5678")
+            if has_digit && has_sym && s.len() >= 5 {
+                return true;
+            }
+            // Mixed-case letters + password symbols (e.g. "MyPass!@#", length >= 6)
+            if has_upper && has_lower && has_sym && s.len() >= 6 && !s.contains('@') {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_date_or_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    // YYYY-MM-DD or YYYY/MM/DD
+    if b.len() == 10
+        && (b[4] == b'-' || b[4] == b'/')
+        && b[7] == b[4]
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    // HH:MM:SS
+    if b.len() == 8
+        && b[2] == b':'
+        && b[5] == b':'
+        && b[0..2].iter().all(|c| c.is_ascii_digit())
+        && b[3..5].iter().all(|c| c.is_ascii_digit())
+        && b[6..8].iter().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
 fn collapse_whitespace(s: &str, max_chars: usize) -> String {
@@ -1186,6 +1366,7 @@ mod tests {
                     char_count: 1,
                     fallback_text: None,
                 },
+                category: ClipboardCategory::Text,
                 compact_preview: "A".into(),
                 pinned: false,
             },
@@ -1197,6 +1378,7 @@ mod tests {
                     char_count: 1,
                     fallback_text: None,
                 },
+                category: ClipboardCategory::Text,
                 compact_preview: "B".into(),
                 pinned: true,
             },
@@ -1208,6 +1390,7 @@ mod tests {
                     char_count: 1,
                     fallback_text: None,
                 },
+                category: ClipboardCategory::Text,
                 compact_preview: "C".into(),
                 pinned: false,
             },
@@ -1216,6 +1399,35 @@ mod tests {
         assert_eq!(entries[0].id, 2);
         assert_eq!(entries[1].id, 1);
         assert_eq!(entries[2].id, 3);
+    }
+
+    #[test]
+    fn auto_classifies_links_passwords_otps_and_plain_text() {
+        assert_eq!(
+            classify_clipboard_text("https://github.com/GEORGEWWWU/Wacisland"),
+            ClipboardCategory::Link
+        );
+        assert_eq!(
+            classify_clipboard_text("www.openai.com/docs"),
+            ClipboardCategory::Link
+        );
+        assert_eq!(classify_clipboard_text("4829"), ClipboardCategory::Password);
+        assert_eq!(classify_clipboard_text("839201"), ClipboardCategory::Password);
+        assert_eq!(classify_clipboard_text("12345678"), ClipboardCategory::Password);
+        assert_eq!(classify_clipboard_text("Wac@2026!"), ClipboardCategory::Password);
+        assert_eq!(classify_clipboard_text("aB39xK"), ClipboardCategory::Password);
+        assert_eq!(
+            classify_clipboard_text("【测试】您的验证码是 692418，5分钟内有效"),
+            ClipboardCategory::Password
+        );
+        assert_eq!(
+            classify_clipboard_text("2026-12-10"),
+            ClipboardCategory::Text
+        );
+        assert_eq!(
+            classify_clipboard_text("这是一段普通中文备忘录"),
+            ClipboardCategory::Text
+        );
     }
 
     #[test]

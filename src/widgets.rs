@@ -29,7 +29,7 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 use windows::Win32::System::Threading::GetSystemTimes;
 
 use crate::clipboard::{
-    ClipboardContent, ClipboardExpandedStyle, ClipboardSnapshot, ClipboardThumb,
+    ClipboardContent, ClipboardExpandedStyle, ClipboardFilter, ClipboardSnapshot, ClipboardThumb,
     ClipboardWidgetStyle,
 };
 use crate::config::AppConfig;
@@ -92,6 +92,9 @@ pub enum ClipboardHit {
     None,
     FilterAll,
     FilterPinned,
+    FilterImage,
+    FilterLink,
+    FilterPassword,
     ClearUnpinned,
     CopyItem(u64),
     PinItem(u64),
@@ -2323,7 +2326,9 @@ impl WidgetRenderer {
         pill: Rect,
         alpha: f32,
         anim_time: f32,
-        clip_pinned_only: bool,
+        clip_filter: ClipboardFilter,
+        clip_cat_slider_pos: f32,
+        clip_cat_slider_alpha: f32,
         clip_scroll: usize,
         clip_hover: ClipboardHit,
         clip_layout: &mut ClipboardCardLayout,
@@ -2351,7 +2356,9 @@ impl WidgetRenderer {
                     pill,
                     is_dark,
                     alpha,
-                    clip_pinned_only,
+                    clip_filter,
+                    clip_cat_slider_pos,
+                    clip_cat_slider_alpha,
                     clip_scroll,
                     clip_hover,
                     clip_layout,
@@ -2475,7 +2482,9 @@ impl WidgetRenderer {
         pill: Rect,
         is_dark: bool,
         alpha: f32,
-        pinned_only: bool,
+        filter: ClipboardFilter,
+        cat_slider_pos: f32,
+        cat_slider_alpha: f32,
         scroll_offset: usize,
         hover: ClipboardHit,
         layout: &mut ClipboardCardLayout,
@@ -2523,19 +2532,19 @@ impl WidgetRenderer {
             dc,
             "剪贴板",
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x + 16.0, y: hdr_y, w: 48.0, h: 20.0 },
+            Rect { x: pill.x + pad_x + 15.0, y: hdr_y, w: 46.0, h: 20.0 },
             brush,
             fg,
         );
 
-        // Flat monochrome filter pills: 全部 / 固定 (11.2dp SemiBold, crisp 38x20dp buttons)
-        let f_all = Rect { x: pill.x + pad_x + 66.0, y: hdr_y, w: 38.0, h: 20.0 };
-        let f_pin = Rect { x: f_all.x + f_all.w + 5.0, y: hdr_y, w: 38.0, h: 20.0 };
+        // Primary monochrome pills: 全部 / 固定 (11.2dp SemiBold, compact 34x20dp)
+        let f_all = Rect { x: pill.x + pad_x + 62.0, y: hdr_y, w: 34.0, h: 20.0 };
+        let f_pin = Rect { x: f_all.x + f_all.w + 4.0, y: hdr_y, w: 34.0, h: 20.0 };
         layout.zones.push((ClipboardHit::FilterAll, f_all));
         layout.zones.push((ClipboardHit::FilterPinned, f_pin));
         for (rect, label, active, hit_kind) in [
-            (f_all, "全部", !pinned_only, ClipboardHit::FilterAll),
-            (f_pin, "固定", pinned_only, ClipboardHit::FilterPinned),
+            (f_all, "全部", filter == ClipboardFilter::All, ClipboardHit::FilterAll),
+            (f_pin, "固定", filter == ClipboardFilter::Pinned, ClipboardHit::FilterPinned),
         ] {
             let rr = D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: 5.5, radiusY: 5.5 };
             let txt_r = Rect { y: rect.y - 0.5, ..rect };
@@ -2557,6 +2566,82 @@ impl WidgetRenderer {
             }
         }
 
+        // Unified segmented category tab container: [ 图片 | 链接 | 密码 ] with smooth spring slider
+        let seg_pad = 2.0;
+        let seg_slot_w = 34.0;
+        let seg_r = Rect {
+            x: f_pin.x + f_pin.w + 6.0,
+            y: hdr_y - 1.0,
+            w: seg_slot_w * 3.0 + seg_pad * 2.0,
+            h: 22.0,
+        };
+        let (seg_bg, seg_rim) = surface_col(false, false);
+        unsafe {
+            let rr = D2D1_ROUNDED_RECT { rect: seg_r.d2d(), radiusX: 6.0, radiusY: 6.0 };
+            brush.SetColor(&seg_bg);
+            dc.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&seg_rim);
+            dc.DrawRoundedRectangle(&rr, brush, 0.8, None);
+        }
+        let s_alpha = clamp01(cat_slider_alpha);
+        let s_pos = cat_slider_pos.clamp(0.0, 2.0);
+        if s_alpha > 0.01 {
+            let thumb_r = Rect {
+                x: seg_r.x + seg_pad + s_pos * seg_slot_w,
+                y: seg_r.y + seg_pad,
+                w: seg_slot_w,
+                h: seg_r.h - seg_pad * 2.0,
+            };
+            let thumb_col = D2D1_COLOR_F {
+                a: inv_bg.a * s_alpha,
+                ..inv_bg
+            };
+            unsafe {
+                brush.SetColor(&thumb_col);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: thumb_r.d2d(),
+                        radiusX: 4.5,
+                        radiusY: 4.5,
+                    },
+                    brush,
+                );
+            }
+        }
+        let lerp_col = |a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32| D2D1_COLOR_F {
+            r: a.r + (b.r - a.r) * t,
+            g: a.g + (b.g - a.g) * t,
+            b: a.b + (b.b - a.b) * t,
+            a: a.a + (b.a - a.a) * t,
+        };
+        for (idx, (label, hit_kind)) in [
+            ("图片", ClipboardHit::FilterImage),
+            ("链接", ClipboardHit::FilterLink),
+            ("密码", ClipboardHit::FilterPassword),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let slot_r = Rect {
+                x: seg_r.x + seg_pad + (idx as f32) * seg_slot_w,
+                y: seg_r.y,
+                w: seg_slot_w,
+                h: seg_r.h,
+            };
+            layout.zones.push((*hit_kind, slot_r));
+            let active_t = (1.0 - (s_pos - idx as f32).abs()).clamp(0.0, 1.0) * s_alpha;
+            let base_col = if hover == *hit_kind { fg } else { muted };
+            let txt_col = lerp_col(base_col, inv_fg, active_t);
+            self.draw_direct_text(
+                dc,
+                label,
+                &self.fmt_exp_btn,
+                Rect { y: slot_r.y - 0.5, ..slot_r },
+                brush,
+                txt_col,
+            );
+        }
+
         // Right header status: "已复制" feedback OR flat "清空" button (safely left of settings gear)
         let right_end = pill.x + pill.w - 44.0;
         if clip.just_copied_active() {
@@ -2569,7 +2654,7 @@ impl WidgetRenderer {
                 fg,
             );
         } else if clip.total_count() > clip.pinned_count() {
-            let clr_r = Rect { x: right_end - 38.0, y: hdr_y, w: 38.0, h: 20.0 };
+            let clr_r = Rect { x: right_end - 36.0, y: hdr_y, w: 36.0, h: 20.0 };
             layout.zones.push((ClipboardHit::ClearUnpinned, clr_r));
             let (bg, rim) = surface_col(hover == ClipboardHit::ClearUnpinned, false);
             unsafe {
@@ -2598,17 +2683,23 @@ impl WidgetRenderer {
         }
 
         // Filter entries (content strictly starts at y = pill.y + 42.0, clear of y = 12..36 settings gear!)
-        let indices = clip.filtered_indices(pinned_only);
+        let indices = clip.filtered_indices(filter);
         let content_top = pill.y + 42.0;
         let content_h = (pill.h - 54.0).max(90.0);
 
         if indices.is_empty() {
-            let empty_msg = if pinned_only {
-                "暂无固定条目"
-            } else if !clip.system_history_enabled {
-                "系统剪贴板为空（按 Win+V 可开启历史）"
-            } else {
-                "系统剪贴板暂无记录"
+            let empty_msg = match filter {
+                ClipboardFilter::Pinned => "暂无固定条目",
+                ClipboardFilter::Image => "暂无图片记录",
+                ClipboardFilter::Link => "暂无链接记录",
+                ClipboardFilter::Password => "暂无密码 / 验证码记录",
+                ClipboardFilter::All => {
+                    if !clip.system_history_enabled {
+                        "系统剪贴板为空（按 Win+V 可开启历史）"
+                    } else {
+                        "系统剪贴板暂无记录"
+                    }
+                }
             };
             self.draw_direct_text(
                 dc,
