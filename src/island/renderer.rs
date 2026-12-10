@@ -3118,11 +3118,9 @@ impl IslandRenderer {
 
                     let need_realloc = self.offscreen_content.is_none()
                         || req_px_w > self.offscreen_px_size.0
-                        || req_px_h > self.offscreen_px_size.1
-                        || self.offscreen_px_size.0 > req_px_w.saturating_mul(2).max(256)
-                        || self.offscreen_px_size.1 > req_px_h.saturating_mul(2).max(128);
+                        || req_px_h > self.offscreen_px_size.1;
                     if need_realloc {
-                        let alloc_w = ((req_px_w + 63) & !63).clamp(64, target_px.width.max(64));
+                        let alloc_w = ((req_px_w + 127) & !127).clamp(128, target_px.width.max(128));
                         let alloc_h = ((req_px_h + 63) & !63).clamp(64, target_px.height.max(64));
                         self.offscreen_content = gpu
                             .create_offscreen_bitmap(dc, alloc_w, alloc_h, self.dpi)
@@ -4244,6 +4242,8 @@ impl IslandRenderer {
                         dc.PushAxisAlignedClip(&title_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         self.solid_brush
                             .SetColor(&rgba(tone, tone, tone, 0.97 * exp_alpha));
+                        let mut prev_tf = Matrix3x2::default();
+                        dc.GetTransform(&mut prev_tf);
                         let transform = Matrix3x2 {
                             M11: scale,
                             M22: scale,
@@ -4251,7 +4251,7 @@ impl IslandRenderer {
                             M32: header.title.y,
                             ..Matrix3x2::identity()
                         };
-                        dc.SetTransform(&transform);
+                        dc.SetTransform(&(transform * prev_tf));
                         draw_text(
                             dc,
                             title_str,
@@ -4264,7 +4264,7 @@ impl IslandRenderer {
                             },
                             &self.solid_brush,
                         );
-                        dc.SetTransform(&identity_matrix());
+                        dc.SetTransform(&prev_tf);
                         dc.PopAxisAlignedClip();
                     }
                 }
@@ -4276,6 +4276,8 @@ impl IslandRenderer {
                 let scale = header.title_scale;
                 unsafe {
                     dc.PushAxisAlignedClip(&title_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let mut prev_tf = Matrix3x2::default();
+                    dc.GetTransform(&mut prev_tf);
                     let transform = Matrix3x2 {
                         M11: scale,
                         M22: scale,
@@ -4283,7 +4285,7 @@ impl IslandRenderer {
                         M32: header.title.y,
                         ..Matrix3x2::identity()
                     };
-                    dc.SetTransform(&transform);
+                    dc.SetTransform(&(transform * prev_tf));
                     if will_ellipsize_in_expanded && cfg.show_compact_title {
                         let compact_alpha = 1.0 - smoothstep(0.06, 0.36, t);
                         let exp_alpha = smoothstep(0.16, 0.48, t);
@@ -4342,7 +4344,7 @@ impl IslandRenderer {
                             );
                         }
                     }
-                    dc.SetTransform(&identity_matrix());
+                    dc.SetTransform(&prev_tf);
                     dc.PopAxisAlignedClip();
                 }
             }
@@ -4732,6 +4734,7 @@ impl IslandRenderer {
             bottom: text_cy + 9.0,
         };
         let use_scale = (scale - 1.0).abs() > 0.002;
+        let mut prev_tf = Matrix3x2::default();
         if use_scale {
             let m = Matrix3x2 {
                 M11: scale,
@@ -4742,7 +4745,8 @@ impl IslandRenderer {
                 M32: text_cy * (1.0 - scale),
             };
             unsafe {
-                dc.SetTransform(&m);
+                dc.GetTransform(&mut prev_tf);
+                dc.SetTransform(&(m * prev_tf));
             }
         }
         if let Some((u16_s, u16_e, frac)) = karaoke_scan {
@@ -4775,7 +4779,7 @@ impl IslandRenderer {
                 }
                 if use_scale {
                     unsafe {
-                        dc.SetTransform(&identity_matrix());
+                        dc.SetTransform(&prev_tf);
                     }
                 }
                 return;
@@ -4787,7 +4791,7 @@ impl IslandRenderer {
         draw_text_no_snap(dc, text, fmt, rect, &self.solid_brush);
         if use_scale {
             unsafe {
-                dc.SetTransform(&identity_matrix());
+                dc.SetTransform(&prev_tf);
             }
         }
     }

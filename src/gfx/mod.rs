@@ -238,7 +238,7 @@ impl GpuContext {
         }
     }
 
-    /// Deeply reclaims GPU transient caches, unused COM DLL pages, fragmented heap blocks,
+    /// Deeply reclaims GPU transient caches, fragmented heap blocks,
     /// and cold working-set pages without disturbing active rendering state.
     pub fn trim_process_memory(&self) {
         #[link(name = "kernel32")]
@@ -248,7 +248,6 @@ impl GpuContext {
         }
         self.trim_gpu_memory();
         unsafe {
-            windows::Win32::System::Com::CoFreeUnusedLibraries();
             let heap = GetProcessHeap();
             if !heap.is_null() {
                 let _ = HeapCompact(heap, 0);
