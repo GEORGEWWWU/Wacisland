@@ -381,6 +381,19 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     // Present at display refresh during interaction and wait for timer
     // messages when the remaining changes are only spectrum or playback time.
     unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        };
+        let high_res_timer = CreateWaitableTimerExW(
+            None,
+            None,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        )
+        .ok();
+        let mut fast_flush_streak: u8 = 0;
         let mut msg = MSG::default();
         loop {
             let (continuous_uncapped, needs_recovery) = APP.with(|cell| {
@@ -397,6 +410,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
             });
 
             if needs_recovery {
+                fast_flush_streak = 0;
                 APP.with(|cell| {
                     if let Ok(mut opt) = cell.try_borrow_mut() {
                         if let Some(app) = opt.as_mut() {
@@ -424,7 +438,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     break;
                 }
 
-                // Render & pace cleanly to the target monitor's refresh rate (60/120/144/165/240/280 Hz!)
+                // Render & pace cleanly to the target monitor's refresh rate (60/120/144/165/240/300/360+ Hz!)
                 let frame_t0 = std::time::Instant::now();
                 let mut pacing = (true, 60u32, 60u32);
                 APP.with(|cell| {
@@ -445,51 +459,89 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                 });
 
                 let (target_is_primary, target_hz, primary_hz) = pacing;
-                let target_frame_us = (1_000_000u128 / u128::from(target_hz.clamp(24, 500))).max(1200);
+                let target_frame_us = (1_000_000u128 / u128::from(target_hz.clamp(24, 540))).max(1000);
                 if target_is_primary || target_hz <= primary_hz {
-                    // Sync to DWM hardware VSync; if target is a lower-Hz secondary monitor,
-                    // wait the remaining target-frame budget interruptibly so we don't overspin.
+                    // Sync to DWM hardware VSync; only treat DwmFlush as occluded/locked if it
+                    // returns instantaneously (<250us) for 4 consecutive frames so 300Hz+ monitors
+                    // (3.33ms/frame) NEVER falsely trigger a 16ms stall!
+                    let flush_t0 = std::time::Instant::now();
                     let flush_ok = DwmFlush().is_ok();
+                    let flush_us = flush_t0.elapsed().as_micros();
                     let elapsed_us = frame_t0.elapsed().as_micros();
                     if !flush_ok {
-                        let wait_ms = ((target_frame_us / 1000) as u32).clamp(4, 33);
+                        fast_flush_streak = 0;
+                        let wait_ms = ((target_frame_us / 1000) as u32).clamp(2, 33);
                         let _ = MsgWaitForMultipleObjectsEx(
                             None,
                             wait_ms,
                             QS_ALLINPUT,
                             MWMO_INPUTAVAILABLE,
                         );
-                    } else if !target_is_primary && elapsed_us + 1000 < target_frame_us {
-                        let rem_ms = (((target_frame_us - elapsed_us) / 1000) as u32).clamp(1, 33);
-                        let _ = MsgWaitForMultipleObjectsEx(
-                            None,
-                            rem_ms,
-                            QS_ALLINPUT,
-                            MWMO_INPUTAVAILABLE,
-                        );
-                    } else if elapsed_us < 1200 {
-                        let _ = MsgWaitForMultipleObjectsEx(
-                            None,
-                            16,
-                            QS_ALLINPUT,
-                            MWMO_INPUTAVAILABLE,
-                        );
+                    } else if !target_is_primary && elapsed_us + 500 < target_frame_us {
+                        fast_flush_streak = 0;
+                        let rem_us = (target_frame_us - elapsed_us) as i64;
+                        if let Some(timer) = high_res_timer {
+                            let due = -(rem_us * 10);
+                            if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                                let _ = MsgWaitForMultipleObjectsEx(
+                                    Some(&[timer]),
+                                    33,
+                                    QS_ALLINPUT,
+                                    MWMO_INPUTAVAILABLE,
+                                );
+                            }
+                        } else {
+                            let rem_ms = ((rem_us / 1000) as u32).clamp(1, 33);
+                            let _ = MsgWaitForMultipleObjectsEx(
+                                None,
+                                rem_ms,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            );
+                        }
+                    } else if flush_us < 250 {
+                        fast_flush_streak = fast_flush_streak.saturating_add(1);
+                        if fast_flush_streak >= 4 {
+                            let _ = MsgWaitForMultipleObjectsEx(
+                                None,
+                                16,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            );
+                        }
+                    } else {
+                        fast_flush_streak = 0;
                     }
                 } else {
                     // Target secondary monitor runs at a higher refresh rate than primary:
-                    // pace directly to target_hz without letting primary's DwmFlush cap it.
+                    // pace directly to target_hz with a sub-millisecond high-resolution timer.
+                    fast_flush_streak = 0;
                     let elapsed_us = frame_t0.elapsed().as_micros();
-                    if elapsed_us + 500 < target_frame_us {
-                        let rem_ms = (((target_frame_us - elapsed_us) / 1000) as u32).clamp(1, 33);
-                        let _ = MsgWaitForMultipleObjectsEx(
-                            None,
-                            rem_ms,
-                            QS_ALLINPUT,
-                            MWMO_INPUTAVAILABLE,
-                        );
+                    if elapsed_us + 200 < target_frame_us {
+                        let rem_us = (target_frame_us - elapsed_us) as i64;
+                        if let Some(timer) = high_res_timer {
+                            let due = -(rem_us * 10);
+                            if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                                let _ = MsgWaitForMultipleObjectsEx(
+                                    Some(&[timer]),
+                                    33,
+                                    QS_ALLINPUT,
+                                    MWMO_INPUTAVAILABLE,
+                                );
+                            }
+                        } else {
+                            let rem_ms = ((rem_us / 1000) as u32).clamp(1, 33);
+                            let _ = MsgWaitForMultipleObjectsEx(
+                                None,
+                                rem_ms,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            );
+                        }
                     }
                 }
             } else {
+                fast_flush_streak = 0;
                 let res = GetMessageW(&mut msg, None, 0, 0);
                 if !res.as_bool() || res.0 == -1 {
                     break;
@@ -499,6 +551,9 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     DispatchMessageW(&msg);
                 }
             }
+        }
+        if let Some(timer) = high_res_timer {
+            let _ = CloseHandle(timer);
         }
     }
 
