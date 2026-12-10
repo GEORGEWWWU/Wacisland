@@ -806,6 +806,43 @@ fn open_hid(path_wide: &[u16], rw: bool) -> Option<HidHandle> {
     }
 }
 
+fn hid_read_only(handle: isize, in_buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
+    let evt_r = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+    if evt_r == 0 {
+        return None;
+    }
+    let _evt_r_guard = HidHandle(evt_r);
+    let mut ov_r = Overlapped {
+        h_event: evt_r,
+        ..Default::default()
+    };
+    let mut read = 0u32;
+    let r_ok = unsafe {
+        ReadFile(
+            handle,
+            in_buf.as_mut_ptr(),
+            in_buf.len() as u32,
+            &mut read,
+            &mut ov_r,
+        )
+    };
+    if r_ok == 0 {
+        if unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return None;
+        }
+        if unsafe { WaitForSingleObject(evt_r, timeout_ms) } != WAIT_OBJECT_0 {
+            unsafe {
+                let _ = CancelIoEx(handle, &mut ov_r);
+            }
+            return None;
+        }
+        if unsafe { GetOverlappedResult(handle, &mut ov_r, &mut read, 0) } == 0 {
+            return None;
+        }
+    }
+    Some(read as usize)
+}
+
 fn hid_write_read(handle: isize, out_report: &[u8], in_buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
     let evt = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
     if evt == 0 {
@@ -1014,18 +1051,35 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                     });
                 }
             } else {
-                // B. Vendor-specific 2.4G HID protocols
+                // B. Vendor-specific & universal 2.4G HID protocols
                 let vendor_results = match vid {
                     0x046D => probe_logitech_hidpp(dev.0, &caps, &raw_name, pid),
                     0x1532 => probe_razer_hyperspeed(dev.0, &caps, &raw_name, pid),
+                    0x5253 | 0x3837 | 0x41E4 => {
+                        probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid)
+                    }
                     0x1038 => probe_steelseries_hid(dev.0, &caps, &raw_name, pid),
                     0x0B05 => probe_asus_rog_hid(dev.0, &caps, &raw_name, pid),
                     0x1B1C => probe_corsair_hid(dev.0, &caps, &raw_name, pid),
-                    0x373B | 0x3554 | 0x248A | 0x3710 | 0x1D57 | 0x093A => {
-                        probe_compx_nordic_hid(dev.0, &caps, &raw_name, vid, pid)
+                    0x24AE => probe_rapoo_hid(dev.0, &caps, &raw_name, pid),
+                    0x373B | 0x3554 | 0x248A | 0x3710 | 0x1D57 | 0x093A | 0x25A7 | 0x3151
+                    | 0x3434 | 0x3537 | 0x2F68 | 0x1EA7 | 0x320F | 0x361D | 0x372E | 0x19F5
+                    | 0x260D | 0x3540 => {
+                        let mut r = probe_compx_nordic_hid(dev.0, &caps, &raw_name, vid, pid);
+                        if r.is_empty() {
+                            r = probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid);
+                        }
+                        r
                     }
                     0x054C => probe_sony_dualsense_hid(dev.0, &caps, &raw_name, pid),
-                    _ => Vec::new(),
+                    _ => {
+                        // Universal fallback for any other 2.4G OEM dongle on vendor usage pages (0xFF00..=0xFFFF)
+                        let mut r = probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid);
+                        if r.is_empty() {
+                            r = probe_compx_nordic_hid(dev.0, &caps, &raw_name, vid, pid);
+                        }
+                        r
+                    }
                 };
                 for item in vendor_results {
                     if seen_keys.insert(item.id.clone()) {
@@ -1214,31 +1268,32 @@ fn probe_razer_hyperspeed(
         return Vec::new();
     }
     let query_razer = |cmd: u8| -> Option<[u8; 91]> {
-        let mut pkt = [0u8; 91];
-        pkt[0] = 0x00; // Report ID
-        pkt[1] = 0x00; // Status: new command
-        pkt[2] = 0x1F; // Transaction ID
-        pkt[6] = 0x02; // Data size
-        pkt[7] = 0x07; // Command class: Power
-        pkt[8] = cmd; // 0x80 = battery level, 0x84 = charging status
-        let mut crc = 0u8;
-        for &b in &pkt[3..89] {
-            crc ^= b;
+        for &tx_id in &[0x1Fu8, 0x3Fu8] {
+            let mut pkt = [0u8; 91];
+            pkt[0] = 0x00; // Report ID
+            pkt[1] = 0x00; // Status: new command
+            pkt[2] = tx_id; // Transaction ID (0x1F modern, 0x3F legacy HyperSpeed)
+            pkt[6] = 0x02; // Data size
+            pkt[7] = 0x07; // Command class: Power
+            pkt[8] = cmd; // 0x80 = battery level, 0x84 = charging status
+            let mut crc = 0u8;
+            for &b in &pkt[3..89] {
+                crc ^= b;
+            }
+            pkt[89] = crc;
+            if unsafe { HidD_SetFeature(handle, pkt.as_ptr(), 91) } == 0 {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            let mut resp = [0u8; 91];
+            if unsafe { HidD_GetFeature(handle, resp.as_mut_ptr(), 91) } == 0 {
+                continue;
+            }
+            if resp[1] == 0x02 && resp[7] == 0x07 && resp[8] == cmd {
+                return Some(resp);
+            }
         }
-        pkt[89] = crc;
-        if unsafe { HidD_SetFeature(handle, pkt.as_ptr(), 91) } == 0 {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-        let mut resp = [0u8; 91];
-        if unsafe { HidD_GetFeature(handle, resp.as_mut_ptr(), 91) } == 0 {
-            return None;
-        }
-        if resp[1] == 0x02 && resp[7] == 0x07 && resp[8] == cmd {
-            Some(resp)
-        } else {
-            None
-        }
+        None
     };
 
     if let Some(batt_resp) = query_razer(0x80) {
@@ -1255,6 +1310,145 @@ fn probe_razer_hyperspeed(
             kind,
             transport: BatteryTransport::Wireless24G,
         }];
+    }
+    Vec::new()
+}
+
+/// MCHOSE / Realtek RTL8762G 2.4G wireless protocol (Output/Input Report 0x11 XOR 0xFF, with Feature fallback).
+fn probe_mchose_realtek_hid(
+    handle: isize,
+    caps: &HidpCaps,
+    raw_name: &str,
+    vid: u16,
+    pid: u16,
+) -> Vec<BatteryDevice> {
+    if caps.usage_page < 0xFF00 {
+        return Vec::new();
+    }
+    let known_vid = matches!(vid, 0x5253 | 0x3837 | 0x41E4);
+    if !known_vid && caps.usage_page != 0xFF01 {
+        return Vec::new();
+    }
+
+    let parse_realtek_0x11 = |resp: &[u8]| -> Option<(u8, bool)> {
+        if resp.len() < 15 || resp[0] != 0x11 {
+            return None;
+        }
+        // Decode payload with XOR 0xFF; command echo is dec[1] == 0x06
+        let cmd_echo = resp[1] ^ 0xFF;
+        if cmd_echo != 0x06 {
+            return None;
+        }
+        let sig0 = resp[2] ^ 0xFF;
+        let sig1 = resp[3] ^ 0xFF;
+        // Realtek 0x11 echoes VID/device signature in bytes [2..4] (all-zero means empty echo)
+        if sig0 == 0 && sig1 == 0 {
+            return None;
+        }
+        let pct_13 = resp[13] ^ 0xFF;
+        let pct_11 = resp[11] ^ 0xFF;
+        let chg_12 = resp[12] ^ 0xFF;
+        let pct = if (1..=100).contains(&pct_13) {
+            pct_13
+        } else if (1..=100).contains(&pct_11) {
+            pct_11
+        } else {
+            return None;
+        };
+        let charging = chg_12 == 1 || chg_12 == 2;
+        Some((pct, charging))
+    };
+
+    let make_device = |pct: u8, chg: bool| -> Vec<BatteryDevice> {
+        let mut kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
+        if known_vid && kind == BatteryDeviceKind::Generic {
+            kind = BatteryDeviceKind::Mouse;
+        }
+        let mut name = clean_device_name(raw_name, kind);
+        if name == kind.short_label() && known_vid {
+            name = "MCHOSE 鼠标".to_string();
+        }
+        vec![BatteryDevice {
+            id: format!("mchose:{:04x}:{:04x}", vid, pid),
+            name,
+            percent: pct,
+            charging: chg,
+            kind,
+            transport: BatteryTransport::Wireless24G,
+        }]
+    };
+
+    // 1. Primary path: Output/Input Report 0x11 (verified on MCHOSE A7 Pro VID 0x5253 PID 0x1021)
+    let out_len = caps.output_report_byte_length as usize;
+    let in_len = caps.input_report_byte_length as usize;
+    if (16..=128).contains(&out_len) && (16..=128).contains(&in_len) {
+        let mut req = vec![0xFFu8; out_len];
+        req[0] = 0x11;
+        req[1] = 0xF9; // 0x06 ^ 0xFF
+        let mut resp = vec![0u8; in_len];
+        if let Some(n) = hid_write_read(handle, &req, &mut resp, 160) {
+            if let Some((pct, chg)) = parse_realtek_0x11(&resp[..n]) {
+                return make_device(pct, chg);
+            }
+        }
+    }
+
+    // 2. Fallback path: Feature Report 0x11 -> ReadFile (some Realtek firmwares reply on Input pipe) OR GetFeature
+    let feat_len = caps.feature_report_byte_length as usize;
+    if (16..=128).contains(&feat_len) {
+        let mut req = vec![0xFFu8; feat_len];
+        req[0] = 0x11;
+        req[1] = 0xF9;
+        if unsafe { HidD_SetFeature(handle, req.as_ptr(), feat_len as u32) } != 0 {
+            if (16..=128).contains(&in_len) {
+                let mut in_resp = vec![0u8; in_len];
+                if let Some(n) = hid_read_only(handle, &mut in_resp, 160) {
+                    if let Some((pct, chg)) = parse_realtek_0x11(&in_resp[..n]) {
+                        return make_device(pct, chg);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let mut resp = vec![0u8; feat_len];
+            resp[0] = 0x11;
+            if unsafe { HidD_GetFeature(handle, resp.as_mut_ptr(), feat_len as u32) } != 0 {
+                if let Some((pct, chg)) = parse_realtek_0x11(&resp) {
+                    return make_device(pct, chg);
+                }
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+/// Rapoo 2.4G wireless mouse HID protocol (VID 0x24AE).
+fn probe_rapoo_hid(
+    handle: isize,
+    caps: &HidpCaps,
+    raw_name: &str,
+    pid: u16,
+) -> Vec<BatteryDevice> {
+    if caps.usage_page < 0xFF00 || caps.output_report_byte_length < 16 || caps.input_report_byte_length < 16 {
+        return Vec::new();
+    }
+    let mut req = vec![0u8; caps.output_report_byte_length as usize];
+    req[0] = 0x08;
+    req[1] = 0x07;
+    let mut resp = vec![0u8; caps.input_report_byte_length as usize];
+    if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+        if n >= 6 && resp[0] == 0x08 && resp[4] <= 100 && resp[4] > 0 {
+            let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
+            let name = clean_device_name(raw_name, kind);
+            return vec![BatteryDevice {
+                id: format!("rapoo:{:04x}", pid),
+                name,
+                percent: resp[4],
+                charging: resp[5] != 0,
+                kind,
+                transport: BatteryTransport::Wireless24G,
+            }];
+        }
     }
     Vec::new()
 }
