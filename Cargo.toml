@@ -1,6 +1,6 @@
 [package]
 name = "wacisland"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "Ultra-lightweight GPU-accelerated Dynamic Island for Windows 11 with Liquid Glass, Acrylic, and SMTC media control."
 authors = ["Wacisland Contributors"]

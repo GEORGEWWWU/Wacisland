@@ -312,6 +312,7 @@ pub struct AppConfig {
     /// Settings navigation order, including disabled widgets; independent of island layout.
     pub sidebar_order: Vec<WidgetKind>,
     pub resource_widget_enabled: bool,
+    pub resource_expand_enabled: bool,
     pub resource_show_cpu: bool,
     pub resource_show_gpu: bool,
     pub resource_gpu_id: String,
@@ -319,11 +320,13 @@ pub struct AppConfig {
     pub resource_style: ResourceWidgetStyle,
     pub resource_expanded_style: ResourceExpandedStyle,
     pub network_widget_enabled: bool,
+    pub network_expand_enabled: bool,
     pub network_show_download: bool,
     pub network_show_upload: bool,
     pub network_style: NetworkWidgetStyle,
     pub network_expanded_style: NetworkExpandedStyle,
     pub weather_widget_enabled: bool,
+    pub weather_expand_enabled: bool,
     pub weather_provider: WeatherProvider,
     pub weather_auto_location: bool,
     pub weather_city_name: String,
@@ -406,6 +409,7 @@ impl Default for AppConfig {
             widget_order: Vec::new(),
             sidebar_order: WidgetKind::ALL.to_vec(),
             resource_widget_enabled: false,
+            resource_expand_enabled: true,
             resource_show_cpu: true,
             resource_show_gpu: true,
             resource_gpu_id: String::new(),
@@ -413,11 +417,13 @@ impl Default for AppConfig {
             resource_style: ResourceWidgetStyle::Rings,
             resource_expanded_style: ResourceExpandedStyle::TriRings,
             network_widget_enabled: false,
+            network_expand_enabled: true,
             network_show_download: true,
             network_show_upload: true,
             network_style: NetworkWidgetStyle::Stacked,
             network_expanded_style: NetworkExpandedStyle::LiveGraph,
             weather_widget_enabled: false,
+            weather_expand_enabled: true,
             weather_provider: WeatherProvider::OpenMeteo,
             weather_auto_location: true,
             weather_city_name: String::new(),
@@ -436,6 +442,22 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn widget_expand_enabled_for(&self, kind: WidgetKind) -> bool {
+        match kind {
+            WidgetKind::Resource => self.resource_expand_enabled,
+            WidgetKind::Network => self.network_expand_enabled,
+            WidgetKind::Weather => self.weather_expand_enabled,
+        }
+    }
+
+    pub fn can_expand_widget(&self, kind: WidgetKind) -> bool {
+        self.widget_expand_enabled && self.widget_expand_enabled_for(kind)
+    }
+
+    pub fn is_widget_expand_blocked(&self, kind: WidgetKind) -> bool {
+        self.widget_expand_enabled && !self.widget_expand_enabled_for(kind)
+    }
+
     pub fn shows_xiaoyu(&self) -> bool {
         if self.island_position.is_side() {
             self.side_idle_content == SideIdleContent::Xiaoyu
@@ -959,11 +981,27 @@ mod tests {
     fn widget_expand_enabled_defaults_on_and_round_trips() {
         let mut cfg = AppConfig::default();
         assert!(cfg.widget_expand_enabled);
+        assert!(cfg.can_expand_widget(WidgetKind::Resource));
+        assert!(cfg.can_expand_widget(WidgetKind::Network));
+        assert!(cfg.can_expand_widget(WidgetKind::Weather));
+        assert!(!cfg.is_widget_expand_blocked(WidgetKind::Weather));
+
+        cfg.weather_expand_enabled = false;
+        assert!(!cfg.can_expand_widget(WidgetKind::Weather));
+        assert!(cfg.is_widget_expand_blocked(WidgetKind::Weather));
+        assert!(cfg.can_expand_widget(WidgetKind::Resource));
+
         cfg.widget_expand_enabled = false;
+        assert!(!cfg.can_expand_widget(WidgetKind::Resource));
+        assert!(!cfg.is_widget_expand_blocked(WidgetKind::Weather));
+
         let json = serde_json::to_string(&cfg).expect("serialize widget_expand_enabled");
         let parsed: AppConfig =
             serde_json::from_str(&json).expect("deserialize widget_expand_enabled");
         assert!(!parsed.widget_expand_enabled);
+        assert!(parsed.resource_expand_enabled);
+        assert!(parsed.network_expand_enabled);
+        assert!(!parsed.weather_expand_enabled);
     }
 
     #[test]

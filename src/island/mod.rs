@@ -392,6 +392,7 @@ pub struct IslandWindow {
     widget_anim: crate::widgets::WidgetAnimator,
     expanded_target: crate::widgets::ExpandedTarget,
     pending_expand_target: crate::widgets::ExpandedTarget,
+    hovering_blocked_widget: bool,
 }
 
 impl IslandWindow {
@@ -638,6 +639,7 @@ impl IslandWindow {
                 widget_anim: crate::widgets::WidgetAnimator::new(cfg, k, bounce),
                 expanded_target: crate::widgets::ExpandedTarget::Base,
                 pending_expand_target: crate::widgets::ExpandedTarget::Base,
+                hovering_blocked_widget: false,
             })
         }
     }
@@ -1382,38 +1384,52 @@ impl IslandWindow {
 
         if inside || self.dragging_seek {
             self.outside_mouse_down = false;
+            let hit_widget = if !self.expanded && !cfg.island_position.is_side() {
+                layout.widget_at(lx, ly)
+            } else {
+                None
+            };
+            let blocked_widget = hit_widget.is_some_and(|wk| cfg.is_widget_expand_blocked(wk));
+            self.hovering_blocked_widget = blocked_widget;
             let hovered_target = if !self.expanded {
-                if !cfg.island_position.is_side() && cfg.widget_expand_enabled {
-                    layout
-                        .widget_at(lx, ly)
-                        .map_or(crate::widgets::ExpandedTarget::Base, crate::widgets::ExpandedTarget::Widget)
-                } else {
-                    crate::widgets::ExpandedTarget::Base
-                }
+                hit_widget
+                    .filter(|&wk| cfg.can_expand_widget(wk))
+                    .map_or(
+                        crate::widgets::ExpandedTarget::Base,
+                        crate::widgets::ExpandedTarget::Widget,
+                    )
             } else {
                 self.pending_expand_target
             };
+            let pill_growing_into_cursor = (self.width_spring.value
+                < self.width_spring.target - 0.5
+                || self.width_spring.velocity > 2.0)
+                && prev_cursor.is_some_and(|prev| !cursor_moved_beyond(prev, (pt.x, pt.y), 3));
+            let hover_suppressed =
+                self.collapse_cursor_anchor.is_some() || pill_growing_into_cursor;
             if !self.pointer_inside_pill {
                 self.pointer_inside_pill = true;
                 self.xiaoyu.notify_user_activity();
                 self.hover_leave_at = None;
                 self.pending_expand_target = hovered_target;
                 if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
-                    let pill_growing_into_cursor = (self.width_spring.value
-                        < self.width_spring.target - 0.5
-                        || self.width_spring.velocity > 2.0)
-                        && prev_cursor
-                            .is_some_and(|prev| !cursor_moved_beyond(prev, (pt.x, pt.y), 3));
-                    let suppressed =
-                        self.collapse_cursor_anchor.is_some() || pill_growing_into_cursor;
-                    if !suppressed {
+                    if !blocked_widget && !hover_suppressed {
                         self.hover_enter_at = Some(Instant::now());
+                    } else {
+                        self.hover_enter_at = None;
                     }
                 }
             } else if !self.expanded {
                 self.pending_expand_target = hovered_target;
+                if cfg.expand_trigger == ExpandTrigger::Hover {
+                    if blocked_widget {
+                        self.hover_enter_at = None;
+                    } else if self.hover_enter_at.is_none() && !hover_suppressed {
+                        self.hover_enter_at = Some(Instant::now());
+                    }
+                }
             }
-            if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
+            if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded && !blocked_widget {
                 if let Some(t0) = self.hover_enter_at {
                     if t0.elapsed().as_millis() >= cfg.expand_delay_ms as u128 {
                         self.expanded_target = self.pending_expand_target;
@@ -1429,6 +1445,7 @@ impl IslandWindow {
         } else {
             if self.pointer_inside_pill {
                 self.pointer_inside_pill = false;
+                self.hovering_blocked_widget = false;
                 self.hover_target = HitTarget::None;
                 self.pressed_target = HitTarget::None;
                 self.hover_enter_at = None;
@@ -1481,7 +1498,9 @@ impl IslandWindow {
             | HitTarget::AlbumArt => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
-                    || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
+                    || (!self.expanded
+                        && cfg.expand_trigger == ExpandTrigger::Click
+                        && !self.hovering_blocked_widget)
                     || self.expanded
             }
             HitTarget::None => false,
@@ -1638,14 +1657,20 @@ impl IslandWindow {
             }
             HitTarget::PillBody => {
                 if !self.expanded {
-                    self.expanded_target = if cfg.island_position.is_side() || !cfg.widget_expand_enabled {
-                        crate::widgets::ExpandedTarget::Base
+                    let hit_widget = if cfg.island_position.is_side() {
+                        None
                     } else {
-                        self.renderer.layout.widget_at(lx, ly).map_or(
+                        self.renderer.layout.widget_at(lx, ly)
+                    };
+                    if hit_widget.is_some_and(|wk| cfg.is_widget_expand_blocked(wk)) {
+                        return IslandEvent::None;
+                    }
+                    self.expanded_target = hit_widget
+                        .filter(|&wk| cfg.can_expand_widget(wk))
+                        .map_or(
                             crate::widgets::ExpandedTarget::Base,
                             crate::widgets::ExpandedTarget::Widget,
-                        )
-                    };
+                        );
                     self.set_expanded(true);
                 } else {
                     self.set_expanded(false);
@@ -2081,7 +2106,7 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Network => cfg.network_widget_enabled,
                 crate::widgets::WidgetKind::Weather => cfg.weather_widget_enabled,
             };
-            if side_mode || !enabled || !cfg.widget_expand_enabled {
+            if side_mode || !enabled || !cfg.can_expand_widget(wk) {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
             }
         }

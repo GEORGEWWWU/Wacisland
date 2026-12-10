@@ -129,6 +129,9 @@ pub enum DropdownKind {
     ResourceExpandedStyle,
     NetworkExpandedStyle,
     WeatherExpandedStyle,
+    ResourceExpandMode,
+    NetworkExpandMode,
+    WeatherExpandMode,
     ResourceGpu,
     UiFont,
 }
@@ -211,6 +214,9 @@ impl DropdownKind {
                 "多日温差趋势卡（默认）",
                 "沉浸气象宫格",
             ],
+            Self::ResourceExpandMode | Self::NetworkExpandMode | Self::WeatherExpandMode => {
+                &["可展开", "不交互"]
+            }
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
             Self::UiFont => &["系统默认"],
         }
@@ -331,6 +337,9 @@ impl DropdownKind {
                 .iter()
                 .position(|&s| s == cfg.weather_expanded_style)
                 .unwrap_or(0),
+            Self::ResourceExpandMode => usize::from(!cfg.resource_expand_enabled),
+            Self::NetworkExpandMode => usize::from(!cfg.network_expand_enabled),
+            Self::WeatherExpandMode => usize::from(!cfg.weather_expand_enabled),
             Self::ResourceGpu => 0,
         }
     }
@@ -588,6 +597,27 @@ impl DropdownKind {
                     }
                 }
             }
+            Self::ResourceExpandMode => {
+                let v = idx == 0;
+                if cfg.resource_expand_enabled != v {
+                    cfg.resource_expand_enabled = v;
+                    return true;
+                }
+            }
+            Self::NetworkExpandMode => {
+                let v = idx == 0;
+                if cfg.network_expand_enabled != v {
+                    cfg.network_expand_enabled = v;
+                    return true;
+                }
+            }
+            Self::WeatherExpandMode => {
+                let v = idx == 0;
+                if cfg.weather_expand_enabled != v {
+                    cfg.weather_expand_enabled = v;
+                    return true;
+                }
+            }
             // Handled by SettingsWindow::on_lbutton_down with the dynamic font list.
             Self::UiFont => {}
         }
@@ -759,6 +789,8 @@ impl ResetField {
             Self::SpringBounce => cfg.spring_bounce != def.spring_bounce,
             Self::ResourceWidgetEnabled => {
                 cfg.resource_widget_enabled != def.resource_widget_enabled
+                    || (cfg.widget_expand_enabled
+                        && cfg.resource_expand_enabled != def.resource_expand_enabled)
             }
             Self::ResourceShowCpu => cfg.resource_show_cpu != def.resource_show_cpu,
             Self::ResourceShowGpu => cfg.resource_show_gpu != def.resource_show_gpu,
@@ -768,12 +800,20 @@ impl ResetField {
             Self::ResourceExpandedStyle => {
                 cfg.resource_expanded_style != def.resource_expanded_style
             }
-            Self::NetworkWidgetEnabled => cfg.network_widget_enabled != def.network_widget_enabled,
+            Self::NetworkWidgetEnabled => {
+                cfg.network_widget_enabled != def.network_widget_enabled
+                    || (cfg.widget_expand_enabled
+                        && cfg.network_expand_enabled != def.network_expand_enabled)
+            }
             Self::NetworkShowDownload => cfg.network_show_download != def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload != def.network_show_upload,
             Self::NetworkStyle => cfg.network_style != def.network_style,
             Self::NetworkExpandedStyle => cfg.network_expanded_style != def.network_expanded_style,
-            Self::WeatherWidgetEnabled => cfg.weather_widget_enabled != def.weather_widget_enabled,
+            Self::WeatherWidgetEnabled => {
+                cfg.weather_widget_enabled != def.weather_widget_enabled
+                    || (cfg.widget_expand_enabled
+                        && cfg.weather_expand_enabled != def.weather_expand_enabled)
+            }
             Self::WeatherProvider => cfg.weather_provider != def.weather_provider,
             Self::WeatherLocation => {
                 cfg.weather_auto_location != def.weather_auto_location
@@ -879,6 +919,7 @@ impl ResetField {
             Self::SpringBounce => cfg.spring_bounce = def.spring_bounce,
             Self::ResourceWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Resource, def.resource_widget_enabled);
+                cfg.resource_expand_enabled = def.resource_expand_enabled;
             }
             Self::ResourceShowCpu => cfg.resource_show_cpu = def.resource_show_cpu,
             Self::ResourceShowGpu => cfg.resource_show_gpu = def.resource_show_gpu,
@@ -890,6 +931,7 @@ impl ResetField {
             }
             Self::NetworkWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Network, def.network_widget_enabled);
+                cfg.network_expand_enabled = def.network_expand_enabled;
             }
             Self::NetworkShowDownload => cfg.network_show_download = def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload = def.network_show_upload,
@@ -897,6 +939,7 @@ impl ResetField {
             Self::NetworkExpandedStyle => cfg.network_expanded_style = def.network_expanded_style,
             Self::WeatherWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Weather, def.weather_widget_enabled);
+                cfg.weather_expand_enabled = def.weather_expand_enabled;
             }
             Self::WeatherProvider => cfg.weather_provider = def.weather_provider,
             Self::WeatherLocation => {
@@ -4853,6 +4896,7 @@ impl SettingsWindow {
             if i > 0 {
                 self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
             }
+            let show_expand_dd = i == 0 && cfg.widget_expand_enabled;
             draw_setting_row_header(
                 &self.dc,
                 &mut self.svg,
@@ -4863,7 +4907,7 @@ impl SettingsWindow {
                 theme,
                 &self.fmt_row_title,
                 &self.fmt_row_sub,
-                88.0,
+                if show_expand_dd { 174.0 } else { 88.0 },
             );
             let toggle = Rect {
                 x: row.x + row.w - 78.0,
@@ -4871,6 +4915,31 @@ impl SettingsWindow {
                 w: 38.0,
                 h: 20.0,
             };
+            if show_expand_dd {
+                let dd_exp = Rect {
+                    x: toggle.x - 86.0,
+                    y: row.y + (row_h - 24.0) * 0.5,
+                    w: 78.0,
+                    h: 24.0,
+                };
+                if dd_exp.y + dd_exp.h > clip_top && dd_exp.y < clip_bottom {
+                    self.zones.push(HitZone {
+                        id: ControlId::Dropdown(DropdownKind::ResourceExpandMode),
+                        rect: dd_exp,
+                    });
+                }
+                draw_dropdown(
+                    &self.dc,
+                    &mut self.svg,
+                    dd_exp,
+                    if cfg.resource_expand_enabled { "可展开" } else { "不交互" },
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::ResourceExpandMode)),
+                    self.open_dropdown
+                        .is_some_and(|(k, _)| k == DropdownKind::ResourceExpandMode),
+                    theme,
+                    &self.fmt_btn,
+                );
+            }
             if toggle.y + toggle.h > clip_top && toggle.y < clip_bottom {
                 self.zones.push(HitZone {
                     id: control,
@@ -5246,6 +5315,7 @@ impl SettingsWindow {
             if i > 0 {
                 self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
             }
+            let show_expand_dd = i == 0 && cfg.widget_expand_enabled;
             draw_setting_row_header(
                 &self.dc,
                 &mut self.svg,
@@ -5256,7 +5326,7 @@ impl SettingsWindow {
                 theme,
                 &self.fmt_row_title,
                 &self.fmt_row_sub,
-                88.0,
+                if show_expand_dd { 174.0 } else { 88.0 },
             );
             let toggle = Rect {
                 x: row.x + row.w - 78.0,
@@ -5264,6 +5334,29 @@ impl SettingsWindow {
                 w: 38.0,
                 h: 20.0,
             };
+            if show_expand_dd {
+                let dd_exp = Rect {
+                    x: toggle.x - 86.0,
+                    y: row.y + (row_h - 24.0) * 0.5,
+                    w: 78.0,
+                    h: 24.0,
+                };
+                self.zones.push(HitZone {
+                    id: ControlId::Dropdown(DropdownKind::NetworkExpandMode),
+                    rect: dd_exp,
+                });
+                draw_dropdown(
+                    &self.dc,
+                    &mut self.svg,
+                    dd_exp,
+                    if cfg.network_expand_enabled { "可展开" } else { "不交互" },
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::NetworkExpandMode)),
+                    self.open_dropdown
+                        .is_some_and(|(k, _)| k == DropdownKind::NetworkExpandMode),
+                    theme,
+                    &self.fmt_btn,
+                );
+            }
             self.zones.push(HitZone {
                 id: control,
                 rect: toggle,
@@ -5674,8 +5767,9 @@ impl SettingsWindow {
         };
         draw_card(&self.dc, card1, theme);
 
-        // Row 1: Master toggle
+        // Row 1: Master toggle (+ per-widget expand mode dropdown when global widget expand is on)
         let r0 = Rect { h: row_h, ..card1 };
+        let show_weather_expand_dd = cfg.widget_expand_enabled;
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -5686,7 +5780,7 @@ impl SettingsWindow {
             theme,
             &self.fmt_row_title,
             &self.fmt_row_sub,
-            88.0,
+            if show_weather_expand_dd { 174.0 } else { 88.0 },
         );
         let toggle = Rect {
             x: r0.x + r0.w - 78.0,
@@ -5694,6 +5788,31 @@ impl SettingsWindow {
             w: 38.0,
             h: 20.0,
         };
+        if show_weather_expand_dd {
+            let dd_exp = Rect {
+                x: toggle.x - 86.0,
+                y: r0.y + (row_h - 24.0) * 0.5,
+                w: 78.0,
+                h: 24.0,
+            };
+            if dd_exp.y + dd_exp.h > clip_top && dd_exp.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone {
+                    id: ControlId::Dropdown(DropdownKind::WeatherExpandMode),
+                    rect: dd_exp,
+                });
+            }
+            draw_dropdown(
+                &self.dc,
+                &mut self.svg,
+                dd_exp,
+                if cfg.weather_expand_enabled { "可展开" } else { "不交互" },
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherExpandMode)),
+                self.open_dropdown
+                    .is_some_and(|(k, _)| k == DropdownKind::WeatherExpandMode),
+                theme,
+                &self.fmt_btn,
+            );
+        }
         if toggle.y + toggle.h > clip_top && toggle.y < SETTINGS_H_DIP {
             self.zones.push(HitZone {
                 id: ControlId::ToggleWeatherWidget,
