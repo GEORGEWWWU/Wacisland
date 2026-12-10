@@ -1,14 +1,37 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use windows::core::Interface;
+use windows::ApplicationModel::DataTransfer::{
+    Clipboard, ClipboardHistoryItemsResultStatus, StandardDataFormats,
+};
+use windows::Storage::Streams::{Buffer, InputStreamOptions, RandomAccessStreamReference};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::WinRT::IBufferByteAccess;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 
 pub const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const GMEM_MOVEABLE: u32 = 0x0002;
-const MAX_ENTRY_CHARS: usize = 2048;
-const MAX_PINNED_PERSIST: usize = 16;
+const MAX_PREVIEW_CHARS: usize = 200;
+const MAX_FALLBACK_TEXT_CHARS: usize = 4096;
+const MAX_FALLBACK_DIB_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STREAM_READ_BYTES: usize = 24 * 1024 * 1024;
+const MAX_THUMB_W: u32 = 112;
+const MAX_THUMB_H: u32 = 64;
+const MAX_PINNED_PERSIST: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ClipboardWidgetStyle {
@@ -43,7 +66,7 @@ impl ClipboardWidgetStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ClipboardExpandedStyle {
-    /// Flat monochrome 3-row list with mouse-wheel scroll, click-to-copy, pin & delete.
+    /// Flat monochrome 4-row list with mouse-wheel scroll, click-to-copy, pin & delete.
     #[default]
     FlatList,
     /// Flat monochrome 3-column card grid with mouse-wheel scroll.
@@ -61,13 +84,66 @@ impl ClipboardExpandedStyle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+pub struct ClipboardThumb {
+    pub width: u32,
+    pub height: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    /// Premultiplied 32bpp PBGRA thumbnail pixels (<= 112x64, <= 28 KB).
+    pub pixels: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClipboardContent {
+    Text {
+        preview: String,
+        char_count: usize,
+        /// Populated only in Win32-fallback mode when system clipboard history API is unavailable.
+        fallback_text: Option<String>,
+    },
+    Image {
+        thumb: Option<ClipboardThumb>,
+        label: String,
+        /// Populated only in Win32-fallback mode when system clipboard history API is unavailable.
+        fallback_dib: Option<Arc<[u8]>>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct ClipboardEntry {
     pub id: u64,
-    pub text: String,
-    pub preview: String,
+    /// Native Windows `ClipboardHistoryItem::Id()` (empty only in Win32 fallback mode).
+    pub system_id: String,
+    pub content: ClipboardContent,
     pub compact_preview: String,
     pub pinned: bool,
+}
+
+impl ClipboardEntry {
+    pub fn is_image(&self) -> bool {
+        matches!(self.content, ClipboardContent::Image { .. })
+    }
+
+    pub fn display_text(&self) -> &str {
+        match &self.content {
+            ClipboardContent::Text { preview, .. } => preview.as_str(),
+            ClipboardContent::Image { label, .. } => label.as_str(),
+        }
+    }
+
+    pub fn meta_label(&self) -> String {
+        match &self.content {
+            ClipboardContent::Text { char_count, .. } => format!("{} 字", char_count),
+            ClipboardContent::Image { thumb, .. } => {
+                if let Some(t) = thumb {
+                    format!("图片 {}×{}", t.orig_width, t.orig_height)
+                } else {
+                    "图片".to_string()
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,6 +151,8 @@ pub struct ClipboardSnapshot {
     pub entries: Vec<ClipboardEntry>,
     pub revision: u64,
     pub just_copied_until: Option<Instant>,
+    pub system_history_enabled: bool,
+    pub using_system_history: bool,
 }
 
 impl ClipboardSnapshot {
@@ -108,9 +186,26 @@ impl ClipboardSnapshot {
     }
 }
 
-/// Zero-thread, event-driven (`WM_CLIPBOARDUPDATE`) local clipboard history store.
+enum SystemHistoryQuery {
+    Success(Vec<ClipboardEntry>),
+    Disabled,
+    AccessDenied,
+}
+
+enum LiveClipboardData {
+    Text(String),
+    Image {
+        thumb: Option<ClipboardThumb>,
+        dib: Arc<[u8]>,
+    },
+}
+
+/// Event-driven (`WM_CLIPBOARDUPDATE`) native Windows System Clipboard (`Win+V`) bridge.
+/// Uses Windows' own `Clipboard::GetHistoryItemsAsync` as the single source of truth whenever
+/// available, with seamless live Win32 clipboard (text + image) fallback if Win+V history is off.
 pub struct ClipboardStore {
     snapshot: ClipboardSnapshot,
+    pinned_ids: Vec<String>,
     next_id: u64,
     last_seq: u32,
     exclude_fmt: u32,
@@ -119,18 +214,23 @@ pub struct ClipboardStore {
 }
 
 impl ClipboardStore {
-    pub fn new(initial_pinned: &[String]) -> Self {
+    pub fn new(initial_pinned_ids: &[String]) -> Self {
+        let pinned_ids = initial_pinned_ids
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .take(MAX_PINNED_PERSIST)
+            .cloned()
+            .collect();
         let mut store = Self {
             snapshot: ClipboardSnapshot::default(),
+            pinned_ids,
             next_id: 1,
             last_seq: get_clipboard_sequence_number(),
             exclude_fmt: register_format("ExcludeClipboardContentFromMonitorProcessing"),
             history_fmt: register_format("CanIncludeInClipboardHistory"),
             listening: false,
         };
-        for text in initial_pinned.iter().take(MAX_PINNED_PERSIST) {
-            store.insert_text(text.clone(), true, 50);
-        }
+        store.sync_from_system(20);
         store
     }
 
@@ -160,6 +260,50 @@ impl ClipboardStore {
         }
     }
 
+    /// Synchronizes directly from Windows System Clipboard History (`Win+V`),
+    /// falling back to the live Win32 system clipboard (text or image) if history is disabled.
+    pub fn sync_from_system(&mut self, max_items: usize) -> bool {
+        let limit = max_items.clamp(5, 100);
+        let existing_by_sys: HashMap<String, ClipboardEntry> = self
+            .snapshot
+            .entries
+            .iter()
+            .filter(|e| !e.system_id.is_empty())
+            .map(|e| (e.system_id.clone(), e.clone()))
+            .collect();
+
+        let query = run_on_mta(move || query_system_clipboard_history(limit, &existing_by_sys));
+
+        match query {
+            SystemHistoryQuery::Success(mut sys_entries) => {
+                // Assign stable local IDs and apply pinned ordering.
+                for e in &mut sys_entries {
+                    if e.id == 0 {
+                        e.id = self.alloc_id();
+                    }
+                    e.pinned = self.pinned_ids.iter().any(|p| p == &e.system_id);
+                }
+                sort_pinned_first(&mut sys_entries);
+                self.snapshot.entries = sys_entries;
+                self.snapshot.system_history_enabled = true;
+                self.snapshot.using_system_history = true;
+                self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
+                true
+            }
+            SystemHistoryQuery::Disabled => {
+                self.snapshot.system_history_enabled = false;
+                self.snapshot.using_system_history = false;
+                self.sync_live_win32_single()
+            }
+            SystemHistoryQuery::AccessDenied => {
+                self.snapshot.system_history_enabled = is_system_history_enabled();
+                self.snapshot.using_system_history = false;
+                // Keep existing entries if any and update top with live system clipboard.
+                self.capture_live_win32_into_fallback(limit)
+            }
+        }
+    }
+
     /// Called directly from `WM_CLIPBOARDUPDATE` (0% polling overhead).
     pub fn on_clipboard_update(&mut self, max_items: usize) -> bool {
         let seq = get_clipboard_sequence_number();
@@ -171,60 +315,13 @@ impl ClipboardStore {
         if self.is_current_clipboard_excluded() {
             return false;
         }
-        let Some(text) = read_system_clipboard_text() else {
-            return false;
-        };
-        self.insert_text(text, false, max_items)
-    }
-
-    pub fn insert_text(&mut self, raw: String, pinned: bool, max_items: usize) -> bool {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let text = truncate_chars(&raw, MAX_ENTRY_CHARS);
-        let max_items = max_items.clamp(5, 100);
-
-        // Deduplicate: if exact text already exists, preserve its pinned state and bubble to top of its group.
-        let mut preserve_pin = pinned;
-        if let Some(pos) = self.snapshot.entries.iter().position(|e| e.text == text) {
-            preserve_pin |= self.snapshot.entries[pos].pinned;
-            self.snapshot.entries.remove(pos);
-        }
-
-        let preview = build_preview(&text, 56);
-        let compact_preview = build_compact_preview(&text);
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let entry = ClipboardEntry {
-            id,
-            text,
-            preview,
-            compact_preview,
-            pinned: preserve_pin,
-        };
-
-        if preserve_pin {
-            self.snapshot.entries.insert(0, entry);
-        } else {
-            let insert_at = self
-                .snapshot
-                .entries
-                .iter()
-                .position(|e| !e.pinned)
-                .unwrap_or(self.snapshot.entries.len());
-            self.snapshot.entries.insert(insert_at, entry);
-        }
-
-        self.trim_to_limit(max_items);
-        self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
-        true
+        self.sync_from_system(max_items)
     }
 
     pub fn enforce_limit(&mut self, max_items: usize) -> bool {
-        let before = self.snapshot.entries.len();
-        self.trim_to_limit(max_items.clamp(5, 100));
-        if self.snapshot.entries.len() != before {
+        let limit = max_items.clamp(5, 100);
+        if self.snapshot.entries.len() > limit {
+            self.snapshot.entries.truncate(limit);
             self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
             true
         } else {
@@ -232,36 +329,35 @@ impl ClipboardStore {
         }
     }
 
-    fn trim_to_limit(&mut self, max_items: usize) {
-        while self.snapshot.entries.len() > max_items {
-            // Evict oldest unpinned entry first; never evict pinned entries unless pinned > max_items.
-            if let Some(idx) = self.snapshot.entries.iter().rposition(|e| !e.pinned) {
-                self.snapshot.entries.remove(idx);
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// Copies the entry with `id` back to the Windows clipboard without re-triggering capture.
+    /// Restores entry `id` back to the Windows system clipboard (full original text or image).
     pub fn copy_entry_by_id(&mut self, id: u64) -> bool {
-        let Some(text) = self
-            .snapshot
-            .entries
-            .iter()
-            .find(|e| e.id == id)
-            .map(|e| e.text.clone())
-        else {
+        let Some(entry) = self.snapshot.entries.iter().find(|e| e.id == id).cloned() else {
             return false;
         };
-        if write_system_clipboard_text(&text) {
+
+        let ok = if !entry.system_id.is_empty() {
+            let sys_id = entry.system_id.clone();
+            run_on_mta(move || set_system_history_item(&sys_id))
+        } else {
+            match &entry.content {
+                ClipboardContent::Text {
+                    fallback_text: Some(t),
+                    ..
+                } => write_system_clipboard_text(t),
+                ClipboardContent::Image {
+                    fallback_dib: Some(dib),
+                    ..
+                } => write_system_clipboard_dib(dib),
+                _ => false,
+            }
+        };
+
+        if ok {
             self.last_seq = get_clipboard_sequence_number();
             self.snapshot.just_copied_until = Some(Instant::now() + Duration::from_millis(1200));
             self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
-            true
-        } else {
-            false
         }
+        ok
     }
 
     /// Toggles pinned state of entry `id`. Returns `true` if changed.
@@ -269,34 +365,53 @@ impl ClipboardStore {
         let Some(pos) = self.snapshot.entries.iter().position(|e| e.id == id) else {
             return false;
         };
-        let mut entry = self.snapshot.entries.remove(pos);
+        let entry = &mut self.snapshot.entries[pos];
         entry.pinned = !entry.pinned;
-        if entry.pinned {
-            self.snapshot.entries.insert(0, entry);
-        } else {
-            let insert_at = self
-                .snapshot
-                .entries
-                .iter()
-                .position(|e| !e.pinned)
-                .unwrap_or(self.snapshot.entries.len());
-            self.snapshot.entries.insert(insert_at, entry);
+        let sys_id = entry.system_id.clone();
+        let is_pinned = entry.pinned;
+
+        if !sys_id.is_empty() {
+            if is_pinned {
+                if !self.pinned_ids.iter().any(|p| p == &sys_id) {
+                    self.pinned_ids.insert(0, sys_id);
+                    self.pinned_ids.truncate(MAX_PINNED_PERSIST);
+                }
+            } else {
+                self.pinned_ids.retain(|p| p != &sys_id);
+            }
         }
+        sort_pinned_first(&mut self.snapshot.entries);
         self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
         true
     }
 
-    /// Deletes entry `id`. Returns `true` if it was pinned (so config can persist).
+    /// Deletes entry `id` directly from Windows system clipboard history.
+    /// Returns `Some(was_pinned)` if deleted.
     pub fn delete_by_id(&mut self, id: u64) -> Option<bool> {
         let pos = self.snapshot.entries.iter().position(|e| e.id == id)?;
         let removed = self.snapshot.entries.remove(pos);
+        if !removed.system_id.is_empty() {
+            let sys_id = removed.system_id.clone();
+            let _ = run_on_mta(move || delete_system_history_item(&sys_id));
+            self.pinned_ids.retain(|p| p != &removed.system_id);
+        } else if self.snapshot.entries.is_empty() {
+            empty_system_clipboard();
+            self.last_seq = get_clipboard_sequence_number();
+        }
         self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
         Some(removed.pinned)
     }
 
-    /// Clears all unpinned entries. Returns `true` if any were removed.
+    /// Clears all unpinned items directly from Windows system clipboard history.
     pub fn clear_unpinned(&mut self) -> bool {
         let before = self.snapshot.entries.len();
+        if self.snapshot.using_system_history {
+            let pinned = self.pinned_ids.clone();
+            let _ = run_on_mta(move || clear_system_history(&pinned));
+        } else if self.snapshot.entries.iter().all(|e| !e.pinned) {
+            empty_system_clipboard();
+            self.last_seq = get_clipboard_sequence_number();
+        }
         self.snapshot.entries.retain(|e| e.pinned);
         if self.snapshot.entries.len() != before {
             self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
@@ -307,13 +422,97 @@ impl ClipboardStore {
     }
 
     pub fn export_pinned(&self) -> Vec<String> {
-        self.snapshot
-            .entries
-            .iter()
-            .filter(|e| e.pinned)
-            .take(MAX_PINNED_PERSIST)
-            .map(|e| e.text.clone())
-            .collect()
+        self.pinned_ids.iter().take(MAX_PINNED_PERSIST).cloned().collect()
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Fallback when Windows Clipboard History (`Win+V`) is disabled: reflect live system clipboard only.
+    fn sync_live_win32_single(&mut self) -> bool {
+        let Some(live) = read_system_clipboard_live() else {
+            if !self.snapshot.entries.is_empty() {
+                self.snapshot.entries.clear();
+                self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
+                return true;
+            }
+            return false;
+        };
+        let entry = self.entry_from_live(live);
+        self.snapshot.entries.clear();
+        self.snapshot.entries.push(entry);
+        self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
+        true
+    }
+
+    /// Fallback when WinRT `GetHistoryItemsAsync` returns `AccessDenied` in background.
+    fn capture_live_win32_into_fallback(&mut self, max_items: usize) -> bool {
+        let Some(live) = read_system_clipboard_live() else {
+            return false;
+        };
+        let entry = self.entry_from_live(live);
+        // Deduplicate by preview/label against fallback entries.
+        if let Some(pos) = self.snapshot.entries.iter().position(|e| {
+            e.system_id.is_empty() && e.display_text() == entry.display_text() && e.is_image() == entry.is_image()
+        }) {
+            let was_pinned = self.snapshot.entries[pos].pinned;
+            self.snapshot.entries.remove(pos);
+            let mut e = entry;
+            e.pinned = was_pinned;
+            self.snapshot.entries.insert(0, e);
+        } else {
+            self.snapshot.entries.insert(0, entry);
+        }
+        sort_pinned_first(&mut self.snapshot.entries);
+        while self.snapshot.entries.len() > max_items {
+            if let Some(idx) = self.snapshot.entries.iter().rposition(|e| !e.pinned) {
+                self.snapshot.entries.remove(idx);
+            } else {
+                break;
+            }
+        }
+        self.snapshot.revision = self.snapshot.revision.wrapping_add(1);
+        true
+    }
+
+    fn entry_from_live(&mut self, live: LiveClipboardData) -> ClipboardEntry {
+        let id = self.alloc_id();
+        match live {
+            LiveClipboardData::Text(raw) => {
+                let char_count = raw.chars().count();
+                let preview = build_preview(&raw, MAX_PREVIEW_CHARS);
+                let compact_preview = build_compact_preview(&raw);
+                let fallback_text = Some(truncate_chars(&raw, MAX_FALLBACK_TEXT_CHARS));
+                ClipboardEntry {
+                    id,
+                    system_id: String::new(),
+                    content: ClipboardContent::Text {
+                        preview,
+                        char_count,
+                        fallback_text,
+                    },
+                    compact_preview,
+                    pinned: false,
+                }
+            }
+            LiveClipboardData::Image { thumb, dib } => {
+                let label = image_label(thumb.as_ref());
+                ClipboardEntry {
+                    id,
+                    system_id: String::new(),
+                    content: ClipboardContent::Image {
+                        thumb,
+                        label,
+                        fallback_dib: Some(dib),
+                    },
+                    compact_preview: "图片".to_string(),
+                    pinned: false,
+                }
+            }
+        }
     }
 
     fn is_current_clipboard_excluded(&self) -> bool {
@@ -355,6 +554,347 @@ impl ClipboardStore {
     }
 }
 
+fn sort_pinned_first(entries: &mut [ClipboardEntry]) {
+    entries.sort_by_key(|e| !e.pinned);
+}
+
+fn image_label(thumb: Option<&ClipboardThumb>) -> String {
+    if let Some(t) = thumb {
+        format!("图片 {}×{}", t.orig_width, t.orig_height)
+    } else {
+        "图片".to_string()
+    }
+}
+
+/// Runs a short WinRT Clipboard operation on a slim 256KB MTA thread so STA UI message
+/// loops never deadlock or hit `RPC_E_CANTCALLOUT_ININPUTSYNCCALL`.
+fn run_on_mta<T, F>(f: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name("wac-clip-mta".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let out = f();
+            if hr.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+            out
+        });
+    match handle {
+        Ok(h) => h.join().unwrap_or_else(|_| unreachable!()),
+        Err(_) => {
+            // Extreme fallback if thread spawn fails
+            panic!("failed to spawn clipboard MTA helper");
+        }
+    }
+}
+
+fn is_system_history_enabled() -> bool {
+    Clipboard::IsHistoryEnabled().unwrap_or(false)
+}
+
+fn query_system_clipboard_history(
+    max_items: usize,
+    existing_by_sys: &HashMap<String, ClipboardEntry>,
+) -> SystemHistoryQuery {
+    if !is_system_history_enabled() {
+        return SystemHistoryQuery::Disabled;
+    }
+    let Ok(op) = Clipboard::GetHistoryItemsAsync() else {
+        return SystemHistoryQuery::AccessDenied;
+    };
+    let Ok(result) = op.get() else {
+        return SystemHistoryQuery::AccessDenied;
+    };
+    let Ok(status) = result.Status() else {
+        return SystemHistoryQuery::AccessDenied;
+    };
+    if status == ClipboardHistoryItemsResultStatus::ClipboardHistoryDisabled {
+        return SystemHistoryQuery::Disabled;
+    }
+    if status != ClipboardHistoryItemsResultStatus::Success {
+        return SystemHistoryQuery::AccessDenied;
+    }
+    let Ok(items) = result.Items() else {
+        return SystemHistoryQuery::Success(Vec::new());
+    };
+
+    let count = (items.Size().unwrap_or(0) as usize).min(max_items);
+    let mut out = Vec::with_capacity(count);
+    let bmp_fmt = StandardDataFormats::Bitmap().ok();
+    let txt_fmt = StandardDataFormats::Text().ok();
+
+    for i in 0..count {
+        let Ok(item) = items.GetAt(i as u32) else {
+            continue;
+        };
+        let Ok(sys_id_h) = item.Id() else {
+            continue;
+        };
+        let sys_id = sys_id_h.to_string();
+        if sys_id.is_empty() {
+            continue;
+        }
+        // Reuse already-decoded entry (and its tiny thumbnail) to avoid redundant WIC decodes!
+        if let Some(cached) = existing_by_sys.get(&sys_id) {
+            out.push(cached.clone());
+            continue;
+        }
+        let Ok(content) = item.Content() else {
+            continue;
+        };
+
+        let has_bmp = bmp_fmt
+            .as_ref()
+            .is_some_and(|fmt| content.Contains(fmt).unwrap_or(false));
+        let has_txt = txt_fmt
+            .as_ref()
+            .is_some_and(|fmt| content.Contains(fmt).unwrap_or(false));
+
+        if has_bmp {
+            let thumb = content
+                .GetBitmapAsync()
+                .ok()
+                .and_then(|op| op.get().ok())
+                .and_then(|sref| read_stream_ref_bytes(&sref))
+                .and_then(|bytes| decode_wic_thumbnail(&bytes));
+            let label = image_label(thumb.as_ref());
+            out.push(ClipboardEntry {
+                id: 0,
+                system_id: sys_id,
+                content: ClipboardContent::Image {
+                    thumb,
+                    label,
+                    fallback_dib: None,
+                },
+                compact_preview: "图片".to_string(),
+                pinned: false,
+            });
+        } else if has_txt {
+            if let Some(raw) = content
+                .GetTextAsync()
+                .ok()
+                .and_then(|op| op.get().ok())
+                .map(|s| s.to_string())
+            {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let char_count = raw.chars().count();
+                let preview = build_preview(&raw, MAX_PREVIEW_CHARS);
+                let compact_preview = build_compact_preview(&raw);
+                out.push(ClipboardEntry {
+                    id: 0,
+                    system_id: sys_id,
+                    content: ClipboardContent::Text {
+                        preview,
+                        char_count,
+                        fallback_text: None,
+                    },
+                    compact_preview,
+                    pinned: false,
+                });
+            }
+        }
+    }
+
+    SystemHistoryQuery::Success(out)
+}
+
+fn set_system_history_item(system_id: &str) -> bool {
+    let Ok(op) = Clipboard::GetHistoryItemsAsync() else {
+        return false;
+    };
+    let Ok(result) = op.get() else {
+        return false;
+    };
+    if result.Status().ok() != Some(ClipboardHistoryItemsResultStatus::Success) {
+        return false;
+    }
+    let Ok(items) = result.Items() else {
+        return false;
+    };
+    let count = items.Size().unwrap_or(0);
+    for i in 0..count {
+        if let Ok(item) = items.GetAt(i) {
+            if item.Id().ok().is_some_and(|id| id.to_string() == system_id) {
+                return Clipboard::SetHistoryItemAsContent(&item).is_ok();
+            }
+        }
+    }
+    false
+}
+
+fn delete_system_history_item(system_id: &str) -> bool {
+    let Ok(op) = Clipboard::GetHistoryItemsAsync() else {
+        return false;
+    };
+    let Ok(result) = op.get() else {
+        return false;
+    };
+    if result.Status().ok() != Some(ClipboardHistoryItemsResultStatus::Success) {
+        return false;
+    }
+    let Ok(items) = result.Items() else {
+        return false;
+    };
+    let count = items.Size().unwrap_or(0);
+    for i in 0..count {
+        if let Ok(item) = items.GetAt(i) {
+            if item.Id().ok().is_some_and(|id| id.to_string() == system_id) {
+                return Clipboard::DeleteItemFromHistory(&item).unwrap_or(false);
+            }
+        }
+    }
+    false
+}
+
+fn clear_system_history(pinned_ids: &[String]) -> bool {
+    if pinned_ids.is_empty() {
+        return Clipboard::ClearHistory().unwrap_or(false);
+    }
+    let Ok(op) = Clipboard::GetHistoryItemsAsync() else {
+        return false;
+    };
+    let Ok(result) = op.get() else {
+        return false;
+    };
+    if result.Status().ok() != Some(ClipboardHistoryItemsResultStatus::Success) {
+        return false;
+    }
+    let Ok(items) = result.Items() else {
+        return false;
+    };
+    let count = items.Size().unwrap_or(0);
+    let mut removed = false;
+    for i in 0..count {
+        if let Ok(item) = items.GetAt(i) {
+            let sys_id = item.Id().ok().map(|s| s.to_string()).unwrap_or_default();
+            if !pinned_ids.iter().any(|p| p == &sys_id)
+                && Clipboard::DeleteItemFromHistory(&item).unwrap_or(false)
+            {
+                removed = true;
+            }
+        }
+    }
+    removed
+}
+
+fn read_stream_ref_bytes(stream_ref: &RandomAccessStreamReference) -> Option<Vec<u8>> {
+    let stream = stream_ref.OpenReadAsync().ok()?.get().ok()?;
+    let size = stream.Size().ok()? as usize;
+    if size == 0 || size > MAX_STREAM_READ_BYTES {
+        return None;
+    }
+    let buf = Buffer::Create(size as u32).ok()?;
+    let filled = stream
+        .ReadAsync(&buf, size as u32, InputStreamOptions::None)
+        .ok()?
+        .get()
+        .ok()?;
+    let len = filled.Length().ok()? as usize;
+    if len == 0 {
+        return None;
+    }
+    let access: IBufferByteAccess = filled.cast().ok()?;
+    let ptr = unsafe { access.Buffer().ok()? };
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(slice.to_vec())
+}
+
+fn decode_wic_thumbnail(bytes: &[u8]) -> Option<ClipboardThumb> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut orig_w = 0u32;
+        let mut orig_h = 0u32;
+        frame.GetSize(&mut orig_w, &mut orig_h).ok()?;
+        if orig_w == 0 || orig_h == 0 || u64::from(orig_w) * u64::from(orig_h) > 36_000_000 {
+            return None;
+        }
+        let scale = (MAX_THUMB_W as f32 / orig_w as f32)
+            .min(MAX_THUMB_H as f32 / orig_h as f32)
+            .min(1.0);
+        let tw = ((orig_w as f32 * scale).round() as u32).clamp(1, MAX_THUMB_W);
+        let th = ((orig_h as f32 * scale).round() as u32).clamp(1, MAX_THUMB_H);
+
+        let source: IWICBitmapSource = if tw < orig_w || th < orig_h {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&frame, tw, th, WICBitmapInterpolationModeFant)
+                .ok()?;
+            scaler.cast().ok()?
+        } else {
+            frame.cast().ok()?
+        };
+
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &source,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let stride = tw * 4;
+        let mut pixels = vec![0u8; (stride * th) as usize];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut pixels)
+            .ok()?;
+        Some(ClipboardThumb {
+            width: tw,
+            height: th,
+            orig_width: orig_w,
+            orig_height: orig_h,
+            pixels: Arc::from(pixels),
+        })
+    }
+}
+
+/// Wraps raw Win32 `CF_DIB` payload with a 14-byte `BITMAPFILEHEADER` so WIC decodes all bit depths cleanly.
+fn decode_dib_thumbnail(dib: &[u8]) -> Option<ClipboardThumb> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+    let palette_bytes = if clr_used > 0 {
+        clr_used * 4
+    } else if bit_count <= 8 {
+        (1u32 << bit_count) * 4
+    } else if compression == 3 && header_size == 40 {
+        12 // BI_BITFIELDS masks
+    } else {
+        0
+    };
+    let pixel_offset = 14u32.saturating_add(header_size).saturating_add(palette_bytes);
+    let file_size = 14u32.saturating_add(dib.len() as u32);
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    decode_wic_thumbnail(&bmp)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -363,20 +903,23 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn collapse_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(128));
+fn collapse_whitespace(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(256));
     let mut prev_space = false;
+    let mut count = 0usize;
     for ch in s.trim().chars() {
         if ch.is_whitespace() {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
+                count += 1;
             }
         } else {
             out.push(ch);
             prev_space = false;
+            count += 1;
         }
-        if out.len() >= 160 {
+        if count >= max_chars {
             break;
         }
     }
@@ -384,7 +927,7 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 fn build_preview(text: &str, max_chars: usize) -> String {
-    let clean = collapse_whitespace(text);
+    let clean = collapse_whitespace(text, max_chars + 1);
     if clean.chars().count() <= max_chars {
         clean
     } else {
@@ -395,7 +938,7 @@ fn build_preview(text: &str, max_chars: usize) -> String {
 }
 
 fn build_compact_preview(text: &str) -> String {
-    let clean = collapse_whitespace(text);
+    let clean = collapse_whitespace(text, 64);
     if let Some(rest) = clean
         .strip_prefix("https://")
         .or_else(|| clean.strip_prefix("http://"))
@@ -442,9 +985,25 @@ fn remove_clipboard_listener(hwnd: HWND) {
     }
 }
 
-fn read_system_clipboard_text() -> Option<String> {
+fn empty_system_clipboard() {
     #[link(name = "user32")]
     extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn CloseClipboard() -> i32;
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) != 0 {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+fn read_system_clipboard_live() -> Option<LiveClipboardData> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn OpenClipboard(hwnd: *mut c_void) -> i32;
         fn CloseClipboard() -> i32;
         fn GetClipboardData(format: u32) -> *mut c_void;
@@ -453,31 +1012,67 @@ fn read_system_clipboard_text() -> Option<String> {
     extern "system" {
         fn GlobalLock(hmem: *mut c_void) -> *const u16;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalSize(hmem: *mut c_void) -> usize;
     }
     unsafe {
+        let has_dib = IsClipboardFormatAvailable(CF_DIB) != 0;
+        let has_txt = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
+        if !has_dib && !has_txt {
+            return None;
+        }
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             return None;
         }
-        let handle = GetClipboardData(CF_UNICODETEXT);
-        let text = if !handle.is_null() {
-            let ptr = GlobalLock(handle);
-            let out = if !ptr.is_null() {
-                let mut len = 0usize;
-                while len < MAX_ENTRY_CHARS && *ptr.add(len) != 0 {
-                    len += 1;
+        let result = if has_dib {
+            let handle = GetClipboardData(CF_DIB);
+            if !handle.is_null() {
+                let sz = GlobalSize(handle);
+                if sz >= 40 && sz <= MAX_FALLBACK_DIB_BYTES {
+                    let ptr = GlobalLock(handle) as *const u8;
+                    let out = if !ptr.is_null() {
+                        let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
+                        let _ = GlobalUnlock(handle);
+                        let thumb = decode_dib_thumbnail(&bytes);
+                        Some(LiveClipboardData::Image {
+                            thumb,
+                            dib: Arc::from(bytes),
+                        })
+                    } else {
+                        None
+                    };
+                    out
+                } else {
+                    None
                 }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                Some(String::from_utf16_lossy(slice))
             } else {
                 None
-            };
-            let _ = GlobalUnlock(handle);
-            out
+            }
         } else {
-            None
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if !handle.is_null() {
+                let ptr = GlobalLock(handle);
+                let out = if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < MAX_FALLBACK_TEXT_CHARS && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                    let _ = GlobalUnlock(handle);
+                    if text.trim().is_empty() {
+                        None
+                    } else {
+                        Some(LiveClipboardData::Text(text))
+                    }
+                } else {
+                    None
+                };
+                out
+            } else {
+                None
+            }
         };
         let _ = CloseClipboard();
-        text
+        result
     }
 }
 
@@ -525,29 +1120,51 @@ fn write_system_clipboard_text(text: &str) -> bool {
     }
 }
 
+fn write_system_clipboard_dib(dib: &[u8]) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn CloseClipboard() -> i32;
+        fn SetClipboardData(format: u32, hmem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalLock(hmem: *mut c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u8;
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), dst, dib.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_DIB, hmem).is_null();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dedupes_respects_limit_and_keeps_pinned_items_on_top() {
-        let mut store = ClipboardStore::new(&["Pinned 1".to_string()]);
-        assert_eq!(store.snapshot().total_count(), 1);
-        assert!(store.snapshot().entries[0].pinned);
-
-        store.insert_text("Alpha".into(), false, 5);
-        store.insert_text("Beta".into(), false, 5);
-        store.insert_text("Alpha".into(), false, 5); // dedupe bubbles to top of unpinned
-        assert_eq!(store.snapshot().entries.len(), 3);
-        assert_eq!(store.snapshot().entries[0].text, "Pinned 1");
-        assert_eq!(store.snapshot().entries[1].text, "Alpha");
-        assert_eq!(store.snapshot().entries[2].text, "Beta");
-
-        // Clear unpinned preserves pinned
-        assert!(store.clear_unpinned());
-        assert_eq!(store.snapshot().entries.len(), 1);
-        assert_eq!(store.snapshot().entries[0].text, "Pinned 1");
-    }
 
     #[test]
     fn compact_preview_extracts_url_host_and_collapses_whitespace() {
@@ -556,5 +1173,65 @@ mod tests {
             "github.com"
         );
         assert_eq!(build_compact_preview("  hello\n\tworld  "), "hello …");
+    }
+
+    #[test]
+    fn pinned_items_sort_before_unpinned_preserving_order() {
+        let mut entries = vec![
+            ClipboardEntry {
+                id: 1,
+                system_id: "a".into(),
+                content: ClipboardContent::Text {
+                    preview: "A".into(),
+                    char_count: 1,
+                    fallback_text: None,
+                },
+                compact_preview: "A".into(),
+                pinned: false,
+            },
+            ClipboardEntry {
+                id: 2,
+                system_id: "b".into(),
+                content: ClipboardContent::Text {
+                    preview: "B".into(),
+                    char_count: 1,
+                    fallback_text: None,
+                },
+                compact_preview: "B".into(),
+                pinned: true,
+            },
+            ClipboardEntry {
+                id: 3,
+                system_id: "c".into(),
+                content: ClipboardContent::Text {
+                    preview: "C".into(),
+                    char_count: 1,
+                    fallback_text: None,
+                },
+                compact_preview: "C".into(),
+                pinned: false,
+            },
+        ];
+        sort_pinned_first(&mut entries);
+        assert_eq!(entries[0].id, 2);
+        assert_eq!(entries[1].id, 1);
+        assert_eq!(entries[2].id, 3);
+    }
+
+    #[test]
+    fn system_clipboard_history_query_does_not_panic() {
+        let enabled = is_system_history_enabled();
+        let res = run_on_mta(|| query_system_clipboard_history(10, &HashMap::new()));
+        match res {
+            SystemHistoryQuery::Success(items) => {
+                eprintln!("WinRT system clipboard history SUCCESS: enabled={enabled}, count={}", items.len());
+            }
+            SystemHistoryQuery::Disabled => {
+                eprintln!("WinRT system clipboard history DISABLED: enabled={enabled}");
+            }
+            SystemHistoryQuery::AccessDenied => {
+                eprintln!("WinRT system clipboard history ACCESS_DENIED: enabled={enabled}");
+            }
+        }
     }
 }

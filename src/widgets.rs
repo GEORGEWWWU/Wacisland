@@ -28,7 +28,10 @@ use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
-use crate::clipboard::{ClipboardExpandedStyle, ClipboardSnapshot, ClipboardWidgetStyle};
+use crate::clipboard::{
+    ClipboardContent, ClipboardExpandedStyle, ClipboardSnapshot, ClipboardThumb,
+    ClipboardWidgetStyle,
+};
 use crate::config::AppConfig;
 use crate::gfx::{rgba, GpuContext};
 use crate::island::renderer::Rect;
@@ -1552,10 +1555,22 @@ pub fn measure_widget_width(
             }
             match cfg.clipboard_style {
                 ClipboardWidgetStyle::MinimalBadge => {
-                    if clipboard.total_count() >= 10 { 23.0 } else { 19.0 }
+                    if clipboard.total_count() >= 100 {
+                        30.0
+                    } else if clipboard.total_count() >= 10 {
+                        26.0
+                    } else {
+                        22.0
+                    }
                 }
                 ClipboardWidgetStyle::IconCount => {
-                    if clipboard.total_count() >= 10 { 30.0 } else { 25.0 }
+                    if clipboard.total_count() >= 100 {
+                        35.0
+                    } else if clipboard.total_count() >= 10 {
+                        30.0
+                    } else {
+                        25.0
+                    }
                 }
                 ClipboardWidgetStyle::IconPreview => {
                     let prev = clipboard.latest_compact_preview();
@@ -1928,8 +1943,12 @@ pub struct WidgetRenderer {
     fmt_exp_sub: IDWriteTextFormat,
     fmt_exp_center: IDWriteTextFormat,
     fmt_exp_btn: IDWriteTextFormat,
+    fmt_single_center: IDWriteTextFormat,
+    fmt_clip_row: IDWriteTextFormat,
     fmt_clip_wrap: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
+    /// Lazy GPU thumbnail cache for clipboard image entries (cleared on card collapse / trim).
+    clip_thumbs: std::cell::RefCell<std::collections::HashMap<u64, ID2D1Bitmap1>>,
 
     // Per-metric cached GPU arc geometries (CPU / GPU / RAM)
     ring_arcs: [CachedArc; 3],
@@ -2028,7 +2047,7 @@ impl WidgetRenderer {
         )?;
         let fmt_exp_hdr_bold = gpu.create_text_format(
             font,
-            13.2,
+            13.0,
             DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2076,9 +2095,25 @@ impl WidgetRenderer {
         )?;
         let fmt_exp_btn = gpu.create_text_format(
             font,
-            12.5,
+            11.2,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_single_center = gpu.create_text_format(
+            font,
+            11.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_clip_row = gpu.create_text_format(
+            font,
+            11.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true,
         )?;
@@ -2088,7 +2123,7 @@ impl WidgetRenderer {
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            false,
+            true,
         )?;
         unsafe {
             let _ = fmt_clip_wrap.SetWordWrapping(
@@ -2125,8 +2160,11 @@ impl WidgetRenderer {
             fmt_exp_sub,
             fmt_exp_center,
             fmt_exp_btn,
+            fmt_single_center,
+            fmt_clip_row,
             fmt_clip_wrap,
             round_stroke,
+            clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
             txt_res_lbl: Default::default(),
@@ -2146,6 +2184,7 @@ impl WidgetRenderer {
         self.cache_dip_size = (0.0, 0.0);
         self.cache_key = 0;
         self.weather_svg.borrow_mut().clear();
+        self.clip_thumbs.borrow_mut().clear();
         for arc in &mut self.ring_arcs {
             arc.geo = None;
             arc.key = (0, 0);
@@ -2164,6 +2203,10 @@ impl WidgetRenderer {
         self.txt_net_ul.key = (0, 0, 0, 0);
         self.txt_weather.layout = None;
         self.txt_weather.key = (0, 0, 0, 0);
+    }
+
+    pub fn release_clipboard_thumbs(&self) {
+        self.clip_thumbs.borrow_mut().clear();
     }
 
     /// Pre-renders the widget strip onto a tiny offscreen bitmap ONLY when telemetry,
@@ -2358,7 +2401,7 @@ impl WidgetRenderer {
                 self.draw_direct_text(
                     dc,
                     label,
-                    &self.fmt_single_lead,
+                    &self.fmt_clip_row,
                     Rect {
                         x: slot.x + 16.5,
                         y: single_line_y(cy),
@@ -2370,8 +2413,8 @@ impl WidgetRenderer {
                 );
             }
             ClipboardWidgetStyle::MinimalBadge => {
-                let bw = (slot.w - 2.0).max(18.0);
-                let bh = 16.0;
+                let bw = (slot.w - 2.0).max(20.0);
+                let bh = 18.0;
                 let br = Rect {
                     x: slot.x + (slot.w - bw) * 0.5,
                     y: cy - bh * 0.5,
@@ -2407,12 +2450,12 @@ impl WidgetRenderer {
                 self.draw_direct_text(
                     dc,
                     &txt,
-                    &self.fmt_exp_tiny_center,
+                    &self.fmt_single_center,
                     Rect {
                         x: br.x,
-                        y: br.y - 0.5,
+                        y: single_line_y(cy),
                         w: br.w,
-                        h: br.h,
+                        h: SINGLE_LINE_H,
                     },
                     brush,
                     if count > 0 { fg } else { muted },
@@ -2474,27 +2517,27 @@ impl WidgetRenderer {
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
 
         // Top bar (strictly stops before pill.w - 44dp settings gear safe area; gear occupies y = 12..36)
-        let hdr_y = pill.y + 13.0;
-        self.draw_flat_clipboard_icon(dc, brush, pill.x + pad_x + 6.5, hdr_y + 11.0, 12.5, fg);
+        let hdr_y = pill.y + 14.0;
+        self.draw_flat_clipboard_icon(dc, brush, pill.x + pad_x + 6.5, hdr_y + 10.0, 12.0, fg);
         self.draw_direct_text(
             dc,
             "剪贴板",
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x + 16.0, y: hdr_y + 1.0, w: 50.0, h: 20.0 },
+            Rect { x: pill.x + pad_x + 16.0, y: hdr_y, w: 48.0, h: 20.0 },
             brush,
             fg,
         );
 
-        // Flat monochrome filter pills: 全部 / 固定 (12.5dp SemiBold, crisp 44x22dp buttons)
-        let f_all = Rect { x: pill.x + pad_x + 68.0, y: hdr_y, w: 44.0, h: 22.0 };
-        let f_pin = Rect { x: f_all.x + f_all.w + 6.0, y: hdr_y, w: 44.0, h: 22.0 };
+        // Flat monochrome filter pills: 全部 / 固定 (11.2dp SemiBold, crisp 38x20dp buttons)
+        let f_all = Rect { x: pill.x + pad_x + 66.0, y: hdr_y, w: 38.0, h: 20.0 };
+        let f_pin = Rect { x: f_all.x + f_all.w + 5.0, y: hdr_y, w: 38.0, h: 20.0 };
         layout.zones.push((ClipboardHit::FilterAll, f_all));
         layout.zones.push((ClipboardHit::FilterPinned, f_pin));
         for (rect, label, active, hit_kind) in [
             (f_all, "全部", !pinned_only, ClipboardHit::FilterAll),
             (f_pin, "固定", pinned_only, ClipboardHit::FilterPinned),
         ] {
-            let rr = D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: 6.0, radiusY: 6.0 };
+            let rr = D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: 5.5, radiusY: 5.5 };
             let txt_r = Rect { y: rect.y - 0.5, ..rect };
             if active {
                 unsafe {
@@ -2521,16 +2564,16 @@ impl WidgetRenderer {
                 dc,
                 "已复制",
                 &self.fmt_exp_btn,
-                Rect { x: right_end - 48.0, y: hdr_y - 0.5, w: 48.0, h: 22.0 },
+                Rect { x: right_end - 44.0, y: hdr_y - 0.5, w: 44.0, h: 20.0 },
                 brush,
                 fg,
             );
         } else if clip.total_count() > clip.pinned_count() {
-            let clr_r = Rect { x: right_end - 44.0, y: hdr_y, w: 44.0, h: 22.0 };
+            let clr_r = Rect { x: right_end - 38.0, y: hdr_y, w: 38.0, h: 20.0 };
             layout.zones.push((ClipboardHit::ClearUnpinned, clr_r));
             let (bg, rim) = surface_col(hover == ClipboardHit::ClearUnpinned, false);
             unsafe {
-                let rr = D2D1_ROUNDED_RECT { rect: clr_r.d2d(), radiusX: 6.0, radiusY: 6.0 };
+                let rr = D2D1_ROUNDED_RECT { rect: clr_r.d2d(), radiusX: 5.5, radiusY: 5.5 };
                 brush.SetColor(&bg);
                 dc.FillRoundedRectangle(&rr, brush);
                 brush.SetColor(&rim);
@@ -2546,6 +2589,14 @@ impl WidgetRenderer {
             );
         }
 
+        // Prune stale GPU thumbnails so VRAM stays strictly bounded to active entries
+        {
+            let mut thumbs = self.clip_thumbs.borrow_mut();
+            if thumbs.len() > clip.entries.len() + 4 {
+                thumbs.retain(|id, _| clip.entries.iter().any(|e| e.id == *id));
+            }
+        }
+
         // Filter entries (content strictly starts at y = pill.y + 42.0, clear of y = 12..36 settings gear!)
         let indices = clip.filtered_indices(pinned_only);
         let content_top = pill.y + 42.0;
@@ -2554,8 +2605,10 @@ impl WidgetRenderer {
         if indices.is_empty() {
             let empty_msg = if pinned_only {
                 "暂无固定条目"
+            } else if !clip.system_history_enabled {
+                "系统剪贴板为空（按 Win+V 可开启历史）"
             } else {
-                "复制文本后将自动记录在此"
+                "系统剪贴板暂无记录"
             };
             self.draw_direct_text(
                 dc,
@@ -2635,14 +2688,47 @@ impl WidgetRenderer {
 
                     let text_x = row.x + if entry.pinned { 10.0 } else { 8.0 };
                     let text_w = (pin_r.x - text_x - 4.0).max(40.0);
-                    self.draw_direct_text(
-                        dc,
-                        &entry.preview,
-                        &self.fmt_single_lead,
-                        Rect { x: text_x, y: row.y - 0.5, w: text_w, h: row.h },
-                        brush,
-                        fg,
-                    );
+                    match &entry.content {
+                        ClipboardContent::Text { preview, .. } => {
+                            self.draw_direct_text(
+                                dc,
+                                preview,
+                                &self.fmt_clip_row,
+                                Rect { x: text_x, y: row.y - 0.5, w: text_w, h: row.h },
+                                brush,
+                                fg,
+                            );
+                        }
+                        ClipboardContent::Image { thumb, label, .. } => {
+                            let thumb_h = (row.h - 6.0).clamp(14.0, 20.0);
+                            let thumb_w = (thumb_h * 1.65).min(36.0);
+                            let thumb_r = Rect {
+                                x: text_x,
+                                y: row.y + (row.h - thumb_h) * 0.5,
+                                w: thumb_w,
+                                h: thumb_h,
+                            };
+                            self.draw_clipboard_thumb_box(
+                                dc,
+                                brush,
+                                entry.id,
+                                thumb.as_ref(),
+                                thumb_r,
+                                rim,
+                                alpha,
+                            );
+                            let lbl_x = thumb_r.x + thumb_r.w + 6.0;
+                            let lbl_w = (pin_r.x - lbl_x - 4.0).max(28.0);
+                            self.draw_direct_text(
+                                dc,
+                                label,
+                                &self.fmt_clip_row,
+                                Rect { x: lbl_x, y: row.y - 0.5, w: lbl_w, h: row.h },
+                                brush,
+                                fg,
+                            );
+                        }
+                    }
 
                     // Crisp flat pushpin & close micro-buttons
                     self.draw_flat_pin_icon(
@@ -2751,21 +2837,37 @@ impl WidgetRenderer {
                         if hover == del_hit { fg } else { muted },
                     );
 
-                    // Wrapped multi-line monochrome text preview (crisp 10.5dp)
-                    self.draw_direct_text(
-                        dc,
-                        &entry.preview,
-                        &self.fmt_clip_wrap,
-                        Rect {
-                            x: cr.x + 8.0,
-                            y: cr.y + 23.0,
-                            w: (cr.w - 16.0).max(24.0),
-                            h: (cr.h - 40.0).max(32.0),
-                        },
-                        brush,
-                        fg,
-                    );
-                    let meta = format!("{} 字", entry.text.chars().count());
+                    let body_r = Rect {
+                        x: cr.x + 8.0,
+                        y: cr.y + 23.0,
+                        w: (cr.w - 16.0).max(24.0),
+                        h: (cr.h - 41.0).max(32.0),
+                    };
+                    match &entry.content {
+                        ClipboardContent::Text { preview, .. } => {
+                            // Wrapped multi-line monochrome text preview with ellipsis trimming
+                            self.draw_direct_text(
+                                dc,
+                                preview,
+                                &self.fmt_clip_wrap,
+                                body_r,
+                                brush,
+                                fg,
+                            );
+                        }
+                        ClipboardContent::Image { thumb, .. } => {
+                            self.draw_clipboard_thumb_box(
+                                dc,
+                                brush,
+                                entry.id,
+                                thumb.as_ref(),
+                                body_r,
+                                rim,
+                                alpha,
+                            );
+                        }
+                    }
+                    let meta = entry.meta_label();
                     self.draw_direct_text(
                         dc,
                         &meta,
@@ -2775,6 +2877,86 @@ impl WidgetRenderer {
                         muted,
                     );
                 }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_clipboard_thumb_box(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        entry_id: u64,
+        thumb: Option<&ClipboardThumb>,
+        box_r: Rect,
+        rim: D2D1_COLOR_F,
+        alpha: f32,
+    ) {
+        if let Some(t) = thumb {
+            let mut cache = self.clip_thumbs.borrow_mut();
+            let bmp = cache.entry(entry_id).or_insert_with(|| {
+                let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                let size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                    width: t.width,
+                    height: t.height,
+                };
+                unsafe {
+                    dc.CreateBitmap(size, Some(t.pixels.as_ptr().cast()), t.width * 4, &props)
+                }
+                .expect("clipboard thumb bitmap")
+            });
+            // Aspect-fit inside box_r
+            let scale = (box_r.w / t.width.max(1) as f32).min(box_r.h / t.height.max(1) as f32);
+            let dw = (t.width as f32 * scale).max(4.0);
+            let dh = (t.height as f32 * scale).max(4.0);
+            let dst = D2D_RECT_F {
+                left: box_r.x + (box_r.w - dw) * 0.5,
+                top: box_r.y + (box_r.h - dh) * 0.5,
+                right: box_r.x + (box_r.w + dw) * 0.5,
+                bottom: box_r.y + (box_r.h + dh) * 0.5,
+            };
+            unsafe {
+                ID2D1RenderTarget::DrawBitmap(
+                    dc,
+                    &*bmp,
+                    Some(&dst),
+                    alpha,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                brush.SetColor(&rim);
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: dst,
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    brush,
+                    0.8,
+                    None,
+                );
+            }
+        } else {
+            unsafe {
+                brush.SetColor(&rim);
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: box_r.d2d(),
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    brush,
+                    0.8,
+                    None,
+                );
             }
         }
     }

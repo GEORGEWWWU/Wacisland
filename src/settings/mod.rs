@@ -6433,7 +6433,7 @@ impl SettingsWindow {
             r0,
             IconKind::Log,
             "开启剪贴板",
-            "零轮询监听本机剪贴板历史，支持固定、一键回贴与滚轮浏览",
+            "直连 Windows 系统剪贴板（支持文本与图片），一键回贴与同步管理",
             theme,
             &self.fmt_row_title,
             &self.fmt_row_sub,

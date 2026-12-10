@@ -2290,6 +2290,10 @@ impl IslandRenderer {
         self.widget_renderer.release_cache();
     }
 
+    pub fn release_clipboard_thumbs(&self) {
+        self.widget_renderer.release_clipboard_thumbs();
+    }
+
     pub fn expire_blur_surface(&mut self) {
         if (self.offscreen_content.is_some() || self.blur_effect.is_some())
             && self.morph_blur_last_used_at.elapsed().as_millis() >= 1500

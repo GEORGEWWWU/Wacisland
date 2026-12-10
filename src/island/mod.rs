@@ -562,6 +562,8 @@ pub struct IslandWindow {
     clipboard_store: crate::clipboard::ClipboardStore,
     clipboard_pinned_only: bool,
     clipboard_scroll: usize,
+    clipboard_was_expanded: bool,
+    clipboard_was_enabled: bool,
     expanded_target: crate::widgets::ExpandedTarget,
     pending_expand_target: crate::widgets::ExpandedTarget,
 }
@@ -815,6 +817,8 @@ impl IslandWindow {
                 clipboard_store,
                 clipboard_pinned_only: false,
                 clipboard_scroll: 0,
+                clipboard_was_expanded: false,
+                clipboard_was_enabled: cfg.clipboard_widget_enabled,
                 expanded_target: crate::widgets::ExpandedTarget::Base,
                 pending_expand_target: crate::widgets::ExpandedTarget::Base,
             })
@@ -2461,7 +2465,19 @@ impl IslandWindow {
         };
         self.clipboard_store
             .sync_listener(self.hwnd, cfg.clipboard_widget_enabled);
-        if cfg.clipboard_widget_enabled
+        let clip_expanded_now = self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard);
+        if cfg.clipboard_widget_enabled && (!self.clipboard_was_enabled || (clip_expanded_now && !self.clipboard_was_expanded)) {
+            if self
+                .clipboard_store
+                .sync_from_system(cfg.clipboard_max_items as usize)
+            {
+                self.widget_monitor
+                    .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                self.dirty = true;
+            }
+        } else if cfg.clipboard_widget_enabled
             && self
                 .clipboard_store
                 .enforce_limit(cfg.clipboard_max_items as usize)
@@ -2470,6 +2486,11 @@ impl IslandWindow {
                 .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
             self.dirty = true;
         }
+        if !clip_expanded_now && self.clipboard_was_expanded {
+            self.renderer.release_clipboard_thumbs();
+        }
+        self.clipboard_was_expanded = clip_expanded_now;
+        self.clipboard_was_enabled = cfg.clipboard_widget_enabled;
         let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
         if !self.expanded && self.morph_spring.value <= 0.01 {
             self.expanded_target = crate::widgets::ExpandedTarget::Base;
