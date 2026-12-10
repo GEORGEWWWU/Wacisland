@@ -1621,7 +1621,7 @@ pub fn measure_widget_width(
             match cfg.battery_style {
                 BatteryWidgetStyle::RingPercent => 43.0,
                 BatteryWidgetStyle::CapsulePercent => 46.0,
-                BatteryWidgetStyle::DualRings => 78.0,
+                BatteryWidgetStyle::DualRings => 90.0,
             }
         }
     }
@@ -3159,7 +3159,7 @@ impl WidgetRenderer {
                 for (idx, dev_opt) in [first, second].iter().enumerate() {
                     let sx = slot.x + (idx as f32) * half;
                     let (pct, chg, txt) = match dev_opt {
-                        Some(d) => (d.percent, d.charging, format!("{}", d.percent)),
+                        Some(d) => (d.percent, d.charging, format!("{}%", d.percent)),
                         None => (0, false, "--".to_string()),
                     };
                     let accent = battery_semantic_color(pct, chg, is_dark, alpha);
@@ -3177,7 +3177,7 @@ impl WidgetRenderer {
                         Rect {
                             x: sx + 14.5,
                             y: single_line_y(cy),
-                            w: (half - 15.0).max(16.0),
+                            w: (half - 15.0).max(24.0),
                             h: SINGLE_LINE_H,
                         },
                         brush,
@@ -3244,12 +3244,28 @@ impl WidgetRenderer {
         );
 
         let body_top = pill.y + 42.0;
-        let body_h = (pill.h - 56.0).max(74.0);
+        let body_h = (pill.h - 54.0).max(74.0);
         let track = if is_dark {
-            rgba(1.0, 1.0, 1.0, 0.085 * alpha)
+            rgba(1.0, 1.0, 1.0, 0.10 * alpha)
         } else {
-            rgba(0.0, 0.0, 0.0, 0.075 * alpha)
+            rgba(0.0, 0.0, 0.0, 0.09 * alpha)
         };
+        let hairline = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.09 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.08 * alpha)
+        };
+        // Clean 0.75dp glass hairline below header (zero nested sub-card containers!)
+        unsafe {
+            brush.SetColor(&hairline);
+            dc.DrawLine(
+                D2D_POINT_2F { x: pill.x + pad_x, y: pill.y + 39.0 },
+                D2D_POINT_2F { x: pill.x + pill.w - pad_x, y: pill.y + 39.0 },
+                brush,
+                0.75,
+                None,
+            );
+        }
 
         if batt.devices.is_empty() {
             self.draw_direct_text(
@@ -3270,38 +3286,48 @@ impl WidgetRenderer {
 
         match cfg.battery_expanded_style {
             BatteryExpandedStyle::QuadRings => {
+                // Open-canvas 4-column semantic rings — zero nested sub-card containers
                 let visible = 4usize;
                 let max_s = batt.devices.len().saturating_sub(visible);
                 let start = scroll_offset.min(max_s);
                 let shown: Vec<&BatteryDevice> =
                     batt.devices.iter().skip(start).take(visible).collect();
                 let cols = shown.len().clamp(1, 4);
-                let gap = 8.0;
-                let cw = (inner_w - gap * (cols.saturating_sub(1) as f32)) / (cols as f32);
+                let cw = inner_w / (cols as f32);
 
                 for (i, dev) in shown.iter().enumerate() {
                     let cr = Rect {
-                        x: pill.x + pad_x + (i as f32) * (cw + gap),
+                        x: pill.x + pad_x + (i as f32) * cw,
                         y: body_top,
                         w: cw,
                         h: body_h,
                     };
+                    if i > 0 {
+                        unsafe {
+                            brush.SetColor(&hairline);
+                            dc.DrawLine(
+                                D2D_POINT_2F { x: cr.x, y: body_top + 10.0 },
+                                D2D_POINT_2F { x: cr.x, y: body_top + body_h - 8.0 },
+                                brush,
+                                0.75,
+                                None,
+                            );
+                        }
+                    }
                     let accent = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
-                    self.draw_luminous_bento_card(dc, brush, cr, 14.0, [accent.r, accent.g, accent.b], is_dark, alpha);
-
                     let cx = cr.x + cr.w * 0.5;
-                    let ring_cy = cr.y + 26.0;
-                    self.draw_battery_ring(dc, brush, cx, ring_cy, 15.5, 2.8, dev.percent, track, accent);
-                    self.draw_battery_device_glyph(dc, brush, dev.kind, cx, ring_cy, 6.2, fg);
+                    let ring_cy = cr.y + 27.0;
+                    self.draw_battery_ring(dc, brush, cx, ring_cy, 17.0, 3.0, dev.percent, track, accent);
+                    self.draw_battery_device_glyph(dc, brush, dev.kind, cx, ring_cy, 6.8, fg);
                     if dev.charging {
-                        self.draw_mini_bolt(dc, brush, cx + 13.0, ring_cy - 12.0, 3.6, accent);
+                        self.draw_mini_bolt(dc, brush, cx + 14.5, ring_cy - 13.5, 3.8, accent);
                     }
                     let pct_s = format!("{}%", dev.percent);
                     self.draw_direct_text(
                         dc,
                         &pct_s,
                         &self.fmt_single_center,
-                        Rect { x: cr.x + 2.0, y: cr.y + 47.0, w: cr.w - 4.0, h: 16.0 },
+                        Rect { x: cr.x + 2.0, y: cr.y + 50.0, w: cr.w - 4.0, h: 16.0 },
                         brush,
                         fg,
                     );
@@ -3309,43 +3335,53 @@ impl WidgetRenderer {
                         dc,
                         &dev.name,
                         &self.fmt_exp_tiny_center,
-                        Rect { x: cr.x + 4.0, y: cr.y + 64.0, w: cr.w - 8.0, h: 14.0 },
+                        Rect { x: cr.x + 4.0, y: cr.y + 67.0, w: cr.w - 8.0, h: 14.0 },
                         brush,
                         muted,
                     );
                 }
             }
             BatteryExpandedStyle::DetailList => {
+                // Open-canvas horizontal rows separated only by 0.75dp hairlines
                 let visible = 3usize;
                 let max_s = batt.devices.len().saturating_sub(visible);
                 let start = scroll_offset.min(max_s);
-                let gap = 5.0;
-                let row_h = ((body_h - gap * 2.0) / 3.0).clamp(22.0, 27.0);
+                let row_h = (body_h / 3.0).clamp(24.0, 30.0);
                 for (i, dev) in batt.devices.iter().skip(start).take(visible).enumerate() {
                     let rr = Rect {
                         x: pill.x + pad_x,
-                        y: body_top + (i as f32) * (row_h + gap),
+                        y: body_top + (i as f32) * row_h,
                         w: inner_w,
                         h: row_h,
                     };
+                    if i > 0 {
+                        unsafe {
+                            brush.SetColor(&hairline);
+                            dc.DrawLine(
+                                D2D_POINT_2F { x: rr.x, y: rr.y },
+                                D2D_POINT_2F { x: rr.x + rr.w, y: rr.y },
+                                brush,
+                                0.75,
+                                None,
+                            );
+                        }
+                    }
                     let accent = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
-                    self.draw_luminous_bento_card(dc, brush, rr, 9.0, [accent.r, accent.g, accent.b], is_dark, alpha);
-
                     let cy = rr.y + rr.h * 0.5;
-                    self.draw_battery_device_glyph(dc, brush, dev.kind, rr.x + 13.0, cy, 5.2, fg);
+                    self.draw_battery_device_glyph(dc, brush, dev.kind, rr.x + 9.0, cy, 5.4, fg);
                     let badge_w = 28.0;
-                    let pct_w = 34.0;
-                    let bar_w = (rr.w * 0.25).clamp(48.0, 82.0);
-                    let pct_x = rr.x + rr.w - pct_w - 6.0;
+                    let pct_w = 36.0;
+                    let bar_w = (rr.w * 0.26).clamp(50.0, 86.0);
+                    let pct_x = rr.x + rr.w - pct_w;
                     let bar_x = pct_x - bar_w - 8.0;
                     let badge_x = bar_x - badge_w - 6.0;
-                    let name_w = (badge_x - (rr.x + 24.0) - 4.0).max(40.0);
+                    let name_w = (badge_x - (rr.x + 22.0) - 4.0).max(40.0);
 
                     self.draw_direct_text(
                         dc,
                         &dev.name,
                         &self.fmt_clip_row,
-                        Rect { x: rr.x + 24.0, y: rr.y - 0.5, w: name_w, h: rr.h },
+                        Rect { x: rr.x + 22.0, y: rr.y - 0.5, w: name_w, h: rr.h },
                         brush,
                         fg,
                     );
@@ -3357,7 +3393,6 @@ impl WidgetRenderer {
                         brush,
                         muted,
                     );
-                    // Fluid gauge track & fill
                     let bar_h = 4.5;
                     let bar_y = cy - bar_h * 0.5;
                     unsafe {
@@ -3409,22 +3444,33 @@ impl WidgetRenderer {
                 }
             }
             BatteryExpandedStyle::HeroSplit => {
+                // Open-canvas split layout separated only by a single vertical 0.75dp glass hairline
                 let Some(hero) = batt.primary_device() else {
                     return;
                 };
-                let gap = 8.0;
-                let left_w = (inner_w - gap) * 0.45;
-                let right_w = inner_w - gap - left_w;
-                let lr = Rect { x: pill.x + pad_x, y: body_top, w: left_w, h: body_h };
+                let left_w = inner_w * 0.46;
+                let right_x = pill.x + pad_x + left_w + 10.0;
+                let right_w = (pill.x + pill.w - pad_x - right_x).max(80.0);
+                let lr = Rect { x: pill.x + pad_x, y: body_top, w: left_w - 6.0, h: body_h };
                 let hero_accent = battery_semantic_color(hero.percent, hero.charging, is_dark, alpha);
-                self.draw_luminous_bento_card(dc, brush, lr, 14.0, [hero_accent.r, hero_accent.g, hero_accent.b], is_dark, alpha);
+
+                unsafe {
+                    brush.SetColor(&hairline);
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: pill.x + pad_x + left_w + 2.0, y: body_top + 6.0 },
+                        D2D_POINT_2F { x: pill.x + pad_x + left_w + 2.0, y: body_top + body_h - 6.0 },
+                        brush,
+                        0.75,
+                        None,
+                    );
+                }
 
                 let num_s = format!("{}", hero.percent);
                 self.draw_direct_text(
                     dc,
                     &num_s,
                     &self.fmt_exp_card_num,
-                    Rect { x: lr.x + 12.0, y: lr.y + 10.0, w: 62.0, h: 28.0 },
+                    Rect { x: lr.x, y: lr.y + 8.0, w: 62.0, h: 28.0 },
                     brush,
                     fg,
                 );
@@ -3432,27 +3478,27 @@ impl WidgetRenderer {
                     dc,
                     if hero.charging { "% 充电中" } else { "%" },
                     &self.fmt_exp_unit,
-                    Rect { x: lr.x + 12.0 + (num_s.len() as f32) * 13.0, y: lr.y + 19.0, w: 56.0, h: 16.0 },
+                    Rect { x: lr.x + (num_s.len() as f32) * 13.0, y: lr.y + 17.0, w: 56.0, h: 16.0 },
                     brush,
                     hero_accent,
                 );
                 self.draw_battery_ring(
                     dc,
                     brush,
-                    lr.x + lr.w - 22.0,
+                    lr.x + lr.w - 15.0,
                     lr.y + 24.0,
-                    12.0,
-                    2.4,
+                    13.0,
+                    2.6,
                     hero.percent,
                     track,
                     hero_accent,
                 );
-                self.draw_battery_device_glyph(dc, brush, hero.kind, lr.x + lr.w - 22.0, lr.y + 24.0, 5.0, fg);
+                self.draw_battery_device_glyph(dc, brush, hero.kind, lr.x + lr.w - 15.0, lr.y + 24.0, 5.4, fg);
                 self.draw_direct_text(
                     dc,
                     &hero.name,
                     &self.fmt_clip_row,
-                    Rect { x: lr.x + 12.0, y: lr.y + lr.h - 34.0, w: lr.w - 24.0, h: 16.0 },
+                    Rect { x: lr.x, y: lr.y + lr.h - 32.0, w: lr.w, h: 16.0 },
                     brush,
                     fg,
                 );
@@ -3460,44 +3506,52 @@ impl WidgetRenderer {
                     dc,
                     &format!("{} · {}", hero.transport.badge(), hero.kind.short_label()),
                     &self.fmt_exp_tiny_left,
-                    Rect { x: lr.x + 12.0, y: lr.y + lr.h - 17.0, w: lr.w - 24.0, h: 12.0 },
+                    Rect { x: lr.x, y: lr.y + lr.h - 15.0, w: lr.w, h: 12.0 },
                     brush,
                     muted,
                 );
 
-                // Right column: up to 3 other devices
+                // Right column: up to 3 other devices on open canvas
                 let others: Vec<&BatteryDevice> =
                     batt.devices.iter().filter(|d| d.id != hero.id).take(3).collect();
                 if others.is_empty() {
-                    let rr = Rect { x: lr.x + lr.w + gap, y: body_top, w: right_w, h: body_h };
-                    self.draw_luminous_bento_card(dc, brush, rr, 14.0, [emerald.r, emerald.g, emerald.b], is_dark, alpha);
                     self.draw_direct_text(
                         dc,
                         "仅当前 1 台设备在线",
                         &self.fmt_exp_tiny_center,
-                        Rect { x: rr.x + 8.0, y: rr.y + rr.h * 0.5 - 8.0, w: rr.w - 16.0, h: 16.0 },
+                        Rect { x: right_x, y: body_top + body_h * 0.5 - 8.0, w: right_w, h: 16.0 },
                         brush,
                         muted,
                     );
                 } else {
-                    let rgap = 5.0;
-                    let rh = ((body_h - rgap * 2.0) / 3.0).clamp(22.0, 27.0);
+                    let rh = (body_h / 3.0).clamp(24.0, 30.0);
                     for (i, dev) in others.iter().enumerate() {
                         let rr = Rect {
-                            x: lr.x + lr.w + gap,
-                            y: body_top + (i as f32) * (rh + rgap),
+                            x: right_x,
+                            y: body_top + (i as f32) * rh,
                             w: right_w,
                             h: rh,
                         };
+                        if i > 0 {
+                            unsafe {
+                                brush.SetColor(&hairline);
+                                dc.DrawLine(
+                                    D2D_POINT_2F { x: rr.x, y: rr.y },
+                                    D2D_POINT_2F { x: rr.x + rr.w, y: rr.y },
+                                    brush,
+                                    0.75,
+                                    None,
+                                );
+                            }
+                        }
                         let acc = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
-                        self.draw_luminous_bento_card(dc, brush, rr, 9.0, [acc.r, acc.g, acc.b], is_dark, alpha);
                         let cy = rr.y + rr.h * 0.5;
-                        self.draw_battery_device_glyph(dc, brush, dev.kind, rr.x + 12.0, cy, 4.6, fg);
+                        self.draw_battery_device_glyph(dc, brush, dev.kind, rr.x + 8.0, cy, 4.8, fg);
                         self.draw_direct_text(
                             dc,
                             &dev.name,
                             &self.fmt_clip_row,
-                            Rect { x: rr.x + 22.0, y: rr.y - 0.5, w: (rr.w - 60.0).max(32.0), h: rr.h },
+                            Rect { x: rr.x + 19.0, y: rr.y - 0.5, w: (rr.w - 56.0).max(32.0), h: rr.h },
                             brush,
                             fg,
                         );
@@ -3505,7 +3559,7 @@ impl WidgetRenderer {
                             dc,
                             &format!("{}%", dev.percent),
                             &self.fmt_single_trail,
-                            Rect { x: rr.x + rr.w - 38.0, y: rr.y - 0.5, w: 32.0, h: rr.h },
+                            Rect { x: rr.x + rr.w - 36.0, y: rr.y - 0.5, w: 36.0, h: rr.h },
                             brush,
                             acc,
                         );

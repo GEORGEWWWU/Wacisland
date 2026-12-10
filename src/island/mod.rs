@@ -3040,10 +3040,11 @@ impl IslandWindow {
             return;
         }
 
-        // Update FPS meter
+        // Update FPS meter on a responsive 0.25s window so high-refresh (280/300Hz) bursts
+        // are not diluted by adjacent 60Hz ambient-timer intervals in a 1-second average.
         self.fps_frames += 1;
         let win_elapsed = self.fps_window_start.elapsed().as_secs_f32();
-        if win_elapsed >= 1.0 {
+        if win_elapsed >= 0.25 {
             self.current_fps = (self.fps_frames as f32) / win_elapsed;
             self.fps_frames = 0;
             self.fps_window_start = Instant::now();
