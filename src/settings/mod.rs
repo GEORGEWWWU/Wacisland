@@ -719,6 +719,7 @@ pub enum ResetField {
     ExpandTrigger,
     CollapseTrigger,
     MousePassthrough,
+    PassthroughHotkey,
     WidgetExpandEnabled,
     TargetMonitor,
     IslandPosition,
@@ -836,6 +837,7 @@ impl ResetField {
                     || cfg.collapse_delay_ms != def.collapse_delay_ms
             }
             Self::MousePassthrough => cfg.mouse_passthrough != def.mouse_passthrough,
+            Self::PassthroughHotkey => cfg.passthrough_hotkey != def.passthrough_hotkey,
             Self::WidgetExpandEnabled => cfg.widget_expand_enabled != def.widget_expand_enabled,
             Self::TargetMonitor => !cfg.target_monitor_id.is_empty(),
             Self::IslandPosition => cfg.island_position != def.island_position,
@@ -976,6 +978,7 @@ impl ResetField {
                 cfg.collapse_delay_ms = def.collapse_delay_ms;
             }
             Self::MousePassthrough => cfg.mouse_passthrough = def.mouse_passthrough,
+            Self::PassthroughHotkey => cfg.passthrough_hotkey = def.passthrough_hotkey,
             Self::WidgetExpandEnabled => cfg.widget_expand_enabled = def.widget_expand_enabled,
             Self::TargetMonitor => cfg.target_monitor_id = def.target_monitor_id,
             Self::IslandPosition => cfg.island_position = def.island_position,
@@ -1081,6 +1084,7 @@ pub enum ControlId {
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
     ToggleMousePassthrough,
+    BtnPassthroughHotkey,
     ToggleWidgetExpand,
     ToggleResourceWidget,
     ToggleResourceCpu,
@@ -1228,6 +1232,7 @@ pub struct SettingsWindow {
     last_tele_priv_tenth: u32,
     last_tele_fps: u32,
     focused_input: Option<WeatherInputField>,
+    capturing_passthrough_hotkey: bool,
     city_query_buf: String,
     city_candidates: Vec<WeatherCityCandidate>,
     city_search_pending: bool,
@@ -1372,6 +1377,7 @@ impl SettingsWindow {
                 last_tele_priv_tenth: 0,
                 last_tele_fps: 0,
                 focused_input: None,
+                capturing_passthrough_hotkey: false,
                 city_query_buf: cfg.weather_city_name.clone(),
                 city_candidates: Vec::new(),
                 city_search_pending: false,
@@ -1676,6 +1682,9 @@ impl SettingsWindow {
             return SettingsAction::None;
         };
 
+        if hit != ControlId::BtnPassthroughHotkey {
+            self.capturing_passthrough_hotkey = false;
+        }
         if !matches!(hit, ControlId::SearchInput | ControlId::SearchClear) {
             self.search_focused = false;
         }
@@ -2096,6 +2105,13 @@ impl SettingsWindow {
                     &format!("Mouse passthrough -> {}", cfg.mouse_passthrough),
                 );
                 SettingsAction::ConfigChanged
+            }
+            ControlId::BtnPassthroughHotkey => {
+                // Record the next non-modifier key press as the global toggle combo.
+                self.capturing_passthrough_hotkey = true;
+                self.search_focused = false;
+                self.focused_input = None;
+                SettingsAction::None
             }
             ControlId::ToggleWidgetExpand => {
                 cfg.widget_expand_enabled = !cfg.widget_expand_enabled;
@@ -4323,7 +4339,7 @@ impl SettingsWindow {
         let side = cfg.island_position.is_side();
         let width_row = if side { 1.0 } else { 2.0 };
         let card_mon_h = row_h;
-        let card1_h = row_h * 4.0;
+        let card1_h = row_h * 5.0;
         let card2_h = row_h * (width_row + 3.0);
 
         let view_top = 62.0;
@@ -4429,7 +4445,39 @@ impl SettingsWindow {
 
         self.draw_divider(card1.x + 12.0, card1.y + row_h, card1.w - 24.0, theme);
 
-        let r_we = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
+        let r_hk = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
+        let hotkey_label = if self.capturing_passthrough_hotkey {
+            "请按下按键…".to_string()
+        } else if cfg.passthrough_hotkey == 0 {
+            "点击设置".to_string()
+        } else {
+            crate::config::format_hotkey(cfg.passthrough_hotkey)
+        };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r_hk, IconKind::Keyboard,
+            "穿透快捷键",
+            "录制组合键后，按下即可快速切换鼠标穿透模式",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 170.0,
+        );
+        let hk_btn = Rect {
+            x: r_hk.x + r_hk.w - 172.0,
+            y: r_hk.y + (row_h - 28.0) * 0.5,
+            w: 132.0,
+            h: 28.0,
+        };
+        push_zone_clipped(&mut self.zones, ControlId::BtnPassthroughHotkey, hk_btn);
+        draw_action_button(
+            &self.dc, &mut self.svg, hk_btn, IconKind::Keyboard,
+            &hotkey_label,
+            self.capturing_passthrough_hotkey,
+            self.hovered == Some(ControlId::BtnPassthroughHotkey),
+            theme, &self.fmt_btn,
+        );
+        self.push_reset_btn_clipped(r_hk, ResetField::PassthroughHotkey, cfg, theme, view_top);
+
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
+
+        let r_we = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r_we, IconKind::WidgetExpand,
             "功能组件展开",
@@ -4452,9 +4500,9 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r_we, ResetField::WidgetExpandEnabled, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
 
-        let r1 = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
+        let r1 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r1, IconKind::Expand,
             "展开方式",
@@ -4481,9 +4529,9 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r1, ResetField::ExpandTrigger, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
+        self.draw_divider(card1.x + 12.0, card1.y + row_h * 4.0, card1.w - 24.0, theme);
 
-        let r2 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
+        let r2 = Rect { x: card1.x, y: card1.y + row_h * 4.0, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r2, IconKind::Collapse,
             "收缩方式",
@@ -5730,6 +5778,36 @@ impl SettingsWindow {
     }
 
     pub fn on_keydown(&mut self, vk: u32, ctrl: bool, cfg: &mut AppConfig) -> (bool, bool) {
+        if self.capturing_passthrough_hotkey {
+            use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+            self.last_activity_at = Instant::now();
+            let down = |key: i32| unsafe { (GetKeyState(key) as u16 & 0x8000) != 0 };
+            if vk == 0x1B {
+                self.capturing_passthrough_hotkey = false;
+                return (true, false);
+            }
+            // Modifier-only presses keep the recorder open until the real key arrives.
+            if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C) {
+                return (false, false);
+            }
+            let mut modifiers = 0u32;
+            if down(0x11) { modifiers |= crate::config::HOTKEY_MOD_CONTROL; }
+            if down(0x12) { modifiers |= crate::config::HOTKEY_MOD_ALT; }
+            if down(0x10) { modifiers |= crate::config::HOTKEY_MOD_SHIFT; }
+            if down(0x5B) || down(0x5C) { modifiers |= crate::config::HOTKEY_MOD_WIN; }
+            // A bare global key would hijack normal typing, so require a modifier.
+            if modifiers == 0 { return (false, false); }
+            let encoded = crate::config::encode_hotkey(modifiers, vk);
+            cfg.passthrough_hotkey = encoded;
+            cfg.sanitize();
+            cfg.save();
+            self.capturing_passthrough_hotkey = false;
+            logger::info(
+                "SETTINGS",
+                &format!("Passthrough hotkey -> {}", crate::config::format_hotkey(encoded)),
+            );
+            return (true, true);
+        }
         if self.search_focused {
             match vk {
                 0x08 => { self.search_text.pop(); }

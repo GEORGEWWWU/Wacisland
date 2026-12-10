@@ -32,6 +32,63 @@ pub const LIQUID_GLASS_REFRACTION_DEFAULT: f32 = 0.80;
 pub const LIQUID_GLASS_MAGNIFY_MIN: f32 = 1.00;
 pub const LIQUID_GLASS_MAGNIFY_MAX: f32 = 1.50;
 pub const LIQUID_GLASS_MAGNIFY_DEFAULT: f32 = 1.12;
+/// Encoded global hotkey: bits 8..=15 hold MOD_* flags, bits 0..=7 hold the virtual key.
+/// 0 means unset; invalid values fall back to the default at sanitize time.
+pub const HOTKEY_MOD_ALT: u32 = 0x0001;
+pub const HOTKEY_MOD_CONTROL: u32 = 0x0002;
+pub const HOTKEY_MOD_SHIFT: u32 = 0x0004;
+pub const HOTKEY_MOD_WIN: u32 = 0x0008;
+
+pub fn encode_hotkey(modifiers: u32, vk: u32) -> u32 {
+    ((modifiers & 0xFF) << 8) | (vk & 0xFF)
+}
+
+pub fn hotkey_modifiers(encoded: u32) -> u32 {
+    (encoded >> 8) & 0xFF
+}
+
+pub fn hotkey_vk(encoded: u32) -> u32 {
+    encoded & 0xFF
+}
+
+/// Default toggle: Ctrl+Alt+P (uncommon enough to avoid most app shortcuts).
+pub fn default_passthrough_hotkey() -> u32 {
+    encode_hotkey(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x50)
+}
+
+fn sanitize_hotkey(encoded: u32) -> u32 {
+    let modifiers = hotkey_modifiers(encoded) & 0x0F;
+    let vk = hotkey_vk(encoded);
+    let valid_vk = (0x30..=0x39).contains(&vk)
+        || (0x41..=0x5A).contains(&vk)
+        || (0x70..=0x7B).contains(&vk);
+    if modifiers == 0 || !valid_vk {
+        default_passthrough_hotkey()
+    } else {
+        encode_hotkey(modifiers, vk)
+    }
+}
+
+/// Human-readable combo, e.g. "Ctrl + Alt + P".
+pub fn format_hotkey(encoded: u32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let modifiers = hotkey_modifiers(encoded);
+    if modifiers & HOTKEY_MOD_CONTROL != 0 { parts.push("Ctrl".into()); }
+    if modifiers & HOTKEY_MOD_ALT != 0 { parts.push("Alt".into()); }
+    if modifiers & HOTKEY_MOD_SHIFT != 0 { parts.push("Shift".into()); }
+    if modifiers & HOTKEY_MOD_WIN != 0 { parts.push("Win".into()); }
+    let vk = hotkey_vk(encoded);
+    let key = if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
+        (vk as u8 as char).to_string()
+    } else if (0x70..=0x7B).contains(&vk) {
+        format!("F{}", vk - 0x6F)
+    } else {
+        "?".into()
+    };
+    parts.push(key);
+    parts.join(" + ")
+}
+
 pub const UI_FONT_SIZE_PX_MIN: u32 = 9;
 pub const UI_FONT_SIZE_PX_MAX: u32 = 14;
 pub const UI_FONT_SIZE_PX_DEFAULT: u32 = 12;
@@ -309,6 +366,8 @@ pub struct AppConfig {
     pub expand_delay_ms: u32,
     pub collapse_delay_ms: u32,
     pub mouse_passthrough: bool,
+    /// Encoded global hotkey that toggles mouse passthrough (0 = disabled).
+    pub passthrough_hotkey: u32,
     pub widget_expand_enabled: bool,
     pub idle_content: IdleContent,
     pub side_idle_content: SideIdleContent,
@@ -435,6 +494,7 @@ impl Default for AppConfig {
             expand_delay_ms: 100,
             collapse_delay_ms: 300,
             mouse_passthrough: false,
+            passthrough_hotkey: default_passthrough_hotkey(),
             widget_expand_enabled: true,
             idle_content: IdleContent::Xiaoyu,
             side_idle_content: SideIdleContent::Xiaoyu,
@@ -625,6 +685,9 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
+        // A stored/garbage hotkey must never register a bare key or an unsupported key.
+        self.passthrough_hotkey = sanitize_hotkey(self.passthrough_hotkey);
+
         // Keep the custom font inside the fixed island height envelope.
         self.ui_font_family = self.ui_font_family.trim().to_string();
         self.ui_font_size_px = self
@@ -1055,6 +1118,31 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize mouse_passthrough");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize mouse_passthrough");
         assert!(parsed.mouse_passthrough);
+    }
+
+    #[test]
+    fn passthrough_hotkey_defaults_encodes_and_sanitizes() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
+        assert_eq!(hotkey_modifiers(cfg.passthrough_hotkey), HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT);
+        assert_eq!(hotkey_vk(cfg.passthrough_hotkey), 0x50);
+        assert_eq!(format_hotkey(cfg.passthrough_hotkey), "Ctrl + Alt + P");
+        assert_eq!(format_hotkey(encode_hotkey(HOTKEY_MOD_SHIFT, 0x70)), "Shift + F1");
+
+        let mut cfg = AppConfig::default();
+        cfg.passthrough_hotkey = encode_hotkey(HOTKEY_MOD_WIN | HOTKEY_MOD_SHIFT, 0x4B);
+        cfg.sanitize();
+        let json = serde_json::to_string(&cfg).expect("serialize passthrough_hotkey");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize passthrough_hotkey");
+        assert_eq!(parsed.passthrough_hotkey, encode_hotkey(HOTKEY_MOD_WIN | HOTKEY_MOD_SHIFT, 0x4B));
+
+        // Bare keys and unknown virtual keys are rejected instead of hijacking the keyboard.
+        cfg.passthrough_hotkey = encode_hotkey(0, 0x50);
+        cfg.sanitize();
+        assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
+        cfg.passthrough_hotkey = encode_hotkey(HOTKEY_MOD_ALT, 0x01);
+        cfg.sanitize();
+        assert_eq!(cfg.passthrough_hotkey, default_passthrough_hotkey());
     }
 
     #[test]

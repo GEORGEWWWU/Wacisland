@@ -184,6 +184,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::Layout,
+        "穿透快捷键",
+        "自定义全局组合键，按下即可切换鼠标穿透模式",
+    ),
+    (
+        SettingsTab::Layout,
         "功能组件展开",
         "关闭后悬停或点击任意位置均只展开媒体控制或待机显示",
     ),

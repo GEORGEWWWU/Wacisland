@@ -38,7 +38,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, ReleaseCapture, UnregisterHotKey,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
@@ -46,10 +48,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION,
     HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
     SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS, WM_ACTIVATE, WM_CLOSE,
-    WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
-    WM_WINDOWPOSCHANGING,
+    WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+    WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 use crate::audio::AudioSpectrum;
@@ -292,6 +294,41 @@ fn main() {
     }
 }
 
+const HOTKEY_TOGGLE_PASSTHROUGH: i32 = 1;
+
+/// Re-register the global passthrough hotkey on the island message window.
+/// Unregistering first guarantees a changed combo never leaves a stale binding behind.
+fn sync_passthrough_hotkey(hwnd: HWND, cfg: &AppConfig) {
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_PASSTHROUGH);
+        let encoded = cfg.passthrough_hotkey;
+        if encoded == 0 {
+            return;
+        }
+        let modifiers = windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(
+            crate::config::hotkey_modifiers(encoded),
+        );
+        let vk = crate::config::hotkey_vk(encoded);
+        match RegisterHotKey(hwnd, HOTKEY_TOGGLE_PASSTHROUGH, modifiers, vk) {
+            Ok(()) => logger::info(
+                "HOTKEY",
+                &format!(
+                    "Passthrough hotkey registered: {}",
+                    crate::config::format_hotkey(encoded)
+                ),
+            ),
+            Err(err) => logger::warn(
+                "HOTKEY",
+                &format!(
+                    "Could not register passthrough hotkey {} (possibly in use): {}",
+                    crate::config::format_hotkey(encoded),
+                    err
+                ),
+            ),
+        }
+    }
+}
+
 fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core::Result<()> {
     let cfg = AppConfig::load();
     crate::gfx::set_ui_font(&cfg.ui_font_family, cfg.ui_font_size_px);
@@ -370,6 +407,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     let startup_check = (state.cfg.auto_check_updates && !update_startup.recovered()).then(|| {
         state.settings.as_ref().map_or(HWND::default(), |settings| settings.hwnd)
     });
+    sync_passthrough_hotkey(state.island.hwnd, &state.cfg);
     APP.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
@@ -1020,6 +1058,32 @@ unsafe extern "system" fn island_wndproc(
                 }
                 handled = true;
             }
+            WM_HOTKEY => {
+                if wparam.0 as u32 == HOTKEY_TOGGLE_PASSTHROUGH as u32 {
+                    app.cfg.mouse_passthrough = !app.cfg.mouse_passthrough;
+                    app.cfg.save();
+                    logger::info(
+                        "HOTKEY",
+                        &format!("Mouse passthrough -> {} via hotkey", app.cfg.mouse_passthrough),
+                    );
+                    let snap = app.smtc.snapshot();
+                    app.lyrics.sync_media(&snap, &app.cfg);
+                    app.active_lyric = app.lyrics.current_track();
+                    app.island.mark_dirty();
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
+                    if let Some(ref mut sw) = app.settings {
+                        sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                    }
+                    handled = true;
+                }
+            }
             WM_COMMAND => {
                 let cmd_id = wparam.0 & 0xFFFF;
                 let mut cfg_dirty = false;
@@ -1093,6 +1157,9 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_CLOSE => {
+                unsafe {
+                    let _ = UnregisterHotKey(app.island.hwnd, HOTKEY_TOGGLE_PASSTHROUGH);
+                }
                 PostQuitMessage(0);
                 handled = true;
             }
@@ -1287,6 +1354,7 @@ unsafe extern "system" fn settings_wndproc(
                     }
                     SettingsAction::ConfigChanged => {
                         crate::gfx::set_ui_font(&app.cfg.ui_font_family, app.cfg.ui_font_size_px);
+                        sync_passthrough_hotkey(app.island.hwnd, &app.cfg);
                         app.toast.set_enabled(app.cfg.toast_enabled);
                         app.smtc.set_selection(
                             app.cfg.smtc_auto_select,
@@ -1391,7 +1459,7 @@ unsafe extern "system" fn settings_wndproc(
                     handled = ui_changed;
                 }
             }
-            WM_KEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let ctrl = (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
                     windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
                 ) as u16
@@ -1399,6 +1467,7 @@ unsafe extern "system" fn settings_wndproc(
                     != 0;
                 let (ui_changed, cfg_changed) = sw.on_keydown(wparam.0 as u32, ctrl, &mut app.cfg);
                 if cfg_changed {
+                    sync_passthrough_hotkey(app.island.hwnd, &app.cfg);
                     let snap = app.smtc.snapshot();
                     app.island.mark_dirty();
                     render_island(
