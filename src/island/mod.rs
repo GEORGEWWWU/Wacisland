@@ -808,7 +808,8 @@ impl IslandWindow {
     }
 
     fn sync_capture_exclusion(&mut self, cfg: &AppConfig) {
-        let want = cfg.hide_from_capture || cfg.material == GlassMaterial::LiquidGlass;
+        let want = self.is_visible
+            && (cfg.hide_from_capture || cfg.material == GlassMaterial::LiquidGlass);
         if want != self.capture_excluded {
             match crate::desktop::exclude_from_capture(self.hwnd, want) {
                 Ok(()) => {
@@ -945,6 +946,9 @@ impl IslandWindow {
             if should_show {
                 self.ensure_topmost_if_needed(None);
             }
+            // Keep display affinity synced to actual visibility so Windows 10 DWM cleanly
+            // rebinds WDA_EXCLUDEFROMCAPTURE after SW_HIDE -> SW_SHOWNOACTIVATE transitions.
+            self.sync_capture_exclusion(cfg);
             logger::info(
                 "ISLAND",
                 if should_show {

@@ -216,6 +216,7 @@ impl GlassPipeline {
 struct OutputDuplicator {
     duplication: IDXGIOutputDuplication,
     desktop_rect: RECT,
+    has_desktop_frame: bool,
 }
 
 struct FrameGuard(IDXGIOutputDuplication);
@@ -388,17 +389,19 @@ impl LiquidGlassEngine {
         let center_x = (win_rect.left + win_rect.right) / 2;
         let center_y = (win_rect.top + win_rect.bottom) / 2;
 
+        let was_attached = self.duplicator.is_some();
         if !self.ensure_duplicator(gpu, center_x, center_y) {
             return BackdropUpdate::Unavailable;
         }
+        let just_attached = !was_attached && self.duplicator.is_some();
 
         let Some(ctx) = self.ensure_context(gpu) else {
             return BackdropUpdate::Unavailable;
         };
-        let Some((duplication, out_rect)) = self
+        let Some((duplication, out_rect, mut has_desktop_frame)) = self
             .duplicator
             .as_ref()
-            .map(|dup| (dup.duplication.clone(), dup.desktop_rect))
+            .map(|dup| (dup.duplication.clone(), dup.desktop_rect, dup.has_desktop_frame))
         else {
             return BackdropUpdate::Unavailable;
         };
@@ -414,87 +417,121 @@ impl LiquidGlassEngine {
             bottom: cap_rect.bottom - out_rect.top,
         };
 
-        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource: Option<IDXGIResource> = None;
-        let timeout_ms = if self.has_valid_bg { 0 } else { 16 };
-        let acquire_hr = unsafe {
-            duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
-        };
+        // Right after DuplicateOutput() (e.g. exiting fullscreen), AcquireNextFrame often delivers
+        // an initial pointer-only / unpopulated frame with LastPresentTime == 0 whose desktop
+        // texture is all-black. Never copy that unpopulated surface; release it and retry briefly.
+        let max_attempts = if !has_desktop_frame { 3 } else { 1 };
+        for attempt in 0..max_attempts {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            let timeout_ms = if just_attached && !has_desktop_frame {
+                if attempt == 0 { 16 } else { 4 }
+            } else {
+                0
+            };
+            let acquire_hr = unsafe {
+                duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+            };
 
-        match acquire_hr {
-            Ok(()) => {
-                let _guard = FrameGuard(duplication.clone());
-                let rect_changed = self.last_capture_rect != Some(cap_rect);
-                let must_copy = !self.has_valid_bg
-                    || rect_changed
-                    || frame_touches_rect(
-                        &duplication,
-                        &frame_info,
-                        local_cap,
-                        &mut self.dirty_buf,
-                        &mut self.move_buf,
-                    );
-                if !must_copy {
+            match acquire_hr {
+                Ok(()) => {
+                    let _guard = FrameGuard(duplication.clone());
+                    if frame_info.LastPresentTime != 0 {
+                        has_desktop_frame = true;
+                        if let Some(dup) = self.duplicator.as_mut() {
+                            dup.has_desktop_frame = true;
+                        }
+                    }
+                    if !frame_has_valid_desktop_image(has_desktop_frame, frame_info.LastPresentTime)
+                    {
+                        // Unpopulated initial frame (LastPresentTime == 0 before any desktop
+                        // present). Drop _guard to release it and check for a real frame.
+                        continue;
+                    }
+                    let rect_changed = self.last_capture_rect != Some(cap_rect);
+                    let must_copy = !self.has_valid_bg
+                        || rect_changed
+                        || frame_touches_rect(
+                            &duplication,
+                            &frame_info,
+                            local_cap,
+                            &mut self.dirty_buf,
+                            &mut self.move_buf,
+                        );
+                    if !must_copy {
+                        return BackdropUpdate::Unchanged;
+                    }
+                    let Some(res) = resource else {
+                        return BackdropUpdate::Unchanged;
+                    };
+                    let Ok(desktop_tex) = res.cast::<ID3D11Texture2D>() else {
+                        return BackdropUpdate::Unchanged;
+                    };
+                    let valid_w = (cap_rect.right - cap_rect.left) as u32;
+                    let valid_h = (cap_rect.bottom - cap_rect.top) as u32;
+                    if !self.ensure_bg_texture(gpu, valid_w, valid_h) {
+                        return BackdropUpdate::Unavailable;
+                    }
+                    let Some(bg_tex) = self.bg_tex.as_ref() else {
+                        return BackdropUpdate::Unavailable;
+                    };
+                    let src_box = D3D11_BOX {
+                        left: local_cap.left as u32,
+                        top: local_cap.top as u32,
+                        front: 0,
+                        right: local_cap.right as u32,
+                        bottom: local_cap.bottom as u32,
+                        back: 1,
+                    };
+                    unsafe {
+                        ctx.CopySubresourceRegion(
+                            bg_tex,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &desktop_tex,
+                            0,
+                            Some(&src_box),
+                        );
+                    }
+                    self.bg_origin = (cap_rect.left, cap_rect.top);
+                    self.bg_valid_size = (valid_w, valid_h);
+                    self.has_valid_bg = true;
+                    self.last_capture_rect = Some(cap_rect);
+                    return BackdropUpdate::Updated;
+                }
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     return BackdropUpdate::Unchanged;
                 }
-                let Some(res) = resource else {
-                    return BackdropUpdate::Unchanged;
-                };
-                let Ok(desktop_tex) = res.cast::<ID3D11Texture2D>() else {
-                    return BackdropUpdate::Unchanged;
-                };
-                let valid_w = (cap_rect.right - cap_rect.left) as u32;
-                let valid_h = (cap_rect.bottom - cap_rect.top) as u32;
-                if !self.ensure_bg_texture(gpu, valid_w, valid_h) {
+                Err(err)
+                    if err.code() == DXGI_ERROR_ACCESS_LOST
+                        || err.code() == DXGI_ERROR_SESSION_DISCONNECTED
+                        || err.code() == E_ACCESSDENIED =>
+                {
+                    if !self.logged_unavailable {
+                        logger::warn(
+                            "GFX",
+                            &format!("Liquid glass DXGI duplication lost ({err}); retrying shortly"),
+                        );
+                        self.logged_unavailable = true;
+                    }
+                    self.duplicator = None;
+                    self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
                     return BackdropUpdate::Unavailable;
                 }
-                let Some(bg_tex) = self.bg_tex.as_ref() else {
+                Err(err) => {
+                    if !self.logged_unavailable {
+                        logger::warn("GFX", &format!("Liquid glass AcquireNextFrame failed: {err}"));
+                        self.logged_unavailable = true;
+                    }
+                    self.duplicator = None;
+                    self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
                     return BackdropUpdate::Unavailable;
-                };
-                let src_box = D3D11_BOX {
-                    left: local_cap.left as u32,
-                    top: local_cap.top as u32,
-                    front: 0,
-                    right: local_cap.right as u32,
-                    bottom: local_cap.bottom as u32,
-                    back: 1,
-                };
-                unsafe {
-                    ctx.CopySubresourceRegion(bg_tex, 0, 0, 0, 0, &desktop_tex, 0, Some(&src_box));
                 }
-                self.bg_origin = (cap_rect.left, cap_rect.top);
-                self.bg_valid_size = (valid_w, valid_h);
-                self.has_valid_bg = true;
-                self.last_capture_rect = Some(cap_rect);
-                BackdropUpdate::Updated
-            }
-            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => BackdropUpdate::Unchanged,
-            Err(err)
-                if err.code() == DXGI_ERROR_ACCESS_LOST
-                    || err.code() == DXGI_ERROR_SESSION_DISCONNECTED
-                    || err.code() == E_ACCESSDENIED =>
-            {
-                if !self.logged_unavailable {
-                    logger::warn(
-                        "GFX",
-                        &format!("Liquid glass DXGI duplication lost ({err}); retrying shortly"),
-                    );
-                    self.logged_unavailable = true;
-                }
-                self.duplicator = None;
-                self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
-                BackdropUpdate::Unavailable
-            }
-            Err(err) => {
-                if !self.logged_unavailable {
-                    logger::warn("GFX", &format!("Liquid glass AcquireNextFrame failed: {err}"));
-                    self.logged_unavailable = true;
-                }
-                self.duplicator = None;
-                self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
-                BackdropUpdate::Unavailable
             }
         }
+        BackdropUpdate::Unchanged
     }
 
     fn ensure_duplicator(&mut self, gpu: &GpuContext, center_x: i32, center_y: i32) -> bool {
@@ -567,6 +604,7 @@ impl LiquidGlassEngine {
                 self.duplicator = Some(OutputDuplicator {
                     duplication,
                     desktop_rect,
+                    has_desktop_frame: false,
                 });
                 self.retry_after = None;
                 self.logged_unavailable = false;
@@ -889,6 +927,10 @@ fn clamp_capture_rect(win_rect: RECT, reach_px: i32, out_rect: RECT) -> RECT {
         right: (win_rect.right + reach_px).clamp(out_rect.left, out_rect.right),
         bottom: (win_rect.bottom + reach_px).clamp(out_rect.top, out_rect.bottom),
     }
+}
+
+fn frame_has_valid_desktop_image(duplicator_has_frame: bool, last_present_time: i64) -> bool {
+    duplicator_has_frame || last_present_time != 0
 }
 
 fn frame_touches_rect(
@@ -1411,5 +1453,18 @@ mod tests {
             ws2 - ws0,
             priv2 - priv0,
         );
+    }
+
+    #[test]
+    fn dda_rejects_unpopulated_initial_zero_present_time_frame() {
+        // Fresh OutputDuplicator before any desktop frame is presented: LastPresentTime == 0
+        // corresponds to an unpopulated all-black surface and must never be copied.
+        assert!(!frame_has_valid_desktop_image(false, 0));
+        // Once DWM presents a real desktop frame, it is valid.
+        assert!(frame_has_valid_desktop_image(false, 123_456));
+        // After at least one presented frame has populated the duplication surface, pointer-only
+        // updates (LastPresentTime == 0) still have a valid cached desktop surface for crop/resize.
+        assert!(frame_has_valid_desktop_image(true, 0));
+        assert!(frame_has_valid_desktop_image(true, 999_999));
     }
 }
