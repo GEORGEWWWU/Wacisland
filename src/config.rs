@@ -67,6 +67,43 @@ pub enum ExpandTrigger {
     Click,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WidgetExpandMode {
+    #[default]
+    Expandable,
+    PageOnly,
+    Disabled,
+}
+
+impl WidgetExpandMode {
+    pub const ALL: [Self; 3] = [Self::Expandable, Self::PageOnly, Self::Disabled];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Expandable => "可展开",
+            Self::PageOnly => "仅翻页",
+            Self::Disabled => "不交互",
+        }
+    }
+}
+
+fn deserialize_widget_expand_mode<'de, D>(deserializer: D) -> Result<WidgetExpandMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Mode(WidgetExpandMode),
+        LegacyBool(bool),
+    }
+    match Raw::deserialize(deserializer)? {
+        Raw::Mode(m) => Ok(m),
+        Raw::LegacyBool(true) => Ok(WidgetExpandMode::Expandable),
+        Raw::LegacyBool(false) => Ok(WidgetExpandMode::Disabled),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollapseTrigger {
     Leave,
@@ -312,7 +349,11 @@ pub struct AppConfig {
     /// Settings navigation order, including disabled widgets; independent of island layout.
     pub sidebar_order: Vec<WidgetKind>,
     pub resource_widget_enabled: bool,
-    pub resource_expand_enabled: bool,
+    #[serde(
+        alias = "resource_expand_enabled",
+        deserialize_with = "deserialize_widget_expand_mode"
+    )]
+    pub resource_expand_mode: WidgetExpandMode,
     pub resource_show_cpu: bool,
     pub resource_show_gpu: bool,
     pub resource_gpu_id: String,
@@ -320,13 +361,21 @@ pub struct AppConfig {
     pub resource_style: ResourceWidgetStyle,
     pub resource_expanded_style: ResourceExpandedStyle,
     pub network_widget_enabled: bool,
-    pub network_expand_enabled: bool,
+    #[serde(
+        alias = "network_expand_enabled",
+        deserialize_with = "deserialize_widget_expand_mode"
+    )]
+    pub network_expand_mode: WidgetExpandMode,
     pub network_show_download: bool,
     pub network_show_upload: bool,
     pub network_style: NetworkWidgetStyle,
     pub network_expanded_style: NetworkExpandedStyle,
     pub weather_widget_enabled: bool,
-    pub weather_expand_enabled: bool,
+    #[serde(
+        alias = "weather_expand_enabled",
+        deserialize_with = "deserialize_widget_expand_mode"
+    )]
+    pub weather_expand_mode: WidgetExpandMode,
     pub weather_provider: WeatherProvider,
     pub weather_auto_location: bool,
     pub weather_city_name: String,
@@ -409,7 +458,7 @@ impl Default for AppConfig {
             widget_order: Vec::new(),
             sidebar_order: WidgetKind::ALL.to_vec(),
             resource_widget_enabled: false,
-            resource_expand_enabled: true,
+            resource_expand_mode: WidgetExpandMode::Expandable,
             resource_show_cpu: true,
             resource_show_gpu: true,
             resource_gpu_id: String::new(),
@@ -417,13 +466,13 @@ impl Default for AppConfig {
             resource_style: ResourceWidgetStyle::Rings,
             resource_expanded_style: ResourceExpandedStyle::TriRings,
             network_widget_enabled: false,
-            network_expand_enabled: true,
+            network_expand_mode: WidgetExpandMode::Expandable,
             network_show_download: true,
             network_show_upload: true,
             network_style: NetworkWidgetStyle::Stacked,
             network_expanded_style: NetworkExpandedStyle::LiveGraph,
             weather_widget_enabled: false,
-            weather_expand_enabled: true,
+            weather_expand_mode: WidgetExpandMode::Expandable,
             weather_provider: WeatherProvider::OpenMeteo,
             weather_auto_location: true,
             weather_city_name: String::new(),
@@ -442,16 +491,26 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn widget_expand_enabled_for(&self, kind: WidgetKind) -> bool {
+    pub fn widget_expand_mode_for(&self, kind: WidgetKind) -> WidgetExpandMode {
         match kind {
-            WidgetKind::Resource => self.resource_expand_enabled,
-            WidgetKind::Network => self.network_expand_enabled,
-            WidgetKind::Weather => self.weather_expand_enabled,
+            WidgetKind::Resource => self.resource_expand_mode,
+            WidgetKind::Network => self.network_expand_mode,
+            WidgetKind::Weather => self.weather_expand_mode,
         }
     }
 
-    pub fn can_expand_widget(&self, kind: WidgetKind) -> bool {
-        self.widget_expand_enabled && self.widget_expand_enabled_for(kind)
+    /// True if hovering/clicking this widget on the compact pill directly opens its expanded card.
+    pub fn can_direct_expand_widget(&self, kind: WidgetKind) -> bool {
+        self.widget_expand_enabled && self.widget_expand_mode_for(kind) == WidgetExpandMode::Expandable
+    }
+
+    /// True if this widget can be reached by paging between expanded cards.
+    pub fn can_page_widget(&self, kind: WidgetKind) -> bool {
+        self.widget_expand_enabled
+            && matches!(
+                self.widget_expand_mode_for(kind),
+                WidgetExpandMode::Expandable | WidgetExpandMode::PageOnly
+            )
     }
 
     pub fn shows_xiaoyu(&self) -> bool {
@@ -977,24 +1036,42 @@ mod tests {
     fn widget_expand_enabled_defaults_on_and_round_trips() {
         let mut cfg = AppConfig::default();
         assert!(cfg.widget_expand_enabled);
-        assert!(cfg.can_expand_widget(WidgetKind::Resource));
-        assert!(cfg.can_expand_widget(WidgetKind::Network));
-        assert!(cfg.can_expand_widget(WidgetKind::Weather));
+        assert!(cfg.can_direct_expand_widget(WidgetKind::Resource));
+        assert!(cfg.can_page_widget(WidgetKind::Resource));
+        assert!(cfg.can_direct_expand_widget(WidgetKind::Network));
+        assert!(cfg.can_direct_expand_widget(WidgetKind::Weather));
 
-        cfg.weather_expand_enabled = false;
-        assert!(!cfg.can_expand_widget(WidgetKind::Weather));
-        assert!(cfg.can_expand_widget(WidgetKind::Resource));
+        // PageOnly: no direct compact expand, but still participates in paging
+        cfg.network_expand_mode = WidgetExpandMode::PageOnly;
+        assert!(!cfg.can_direct_expand_widget(WidgetKind::Network));
+        assert!(cfg.can_page_widget(WidgetKind::Network));
 
+        // Disabled: neither direct expand nor paging
+        cfg.weather_expand_mode = WidgetExpandMode::Disabled;
+        assert!(!cfg.can_direct_expand_widget(WidgetKind::Weather));
+        assert!(!cfg.can_page_widget(WidgetKind::Weather));
+
+        // Global toggle off disables both direct expand and paging for all widgets
         cfg.widget_expand_enabled = false;
-        assert!(!cfg.can_expand_widget(WidgetKind::Resource));
+        assert!(!cfg.can_direct_expand_widget(WidgetKind::Resource));
+        assert!(!cfg.can_page_widget(WidgetKind::Resource));
+        assert!(!cfg.can_page_widget(WidgetKind::Network));
 
         let json = serde_json::to_string(&cfg).expect("serialize widget_expand_enabled");
         let parsed: AppConfig =
             serde_json::from_str(&json).expect("deserialize widget_expand_enabled");
         assert!(!parsed.widget_expand_enabled);
-        assert!(parsed.resource_expand_enabled);
-        assert!(parsed.network_expand_enabled);
-        assert!(!parsed.weather_expand_enabled);
+        assert_eq!(parsed.resource_expand_mode, WidgetExpandMode::Expandable);
+        assert_eq!(parsed.network_expand_mode, WidgetExpandMode::PageOnly);
+        assert_eq!(parsed.weather_expand_mode, WidgetExpandMode::Disabled);
+
+        // Legacy bool alias backward compatibility
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"resource_expand_enabled":false,"weather_expand_enabled":true}"#,
+        )
+        .expect("deserialize legacy bool");
+        assert_eq!(legacy.resource_expand_mode, WidgetExpandMode::Disabled);
+        assert_eq!(legacy.weather_expand_mode, WidgetExpandMode::Expandable);
     }
 
     #[test]

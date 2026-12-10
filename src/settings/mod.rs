@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{
     AppConfig, AutoHideAction, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
     IslandPosition, LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode,
-    ToastSound, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
+    ToastSound, WidgetExpandMode, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
     ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX,
     LIQUID_GLASS_BG_OPACITY_MIN, LIQUID_GLASS_MAGNIFY_MAX, LIQUID_GLASS_MAGNIFY_MIN,
     LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX,
@@ -215,7 +215,7 @@ impl DropdownKind {
                 "沉浸气象宫格",
             ],
             Self::ResourceExpandMode | Self::NetworkExpandMode | Self::WeatherExpandMode => {
-                &["可展开", "不交互"]
+                &["可展开", "仅翻页", "不交互"]
             }
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
             Self::UiFont => &["系统默认"],
@@ -337,9 +337,18 @@ impl DropdownKind {
                 .iter()
                 .position(|&s| s == cfg.weather_expanded_style)
                 .unwrap_or(0),
-            Self::ResourceExpandMode => usize::from(!cfg.resource_expand_enabled),
-            Self::NetworkExpandMode => usize::from(!cfg.network_expand_enabled),
-            Self::WeatherExpandMode => usize::from(!cfg.weather_expand_enabled),
+            Self::ResourceExpandMode => WidgetExpandMode::ALL
+                .iter()
+                .position(|&m| m == cfg.resource_expand_mode)
+                .unwrap_or(0),
+            Self::NetworkExpandMode => WidgetExpandMode::ALL
+                .iter()
+                .position(|&m| m == cfg.network_expand_mode)
+                .unwrap_or(0),
+            Self::WeatherExpandMode => WidgetExpandMode::ALL
+                .iter()
+                .position(|&m| m == cfg.weather_expand_mode)
+                .unwrap_or(0),
             Self::ResourceGpu => 0,
         }
     }
@@ -598,24 +607,27 @@ impl DropdownKind {
                 }
             }
             Self::ResourceExpandMode => {
-                let v = idx == 0;
-                if cfg.resource_expand_enabled != v {
-                    cfg.resource_expand_enabled = v;
-                    return true;
+                if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
+                    if cfg.resource_expand_mode != v {
+                        cfg.resource_expand_mode = v;
+                        return true;
+                    }
                 }
             }
             Self::NetworkExpandMode => {
-                let v = idx == 0;
-                if cfg.network_expand_enabled != v {
-                    cfg.network_expand_enabled = v;
-                    return true;
+                if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
+                    if cfg.network_expand_mode != v {
+                        cfg.network_expand_mode = v;
+                        return true;
+                    }
                 }
             }
             Self::WeatherExpandMode => {
-                let v = idx == 0;
-                if cfg.weather_expand_enabled != v {
-                    cfg.weather_expand_enabled = v;
-                    return true;
+                if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
+                    if cfg.weather_expand_mode != v {
+                        cfg.weather_expand_mode = v;
+                        return true;
+                    }
                 }
             }
             // Handled by SettingsWindow::on_lbutton_down with the dynamic font list.
@@ -790,7 +802,7 @@ impl ResetField {
             Self::ResourceWidgetEnabled => {
                 cfg.resource_widget_enabled != def.resource_widget_enabled
                     || (cfg.widget_expand_enabled
-                        && cfg.resource_expand_enabled != def.resource_expand_enabled)
+                        && cfg.resource_expand_mode != def.resource_expand_mode)
             }
             Self::ResourceShowCpu => cfg.resource_show_cpu != def.resource_show_cpu,
             Self::ResourceShowGpu => cfg.resource_show_gpu != def.resource_show_gpu,
@@ -803,7 +815,7 @@ impl ResetField {
             Self::NetworkWidgetEnabled => {
                 cfg.network_widget_enabled != def.network_widget_enabled
                     || (cfg.widget_expand_enabled
-                        && cfg.network_expand_enabled != def.network_expand_enabled)
+                        && cfg.network_expand_mode != def.network_expand_mode)
             }
             Self::NetworkShowDownload => cfg.network_show_download != def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload != def.network_show_upload,
@@ -812,7 +824,7 @@ impl ResetField {
             Self::WeatherWidgetEnabled => {
                 cfg.weather_widget_enabled != def.weather_widget_enabled
                     || (cfg.widget_expand_enabled
-                        && cfg.weather_expand_enabled != def.weather_expand_enabled)
+                        && cfg.weather_expand_mode != def.weather_expand_mode)
             }
             Self::WeatherProvider => cfg.weather_provider != def.weather_provider,
             Self::WeatherLocation => {
@@ -919,7 +931,7 @@ impl ResetField {
             Self::SpringBounce => cfg.spring_bounce = def.spring_bounce,
             Self::ResourceWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Resource, def.resource_widget_enabled);
-                cfg.resource_expand_enabled = def.resource_expand_enabled;
+                cfg.resource_expand_mode = def.resource_expand_mode;
             }
             Self::ResourceShowCpu => cfg.resource_show_cpu = def.resource_show_cpu,
             Self::ResourceShowGpu => cfg.resource_show_gpu = def.resource_show_gpu,
@@ -931,7 +943,7 @@ impl ResetField {
             }
             Self::NetworkWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Network, def.network_widget_enabled);
-                cfg.network_expand_enabled = def.network_expand_enabled;
+                cfg.network_expand_mode = def.network_expand_mode;
             }
             Self::NetworkShowDownload => cfg.network_show_download = def.network_show_download,
             Self::NetworkShowUpload => cfg.network_show_upload = def.network_show_upload,
@@ -939,7 +951,7 @@ impl ResetField {
             Self::NetworkExpandedStyle => cfg.network_expanded_style = def.network_expanded_style,
             Self::WeatherWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Weather, def.weather_widget_enabled);
-                cfg.weather_expand_enabled = def.weather_expand_enabled;
+                cfg.weather_expand_mode = def.weather_expand_mode;
             }
             Self::WeatherProvider => cfg.weather_provider = def.weather_provider,
             Self::WeatherLocation => {
@@ -4932,7 +4944,7 @@ impl SettingsWindow {
                     &self.dc,
                     &mut self.svg,
                     dd_exp,
-                    if cfg.resource_expand_enabled { "可展开" } else { "不交互" },
+                    cfg.resource_expand_mode.label_zh(),
                     self.hovered == Some(ControlId::Dropdown(DropdownKind::ResourceExpandMode)),
                     self.open_dropdown
                         .is_some_and(|(k, _)| k == DropdownKind::ResourceExpandMode),
@@ -5349,7 +5361,7 @@ impl SettingsWindow {
                     &self.dc,
                     &mut self.svg,
                     dd_exp,
-                    if cfg.network_expand_enabled { "可展开" } else { "不交互" },
+                    cfg.network_expand_mode.label_zh(),
                     self.hovered == Some(ControlId::Dropdown(DropdownKind::NetworkExpandMode)),
                     self.open_dropdown
                         .is_some_and(|(k, _)| k == DropdownKind::NetworkExpandMode),
@@ -5805,7 +5817,7 @@ impl SettingsWindow {
                 &self.dc,
                 &mut self.svg,
                 dd_exp,
-                if cfg.weather_expand_enabled { "可展开" } else { "不交互" },
+                cfg.weather_expand_mode.label_zh(),
                 self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherExpandMode)),
                 self.open_dropdown
                     .is_some_and(|(k, _)| k == DropdownKind::WeatherExpandMode),

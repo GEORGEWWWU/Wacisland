@@ -144,7 +144,7 @@ pub(super) fn build_expanded_pages(
 
     if !side_mode {
         for kind in crate::widgets::visible_widgets(cfg).into_iter().flatten() {
-            if cfg.can_expand_widget(kind) {
+            if cfg.can_page_widget(kind) {
                 pages.push(ExpandedPage::Widget(kind));
             }
         }
@@ -1554,7 +1554,7 @@ impl IslandWindow {
                 if !cfg.island_position.is_side() {
                     layout
                         .widget_at(lx, ly)
-                        .filter(|&wk| cfg.can_expand_widget(wk))
+                        .filter(|&wk| cfg.can_direct_expand_widget(wk))
                         .map_or(
                             crate::widgets::ExpandedTarget::Base,
                             crate::widgets::ExpandedTarget::Widget,
@@ -1875,7 +1875,7 @@ impl IslandWindow {
                         self.renderer
                             .layout
                             .widget_at(lx, ly)
-                            .filter(|&wk| cfg.can_expand_widget(wk))
+                            .filter(|&wk| cfg.can_direct_expand_widget(wk))
                             .map_or(
                                 crate::widgets::ExpandedTarget::Base,
                                 crate::widgets::ExpandedTarget::Widget,
@@ -2325,7 +2325,7 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Network => cfg.network_widget_enabled,
                 crate::widgets::WidgetKind::Weather => cfg.weather_widget_enabled,
             };
-            if side_mode || !enabled || !cfg.can_expand_widget(wk) {
+            if side_mode || !enabled || !cfg.can_page_widget(wk) {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
             }
         }
@@ -3153,8 +3153,11 @@ mod pager_tests {
         cfg.set_widget_enabled(WidgetKind::Weather, true);
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Network, true);
-        // Disable interaction on Resource -> must be excluded from paging!
-        cfg.resource_expand_enabled = false;
+        // Disable interaction on Resource -> excluded from paging; PageOnly on Network -> included!
+        cfg.resource_expand_mode = crate::config::WidgetExpandMode::Disabled;
+        cfg.network_expand_mode = crate::config::WidgetExpandMode::PageOnly;
+        assert!(!cfg.can_direct_expand_widget(WidgetKind::Network));
+        assert!(cfg.can_page_widget(WidgetKind::Network));
 
         let mut media = mock_media("a.exe", "Track A");
         media.available_sessions = vec![
