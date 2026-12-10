@@ -1582,16 +1582,27 @@ impl IslandWindow {
 
         let inside = layout.contains(lx, ly, if self.pointer_inside_pill { 3.0 } else { 0.0 });
 
-        // Once the pointer enters the expanded pill's final horizontal span, retire the
-        // pre-expand compact-wing bridge so later leaves collapse normally.
-        if self.expanded && inside && self.morph_spring.target > 0.5 {
+        // Once the pointer enters the expanded pill's final span (after any active page swap),
+        // retire the pre-expand / pre-page hover bridge so later leaves collapse normally.
+        if self.expanded && inside && self.morph_spring.target > 0.5 && !self.pager.is_active() {
             let pill_center_x = layout.pill.x + layout.pill.w * 0.5;
             let expanded_half_w = self.width_spring.target * 0.5;
             let in_final_shape = if cfg.island_position.is_side() {
                 (ly - (layout.pill.y + layout.pill.h * 0.5)).abs()
                     <= (self.height_spring.target * 0.5 - 2.0).max(0.0)
             } else {
-                (lx - pill_center_x).abs() <= (expanded_half_w - 2.0).max(0.0)
+                let in_x = (lx - pill_center_x).abs() <= (expanded_half_w - 2.0).max(0.0);
+                let in_y = match cfg.island_position {
+                    IslandPosition::Bottom => {
+                        let bottom = layout.pill.y + layout.pill.h;
+                        ly >= bottom - self.height_spring.target + 2.0 && ly <= bottom
+                    }
+                    _ => {
+                        ly >= layout.pill.y
+                            && ly <= layout.pill.y + self.height_spring.target - 2.0
+                    }
+                };
+                in_x && in_y
             };
             if in_final_shape {
                 self.expand_hover_bridge = None;
@@ -1878,6 +1889,19 @@ impl IslandWindow {
                 let Some(next_page) = step_expanded_page(&pages, cur_idx, dir) else {
                     return IslandEvent::None;
                 };
+                // Preserve current card footprint as hover bridge so paging from a wider/taller
+                // card to a smaller card never triggers accidental mouse-leave collapse.
+                if let Some(cur_rect) = self.current_pill_screen_rect() {
+                    self.expand_hover_bridge = Some(match self.expand_hover_bridge {
+                        Some(prev) => RECT {
+                            left: prev.left.min(cur_rect.left),
+                            top: prev.top.min(cur_rect.top),
+                            right: prev.right.max(cur_rect.right),
+                            bottom: prev.bottom.max(cur_rect.bottom),
+                        },
+                        None => cur_rect,
+                    });
+                }
                 self.dirty = true;
                 match next_page {
                     ExpandedPage::MediaSession(source_id) => {

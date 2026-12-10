@@ -1927,6 +1927,7 @@ pub struct WidgetRenderer {
     fmt_exp_tiny_left: IDWriteTextFormat,
     fmt_exp_sub: IDWriteTextFormat,
     fmt_exp_center: IDWriteTextFormat,
+    fmt_exp_btn: IDWriteTextFormat,
     fmt_clip_wrap: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
 
@@ -2027,7 +2028,7 @@ impl WidgetRenderer {
         )?;
         let fmt_exp_hdr_bold = gpu.create_text_format(
             font,
-            12.2,
+            13.2,
             DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2067,7 +2068,15 @@ impl WidgetRenderer {
         )?;
         let fmt_exp_center = gpu.create_text_format(
             font,
-            10.5,
+            11.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?;
+        let fmt_exp_btn = gpu.create_text_format(
+            font,
+            12.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2115,6 +2124,7 @@ impl WidgetRenderer {
             fmt_exp_tiny_left,
             fmt_exp_sub,
             fmt_exp_center,
+            fmt_exp_btn,
             fmt_clip_wrap,
             round_stroke,
             ring_arcs: Default::default(),
@@ -2464,42 +2474,43 @@ impl WidgetRenderer {
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
 
         // Top bar (strictly stops before pill.w - 44dp settings gear safe area; gear occupies y = 12..36)
-        let hdr_y = pill.y + 15.0;
-        self.draw_flat_clipboard_icon(dc, brush, pill.x + pad_x + 6.0, hdr_y + 8.5, 11.5, fg);
+        let hdr_y = pill.y + 13.0;
+        self.draw_flat_clipboard_icon(dc, brush, pill.x + pad_x + 6.5, hdr_y + 11.0, 12.5, fg);
         self.draw_direct_text(
             dc,
             "剪贴板",
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x + 15.0, y: hdr_y, w: 46.0, h: 17.0 },
+            Rect { x: pill.x + pad_x + 16.0, y: hdr_y + 1.0, w: 50.0, h: 20.0 },
             brush,
             fg,
         );
 
-        // Flat monochrome filter pills: 全部 / 固定
-        let f_all = Rect { x: pill.x + pad_x + 62.0, y: hdr_y + 0.5, w: 34.0, h: 16.5 };
-        let f_pin = Rect { x: f_all.x + f_all.w + 5.0, y: hdr_y + 0.5, w: 34.0, h: 16.5 };
+        // Flat monochrome filter pills: 全部 / 固定 (12.5dp SemiBold, crisp 44x22dp buttons)
+        let f_all = Rect { x: pill.x + pad_x + 68.0, y: hdr_y, w: 44.0, h: 22.0 };
+        let f_pin = Rect { x: f_all.x + f_all.w + 6.0, y: hdr_y, w: 44.0, h: 22.0 };
         layout.zones.push((ClipboardHit::FilterAll, f_all));
         layout.zones.push((ClipboardHit::FilterPinned, f_pin));
         for (rect, label, active, hit_kind) in [
             (f_all, "全部", !pinned_only, ClipboardHit::FilterAll),
             (f_pin, "固定", pinned_only, ClipboardHit::FilterPinned),
         ] {
-            let rr = D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: 5.0, radiusY: 5.0 };
+            let rr = D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: 6.0, radiusY: 6.0 };
+            let txt_r = Rect { y: rect.y - 0.5, ..rect };
             if active {
                 unsafe {
                     brush.SetColor(&inv_bg);
                     dc.FillRoundedRectangle(&rr, brush);
                 }
-                self.draw_direct_text(dc, label, &self.fmt_exp_tiny_center, rect, brush, inv_fg);
+                self.draw_direct_text(dc, label, &self.fmt_exp_btn, txt_r, brush, inv_fg);
             } else {
                 let (bg, rim) = surface_col(hover == hit_kind, false);
                 unsafe {
                     brush.SetColor(&bg);
                     dc.FillRoundedRectangle(&rr, brush);
                     brush.SetColor(&rim);
-                    dc.DrawRoundedRectangle(&rr, brush, 0.75, None);
+                    dc.DrawRoundedRectangle(&rr, brush, 0.8, None);
                 }
-                self.draw_direct_text(dc, label, &self.fmt_exp_tiny_center, rect, brush, muted);
+                self.draw_direct_text(dc, label, &self.fmt_exp_btn, txt_r, brush, muted);
             }
         }
 
@@ -2509,27 +2520,27 @@ impl WidgetRenderer {
             self.draw_direct_text(
                 dc,
                 "已复制",
-                &self.fmt_exp_right_sub,
-                Rect { x: right_end - 44.0, y: hdr_y + 1.0, w: 44.0, h: 15.0 },
+                &self.fmt_exp_btn,
+                Rect { x: right_end - 48.0, y: hdr_y - 0.5, w: 48.0, h: 22.0 },
                 brush,
                 fg,
             );
         } else if clip.total_count() > clip.pinned_count() {
-            let clr_r = Rect { x: right_end - 34.0, y: hdr_y + 0.5, w: 34.0, h: 16.5 };
+            let clr_r = Rect { x: right_end - 44.0, y: hdr_y, w: 44.0, h: 22.0 };
             layout.zones.push((ClipboardHit::ClearUnpinned, clr_r));
             let (bg, rim) = surface_col(hover == ClipboardHit::ClearUnpinned, false);
             unsafe {
-                let rr = D2D1_ROUNDED_RECT { rect: clr_r.d2d(), radiusX: 5.0, radiusY: 5.0 };
+                let rr = D2D1_ROUNDED_RECT { rect: clr_r.d2d(), radiusX: 6.0, radiusY: 6.0 };
                 brush.SetColor(&bg);
                 dc.FillRoundedRectangle(&rr, brush);
                 brush.SetColor(&rim);
-                dc.DrawRoundedRectangle(&rr, brush, 0.75, None);
+                dc.DrawRoundedRectangle(&rr, brush, 0.8, None);
             }
             self.draw_direct_text(
                 dc,
                 "清空",
-                &self.fmt_exp_tiny_center,
-                clr_r,
+                &self.fmt_exp_btn,
+                Rect { y: clr_r.y - 0.5, ..clr_r },
                 brush,
                 if hover == ClipboardHit::ClearUnpinned { fg } else { muted },
             );
