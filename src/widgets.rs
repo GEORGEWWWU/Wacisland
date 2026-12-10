@@ -3250,22 +3250,6 @@ impl WidgetRenderer {
         } else {
             rgba(0.0, 0.0, 0.0, 0.09 * alpha)
         };
-        let hairline = if is_dark {
-            rgba(1.0, 1.0, 1.0, 0.09 * alpha)
-        } else {
-            rgba(0.0, 0.0, 0.0, 0.08 * alpha)
-        };
-        // Clean 0.75dp glass hairline below header (zero nested sub-card containers!)
-        unsafe {
-            brush.SetColor(&hairline);
-            dc.DrawLine(
-                D2D_POINT_2F { x: pill.x + pad_x, y: pill.y + 39.0 },
-                D2D_POINT_2F { x: pill.x + pill.w - pad_x, y: pill.y + 39.0 },
-                brush,
-                0.75,
-                None,
-            );
-        }
 
         if batt.devices.is_empty() {
             self.draw_direct_text(
@@ -3302,18 +3286,6 @@ impl WidgetRenderer {
                         w: cw,
                         h: body_h,
                     };
-                    if i > 0 {
-                        unsafe {
-                            brush.SetColor(&hairline);
-                            dc.DrawLine(
-                                D2D_POINT_2F { x: cr.x, y: body_top + 10.0 },
-                                D2D_POINT_2F { x: cr.x, y: body_top + body_h - 8.0 },
-                                brush,
-                                0.75,
-                                None,
-                            );
-                        }
-                    }
                     let accent = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
                     let cx = cr.x + cr.w * 0.5;
                     let ring_cy = cr.y + 27.0;
@@ -3354,18 +3326,6 @@ impl WidgetRenderer {
                         w: inner_w,
                         h: row_h,
                     };
-                    if i > 0 {
-                        unsafe {
-                            brush.SetColor(&hairline);
-                            dc.DrawLine(
-                                D2D_POINT_2F { x: rr.x, y: rr.y },
-                                D2D_POINT_2F { x: rr.x + rr.w, y: rr.y },
-                                brush,
-                                0.75,
-                                None,
-                            );
-                        }
-                    }
                     let accent = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
                     let cy = rr.y + rr.h * 0.5;
                     self.draw_battery_device_glyph(dc, brush, dev.kind, rr.x + 9.0, cy, 5.4, fg);
@@ -3454,17 +3414,6 @@ impl WidgetRenderer {
                 let lr = Rect { x: pill.x + pad_x, y: body_top, w: left_w - 6.0, h: body_h };
                 let hero_accent = battery_semantic_color(hero.percent, hero.charging, is_dark, alpha);
 
-                unsafe {
-                    brush.SetColor(&hairline);
-                    dc.DrawLine(
-                        D2D_POINT_2F { x: pill.x + pad_x + left_w + 2.0, y: body_top + 6.0 },
-                        D2D_POINT_2F { x: pill.x + pad_x + left_w + 2.0, y: body_top + body_h - 6.0 },
-                        brush,
-                        0.75,
-                        None,
-                    );
-                }
-
                 let num_s = format!("{}", hero.percent);
                 self.draw_direct_text(
                     dc,
@@ -3532,18 +3481,6 @@ impl WidgetRenderer {
                             w: right_w,
                             h: rh,
                         };
-                        if i > 0 {
-                            unsafe {
-                                brush.SetColor(&hairline);
-                                dc.DrawLine(
-                                    D2D_POINT_2F { x: rr.x, y: rr.y },
-                                    D2D_POINT_2F { x: rr.x + rr.w, y: rr.y },
-                                    brush,
-                                    0.75,
-                                    None,
-                                );
-                            }
-                        }
                         let acc = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
                         let cy = rr.y + rr.h * 0.5;
                         self.draw_battery_device_glyph(dc, brush, dev.kind, rr.x + 8.0, cy, 4.8, fg);
