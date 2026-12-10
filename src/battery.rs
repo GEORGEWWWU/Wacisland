@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -335,6 +335,9 @@ fn clean_device_name(raw: &str, fallback_kind: BatteryDeviceKind) -> String {
     let mut s = raw.trim().to_string();
     for suffix in [
         " Hands-Free AG Audio",
+        " Hands-Free HF Audio",
+        " Hands-Free AG",
+        " Hands-Free HF",
         " Hands-Free",
         " Avrcp Transport",
         " Stereo",
@@ -462,6 +465,28 @@ const DEVPKEY_DEVICE_DESC: DevPropKey = DevPropKey {
     pid: 2,
 };
 
+// DEVPKEY_Device_IsConnected = {83DA6326-97A6-4088-9453-A1923F573B29}, 15 (DEVPROP_TYPE_BOOLEAN)
+const DEVPKEY_DEVICE_IS_CONNECTED: DevPropKey = DevPropKey {
+    fmtid: Guid {
+        data1: 0x83DA_6326,
+        data2: 0x97A6,
+        data3: 0x4088,
+        data4: [0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29],
+    },
+    pid: 15,
+};
+
+// DEVPKEY_Device_ContainerId = {8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C}, 2 (DEVPROP_TYPE_GUID)
+const DEVPKEY_DEVICE_CONTAINER_ID: DevPropKey = DevPropKey {
+    fmtid: Guid {
+        data1: 0x8C7E_D206,
+        data2: 0x3F8A,
+        data3: 0x4827,
+        data4: [0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C],
+    },
+    pid: 2,
+};
+
 #[link(name = "setupapi")]
 extern "system" {
     fn SetupDiGetClassDevsW(
@@ -530,6 +555,35 @@ fn read_dev_prop_string(hdev: isize, info: &SpDevInfoData, key: &DevPropKey) -> 
     }
 }
 
+fn read_dev_prop_bytes<const N: usize>(
+    hdev: isize,
+    info: &SpDevInfoData,
+    key: &DevPropKey,
+) -> Option<[u8; N]> {
+    let mut prop_type = 0u32;
+    let mut buf = [0u8; N];
+    let mut req = 0u32;
+    let ok = unsafe {
+        SetupDiGetDevicePropertyW(
+            hdev,
+            info,
+            key,
+            &mut prop_type,
+            buf.as_mut_ptr(),
+            N as u32,
+            &mut req,
+            0,
+        )
+    };
+    (ok != 0 && req >= N as u32).then_some(buf)
+}
+
+fn is_valid_bt_container_id(g: &[u8; 16]) -> bool {
+    const BASE_CONTAINER_ID: [u8; 16] =
+        [0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    *g != [0u8; 16] && *g != BASE_CONTAINER_ID
+}
+
 fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     let mut out = Vec::new();
     let hdev = unsafe {
@@ -544,16 +598,16 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
         return out;
     }
 
+    // Windows 即使在蓝牙设备离线时仍会保留 DIGCF_PRESENT 与上次缓存的 DEVPKEY_Bluetooth_Battery，
+    // 需通过 DEVPKEY_Device_IsConnected（及同 ContainerId 节点状态）过滤掉未连接设备。
+    let mut candidates = Vec::new();
+    let mut cid_connected: HashMap<[u8; 16], bool> = HashMap::new();
+
     let mut idx = 0u32;
     loop {
         let mut info = SpDevInfoData {
             cb_size: std::mem::size_of::<SpDevInfoData>() as u32,
-            class_guid: Guid {
-                data1: 0,
-                data2: 0,
-                data3: 0,
-                data4: [0; 8],
-            },
+            class_guid: Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] },
             dev_inst: 0,
             reserved: 0,
         };
@@ -562,39 +616,52 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
         }
         idx += 1;
 
-        let mut prop_type = 0u32;
-        let mut batt: u8 = 255;
-        let ok = unsafe {
-            SetupDiGetDevicePropertyW(
-                hdev,
-                &info,
-                &DEVPKEY_BLUETOOTH_BATTERY,
-                &mut prop_type,
-                &mut batt,
-                1,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if ok != 0 && batt <= 100 {
-            let raw_name = read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_FRIENDLYNAME)
-                .or_else(|| read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_DESC))
-                .unwrap_or_else(|| "蓝牙设备".to_string());
-            let kind = infer_device_kind(&raw_name, 0, 0);
-            let name = clean_device_name(&raw_name, kind);
-            out.push(BatteryDevice {
-                id: format!("bt:{}:{}", info.dev_inst, normalize_name(&name)),
-                name,
-                percent: batt,
-                charging: false,
-                kind,
-                transport: BatteryTransport::Bluetooth,
-            });
+        let is_conn = read_dev_prop_bytes::<1>(hdev, &info, &DEVPKEY_DEVICE_IS_CONNECTED).map(|b| b[0] != 0);
+        let cid = is_conn.and_then(|conn| {
+            let g = read_dev_prop_bytes::<16>(hdev, &info, &DEVPKEY_DEVICE_CONTAINER_ID)?;
+            if !is_valid_bt_container_id(&g) {
+                return None;
+            }
+            cid_connected.entry(g).and_modify(|v| *v |= conn).or_insert(conn);
+            Some(g)
+        });
+
+        if let Some([batt]) = read_dev_prop_bytes::<1>(hdev, &info, &DEVPKEY_BLUETOOTH_BATTERY) {
+            if batt <= 100 {
+                let cid = cid.or_else(|| {
+                    read_dev_prop_bytes::<16>(hdev, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
+                        .filter(is_valid_bt_container_id)
+                });
+                let raw_name = read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_FRIENDLYNAME)
+                    .or_else(|| read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_DESC))
+                    .unwrap_or_else(|| "蓝牙设备".to_string());
+                candidates.push((info.dev_inst, raw_name, batt, is_conn, cid));
+            }
         }
     }
 
     unsafe {
         let _ = SetupDiDestroyDeviceInfoList(hdev);
+    }
+
+    for (dev_inst, raw_name, batt, is_conn, cid) in candidates {
+        let online = match is_conn {
+            Some(c) => c,
+            None => cid.and_then(|g| cid_connected.get(&g).copied()).unwrap_or(true),
+        };
+        if !online {
+            continue;
+        }
+        let kind = infer_device_kind(&raw_name, 0, 0);
+        let name = clean_device_name(&raw_name, kind);
+        out.push(BatteryDevice {
+            id: format!("bt:{}:{}", dev_inst, normalize_name(&name)),
+            name,
+            percent: batt,
+            charging: false,
+            kind,
+            transport: BatteryTransport::Bluetooth,
+        });
     }
     out
 }
@@ -1698,6 +1765,13 @@ mod tests {
             infer_device_kind("Keychron K2 Pro", 0, 0),
             BatteryDeviceKind::Keyboard
         );
+        assert_eq!(
+            clean_device_name("Device Hands-Free HF", BatteryDeviceKind::Generic),
+            "Device"
+        );
+        assert!(!is_valid_bt_container_id(&[0u8; 16]));
+        assert!(!is_valid_bt_container_id(&[0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert!(is_valid_bt_container_id(&[1u8; 16]));
 
         let snap = BatterySnapshot {
             devices: vec![
