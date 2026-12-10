@@ -564,6 +564,7 @@ pub struct IslandWindow {
     clipboard_cat_pos: Spring,
     clipboard_cat_alpha: Spring,
     clipboard_scroll: usize,
+    battery_scroll: usize,
     clipboard_was_expanded: bool,
     clipboard_was_enabled: bool,
     expanded_target: crate::widgets::ExpandedTarget,
@@ -821,6 +822,7 @@ impl IslandWindow {
                 clipboard_cat_pos: Spring::new(0.0, 340.0, 0.08),
                 clipboard_cat_alpha: Spring::new(0.0, 320.0, 0.0),
                 clipboard_scroll: 0,
+                battery_scroll: 0,
                 clipboard_was_expanded: false,
                 clipboard_was_enabled: cfg.clipboard_widget_enabled,
                 expanded_target: crate::widgets::ExpandedTarget::Base,
@@ -920,6 +922,13 @@ impl IslandWindow {
         }
     }
 
+    pub fn on_battery_device_change(&mut self, cfg: &AppConfig) {
+        if cfg.battery_widget_enabled {
+            self.widget_monitor.trigger_battery_refresh();
+            self.dirty = true;
+        }
+    }
+
     pub fn on_mouse_wheel(&mut self, delta: i16) {
         if self.expanded
             && self.expanded_target
@@ -933,6 +942,21 @@ impl IslandWindow {
             };
             if next != self.clipboard_scroll {
                 self.clipboard_scroll = next;
+                self.dirty = true;
+            }
+        } else if self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Battery)
+        {
+            let dev_count = self.widget_monitor.snapshot().battery.devices.len();
+            let max_s = dev_count.saturating_sub(4);
+            let next = if delta < 0 {
+                (self.battery_scroll + 1).min(max_s)
+            } else {
+                self.battery_scroll.saturating_sub(1)
+            };
+            if next != self.battery_scroll {
+                self.battery_scroll = next;
                 self.dirty = true;
             }
         }
@@ -2537,6 +2561,7 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Network => cfg.network_widget_enabled,
                 crate::widgets::WidgetKind::Weather => cfg.weather_widget_enabled,
                 crate::widgets::WidgetKind::Clipboard => cfg.clipboard_widget_enabled,
+                crate::widgets::WidgetKind::Battery => cfg.battery_widget_enabled,
             };
             if side_mode || !enabled || !cfg.can_page_widget(wk) {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
@@ -2975,6 +3000,7 @@ impl IslandWindow {
             self.clipboard_cat_pos.value,
             self.clipboard_cat_alpha.value,
             self.clipboard_scroll,
+            self.battery_scroll,
             self.created_at.elapsed().as_secs_f32(),
             self.cover_transition,
             self.track_blur_pulse,

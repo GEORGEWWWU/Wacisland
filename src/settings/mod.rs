@@ -38,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_VISIBLE,
 };
 
+use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::config::{
     AppConfig, AutoHideAction, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
@@ -88,6 +89,7 @@ pub enum SettingsTab {
     WidgetNetwork = 6,
     WidgetWeather = 7,
     WidgetClipboard = 8,
+    WidgetBattery = 9,
 }
 
 const EXPAND_DELAY_PRESETS_MS: [u32; 8] = [0, 50, 100, 150, 200, 300, 500, 800];
@@ -137,6 +139,8 @@ pub enum DropdownKind {
     NetworkExpandMode,
     WeatherExpandMode,
     ClipboardExpandMode,
+    BatteryExpandedStyle,
+    BatteryExpandMode,
     ResourceGpu,
     UiFont,
 }
@@ -220,11 +224,13 @@ impl DropdownKind {
                 "沉浸气象宫格",
             ],
             Self::ClipboardExpandedStyle => &["极简列表（默认）", "三列平面卡"],
+            Self::BatteryExpandedStyle => &["四联电量环（默认）", "设备详情列表", "主从聚焦卡"],
             Self::ClipboardMaxItems => &["10 条", "20 条（默认）", "30 条", "50 条"],
             Self::ResourceExpandMode
             | Self::NetworkExpandMode
             | Self::WeatherExpandMode
-            | Self::ClipboardExpandMode => &["可展开", "仅翻页", "不交互"],
+            | Self::ClipboardExpandMode
+            | Self::BatteryExpandMode => &["可展开", "仅翻页", "不交互"],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
             Self::UiFont => &["系统默认"],
         }
@@ -349,6 +355,10 @@ impl DropdownKind {
                 .iter()
                 .position(|&s| s == cfg.clipboard_expanded_style)
                 .unwrap_or(0),
+            Self::BatteryExpandedStyle => BatteryExpandedStyle::ALL
+                .iter()
+                .position(|&s| s == cfg.battery_expanded_style)
+                .unwrap_or(0),
             Self::ClipboardMaxItems => nearest_preset_index(&[10, 20, 30, 50], cfg.clipboard_max_items),
             Self::ResourceExpandMode => WidgetExpandMode::ALL
                 .iter()
@@ -365,6 +375,10 @@ impl DropdownKind {
             Self::ClipboardExpandMode => WidgetExpandMode::ALL
                 .iter()
                 .position(|&m| m == cfg.clipboard_expand_mode)
+                .unwrap_or(0),
+            Self::BatteryExpandMode => WidgetExpandMode::ALL
+                .iter()
+                .position(|&m| m == cfg.battery_expand_mode)
                 .unwrap_or(0),
             Self::ResourceGpu => 0,
         }
@@ -631,6 +645,14 @@ impl DropdownKind {
                     }
                 }
             }
+            Self::BatteryExpandedStyle => {
+                if let Some(&v) = BatteryExpandedStyle::ALL.get(idx) {
+                    if cfg.battery_expanded_style != v {
+                        cfg.battery_expanded_style = v;
+                        return true;
+                    }
+                }
+            }
             Self::ClipboardMaxItems => {
                 if let Some(&v) = [10u32, 20, 30, 50].get(idx) {
                     if cfg.clipboard_max_items != v {
@@ -667,6 +689,14 @@ impl DropdownKind {
                 if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
                     if cfg.clipboard_expand_mode != v {
                         cfg.clipboard_expand_mode = v;
+                        return true;
+                    }
+                }
+            }
+            Self::BatteryExpandMode => {
+                if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
+                    if cfg.battery_expand_mode != v {
+                        cfg.battery_expand_mode = v;
                         return true;
                     }
                 }
@@ -749,6 +779,9 @@ pub enum ResetField {
     ClipboardStyle,
     ClipboardExpandedStyle,
     ClipboardMaxItems,
+    BatteryWidgetEnabled,
+    BatteryStyle,
+    BatteryExpandedStyle,
 }
 
 impl ResetField {
@@ -891,6 +924,15 @@ impl ResetField {
                 cfg.clipboard_expanded_style != def.clipboard_expanded_style
             }
             Self::ClipboardMaxItems => cfg.clipboard_max_items != def.clipboard_max_items,
+            Self::BatteryWidgetEnabled => {
+                cfg.battery_widget_enabled != def.battery_widget_enabled
+                    || (cfg.widget_expand_enabled
+                        && cfg.battery_expand_mode != def.battery_expand_mode)
+            }
+            Self::BatteryStyle => cfg.battery_style != def.battery_style,
+            Self::BatteryExpandedStyle => {
+                cfg.battery_expanded_style != def.battery_expanded_style
+            }
         }
     }
 
@@ -1028,6 +1070,14 @@ impl ResetField {
                 cfg.clipboard_expanded_style = def.clipboard_expanded_style
             }
             Self::ClipboardMaxItems => cfg.clipboard_max_items = def.clipboard_max_items,
+            Self::BatteryWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::Battery, def.battery_widget_enabled);
+                cfg.battery_expand_mode = def.battery_expand_mode;
+            }
+            Self::BatteryStyle => cfg.battery_style = def.battery_style,
+            Self::BatteryExpandedStyle => {
+                cfg.battery_expanded_style = def.battery_expanded_style
+            }
         }
         true
     }
@@ -1094,6 +1144,8 @@ pub enum ControlId {
     ToggleWeatherWidget,
     ToggleClipboardWidget,
     SelectClipboardStyle(ClipboardWidgetStyle),
+    ToggleBatteryWidget,
+    SelectBatteryStyle(BatteryWidgetStyle),
     InputWeather(WeatherInputField),
     BtnWeatherSearchCity,
     SelectWeatherCity(usize),
@@ -1560,6 +1612,8 @@ impl SettingsWindow {
                     | ControlId::ToggleWeatherWidget
                     | ControlId::ToggleClipboardWidget
                     | ControlId::SelectClipboardStyle(_)
+                    | ControlId::ToggleBatteryWidget
+                    | ControlId::SelectBatteryStyle(_)
                     | ControlId::InputWeather(_)
                     | ControlId::BtnWeatherSearchCity
                     | ControlId::SelectWeatherCity(_)
@@ -2182,6 +2236,19 @@ impl SettingsWindow {
                 }
                 SettingsAction::None
             }
+            ControlId::ToggleBatteryWidget => {
+                let next = !cfg.battery_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::Battery, next);
+                logger::info("SETTINGS", &format!("Battery widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::SelectBatteryStyle(style) => {
+                if cfg.battery_style != style {
+                    cfg.battery_style = style;
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
             ControlId::InputWeather(field) => {
                 self.focused_input = Some(field);
                 SettingsAction::None
@@ -2402,12 +2469,14 @@ impl SettingsWindow {
                 SettingsTab::WidgetResource
                 | SettingsTab::WidgetNetwork
                 | SettingsTab::WidgetWeather
-                | SettingsTab::WidgetClipboard => {
+                | SettingsTab::WidgetClipboard
+                | SettingsTab::WidgetBattery => {
                     let kind = match tab {
                         SettingsTab::WidgetResource => WidgetKind::Resource,
                         SettingsTab::WidgetNetwork => WidgetKind::Network,
                         SettingsTab::WidgetWeather => WidgetKind::Weather,
-                        _ => WidgetKind::Clipboard,
+                        SettingsTab::WidgetClipboard => WidgetKind::Clipboard,
+                        _ => WidgetKind::Battery,
                     };
                     5 + cfg.sidebar_order.iter().position(|k| *k == kind).unwrap_or(kind.index())
                 }
@@ -2425,7 +2494,7 @@ impl SettingsWindow {
             if r.y + r.h <= 48.0 || r.y >= SETTINGS_H_DIP - 10.0 { continue; }
             fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
             draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
-            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板" };
+            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量" };
             draw_text_s(&self.dc, &format!("{page} · {desc}"), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
             self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
         }
@@ -2446,6 +2515,7 @@ impl SettingsWindow {
                 WidgetKind::Network => (SettingsTab::WidgetNetwork, IconKind::Network),
                 WidgetKind::Weather => (SettingsTab::WidgetWeather, IconKind::Weather),
                 WidgetKind::Clipboard => (SettingsTab::WidgetClipboard, IconKind::Log),
+                WidgetKind::Battery => (SettingsTab::WidgetBattery, IconKind::Power),
             };
             let lift = if self.sidebar.floating == Some(kind) { self.sidebar.lift } else { 0.0 };
             let nr = Rect { x: 8.0, y: self.sidebar.y[kind.index()], w: 156.0, h: 30.0 };
@@ -2883,6 +2953,11 @@ impl SettingsWindow {
                     self.max_scroll_y = 0.0;
                     self.scroll_y = 0.0;
                     self.render_clipboard_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetBattery => {
+                    self.max_scroll_y = 0.0;
+                    self.scroll_y = 0.0;
+                    self.render_battery_widget_tab(content_x, content_w, cfg, &theme);
                 }
             }
 
@@ -6679,6 +6754,226 @@ impl SettingsWindow {
             exp_card.y + exp_card.h + 12.0,
             cw,
             WidgetKind::Clipboard,
+            cfg,
+            theme,
+        );
+    }
+
+    fn render_battery_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "设备电量",
+            &self.fmt_page_title,
+            Rect { x: cx, y: 16.0, w: cw, h: 24.0 },
+            theme.text_primary,
+        );
+
+        let row_h = 46.0;
+        let card1 = Rect { x: cx, y: 52.0, w: cw, h: row_h };
+        draw_card(&self.dc, card1, theme);
+
+        let show_expand_dd = cfg.widget_expand_enabled;
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            card1,
+            IconKind::Power,
+            "开启设备电量",
+            "自动读取本机电池、蓝牙外设及全品牌 2.4G HID 无线设备电量",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            if show_expand_dd { 174.0 } else { 88.0 },
+        );
+        let toggle = Rect {
+            x: card1.x + card1.w - 78.0,
+            y: card1.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        if show_expand_dd {
+            let dd_exp = Rect {
+                x: toggle.x - 86.0,
+                y: card1.y + (row_h - 24.0) * 0.5,
+                w: 78.0,
+                h: 24.0,
+            };
+            self.zones.push(HitZone {
+                id: ControlId::Dropdown(DropdownKind::BatteryExpandMode),
+                rect: dd_exp,
+            });
+            draw_dropdown(
+                &self.dc,
+                &mut self.svg,
+                dd_exp,
+                cfg.battery_expand_mode.label_zh(),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::BatteryExpandMode)),
+                self.open_dropdown
+                    .is_some_and(|(k, _)| k == DropdownKind::BatteryExpandMode),
+                theme,
+                &self.fmt_btn,
+            );
+        }
+        self.zones.push(HitZone {
+            id: ControlId::ToggleBatteryWidget,
+            rect: toggle,
+        });
+        draw_toggle(
+            &self.dc,
+            toggle,
+            cfg.battery_widget_enabled,
+            self.hovered == Some(ControlId::ToggleBatteryWidget),
+            theme,
+        );
+        self.push_reset_btn(card1, ResetField::BatteryWidgetEnabled, cfg, theme);
+
+        // Card 2: Compact island display style (3 tiles)
+        let style_card = Rect {
+            x: cx,
+            y: card1.y + card1.h + 12.0,
+            w: cw,
+            h: 142.0,
+        };
+        draw_card(&self.dc, style_card, theme);
+        let style_hdr = Rect {
+            x: style_card.x,
+            y: style_card.y,
+            w: style_card.w,
+            h: 40.0,
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            style_hdr,
+            IconKind::Sparkles,
+            "灵动岛显示样式",
+            "低电设备自动优先上岛提醒，选择常态电量呈现形态",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            48.0,
+        );
+        self.push_reset_btn(style_hdr, ResetField::BatteryStyle, cfg, theme);
+
+        let pad_x = 12.0;
+        let gap = 7.0;
+        let tile_w = (style_card.w - pad_x * 2.0 - gap) * 0.5;
+        let tile_h = 40.0;
+        let grid_y = style_card.y + 44.0;
+        for (idx, style) in BatteryWidgetStyle::ALL.iter().enumerate() {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let tr = Rect {
+                x: style_card.x + pad_x + col * (tile_w + gap),
+                y: grid_y + row * (tile_h + gap),
+                w: tile_w,
+                h: tile_h,
+            };
+            let id = ControlId::SelectBatteryStyle(*style);
+            self.zones.push(HitZone { id, rect: tr });
+            let selected = cfg.battery_style == *style;
+            let hovered = self.hovered == Some(id);
+            fill_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected {
+                    theme.active_bg
+                } else if hovered {
+                    theme.hover_bg
+                } else {
+                    theme.pill_bg
+                },
+            );
+            stroke_rr(
+                &self.dc,
+                tr,
+                5.0,
+                if selected { 1.4 } else { 1.0 },
+                if selected { theme.accent } else { theme.card_border },
+            );
+            draw_text_s(
+                &self.dc,
+                style.label_zh(),
+                &self.fmt_row_title,
+                Rect { x: tr.x + 12.0, y: tr.y + 5.0, w: tr.w - 32.0, h: 16.0 },
+                theme.text_primary,
+            );
+            draw_text_s(
+                &self.dc,
+                style.subtitle_zh(),
+                &self.fmt_row_sub,
+                Rect { x: tr.x + 12.0, y: tr.y + 22.0, w: tr.w - 24.0, h: 14.0 },
+                theme.text_secondary,
+            );
+            if selected {
+                self.svg.draw(
+                    &self.dc,
+                    IconKind::Check,
+                    tr.x + tr.w - 16.0,
+                    tr.y + 14.0,
+                    12.5,
+                    theme.icon_primary,
+                    0.95,
+                );
+            }
+        }
+
+        // Card 3: Expanded card layout dropdown
+        let exp_card = Rect {
+            x: cx,
+            y: style_card.y + style_card.h + 12.0,
+            w: cw,
+            h: 46.0,
+        };
+        draw_card(&self.dc, exp_card, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            exp_card,
+            IconKind::WidgetExpand,
+            "展开态卡片布局",
+            "悬停、点击或翻页至设备电量时的有光 Bento 卡片样式",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            216.0,
+        );
+        let dd_exp = Rect {
+            x: exp_card.x + exp_card.w - 208.0,
+            y: exp_card.y + (exp_card.h - 26.0) * 0.5,
+            w: 170.0,
+            h: 26.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::Dropdown(DropdownKind::BatteryExpandedStyle),
+            rect: dd_exp,
+        });
+        draw_dropdown(
+            &self.dc,
+            &mut self.svg,
+            dd_exp,
+            cfg.battery_expanded_style.label_zh(),
+            self.hovered == Some(ControlId::Dropdown(DropdownKind::BatteryExpandedStyle)),
+            self.open_dropdown
+                .is_some_and(|(k, _)| k == DropdownKind::BatteryExpandedStyle),
+            theme,
+            &self.fmt_btn,
+        );
+        self.push_reset_btn(exp_card, ResetField::BatteryExpandedStyle, cfg, theme);
+
+        // Card 4: Island display ordering (< >)
+        self.render_widget_order_card(
+            cx,
+            exp_card.y + exp_card.h + 12.0,
+            cw,
+            WidgetKind::Battery,
             cfg,
             theme,
         );

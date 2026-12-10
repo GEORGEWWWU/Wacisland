@@ -28,6 +28,10 @@ use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
+use crate::battery::{
+    BatteryDevice, BatteryDeviceKind, BatteryExpandedStyle, BatteryService, BatterySnapshot,
+    BatteryWidgetStyle,
+};
 use crate::clipboard::{
     ClipboardContent, ClipboardExpandedStyle, ClipboardFilter, ClipboardSnapshot, ClipboardThumb,
     ClipboardWidgetStyle,
@@ -55,15 +59,17 @@ pub enum WidgetKind {
     Network,
     Weather,
     Clipboard,
+    Battery,
 }
 
 impl WidgetKind {
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Resource,
         Self::Network,
         Self::Weather,
         Self::Clipboard,
+        Self::Battery,
     ];
 
     #[inline]
@@ -73,6 +79,7 @@ impl WidgetKind {
             Self::Network => 1,
             Self::Weather => 2,
             Self::Clipboard => 3,
+            Self::Battery => 4,
         }
     }
 
@@ -82,6 +89,7 @@ impl WidgetKind {
             Self::Network => "网络监控",
             Self::Weather => "实时天气",
             Self::Clipboard => "剪贴板",
+            Self::Battery => "设备电量",
         }
     }
 }
@@ -287,6 +295,7 @@ pub struct WidgetSnapshot {
     pub net_active_ifaces: u32,
     pub weather: WeatherData,
     pub clipboard: ClipboardSnapshot,
+    pub battery: BatterySnapshot,
 }
 
 impl Default for WidgetSnapshot {
@@ -323,6 +332,7 @@ impl Default for WidgetSnapshot {
             net_active_ifaces: 0,
             weather: WeatherData::default(),
             clipboard: ClipboardSnapshot::default(),
+            battery: BatterySnapshot::default(),
         }
     }
 }
@@ -345,6 +355,7 @@ pub struct WidgetMonitor {
     prev_gpu_at: Option<Instant>,
     prev_net: Option<(u64, u64, Instant)>,
     weather_service: WeatherService,
+    battery_service: BatteryService,
     primed: bool,
 }
 
@@ -366,6 +377,7 @@ impl WidgetMonitor {
             prev_gpu_at: None,
             prev_net: None,
             weather_service: WeatherService::new(),
+            battery_service: BatteryService::new(),
             primed: false,
         }
     }
@@ -376,6 +388,10 @@ impl WidgetMonitor {
 
     pub fn set_clipboard_snapshot(&mut self, clip: ClipboardSnapshot) {
         self.snapshot.clipboard = clip;
+    }
+
+    pub fn trigger_battery_refresh(&mut self) {
+        self.battery_service.poll_if_due(true);
     }
 
     /// Polls enabled widgets on a 1-second cadence (with a fast 250ms first-sample warm-up).
@@ -405,6 +421,20 @@ impl WidgetMonitor {
             false
         };
 
+        let battery_changed = if cfg.battery_widget_enabled {
+            self.battery_service
+                .poll_if_due(expanded_widget == Some(WidgetKind::Battery) && self.snapshot.battery.devices.is_empty());
+            let next_batt = self.battery_service.snapshot();
+            if next_batt.revision != self.snapshot.battery.revision {
+                self.snapshot.battery = next_batt;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         if !want_cpu && !want_gpu && !want_ram && !want_net {
             self.last_sample_at = None;
             self.prev_cpu = None;
@@ -413,7 +443,7 @@ impl WidgetMonitor {
             self.prev_gpu_at = None;
             self.prev_net = None;
             self.primed = false;
-            return weather_changed;
+            return weather_changed || battery_changed;
         }
 
         // 首次需要 GPU 或使用者於設定頁切換監控顯卡時，即時同步更新 WDDM LUID、IDXGIAdapter3 與展開態顯卡簡稱。
@@ -444,7 +474,7 @@ impl WidgetMonitor {
         let interval_ms = if self.primed { 1000 } else { 250 };
         if let Some(last) = self.last_sample_at {
             if now.duration_since(last).as_millis() < interval_ms {
-                return weather_changed;
+                return weather_changed || battery_changed;
             }
         }
 
@@ -1366,6 +1396,7 @@ pub fn compute_widget_hit_rects(
         (WidgetKind::Network, Rect::default()),
         (WidgetKind::Weather, Rect::default()),
         (WidgetKind::Clipboard, Rect::default()),
+        (WidgetKind::Battery, Rect::default()),
     ];
     let half_gap = WIDGET_ITEM_GAP * 0.5;
     for kind in WidgetKind::ALL {
@@ -1439,6 +1470,7 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
         }
         WidgetKind::Weather => cfg.weather_widget_enabled,
         WidgetKind::Clipboard => cfg.clipboard_widget_enabled,
+        WidgetKind::Battery => cfg.battery_widget_enabled,
     }
 }
 
@@ -1580,6 +1612,16 @@ pub fn measure_widget_width(
                     let label = if prev.is_empty() { "空" } else { prev };
                     (15.0 + estimate_weather_text_width(label) + 2.0).clamp(28.0, 68.0)
                 }
+            }
+        }
+        WidgetKind::Battery => {
+            if !cfg.battery_widget_enabled {
+                return 0.0;
+            }
+            match cfg.battery_style {
+                BatteryWidgetStyle::RingPercent => 43.0,
+                BatteryWidgetStyle::CapsulePercent => 46.0,
+                BatteryWidgetStyle::DualRings => 78.0,
             }
         }
     }
@@ -2302,6 +2344,9 @@ impl WidgetRenderer {
                 WidgetKind::Clipboard => {
                     self.draw_clipboard_widget(dc, brush, cfg, &snap.clipboard, slot, is_dark, item_alpha);
                 }
+                WidgetKind::Battery => {
+                    self.draw_battery_widget(dc, brush, cfg, &snap.battery, slot, is_dark, item_alpha);
+                }
             }
         }
 
@@ -2330,6 +2375,7 @@ impl WidgetRenderer {
         clip_cat_slider_pos: f32,
         clip_cat_slider_alpha: f32,
         clip_scroll: usize,
+        battery_scroll: usize,
         clip_hover: ClipboardHit,
         clip_layout: &mut ClipboardCardLayout,
     ) {
@@ -2362,6 +2408,18 @@ impl WidgetRenderer {
                     clip_scroll,
                     clip_hover,
                     clip_layout,
+                );
+            }
+            WidgetKind::Battery => {
+                self.draw_expanded_battery(
+                    dc,
+                    brush,
+                    cfg,
+                    &snap.battery,
+                    pill,
+                    is_dark,
+                    alpha,
+                    battery_scroll,
                 );
             }
         }
@@ -2966,6 +3024,733 @@ impl WidgetRenderer {
                         Rect { x: cr.x + 8.0, y: cr.y + cr.h - 16.0, w: cr.w - 16.0, h: 12.0 },
                         brush,
                         muted,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_battery_widget(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        batt: &BatterySnapshot,
+        slot: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let fg = primary_text_color(is_dark, alpha);
+        let muted = secondary_text_color(is_dark, alpha);
+        let track = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.12 * alpha)
+        };
+        let cy = slot.y + slot.h * 0.5;
+
+        match cfg.battery_style {
+            BatteryWidgetStyle::RingPercent => {
+                let dev = batt.primary_device();
+                let (pct, chg, txt) = match dev {
+                    Some(d) => (d.percent, d.charging, format!("{}%", d.percent)),
+                    None => (0, false, "--".to_string()),
+                };
+                let accent = battery_semantic_color(pct, chg, is_dark, alpha);
+                let cx = slot.x + 7.5;
+                self.draw_battery_ring(dc, brush, cx, cy, 5.8, 1.65, pct, track, accent);
+                if chg {
+                    self.draw_mini_bolt(dc, brush, cx, cy, 3.0, accent);
+                } else if let Some(d) = dev {
+                    self.draw_battery_device_glyph(dc, brush, d.kind, cx, cy, 3.2, fg);
+                }
+                self.draw_direct_text(
+                    dc,
+                    &txt,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: slot.x + 16.0,
+                        y: single_line_y(cy),
+                        w: (slot.w - 16.0).max(20.0),
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    if dev.is_some() { fg } else { muted },
+                );
+            }
+            BatteryWidgetStyle::CapsulePercent => {
+                let dev = batt.primary_device();
+                let (pct, chg, txt) = match dev {
+                    Some(d) => (d.percent, d.charging, format!("{}%", d.percent)),
+                    None => (0, false, "--".to_string()),
+                };
+                let accent = battery_semantic_color(pct, chg, is_dark, alpha);
+                let bx = slot.x + 1.0;
+                let bw = 15.0;
+                let bh = 9.0;
+                let by = cy - bh * 0.5;
+                unsafe {
+                    let body = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: bx,
+                            top: by,
+                            right: bx + bw,
+                            bottom: by + bh,
+                        },
+                        radiusX: 2.4,
+                        radiusY: 2.4,
+                    };
+                    brush.SetColor(&if is_dark {
+                        rgba(1.0, 1.0, 1.0, 0.45 * alpha)
+                    } else {
+                        rgba(0.0, 0.0, 0.0, 0.38 * alpha)
+                    });
+                    dc.DrawRoundedRectangle(&body, brush, 1.0, None);
+                    // Right terminal nub
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: bx + bw + 0.8,
+                                top: cy - 2.0,
+                                right: bx + bw + 2.3,
+                                bottom: cy + 2.0,
+                            },
+                            radiusX: 0.7,
+                            radiusY: 0.7,
+                        },
+                        brush,
+                    );
+                    if pct > 0 {
+                        let fw = ((bw - 3.2) * (pct as f32 / 100.0)).max(2.0);
+                        brush.SetColor(&accent);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: bx + 1.6,
+                                    top: by + 1.6,
+                                    right: bx + 1.6 + fw,
+                                    bottom: by + bh - 1.6,
+                                },
+                                radiusX: 1.2,
+                                radiusY: 1.2,
+                            },
+                            brush,
+                        );
+                    }
+                }
+                self.draw_direct_text(
+                    dc,
+                    &txt,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: bx + bw + 4.5,
+                        y: single_line_y(cy),
+                        w: (slot.w - bw - 5.5).max(20.0),
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    if dev.is_some() { fg } else { muted },
+                );
+            }
+            BatteryWidgetStyle::DualRings => {
+                let (first, second) = batt.top_two();
+                let half = slot.w * 0.5;
+                for (idx, dev_opt) in [first, second].iter().enumerate() {
+                    let sx = slot.x + (idx as f32) * half;
+                    let (pct, chg, txt) = match dev_opt {
+                        Some(d) => (d.percent, d.charging, format!("{}", d.percent)),
+                        None => (0, false, "--".to_string()),
+                    };
+                    let accent = battery_semantic_color(pct, chg, is_dark, alpha);
+                    let cx = sx + 7.0;
+                    self.draw_battery_ring(dc, brush, cx, cy, 5.5, 1.55, pct, track, accent);
+                    if chg {
+                        self.draw_mini_bolt(dc, brush, cx, cy, 2.8, accent);
+                    } else if let Some(d) = dev_opt {
+                        self.draw_battery_device_glyph(dc, brush, d.kind, cx, cy, 3.0, fg);
+                    }
+                    self.draw_direct_text(
+                        dc,
+                        &txt,
+                        &self.fmt_single_lead,
+                        Rect {
+                            x: sx + 14.5,
+                            y: single_line_y(cy),
+                            w: (half - 15.0).max(16.0),
+                            h: SINGLE_LINE_H,
+                        },
+                        brush,
+                        if dev_opt.is_some() { fg } else { muted },
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_battery(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        batt: &BatterySnapshot,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+        scroll_offset: usize,
+    ) {
+        let fg = primary_text_color(is_dark, alpha);
+        let muted = secondary_text_color(is_dark, alpha);
+        let pad_x = 14.0;
+        let inner_w = (pill.w - pad_x * 2.0).max(160.0);
+        let emerald = battery_semantic_color(90, false, is_dark, alpha);
+
+        // Unified WacDesign 2.0 Header (y = 12..36, stops before pill.w - 44dp settings gear)
+        let hdr_y = pill.y + 14.0;
+        self.draw_direct_text(
+            dc,
+            "设备",
+            &self.fmt_exp_hdr_bold,
+            Rect { x: pill.x + pad_x, y: hdr_y, w: 30.0, h: 20.0 },
+            brush,
+            fg,
+        );
+        self.draw_direct_text(
+            dc,
+            "电量",
+            &self.fmt_exp_hdr_bold,
+            Rect { x: pill.x + pad_x + 28.0, y: hdr_y, w: 34.0, h: 20.0 },
+            brush,
+            emerald,
+        );
+        let count_lbl = if batt.devices.is_empty() {
+            if batt.probing { "扫描中…".to_string() } else { "未检测到设备".to_string() }
+        } else {
+            format!("{} 台在线", batt.devices.len())
+        };
+        self.draw_direct_text(
+            dc,
+            &count_lbl,
+            &self.fmt_exp_right_sub,
+            Rect {
+                x: pill.x + pad_x + 70.0,
+                y: hdr_y + 1.0,
+                w: (pill.w - 44.0 - pad_x - 70.0).max(56.0),
+                h: 18.0,
+            },
+            brush,
+            muted,
+        );
+
+        let body_top = pill.y + 42.0;
+        let body_h = (pill.h - 56.0).max(74.0);
+        let track = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.085 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.075 * alpha)
+        };
+
+        if batt.devices.is_empty() {
+            self.draw_direct_text(
+                dc,
+                "未检测到本机、蓝牙或 2.4G HID 电量设备",
+                &self.fmt_exp_center,
+                Rect {
+                    x: pill.x + pad_x,
+                    y: body_top + body_h * 0.5 - 10.0,
+                    w: inner_w,
+                    h: 20.0,
+                },
+                brush,
+                muted,
+            );
+            return;
+        }
+
+        match cfg.battery_expanded_style {
+            BatteryExpandedStyle::QuadRings => {
+                let visible = 4usize;
+                let max_s = batt.devices.len().saturating_sub(visible);
+                let start = scroll_offset.min(max_s);
+                let shown: Vec<&BatteryDevice> =
+                    batt.devices.iter().skip(start).take(visible).collect();
+                let cols = shown.len().clamp(1, 4);
+                let gap = 8.0;
+                let cw = (inner_w - gap * (cols.saturating_sub(1) as f32)) / (cols as f32);
+
+                for (i, dev) in shown.iter().enumerate() {
+                    let cr = Rect {
+                        x: pill.x + pad_x + (i as f32) * (cw + gap),
+                        y: body_top,
+                        w: cw,
+                        h: body_h,
+                    };
+                    let accent = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
+                    self.draw_luminous_bento_card(dc, brush, cr, 14.0, [accent.r, accent.g, accent.b], is_dark, alpha);
+
+                    let cx = cr.x + cr.w * 0.5;
+                    let ring_cy = cr.y + 26.0;
+                    self.draw_battery_ring(dc, brush, cx, ring_cy, 15.5, 2.8, dev.percent, track, accent);
+                    self.draw_battery_device_glyph(dc, brush, dev.kind, cx, ring_cy, 6.2, fg);
+                    if dev.charging {
+                        self.draw_mini_bolt(dc, brush, cx + 13.0, ring_cy - 12.0, 3.6, accent);
+                    }
+                    let pct_s = format!("{}%", dev.percent);
+                    self.draw_direct_text(
+                        dc,
+                        &pct_s,
+                        &self.fmt_single_center,
+                        Rect { x: cr.x + 2.0, y: cr.y + 47.0, w: cr.w - 4.0, h: 16.0 },
+                        brush,
+                        fg,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        &dev.name,
+                        &self.fmt_exp_tiny_center,
+                        Rect { x: cr.x + 4.0, y: cr.y + 64.0, w: cr.w - 8.0, h: 14.0 },
+                        brush,
+                        muted,
+                    );
+                }
+            }
+            BatteryExpandedStyle::DetailList => {
+                let visible = 3usize;
+                let max_s = batt.devices.len().saturating_sub(visible);
+                let start = scroll_offset.min(max_s);
+                let gap = 5.0;
+                let row_h = ((body_h - gap * 2.0) / 3.0).clamp(22.0, 27.0);
+                for (i, dev) in batt.devices.iter().skip(start).take(visible).enumerate() {
+                    let rr = Rect {
+                        x: pill.x + pad_x,
+                        y: body_top + (i as f32) * (row_h + gap),
+                        w: inner_w,
+                        h: row_h,
+                    };
+                    let accent = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
+                    self.draw_luminous_bento_card(dc, brush, rr, 9.0, [accent.r, accent.g, accent.b], is_dark, alpha);
+
+                    let cy = rr.y + rr.h * 0.5;
+                    self.draw_battery_device_glyph(dc, brush, dev.kind, rr.x + 13.0, cy, 5.2, fg);
+                    let badge_w = 28.0;
+                    let pct_w = 34.0;
+                    let bar_w = (rr.w * 0.25).clamp(48.0, 82.0);
+                    let pct_x = rr.x + rr.w - pct_w - 6.0;
+                    let bar_x = pct_x - bar_w - 8.0;
+                    let badge_x = bar_x - badge_w - 6.0;
+                    let name_w = (badge_x - (rr.x + 24.0) - 4.0).max(40.0);
+
+                    self.draw_direct_text(
+                        dc,
+                        &dev.name,
+                        &self.fmt_clip_row,
+                        Rect { x: rr.x + 24.0, y: rr.y - 0.5, w: name_w, h: rr.h },
+                        brush,
+                        fg,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        dev.transport.badge(),
+                        &self.fmt_exp_tiny_center,
+                        Rect { x: badge_x, y: rr.y, w: badge_w, h: rr.h },
+                        brush,
+                        muted,
+                    );
+                    // Fluid gauge track & fill
+                    let bar_h = 4.5;
+                    let bar_y = cy - bar_h * 0.5;
+                    unsafe {
+                        brush.SetColor(&track);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: bar_x,
+                                    top: bar_y,
+                                    right: bar_x + bar_w,
+                                    bottom: bar_y + bar_h,
+                                },
+                                radiusX: 2.25,
+                                radiusY: 2.25,
+                            },
+                            brush,
+                        );
+                        if dev.percent > 0 {
+                            let fw = (bar_w * (dev.percent as f32 / 100.0)).max(4.5);
+                            brush.SetColor(&accent);
+                            dc.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: bar_x,
+                                        top: bar_y,
+                                        right: bar_x + fw,
+                                        bottom: bar_y + bar_h,
+                                    },
+                                    radiusX: 2.25,
+                                    radiusY: 2.25,
+                                },
+                                brush,
+                            );
+                        }
+                    }
+                    let pct_s = if dev.charging {
+                        format!("⚡{}%", dev.percent)
+                    } else {
+                        format!("{}%", dev.percent)
+                    };
+                    self.draw_direct_text(
+                        dc,
+                        &pct_s,
+                        &self.fmt_single_trail,
+                        Rect { x: pct_x, y: rr.y - 0.5, w: pct_w, h: rr.h },
+                        brush,
+                        fg,
+                    );
+                }
+            }
+            BatteryExpandedStyle::HeroSplit => {
+                let Some(hero) = batt.primary_device() else {
+                    return;
+                };
+                let gap = 8.0;
+                let left_w = (inner_w - gap) * 0.45;
+                let right_w = inner_w - gap - left_w;
+                let lr = Rect { x: pill.x + pad_x, y: body_top, w: left_w, h: body_h };
+                let hero_accent = battery_semantic_color(hero.percent, hero.charging, is_dark, alpha);
+                self.draw_luminous_bento_card(dc, brush, lr, 14.0, [hero_accent.r, hero_accent.g, hero_accent.b], is_dark, alpha);
+
+                let num_s = format!("{}", hero.percent);
+                self.draw_direct_text(
+                    dc,
+                    &num_s,
+                    &self.fmt_exp_card_num,
+                    Rect { x: lr.x + 12.0, y: lr.y + 10.0, w: 62.0, h: 28.0 },
+                    brush,
+                    fg,
+                );
+                self.draw_direct_text(
+                    dc,
+                    if hero.charging { "% 充电中" } else { "%" },
+                    &self.fmt_exp_unit,
+                    Rect { x: lr.x + 12.0 + (num_s.len() as f32) * 13.0, y: lr.y + 19.0, w: 56.0, h: 16.0 },
+                    brush,
+                    hero_accent,
+                );
+                self.draw_battery_ring(
+                    dc,
+                    brush,
+                    lr.x + lr.w - 22.0,
+                    lr.y + 24.0,
+                    12.0,
+                    2.4,
+                    hero.percent,
+                    track,
+                    hero_accent,
+                );
+                self.draw_battery_device_glyph(dc, brush, hero.kind, lr.x + lr.w - 22.0, lr.y + 24.0, 5.0, fg);
+                self.draw_direct_text(
+                    dc,
+                    &hero.name,
+                    &self.fmt_clip_row,
+                    Rect { x: lr.x + 12.0, y: lr.y + lr.h - 34.0, w: lr.w - 24.0, h: 16.0 },
+                    brush,
+                    fg,
+                );
+                self.draw_direct_text(
+                    dc,
+                    &format!("{} · {}", hero.transport.badge(), hero.kind.short_label()),
+                    &self.fmt_exp_tiny_left,
+                    Rect { x: lr.x + 12.0, y: lr.y + lr.h - 17.0, w: lr.w - 24.0, h: 12.0 },
+                    brush,
+                    muted,
+                );
+
+                // Right column: up to 3 other devices
+                let others: Vec<&BatteryDevice> =
+                    batt.devices.iter().filter(|d| d.id != hero.id).take(3).collect();
+                if others.is_empty() {
+                    let rr = Rect { x: lr.x + lr.w + gap, y: body_top, w: right_w, h: body_h };
+                    self.draw_luminous_bento_card(dc, brush, rr, 14.0, [emerald.r, emerald.g, emerald.b], is_dark, alpha);
+                    self.draw_direct_text(
+                        dc,
+                        "仅当前 1 台设备在线",
+                        &self.fmt_exp_tiny_center,
+                        Rect { x: rr.x + 8.0, y: rr.y + rr.h * 0.5 - 8.0, w: rr.w - 16.0, h: 16.0 },
+                        brush,
+                        muted,
+                    );
+                } else {
+                    let rgap = 5.0;
+                    let rh = ((body_h - rgap * 2.0) / 3.0).clamp(22.0, 27.0);
+                    for (i, dev) in others.iter().enumerate() {
+                        let rr = Rect {
+                            x: lr.x + lr.w + gap,
+                            y: body_top + (i as f32) * (rh + rgap),
+                            w: right_w,
+                            h: rh,
+                        };
+                        let acc = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
+                        self.draw_luminous_bento_card(dc, brush, rr, 9.0, [acc.r, acc.g, acc.b], is_dark, alpha);
+                        let cy = rr.y + rr.h * 0.5;
+                        self.draw_battery_device_glyph(dc, brush, dev.kind, rr.x + 12.0, cy, 4.6, fg);
+                        self.draw_direct_text(
+                            dc,
+                            &dev.name,
+                            &self.fmt_clip_row,
+                            Rect { x: rr.x + 22.0, y: rr.y - 0.5, w: (rr.w - 60.0).max(32.0), h: rr.h },
+                            brush,
+                            fg,
+                        );
+                        self.draw_direct_text(
+                            dc,
+                            &format!("{}%", dev.percent),
+                            &self.fmt_single_trail,
+                            Rect { x: rr.x + rr.w - 38.0, y: rr.y - 0.5, w: 32.0, h: rr.h },
+                            brush,
+                            acc,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_battery_ring(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        stroke_w: f32,
+        percent: u8,
+        track: D2D1_COLOR_F,
+        accent: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            brush.SetColor(&track);
+            dc.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                brush,
+                stroke_w,
+                None,
+            );
+            if percent == 0 {
+                return;
+            }
+            if percent >= 100 {
+                brush.SetColor(&accent);
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: r,
+                        radiusY: r,
+                    },
+                    brush,
+                    stroke_w,
+                    None,
+                );
+                return;
+            }
+            let Some(factory) = &self.d2d_factory else {
+                return;
+            };
+            let Ok(geo) = factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            let frac = (percent as f32 / 100.0).clamp(0.01, 0.995);
+            let start_ang = -FRAC_PI_2;
+            let end_ang = start_ang + frac * std::f32::consts::TAU;
+            let sx = cx + r * start_ang.cos();
+            let sy = cy + r * start_ang.sin();
+            let ex = cx + r * end_ang.cos();
+            let ey = cy + r * end_ang.sin();
+            sink.BeginFigure(D2D_POINT_2F { x: sx, y: sy }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: ex, y: ey },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if frac > 0.5 {
+                    D2D1_ARC_SIZE_LARGE
+                } else {
+                    D2D1_ARC_SIZE_SMALL
+                },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                brush.SetColor(&accent);
+                dc.DrawGeometry(&geo, brush, stroke_w, self.round_stroke.as_ref());
+            }
+        }
+    }
+
+    fn draw_mini_bolt(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        s: f32,
+        col: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            brush.SetColor(&col);
+            let p0 = D2D_POINT_2F { x: cx + s * 0.2, y: cy - s };
+            let p1 = D2D_POINT_2F { x: cx - s * 0.55, y: cy + s * 0.08 };
+            let p2 = D2D_POINT_2F { x: cx + s * 0.45, y: cy - s * 0.08 };
+            let p3 = D2D_POINT_2F { x: cx - s * 0.2, y: cy + s };
+            dc.DrawLine(p0, p1, brush, 1.15, self.round_stroke.as_ref());
+            dc.DrawLine(p1, p2, brush, 1.15, self.round_stroke.as_ref());
+            dc.DrawLine(p2, p3, brush, 1.15, self.round_stroke.as_ref());
+        }
+    }
+
+    fn draw_battery_device_glyph(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        kind: BatteryDeviceKind,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        col: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            brush.SetColor(&col);
+            let sw = (r * 0.22).clamp(0.95, 1.35);
+            match kind {
+                BatteryDeviceKind::Laptop => {
+                    let w = r * 1.45;
+                    let h = r * 0.95;
+                    dc.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - w * 0.5,
+                                top: cy - h * 0.58,
+                                right: cx + w * 0.5,
+                                bottom: cy + h * 0.32,
+                            },
+                            radiusX: 1.0,
+                            radiusY: 1.0,
+                        },
+                        brush,
+                        sw,
+                        None,
+                    );
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: cx - w * 0.68, y: cy + h * 0.58 },
+                        D2D_POINT_2F { x: cx + w * 0.68, y: cy + h * 0.58 },
+                        brush,
+                        sw,
+                        self.round_stroke.as_ref(),
+                    );
+                }
+                BatteryDeviceKind::Mouse => {
+                    let w = r * 1.05;
+                    let h = r * 1.5;
+                    dc.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - w * 0.5,
+                                top: cy - h * 0.5,
+                                right: cx + w * 0.5,
+                                bottom: cy + h * 0.5,
+                            },
+                            radiusX: w * 0.48,
+                            radiusY: w * 0.48,
+                        },
+                        brush,
+                        sw,
+                        None,
+                    );
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: cx, y: cy - h * 0.25 },
+                        D2D_POINT_2F { x: cx, y: cy - h * 0.02 },
+                        brush,
+                        sw,
+                        self.round_stroke.as_ref(),
+                    );
+                }
+                BatteryDeviceKind::Keyboard => {
+                    let w = r * 1.6;
+                    let h = r * 1.0;
+                    dc.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - w * 0.5,
+                                top: cy - h * 0.5,
+                                right: cx + w * 0.5,
+                                bottom: cy + h * 0.5,
+                            },
+                            radiusX: 1.4,
+                            radiusY: 1.4,
+                        },
+                        brush,
+                        sw,
+                        None,
+                    );
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: cx - w * 0.26, y: cy + h * 0.18 },
+                        D2D_POINT_2F { x: cx + w * 0.26, y: cy + h * 0.18 },
+                        brush,
+                        sw,
+                        self.round_stroke.as_ref(),
+                    );
+                }
+                BatteryDeviceKind::Headset => {
+                    let arc_r = r * 0.72;
+                    dc.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx - arc_r * 0.75, y: cy + r * 0.25 },
+                            radiusX: r * 0.26,
+                            radiusY: r * 0.42,
+                        },
+                        brush,
+                        sw,
+                        None,
+                    );
+                    dc.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx + arc_r * 0.75, y: cy + r * 0.25 },
+                            radiusX: r * 0.26,
+                            radiusY: r * 0.42,
+                        },
+                        brush,
+                        sw,
+                        None,
+                    );
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: cx - arc_r * 0.75, y: cy - r * 0.32 },
+                        D2D_POINT_2F { x: cx + arc_r * 0.75, y: cy - r * 0.32 },
+                        brush,
+                        sw,
+                        self.round_stroke.as_ref(),
+                    );
+                }
+                BatteryDeviceKind::Gamepad | BatteryDeviceKind::Generic => {
+                    dc.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - r * 0.78,
+                                top: cy - r * 0.48,
+                                right: cx + r * 0.78,
+                                bottom: cy + r * 0.48,
+                            },
+                            radiusX: r * 0.45,
+                            radiusY: r * 0.45,
+                        },
+                        brush,
+                        sw,
+                        None,
                     );
                 }
             }
@@ -5890,6 +6675,26 @@ impl WidgetRenderer {
     }
 }
 
+fn battery_semantic_color(percent: u8, charging: bool, is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
+    if charging || percent > 50 {
+        if is_dark {
+            rgba(0.20, 0.83, 0.60, 0.96 * alpha)
+        } else {
+            rgba(0.02, 0.59, 0.41, 0.96 * alpha)
+        }
+    } else if percent >= 20 {
+        if is_dark {
+            rgba(0.98, 0.75, 0.14, 0.96 * alpha)
+        } else {
+            rgba(0.85, 0.47, 0.02, 0.96 * alpha)
+        }
+    } else if is_dark {
+        rgba(0.97, 0.44, 0.44, 0.96 * alpha)
+    } else {
+        rgba(0.86, 0.15, 0.15, 0.96 * alpha)
+    }
+}
+
 fn speed_cache_key(bps: f64) -> u64 {
     let bps = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
     const KB: f64 = 1024.0;
@@ -5975,6 +6780,11 @@ fn compute_widget_cache_key(
         mix(&mut h, cfg.clipboard_style as u64);
         mix(&mut h, snap.clipboard.revision);
         mix(&mut h, snap.clipboard.total_count() as u64);
+    }
+    if cfg.battery_widget_enabled {
+        mix(&mut h, cfg.battery_style as u64);
+        mix(&mut h, snap.battery.revision);
+        mix(&mut h, snap.battery.devices.len() as u64);
     }
     for i in 0..WidgetKind::COUNT {
         mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);
@@ -6108,6 +6918,7 @@ mod tests {
         assert!(three_w > both_w + 30.0);
 
         cfg.set_widget_enabled(WidgetKind::Clipboard, true);
+        cfg.set_widget_enabled(WidgetKind::Battery, true);
         let four_w = measure_widgets_extension_width(&cfg, &w, &c);
         assert!(four_w > three_w + 15.0);
     }
@@ -6282,6 +7093,7 @@ mod tests {
         cfg.set_widget_enabled(WidgetKind::Network, true);
         cfg.set_widget_enabled(WidgetKind::Weather, true);
         cfg.set_widget_enabled(WidgetKind::Clipboard, true);
+        cfg.set_widget_enabled(WidgetKind::Battery, true);
 
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
         let (frame, _) = anim.update(&cfg, &w, &c, false, false, 0.016, false);

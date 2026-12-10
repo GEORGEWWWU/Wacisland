@@ -1,0 +1,1544 @@
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+const REFRESH_INTERVAL_SECS: u64 = 45;
+const HID_IO_TIMEOUT_MS: u32 = 90;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BatteryWidgetStyle {
+    /// Semantic ring + device icon + percentage (default, iOS style).
+    #[default]
+    RingPercent,
+    /// Horizontal battery capsule + percentage.
+    CapsulePercent,
+    /// Dual compact semantic rings for top 2 devices.
+    DualRings,
+}
+
+impl BatteryWidgetStyle {
+    pub const ALL: [Self; 3] = [Self::RingPercent, Self::CapsulePercent, Self::DualRings];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::RingPercent => "电量环 + 数值（默认）",
+            Self::CapsulePercent => "电池胶囊 + 数值",
+            Self::DualRings => "双设备微环",
+        }
+    }
+
+    pub fn subtitle_zh(self) -> &'static str {
+        match self {
+            Self::RingPercent => "语义色微环配清晰百分比，最省宽度",
+            Self::CapsulePercent => "经典横向电池填充与充电闪电",
+            Self::DualRings => "同时展示两台主力或低电设备",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BatteryExpandedStyle {
+    /// 4-column iOS/ColorOS luminous Bento rings (default).
+    #[default]
+    QuadRings,
+    /// Multi-row detailed device list with transport badge & fluid gauge.
+    DetailList,
+    /// Hero primary/lowest device on left + compact list on right.
+    HeroSplit,
+}
+
+impl BatteryExpandedStyle {
+    pub const ALL: [Self; 3] = [Self::QuadRings, Self::DetailList, Self::HeroSplit];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::QuadRings => "四联电量环（默认）",
+            Self::DetailList => "设备详情列表",
+            Self::HeroSplit => "主从聚焦卡",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryDeviceKind {
+    Laptop,
+    Mouse,
+    Keyboard,
+    Headset,
+    Gamepad,
+    Generic,
+}
+
+impl BatteryDeviceKind {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Laptop => "本机",
+            Self::Mouse => "鼠标",
+            Self::Keyboard => "键盘",
+            Self::Headset => "耳机",
+            Self::Gamepad => "手柄",
+            Self::Generic => "外设",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryTransport {
+    System,
+    Bluetooth,
+    Wireless24G,
+}
+
+impl BatteryTransport {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::System => "本机",
+            Self::Bluetooth => "蓝牙",
+            Self::Wireless24G => "2.4G",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryDevice {
+    pub id: String,
+    pub name: String,
+    pub percent: u8,
+    pub charging: bool,
+    pub kind: BatteryDeviceKind,
+    pub transport: BatteryTransport,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BatterySnapshot {
+    pub devices: Vec<BatteryDevice>,
+    pub revision: u64,
+    pub probing: bool,
+}
+
+impl BatterySnapshot {
+    /// Primary compact device: lowest non-charging device if <= 25%, else first wireless/system device.
+    pub fn primary_device(&self) -> Option<&BatteryDevice> {
+        if let Some(low) = self
+            .devices
+            .iter()
+            .filter(|d| !d.charging && d.percent <= 25)
+            .min_by_key(|d| d.percent)
+        {
+            return Some(low);
+        }
+        self.devices.first()
+    }
+
+    pub fn top_two(&self) -> (Option<&BatteryDevice>, Option<&BatteryDevice>) {
+        let first = self.primary_device();
+        let second = first.and_then(|f| self.devices.iter().find(|d| d.id != f.id));
+        (first, second)
+    }
+}
+
+/// Zero-resident-thread, on-demand native battery service covering:
+/// 1. Laptop/System battery (`GetSystemPowerStatus`)
+/// 2. Classic Bluetooth + BLE battery (`SetupDi` `DEVPKEY_Bluetooth_Battery`)
+/// 3. Universal 2.4G & wired-wireless HID devices (`hid.dll`: Standard HID Battery Usage,
+///    Logitech HID++ 2.0, Razer HyperSpeed, Compx/Nordic/ATK/VXE/VGN, SteelSeries, ASUS ROG,
+///    Corsair, Sony DualSense/DS4).
+pub struct BatteryService {
+    latest: Arc<Mutex<BatterySnapshot>>,
+    in_flight: Arc<AtomicBool>,
+    last_refresh: Option<Instant>,
+}
+
+impl Default for BatteryService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BatteryService {
+    pub fn new() -> Self {
+        Self {
+            latest: Arc::new(Mutex::new(BatterySnapshot::default())),
+            in_flight: Arc::new(AtomicBool::new(false)),
+            last_refresh: None,
+        }
+    }
+
+    pub fn snapshot(&self) -> BatterySnapshot {
+        self.latest
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn poll_if_due(&mut self, force: bool) {
+        let due = force
+            || self
+                .last_refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(REFRESH_INTERVAL_SECS));
+        if !due {
+            return;
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.last_refresh = Some(Instant::now());
+        if let Ok(mut g) = self.latest.lock() {
+            g.probing = true;
+        }
+        let latest = Arc::clone(&self.latest);
+        let in_flight = Arc::clone(&self.in_flight);
+        let _ = std::thread::Builder::new()
+            .name("wac-batt-probe".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let devices = collect_all_batteries();
+                if let Ok(mut g) = latest.lock() {
+                    if g.devices != devices {
+                        g.devices = devices;
+                        g.revision = g.revision.wrapping_add(1);
+                    }
+                    g.probing = false;
+                }
+                in_flight.store(false, Ordering::Release);
+            });
+    }
+}
+
+pub fn collect_all_batteries() -> Vec<BatteryDevice> {
+    let mut devices = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    // 1. System / Laptop battery
+    if let Some(sys) = probe_system_battery() {
+        seen_names.insert(normalize_name(&sys.name));
+        devices.push(sys);
+    }
+
+    // 2. 2.4G / Universal HID devices (checked before Bluetooth so richer HID info wins on dual-mode gear)
+    for dev in probe_all_hid_batteries() {
+        let key = normalize_name(&dev.name);
+        if seen_names.insert(key) {
+            devices.push(dev);
+        }
+    }
+
+    // 3. Bluetooth (Classic HFP + BLE) via Windows PnP DEVPKEY_Bluetooth_Battery
+    for dev in probe_bluetooth_batteries() {
+        let key = normalize_name(&dev.name);
+        if seen_names.insert(key) {
+            devices.push(dev);
+        }
+    }
+
+    // Stable order: System first, then 2.4G, then Bluetooth; within each group by name
+    devices.sort_by(|a, b| {
+        let rank = |t: BatteryTransport| match t {
+            BatteryTransport::System => 0u8,
+            BatteryTransport::Wireless24G => 1u8,
+            BatteryTransport::Bluetooth => 2u8,
+        };
+        rank(a.transport)
+            .cmp(&rank(b.transport))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    devices
+}
+
+fn normalize_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDeviceKind {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("mouse")
+        || lower.contains("鼠标")
+        || lower.contains("superlight")
+        || lower.contains("gpw")
+        || lower.contains("g502")
+        || lower.contains("g304")
+        || lower.contains("g305")
+        || lower.contains("viper")
+        || lower.contains("deathadder")
+        || lower.contains("basilisk")
+        || lower.contains("orochi")
+        || lower.contains("aerox")
+        || lower.contains("rival")
+        || lower.contains("mx master")
+        || lower.contains("mx anywhere")
+        || lower.contains("dragonfly")
+        || lower.contains("vxe")
+        || lower.contains("atk")
+        || lower.contains("vgn")
+        || lower.contains("vt9")
+        || (usage_page == 0x01 && usage == 0x02)
+    {
+        return BatteryDeviceKind::Mouse;
+    }
+    if lower.contains("keyboard")
+        || lower.contains("键盘")
+        || lower.contains("keychron")
+        || lower.contains("mx keys")
+        || lower.contains("mx mechanical")
+        || lower.contains("blackwidow")
+        || lower.contains("huntsman")
+        || lower.contains("apex")
+        || (usage_page == 0x01 && usage == 0x06)
+    {
+        return BatteryDeviceKind::Keyboard;
+    }
+    if lower.contains("headset")
+        || lower.contains("headphone")
+        || lower.contains("earbud")
+        || lower.contains("airpods")
+        || lower.contains("buds")
+        || lower.contains("pods")
+        || lower.contains("耳机")
+        || lower.contains("sony wh-")
+        || lower.contains("sony wf-")
+        || lower.contains("bose")
+        || lower.contains("arctis")
+        || lower.contains("cloud ")
+        || lower.contains("barracuda")
+        || lower.contains("blackshark")
+        || lower.contains("audio")
+    {
+        return BatteryDeviceKind::Headset;
+    }
+    if lower.contains("controller")
+        || lower.contains("gamepad")
+        || lower.contains("dualsense")
+        || lower.contains("dualshock")
+        || lower.contains("xbox")
+        || lower.contains("手柄")
+        || (usage_page == 0x01 && (usage == 0x04 || usage == 0x05))
+    {
+        return BatteryDeviceKind::Gamepad;
+    }
+    BatteryDeviceKind::Generic
+}
+
+fn clean_device_name(raw: &str, fallback_kind: BatteryDeviceKind) -> String {
+    let mut s = raw.trim().to_string();
+    for suffix in [
+        " Hands-Free AG Audio",
+        " Hands-Free",
+        " Avrcp Transport",
+        " Stereo",
+        " Wireless Receiver",
+        " USB Receiver",
+        " 2.4G Receiver",
+        " Gaming Mouse",
+        " Wireless Mouse",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            if !stripped.trim().is_empty() {
+                s = stripped.trim().to_string();
+            }
+        }
+    }
+    if s.is_empty() || s.eq_ignore_ascii_case("HID-compliant device") {
+        fallback_kind.short_label().to_string()
+    } else {
+        s
+    }
+}
+
+// ============================================================================
+// 1. System / Laptop Battery (Win32 GetSystemPowerStatus)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Default)]
+struct SystemPowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+fn probe_system_battery() -> Option<BatteryDevice> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(lp: *mut SystemPowerStatus) -> i32;
+    }
+    let mut sps = SystemPowerStatus::default();
+    if unsafe { GetSystemPowerStatus(&mut sps) } == 0 {
+        return None;
+    }
+    // 128 = No system battery (desktop PC), 255 = Unknown
+    if (sps.battery_flag & 128) != 0 || sps.battery_life_percent == 255 {
+        return None;
+    }
+    let charging = sps.ac_line_status == 1 || (sps.battery_flag & 8) != 0;
+    Some(BatteryDevice {
+        id: "sys:laptop".to_string(),
+        name: "本机电池".to_string(),
+        percent: sps.battery_life_percent.min(100),
+        charging,
+        kind: BatteryDeviceKind::Laptop,
+        transport: BatteryTransport::System,
+    })
+}
+
+// ============================================================================
+// 2. Bluetooth Batteries (Classic + BLE via SetupDi DEVPKEY_Bluetooth_Battery)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DevPropKey {
+    fmtid: Guid,
+    pid: u32,
+}
+
+#[repr(C)]
+struct SpDevInfoData {
+    cb_size: u32,
+    class_guid: Guid,
+    dev_inst: u32,
+    reserved: usize,
+}
+
+const DIGCF_PRESENT: u32 = 0x0000_0002;
+const DIGCF_ALLCLASSES: u32 = 0x0000_0004;
+const DIGCF_DEVICEINTERFACE: u32 = 0x0000_0010;
+const INVALID_HANDLE_VALUE: isize = -1;
+
+// DEVPKEY_Bluetooth_Battery = {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2
+const DEVPKEY_BLUETOOTH_BATTERY: DevPropKey = DevPropKey {
+    fmtid: Guid {
+        data1: 0x104E_A319,
+        data2: 0x6EE2,
+        data3: 0x4701,
+        data4: [0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5],
+    },
+    pid: 2,
+};
+
+// DEVPKEY_Device_FriendlyName = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14
+const DEVPKEY_DEVICE_FRIENDLYNAME: DevPropKey = DevPropKey {
+    fmtid: Guid {
+        data1: 0xA45C_254E,
+        data2: 0xDF1C,
+        data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    },
+    pid: 14,
+};
+
+// DEVPKEY_Device_DeviceDesc = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 2
+const DEVPKEY_DEVICE_DESC: DevPropKey = DevPropKey {
+    fmtid: Guid {
+        data1: 0xA45C_254E,
+        data2: 0xDF1C,
+        data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    },
+    pid: 2,
+};
+
+#[link(name = "setupapi")]
+extern "system" {
+    fn SetupDiGetClassDevsW(
+        class_guid: *const Guid,
+        enumerator: *const u16,
+        hwnd_parent: *mut c_void,
+        flags: u32,
+    ) -> isize;
+    fn SetupDiEnumDeviceInfo(
+        dev_info_set: isize,
+        member_index: u32,
+        dev_info_data: *mut SpDevInfoData,
+    ) -> i32;
+    fn SetupDiGetDevicePropertyW(
+        dev_info_set: isize,
+        dev_info_data: *const SpDevInfoData,
+        property_key: *const DevPropKey,
+        property_type: *mut u32,
+        property_buffer: *mut u8,
+        property_buffer_size: u32,
+        required_size: *mut u32,
+        flags: u32,
+    ) -> i32;
+    fn SetupDiDestroyDeviceInfoList(dev_info_set: isize) -> i32;
+    fn SetupDiEnumDeviceInterfaces(
+        dev_info_set: isize,
+        dev_info_data: *const SpDevInfoData,
+        interface_class_guid: *const Guid,
+        member_index: u32,
+        device_interface_data: *mut SpDeviceInterfaceData,
+    ) -> i32;
+    fn SetupDiGetDeviceInterfaceDetailW(
+        dev_info_set: isize,
+        device_interface_data: *const SpDeviceInterfaceData,
+        detail_data: *mut u8,
+        detail_data_size: u32,
+        required_size: *mut u32,
+        dev_info_data: *mut SpDevInfoData,
+    ) -> i32;
+}
+
+fn read_dev_prop_string(hdev: isize, info: &SpDevInfoData, key: &DevPropKey) -> Option<String> {
+    let mut prop_type = 0u32;
+    let mut buf = [0u16; 256];
+    let ok = unsafe {
+        SetupDiGetDevicePropertyW(
+            hdev,
+            info,
+            key,
+            &mut prop_type,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 2) as u32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
+    let mut out = Vec::new();
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_ALLCLASSES,
+        )
+    };
+    if hdev == INVALID_HANDLE_VALUE || hdev == 0 {
+        return out;
+    }
+
+    let mut idx = 0u32;
+    loop {
+        let mut info = SpDevInfoData {
+            cb_size: std::mem::size_of::<SpDevInfoData>() as u32,
+            class_guid: Guid {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            },
+            dev_inst: 0,
+            reserved: 0,
+        };
+        if unsafe { SetupDiEnumDeviceInfo(hdev, idx, &mut info) } == 0 {
+            break;
+        }
+        idx += 1;
+
+        let mut prop_type = 0u32;
+        let mut batt: u8 = 255;
+        let ok = unsafe {
+            SetupDiGetDevicePropertyW(
+                hdev,
+                &info,
+                &DEVPKEY_BLUETOOTH_BATTERY,
+                &mut prop_type,
+                &mut batt,
+                1,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok != 0 && batt <= 100 {
+            let raw_name = read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_FRIENDLYNAME)
+                .or_else(|| read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_DESC))
+                .unwrap_or_else(|| "蓝牙设备".to_string());
+            let kind = infer_device_kind(&raw_name, 0, 0);
+            let name = clean_device_name(&raw_name, kind);
+            out.push(BatteryDevice {
+                id: format!("bt:{}:{}", info.dev_inst, normalize_name(&name)),
+                name,
+                percent: batt,
+                charging: false,
+                kind,
+                transport: BatteryTransport::Bluetooth,
+            });
+        }
+    }
+
+    unsafe {
+        let _ = SetupDiDestroyDeviceInfoList(hdev);
+    }
+    out
+}
+
+// ============================================================================
+// 3. Universal 2.4G & HID Battery Engine (hid.dll + kernel32 OVERLAPPED I/O)
+// ============================================================================
+
+#[repr(C)]
+struct SpDeviceInterfaceData {
+    cb_size: u32,
+    interface_class_guid: Guid,
+    flags: u32,
+    reserved: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct HiddAttributes {
+    size: u32,
+    vendor_id: u16,
+    product_id: u16,
+    version_number: u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct HidpCaps {
+    usage: u16,
+    usage_page: u16,
+    input_report_byte_length: u16,
+    output_report_byte_length: u16,
+    feature_report_byte_length: u16,
+    reserved: [u16; 17],
+    number_link_collection_nodes: u16,
+    number_input_button_caps: u16,
+    number_input_value_caps: u16,
+    number_input_data_indices: u16,
+    number_output_button_caps: u16,
+    number_output_value_caps: u16,
+    number_output_data_indices: u16,
+    number_feature_button_caps: u16,
+    number_feature_value_caps: u16,
+    number_feature_data_indices: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HidpValueCaps {
+    usage_page: u16,
+    report_id: u8,
+    is_alias: u8,
+    bit_field: u16,
+    link_collection: u16,
+    link_usage: u16,
+    link_usage_page: u16,
+    is_range: u8,
+    is_string_range: u8,
+    is_designator_range: u8,
+    is_absolute: u8,
+    has_null: u8,
+    reserved: u8,
+    bit_size: u16,
+    report_count: u16,
+    reserved2: [u16; 5],
+    units_exp: u32,
+    units: u32,
+    logical_min: i32,
+    logical_max: i32,
+    physical_min: i32,
+    physical_max: i32,
+    // Union: UsageMin/UsageMax (range) or Usage/Reserved1 (not range)
+    usage_min: u16,
+    usage_max: u16,
+    string_min: u16,
+    string_max: u16,
+    designator_min: u16,
+    designator_max: u16,
+    data_index_min: u16,
+    data_index_max: u16,
+}
+
+impl Default for HidpValueCaps {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: isize,
+}
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const ERROR_IO_PENDING: u32 = 997;
+const WAIT_OBJECT_0: u32 = 0;
+const HIDP_REPORT_FEATURE: i32 = 2;
+const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
+
+#[link(name = "hid")]
+extern "system" {
+    fn HidD_GetHidGuid(hid_guid: *mut Guid);
+    fn HidD_GetAttributes(hid_dev: isize, attrs: *mut HiddAttributes) -> u8;
+    fn HidD_GetProductString(hid_dev: isize, buf: *mut c_void, buf_len: u32) -> u8;
+    fn HidD_GetPreparsedData(hid_dev: isize, preparsed: *mut *mut c_void) -> u8;
+    fn HidD_FreePreparsedData(preparsed: *mut c_void) -> u8;
+    fn HidD_GetFeature(hid_dev: isize, report_buf: *mut u8, report_len: u32) -> u8;
+    fn HidD_SetFeature(hid_dev: isize, report_buf: *const u8, report_len: u32) -> u8;
+    fn HidP_GetCaps(preparsed: *mut c_void, caps: *mut HidpCaps) -> i32;
+    fn HidP_GetValueCaps(
+        report_type: i32,
+        value_caps: *mut HidpValueCaps,
+        value_caps_len: *mut u16,
+        preparsed: *mut c_void,
+    ) -> i32;
+    fn HidP_GetUsageValue(
+        report_type: i32,
+        usage_page: u16,
+        link_collection: u16,
+        usage: u16,
+        usage_value: *mut u32,
+        preparsed: *mut c_void,
+        report: *mut u8,
+        report_len: u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileW(
+        name: *const u16,
+        desired_access: u32,
+        share_mode: u32,
+        sec_attrs: *mut c_void,
+        creation: u32,
+        flags: u32,
+        template: isize,
+    ) -> isize;
+    fn CloseHandle(h: isize) -> i32;
+    fn ReadFile(
+        h: isize,
+        buf: *mut u8,
+        n_bytes: u32,
+        bytes_read: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn WriteFile(
+        h: isize,
+        buf: *const u8,
+        n_bytes: u32,
+        bytes_written: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
+    fn CreateEventW(
+        sec_attrs: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> isize;
+    fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+    fn GetOverlappedResult(
+        h: isize,
+        overlapped: *mut Overlapped,
+        bytes_transferred: *mut u32,
+        wait: i32,
+    ) -> i32;
+    fn CancelIoEx(h: isize, overlapped: *mut Overlapped) -> i32;
+    fn GetLastError() -> u32;
+}
+
+struct HidHandle(isize);
+impl Drop for HidHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn open_hid(path_wide: &[u16], rw: bool) -> Option<HidHandle> {
+    let access = if rw { GENERIC_READ | GENERIC_WRITE } else { 0 };
+    let h = unsafe {
+        CreateFileW(
+            path_wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            0,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h == 0 {
+        None
+    } else {
+        Some(HidHandle(h))
+    }
+}
+
+fn hid_write_read(handle: isize, out_report: &[u8], in_buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
+    let evt = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+    if evt == 0 {
+        return None;
+    }
+    let _evt_guard = HidHandle(evt);
+
+    // Write output report (non-blocking overlapped)
+    let mut ov_w = Overlapped {
+        h_event: evt,
+        ..Default::default()
+    };
+    let mut written = 0u32;
+    let w_ok = unsafe {
+        WriteFile(
+            handle,
+            out_report.as_ptr(),
+            out_report.len() as u32,
+            &mut written,
+            &mut ov_w,
+        )
+    };
+    if w_ok == 0 {
+        if unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return None;
+        }
+        if unsafe { WaitForSingleObject(evt, timeout_ms) } != WAIT_OBJECT_0 {
+            unsafe {
+                let _ = CancelIoEx(handle, &mut ov_w);
+            }
+            return None;
+        }
+        if unsafe { GetOverlappedResult(handle, &mut ov_w, &mut written, 0) } == 0 {
+            return None;
+        }
+    }
+
+    // Read input report with strict timeout
+    let evt_r = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+    if evt_r == 0 {
+        return None;
+    }
+    let _evt_r_guard = HidHandle(evt_r);
+    let mut ov_r = Overlapped {
+        h_event: evt_r,
+        ..Default::default()
+    };
+    let mut read = 0u32;
+    let r_ok = unsafe {
+        ReadFile(
+            handle,
+            in_buf.as_mut_ptr(),
+            in_buf.len() as u32,
+            &mut read,
+            &mut ov_r,
+        )
+    };
+    if r_ok == 0 {
+        if unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return None;
+        }
+        if unsafe { WaitForSingleObject(evt_r, timeout_ms) } != WAIT_OBJECT_0 {
+            unsafe {
+                let _ = CancelIoEx(handle, &mut ov_r);
+            }
+            return None;
+        }
+        if unsafe { GetOverlappedResult(handle, &mut ov_r, &mut read, 0) } == 0 {
+            return None;
+        }
+    }
+    Some(read as usize)
+}
+
+fn hid_read_product_name(handle: isize) -> String {
+    let mut buf = [0u16; 128];
+    if unsafe { HidD_GetProductString(handle, buf.as_mut_ptr().cast(), (buf.len() * 2) as u32) } != 0
+    {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
+fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
+    let mut out = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let mut hid_guid = Guid {
+        data1: 0,
+        data2: 0,
+        data3: 0,
+        data4: [0; 8],
+    };
+    unsafe { HidD_GetHidGuid(&mut hid_guid) };
+
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
+            &hid_guid,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    };
+    if hdev == INVALID_HANDLE_VALUE || hdev == 0 {
+        return out;
+    }
+
+    let mut idx = 0u32;
+    loop {
+        let mut if_data = SpDeviceInterfaceData {
+            cb_size: std::mem::size_of::<SpDeviceInterfaceData>() as u32,
+            interface_class_guid: hid_guid,
+            flags: 0,
+            reserved: 0,
+        };
+        if unsafe {
+            SetupDiEnumDeviceInterfaces(hdev, std::ptr::null(), &hid_guid, idx, &mut if_data)
+        } == 0
+        {
+            break;
+        }
+        idx += 1;
+
+        let mut req_size = 0u32;
+        unsafe {
+            let _ = SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &if_data,
+                std::ptr::null_mut(),
+                0,
+                &mut req_size,
+                std::ptr::null_mut(),
+            );
+        }
+        if req_size < 8 || req_size > 4096 {
+            continue;
+        }
+        let mut detail_buf = vec![0u8; req_size as usize];
+        // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize = 8 on 64-bit Windows, 6 on 32-bit
+        let cb_size: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
+        detail_buf[0..4].copy_from_slice(&cb_size.to_le_bytes());
+        if unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &if_data,
+                detail_buf.as_mut_ptr(),
+                req_size,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            continue;
+        }
+        let path_bytes = &detail_buf[4..];
+        let path_wide: Vec<u16> = path_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if path_wide.is_empty() {
+            continue;
+        }
+
+        // Try R/W first; fall back to metadata-only handle (still supports HidD_GetFeature on some drivers)
+        let Some(dev) = open_hid(&path_wide, true).or_else(|| open_hid(&path_wide, false)) else {
+            continue;
+        };
+
+        let mut attrs = HiddAttributes {
+            size: std::mem::size_of::<HiddAttributes>() as u32,
+            ..Default::default()
+        };
+        if unsafe { HidD_GetAttributes(dev.0, &mut attrs) } == 0 {
+            continue;
+        }
+
+        let mut preparsed: *mut c_void = std::ptr::null_mut();
+        if unsafe { HidD_GetPreparsedData(dev.0, &mut preparsed) } == 0 || preparsed.is_null() {
+            continue;
+        }
+        let mut caps = HidpCaps::default();
+        let caps_ok = unsafe { HidP_GetCaps(preparsed, &mut caps) } == HIDP_STATUS_SUCCESS;
+
+        let raw_name = hid_read_product_name(dev.0);
+        let vid = attrs.vendor_id;
+        let pid = attrs.product_id;
+
+        if caps_ok {
+            // A. Universal Standard HID Battery Usage (0x0006/0x0020 or 0x0084/0x0085) — works on ANY compliant HID device!
+            if let Some((pct, chg)) = probe_standard_hid_battery(dev.0, preparsed, &caps) {
+                let kind = infer_device_kind(&raw_name, caps.usage_page, caps.usage);
+                let name = clean_device_name(&raw_name, kind);
+                let key = format!("hid:{:04x}:{:04x}:{}", vid, pid, normalize_name(&name));
+                if seen_keys.insert(key.clone()) {
+                    out.push(BatteryDevice {
+                        id: key,
+                        name,
+                        percent: pct,
+                        charging: chg,
+                        kind,
+                        transport: BatteryTransport::Wireless24G,
+                    });
+                }
+            } else {
+                // B. Vendor-specific 2.4G HID protocols
+                let vendor_results = match vid {
+                    0x046D => probe_logitech_hidpp(dev.0, &caps, &raw_name, pid),
+                    0x1532 => probe_razer_hyperspeed(dev.0, &caps, &raw_name, pid),
+                    0x1038 => probe_steelseries_hid(dev.0, &caps, &raw_name, pid),
+                    0x0B05 => probe_asus_rog_hid(dev.0, &caps, &raw_name, pid),
+                    0x1B1C => probe_corsair_hid(dev.0, &caps, &raw_name, pid),
+                    0x373B | 0x3554 | 0x248A | 0x3710 | 0x1D57 | 0x093A => {
+                        probe_compx_nordic_hid(dev.0, &caps, &raw_name, vid, pid)
+                    }
+                    0x054C => probe_sony_dualsense_hid(dev.0, &caps, &raw_name, pid),
+                    _ => Vec::new(),
+                };
+                for item in vendor_results {
+                    if seen_keys.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            let _ = HidD_FreePreparsedData(preparsed);
+        }
+    }
+
+    unsafe {
+        let _ = SetupDiDestroyDeviceInfoList(hdev);
+    }
+    out
+}
+
+/// Universal standard HID battery reader (Usage Page 0x06/0x20 Battery Strength, 0x84/0x85 RemainingCapacity).
+fn probe_standard_hid_battery(
+    handle: isize,
+    preparsed: *mut c_void,
+    caps: &HidpCaps,
+) -> Option<(u8, bool)> {
+    if caps.number_feature_value_caps == 0 || caps.feature_report_byte_length < 2 {
+        return None;
+    }
+    let mut count = caps.number_feature_value_caps;
+    let mut vcaps = vec![HidpValueCaps::default(); count as usize];
+    if unsafe { HidP_GetValueCaps(HIDP_REPORT_FEATURE, vcaps.as_mut_ptr(), &mut count, preparsed) }
+        != HIDP_STATUS_SUCCESS
+    {
+        return None;
+    }
+    for vc in vcaps.iter().take(count as usize) {
+        let usage = vc.usage_min;
+        let is_batt = (vc.usage_page == 0x0006 && usage == 0x0020)
+            || ((vc.usage_page == 0x0084 || vc.usage_page == 0x0085)
+                && (usage == 0x0066 || usage == 0x0065));
+        if !is_batt {
+            continue;
+        }
+        let mut buf = vec![0u8; caps.feature_report_byte_length as usize];
+        buf[0] = vc.report_id;
+        if unsafe { HidD_GetFeature(handle, buf.as_mut_ptr(), buf.len() as u32) } == 0 {
+            continue;
+        }
+        let mut raw_val = 0u32;
+        if unsafe {
+            HidP_GetUsageValue(
+                HIDP_REPORT_FEATURE,
+                vc.usage_page,
+                vc.link_collection,
+                usage,
+                &mut raw_val,
+                preparsed,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        } != HIDP_STATUS_SUCCESS
+        {
+            continue;
+        }
+        let lo = vc.logical_min.max(0) as u32;
+        let hi = vc.logical_max.max(100) as u32;
+        if hi > lo {
+            let pct = ((raw_val.saturating_sub(lo) as f32 / (hi - lo) as f32) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8;
+            return Some((pct, false));
+        }
+    }
+    None
+}
+
+/// Logitech HID++ 2.0 (LIGHTSPEED / Bolt / Unifying receivers & direct USB).
+fn probe_logitech_hidpp(
+    handle: isize,
+    caps: &HidpCaps,
+    raw_name: &str,
+    pid: u16,
+) -> Vec<BatteryDevice> {
+    if caps.usage_page != 0xFF00 {
+        return Vec::new();
+    }
+    let long_len = caps.output_report_byte_length as usize;
+    let in_len = caps.input_report_byte_length as usize;
+    if long_len < 7 || in_len < 7 {
+        return Vec::new();
+    }
+    let use_long = long_len >= 20 && in_len >= 20;
+    let report_id: u8 = if use_long { 0x11 } else { 0x10 };
+    let msg_len = if use_long { 20 } else { 7 };
+
+    let mut results = Vec::new();
+    // Try direct device (0xFF) first, then receiver slots 1..=6 (Bolt/Unifying/LIGHTSPEED)
+    let dev_indices: &[u8] = &[0xFF, 1, 2, 3, 4, 5, 6];
+    for &dev_idx in dev_indices {
+        // Discover battery feature index via Root (feature 0x00, func 0x00)
+        // Priority: 0x1004 (Unified Battery) -> 0x1000 (Battery Status) -> 0x1001 (Battery Voltage)
+        for &feat_id in &[0x1004u16, 0x1000u16, 0x1001u16] {
+            let mut req = vec![0u8; long_len];
+            req[0] = report_id;
+            req[1] = dev_idx;
+            req[2] = 0x00; // Root feature
+            req[3] = 0x0A; // func 0, sw_id 0xA
+            req[4] = (feat_id >> 8) as u8;
+            req[5] = (feat_id & 0xFF) as u8;
+            let mut resp = vec![0u8; in_len];
+            let Some(n) = hid_write_read(handle, &req[..msg_len.min(long_len)], &mut resp, HID_IO_TIMEOUT_MS) else {
+                break; // Device index silent / not connected
+            };
+            if n < 7 || resp[1] != dev_idx || resp[2] == 0x8F || resp[4] == 0 {
+                continue;
+            }
+            let feat_idx = resp[4];
+
+            // Query battery status (func 0x01 for 0x1004, func 0x00 for 0x1000/0x1001)
+            let mut breq = vec![0u8; long_len];
+            breq[0] = report_id;
+            breq[1] = dev_idx;
+            breq[2] = feat_idx;
+            breq[3] = if feat_id == 0x1004 { 0x1A } else { 0x0A };
+            let mut bresp = vec![0u8; in_len];
+            let Some(bn) = hid_write_read(handle, &breq[..msg_len.min(long_len)], &mut bresp, HID_IO_TIMEOUT_MS) else {
+                break;
+            };
+            if bn < 7 || bresp[1] != dev_idx || bresp[2] != feat_idx {
+                continue;
+            }
+            let parsed = match feat_id {
+                0x1004 => {
+                    let pct = bresp[4].min(100);
+                    let status = bresp[6];
+                    let chg = matches!(status, 1 | 2 | 3);
+                    Some((pct, chg))
+                }
+                0x1000 => {
+                    let pct = bresp[4].min(100);
+                    let status = bresp[6];
+                    let chg = matches!(status, 1 | 2 | 3);
+                    Some((pct, chg))
+                }
+                0x1001 => {
+                    let mv = u16::from_be_bytes([bresp[4], bresp[5]]);
+                    let chg = (bresp[6] & 0x80) != 0;
+                    Some((lipo_mv_to_percent(mv), chg))
+                }
+                _ => None,
+            };
+            if let Some((pct, chg)) = parsed {
+                let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
+                let mut name = clean_device_name(raw_name, kind);
+                if name.eq_ignore_ascii_case("Logitech") || name == kind.short_label() {
+                    name = format!("罗技设备 #{dev_idx}");
+                }
+                results.push(BatteryDevice {
+                    id: format!("logi:{:04x}:{}", pid, dev_idx),
+                    name,
+                    percent: pct,
+                    charging: chg,
+                    kind,
+                    transport: BatteryTransport::Wireless24G,
+                });
+                break;
+            }
+        }
+        // If direct device (0xFF) succeeded, don't probe receiver slots 1..=6 for the same collection
+        if dev_idx == 0xFF && !results.is_empty() {
+            break;
+        }
+    }
+    results
+}
+
+/// Razer 2.4G HyperSpeed 90-byte HID feature report protocol.
+fn probe_razer_hyperspeed(
+    handle: isize,
+    caps: &HidpCaps,
+    raw_name: &str,
+    pid: u16,
+) -> Vec<BatteryDevice> {
+    if caps.feature_report_byte_length < 91 {
+        return Vec::new();
+    }
+    let query_razer = |cmd: u8| -> Option<[u8; 91]> {
+        let mut pkt = [0u8; 91];
+        pkt[0] = 0x00; // Report ID
+        pkt[1] = 0x00; // Status: new command
+        pkt[2] = 0x1F; // Transaction ID
+        pkt[6] = 0x02; // Data size
+        pkt[7] = 0x07; // Command class: Power
+        pkt[8] = cmd; // 0x80 = battery level, 0x84 = charging status
+        let mut crc = 0u8;
+        for &b in &pkt[3..89] {
+            crc ^= b;
+        }
+        pkt[89] = crc;
+        if unsafe { HidD_SetFeature(handle, pkt.as_ptr(), 91) } == 0 {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        let mut resp = [0u8; 91];
+        if unsafe { HidD_GetFeature(handle, resp.as_mut_ptr(), 91) } == 0 {
+            return None;
+        }
+        if resp[1] == 0x02 && resp[7] == 0x07 && resp[8] == cmd {
+            Some(resp)
+        } else {
+            None
+        }
+    };
+
+    if let Some(batt_resp) = query_razer(0x80) {
+        let raw_lvl = batt_resp[10];
+        let pct = ((raw_lvl as u16 * 100 + 127) / 255).min(100) as u8;
+        let chg = query_razer(0x84).is_some_and(|r| r[10] != 0);
+        let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
+        let name = clean_device_name(raw_name, kind);
+        return vec![BatteryDevice {
+            id: format!("razer:{:04x}", pid),
+            name,
+            percent: pct,
+            charging: chg,
+            kind,
+            transport: BatteryTransport::Wireless24G,
+        }];
+    }
+    Vec::new()
+}
+
+/// Compx / Nordic 52840 / ATK / VXE / VGN 2.4G wireless mouse HID protocol.
+fn probe_compx_nordic_hid(
+    handle: isize,
+    caps: &HidpCaps,
+    raw_name: &str,
+    vid: u16,
+    pid: u16,
+) -> Vec<BatteryDevice> {
+    if caps.usage_page < 0xFF00 || caps.output_report_byte_length < 17 || caps.input_report_byte_length < 17 {
+        return Vec::new();
+    }
+    let mut req = vec![0u8; caps.output_report_byte_length as usize];
+    req[0] = 0x08;
+    req[1] = 0x04;
+    req[16] = 0x49;
+    let mut resp = vec![0u8; caps.input_report_byte_length as usize];
+    if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+        if n >= 8 && resp[0] == 0x08 && resp[1] == 0x04 && resp[6] <= 100 {
+            let pct = resp[6];
+            let chg = resp[7] != 0;
+            let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
+            let name = clean_device_name(raw_name, kind);
+            return vec![BatteryDevice {
+                id: format!("compx:{:04x}:{:04x}", vid, pid),
+                name,
+                percent: pct,
+                charging: chg,
+                kind,
+                transport: BatteryTransport::Wireless24G,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+/// SteelSeries 2.4G wireless HID protocol (Aerox / Rival / Arctis).
+fn probe_steelseries_hid(
+    handle: isize,
+    caps: &HidpCaps,
+    raw_name: &str,
+    pid: u16,
+) -> Vec<BatteryDevice> {
+    if caps.usage_page < 0xFF00 || caps.output_report_byte_length < 4 || caps.input_report_byte_length < 4 {
+        return Vec::new();
+    }
+    for &cmd in &[0xD2u8, 0x92u8] {
+        let mut req = vec![0u8; caps.output_report_byte_length as usize];
+        req[0] = 0x00;
+        req[1] = cmd;
+        let mut resp = vec![0u8; caps.input_report_byte_length as usize];
+        if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+            if n >= 3 && resp[1] == cmd && resp[2] <= 100 {
+                let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
+                let name = clean_device_name(raw_name, kind);
+                return vec![BatteryDevice {
+                    id: format!("ss:{:04x}", pid),
+                    name,
+                    percent: resp[2],
+                    charging: n >= 4 && resp[3] != 0,
+                    kind,
+                    transport: BatteryTransport::Wireless24G,
+                }];
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// ASUS ROG 2.4G wireless mouse HID protocol.
+fn probe_asus_rog_hid(
+    handle: isize,
+    caps: &HidpCaps,
+    raw_name: &str,
+    pid: u16,
+) -> Vec<BatteryDevice> {
+    if caps.usage_page < 0xFF00 || caps.output_report_byte_length < 8 || caps.input_report_byte_length < 8 {
+        return Vec::new();
+    }
+    let mut req = vec![0u8; caps.output_report_byte_length as usize];
+    req[0] = 0x00;
+    req[1] = 0x12;
+    req[2] = 0x07;
+    let mut resp = vec![0u8; caps.input_report_byte_length as usize];
+    if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+        if n >= 6 && resp[1] == 0x12 && resp[2] == 0x07 && resp[5] <= 100 {
+            let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
+            let name = clean_device_name(raw_name, kind);
+            return vec![BatteryDevice {
+                id: format!("rog:{:04x}", pid),
+                name,
+                percent: resp[5],
+                charging: resp[4] != 0,
+                kind,
+                transport: BatteryTransport::Wireless24G,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+/// Corsair Slipstream 2.4G wireless HID protocol.
+fn probe_corsair_hid(
+    handle: isize,
+    caps: &HidpCaps,
+    raw_name: &str,
+    pid: u16,
+) -> Vec<BatteryDevice> {
+    if caps.usage_page < 0xFF00 || caps.output_report_byte_length < 8 || caps.input_report_byte_length < 8 {
+        return Vec::new();
+    }
+    let mut req = vec![0u8; caps.output_report_byte_length as usize];
+    req[0] = 0x00;
+    req[1] = 0x08;
+    req[2] = 0x02;
+    req[3] = 0x0F;
+    let mut resp = vec![0u8; caps.input_report_byte_length as usize];
+    if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
+        if n >= 6 && resp[2] == 0x02 && resp[3] == 0x0F {
+            let val = u16::from_le_bytes([resp[4], resp[5]]);
+            let pct = (val / 10).min(100) as u8;
+            let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
+            let name = clean_device_name(raw_name, kind);
+            return vec![BatteryDevice {
+                id: format!("corsair:{:04x}", pid),
+                name,
+                percent: pct,
+                charging: false,
+                kind,
+                transport: BatteryTransport::Wireless24G,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+/// Sony DualSense / DualShock 4 controller battery via HID input report.
+fn probe_sony_dualsense_hid(
+    handle: isize,
+    caps: &HidpCaps,
+    raw_name: &str,
+    pid: u16,
+) -> Vec<BatteryDevice> {
+    if !matches!(pid, 0x0CE6 | 0x0DF2 | 0x09CC | 0x05C4) || caps.input_report_byte_length < 55 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; caps.input_report_byte_length as usize];
+    let evt = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+    if evt == 0 {
+        return Vec::new();
+    }
+    let _g = HidHandle(evt);
+    let mut ov = Overlapped {
+        h_event: evt,
+        ..Default::default()
+    };
+    let mut read = 0u32;
+    let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut read, &mut ov) };
+    if ok == 0 {
+        if unsafe { GetLastError() } != ERROR_IO_PENDING
+            || unsafe { WaitForSingleObject(evt, HID_IO_TIMEOUT_MS) } != WAIT_OBJECT_0
+            || unsafe { GetOverlappedResult(handle, &mut ov, &mut read, 0) } == 0
+        {
+            unsafe {
+                let _ = CancelIoEx(handle, &mut ov);
+            }
+            return Vec::new();
+        }
+    }
+    if read >= 54 {
+        let batt_byte = if pid == 0x0CE6 || pid == 0x0DF2 {
+            buf[53]
+        } else {
+            buf[30]
+        };
+        let level = (batt_byte & 0x0F).min(10);
+        let pct = (level * 10).min(100);
+        let chg = ((batt_byte >> 4) & 0x0F) == 1;
+        let name = clean_device_name(raw_name, BatteryDeviceKind::Gamepad);
+        return vec![BatteryDevice {
+            id: format!("sony:{:04x}", pid),
+            name,
+            percent: pct,
+            charging: chg,
+            kind: BatteryDeviceKind::Gamepad,
+            transport: BatteryTransport::Wireless24G,
+        }];
+    }
+    Vec::new()
+}
+
+/// Converts standard single-cell Li-Po battery millivolts (3300..4180 mV) to 0..100%.
+pub fn lipo_mv_to_percent(mv: u16) -> u8 {
+    const TABLE: [(u16, u8); 11] = [
+        (4180, 100),
+        (4060, 90),
+        (3980, 80),
+        (3920, 70),
+        (3860, 60),
+        (3810, 50),
+        (3770, 40),
+        (3730, 30),
+        (3680, 20),
+        (3580, 10),
+        (3350, 0),
+    ];
+    if mv >= TABLE[0].0 {
+        return 100;
+    }
+    for w in TABLE.windows(2) {
+        let (hi_v, hi_p) = w[0];
+        let (lo_v, lo_p) = w[1];
+        if mv >= lo_v {
+            let frac = (mv - lo_v) as f32 / (hi_v - lo_v).max(1) as f32;
+            return (lo_p as f32 + frac * (hi_p - lo_p) as f32).round() as u8;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lipo_curve_maps_millivolts_monotonically() {
+        assert_eq!(lipo_mv_to_percent(4200), 100);
+        assert_eq!(lipo_mv_to_percent(3810), 50);
+        assert_eq!(lipo_mv_to_percent(3300), 0);
+        assert!(lipo_mv_to_percent(4000) > lipo_mv_to_percent(3750));
+    }
+
+    #[test]
+    fn infers_device_kinds_and_prioritizes_low_battery_on_island() {
+        assert_eq!(
+            infer_device_kind("PRO X SUPERLIGHT 2", 0, 0),
+            BatteryDeviceKind::Mouse
+        );
+        assert_eq!(
+            infer_device_kind("AirPods Pro Hands-Free", 0, 0),
+            BatteryDeviceKind::Headset
+        );
+        assert_eq!(
+            infer_device_kind("Keychron K2 Pro", 0, 0),
+            BatteryDeviceKind::Keyboard
+        );
+
+        let snap = BatterySnapshot {
+            devices: vec![
+                BatteryDevice {
+                    id: "sys".into(),
+                    name: "本机电池".into(),
+                    percent: 82,
+                    charging: false,
+                    kind: BatteryDeviceKind::Laptop,
+                    transport: BatteryTransport::System,
+                },
+                BatteryDevice {
+                    id: "mouse".into(),
+                    name: "GPW 2".into(),
+                    percent: 16,
+                    charging: false,
+                    kind: BatteryDeviceKind::Mouse,
+                    transport: BatteryTransport::Wireless24G,
+                },
+            ],
+            revision: 1,
+            probing: false,
+        };
+        assert_eq!(snap.primary_device().unwrap().id, "mouse");
+    }
+
+    #[test]
+    fn live_battery_probe_runs_safely_without_hanging() {
+        let t0 = Instant::now();
+        let devs = collect_all_batteries();
+        eprintln!(
+            "Live battery probe finished in {:?}, found {} device(s): {:?}",
+            t0.elapsed(),
+            devs.len(),
+            devs
+        );
+    }
+}

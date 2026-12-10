@@ -2355,6 +2355,7 @@ impl IslandRenderer {
         clip_cat_slider_pos: f32,
         clip_cat_slider_alpha: f32,
         clip_scroll: usize,
+        battery_scroll: usize,
         weather_vfx_time: f32,
         cover_transition: f32,
         track_blur_pulse: f32,
@@ -3068,6 +3069,7 @@ impl IslandRenderer {
                         clip_cat_slider_pos,
                         clip_cat_slider_alpha,
                         clip_scroll,
+                        battery_scroll,
                         clip_hover,
                         &mut renderer.layout.clipboard_layout,
                     );

@@ -18,6 +18,7 @@ mod tray;
 mod update;
 mod weather;
 mod clipboard;
+mod battery;
 mod widgets;
 mod xiaoyu;
 
@@ -885,6 +886,7 @@ unsafe extern "system" fn island_wndproc(
             windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE => {
                 let notices = app.system_events.device_changed(wparam.0, lparam);
                 present_system_notices(app, notices);
+                app.island.on_battery_device_change(&app.cfg);
                 // Let DefWindowProc return TRUE for device broadcasts.
             }
             windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA => {

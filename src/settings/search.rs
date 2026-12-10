@@ -352,6 +352,22 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "悬停、点击或翻页至剪贴板时的平面黑白卡片布局",
     ),
     (SettingsTab::WidgetClipboard, "组件排序", "灵动岛组件显示顺序"),
+    (
+        SettingsTab::WidgetBattery,
+        "开启设备电量",
+        "自动读取本机电池、蓝牙外设及全品牌 2.4G HID 无线设备电量",
+    ),
+    (
+        SettingsTab::WidgetBattery,
+        "灵动岛显示样式",
+        "低电设备自动优先上岛提醒，选择常态电量呈现形态",
+    ),
+    (
+        SettingsTab::WidgetBattery,
+        "展开态卡片布局",
+        "悬停、点击或翻页至设备电量时的有光 Bento 卡片样式",
+    ),
+    (SettingsTab::WidgetBattery, "组件排序", "灵动岛组件显示顺序"),
 ];
 
 /// Visibility means rendered on the page, including rows reached by scrolling.

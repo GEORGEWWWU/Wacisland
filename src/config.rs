@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::logger;
 use crate::weather::{
@@ -396,6 +397,11 @@ pub struct AppConfig {
     pub clipboard_expanded_style: ClipboardExpandedStyle,
     pub clipboard_max_items: u32,
     pub clipboard_pinned: Vec<String>,
+    pub battery_widget_enabled: bool,
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub battery_expand_mode: WidgetExpandMode,
+    pub battery_style: BatteryWidgetStyle,
+    pub battery_expanded_style: BatteryExpandedStyle,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -499,6 +505,10 @@ impl Default for AppConfig {
             clipboard_expanded_style: ClipboardExpandedStyle::FlatList,
             clipboard_max_items: 20,
             clipboard_pinned: Vec::new(),
+            battery_widget_enabled: false,
+            battery_expand_mode: WidgetExpandMode::Expandable,
+            battery_style: BatteryWidgetStyle::RingPercent,
+            battery_expanded_style: BatteryExpandedStyle::QuadRings,
             extra: BTreeMap::new(),
         }
     }
@@ -511,6 +521,7 @@ impl AppConfig {
             WidgetKind::Network => self.network_expand_mode,
             WidgetKind::Weather => self.weather_expand_mode,
             WidgetKind::Clipboard => self.clipboard_expand_mode,
+            WidgetKind::Battery => self.battery_expand_mode,
         }
     }
 
@@ -728,6 +739,7 @@ impl AppConfig {
             WidgetKind::Network => self.network_widget_enabled,
             WidgetKind::Weather => self.weather_widget_enabled,
             WidgetKind::Clipboard => self.clipboard_widget_enabled,
+            WidgetKind::Battery => self.battery_widget_enabled,
         }
     }
 
@@ -739,6 +751,7 @@ impl AppConfig {
             WidgetKind::Network => self.network_widget_enabled = enabled,
             WidgetKind::Weather => self.weather_widget_enabled = enabled,
             WidgetKind::Clipboard => self.clipboard_widget_enabled = enabled,
+            WidgetKind::Battery => self.battery_widget_enabled = enabled,
         }
         if enabled {
             if !self.widget_order.contains(&kind) {
@@ -854,7 +867,8 @@ mod tests {
                 WidgetKind::Weather,
                 WidgetKind::Resource,
                 WidgetKind::Network,
-                WidgetKind::Clipboard
+                WidgetKind::Clipboard,
+                WidgetKind::Battery
             ]
         );
         cfg.set_widget_enabled(WidgetKind::Resource, true);
