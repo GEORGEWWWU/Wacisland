@@ -12,31 +12,31 @@ const MAX_PINNED_PERSIST: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ClipboardWidgetStyle {
-    /// Flat monochrome clipboard icon + item count (ultra-compact).
+    /// Ultra-flat monochrome count badge (default, minimal footprint).
     #[default]
+    MinimalBadge,
+    /// Flat monochrome clipboard icon + item count.
     IconCount,
     /// Flat monochrome clipboard icon + short single-line preview of latest item.
     IconPreview,
-    /// Ultra-flat monochrome count badge.
-    MinimalBadge,
 }
 
 impl ClipboardWidgetStyle {
-    pub const ALL: [Self; 3] = [Self::IconCount, Self::IconPreview, Self::MinimalBadge];
+    pub const ALL: [Self; 3] = [Self::MinimalBadge, Self::IconCount, Self::IconPreview];
 
     pub fn label_zh(self) -> &'static str {
         match self {
+            Self::MinimalBadge => "极简计数胶囊（默认）",
             Self::IconCount => "图标 + 计数",
             Self::IconPreview => "图标 + 短摘要",
-            Self::MinimalBadge => "极简计数胶囊",
         }
     }
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
+            Self::MinimalBadge => "纯平面计数微胶囊，最省宽度",
             Self::IconCount => "黑白极简图标与历史条数",
             Self::IconPreview => "图标与最新一条极短预览",
-            Self::MinimalBadge => "纯平面计数微胶囊，最省宽度",
         }
     }
 }
@@ -326,7 +326,7 @@ impl ClipboardStore {
         }
         #[link(name = "kernel32")]
         extern "system" {
-            fn GlobalLock(hmem: *mut c_void) -> *const u32;
+            fn GlobalLock(hmem: *mut c_void) -> *const u16;
             fn GlobalUnlock(hmem: *mut c_void) -> i32;
         }
         unsafe {
@@ -338,7 +338,7 @@ impl ClipboardStore {
                     let h = GetClipboardData(self.history_fmt);
                     let mut blocked = false;
                     if !h.is_null() {
-                        let ptr = GlobalLock(h);
+                        let ptr = GlobalLock(h) as *const u32;
                         if !ptr.is_null() {
                             blocked = *ptr == 0;
                             let _ = GlobalUnlock(h);
@@ -493,7 +493,7 @@ fn write_system_clipboard_text(text: &str) -> bool {
     extern "system" {
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
         fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
-        fn GlobalLock(hmem: *mut c_void) -> *mut u16;
+        fn GlobalLock(hmem: *mut c_void) -> *const u16;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
     }
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -508,7 +508,7 @@ fn write_system_clipboard_text(text: &str) -> bool {
             let _ = CloseClipboard();
             return false;
         }
-        let dst = GlobalLock(hmem);
+        let dst = GlobalLock(hmem) as *mut u16;
         if dst.is_null() {
             let _ = GlobalFree(hmem);
             let _ = CloseClipboard();

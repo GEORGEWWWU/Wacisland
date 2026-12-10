@@ -1361,15 +1361,16 @@ pub fn compute_widget_hit_rects(
         (WidgetKind::Weather, Rect::default()),
         (WidgetKind::Clipboard, Rect::default()),
     ];
+    let half_gap = WIDGET_ITEM_GAP * 0.5;
     for kind in WidgetKind::ALL {
         let i = kind.index();
         if anim.opacity[i] > 0.35 && anim.slot_w[i] > 8.0 {
             out[i] = (
                 kind,
                 Rect {
-                    x: (origin_x + anim.slot_x[i] - 3.0).max(pill.x),
+                    x: (origin_x + anim.slot_x[i] - half_gap).max(pill.x),
                     y: pill.y,
-                    w: anim.slot_w[i] + 6.0,
+                    w: anim.slot_w[i] + WIDGET_ITEM_GAP,
                     h: pill.h,
                 },
             );
@@ -1435,9 +1436,9 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
     }
 }
 
-const WIDGET_ITEM_GAP: f32 = 6.0;
-pub const WIDGET_STRIP_LEADING_GAP: f32 = 6.0;
-pub const WIDGET_STRIP_RIGHT_PAD: f32 = 13.0;
+const WIDGET_ITEM_GAP: f32 = 4.0;
+pub const WIDGET_STRIP_LEADING_GAP: f32 = 4.0;
+pub const WIDGET_STRIP_RIGHT_PAD: f32 = 9.0;
 /// Matches `LYRIC_TEXT_OPTICAL_Y_OFFSET` (-0.85dp) and lyric 17dp line box 1:1
 /// so every single-line widget text sits on the exact same optical baseline as lyrics!
 const SINGLE_LINE_H: f32 = 17.0;
@@ -1539,27 +1540,27 @@ pub fn measure_widget_width(
                 cfg.weather_extra_metric,
             );
             let icon_w = if cfg.weather_primary_layout.shows_icon() {
-                19.0
+                16.5
             } else {
                 0.0
             };
-            (icon_w + estimate_weather_text_width(&text) + 4.0).clamp(32.0, 220.0)
+            (icon_w + estimate_weather_text_width(&text) + 2.0).clamp(28.0, 210.0)
         }
         WidgetKind::Clipboard => {
             if !cfg.clipboard_widget_enabled {
                 return 0.0;
             }
             match cfg.clipboard_style {
+                ClipboardWidgetStyle::MinimalBadge => {
+                    if clipboard.total_count() >= 10 { 23.0 } else { 19.0 }
+                }
                 ClipboardWidgetStyle::IconCount => {
-                    if clipboard.total_count() >= 10 { 36.0 } else { 30.0 }
+                    if clipboard.total_count() >= 10 { 30.0 } else { 25.0 }
                 }
                 ClipboardWidgetStyle::IconPreview => {
                     let prev = clipboard.latest_compact_preview();
                     let label = if prev.is_empty() { "空" } else { prev };
-                    (17.0 + estimate_weather_text_width(label) + 4.0).clamp(34.0, 82.0)
-                }
-                ClipboardWidgetStyle::MinimalBadge => {
-                    if clipboard.total_count() >= 10 { 26.0 } else { 22.0 }
+                    (15.0 + estimate_weather_text_width(label) + 2.0).clamp(28.0, 68.0)
                 }
             }
         }
@@ -2074,7 +2075,7 @@ impl WidgetRenderer {
         )?;
         let fmt_clip_wrap = gpu.create_text_format(
             font,
-            9.6,
+            10.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
@@ -2459,11 +2460,11 @@ impl WidgetRenderer {
             }
         };
 
-        let pad_x = 14.0;
+        let pad_x = 12.0;
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
 
-        // Top bar (strictly stops before pill.w - 44dp settings gear safe area)
-        let hdr_y = pill.y + 11.0;
+        // Top bar (strictly stops before pill.w - 44dp settings gear safe area; gear occupies y = 12..36)
+        let hdr_y = pill.y + 15.0;
         self.draw_flat_clipboard_icon(dc, brush, pill.x + pad_x + 6.0, hdr_y + 8.5, 11.5, fg);
         self.draw_direct_text(
             dc,
@@ -2534,10 +2535,10 @@ impl WidgetRenderer {
             );
         }
 
-        // Filter entries
+        // Filter entries (content strictly starts at y = pill.y + 42.0, clear of y = 12..36 settings gear!)
         let indices = clip.filtered_indices(pinned_only);
-        let content_top = pill.y + 34.0;
-        let content_h = (pill.h - 45.0).max(80.0);
+        let content_top = pill.y + 42.0;
+        let content_h = (pill.h - 54.0).max(90.0);
 
         if indices.is_empty() {
             let empty_msg = if pinned_only {
@@ -2556,14 +2557,14 @@ impl WidgetRenderer {
             return;
         }
 
-        let visible_slots = 3usize;
-        layout.max_scroll = indices.len().saturating_sub(visible_slots);
-        let start = scroll_offset.min(layout.max_scroll);
-
         match cfg.clipboard_expanded_style {
             ClipboardExpandedStyle::FlatList => {
-                let gap = 5.0;
-                let row_h = ((content_h - gap * 2.0) / 3.0).clamp(24.0, 30.0);
+                // Refined slim 4-row flat list with crisp 11.5dp text (no chunky padding, zero gear overlap)
+                let visible_slots = 4usize;
+                layout.max_scroll = indices.len().saturating_sub(visible_slots);
+                let start = scroll_offset.min(layout.max_scroll);
+                let gap = 4.0;
+                let row_h = ((content_h - gap * 3.0) / 4.0).clamp(22.0, 27.0);
                 let has_scroll = layout.max_scroll > 0;
                 let list_w = if has_scroll { inner_w - 6.0 } else { inner_w };
 
@@ -2582,7 +2583,7 @@ impl WidgetRenderer {
 
                     let (bg, rim) = surface_col(row_hov, entry.pinned);
                     unsafe {
-                        let rr = D2D1_ROUNDED_RECT { rect: row.d2d(), radiusX: 7.5, radiusY: 7.5 };
+                        let rr = D2D1_ROUNDED_RECT { rect: row.d2d(), radiusX: 6.5, radiusY: 6.5 };
                         brush.SetColor(&bg);
                         dc.FillRoundedRectangle(&rr, brush);
                         brush.SetColor(&rim);
@@ -2592,10 +2593,10 @@ impl WidgetRenderer {
                             dc.FillRoundedRectangle(
                                 &D2D1_ROUNDED_RECT {
                                     rect: D2D_RECT_F {
-                                        left: row.x + 4.0,
-                                        top: row.y + 6.5,
-                                        right: row.x + 6.0,
-                                        bottom: row.y + row.h - 6.5,
+                                        left: row.x + 3.5,
+                                        top: row.y + 5.0,
+                                        right: row.x + 5.5,
+                                        bottom: row.y + row.h - 5.0,
                                     },
                                     radiusX: 1.0,
                                     radiusY: 1.0,
@@ -2606,33 +2607,33 @@ impl WidgetRenderer {
                     }
 
                     let del_r = Rect {
-                        x: row.x + row.w - 23.0,
-                        y: row.y + (row.h - 19.0) * 0.5,
-                        w: 19.0,
-                        h: 19.0,
+                        x: row.x + row.w - 21.0,
+                        y: row.y + (row.h - 18.0) * 0.5,
+                        w: 18.0,
+                        h: 18.0,
                     };
                     let pin_r = Rect {
-                        x: del_r.x - 21.0,
+                        x: del_r.x - 20.0,
                         y: del_r.y,
-                        w: 19.0,
-                        h: 19.0,
+                        w: 18.0,
+                        h: 18.0,
                     };
                     layout.zones.push((copy_hit, row));
                     layout.zones.push((pin_hit, pin_r));
                     layout.zones.push((del_hit, del_r));
 
-                    let text_x = row.x + if entry.pinned { 11.0 } else { 9.0 };
+                    let text_x = row.x + if entry.pinned { 10.0 } else { 8.0 };
                     let text_w = (pin_r.x - text_x - 4.0).max(40.0);
                     self.draw_direct_text(
                         dc,
                         &entry.preview,
-                        &self.fmt_exp_sub,
-                        Rect { x: text_x, y: row.y, w: text_w, h: row.h },
+                        &self.fmt_single_lead,
+                        Rect { x: text_x, y: row.y - 0.5, w: text_w, h: row.h },
                         brush,
                         fg,
                     );
 
-                    // Flat monochrome Pin & Delete micro-buttons
+                    // Crisp flat pushpin & close micro-buttons
                     self.draw_flat_pin_icon(
                         dc,
                         brush,
@@ -2650,7 +2651,7 @@ impl WidgetRenderer {
                     );
                 }
 
-                // Subtle flat monochrome scrollbar thumb when > 3 entries
+                // Subtle flat monochrome scrollbar thumb when > 4 entries
                 if has_scroll {
                     let track_x = pill.x + pill.w - pad_x - 2.0;
                     let thumb_h = (content_h * (visible_slots as f32 / indices.len() as f32)).clamp(16.0, content_h - 6.0);
@@ -2680,7 +2681,10 @@ impl WidgetRenderer {
                 }
             }
             ClipboardExpandedStyle::FlatGrid => {
-                let gap = 7.0;
+                let visible_slots = 3usize;
+                layout.max_scroll = indices.len().saturating_sub(visible_slots);
+                let start = scroll_offset.min(layout.max_scroll);
+                let gap = 6.0;
                 let cw = (inner_w - gap * 2.0) / 3.0;
                 for (slot_idx, &entry_idx) in indices.iter().skip(start).take(visible_slots).enumerate() {
                     let entry = &clip.entries[entry_idx];
@@ -2697,14 +2701,14 @@ impl WidgetRenderer {
 
                     let (bg, rim) = surface_col(card_hov, entry.pinned);
                     unsafe {
-                        let rr = D2D1_ROUNDED_RECT { rect: cr.d2d(), radiusX: 11.0, radiusY: 11.0 };
+                        let rr = D2D1_ROUNDED_RECT { rect: cr.d2d(), radiusX: 10.0, radiusY: 10.0 };
                         brush.SetColor(&bg);
                         dc.FillRoundedRectangle(&rr, brush);
                         brush.SetColor(&rim);
                         dc.DrawRoundedRectangle(&rr, brush, if entry.pinned { 1.1 } else { 0.8 }, None);
                     }
 
-                    let del_r = Rect { x: cr.x + cr.w - 20.0, y: cr.y + 4.0, w: 16.0, h: 16.0 };
+                    let del_r = Rect { x: cr.x + cr.w - 19.0, y: cr.y + 4.0, w: 16.0, h: 16.0 };
                     let pin_r = Rect { x: del_r.x - 17.0, y: cr.y + 4.0, w: 16.0, h: 16.0 };
                     layout.zones.push((copy_hit, cr));
                     layout.zones.push((pin_hit, pin_r));
@@ -2736,7 +2740,7 @@ impl WidgetRenderer {
                         if hover == del_hit { fg } else { muted },
                     );
 
-                    // Wrapped multi-line monochrome text preview
+                    // Wrapped multi-line monochrome text preview (crisp 10.5dp)
                     self.draw_direct_text(
                         dc,
                         &entry.preview,
@@ -2745,7 +2749,7 @@ impl WidgetRenderer {
                             x: cr.x + 8.0,
                             y: cr.y + 23.0,
                             w: (cr.w - 16.0).max(24.0),
-                            h: (cr.h - 40.0).max(24.0),
+                            h: (cr.h - 40.0).max(32.0),
                         },
                         brush,
                         fg,
@@ -2811,6 +2815,7 @@ impl WidgetRenderer {
         }
     }
 
+    /// Unmistakable classic 45°-angled flat pushpin (图钉): flat cap + angled neck + wide flange + needle.
     fn draw_flat_pin_icon(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -2821,23 +2826,55 @@ impl WidgetRenderer {
         color: D2D1_COLOR_F,
     ) {
         let stroke = self.round_stroke.as_ref();
+        let w_cap = if filled { 1.8 } else { 1.25 };
         unsafe {
             brush.SetColor(&color);
-            let head = D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: cx, y: cy - 1.8 },
-                radiusX: 2.4,
-                radiusY: 2.4,
-            };
-            if filled {
-                dc.FillEllipse(&head, brush);
-            } else {
-                dc.DrawEllipse(&head, brush, 1.1, None);
-            }
+            // Top-right flat cap bar (45° angled)
             dc.DrawLine(
-                D2D_POINT_2F { x: cx, y: cy + 0.6 },
-                D2D_POINT_2F { x: cx, y: cy + 4.2 },
+                D2D_POINT_2F { x: cx + 0.8, y: cy - 4.2 },
+                D2D_POINT_2F { x: cx + 4.2, y: cy - 0.8 },
+                brush,
+                w_cap,
+                stroke,
+            );
+            // Wide collar / flange bar (parallel, slightly wider)
+            dc.DrawLine(
+                D2D_POINT_2F { x: cx - 2.6, y: cy - 1.4 },
+                D2D_POINT_2F { x: cx + 1.4, y: cy + 2.6 },
+                brush,
+                w_cap,
+                stroke,
+            );
+            // Connect cap to flange (two sides of the pin body; filled adds center body stroke)
+            dc.DrawLine(
+                D2D_POINT_2F { x: cx + 1.3, y: cy - 3.6 },
+                D2D_POINT_2F { x: cx - 1.5, y: cy - 0.5 },
                 brush,
                 1.15,
+                stroke,
+            );
+            dc.DrawLine(
+                D2D_POINT_2F { x: cx + 3.6, y: cy - 1.3 },
+                D2D_POINT_2F { x: cx + 0.5, y: cy + 1.5 },
+                brush,
+                1.15,
+                stroke,
+            );
+            if filled {
+                dc.DrawLine(
+                    D2D_POINT_2F { x: cx + 2.4, y: cy - 2.4 },
+                    D2D_POINT_2F { x: cx - 0.5, y: cy + 0.5 },
+                    brush,
+                    2.4,
+                    stroke,
+                );
+            }
+            // Sharp diagonal needle pointing bottom-left
+            dc.DrawLine(
+                D2D_POINT_2F { x: cx - 0.8, y: cy + 0.8 },
+                D2D_POINT_2F { x: cx - 4.0, y: cy + 4.0 },
+                brush,
+                1.2,
                 stroke,
             );
         }
@@ -5788,7 +5825,7 @@ mod tests {
 
         cfg.set_widget_enabled(WidgetKind::Clipboard, true);
         let four_w = measure_widgets_extension_width(&cfg, &w, &c);
-        assert!(four_w > three_w + 20.0);
+        assert!(four_w > three_w + 15.0);
     }
 
     #[test]

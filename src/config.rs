@@ -495,7 +495,7 @@ impl Default for AppConfig {
             weather_expanded_style: WeatherExpandedStyle::Hourly,
             clipboard_widget_enabled: false,
             clipboard_expand_mode: WidgetExpandMode::Expandable,
-            clipboard_style: ClipboardWidgetStyle::IconCount,
+            clipboard_style: ClipboardWidgetStyle::MinimalBadge,
             clipboard_expanded_style: ClipboardExpandedStyle::FlatList,
             clipboard_max_items: 20,
             clipboard_pinned: Vec::new(),

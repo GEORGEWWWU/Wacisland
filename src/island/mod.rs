@@ -2525,6 +2525,12 @@ impl IslandWindow {
                 MINI_SIZE
             };
             (width, height, MINI_SIZE * 0.5)
+        } else if self.expanded_target
+            == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
+        {
+            // Clipboard gets proportionally wider & taller card for clean multi-row text reading
+            let cw = (cfg.expanded_width * 1.18).clamp(360.0, (mon_w_dip - 32.0).max(360.0));
+            (cw, 174.0, 28.0)
         } else if matches!(self.expanded_target, crate::widgets::ExpandedTarget::Widget(_)) {
             (cfg.expanded_width, 142.0, 28.0)
         } else if media.has_session {
