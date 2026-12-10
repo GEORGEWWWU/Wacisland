@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::logger;
 use crate::weather::{
     WeatherExpandedStyle, WeatherExtraMetric, WeatherPrimaryLayout, WeatherProvider,
@@ -388,6 +389,13 @@ pub struct AppConfig {
     pub weather_primary_layout: WeatherPrimaryLayout,
     pub weather_extra_metric: WeatherExtraMetric,
     pub weather_expanded_style: WeatherExpandedStyle,
+    pub clipboard_widget_enabled: bool,
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub clipboard_expand_mode: WidgetExpandMode,
+    pub clipboard_style: ClipboardWidgetStyle,
+    pub clipboard_expanded_style: ClipboardExpandedStyle,
+    pub clipboard_max_items: u32,
+    pub clipboard_pinned: Vec<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -485,6 +493,12 @@ impl Default for AppConfig {
             weather_primary_layout: WeatherPrimaryLayout::IconTemp,
             weather_extra_metric: WeatherExtraMetric::None,
             weather_expanded_style: WeatherExpandedStyle::Hourly,
+            clipboard_widget_enabled: false,
+            clipboard_expand_mode: WidgetExpandMode::Expandable,
+            clipboard_style: ClipboardWidgetStyle::IconCount,
+            clipboard_expanded_style: ClipboardExpandedStyle::FlatList,
+            clipboard_max_items: 20,
+            clipboard_pinned: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -496,6 +510,7 @@ impl AppConfig {
             WidgetKind::Resource => self.resource_expand_mode,
             WidgetKind::Network => self.network_expand_mode,
             WidgetKind::Weather => self.weather_expand_mode,
+            WidgetKind::Clipboard => self.clipboard_expand_mode,
         }
     }
 
@@ -712,6 +727,7 @@ impl AppConfig {
             WidgetKind::Resource => self.resource_widget_enabled,
             WidgetKind::Network => self.network_widget_enabled,
             WidgetKind::Weather => self.weather_widget_enabled,
+            WidgetKind::Clipboard => self.clipboard_widget_enabled,
         }
     }
 
@@ -722,6 +738,7 @@ impl AppConfig {
             WidgetKind::Resource => self.resource_widget_enabled = enabled,
             WidgetKind::Network => self.network_widget_enabled = enabled,
             WidgetKind::Weather => self.weather_widget_enabled = enabled,
+            WidgetKind::Clipboard => self.clipboard_widget_enabled = enabled,
         }
         if enabled {
             if !self.widget_order.contains(&kind) {
@@ -831,7 +848,15 @@ mod tests {
     fn sidebar_order_persists_independently_of_enabled_widgets() {
         let mut cfg: AppConfig = serde_json::from_str(r#"{"sidebar_order":["Weather","Weather"]}"#).unwrap();
         cfg.sanitize();
-        assert_eq!(cfg.sidebar_order, [WidgetKind::Weather, WidgetKind::Resource, WidgetKind::Network]);
+        assert_eq!(
+            cfg.sidebar_order,
+            [
+                WidgetKind::Weather,
+                WidgetKind::Resource,
+                WidgetKind::Network,
+                WidgetKind::Clipboard
+            ]
+        );
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Resource, false);
         let json = serde_json::to_string(&cfg).unwrap();

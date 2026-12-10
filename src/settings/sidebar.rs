@@ -108,10 +108,11 @@ mod tests {
             [
                 WidgetKind::Network,
                 WidgetKind::Weather,
+                WidgetKind::Clipboard,
                 WidgetKind::Resource
             ]
         );
-        assert_eq!(s.y[0], TOP + 2.0 * STEP);
+        assert_eq!(s.y[0], TOP + 3.0 * STEP);
         s.advance(1.0 / 60.0);
         assert!(s.y[1] > TOP && s.y[1] < TOP + STEP);
         s.finish();
@@ -130,7 +131,8 @@ mod tests {
             [
                 WidgetKind::Weather,
                 WidgetKind::Resource,
-                WidgetKind::Network
+                WidgetKind::Network,
+                WidgetKind::Clipboard
             ]
         );
         s.begin(WidgetKind::Weather, TOP);

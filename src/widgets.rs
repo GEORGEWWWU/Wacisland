@@ -28,6 +28,7 @@ use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
+use crate::clipboard::{ClipboardExpandedStyle, ClipboardSnapshot, ClipboardWidgetStyle};
 use crate::config::AppConfig;
 use crate::gfx::{rgba, GpuContext};
 use crate::island::renderer::Rect;
@@ -50,11 +51,17 @@ pub enum WidgetKind {
     Resource,
     Network,
     Weather,
+    Clipboard,
 }
 
 impl WidgetKind {
-    pub const COUNT: usize = 3;
-    pub const ALL: [Self; Self::COUNT] = [Self::Resource, Self::Network, Self::Weather];
+    pub const COUNT: usize = 4;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Resource,
+        Self::Network,
+        Self::Weather,
+        Self::Clipboard,
+    ];
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -62,6 +69,7 @@ impl WidgetKind {
             Self::Resource => 0,
             Self::Network => 1,
             Self::Weather => 2,
+            Self::Clipboard => 3,
         }
     }
 
@@ -70,7 +78,48 @@ impl WidgetKind {
             Self::Resource => "资源监控",
             Self::Network => "网络监控",
             Self::Weather => "实时天气",
+            Self::Clipboard => "剪贴板",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardHit {
+    #[default]
+    None,
+    FilterAll,
+    FilterPinned,
+    ClearUnpinned,
+    CopyItem(u64),
+    PinItem(u64),
+    DeleteItem(u64),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClipboardCardLayout {
+    pub zones: Vec<(ClipboardHit, Rect)>,
+    pub max_scroll: usize,
+}
+
+impl ClipboardCardLayout {
+    pub fn clear(&mut self) {
+        self.zones.clear();
+        self.max_scroll = 0;
+    }
+
+    pub fn hit_test(&self, x: f32, y: f32) -> ClipboardHit {
+        // Check action buttons first so Pin / Delete take priority over CopyItem row rect.
+        for &(hit, r) in &self.zones {
+            if !matches!(hit, ClipboardHit::CopyItem(_)) && r.contains(x, y) {
+                return hit;
+            }
+        }
+        for &(hit, r) in &self.zones {
+            if matches!(hit, ClipboardHit::CopyItem(_)) && r.contains(x, y) {
+                return hit;
+            }
+        }
+        ClipboardHit::None
     }
 }
 
@@ -231,6 +280,7 @@ pub struct WidgetSnapshot {
     pub net_link_label: &'static str,
     pub net_active_ifaces: u32,
     pub weather: WeatherData,
+    pub clipboard: ClipboardSnapshot,
 }
 
 impl Default for WidgetSnapshot {
@@ -266,6 +316,7 @@ impl Default for WidgetSnapshot {
             net_link_label: "在线",
             net_active_ifaces: 0,
             weather: WeatherData::default(),
+            clipboard: ClipboardSnapshot::default(),
         }
     }
 }
@@ -315,6 +366,10 @@ impl WidgetMonitor {
 
     pub fn snapshot(&self) -> &WidgetSnapshot {
         &self.snapshot
+    }
+
+    pub fn set_clipboard_snapshot(&mut self, clip: ClipboardSnapshot) {
+        self.snapshot.clipboard = clip;
     }
 
     /// Polls enabled widgets on a 1-second cadence (with a fast 250ms first-sample warm-up).
@@ -1304,6 +1359,7 @@ pub fn compute_widget_hit_rects(
         (WidgetKind::Resource, Rect::default()),
         (WidgetKind::Network, Rect::default()),
         (WidgetKind::Weather, Rect::default()),
+        (WidgetKind::Clipboard, Rect::default()),
     ];
     for kind in WidgetKind::ALL {
         let i = kind.index();
@@ -1375,6 +1431,7 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
             cfg.network_widget_enabled && (cfg.network_show_download || cfg.network_show_upload)
         }
         WidgetKind::Weather => cfg.weather_widget_enabled,
+        WidgetKind::Clipboard => cfg.clipboard_widget_enabled,
     }
 }
 
@@ -1409,7 +1466,12 @@ fn estimate_weather_text_width(text: &str) -> f32 {
     w.max(20.0)
 }
 
-pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind, weather: &WeatherData) -> f32 {
+pub fn measure_widget_width(
+    cfg: &AppConfig,
+    kind: WidgetKind,
+    weather: &WeatherData,
+    clipboard: &ClipboardSnapshot,
+) -> f32 {
     match kind {
         WidgetKind::Resource => match cfg.resource_style {
             ResourceWidgetStyle::CoreMatrix => 92.0,
@@ -1483,14 +1545,36 @@ pub fn measure_widget_width(cfg: &AppConfig, kind: WidgetKind, weather: &Weather
             };
             (icon_w + estimate_weather_text_width(&text) + 4.0).clamp(32.0, 220.0)
         }
+        WidgetKind::Clipboard => {
+            if !cfg.clipboard_widget_enabled {
+                return 0.0;
+            }
+            match cfg.clipboard_style {
+                ClipboardWidgetStyle::IconCount => {
+                    if clipboard.total_count() >= 10 { 36.0 } else { 30.0 }
+                }
+                ClipboardWidgetStyle::IconPreview => {
+                    let prev = clipboard.latest_compact_preview();
+                    let label = if prev.is_empty() { "空" } else { prev };
+                    (17.0 + estimate_weather_text_width(label) + 4.0).clamp(34.0, 82.0)
+                }
+                ClipboardWidgetStyle::MinimalBadge => {
+                    if clipboard.total_count() >= 10 { 26.0 } else { 22.0 }
+                }
+            }
+        }
     }
 }
 
-pub fn measure_widgets_content_width(cfg: &AppConfig, weather: &WeatherData) -> f32 {
+pub fn measure_widgets_content_width(
+    cfg: &AppConfig,
+    weather: &WeatherData,
+    clipboard: &ClipboardSnapshot,
+) -> f32 {
     let mut total = 0.0f32;
     let mut count = 0usize;
     for kind in visible_widgets(cfg).into_iter().flatten() {
-        let w = measure_widget_width(cfg, kind, weather);
+        let w = measure_widget_width(cfg, kind, weather, clipboard);
         if w > 0.0 {
             if count > 0 {
                 total += WIDGET_ITEM_GAP;
@@ -1502,8 +1586,12 @@ pub fn measure_widgets_content_width(cfg: &AppConfig, weather: &WeatherData) -> 
     total
 }
 
-pub fn measure_widgets_extension_width(cfg: &AppConfig, weather: &WeatherData) -> f32 {
-    let content = measure_widgets_content_width(cfg, weather);
+pub fn measure_widgets_extension_width(
+    cfg: &AppConfig,
+    weather: &WeatherData,
+    clipboard: &ClipboardSnapshot,
+) -> f32 {
+    let content = measure_widgets_content_width(cfg, weather, clipboard);
     if content <= 0.0 {
         0.0
     } else {
@@ -1511,8 +1599,12 @@ pub fn measure_widgets_extension_width(cfg: &AppConfig, weather: &WeatherData) -
     }
 }
 
-pub fn measure_widgets_standalone_width(cfg: &AppConfig, weather: &WeatherData) -> f32 {
-    let content = measure_widgets_content_width(cfg, weather);
+pub fn measure_widgets_standalone_width(
+    cfg: &AppConfig,
+    weather: &WeatherData,
+    clipboard: &ClipboardSnapshot,
+) -> f32 {
+    let content = measure_widgets_content_width(cfg, weather, clipboard);
     if content <= 0.0 {
         0.0
     } else {
@@ -1552,8 +1644,9 @@ pub struct WidgetAnimator {
 impl WidgetAnimator {
     pub fn new(cfg: &AppConfig, stiffness: f32, bounce: f32) -> Self {
         let def_w = WeatherData::default();
-        let init_content = measure_widgets_content_width(cfg, &def_w);
-        let init_ext = measure_widgets_extension_width(cfg, &def_w);
+        let def_c = ClipboardSnapshot::default();
+        let init_content = measure_widgets_content_width(cfg, &def_w, &def_c);
+        let init_ext = measure_widgets_extension_width(cfg, &def_w, &def_c);
         let mut slot_x = [0.0f32; WidgetKind::COUNT];
         let mut slot_w = [0.0f32; WidgetKind::COUNT];
         let mut opacity = [0.0f32; WidgetKind::COUNT];
@@ -1561,7 +1654,7 @@ impl WidgetAnimator {
         let mut cursor = 0.0f32;
         let mut count = 0usize;
         for kind in visible_widgets(cfg).into_iter().flatten() {
-            let w = measure_widget_width(cfg, kind, &def_w);
+            let w = measure_widget_width(cfg, kind, &def_w, &def_c);
             if w > 0.0 {
                 if count > 0 {
                     cursor += WIDGET_ITEM_GAP;
@@ -1612,6 +1705,7 @@ impl WidgetAnimator {
         &mut self,
         cfg: &AppConfig,
         weather: &WeatherData,
+        clipboard: &ClipboardSnapshot,
         side_mode: bool,
         standalone_mode: bool,
         dt: f32,
@@ -1625,7 +1719,7 @@ impl WidgetAnimator {
         let mut count = 0usize;
         if !side_mode {
             for kind in visible_widgets(cfg).into_iter().flatten() {
-                let w = measure_widget_width(cfg, kind, weather);
+                let w = measure_widget_width(cfg, kind, weather, clipboard);
                 if w > 0.0 {
                     if count > 0 {
                         cursor += WIDGET_ITEM_GAP;
@@ -1832,6 +1926,7 @@ pub struct WidgetRenderer {
     fmt_exp_tiny_left: IDWriteTextFormat,
     fmt_exp_sub: IDWriteTextFormat,
     fmt_exp_center: IDWriteTextFormat,
+    fmt_clip_wrap: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
 
     // Per-metric cached GPU arc geometries (CPU / GPU / RAM)
@@ -1977,6 +2072,19 @@ impl WidgetRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true,
         )?;
+        let fmt_clip_wrap = gpu.create_text_format(
+            font,
+            9.6,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            false,
+        )?;
+        unsafe {
+            let _ = fmt_clip_wrap.SetWordWrapping(
+                windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_CHARACTER,
+            );
+        }
         let d2d_factory = unsafe { dc.GetFactory().ok() };
         let round_stroke = d2d_factory.as_ref().and_then(|factory| unsafe {
             let props = D2D1_STROKE_STYLE_PROPERTIES {
@@ -2006,6 +2114,7 @@ impl WidgetRenderer {
             fmt_exp_tiny_left,
             fmt_exp_sub,
             fmt_exp_center,
+            fmt_clip_wrap,
             round_stroke,
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
@@ -2133,6 +2242,9 @@ impl WidgetRenderer {
                 WidgetKind::Weather => {
                     self.draw_weather_widget(gpu, dc, brush, cfg, &snap.weather, slot, is_dark, item_alpha);
                 }
+                WidgetKind::Clipboard => {
+                    self.draw_clipboard_widget(dc, brush, cfg, &snap.clipboard, slot, is_dark, item_alpha);
+                }
             }
         }
 
@@ -2157,6 +2269,10 @@ impl WidgetRenderer {
         pill: Rect,
         alpha: f32,
         anim_time: f32,
+        clip_pinned_only: bool,
+        clip_scroll: usize,
+        clip_hover: ClipboardHit,
+        clip_layout: &mut ClipboardCardLayout,
     ) {
         if alpha <= 0.01 || pill.w < 160.0 || pill.h < 90.0 {
             return;
@@ -2172,6 +2288,587 @@ impl WidgetRenderer {
             WidgetKind::Network => {
                 self.draw_expanded_network(dc, brush, cfg, snap, pill, is_dark, alpha);
             }
+            WidgetKind::Clipboard => {
+                self.draw_expanded_clipboard(
+                    dc,
+                    brush,
+                    cfg,
+                    &snap.clipboard,
+                    pill,
+                    is_dark,
+                    alpha,
+                    clip_pinned_only,
+                    clip_scroll,
+                    clip_hover,
+                    clip_layout,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_clipboard_widget(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        clip: &ClipboardSnapshot,
+        slot: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let fg = primary_text_color(is_dark, alpha);
+        let muted = secondary_text_color(is_dark, alpha);
+        let cy = slot.y + slot.h * 0.5;
+        let count = clip.total_count();
+
+        match cfg.clipboard_style {
+            ClipboardWidgetStyle::IconCount => {
+                self.draw_flat_clipboard_icon(dc, brush, slot.x + 7.5, cy, 11.5, fg);
+                let txt = format!("{}", count);
+                self.draw_direct_text(
+                    dc,
+                    &txt,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: slot.x + 16.5,
+                        y: single_line_y(cy),
+                        w: (slot.w - 16.5).max(12.0),
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    if count > 0 { fg } else { muted },
+                );
+            }
+            ClipboardWidgetStyle::IconPreview => {
+                self.draw_flat_clipboard_icon(dc, brush, slot.x + 7.5, cy, 11.5, fg);
+                let prev = clip.latest_compact_preview();
+                let label = if prev.is_empty() { "空" } else { prev };
+                self.draw_direct_text(
+                    dc,
+                    label,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: slot.x + 16.5,
+                        y: single_line_y(cy),
+                        w: (slot.w - 17.5).max(14.0),
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    if prev.is_empty() { muted } else { fg },
+                );
+            }
+            ClipboardWidgetStyle::MinimalBadge => {
+                let bw = (slot.w - 2.0).max(18.0);
+                let bh = 16.0;
+                let br = Rect {
+                    x: slot.x + (slot.w - bw) * 0.5,
+                    y: cy - bh * 0.5,
+                    w: bw,
+                    h: bh,
+                };
+                let bg = if is_dark {
+                    rgba(1.0, 1.0, 1.0, 0.10 * alpha)
+                } else {
+                    rgba(0.0, 0.0, 0.0, 0.075 * alpha)
+                };
+                let rim = if is_dark {
+                    rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+                } else {
+                    rgba(0.0, 0.0, 0.0, 0.14 * alpha)
+                };
+                unsafe {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: br.d2d(),
+                        radiusX: 5.5,
+                        radiusY: 5.5,
+                    };
+                    brush.SetColor(&bg);
+                    dc.FillRoundedRectangle(&rr, brush);
+                    brush.SetColor(&rim);
+                    dc.DrawRoundedRectangle(&rr, brush, 0.8, None);
+                }
+                let txt = if count > 0 {
+                    format!("{}", count)
+                } else {
+                    "—".to_string()
+                };
+                self.draw_direct_text(
+                    dc,
+                    &txt,
+                    &self.fmt_exp_tiny_center,
+                    Rect {
+                        x: br.x,
+                        y: br.y - 0.5,
+                        w: br.w,
+                        h: br.h,
+                    },
+                    brush,
+                    if count > 0 { fg } else { muted },
+                );
+            }
+        }
+    }
+
+    /// Flat monochrome WacDesign clipboard expanded card (pure black & white, zero gradients/glows).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_clipboard(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        clip: &ClipboardSnapshot,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+        pinned_only: bool,
+        scroll_offset: usize,
+        hover: ClipboardHit,
+        layout: &mut ClipboardCardLayout,
+    ) {
+        layout.clear();
+        let fg = primary_text_color(is_dark, alpha);
+        let muted = secondary_text_color(is_dark, alpha);
+        let inv_bg = if is_dark {
+            rgba(0.96, 0.96, 0.97, 0.94 * alpha)
+        } else {
+            rgba(0.09, 0.09, 0.11, 0.92 * alpha)
+        };
+        let inv_fg = if is_dark {
+            rgba(0.07, 0.07, 0.09, 0.98 * alpha)
+        } else {
+            rgba(0.98, 0.98, 0.99, 0.98 * alpha)
+        };
+        let surface_col = |hovered: bool, pinned: bool| -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+            let fill_a = if hovered {
+                if is_dark { 0.12 } else { 0.09 }
+            } else {
+                if is_dark { 0.055 } else { 0.04 }
+            };
+            let rim_a = if pinned {
+                if is_dark { 0.28 } else { 0.24 }
+            } else if hovered {
+                if is_dark { 0.22 } else { 0.18 }
+            } else {
+                if is_dark { 0.11 } else { 0.10 }
+            };
+            if is_dark {
+                (rgba(1.0, 1.0, 1.0, fill_a * alpha), rgba(1.0, 1.0, 1.0, rim_a * alpha))
+            } else {
+                (rgba(0.0, 0.0, 0.0, fill_a * alpha), rgba(0.0, 0.0, 0.0, rim_a * alpha))
+            }
+        };
+
+        let pad_x = 14.0;
+        let inner_w = (pill.w - pad_x * 2.0).max(160.0);
+
+        // Top bar (strictly stops before pill.w - 44dp settings gear safe area)
+        let hdr_y = pill.y + 11.0;
+        self.draw_flat_clipboard_icon(dc, brush, pill.x + pad_x + 6.0, hdr_y + 8.5, 11.5, fg);
+        self.draw_direct_text(
+            dc,
+            "剪贴板",
+            &self.fmt_exp_hdr_bold,
+            Rect { x: pill.x + pad_x + 15.0, y: hdr_y, w: 46.0, h: 17.0 },
+            brush,
+            fg,
+        );
+
+        // Flat monochrome filter pills: 全部 / 固定
+        let f_all = Rect { x: pill.x + pad_x + 62.0, y: hdr_y + 0.5, w: 34.0, h: 16.5 };
+        let f_pin = Rect { x: f_all.x + f_all.w + 5.0, y: hdr_y + 0.5, w: 34.0, h: 16.5 };
+        layout.zones.push((ClipboardHit::FilterAll, f_all));
+        layout.zones.push((ClipboardHit::FilterPinned, f_pin));
+        for (rect, label, active, hit_kind) in [
+            (f_all, "全部", !pinned_only, ClipboardHit::FilterAll),
+            (f_pin, "固定", pinned_only, ClipboardHit::FilterPinned),
+        ] {
+            let rr = D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: 5.0, radiusY: 5.0 };
+            if active {
+                unsafe {
+                    brush.SetColor(&inv_bg);
+                    dc.FillRoundedRectangle(&rr, brush);
+                }
+                self.draw_direct_text(dc, label, &self.fmt_exp_tiny_center, rect, brush, inv_fg);
+            } else {
+                let (bg, rim) = surface_col(hover == hit_kind, false);
+                unsafe {
+                    brush.SetColor(&bg);
+                    dc.FillRoundedRectangle(&rr, brush);
+                    brush.SetColor(&rim);
+                    dc.DrawRoundedRectangle(&rr, brush, 0.75, None);
+                }
+                self.draw_direct_text(dc, label, &self.fmt_exp_tiny_center, rect, brush, muted);
+            }
+        }
+
+        // Right header status: "已复制" feedback OR flat "清空" button (safely left of settings gear)
+        let right_end = pill.x + pill.w - 44.0;
+        if clip.just_copied_active() {
+            self.draw_direct_text(
+                dc,
+                "已复制",
+                &self.fmt_exp_right_sub,
+                Rect { x: right_end - 44.0, y: hdr_y + 1.0, w: 44.0, h: 15.0 },
+                brush,
+                fg,
+            );
+        } else if clip.total_count() > clip.pinned_count() {
+            let clr_r = Rect { x: right_end - 34.0, y: hdr_y + 0.5, w: 34.0, h: 16.5 };
+            layout.zones.push((ClipboardHit::ClearUnpinned, clr_r));
+            let (bg, rim) = surface_col(hover == ClipboardHit::ClearUnpinned, false);
+            unsafe {
+                let rr = D2D1_ROUNDED_RECT { rect: clr_r.d2d(), radiusX: 5.0, radiusY: 5.0 };
+                brush.SetColor(&bg);
+                dc.FillRoundedRectangle(&rr, brush);
+                brush.SetColor(&rim);
+                dc.DrawRoundedRectangle(&rr, brush, 0.75, None);
+            }
+            self.draw_direct_text(
+                dc,
+                "清空",
+                &self.fmt_exp_tiny_center,
+                clr_r,
+                brush,
+                if hover == ClipboardHit::ClearUnpinned { fg } else { muted },
+            );
+        }
+
+        // Filter entries
+        let indices = clip.filtered_indices(pinned_only);
+        let content_top = pill.y + 34.0;
+        let content_h = (pill.h - 45.0).max(80.0);
+
+        if indices.is_empty() {
+            let empty_msg = if pinned_only {
+                "暂无固定条目"
+            } else {
+                "复制文本后将自动记录在此"
+            };
+            self.draw_direct_text(
+                dc,
+                empty_msg,
+                &self.fmt_exp_center,
+                Rect { x: pill.x + pad_x, y: content_top + content_h * 0.5 - 10.0, w: inner_w, h: 20.0 },
+                brush,
+                muted,
+            );
+            return;
+        }
+
+        let visible_slots = 3usize;
+        layout.max_scroll = indices.len().saturating_sub(visible_slots);
+        let start = scroll_offset.min(layout.max_scroll);
+
+        match cfg.clipboard_expanded_style {
+            ClipboardExpandedStyle::FlatList => {
+                let gap = 5.0;
+                let row_h = ((content_h - gap * 2.0) / 3.0).clamp(24.0, 30.0);
+                let has_scroll = layout.max_scroll > 0;
+                let list_w = if has_scroll { inner_w - 6.0 } else { inner_w };
+
+                for (slot_idx, &entry_idx) in indices.iter().skip(start).take(visible_slots).enumerate() {
+                    let entry = &clip.entries[entry_idx];
+                    let row = Rect {
+                        x: pill.x + pad_x,
+                        y: content_top + (slot_idx as f32) * (row_h + gap),
+                        w: list_w,
+                        h: row_h,
+                    };
+                    let copy_hit = ClipboardHit::CopyItem(entry.id);
+                    let pin_hit = ClipboardHit::PinItem(entry.id);
+                    let del_hit = ClipboardHit::DeleteItem(entry.id);
+                    let row_hov = hover == copy_hit || hover == pin_hit || hover == del_hit;
+
+                    let (bg, rim) = surface_col(row_hov, entry.pinned);
+                    unsafe {
+                        let rr = D2D1_ROUNDED_RECT { rect: row.d2d(), radiusX: 7.5, radiusY: 7.5 };
+                        brush.SetColor(&bg);
+                        dc.FillRoundedRectangle(&rr, brush);
+                        brush.SetColor(&rim);
+                        dc.DrawRoundedRectangle(&rr, brush, 0.8, None);
+                        if entry.pinned {
+                            brush.SetColor(&fg);
+                            dc.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: row.x + 4.0,
+                                        top: row.y + 6.5,
+                                        right: row.x + 6.0,
+                                        bottom: row.y + row.h - 6.5,
+                                    },
+                                    radiusX: 1.0,
+                                    radiusY: 1.0,
+                                },
+                                brush,
+                            );
+                        }
+                    }
+
+                    let del_r = Rect {
+                        x: row.x + row.w - 23.0,
+                        y: row.y + (row.h - 19.0) * 0.5,
+                        w: 19.0,
+                        h: 19.0,
+                    };
+                    let pin_r = Rect {
+                        x: del_r.x - 21.0,
+                        y: del_r.y,
+                        w: 19.0,
+                        h: 19.0,
+                    };
+                    layout.zones.push((copy_hit, row));
+                    layout.zones.push((pin_hit, pin_r));
+                    layout.zones.push((del_hit, del_r));
+
+                    let text_x = row.x + if entry.pinned { 11.0 } else { 9.0 };
+                    let text_w = (pin_r.x - text_x - 4.0).max(40.0);
+                    self.draw_direct_text(
+                        dc,
+                        &entry.preview,
+                        &self.fmt_exp_sub,
+                        Rect { x: text_x, y: row.y, w: text_w, h: row.h },
+                        brush,
+                        fg,
+                    );
+
+                    // Flat monochrome Pin & Delete micro-buttons
+                    self.draw_flat_pin_icon(
+                        dc,
+                        brush,
+                        pin_r.x + pin_r.w * 0.5,
+                        pin_r.y + pin_r.h * 0.5,
+                        entry.pinned,
+                        if entry.pinned || hover == pin_hit { fg } else { muted },
+                    );
+                    self.draw_flat_close_icon(
+                        dc,
+                        brush,
+                        del_r.x + del_r.w * 0.5,
+                        del_r.y + del_r.h * 0.5,
+                        if hover == del_hit { fg } else { muted },
+                    );
+                }
+
+                // Subtle flat monochrome scrollbar thumb when > 3 entries
+                if has_scroll {
+                    let track_x = pill.x + pill.w - pad_x - 2.0;
+                    let thumb_h = (content_h * (visible_slots as f32 / indices.len() as f32)).clamp(16.0, content_h - 6.0);
+                    let frac = start as f32 / layout.max_scroll.max(1) as f32;
+                    let thumb_y = content_top + (content_h - thumb_h) * frac;
+                    let thumb_col = if is_dark {
+                        rgba(1.0, 1.0, 1.0, 0.28 * alpha)
+                    } else {
+                        rgba(0.0, 0.0, 0.0, 0.25 * alpha)
+                    };
+                    unsafe {
+                        brush.SetColor(&thumb_col);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: track_x,
+                                    top: thumb_y,
+                                    right: track_x + 2.2,
+                                    bottom: thumb_y + thumb_h,
+                                },
+                                radiusX: 1.1,
+                                radiusY: 1.1,
+                            },
+                            brush,
+                        );
+                    }
+                }
+            }
+            ClipboardExpandedStyle::FlatGrid => {
+                let gap = 7.0;
+                let cw = (inner_w - gap * 2.0) / 3.0;
+                for (slot_idx, &entry_idx) in indices.iter().skip(start).take(visible_slots).enumerate() {
+                    let entry = &clip.entries[entry_idx];
+                    let cr = Rect {
+                        x: pill.x + pad_x + (slot_idx as f32) * (cw + gap),
+                        y: content_top,
+                        w: cw,
+                        h: content_h,
+                    };
+                    let copy_hit = ClipboardHit::CopyItem(entry.id);
+                    let pin_hit = ClipboardHit::PinItem(entry.id);
+                    let del_hit = ClipboardHit::DeleteItem(entry.id);
+                    let card_hov = hover == copy_hit || hover == pin_hit || hover == del_hit;
+
+                    let (bg, rim) = surface_col(card_hov, entry.pinned);
+                    unsafe {
+                        let rr = D2D1_ROUNDED_RECT { rect: cr.d2d(), radiusX: 11.0, radiusY: 11.0 };
+                        brush.SetColor(&bg);
+                        dc.FillRoundedRectangle(&rr, brush);
+                        brush.SetColor(&rim);
+                        dc.DrawRoundedRectangle(&rr, brush, if entry.pinned { 1.1 } else { 0.8 }, None);
+                    }
+
+                    let del_r = Rect { x: cr.x + cr.w - 20.0, y: cr.y + 4.0, w: 16.0, h: 16.0 };
+                    let pin_r = Rect { x: del_r.x - 17.0, y: cr.y + 4.0, w: 16.0, h: 16.0 };
+                    layout.zones.push((copy_hit, cr));
+                    layout.zones.push((pin_hit, pin_r));
+                    layout.zones.push((del_hit, del_r));
+
+                    if entry.pinned {
+                        self.draw_direct_text(
+                            dc,
+                            "固定",
+                            &self.fmt_exp_tiny_left,
+                            Rect { x: cr.x + 8.0, y: cr.y + 5.0, w: 32.0, h: 13.0 },
+                            brush,
+                            fg,
+                        );
+                    }
+                    self.draw_flat_pin_icon(
+                        dc,
+                        brush,
+                        pin_r.x + pin_r.w * 0.5,
+                        pin_r.y + pin_r.h * 0.5,
+                        entry.pinned,
+                        if entry.pinned || hover == pin_hit { fg } else { muted },
+                    );
+                    self.draw_flat_close_icon(
+                        dc,
+                        brush,
+                        del_r.x + del_r.w * 0.5,
+                        del_r.y + del_r.h * 0.5,
+                        if hover == del_hit { fg } else { muted },
+                    );
+
+                    // Wrapped multi-line monochrome text preview
+                    self.draw_direct_text(
+                        dc,
+                        &entry.preview,
+                        &self.fmt_clip_wrap,
+                        Rect {
+                            x: cr.x + 8.0,
+                            y: cr.y + 23.0,
+                            w: (cr.w - 16.0).max(24.0),
+                            h: (cr.h - 40.0).max(24.0),
+                        },
+                        brush,
+                        fg,
+                    );
+                    let meta = format!("{} 字", entry.text.chars().count());
+                    self.draw_direct_text(
+                        dc,
+                        &meta,
+                        &self.fmt_exp_tiny_left,
+                        Rect { x: cr.x + 8.0, y: cr.y + cr.h - 16.0, w: cr.w - 16.0, h: 12.0 },
+                        brush,
+                        muted,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_flat_clipboard_icon(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        let w = size * 0.78;
+        let h = size * 0.94;
+        let left = cx - w * 0.5;
+        let top = cy - h * 0.5 + 1.0;
+        let clip_w = w * 0.50;
+        unsafe {
+            brush.SetColor(&color);
+            dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left,
+                        top,
+                        right: left + w,
+                        bottom: top + h - 1.0,
+                    },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                brush,
+                1.15,
+                None,
+            );
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - clip_w * 0.5,
+                        top: top - 1.4,
+                        right: cx + clip_w * 0.5,
+                        bottom: top + 1.2,
+                    },
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                },
+                brush,
+            );
+        }
+    }
+
+    fn draw_flat_pin_icon(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        filled: bool,
+        color: D2D1_COLOR_F,
+    ) {
+        let stroke = self.round_stroke.as_ref();
+        unsafe {
+            brush.SetColor(&color);
+            let head = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy - 1.8 },
+                radiusX: 2.4,
+                radiusY: 2.4,
+            };
+            if filled {
+                dc.FillEllipse(&head, brush);
+            } else {
+                dc.DrawEllipse(&head, brush, 1.1, None);
+            }
+            dc.DrawLine(
+                D2D_POINT_2F { x: cx, y: cy + 0.6 },
+                D2D_POINT_2F { x: cx, y: cy + 4.2 },
+                brush,
+                1.15,
+                stroke,
+            );
+        }
+    }
+
+    fn draw_flat_close_icon(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        let stroke = self.round_stroke.as_ref();
+        let d = 2.7;
+        unsafe {
+            brush.SetColor(&color);
+            dc.DrawLine(
+                D2D_POINT_2F { x: cx - d, y: cy - d },
+                D2D_POINT_2F { x: cx + d, y: cy + d },
+                brush,
+                1.15,
+                stroke,
+            );
+            dc.DrawLine(
+                D2D_POINT_2F { x: cx + d, y: cy - d },
+                D2D_POINT_2F { x: cx - d, y: cy + d },
+                brush,
+                1.15,
+                stroke,
+            );
         }
     }
 
@@ -4953,6 +5650,11 @@ fn compute_widget_cache_key(
         mix(&mut h, fnv_str(&snap.weather.city));
         mix(&mut h, fnv_str(&snap.weather.condition));
     }
+    if cfg.clipboard_widget_enabled {
+        mix(&mut h, cfg.clipboard_style as u64);
+        mix(&mut h, snap.clipboard.revision);
+        mix(&mut h, snap.clipboard.total_count() as u64);
+    }
     for i in 0..WidgetKind::COUNT {
         mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);
         mix(&mut h, (anim.slot_w[i] * 4.0).round() as i64 as u64);
@@ -5069,35 +5771,41 @@ mod tests {
     fn widget_width_tracks_enabled_items_and_never_zero_when_active() {
         let mut cfg = AppConfig::default();
         let w = WeatherData::default();
-        assert_eq!(measure_widgets_extension_width(&cfg, &w), 0.0);
+        let c = ClipboardSnapshot::default();
+        assert_eq!(measure_widgets_extension_width(&cfg, &w, &c), 0.0);
 
         cfg.set_widget_enabled(WidgetKind::Resource, true);
-        let res_w = measure_widgets_extension_width(&cfg, &w);
+        let res_w = measure_widgets_extension_width(&cfg, &w, &c);
         assert!(res_w > 120.0);
 
         cfg.set_widget_enabled(WidgetKind::Network, true);
-        let both_w = measure_widgets_extension_width(&cfg, &w);
+        let both_w = measure_widgets_extension_width(&cfg, &w, &c);
         assert!(both_w > res_w + 40.0);
 
         cfg.set_widget_enabled(WidgetKind::Weather, true);
-        let three_w = measure_widgets_extension_width(&cfg, &w);
+        let three_w = measure_widgets_extension_width(&cfg, &w, &c);
         assert!(three_w > both_w + 30.0);
+
+        cfg.set_widget_enabled(WidgetKind::Clipboard, true);
+        let four_w = measure_widgets_extension_width(&cfg, &w, &c);
+        assert!(four_w > three_w + 20.0);
     }
 
     #[test]
     fn widget_animator_smoothly_slides_on_reorder_with_island_physics() {
         let mut cfg = AppConfig::default();
         let w = WeatherData::default();
+        let c = ClipboardSnapshot::default();
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Network, true);
 
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
-        let (f0, _) = anim.update(&cfg, &w, false, false, 0.016, true);
+        let (f0, _) = anim.update(&cfg, &w, &c, false, false, 0.016, true);
         assert_eq!(f0.slot_x[WidgetKind::Resource.index()], 0.0);
         assert!(f0.slot_x[WidgetKind::Network.index()] > 120.0);
 
         assert!(cfg.move_widget_order(WidgetKind::Network, -1));
-        let (f1, active) = anim.update(&cfg, &w, false, false, 0.016, true);
+        let (f1, active) = anim.update(&cfg, &w, &c, false, false, 0.016, true);
         assert!(active);
         assert!(f1.slot_x[WidgetKind::Resource.index()] > 0.0);
         assert!(f1.slot_x[WidgetKind::Resource.index()] < f0.slot_x[WidgetKind::Network.index()]);
@@ -5105,7 +5813,7 @@ mod tests {
 
         let mut final_frame = f1;
         for _ in 0..180 {
-            let (f, _) = anim.update(&cfg, &w, false, false, 0.016, true);
+            let (f, _) = anim.update(&cfg, &w, &c, false, false, 0.016, true);
             final_frame = f;
         }
         assert!(final_frame.slot_x[WidgetKind::Network.index()].abs() < 0.2);
@@ -5248,12 +5956,14 @@ mod tests {
     fn compute_widget_hit_rects_produces_disjoint_zones_for_active_widgets() {
         let mut cfg = AppConfig::default();
         let w = WeatherData::default();
+        let c = ClipboardSnapshot::default();
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Network, true);
         cfg.set_widget_enabled(WidgetKind::Weather, true);
+        cfg.set_widget_enabled(WidgetKind::Clipboard, true);
 
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
-        let (frame, _) = anim.update(&cfg, &w, false, false, 0.016, false);
+        let (frame, _) = anim.update(&cfg, &w, &c, false, false, 0.016, false);
         let pill = Rect { x: 100.0, y: 10.0, w: 420.0, h: 28.0 };
         let hits = compute_widget_hit_rects(frame, pill, false);
 

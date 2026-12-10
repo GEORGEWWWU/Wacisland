@@ -449,6 +449,7 @@ pub enum HitTarget {
     PrevSession,
     NextSession,
     AlbumArt,
+    Clipboard(crate::widgets::ClipboardHit),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -505,6 +506,7 @@ pub struct IslandLayout {
     pub btn_page_next: Rect,
     pub art_hit: Rect,
     pub widget_hits: [Rect; crate::widgets::WidgetKind::COUNT],
+    pub clipboard_layout: crate::widgets::ClipboardCardLayout,
     panel_opacity: f32,
     side_shape: Option<SideShape>,
 }
@@ -2235,6 +2237,14 @@ impl IslandRenderer {
                     };
                 }
             }
+            let clip_hit = layout.clipboard_layout.hit_test(x, y);
+            if clip_hit != crate::widgets::ClipboardHit::None {
+                return if layout.panel_opacity >= 0.65 {
+                    HitTarget::Clipboard(clip_hit)
+                } else {
+                    HitTarget::None
+                };
+            }
         }
         if layout.art_hit.contains(x, y) {
             return HitTarget::AlbumArt;
@@ -2337,6 +2347,8 @@ impl IslandRenderer {
         standalone_widgets: bool,
         expanded_target: crate::widgets::ExpandedTarget,
         pager_nav: (bool, bool),
+        clip_pinned_only: bool,
+        clip_scroll: usize,
         weather_vfx_time: f32,
         cover_transition: f32,
         track_blur_pulse: f32,
@@ -2538,6 +2550,11 @@ impl IslandRenderer {
             Rect { x: pill.x + page_slide_x, ..pill }
         } else {
             pill
+        };
+        self.layout.clipboard_layout.clear();
+        let clip_hover = match hover_target {
+            HitTarget::Clipboard(ch) => ch,
+            _ => crate::widgets::ClipboardHit::None,
         };
         let show_widgets = !side_mode
             && toast.is_none()
@@ -3041,6 +3058,10 @@ impl IslandRenderer {
                         slide_pill,
                         panel_opacity,
                         weather_vfx_time,
+                        clip_pinned_only,
+                        clip_scroll,
+                        clip_hover,
+                        &mut renderer.layout.clipboard_layout,
                     );
                     renderer.draw_widget_card_settings_btn(
                         dc,

@@ -17,6 +17,7 @@ mod toast;
 mod tray;
 mod update;
 mod weather;
+mod clipboard;
 mod widgets;
 mod xiaoyu;
 
@@ -620,6 +621,10 @@ fn handle_island_event(
         IslandEvent::SelectSession(source_id) => {
             app.smtc.select_session(&source_id);
         }
+        IslandEvent::SaveClipboardPinned(pinned) => {
+            app.cfg.clipboard_pinned = pinned;
+            app.cfg.save();
+        }
     }
 }
 
@@ -894,6 +899,25 @@ unsafe extern "system" fn island_wndproc(
                 );
                 if let Some(ref mut sw) = app.settings {
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                }
+                handled = true;
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16) as i16;
+                app.island.on_mouse_wheel(delta);
+                handled = true;
+            }
+            crate::clipboard::WM_CLIPBOARDUPDATE => {
+                if app.island.on_clipboard_update(&app.cfg) {
+                    let snap = app.smtc.snapshot();
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
                 }
                 handled = true;
             }

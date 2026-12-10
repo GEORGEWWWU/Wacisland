@@ -331,6 +331,27 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "悬停或点击天气区域时展开的动态气象卡片样式",
     ),
     (SettingsTab::WidgetWeather, "组件排序", "灵动岛组件显示顺序"),
+    (
+        SettingsTab::WidgetClipboard,
+        "开启剪贴板",
+        "零轮询监听本机剪贴板历史，支持固定、一键回贴与滚轮浏览",
+    ),
+    (
+        SettingsTab::WidgetClipboard,
+        "历史保留条数",
+        "自动淘汰最早的未固定记录，始终保持极低内存占用",
+    ),
+    (
+        SettingsTab::WidgetClipboard,
+        "灵动岛显示样式",
+        "选择剪贴板在灵动岛常态下的极简黑白形态",
+    ),
+    (
+        SettingsTab::WidgetClipboard,
+        "展开态卡片布局",
+        "悬停、点击或翻页至剪贴板时的平面黑白卡片布局",
+    ),
+    (SettingsTab::WidgetClipboard, "组件排序", "灵动岛组件显示顺序"),
 ];
 
 /// Visibility means rendered on the page, including rows reached by scrolling.

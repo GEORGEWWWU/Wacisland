@@ -112,6 +112,7 @@ pub enum IslandEvent {
     ShowContextMenu(i32, i32),
     MediaCmd(MediaCommand),
     SelectSession(String),
+    SaveClipboardPinned(Vec<String>),
 }
 
 /// Unified expanded page order across Media sessions, Idle card, and expandable functional widgets.
@@ -558,6 +559,9 @@ pub struct IslandWindow {
     xiaoyu: XiaoyuController,
     widget_monitor: crate::widgets::WidgetMonitor,
     widget_anim: crate::widgets::WidgetAnimator,
+    clipboard_store: crate::clipboard::ClipboardStore,
+    clipboard_pinned_only: bool,
+    clipboard_scroll: usize,
     expanded_target: crate::widgets::ExpandedTarget,
     pending_expand_target: crate::widgets::ExpandedTarget,
 }
@@ -706,6 +710,10 @@ impl IslandWindow {
             if cfg.shows_xiaoyu() {
                 xiaoyu.start_enter(XIAOYU_COMPACT_REST_W);
             }
+            let mut widget_monitor = crate::widgets::WidgetMonitor::new(&gpu.dxgi_factory);
+            let mut clipboard_store = crate::clipboard::ClipboardStore::new(&cfg.clipboard_pinned);
+            clipboard_store.sync_listener(hwnd, cfg.clipboard_widget_enabled);
+            widget_monitor.set_clipboard_snapshot(clipboard_store.snapshot().clone());
 
             Ok(Self {
                 hwnd,
@@ -802,8 +810,11 @@ impl IslandWindow {
                 lyric_karaoke_scan: None,
                 canvas_shrink_eligible_at: None,
                 xiaoyu,
-                widget_monitor: crate::widgets::WidgetMonitor::new(&gpu.dxgi_factory),
+                widget_monitor,
                 widget_anim: crate::widgets::WidgetAnimator::new(cfg, k, bounce),
+                clipboard_store,
+                clipboard_pinned_only: false,
+                clipboard_scroll: 0,
                 expanded_target: crate::widgets::ExpandedTarget::Base,
                 pending_expand_target: crate::widgets::ExpandedTarget::Base,
             })
@@ -882,6 +893,41 @@ impl IslandWindow {
             self.dirty = true;
         }
         taken
+    }
+
+    pub fn on_clipboard_update(&mut self, cfg: &AppConfig) -> bool {
+        if !cfg.clipboard_widget_enabled {
+            return false;
+        }
+        if self
+            .clipboard_store
+            .on_clipboard_update(cfg.clipboard_max_items as usize)
+        {
+            self.widget_monitor
+                .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_mouse_wheel(&mut self, delta: i16) {
+        if self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
+        {
+            let max_s = self.renderer.layout.clipboard_layout.max_scroll;
+            let next = if delta < 0 {
+                (self.clipboard_scroll + 1).min(max_s)
+            } else {
+                self.clipboard_scroll.saturating_sub(1)
+            };
+            if next != self.clipboard_scroll {
+                self.clipboard_scroll = next;
+                self.dirty = true;
+            }
+        }
     }
 
     pub fn mark_dirty(&mut self) {
@@ -1669,7 +1715,8 @@ impl IslandWindow {
             | HitTarget::ProgressBar
             | HitTarget::PrevSession
             | HitTarget::NextSession
-            | HitTarget::AlbumArt => true,
+            | HitTarget::AlbumArt
+            | HitTarget::Clipboard(_) => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
@@ -1885,6 +1932,59 @@ impl IslandWindow {
                     );
                 }
                 IslandEvent::None
+            }
+            HitTarget::Clipboard(clip_hit) => {
+                use crate::widgets::ClipboardHit;
+                match clip_hit {
+                    ClipboardHit::FilterAll => {
+                        self.clipboard_pinned_only = false;
+                        self.clipboard_scroll = 0;
+                        IslandEvent::None
+                    }
+                    ClipboardHit::FilterPinned => {
+                        self.clipboard_pinned_only = true;
+                        self.clipboard_scroll = 0;
+                        IslandEvent::None
+                    }
+                    ClipboardHit::ClearUnpinned => {
+                        if self.clipboard_store.clear_unpinned() {
+                            self.clipboard_scroll = 0;
+                            self.widget_monitor
+                                .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                        }
+                        IslandEvent::None
+                    }
+                    ClipboardHit::CopyItem(id) => {
+                        if self.clipboard_store.copy_entry_by_id(id) {
+                            self.widget_monitor
+                                .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                        }
+                        IslandEvent::None
+                    }
+                    ClipboardHit::PinItem(id) => {
+                        if self.clipboard_store.toggle_pin_by_id(id) {
+                            self.widget_monitor
+                                .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                            return IslandEvent::SaveClipboardPinned(
+                                self.clipboard_store.export_pinned(),
+                            );
+                        }
+                        IslandEvent::None
+                    }
+                    ClipboardHit::DeleteItem(id) => {
+                        if let Some(was_pinned) = self.clipboard_store.delete_by_id(id) {
+                            self.widget_monitor
+                                .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                            if was_pinned {
+                                return IslandEvent::SaveClipboardPinned(
+                                    self.clipboard_store.export_pinned(),
+                                );
+                            }
+                        }
+                        IslandEvent::None
+                    }
+                    ClipboardHit::None => IslandEvent::None,
+                }
             }
             HitTarget::PillBody => {
                 if !self.expanded {
@@ -2335,6 +2435,17 @@ impl IslandWindow {
         } else {
             idle_pill_dimensions(cfg)
         };
+        self.clipboard_store
+            .sync_listener(self.hwnd, cfg.clipboard_widget_enabled);
+        if cfg.clipboard_widget_enabled
+            && self
+                .clipboard_store
+                .enforce_limit(cfg.clipboard_max_items as usize)
+        {
+            self.widget_monitor
+                .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+            self.dirty = true;
+        }
         let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
         if !self.expanded && self.morph_spring.value <= 0.01 {
             self.expanded_target = crate::widgets::ExpandedTarget::Base;
@@ -2343,6 +2454,7 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Resource => cfg.resource_widget_enabled,
                 crate::widgets::WidgetKind::Network => cfg.network_widget_enabled,
                 crate::widgets::WidgetKind::Weather => cfg.weather_widget_enabled,
+                crate::widgets::WidgetKind::Clipboard => cfg.clipboard_widget_enabled,
             };
             if side_mode || !enabled || !cfg.can_page_widget(wk) {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
@@ -2356,14 +2468,16 @@ impl IslandWindow {
             && !self.xiaoyu.is_visible()
             && cfg.idle_content == IdleContent::Blank;
         let weather_snap = &self.widget_monitor.snapshot().weather;
+        let clip_snap = &self.widget_monitor.snapshot().clipboard;
         let (compact_width, widget_base_w) = if widgets_visible {
             if standalone_widgets {
                 (
-                    crate::widgets::measure_widgets_standalone_width(cfg, weather_snap),
+                    crate::widgets::measure_widgets_standalone_width(cfg, weather_snap, clip_snap),
                     0.0,
                 )
             } else {
-                let ext = crate::widgets::measure_widgets_extension_width(cfg, weather_snap);
+                let ext =
+                    crate::widgets::measure_widgets_extension_width(cfg, weather_snap, clip_snap);
                 let base = base_compact_width - if media.has_session { 0.0 } else { renderer::IDLE_WIDGET_RIGHT_TRIM };
                 (
                     (base + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0),
@@ -2483,6 +2597,7 @@ impl IslandWindow {
         let (widget_anim_frame, widget_anim_active) = self.widget_anim.update(
             cfg,
             &self.widget_monitor.snapshot().weather,
+            &self.widget_monitor.snapshot().clipboard,
             side_mode,
             standalone_widgets,
             dt,
@@ -2759,6 +2874,8 @@ impl IslandWindow {
             } else {
                 (false, false)
             },
+            self.clipboard_pinned_only,
+            self.clipboard_scroll,
             self.created_at.elapsed().as_secs_f32(),
             self.cover_transition,
             self.track_blur_pulse,
@@ -2842,6 +2959,7 @@ impl IslandWindow {
 
 impl Drop for IslandWindow {
     fn drop(&mut self) {
+        self.clipboard_store.detach_listener(self.hwnd);
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
