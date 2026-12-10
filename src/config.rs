@@ -454,10 +454,6 @@ impl AppConfig {
         self.widget_expand_enabled && self.widget_expand_enabled_for(kind)
     }
 
-    pub fn is_widget_expand_blocked(&self, kind: WidgetKind) -> bool {
-        self.widget_expand_enabled && !self.widget_expand_enabled_for(kind)
-    }
-
     pub fn shows_xiaoyu(&self) -> bool {
         if self.island_position.is_side() {
             self.side_idle_content == SideIdleContent::Xiaoyu
@@ -984,16 +980,13 @@ mod tests {
         assert!(cfg.can_expand_widget(WidgetKind::Resource));
         assert!(cfg.can_expand_widget(WidgetKind::Network));
         assert!(cfg.can_expand_widget(WidgetKind::Weather));
-        assert!(!cfg.is_widget_expand_blocked(WidgetKind::Weather));
 
         cfg.weather_expand_enabled = false;
         assert!(!cfg.can_expand_widget(WidgetKind::Weather));
-        assert!(cfg.is_widget_expand_blocked(WidgetKind::Weather));
         assert!(cfg.can_expand_widget(WidgetKind::Resource));
 
         cfg.widget_expand_enabled = false;
         assert!(!cfg.can_expand_widget(WidgetKind::Resource));
-        assert!(!cfg.is_widget_expand_blocked(WidgetKind::Weather));
 
         let json = serde_json::to_string(&cfg).expect("serialize widget_expand_enabled");
         let parsed: AppConfig =
