@@ -169,28 +169,28 @@ impl SmtcController {
         }
     }
 
-    /// Infinitely cycles to the previous (`dir < 0`) or next (`dir > 0`) live SMTC session.
-    pub fn cycle_session(&self, dir: i32) -> bool {
-        let snap = self.snapshot();
-        let len = snap.available_sessions.len();
-        if len <= 1 {
+    /// Selects a specific live SMTC session by `source_id` (used by unified island paging).
+    pub fn select_session(&self, source_id: &str) -> bool {
+        if source_id.trim().is_empty() {
             return false;
         }
-        let cur_idx = snap
+        let snap = self.snapshot();
+        let Some(entry) = snap
             .available_sessions
             .iter()
-            .position(|e| e.source_id.eq_ignore_ascii_case(&snap.app_id))
-            .unwrap_or(0);
-        let step = if dir >= 0 { 1 } else { len - 1 };
-        let next_idx = (cur_idx + step) % len;
-        let next_id = snap.available_sessions[next_idx].source_id.clone();
-        let next_name = snap.available_sessions[next_idx].display_name.clone();
+            .find(|e| e.source_id.eq_ignore_ascii_case(source_id))
+        else {
+            return false;
+        };
         if let Ok(mut guard) = self.selection.lock() {
-            guard.2 = next_id.clone();
+            guard.2 = entry.source_id.clone();
         }
         logger::info(
             "SMTC",
-            &format!("Island paged session ({}) -> {} ({})", if dir >= 0 { "next" } else { "prev" }, next_name, next_id),
+            &format!(
+                "Island paged to session -> {} ({})",
+                entry.display_name, entry.source_id
+            ),
         );
         let _ = self.cmd_tx.send(MediaCommand::Refresh);
         true

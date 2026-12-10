@@ -105,13 +105,126 @@ impl LyricSlotOwned {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum IslandEvent {
     None,
     OpenSettings,
     ShowContextMenu(i32, i32),
     MediaCmd(MediaCommand),
-    CycleSession(i32),
+    SelectSession(String),
+}
+
+/// Unified expanded page order across Media sessions, Idle card, and expandable functional widgets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ExpandedPage {
+    MediaSession(String),
+    Idle,
+    Widget(crate::widgets::WidgetKind),
+}
+
+pub(super) fn build_expanded_pages(
+    cfg: &AppConfig,
+    media: &MediaSnapshot,
+    side_mode: bool,
+    standalone_widgets: bool,
+    current_target: crate::widgets::ExpandedTarget,
+) -> Vec<ExpandedPage> {
+    let mut pages = Vec::with_capacity(media.available_sessions.len().max(1) + crate::widgets::WidgetKind::COUNT);
+    if media.has_session {
+        if !media.available_sessions.is_empty() {
+            for entry in &media.available_sessions {
+                pages.push(ExpandedPage::MediaSession(entry.source_id.clone()));
+            }
+        } else {
+            pages.push(ExpandedPage::MediaSession(media.app_id.clone()));
+        }
+    } else if !standalone_widgets || current_target == crate::widgets::ExpandedTarget::Base {
+        pages.push(ExpandedPage::Idle);
+    }
+
+    if !side_mode {
+        for kind in crate::widgets::visible_widgets(cfg).into_iter().flatten() {
+            if cfg.can_expand_widget(kind) {
+                pages.push(ExpandedPage::Widget(kind));
+            }
+        }
+    }
+
+    if pages.is_empty() {
+        pages.push(ExpandedPage::Idle);
+    }
+    pages
+}
+
+pub(super) fn current_expanded_page_index(
+    pages: &[ExpandedPage],
+    current_target: crate::widgets::ExpandedTarget,
+    media: &MediaSnapshot,
+) -> usize {
+    match current_target {
+        crate::widgets::ExpandedTarget::Widget(k) => pages
+            .iter()
+            .position(|p| *p == ExpandedPage::Widget(k))
+            .unwrap_or(0),
+        crate::widgets::ExpandedTarget::Base => {
+            if media.has_session {
+                pages
+                    .iter()
+                    .position(|p| match p {
+                        ExpandedPage::MediaSession(id) => id.eq_ignore_ascii_case(&media.app_id),
+                        _ => false,
+                    })
+                    .unwrap_or(0)
+            } else {
+                pages
+                    .iter()
+                    .position(|p| *p == ExpandedPage::Idle)
+                    .unwrap_or(0)
+            }
+        }
+    }
+}
+
+pub(super) fn expanded_page_nav(
+    cfg: &AppConfig,
+    media: &MediaSnapshot,
+    side_mode: bool,
+    standalone_widgets: bool,
+    current_target: crate::widgets::ExpandedTarget,
+) -> (bool, bool) {
+    let pages = build_expanded_pages(cfg, media, side_mode, standalone_widgets, current_target);
+    let total = pages.len();
+    if total <= 1 {
+        return (false, false);
+    }
+    let cur = current_expanded_page_index(&pages, current_target, media);
+    if total == 2 {
+        (cur > 0, cur == 0)
+    } else {
+        (true, true)
+    }
+}
+
+pub(super) fn step_expanded_page(
+    pages: &[ExpandedPage],
+    cur_idx: usize,
+    dir: i32,
+) -> Option<&ExpandedPage> {
+    let total = pages.len();
+    if total <= 1 {
+        return None;
+    }
+    if total == 2 {
+        if dir < 0 && cur_idx > 0 {
+            return Some(&pages[0]);
+        }
+        if dir > 0 && cur_idx == 0 {
+            return Some(&pages[1]);
+        }
+        return None;
+    }
+    let step = if dir >= 0 { 1 } else { total - 1 };
+    Some(&pages[(cur_idx + step) % total])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +241,10 @@ struct SessionPager {
     dir: i32,
     elapsed: f32,
     outgoing: Option<Arc<MediaSnapshot>>,
+    outgoing_target: Option<crate::widgets::ExpandedTarget>,
+    pending_target: Option<crate::widgets::ExpandedTarget>,
+    committed_target: Option<crate::widgets::ExpandedTarget>,
+    wait_for_media_swap: bool,
     slide_spring: Spring,
     opacity: f32,
     blur_pulse: f32,
@@ -147,6 +264,10 @@ impl SessionPager {
             dir: 0,
             elapsed: 0.0,
             outgoing: None,
+            outgoing_target: None,
+            pending_target: None,
+            committed_target: None,
+            wait_for_media_swap: true,
             slide_spring: Spring::new(0.0, stiffness, bounce * 0.7),
             opacity: 1.0,
             blur_pulse: 0.0,
@@ -161,12 +282,36 @@ impl SessionPager {
         self.phase != PagePhase::Idle
     }
 
+    #[cfg(test)]
     fn start(&mut self, dir: i32, current: &MediaSnapshot) {
+        self.start_transition(
+            dir,
+            current,
+            crate::widgets::ExpandedTarget::Base,
+            crate::widgets::ExpandedTarget::Base,
+            true,
+        );
+    }
+
+    fn start_transition(
+        &mut self,
+        dir: i32,
+        current: &MediaSnapshot,
+        current_target: crate::widgets::ExpandedTarget,
+        next_target: crate::widgets::ExpandedTarget,
+        wait_for_media_swap: bool,
+    ) {
         let norm_dir = if dir >= 0 { 1 } else { -1 };
-        // Freeze the currently displayed session so SMTC updates never flash prematurely.
+        // Freeze the currently displayed session & target so updates never flash prematurely.
         if self.outgoing.is_none() {
             self.outgoing = Some(Arc::new(current.clone()));
         }
+        if self.outgoing_target.is_none() {
+            self.outgoing_target = Some(current_target);
+        }
+        self.pending_target = Some(next_target);
+        self.committed_target = None;
+        self.wait_for_media_swap = wait_for_media_swap;
         self.phase = PagePhase::WindUp;
         self.dir = norm_dir;
         self.elapsed = 0.0;
@@ -182,11 +327,31 @@ impl SessionPager {
         self.dir = 0;
         self.elapsed = 0.0;
         self.outgoing = None;
+        self.outgoing_target = None;
+        self.pending_target = None;
+        self.committed_target = None;
+        self.wait_for_media_swap = true;
         self.slide_spring.value = 0.0;
         self.slide_spring.velocity = 0.0;
         self.slide_spring.set_target(0.0);
         self.opacity = 1.0;
         self.blur_pulse = 0.0;
+    }
+
+    fn take_committed_target(&mut self) -> Option<crate::widgets::ExpandedTarget> {
+        self.committed_target.take()
+    }
+
+    fn displayed_target(
+        &self,
+        live_target: crate::widgets::ExpandedTarget,
+    ) -> crate::widgets::ExpandedTarget {
+        match self.phase {
+            PagePhase::WindUp | PagePhase::Exit | PagePhase::WaitSwap => {
+                self.outgoing_target.unwrap_or(live_target)
+            }
+            PagePhase::Idle | PagePhase::Enter => live_target,
+        }
     }
 
     fn update(&mut self, dt: f32, live: &MediaSnapshot, allow_blur: bool) -> bool {
@@ -228,14 +393,17 @@ impl SessionPager {
             PagePhase::WaitSwap => {
                 self.opacity = 0.0;
                 self.blur_pulse = if allow_blur { 1.0 } else { 0.0 };
-                let swapped = self
-                    .outgoing
-                    .as_ref()
-                    .is_none_or(|old| !live.app_id.eq_ignore_ascii_case(&old.app_id));
+                let swapped = !self.wait_for_media_swap
+                    || self
+                        .outgoing
+                        .as_ref()
+                        .is_none_or(|old| !live.app_id.eq_ignore_ascii_case(&old.app_id));
                 self.elapsed += dt;
                 if swapped || self.elapsed >= Self::MAX_WAIT_SWAP_SECS {
-                    // Invisible handoff: drop frozen outgoing snapshot and spring-enter live session
+                    // Invisible handoff: commit new target & drop frozen outgoing snapshot
+                    self.committed_target = self.pending_target.take();
                     self.outgoing = None;
+                    self.outgoing_target = None;
                     self.phase = PagePhase::Enter;
                     self.elapsed = 0.0;
                     self.slide_spring.value = sign * Self::EXIT_PX;
@@ -1615,15 +1783,74 @@ impl IslandWindow {
                 logger::info("UI", "Clicked Settings button on island");
                 IslandEvent::OpenSettings
             }
-            HitTarget::PrevSession => {
-                self.pager.start(-1, media);
+            HitTarget::PrevSession | HitTarget::NextSession => {
+                let dir = if hit == HitTarget::PrevSession { -1 } else { 1 };
+                // If user rapidly clicks mid-transition, advance from the pending destination.
+                if let Some(pending) = self.pager.pending_target.take() {
+                    let was_base = self.expanded_target == crate::widgets::ExpandedTarget::Base;
+                    let now_base = pending == crate::widgets::ExpandedTarget::Base;
+                    self.expanded_target = pending;
+                    if self.expanded && was_base != now_base {
+                        self.xiaoyu.on_expanded_changed(now_base);
+                    }
+                }
+                let side_mode = cfg.island_position.is_side();
+                let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
+                let standalone_widgets = widgets_visible
+                    && !media.has_session
+                    && !self.xiaoyu.is_visible()
+                    && cfg.idle_content == IdleContent::Blank;
+                let pages = build_expanded_pages(
+                    cfg,
+                    media,
+                    side_mode,
+                    standalone_widgets,
+                    self.expanded_target,
+                );
+                let cur_idx =
+                    current_expanded_page_index(&pages, self.expanded_target, media);
+                let Some(next_page) = step_expanded_page(&pages, cur_idx, dir) else {
+                    return IslandEvent::None;
+                };
                 self.dirty = true;
-                IslandEvent::CycleSession(-1)
-            }
-            HitTarget::NextSession => {
-                self.pager.start(1, media);
-                self.dirty = true;
-                IslandEvent::CycleSession(1)
+                match next_page {
+                    ExpandedPage::MediaSession(source_id) => {
+                        let need_smtc = !source_id.is_empty()
+                            && !source_id.eq_ignore_ascii_case(&media.app_id);
+                        self.pager.start_transition(
+                            dir,
+                            media,
+                            self.expanded_target,
+                            crate::widgets::ExpandedTarget::Base,
+                            need_smtc,
+                        );
+                        if need_smtc {
+                            IslandEvent::SelectSession(source_id.clone())
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    ExpandedPage::Idle => {
+                        self.pager.start_transition(
+                            dir,
+                            media,
+                            self.expanded_target,
+                            crate::widgets::ExpandedTarget::Base,
+                            false,
+                        );
+                        IslandEvent::None
+                    }
+                    ExpandedPage::Widget(wk) => {
+                        self.pager.start_transition(
+                            dir,
+                            media,
+                            self.expanded_target,
+                            crate::widgets::ExpandedTarget::Widget(*wk),
+                            false,
+                        );
+                        IslandEvent::None
+                    }
+                }
             }
             HitTarget::AlbumArt => {
                 if media.has_session && !media.app_id.trim().is_empty() {
@@ -1778,13 +2005,22 @@ impl IslandWindow {
         if !self.expanded
             || self.active_toast.is_some()
             || self.active_banner.is_some()
-            || !media.has_session
         {
             self.pager.cancel();
         }
         let pager_active = self.pager.update(dt, media, allow_blur);
+        if let Some(new_target) = self.pager.take_committed_target() {
+            let was_base = self.expanded_target == crate::widgets::ExpandedTarget::Base;
+            let now_base = new_target == crate::widgets::ExpandedTarget::Base;
+            self.expanded_target = new_target;
+            if self.expanded && was_base != now_base {
+                self.xiaoyu.on_expanded_changed(now_base);
+            }
+            self.dirty = true;
+        }
         let frozen_outgoing = self.pager.outgoing_clone();
         let displayed_media = frozen_outgoing.as_deref().unwrap_or(media);
+        let displayed_target = self.pager.displayed_target(self.expanded_target);
 
         let revision = displayed_media.has_session.then_some(displayed_media.track_revision);
         let previous_pulse = self.track_blur_pulse;
@@ -2491,7 +2727,18 @@ impl IslandWindow {
             self.widget_monitor.snapshot(),
             widget_anim_frame,
             standalone_widgets,
-            self.expanded_target,
+            displayed_target,
+            if self.active_toast.is_none() && self.active_banner.is_none() {
+                expanded_page_nav(
+                    cfg,
+                    displayed_media,
+                    side_mode,
+                    standalone_widgets,
+                    displayed_target,
+                )
+            } else {
+                (false, false)
+            },
             self.created_at.elapsed().as_secs_f32(),
             self.cover_transition,
             self.track_blur_pulse,
@@ -2895,6 +3142,120 @@ mod pager_tests {
         assert_eq!(pager.opacity, 1.0);
         assert_eq!(pager.slide_spring.value, 0.0);
         assert_eq!(pager.blur_pulse, 0.0);
+    }
+
+    #[test]
+    fn unified_pages_prioritize_media_sessions_then_expandable_widgets_in_island_order() {
+        use crate::smtc::SmtcSessionEntry;
+        use crate::widgets::{ExpandedTarget, WidgetKind};
+
+        let mut cfg = AppConfig::default();
+        cfg.set_widget_enabled(WidgetKind::Weather, true);
+        cfg.set_widget_enabled(WidgetKind::Resource, true);
+        cfg.set_widget_enabled(WidgetKind::Network, true);
+        // Disable interaction on Resource -> must be excluded from paging!
+        cfg.resource_expand_enabled = false;
+
+        let mut media = mock_media("a.exe", "Track A");
+        media.available_sessions = vec![
+            SmtcSessionEntry {
+                source_id: "a.exe".into(),
+                display_name: "App A".into(),
+                is_playing: true,
+            },
+            SmtcSessionEntry {
+                source_id: "b.exe".into(),
+                display_name: "App B".into(),
+                is_playing: false,
+            },
+        ];
+
+        let pages = build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base);
+        assert_eq!(
+            pages,
+            vec![
+                ExpandedPage::MediaSession("a.exe".into()),
+                ExpandedPage::MediaSession("b.exe".into()),
+                ExpandedPage::Widget(WidgetKind::Weather),
+                ExpandedPage::Widget(WidgetKind::Network),
+            ]
+        );
+        // Forward from Session A -> Session B -> Weather -> Network -> wraps to Session A
+        assert_eq!(step_expanded_page(&pages, 0, 1), Some(&ExpandedPage::MediaSession("b.exe".into())));
+        assert_eq!(step_expanded_page(&pages, 1, 1), Some(&ExpandedPage::Widget(WidgetKind::Weather)));
+        assert_eq!(step_expanded_page(&pages, 2, 1), Some(&ExpandedPage::Widget(WidgetKind::Network)));
+        assert_eq!(step_expanded_page(&pages, 3, 1), Some(&ExpandedPage::MediaSession("a.exe".into())));
+        // Backward from Weather -> Session B (last media session!)
+        assert_eq!(step_expanded_page(&pages, 2, -1), Some(&ExpandedPage::MediaSession("b.exe".into())));
+
+        // Turning off global widget_expand_enabled keeps multi-session media paging but drops widgets
+        cfg.widget_expand_enabled = false;
+        let media_only = build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base);
+        assert_eq!(
+            media_only,
+            vec![
+                ExpandedPage::MediaSession("a.exe".into()),
+                ExpandedPage::MediaSession("b.exe".into()),
+            ]
+        );
+        // 2-page asymmetric nav: page 0 shows only next; page 1 shows only prev
+        assert_eq!(
+            expanded_page_nav(&cfg, &media, false, false, ExpandedTarget::Base),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn unified_pages_connect_idle_and_widgets_and_commit_target_at_invisible_midpoint() {
+        use crate::widgets::{ExpandedTarget, WidgetKind};
+
+        let mut cfg = AppConfig::default();
+        cfg.set_widget_enabled(WidgetKind::Weather, true);
+        let idle = MediaSnapshot::default();
+
+        let pages = build_expanded_pages(&cfg, &idle, false, false, ExpandedTarget::Base);
+        assert_eq!(
+            pages,
+            vec![ExpandedPage::Idle, ExpandedPage::Widget(WidgetKind::Weather)]
+        );
+        assert_eq!(
+            expanded_page_nav(&cfg, &idle, false, false, ExpandedTarget::Base),
+            (false, true)
+        );
+        assert_eq!(
+            expanded_page_nav(
+                &cfg,
+                &idle,
+                false,
+                false,
+                ExpandedTarget::Widget(WidgetKind::Weather)
+            ),
+            (true, false)
+        );
+
+        // Verify instant invisible handoff between Idle -> Weather without waiting for SMTC
+        let mut pager = SessionPager::new(290.0, 0.34);
+        pager.start_transition(
+            1,
+            &idle,
+            ExpandedTarget::Base,
+            ExpandedTarget::Widget(WidgetKind::Weather),
+            false,
+        );
+        let mut committed = None;
+        for _ in 0..40 {
+            pager.update(0.008, &idle, true);
+            if let Some(t) = pager.take_committed_target() {
+                committed = Some(t);
+                assert_eq!(pager.opacity, 0.0, "target must commit while invisible");
+                break;
+            }
+        }
+        assert_eq!(committed, Some(ExpandedTarget::Widget(WidgetKind::Weather)));
+        assert_eq!(
+            pager.displayed_target(ExpandedTarget::Widget(WidgetKind::Weather)),
+            ExpandedTarget::Widget(WidgetKind::Weather)
+        );
     }
 
     #[test]

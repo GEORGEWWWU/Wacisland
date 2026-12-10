@@ -2319,6 +2319,7 @@ impl IslandRenderer {
         widget_anim: crate::widgets::WidgetAnimFrame,
         standalone_widgets: bool,
         expanded_target: crate::widgets::ExpandedTarget,
+        pager_nav: (bool, bool),
         weather_vfx_time: f32,
         cover_transition: f32,
         track_blur_pulse: f32,
@@ -2363,6 +2364,11 @@ impl IslandRenderer {
         };
 
         // Compute interactive hit rects for expanded state (iOS compact-proportioned card)
+        let (show_page_prev, show_page_next) = if toast.is_none() && power_banner.is_none() {
+            pager_nav
+        } else {
+            (false, false)
+        };
         if expanded_widget.is_some() {
             self.layout.btn_settings = Rect {
                 x: pill.x + pill.w - 36.0,
@@ -2375,8 +2381,6 @@ impl IslandRenderer {
             self.layout.btn_next = Rect::default();
             self.layout.progress_hit = Rect::default();
             self.layout.progress_bar = Rect::default();
-            self.layout.btn_page_prev = Rect::default();
-            self.layout.btn_page_next = Rect::default();
         } else if media.has_session {
             self.layout.btn_settings = Rect {
                 x: pill.x + pill.w - 36.0,
@@ -2420,46 +2424,12 @@ impl IslandRenderer {
                 w: 32.0,
                 h: 32.0,
             };
-            let sess_count = media.available_sessions.len();
-            if toast.is_none() && sess_count > 1 {
-                let cur_idx = media
-                    .available_sessions
-                    .iter()
-                    .position(|e| e.source_id.eq_ignore_ascii_case(&media.app_id))
-                    .unwrap_or(0);
-                let show_prev = sess_count >= 3 || cur_idx > 0;
-                let show_next = sess_count >= 3 || cur_idx == 0;
-                let hit_h = if side_mode { pill.h } else { 34.0 };
-                let tab_w = if side_mode { 10.0 } else { 14.0 };
-                let hit_y = pill.y + (pill.h - hit_h) * 0.5;
-                self.layout.btn_page_prev = if show_prev {
-                    Rect {
-                        x: pill.x + 1.0,
-                        y: hit_y,
-                        w: tab_w,
-                        h: hit_h,
-                    }
-                } else {
-                    Rect::default()
-                };
-                self.layout.btn_page_next = if show_next {
-                    Rect {
-                        x: pill.x + pill.w - 1.0 - tab_w,
-                        y: hit_y,
-                        w: tab_w,
-                        h: hit_h,
-                    }
-                } else {
-                    Rect::default()
-                };
-            } else {
-                self.layout.btn_page_prev = Rect::default();
-                self.layout.btn_page_next = Rect::default();
-            }
         } else {
             // Compact icon-only settings button on right of idle expanded card
+            // Nudge slightly left when the right pager bar is active so they never touch.
+            let right_inset = if !side_mode && show_page_next { 46.0 } else { 40.0 };
             self.layout.btn_settings = Rect {
-                x: pill.x + pill.w - 40.0,
+                x: pill.x + pill.w - right_inset,
                 y: pill.y + pill.h * 0.5 - 14.0,
                 w: 28.0,
                 h: 28.0,
@@ -2469,6 +2439,37 @@ impl IslandRenderer {
             self.layout.btn_next = Rect::default();
             self.layout.progress_hit = Rect::default();
             self.layout.progress_bar = Rect::default();
+        }
+
+        if show_page_prev || show_page_next {
+            let hit_h = if side_mode {
+                pill.h
+            } else {
+                (pill.h - 18.0).clamp(24.0, 34.0)
+            };
+            let tab_w = if side_mode { 10.0 } else { 14.0 };
+            let hit_y = pill.y + (pill.h - hit_h) * 0.5;
+            self.layout.btn_page_prev = if show_page_prev {
+                Rect {
+                    x: pill.x + 1.0,
+                    y: hit_y,
+                    w: tab_w,
+                    h: hit_h,
+                }
+            } else {
+                Rect::default()
+            };
+            self.layout.btn_page_next = if show_page_next {
+                Rect {
+                    x: pill.x + pill.w - 1.0 - tab_w,
+                    y: hit_y,
+                    w: tab_w,
+                    h: hit_h,
+                }
+            } else {
+                Rect::default()
+            };
+        } else {
             self.layout.btn_page_prev = Rect::default();
             self.layout.btn_page_next = Rect::default();
         }
@@ -3006,13 +3007,14 @@ impl IslandRenderer {
                         cfg,
                         wkind,
                         widget_snapshot,
-                        pill,
+                        slide_pill,
                         panel_opacity,
                         weather_vfx_time,
                     );
                     renderer.draw_widget_card_settings_btn(
                         dc,
                         cfg,
+                        slide_pill.x - pill.x,
                         panel_opacity,
                         hover_target,
                         pressed_target,
@@ -3030,17 +3032,15 @@ impl IslandRenderer {
                         xiaoyu,
                         idle_expanded_width,
                     );
-                    if media.has_session {
-                        renderer.draw_session_pager_bars(
-                            dc,
-                            cfg,
-                            slide_pill,
-                            panel_opacity,
-                            hover_target,
-                            pressed_target,
-                        );
-                    }
                 }
+                renderer.draw_session_pager_bars(
+                    dc,
+                    cfg,
+                    slide_pill,
+                    panel_opacity,
+                    hover_target,
+                    pressed_target,
+                );
             }
         };
 
@@ -4756,12 +4756,14 @@ impl IslandRenderer {
         &mut self,
         dc: &ID2D1DeviceContext5,
         cfg: &AppConfig,
+        slide_dx: f32,
         alpha: f32,
         hover: HitTarget,
         pressed: HitTarget,
     ) {
         let is_dark = cfg.is_dark_effective();
-        let sb = self.layout.btn_settings;
+        let mut sb = self.layout.btn_settings;
+        sb.x += slide_dx;
         let bg_a = match (
             hover == HitTarget::BtnSettings,
             pressed == HitTarget::BtnSettings,
@@ -4821,6 +4823,7 @@ impl IslandRenderer {
     ) {
         let is_dark = cfg.is_dark_effective();
         let side_mode = self.layout.side_shape.is_some();
+        let slide_dx = pill.x - self.layout.pill.x;
         let fg_primary = if is_dark {
             rgba(0.97, 0.97, 0.98, 0.97 * alpha)
         } else {
@@ -4912,9 +4915,10 @@ impl IslandRenderer {
                     );
                 }
             }
+            let mut sb = self.layout.btn_settings;
+            sb.x += slide_dx;
             unsafe {
                 // Icon-only circular settings button on right
-                let sb = self.layout.btn_settings;
                 let bg_a = match (
                     hover == HitTarget::BtnSettings,
                     pressed == HitTarget::BtnSettings,
@@ -4941,7 +4945,6 @@ impl IslandRenderer {
                     &self.solid_brush,
                 );
             }
-            let sb = self.layout.btn_settings;
             self.svg.draw(
                 dc,
                 IconKind::Settings,
