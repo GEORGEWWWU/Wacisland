@@ -1300,6 +1300,25 @@ impl IslandWindow {
     pub fn should_render_on_cursor_timer(&self, cfg: &AppConfig) -> bool {
         self.frame_timer_ms == 0 && (cfg.performance_mode || !self.needs_continuous_render())
     }
+
+    /// True only during active morph/transition/drag bursts where trimming could cause micro-stutter.
+    /// Steady-state Xiaoyu idle animation and music playback do NOT block periodic memory trimming.
+    pub fn is_busy_for_trim(&self) -> bool {
+        self.dragging_seek
+            || self.width_spring.is_active(0.05)
+            || self.height_spring.is_active(0.05)
+            || self.radius_spring.is_active(0.05)
+            || self.morph_spring.is_active(0.001)
+            || self.pager.is_active()
+            || self.cover_transition > 0.0
+            || self.banner_phase != 0
+            || self.track_blur_pulse > 0.0
+            || self.lyric_transitioning
+    }
+
+    pub fn release_cold_caches(&mut self) {
+        self.renderer.release_cold_caches();
+    }
     fn is_morph_active(&self) -> bool {
         self.width_spring.is_active(0.05)
             || self.height_spring.is_active(0.05)
@@ -2539,6 +2558,7 @@ impl IslandWindow {
                 Some(deadline) if now >= deadline || !media.has_session => {
                     self.canvas_shrink_eligible_at = None;
                     self.resize_surface(gpu, self.dpi, base_w, self.canvas_h_dip);
+                    self.trim_after = Some(now + Duration::from_secs(1));
                 }
                 _ => {}
             }

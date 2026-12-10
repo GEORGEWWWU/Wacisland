@@ -28,6 +28,14 @@ pub struct AlbumArt {
 
 impl AlbumArt {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_with_max_edge(bytes, 160)
+    }
+
+    pub fn decode_toast_icon(bytes: &[u8]) -> Result<Self> {
+        Self::decode_with_max_edge(bytes, 128)
+    }
+
+    pub fn decode_with_max_edge(bytes: &[u8], max_edge: u32) -> Result<Self> {
         unsafe {
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -63,9 +71,8 @@ impl AlbumArt {
             } else {
                 frame.cast()?
             };
-            // The cover is at most 50 DIP. 256 physical pixels are enough
-            // even at Windows' 500% scale.
-            let edge = side.min(256);
+            // Cover is at most 48-50 DIP; 160px covers >300% DPI cleanly while cutting RAM/VRAM by 61%.
+            let edge = side.min(max_edge.max(32));
             let source: IWICBitmapSource = if edge < side {
                 let scaler = factory.CreateBitmapScaler()?;
                 scaler.Initialize(&source, edge, edge, WICBitmapInterpolationModeFant)?;

@@ -206,6 +206,8 @@ type Sqlite3ColumnInt64 = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
 type Sqlite3ColumnText = unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
 type Sqlite3ColumnBytes = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type Sqlite3BusyTimeout = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type Sqlite3Exec = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_void, *mut c_void, *mut *mut c_char) -> c_int;
+type Sqlite3ReleaseMemory = unsafe extern "C" fn(c_int) -> c_int;
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
@@ -221,6 +223,8 @@ struct WinSqlite {
     column_text: Sqlite3ColumnText,
     column_bytes: Sqlite3ColumnBytes,
     busy_timeout: Sqlite3BusyTimeout,
+    exec: Option<Sqlite3Exec>,
+    release_memory: Option<Sqlite3ReleaseMemory>,
 }
 
 struct RawToastRow {
@@ -245,6 +249,8 @@ impl WinSqlite {
             let column_text: Sqlite3ColumnText = std::mem::transmute(GetProcAddress(hmod, windows::core::s!("sqlite3_column_text"))?);
             let column_bytes: Sqlite3ColumnBytes = std::mem::transmute(GetProcAddress(hmod, windows::core::s!("sqlite3_column_bytes"))?);
             let busy_timeout: Sqlite3BusyTimeout = std::mem::transmute(GetProcAddress(hmod, windows::core::s!("sqlite3_busy_timeout"))?);
+            let exec: Option<Sqlite3Exec> = GetProcAddress(hmod, windows::core::s!("sqlite3_exec")).map(|f| std::mem::transmute(f));
+            let release_memory: Option<Sqlite3ReleaseMemory> = GetProcAddress(hmod, windows::core::s!("sqlite3_release_memory")).map(|f| std::mem::transmute(f));
             Some(Self {
                 open_v2,
                 close,
@@ -255,7 +261,28 @@ impl WinSqlite {
                 column_text,
                 column_bytes,
                 busy_timeout,
+                exec,
+                release_memory,
             })
+        }
+    }
+
+    unsafe fn apply_low_memory_pragmas(&self, db: *mut c_void) {
+        if let Some(exec) = self.exec {
+            // Cap SQLite page cache to 64 KB (instead of 2 MB default) and disable mmap.
+            let _ = exec(
+                db,
+                b"PRAGMA cache_size=-64;PRAGMA mmap_size=0;\0".as_ptr().cast(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    unsafe fn release_sqlite_memory(&self) {
+        if let Some(rel) = self.release_memory {
+            let _ = rel(i32::MAX);
         }
     }
 
@@ -269,6 +296,7 @@ impl WinSqlite {
                 return None;
             }
             (self.busy_timeout)(db, 150);
+            self.apply_low_memory_pragmas(db);
             let mut stmt: *mut c_void = std::ptr::null_mut();
             let mut max_id = None;
             if (self.prepare_v2)(db, sql_c.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK && !stmt.is_null() {
@@ -278,6 +306,7 @@ impl WinSqlite {
                 (self.finalize)(stmt);
             }
             (self.close)(db);
+            self.release_sqlite_memory();
             max_id
         }
     }
@@ -309,6 +338,7 @@ impl WinSqlite {
                 return results;
             }
             (self.busy_timeout)(db, 150);
+            self.apply_low_memory_pragmas(db);
             let mut stmt: *mut c_void = std::ptr::null_mut();
             if (self.prepare_v2)(db, sql_c.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK && !stmt.is_null() {
                 while (self.step)(stmt) == SQLITE_ROW {
@@ -324,6 +354,7 @@ impl WinSqlite {
                 (self.finalize)(stmt);
             }
             (self.close)(db);
+            self.release_sqlite_memory();
         }
         results
     }
@@ -505,7 +536,7 @@ fn decode_local_image(uri: &str) -> Option<Arc<AlbumArt>> {
     if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
         return None;
     }
-    AlbumArt::decode(&bytes).ok().map(Arc::new)
+    AlbumArt::decode_toast_icon(&bytes).ok().map(Arc::new)
 }
 
 fn extract_exe_icon(path: &str) -> Option<Arc<AlbumArt>> {
@@ -700,7 +731,7 @@ fn extract_uwp_package_icon(aumid: &str) -> Option<Arc<AlbumArt>> {
     if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
         return None;
     }
-    AlbumArt::decode(&bytes).ok().map(Arc::new)
+    AlbumArt::decode_toast_icon(&bytes).ok().map(Arc::new)
 }
 
 /// Resolves an application's real icon by AUMID / IconUri WITHOUT loading Windows Shell
@@ -832,17 +863,27 @@ fn toast_worker_loop(
         );
     }
 
-    let Some(sqlite) = WinSqlite::load() else {
-        logger::warn("TOAST", "winsqlite3.dll unavailable; Toast listener disabled");
-        unsafe { CoUninitialize(); }
-        return;
-    };
     let Some(db_path) = wpndatabase_path() else {
         logger::warn("TOAST", "wpndatabase.db not found; Toast listener disabled");
         unsafe { CoUninitialize(); }
         return;
     };
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+
+    // Wait until toast monitoring is enabled before loading winsqlite3.dll (~1.1 MB).
+    while !stop.load(Ordering::Relaxed) && !enabled.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(800));
+    }
+    if stop.load(Ordering::Relaxed) {
+        unsafe { CoUninitialize(); }
+        return;
+    }
+
+    let Some(sqlite) = WinSqlite::load() else {
+        logger::warn("TOAST", "winsqlite3.dll unavailable; Toast listener disabled");
+        unsafe { CoUninitialize(); }
+        return;
+    };
 
     let mut last_id = sqlite.query_max_id(&db_path).unwrap_or(0);
     let mut last_db_stamp = file_stamp(&db_path);

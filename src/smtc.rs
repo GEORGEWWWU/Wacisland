@@ -594,21 +594,29 @@ impl CoverState {
         }
         let interval = if self.is_waiting_for_new_art() { 300 } else { 2000 };
         self.retry_at = Instant::now() + Duration::from_millis(interval);
-        let Some(bytes) = thumb_ref.as_ref().and_then(read_thumbnail_bytes) else { return };
-        let mut hash = DefaultHasher::new();
-        bytes.hash(&mut hash);
-        let fingerprint = hash.finish();
-        if self.accepts_thumbnail(fingerprint, app_id, album) {
-            let eco_enabled = set_artwork_eco_qos(true);
-            let decoded = AlbumArt::decode(&bytes);
-            if eco_enabled {
-                set_artwork_eco_qos(false);
-            }
-            if let Ok(art) = decoded {
-                self.art = Some(Arc::new(art));
-                self.revision = self.revision.wrapping_add(1);
-                self.previous = Some((fingerprint, app_id.to_owned(), album.to_owned()));
-            }
+        let Some(decoded_res) = thumb_ref.as_ref().and_then(|thumb| {
+            with_thumbnail_bytes(thumb, |bytes| {
+                let mut hash = DefaultHasher::new();
+                bytes.hash(&mut hash);
+                let fingerprint = hash.finish();
+                if self.accepts_thumbnail(fingerprint, app_id, album) {
+                    let eco_enabled = set_artwork_eco_qos(true);
+                    let decoded = AlbumArt::decode(bytes);
+                    if eco_enabled {
+                        set_artwork_eco_qos(false);
+                    }
+                    Some((fingerprint, decoded))
+                } else {
+                    None
+                }
+            })
+        }) else {
+            return;
+        };
+        if let Some((fingerprint, Ok(art))) = decoded_res {
+            self.art = Some(Arc::new(art));
+            self.revision = self.revision.wrapping_add(1);
+            self.previous = Some((fingerprint, app_id.to_owned(), album.to_owned()));
         }
     }
 }
@@ -823,9 +831,13 @@ fn current_filetime_100ns() -> i64 {
     }
 }
 
-fn read_thumbnail_bytes(
+fn with_thumbnail_bytes<R>(
     thumb: &windows::Storage::Streams::IRandomAccessStreamReference,
-) -> Option<Vec<u8>> {
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    use windows::core::Interface;
+    use windows::Win32::System::WinRT::IBufferByteAccess;
+
     let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
     let size = stream.Size().ok()?;
     if size == 0 || size > 8 * 1024 * 1024 {
@@ -842,10 +854,19 @@ fn read_thumbnail_bytes(
     if len == 0 {
         return None;
     }
+    // Zero-copy direct access to the WinRT IBuffer backing memory (avoids DataReader + Vec<u8> duplicate).
+    if let Ok(access) = filled.cast::<IBufferByteAccess>() {
+        if let Ok(ptr) = unsafe { access.Buffer() } {
+            if !ptr.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                return Some(f(slice));
+            }
+        }
+    }
     let reader = windows::Storage::Streams::DataReader::FromBuffer(&filled).ok()?;
     let mut bytes = vec![0u8; len];
     reader.ReadBytes(&mut bytes).ok()?;
-    Some(bytes)
+    Some(f(&bytes))
 }
 
 pub(crate) fn friendly_app_name(aumid: &str) -> String {

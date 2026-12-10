@@ -8,7 +8,7 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_IO_PENDING;
 use windows::Win32::Networking::WinHttp::*;
 
-const BUFFER_SIZE: usize = 16 * 1024;
+const BUFFER_SIZE: usize = 8 * 1024;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
@@ -36,7 +36,7 @@ impl Drop for InternetHandle {
 enum Notification {
     Sent,
     Headers,
-    Read(Vec<u8>),
+    Read(usize),
     Failed,
 }
 
@@ -71,11 +71,10 @@ unsafe extern "system" fn callback(
     let notification = match status {
         WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => Notification::Sent,
         WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => Notification::Headers,
-        WINHTTP_CALLBACK_STATUS_READ_COMPLETE if length == 0 => Notification::Read(Vec::new()),
+        WINHTTP_CALLBACK_STATUS_READ_COMPLETE if length == 0 => Notification::Read(0),
         WINHTTP_CALLBACK_STATUS_READ_COMPLETE if length as usize <= BUFFER_SIZE => {
-            Notification::Read(
-                std::slice::from_raw_parts(info.cast::<u8>(), length as usize).to_vec(),
-            )
+            let _ = info;
+            Notification::Read(length as usize)
         }
         WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => Notification::Failed,
         _ => return,
@@ -179,7 +178,8 @@ fn http_request(
             notify: tx,
             buffer: Box::into_raw(Box::new([0u8; BUFFER_SIZE])),
         });
-        let buffer = state.buffer.cast::<c_void>();
+        let buffer_ptr = state.buffer;
+        let buffer = buffer_ptr.cast::<c_void>();
         let context = std::ptr::from_mut(&mut *state) as usize;
         if WinHttpSetOption(
             Some(request.0),
@@ -255,16 +255,17 @@ fn http_request(
                 )) {
                     return None;
                 }
-                let Notification::Read(chunk) = wait_event(&rx, cancel, deadline)? else {
+                let Notification::Read(n) = wait_event(&rx, cancel, deadline)? else {
                     return None;
                 };
-                if chunk.is_empty() {
+                if n == 0 {
                     break;
                 }
-                if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                if bytes.len() + n > MAX_RESPONSE_BYTES {
                     return None;
                 }
-                bytes.extend_from_slice(&chunk);
+                let chunk = std::slice::from_raw_parts(buffer_ptr.cast::<u8>(), n);
+                bytes.extend_from_slice(chunk);
             }
         }
         Some((status, bytes))

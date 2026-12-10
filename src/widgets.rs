@@ -2025,6 +2025,25 @@ impl WidgetRenderer {
         self.cache_px_size = (0, 0);
         self.cache_dip_size = (0.0, 0.0);
         self.cache_key = 0;
+        self.weather_svg.borrow_mut().clear();
+        for arc in &mut self.ring_arcs {
+            arc.geo = None;
+            arc.key = (0, 0);
+        }
+        for t in &mut self.txt_res_val {
+            t.layout = None;
+            t.key = (0, 0, 0, 0);
+        }
+        for t in &mut self.txt_res_lbl {
+            t.layout = None;
+            t.key = (0, 0, 0, 0);
+        }
+        self.txt_net_dl.layout = None;
+        self.txt_net_dl.key = (0, 0, 0, 0);
+        self.txt_net_ul.layout = None;
+        self.txt_net_ul.key = (0, 0, 0, 0);
+        self.txt_weather.layout = None;
+        self.txt_weather.key = (0, 0, 0, 0);
     }
 
     /// Pre-renders the widget strip onto a tiny offscreen bitmap ONLY when telemetry,
@@ -2063,7 +2082,9 @@ impl WidgetRenderer {
         let req_px_h = ((dip_h * scale).ceil() as u32).clamp(16, 256);
         let need_realloc = self.cache_bmp.is_none()
             || req_px_w > self.cache_px_size.0
-            || req_px_h > self.cache_px_size.1;
+            || req_px_h > self.cache_px_size.1
+            || self.cache_px_size.0 > req_px_w.saturating_add(128)
+            || self.cache_px_size.1 > req_px_h.saturating_add(64);
         if need_realloc {
             let alloc_w = ((req_px_w + 31) & !31).clamp(32, 2048);
             let alloc_h = ((req_px_h + 15) & !15).clamp(32, 256);

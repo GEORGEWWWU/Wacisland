@@ -30,9 +30,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject,
+    CreateMutexW, OpenProcess, TerminateProcess, WaitForSingleObject,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::HiDpi::{
@@ -108,8 +107,8 @@ impl AppState {
     fn maybe_trim_memory(&mut self, is_playing: bool) {
         let expanded = self.island.expanded;
         if self.was_expanded && !expanded {
-            // Reclaim morph blur surface & expanded layout pages right after the 3s morph blur cache expires.
-            self.schedule_memory_trim(4);
+            // Reclaim morph blur surface & expanded layout pages right after the 1.5s morph blur cache expires.
+            self.schedule_memory_trim(2);
         }
         self.was_expanded = expanded;
 
@@ -127,14 +126,14 @@ impl AppState {
         if settings_busy
             || self.tray_menu.is_some()
             || expanded
-            || self.island.needs_continuous_render()
+            || self.island.is_busy_for_trim()
         {
             return;
         }
 
         let now = Instant::now();
         let since_last = now.saturating_duration_since(self.last_memory_trim_at);
-        if since_last < Duration::from_secs(8) {
+        if since_last < Duration::from_secs(5) {
             return;
         }
 
@@ -142,22 +141,20 @@ impl AppState {
             .release_cold_pages_at
             .is_some_and(|deadline| now >= deadline);
         let periodic_interval = if is_playing {
-            Duration::from_secs(30)
+            Duration::from_secs(15)
         } else {
-            Duration::from_secs(35)
+            Duration::from_secs(20)
         };
         let periodic_due = since_last >= periodic_interval && {
             let (ws_mb, _) = crate::gfx::get_process_memory_mb();
-            ws_mb > 14.0
+            ws_mb > 7.5
         };
 
         if scheduled_due || periodic_due {
             self.release_cold_pages_at = None;
             self.last_memory_trim_at = now;
-            self.gpu.trim_gpu_memory();
-            unsafe {
-                let _ = EmptyWorkingSet(GetCurrentProcess());
-            }
+            self.island.release_cold_caches();
+            self.gpu.trim_process_memory();
         }
     }
 }
@@ -583,12 +580,10 @@ fn open_or_focus_settings(app: &mut AppState) {
 fn close_settings(app: &mut AppState) {
     if app.settings.take().is_some() {
         app.island.release_hidden_surfaces_if_hidden();
-        app.gpu.trim_gpu_memory();
-        unsafe {
-            let _ = EmptyWorkingSet(GetCurrentProcess());
-        }
+        app.island.release_cold_caches();
+        app.gpu.trim_process_memory();
         app.last_memory_trim_at = Instant::now();
-        app.schedule_memory_trim(3);
+        app.schedule_memory_trim(2);
         let (ws, priv_mb) = crate::gfx::get_process_memory_mb();
         logger::info(
             "SETTINGS",
@@ -873,6 +868,7 @@ unsafe extern "system" fn island_wndproc(
                     &app.audio,
                     app.active_lyric.as_deref(),
                 );
+                app.schedule_memory_trim(3);
                 handled = true;
             }
             WM_MOUSEMOVE => {

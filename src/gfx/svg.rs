@@ -111,6 +111,7 @@ impl SvgIconCache {
 
     pub fn clear(&mut self) {
         self.docs.clear();
+        self.docs.shrink_to_fit();
     }
 
     /// Draws a crisp GPU vector SVG icon centered at `(x, y)` with logical size `size` (dp).
@@ -133,7 +134,12 @@ impl SvgIconCache {
         let color = if is_brand { 0 } else { rgb_hex & 0x00FF_FFFF };
         let key = (icon, color);
 
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.docs.entry(key) {
+        if let std::collections::hash_map::Entry::Vacant(_) = self.docs.entry(key) {
+            // Bound cached ID2D1SvgDocument COM objects so theme/accent switches never accumulate.
+            const MAX_CACHED_SVG_DOCS: usize = 48;
+            if self.docs.len() >= MAX_CACHED_SVG_DOCS {
+                self.docs.clear();
+            }
             let xml = build_svg_xml(icon, key.1);
             if let Some(stream) = unsafe { SHCreateMemStream(Some(xml.as_bytes())) } {
                 let vp = D2D_SIZE_F {
@@ -142,7 +148,7 @@ impl SvgIconCache {
                 };
                 if let Ok(doc) = unsafe { dc.CreateSvgDocument(&stream, vp) } {
                     if let Ok(root) = unsafe { doc.GetRoot() } {
-                        entry.insert((doc, root, 20));
+                        self.docs.insert(key, (doc, root, 20));
                     }
                 }
             }

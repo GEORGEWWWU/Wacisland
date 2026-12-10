@@ -238,6 +238,27 @@ impl GpuContext {
         }
     }
 
+    /// Deeply reclaims GPU transient caches, unused COM DLL pages, fragmented heap blocks,
+    /// and cold working-set pages without disturbing active rendering state.
+    pub fn trim_process_memory(&self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetProcessHeap() -> *mut std::ffi::c_void;
+            fn HeapCompact(hheap: *mut std::ffi::c_void, dwflags: u32) -> usize;
+        }
+        self.trim_gpu_memory();
+        unsafe {
+            windows::Win32::System::Com::CoFreeUnusedLibraries();
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                let _ = HeapCompact(heap, 0);
+            }
+            let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
+                windows::Win32::System::Threading::GetCurrentProcess(),
+            );
+        }
+    }
+
     /// Creates a premultiplied alpha DXGI SwapChain for DirectComposition / Windows.UI.Composition.
     pub fn create_composition_swap_chain(
         &self,

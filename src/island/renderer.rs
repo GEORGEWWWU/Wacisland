@@ -1045,6 +1045,7 @@ pub struct IslandRenderer {
     lyric_blur_effect_out: Option<ID2D1Effect>,
     lyric_blur_effect_in: Option<ID2D1Effect>,
     offscreen_content: Option<ID2D1Bitmap1>,
+    offscreen_px_size: (u32, u32),
     lyric_blur_out: Option<ID2D1Bitmap1>,
     lyric_blur_in: Option<ID2D1Bitmap1>,
     lyric_blur_px_size: (u32, u32),
@@ -1254,6 +1255,7 @@ impl IslandRenderer {
             lyric_blur_effect_out: None,
             lyric_blur_effect_in: None,
             offscreen_content: None,
+            offscreen_px_size: (0, 0),
             lyric_blur_out: None,
             lyric_blur_in: None,
             lyric_blur_px_size: (0, 0),
@@ -2248,6 +2250,7 @@ impl IslandRenderer {
                 }
             }
             self.offscreen_content = None;
+            self.offscreen_px_size = (0, 0);
         }
     }
 
@@ -2279,7 +2282,7 @@ impl IslandRenderer {
 
     pub fn expire_blur_surface(&mut self) {
         if (self.offscreen_content.is_some() || self.blur_effect.is_some())
-            && self.morph_blur_last_used_at.elapsed().as_secs() >= 3
+            && self.morph_blur_last_used_at.elapsed().as_millis() >= 1500
         {
             self.release_morph_blur_surface();
         }
@@ -2287,7 +2290,7 @@ impl IslandRenderer {
             || self.lyric_blur_in.is_some()
             || self.lyric_blur_effect_out.is_some()
             || self.lyric_blur_effect_in.is_some())
-            && self.lyric_blur_last_used_at.elapsed().as_secs() >= 5
+            && self.lyric_blur_last_used_at.elapsed().as_secs() >= 3
         {
             self.release_lyric_blur_surfaces();
         }
@@ -2296,8 +2299,22 @@ impl IslandRenderer {
     pub fn release_hidden_surfaces(&mut self) {
         self.release_transient_blur_surfaces();
         self.release_xiaoyu_resources();
+        self.wave_out_cache = CachedWaveLayout::default();
+        self.wave_in_cache = CachedWaveLayout::default();
+        self.cached_clip_geo = None;
+        self.cached_art_clip_geo = None;
+        self.background_glow = None;
+        self.svg.clear();
         self.album_art = None;
         self.album_art_key = None;
+    }
+
+    pub fn release_cold_caches(&mut self) {
+        self.expire_blur_surface();
+        if self.album_art.is_none() {
+            self.background_glow = None;
+            self.cached_art_clip_geo = None;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2628,6 +2645,16 @@ impl IslandRenderer {
                         .sync(gpu, &self.fmt_compact_lyric_leading, in_txt);
                 }
             }
+            if !lyrics.transitioning && !self.wave_out_cache.clusters.is_empty() {
+                self.wave_out_cache = CachedWaveLayout::default();
+            }
+        } else {
+            if !self.wave_out_cache.clusters.is_empty() {
+                self.wave_out_cache = CachedWaveLayout::default();
+            }
+            if !has_lyric && !self.wave_in_cache.clusters.is_empty() {
+                self.wave_in_cache = CachedWaveLayout::default();
+            }
         }
 
         let wave_blur_active =
@@ -2853,8 +2880,12 @@ impl IslandRenderer {
                             }
                         }
                     }
+                } else if !self.xiaoyu_wave_cache.clusters.is_empty() {
+                    self.xiaoyu_wave_cache = CachedWaveLayout::default();
                 }
             }
+        } else if !self.xiaoyu_wave_cache.clusters.is_empty() {
+            self.xiaoyu_wave_cache = CachedWaveLayout::default();
         }
 
         // Pre-render functional widgets into a tiny 1Hz cached bitmap BEFORE main BeginDraw
@@ -3045,7 +3076,7 @@ impl IslandRenderer {
         };
 
         unsafe {
-            let mut blurred_source = None;
+            let mut blurred_source: Option<(ID2D1Bitmap1, f32, f32, f32, f32)> = None;
             if sigma > 0.0
                 && (power_banner.is_some() || media.has_session
                     || (!side_mode && cfg.idle_content == IdleContent::Time)
@@ -3056,21 +3087,66 @@ impl IslandRenderer {
                 if self.blur_effect.is_none() {
                     self.blur_effect = gpu.create_gaussian_blur_effect(dc).ok();
                 }
-                if self.offscreen_content.is_none() && self.blur_effect.is_some() {
-                    let size = main_target.GetPixelSize();
-                    self.offscreen_content = gpu
-                        .create_offscreen_bitmap(dc, size.width, size.height, self.dpi)
-                        .ok();
-                }
-                if let Some(bitmap) = self.offscreen_content.clone() {
-                    dc.SetTarget(&bitmap);
-                    dc.BeginDraw();
-                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
-                    dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-                    paint_content(self);
-                    if dc.EndDraw(None, None).is_ok() {
-                        blurred_source = Some(bitmap);
+                if self.blur_effect.is_some() {
+                    // Tightly crop offscreen morph blur surface to active pill + slide bounds + blur halo
+                    // instead of allocating full SwapChain size (cuts 5-15 MB transient GPU/D2D spikes!).
+                    let target_px = main_target.GetPixelSize();
+                    let scale = (self.dpi / 96.0).max(0.5);
+                    let target_w_dip = target_px.width as f32 / scale;
+                    let target_h_dip = target_px.height as f32 / scale;
+                    let outline = self.layout.outline_bounds();
+                    let pad = (sigma * 3.0 + 6.0).ceil();
+                    let min_x = (outline.x.min(slide_pill.x) - pad).max(0.0);
+                    let min_y = (outline.y.min(slide_pill.y) - pad).max(0.0);
+                    let max_x = ((outline.x + outline.w).max(slide_pill.x + slide_pill.w) + pad)
+                        .min(target_w_dip);
+                    let max_y = ((outline.y + outline.h).max(slide_pill.y + slide_pill.h) + pad)
+                        .min(target_h_dip);
+                    // Snap origin to whole physical pixels so text & cover stay crisp inside the offscreen target.
+                    let origin_px_x = (min_x * scale).floor().max(0.0);
+                    let origin_px_y = (min_y * scale).floor().max(0.0);
+                    let origin_x = origin_px_x / scale;
+                    let origin_y = origin_px_y / scale;
+                    let req_px_w = ((max_x * scale).ceil() - origin_px_x)
+                        .max(16.0)
+                        .min(target_px.width as f32) as u32;
+                    let req_px_h = ((max_y * scale).ceil() - origin_px_y)
+                        .max(16.0)
+                        .min(target_px.height as f32) as u32;
+                    let req_w_dip = req_px_w as f32 / scale;
+                    let req_h_dip = req_px_h as f32 / scale;
+
+                    let need_realloc = self.offscreen_content.is_none()
+                        || req_px_w > self.offscreen_px_size.0
+                        || req_px_h > self.offscreen_px_size.1
+                        || self.offscreen_px_size.0 > req_px_w.saturating_mul(2).max(256)
+                        || self.offscreen_px_size.1 > req_px_h.saturating_mul(2).max(128);
+                    if need_realloc {
+                        let alloc_w = ((req_px_w + 63) & !63).clamp(64, target_px.width.max(64));
+                        let alloc_h = ((req_px_h + 63) & !63).clamp(64, target_px.height.max(64));
+                        self.offscreen_content = gpu
+                            .create_offscreen_bitmap(dc, alloc_w, alloc_h, self.dpi)
+                            .ok();
+                        self.offscreen_px_size = if self.offscreen_content.is_some() {
+                            (alloc_w, alloc_h)
+                        } else {
+                            (0, 0)
+                        };
+                    }
+                    if let Some(bitmap) = self.offscreen_content.clone() {
+                        dc.SetTarget(&bitmap);
+                        dc.BeginDraw();
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+                        dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                        let shift = Matrix3x2::translation(-origin_x, -origin_y);
+                        dc.SetTransform(&shift);
+                        paint_content(self);
+                        dc.SetTransform(&Matrix3x2::identity());
+                        if dc.EndDraw(None, None).is_ok() {
+                            blurred_source =
+                                Some((bitmap, origin_x, origin_y, req_w_dip, req_h_dip));
+                        }
                     }
                 }
             }
@@ -3145,9 +3221,11 @@ impl IslandRenderer {
                     };
                     dc.PushLayer(&params, None);
                 }
-                let drew_blur = blurred_source
-                    .as_ref()
-                    .is_some_and(|source| self.composite_blurred_bitmap(dc, source, sigma));
+                let drew_blur = blurred_source.as_ref().is_some_and(
+                    |(source, ox, oy, bw, bh)| {
+                        self.composite_blurred_bitmap(dc, source, sigma, *ox, *oy, *bw, *bh)
+                    },
+                );
                 if !drew_blur {
                     paint_content(self);
                 }
@@ -3203,12 +3281,17 @@ impl IslandRenderer {
         }
     }
 
-    /// Composites a pre-rendered offscreen GPU bitmap through the Gaussian blur effect.
+    /// Composites a pre-rendered tightly-cropped offscreen GPU bitmap through the Gaussian blur effect.
+    #[allow(clippy::too_many_arguments)]
     fn composite_blurred_bitmap(
         &self,
         dc: &ID2D1DeviceContext5,
         source: &ID2D1Bitmap1,
         sigma: f32,
+        origin_x: f32,
+        origin_y: f32,
+        width_dip: f32,
+        height_dip: f32,
     ) -> bool {
         unsafe {
             let Some(effect) = &self.blur_effect else { return false };
@@ -3232,10 +3315,20 @@ impl IslandRenderer {
             let Ok(output) = effect.GetOutput() else {
                 return false;
             };
+            let target_offset = D2D_POINT_2F {
+                x: origin_x,
+                y: origin_y,
+            };
+            let src_rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: width_dip,
+                bottom: height_dip,
+            };
             dc.DrawImage(
                 &output,
-                None,
-                None,
+                Some(&target_offset),
+                Some(&src_rect),
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );

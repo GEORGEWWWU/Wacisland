@@ -42,12 +42,12 @@ const HARD_TIMEOUT: Duration = Duration::from_millis(4500);
 /// Coalesces rapid skip-next clicks without noticeable delay.
 const SKIP_DEBOUNCE: Duration = Duration::from_millis(60);
 /// Bounded in-memory LRU cache capacity (keeps RAM footprint minimal).
-const CACHE_CAPACITY: usize = 16;
+const CACHE_CAPACITY: usize = 8;
 /// 短期負快取容量與 TTL（避免未命中／非歌曲影片切換分頁後反覆重打 5 源）。
-const NEGATIVE_CACHE_CAPACITY: usize = 32;
+const NEGATIVE_CACHE_CAPACITY: usize = 16;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(45);
 /// 全域同時在飛的歌詞來源查詢執行緒上限，避免快切歌／卡網路堆積孤兒執行緒。
-const MAX_INFLIGHT_SOURCE_THREADS: usize = 12;
+const MAX_INFLIGHT_SOURCE_THREADS: usize = 6;
 static INFLIGHT_SOURCE_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// KTV 3-dot countdown duration before intro/interlude vocal entry (3 beats ~ 3.2s).
