@@ -284,6 +284,14 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("atk")
         || lower.contains("vgn")
         || lower.contains("vt9")
+        || lower.contains("gladius")
+        || lower.contains("keris")
+        || lower.contains("harpe")
+        || lower.contains("chakram")
+        || lower.contains("spatha")
+        || lower.contains("pugio")
+        || lower.contains("impact")
+        || lower.contains("strix carry")
         || (usage_page == 0x01 && usage == 0x02)
     {
         return BatteryDeviceKind::Mouse;
@@ -296,6 +304,11 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("blackwidow")
         || lower.contains("huntsman")
         || lower.contains("apex")
+        || lower.contains("azoth")
+        || lower.contains("falchion")
+        || lower.contains("claymore")
+        || lower.contains("strix scope")
+        || lower.contains("strix flare")
         || (usage_page == 0x01 && usage == 0x06)
     {
         return BatteryDeviceKind::Keyboard;
@@ -314,6 +327,11 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("cloud ")
         || lower.contains("barracuda")
         || lower.contains("blackshark")
+        || lower.contains("cetra")
+        || lower.contains("pelta")
+        || lower.contains("strix go")
+        || lower.contains("rog delta")
+        || lower.contains("rog fusion")
         || lower.contains("audio")
     {
         return BatteryDeviceKind::Headset;
@@ -701,6 +719,7 @@ const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const ERROR_IO_PENDING: u32 = 997;
 const WAIT_OBJECT_0: u32 = 0;
+const HIDP_REPORT_OUTPUT: i32 = 1;
 const HIDP_REPORT_FEATURE: i32 = 2;
 const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 
@@ -871,7 +890,10 @@ fn hid_write_read(handle: isize, out_report: &[u8], in_buf: &mut [u8], timeout_m
         }
         if unsafe { WaitForSingleObject(evt, timeout_ms) } != WAIT_OBJECT_0 {
             unsafe {
-                let _ = CancelIoEx(handle, &mut ov_w);
+                if CancelIoEx(handle, &mut ov_w) != 0 {
+                    let _ = WaitForSingleObject(evt, 20);
+                    let _ = GetOverlappedResult(handle, &mut ov_w, &mut written, 0);
+                }
             }
             return None;
         }
@@ -906,7 +928,10 @@ fn hid_write_read(handle: isize, out_report: &[u8], in_buf: &mut [u8], timeout_m
         }
         if unsafe { WaitForSingleObject(evt_r, timeout_ms) } != WAIT_OBJECT_0 {
             unsafe {
-                let _ = CancelIoEx(handle, &mut ov_r);
+                if CancelIoEx(handle, &mut ov_r) != 0 {
+                    let _ = WaitForSingleObject(evt_r, 20);
+                    let _ = GetOverlappedResult(handle, &mut ov_r, &mut read, 0);
+                }
             }
             return None;
         }
@@ -1059,7 +1084,7 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                         probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid)
                     }
                     0x1038 => probe_steelseries_hid(dev.0, &caps, &raw_name, pid),
-                    0x0B05 => probe_asus_rog_hid(dev.0, &caps, &raw_name, pid),
+                    0x0B05 => probe_asus_rog_hid(dev.0, preparsed, &caps, &raw_name, pid),
                     0x1B1C => probe_corsair_hid(dev.0, &caps, &raw_name, pid),
                     0x24AE => probe_rapoo_hid(dev.0, &caps, &raw_name, pid),
                     0x373B | 0x3554 | 0x248A | 0x3710 | 0x1D57 | 0x093A | 0x25A7 | 0x3151
@@ -1521,33 +1546,149 @@ fn probe_steelseries_hid(
     Vec::new()
 }
 
-/// ASUS ROG 2.4G wireless mouse HID protocol.
+fn hid_output_report_ids(preparsed: *mut c_void, caps: &HidpCaps) -> Vec<u8> {
+    let mut ids = Vec::new();
+    if caps.number_output_value_caps > 0 {
+        let mut count = caps.number_output_value_caps;
+        let mut vcaps = vec![HidpValueCaps::default(); count as usize];
+        if unsafe { HidP_GetValueCaps(HIDP_REPORT_OUTPUT, vcaps.as_mut_ptr(), &mut count, preparsed) }
+            == HIDP_STATUS_SUCCESS
+        {
+            for vc in vcaps.iter().take(count as usize) {
+                if !ids.contains(&vc.report_id) {
+                    ids.push(vc.report_id);
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        ids.push(0x00);
+    }
+    ids
+}
+
+fn is_non_battery_asus_device(raw_name: &str) -> bool {
+    let lower = raw_name.to_ascii_lowercase();
+    [
+        "aura",
+        "led controller",
+        "n-key",
+        "ryujin",
+        "ryuo",
+        "delta",
+        "fusion",
+        "theta",
+        "clavis",
+        "throne",
+        "balteus",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn parse_asus_rog_kb_mouse_response(
+    cmd: u8,
+    resp: &[u8],
+) -> Option<(u8, bool, BatteryDeviceKind)> {
+    if resp.len() < 11 || resp[1] != 0x12 || resp[2] != cmd {
+        return None;
+    }
+    match cmd {
+        // ROG 键盘 / Omni 键盘通道：resp[6] = %, resp[9] = 充电, resp[12..14] = mV
+        0x01 => {
+            let pct = resp[6];
+            if pct > 100 {
+                return None;
+            }
+            let charging = resp[9] != 0;
+            let mv = if resp.len() >= 14 { u16::from_le_bytes([resp[12], resp[13]]) } else { 0 };
+            let valid_mv = (2500..=5000).contains(&mv);
+            let valid_legacy = mv == 0 && resp.len() >= 12 && resp[11] == pct && pct > 0;
+            ((valid_mv || valid_legacy) && (pct > 0 || charging))
+                .then_some((pct, charging, BatteryDeviceKind::Keyboard))
+        }
+        // ROG 鼠标 / Omni 鼠标通道：resp[5] = %, resp[8..10] = mV, resp[10] = 充电（旧款无电压回退 resp[4]）
+        0x07 => {
+            let pct = resp[5];
+            if pct > 100 {
+                return None;
+            }
+            let mv = u16::from_le_bytes([resp[8], resp[9]]);
+            let valid_mv = (2500..=5000).contains(&mv);
+            let charging = if valid_mv { resp[10] != 0 } else { resp[10] != 0 || resp[4] != 0 };
+            let valid_legacy = mv == 0 && pct > 0 && resp[7] > 0 && resp[7] <= 50;
+            ((valid_mv || valid_legacy) && (pct > 0 || charging))
+                .then_some((pct, charging, BatteryDeviceKind::Mouse))
+        }
+        _ => None,
+    }
+}
+
+/// ASUS ROG 2.4G wireless mouse / keyboard / Omni Receiver HID protocol.
 fn probe_asus_rog_hid(
     handle: isize,
+    preparsed: *mut c_void,
     caps: &HidpCaps,
     raw_name: &str,
     pid: u16,
 ) -> Vec<BatteryDevice> {
-    if caps.usage_page < 0xFF00 || caps.output_report_byte_length < 8 || caps.input_report_byte_length < 8 {
+    if caps.usage_page < 0xFF00
+        || caps.output_report_byte_length < 16
+        || caps.input_report_byte_length < 16
+        || is_non_battery_asus_device(raw_name)
+    {
         return Vec::new();
     }
+    let is_omni = raw_name.to_ascii_lowercase().contains("omni");
+    let inferred = infer_device_kind(raw_name, caps.usage_page, caps.usage);
     let mut req = vec![0u8; caps.output_report_byte_length as usize];
-    req[0] = 0x00;
-    req[1] = 0x12;
-    req[2] = 0x07;
     let mut resp = vec![0u8; caps.input_report_byte_length as usize];
-    if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
-        if n >= 6 && resp[1] == 0x12 && resp[2] == 0x07 && resp[5] <= 100 {
-            let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
-            let name = clean_device_name(raw_name, kind);
-            return vec![BatteryDevice {
-                id: format!("rog:{:04x}", pid),
-                name,
-                percent: resp[5],
-                charging: resp[4] != 0,
-                kind,
-                transport: BatteryTransport::Wireless24G,
-            }];
+
+    for rid in hid_output_report_ids(preparsed, caps) {
+        if !matches!(rid, 0x00 | 0x02 | 0x03) {
+            continue;
+        }
+        let cmds: &[u8] = if rid == 0x03 || inferred == BatteryDeviceKind::Mouse {
+            &[0x07, 0x01]
+        } else if rid == 0x02 || inferred == BatteryDeviceKind::Keyboard {
+            &[0x01, 0x07]
+        } else {
+            &[0x07, 0x01]
+        };
+
+        for &cmd in cmds {
+            req.fill(0);
+            req[0] = rid;
+            req[1] = 0x12;
+            req[2] = cmd;
+            resp.fill(0);
+            let Some(n) = hid_write_read(handle, &req, &mut resp, 80) else {
+                return Vec::new();
+            };
+            if n >= 3 && resp[1] == 0xFF && resp[2] == 0xAA {
+                continue;
+            }
+            if let Some((pct, charging, cmd_kind)) = parse_asus_rog_kb_mouse_response(cmd, &resp[..n]) {
+                let kind = if inferred != BatteryDeviceKind::Generic { inferred } else { cmd_kind };
+                let name = if is_omni {
+                    match kind {
+                        BatteryDeviceKind::Keyboard => "ROG Omni 键盘".to_string(),
+                        BatteryDeviceKind::Mouse => "ROG Omni 鼠标".to_string(),
+                        _ => clean_device_name(raw_name, kind),
+                    }
+                } else {
+                    clean_device_name(raw_name, kind)
+                };
+                let role = if kind == BatteryDeviceKind::Keyboard { "kb" } else { "mouse" };
+                return vec![BatteryDevice {
+                    id: format!("rog:{:04x}:{}", pid, role),
+                    name,
+                    percent: pct,
+                    charging,
+                    kind,
+                    transport: BatteryTransport::Wireless24G,
+                }];
+            }
         }
     }
     Vec::new()
@@ -1722,6 +1863,21 @@ mod tests {
             probing: false,
         };
         assert_eq!(snap.primary_device().unwrap().id, "mouse");
+    }
+
+    #[test]
+    fn parses_rog_mouse_and_omni_keyboard_packets() {
+        let mouse_pkt = [0x03, 0x12, 0x07, 0x00, 0x01, 0x59, 0x02, 0x14, 0x2C, 0x10, 0x00, 0x00, 0x01, 0x00];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x07, &mouse_pkt), Some((89, false, BatteryDeviceKind::Mouse)));
+        let sleep_mouse = [0x03, 0x12, 0x07, 0x00, 0x00, 0x00, 0x02, 0x14, 0x2C, 0x10, 0x00, 0x00, 0x01, 0x00];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x07, &sleep_mouse), None);
+        let bogus_07 = [0x02, 0x12, 0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x07, &bogus_07), None);
+        let kb_pkt = [0x02, 0x12, 0x01, 0x00, 0x00, 0x00, 0x4A, 0x03, 0x01, 0x00, 0x1E, 0x4A, 0xAC, 0x0F];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x01, &kb_pkt), Some((74, false, BatteryDeviceKind::Keyboard)));
+        assert!(is_non_battery_asus_device("AURA LED Controller"));
+        assert!(!is_non_battery_asus_device("ROG GLADIUS IV ACE"));
+        assert_eq!(infer_device_kind("ROG Cetra True Wireless", 0, 0), BatteryDeviceKind::Headset);
     }
 
     #[test]
