@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -284,6 +284,14 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("atk")
         || lower.contains("vgn")
         || lower.contains("vt9")
+        || lower.contains("gladius")
+        || lower.contains("keris")
+        || lower.contains("harpe")
+        || lower.contains("chakram")
+        || lower.contains("spatha")
+        || lower.contains("pugio")
+        || lower.contains("impact")
+        || lower.contains("strix carry")
         || (usage_page == 0x01 && usage == 0x02)
     {
         return BatteryDeviceKind::Mouse;
@@ -296,6 +304,11 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("blackwidow")
         || lower.contains("huntsman")
         || lower.contains("apex")
+        || lower.contains("azoth")
+        || lower.contains("falchion")
+        || lower.contains("claymore")
+        || lower.contains("strix scope")
+        || lower.contains("strix flare")
         || (usage_page == 0x01 && usage == 0x06)
     {
         return BatteryDeviceKind::Keyboard;
@@ -314,6 +327,11 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("cloud ")
         || lower.contains("barracuda")
         || lower.contains("blackshark")
+        || lower.contains("cetra")
+        || lower.contains("pelta")
+        || lower.contains("strix go")
+        || lower.contains("rog delta")
+        || lower.contains("rog fusion")
         || lower.contains("audio")
     {
         return BatteryDeviceKind::Headset;
@@ -323,6 +341,7 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("dualsense")
         || lower.contains("dualshock")
         || lower.contains("xbox")
+        || lower.contains("raikiri")
         || lower.contains("手柄")
         || (usage_page == 0x01 && (usage == 0x04 || usage == 0x05))
     {
@@ -335,6 +354,9 @@ fn clean_device_name(raw: &str, fallback_kind: BatteryDeviceKind) -> String {
     let mut s = raw.trim().to_string();
     for suffix in [
         " Hands-Free AG Audio",
+        " Hands-Free HF Audio",
+        " Hands-Free AG",
+        " Hands-Free HF",
         " Hands-Free",
         " Avrcp Transport",
         " Stereo",
@@ -462,6 +484,28 @@ const DEVPKEY_DEVICE_DESC: DevPropKey = DevPropKey {
     pid: 2,
 };
 
+// DEVPKEY_Device_IsConnected = {83DA6326-97A6-4088-9453-A1923F573B29}, 15 (DEVPROP_TYPE_BOOLEAN)
+const DEVPKEY_DEVICE_IS_CONNECTED: DevPropKey = DevPropKey {
+    fmtid: Guid {
+        data1: 0x83DA_6326,
+        data2: 0x97A6,
+        data3: 0x4088,
+        data4: [0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29],
+    },
+    pid: 15,
+};
+
+// DEVPKEY_Device_ContainerId = {8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C}, 2 (DEVPROP_TYPE_GUID)
+const DEVPKEY_DEVICE_CONTAINER_ID: DevPropKey = DevPropKey {
+    fmtid: Guid {
+        data1: 0x8C7E_D206,
+        data2: 0x3F8A,
+        data3: 0x4827,
+        data4: [0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C],
+    },
+    pid: 2,
+};
+
 #[link(name = "setupapi")]
 extern "system" {
     fn SetupDiGetClassDevsW(
@@ -530,6 +574,35 @@ fn read_dev_prop_string(hdev: isize, info: &SpDevInfoData, key: &DevPropKey) -> 
     }
 }
 
+fn read_dev_prop_bytes<const N: usize>(
+    hdev: isize,
+    info: &SpDevInfoData,
+    key: &DevPropKey,
+) -> Option<[u8; N]> {
+    let mut prop_type = 0u32;
+    let mut buf = [0u8; N];
+    let mut req = 0u32;
+    let ok = unsafe {
+        SetupDiGetDevicePropertyW(
+            hdev,
+            info,
+            key,
+            &mut prop_type,
+            buf.as_mut_ptr(),
+            N as u32,
+            &mut req,
+            0,
+        )
+    };
+    (ok != 0 && req >= N as u32).then_some(buf)
+}
+
+fn is_valid_bt_container_id(g: &[u8; 16]) -> bool {
+    const BASE_CONTAINER_ID: [u8; 16] =
+        [0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    *g != [0u8; 16] && *g != BASE_CONTAINER_ID
+}
+
 fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     let mut out = Vec::new();
     let hdev = unsafe {
@@ -544,16 +617,16 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
         return out;
     }
 
+    // Windows 即使在蓝牙设备离线时仍会保留 DIGCF_PRESENT 与上次缓存的 DEVPKEY_Bluetooth_Battery，
+    // 需通过 DEVPKEY_Device_IsConnected（及同 ContainerId 节点状态）过滤掉未连接设备。
+    let mut candidates = Vec::new();
+    let mut cid_connected: HashMap<[u8; 16], bool> = HashMap::new();
+
     let mut idx = 0u32;
     loop {
         let mut info = SpDevInfoData {
             cb_size: std::mem::size_of::<SpDevInfoData>() as u32,
-            class_guid: Guid {
-                data1: 0,
-                data2: 0,
-                data3: 0,
-                data4: [0; 8],
-            },
+            class_guid: Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] },
             dev_inst: 0,
             reserved: 0,
         };
@@ -562,39 +635,52 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
         }
         idx += 1;
 
-        let mut prop_type = 0u32;
-        let mut batt: u8 = 255;
-        let ok = unsafe {
-            SetupDiGetDevicePropertyW(
-                hdev,
-                &info,
-                &DEVPKEY_BLUETOOTH_BATTERY,
-                &mut prop_type,
-                &mut batt,
-                1,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if ok != 0 && batt <= 100 {
-            let raw_name = read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_FRIENDLYNAME)
-                .or_else(|| read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_DESC))
-                .unwrap_or_else(|| "蓝牙设备".to_string());
-            let kind = infer_device_kind(&raw_name, 0, 0);
-            let name = clean_device_name(&raw_name, kind);
-            out.push(BatteryDevice {
-                id: format!("bt:{}:{}", info.dev_inst, normalize_name(&name)),
-                name,
-                percent: batt,
-                charging: false,
-                kind,
-                transport: BatteryTransport::Bluetooth,
-            });
+        let is_conn = read_dev_prop_bytes::<1>(hdev, &info, &DEVPKEY_DEVICE_IS_CONNECTED).map(|b| b[0] != 0);
+        let cid = is_conn.and_then(|conn| {
+            let g = read_dev_prop_bytes::<16>(hdev, &info, &DEVPKEY_DEVICE_CONTAINER_ID)?;
+            if !is_valid_bt_container_id(&g) {
+                return None;
+            }
+            cid_connected.entry(g).and_modify(|v| *v |= conn).or_insert(conn);
+            Some(g)
+        });
+
+        if let Some([batt]) = read_dev_prop_bytes::<1>(hdev, &info, &DEVPKEY_BLUETOOTH_BATTERY) {
+            if batt <= 100 {
+                let cid = cid.or_else(|| {
+                    read_dev_prop_bytes::<16>(hdev, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
+                        .filter(is_valid_bt_container_id)
+                });
+                let raw_name = read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_FRIENDLYNAME)
+                    .or_else(|| read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_DESC))
+                    .unwrap_or_else(|| "蓝牙设备".to_string());
+                candidates.push((info.dev_inst, raw_name, batt, is_conn, cid));
+            }
         }
     }
 
     unsafe {
         let _ = SetupDiDestroyDeviceInfoList(hdev);
+    }
+
+    for (dev_inst, raw_name, batt, is_conn, cid) in candidates {
+        let online = match is_conn {
+            Some(c) => c,
+            None => cid.and_then(|g| cid_connected.get(&g).copied()).unwrap_or(true),
+        };
+        if !online {
+            continue;
+        }
+        let kind = infer_device_kind(&raw_name, 0, 0);
+        let name = clean_device_name(&raw_name, kind);
+        out.push(BatteryDevice {
+            id: format!("bt:{}:{}", dev_inst, normalize_name(&name)),
+            name,
+            percent: batt,
+            charging: false,
+            kind,
+            transport: BatteryTransport::Bluetooth,
+        });
     }
     out
 }
@@ -701,6 +787,7 @@ const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const ERROR_IO_PENDING: u32 = 997;
 const WAIT_OBJECT_0: u32 = 0;
+const HIDP_REPORT_OUTPUT: i32 = 1;
 const HIDP_REPORT_FEATURE: i32 = 2;
 const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 
@@ -871,7 +958,10 @@ fn hid_write_read(handle: isize, out_report: &[u8], in_buf: &mut [u8], timeout_m
         }
         if unsafe { WaitForSingleObject(evt, timeout_ms) } != WAIT_OBJECT_0 {
             unsafe {
-                let _ = CancelIoEx(handle, &mut ov_w);
+                if CancelIoEx(handle, &mut ov_w) != 0 {
+                    let _ = WaitForSingleObject(evt, 20);
+                    let _ = GetOverlappedResult(handle, &mut ov_w, &mut written, 0);
+                }
             }
             return None;
         }
@@ -906,7 +996,10 @@ fn hid_write_read(handle: isize, out_report: &[u8], in_buf: &mut [u8], timeout_m
         }
         if unsafe { WaitForSingleObject(evt_r, timeout_ms) } != WAIT_OBJECT_0 {
             unsafe {
-                let _ = CancelIoEx(handle, &mut ov_r);
+                if CancelIoEx(handle, &mut ov_r) != 0 {
+                    let _ = WaitForSingleObject(evt_r, 20);
+                    let _ = GetOverlappedResult(handle, &mut ov_r, &mut read, 0);
+                }
             }
             return None;
         }
@@ -1059,7 +1152,7 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                         probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid)
                     }
                     0x1038 => probe_steelseries_hid(dev.0, &caps, &raw_name, pid),
-                    0x0B05 => probe_asus_rog_hid(dev.0, &caps, &raw_name, pid),
+                    0x0B05 => probe_asus_rog_hid(dev.0, preparsed, &caps, &raw_name, pid),
                     0x1B1C => probe_corsair_hid(dev.0, &caps, &raw_name, pid),
                     0x24AE => probe_rapoo_hid(dev.0, &caps, &raw_name, pid),
                     0x373B | 0x3554 | 0x248A | 0x3710 | 0x1D57 | 0x093A | 0x25A7 | 0x3151
@@ -1521,33 +1614,162 @@ fn probe_steelseries_hid(
     Vec::new()
 }
 
-/// ASUS ROG 2.4G wireless mouse HID protocol.
+fn hid_output_report_ids(preparsed: *mut c_void, caps: &HidpCaps) -> Vec<u8> {
+    let mut ids = Vec::new();
+    if caps.number_output_value_caps > 0 {
+        let mut count = caps.number_output_value_caps;
+        let mut vcaps = vec![HidpValueCaps::default(); count as usize];
+        if unsafe { HidP_GetValueCaps(HIDP_REPORT_OUTPUT, vcaps.as_mut_ptr(), &mut count, preparsed) }
+            == HIDP_STATUS_SUCCESS
+        {
+            for vc in vcaps.iter().take(count as usize) {
+                if !ids.contains(&vc.report_id) {
+                    ids.push(vc.report_id);
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        ids.push(0x00);
+    }
+    ids
+}
+
+fn is_non_battery_asus_device(raw_name: &str) -> bool {
+    let lower = raw_name.to_ascii_lowercase();
+    [
+        "aura",
+        "led controller",
+        "n-key",
+        "ryujin",
+        "ryuo",
+        "delta",
+        "fusion",
+        "theta",
+        "clavis",
+        "throne",
+        "balteus",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn parse_asus_rog_kb_mouse_response(
+    cmd: u8,
+    resp: &[u8],
+) -> Option<(u8, bool, BatteryDeviceKind)> {
+    if resp.len() < 11 || resp[1] != 0x12 || resp[2] != cmd {
+        return None;
+    }
+    match cmd {
+        // ROG 键盘 / Omni 键盘通道：resp[6] = %, resp[9] = 充电, resp[12..14] = mV
+        0x01 => {
+            let pct = resp[6];
+            if pct > 100 {
+                return None;
+            }
+            let charging = resp[9] != 0;
+            let mv = if resp.len() >= 14 { u16::from_le_bytes([resp[12], resp[13]]) } else { 0 };
+            let valid_mv = (2500..=5000).contains(&mv);
+            let valid_legacy = mv == 0 && resp.len() >= 12 && resp[11] == pct && pct > 0;
+            ((valid_mv || valid_legacy) && (pct > 0 || charging))
+                .then_some((pct, charging, BatteryDeviceKind::Keyboard))
+        }
+        // ROG 鼠标 / Omni 鼠标通道：resp[5] = %, resp[8..10] = mV, resp[10] = 充电（旧款无电压回退 resp[4]）
+        0x07 => {
+            let pct = resp[5];
+            if pct > 100 {
+                return None;
+            }
+            let mv = u16::from_le_bytes([resp[8], resp[9]]);
+            let valid_mv = (2500..=5000).contains(&mv);
+            let charging = if valid_mv { resp[10] != 0 } else { resp[10] != 0 || resp[4] != 0 };
+            let valid_legacy = mv == 0 && pct > 0 && resp[7] > 0 && resp[7] <= 50;
+            ((valid_mv || valid_legacy) && (pct > 0 || charging))
+                .then_some((pct, charging, BatteryDeviceKind::Mouse))
+        }
+        // ROG 无线手柄通道（Raikiri II 等）：resp[5] = %, resp[8..10] = mV, resp[10] = 充电
+        0x04 => {
+            let pct = resp[5];
+            if pct > 100 {
+                return None;
+            }
+            let mv = u16::from_le_bytes([resp[8], resp[9]]);
+            let charging = resp[10] != 0;
+            ((2500..=5000).contains(&mv) && resp[7] <= 80 && (pct > 0 || charging))
+                .then_some((pct, charging, BatteryDeviceKind::Gamepad))
+        }
+        _ => None,
+    }
+}
+
+/// ASUS ROG 2.4G wireless mouse / keyboard / Omni Receiver / gamepad HID protocol.
 fn probe_asus_rog_hid(
     handle: isize,
+    preparsed: *mut c_void,
     caps: &HidpCaps,
     raw_name: &str,
     pid: u16,
 ) -> Vec<BatteryDevice> {
-    if caps.usage_page < 0xFF00 || caps.output_report_byte_length < 8 || caps.input_report_byte_length < 8 {
+    if caps.usage_page < 0xFF00
+        || caps.output_report_byte_length < 16
+        || caps.input_report_byte_length < 16
+        || is_non_battery_asus_device(raw_name)
+    {
         return Vec::new();
     }
+    let is_omni = raw_name.to_ascii_lowercase().contains("omni");
+    let inferred = infer_device_kind(raw_name, caps.usage_page, caps.usage);
     let mut req = vec![0u8; caps.output_report_byte_length as usize];
-    req[0] = 0x00;
-    req[1] = 0x12;
-    req[2] = 0x07;
     let mut resp = vec![0u8; caps.input_report_byte_length as usize];
-    if let Some(n) = hid_write_read(handle, &req, &mut resp, HID_IO_TIMEOUT_MS) {
-        if n >= 6 && resp[1] == 0x12 && resp[2] == 0x07 && resp[5] <= 100 {
-            let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
-            let name = clean_device_name(raw_name, kind);
-            return vec![BatteryDevice {
-                id: format!("rog:{:04x}", pid),
-                name,
-                percent: resp[5],
-                charging: resp[4] != 0,
-                kind,
-                transport: BatteryTransport::Wireless24G,
-            }];
+
+    for rid in hid_output_report_ids(preparsed, caps) {
+        let cmds: &[u8] = match rid {
+            0xB0 => &[0x04],
+            0x03 => &[0x07, 0x01],
+            0x02 => &[0x01, 0x07],
+            0x00 if inferred == BatteryDeviceKind::Keyboard => &[0x01, 0x07],
+            0x00 => &[0x07, 0x01],
+            _ => continue,
+        };
+
+        for &cmd in cmds {
+            req.fill(0);
+            req[0] = rid;
+            req[1] = 0x12;
+            req[2] = cmd;
+            resp.fill(0);
+            let Some(n) = hid_write_read(handle, &req, &mut resp, 80) else {
+                return Vec::new();
+            };
+            if n >= 3 && resp[1] == 0xFF && resp[2] == 0xAA {
+                continue;
+            }
+            if let Some((pct, charging, cmd_kind)) = parse_asus_rog_kb_mouse_response(cmd, &resp[..n]) {
+                let kind = if inferred != BatteryDeviceKind::Generic { inferred } else { cmd_kind };
+                let name = if is_omni {
+                    match kind {
+                        BatteryDeviceKind::Keyboard => "ROG Omni 键盘".to_string(),
+                        BatteryDeviceKind::Mouse => "ROG Omni 鼠标".to_string(),
+                        _ => clean_device_name(raw_name, kind),
+                    }
+                } else {
+                    clean_device_name(raw_name, kind)
+                };
+                let role = match kind {
+                    BatteryDeviceKind::Keyboard => "kb",
+                    BatteryDeviceKind::Gamepad => "pad",
+                    _ => "mouse",
+                };
+                return vec![BatteryDevice {
+                    id: format!("rog:{:04x}:{}", pid, role),
+                    name,
+                    percent: pct,
+                    charging,
+                    kind,
+                    transport: BatteryTransport::Wireless24G,
+                }];
+            }
         }
     }
     Vec::new()
@@ -1698,6 +1920,13 @@ mod tests {
             infer_device_kind("Keychron K2 Pro", 0, 0),
             BatteryDeviceKind::Keyboard
         );
+        assert_eq!(
+            clean_device_name("Device Hands-Free HF", BatteryDeviceKind::Generic),
+            "Device"
+        );
+        assert!(!is_valid_bt_container_id(&[0u8; 16]));
+        assert!(!is_valid_bt_container_id(&[0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert!(is_valid_bt_container_id(&[1u8; 16]));
 
         let snap = BatterySnapshot {
             devices: vec![
@@ -1722,6 +1951,28 @@ mod tests {
             probing: false,
         };
         assert_eq!(snap.primary_device().unwrap().id, "mouse");
+    }
+
+    #[test]
+    fn parses_rog_mouse_and_omni_keyboard_packets() {
+        let mouse_pkt = [0x03, 0x12, 0x07, 0x00, 0x01, 0x59, 0x02, 0x14, 0x2C, 0x10, 0x00, 0x00, 0x01, 0x00];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x07, &mouse_pkt), Some((89, false, BatteryDeviceKind::Mouse)));
+        let sleep_mouse = [0x03, 0x12, 0x07, 0x00, 0x00, 0x00, 0x02, 0x14, 0x2C, 0x10, 0x00, 0x00, 0x01, 0x00];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x07, &sleep_mouse), None);
+        let bogus_07 = [0x02, 0x12, 0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x07, &bogus_07), None);
+        let kb_pkt = [0x02, 0x12, 0x01, 0x00, 0x00, 0x00, 0x4A, 0x03, 0x01, 0x00, 0x1E, 0x4A, 0xAC, 0x0F];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x01, &kb_pkt), Some((74, false, BatteryDeviceKind::Keyboard)));
+        let pad_pkt = [0xB0, 0x12, 0x04, 0x00, 0x00, 0x64, 0x00, 0x1E, 0x48, 0x10, 0x01];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x04, &pad_pkt), Some((100, true, BatteryDeviceKind::Gamepad)));
+        let warm_pad = [0xB0, 0x12, 0x04, 0x00, 0x00, 0x55, 0x00, 0x3C, 0x48, 0x10, 0x00];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x04, &warm_pad), Some((85, false, BatteryDeviceKind::Gamepad)));
+        let sleep_pad = [0xB0, 0x12, 0x04, 0x00, 0x00, 0x00, 0x00, 0x1E, 0x48, 0x10, 0x00];
+        assert_eq!(parse_asus_rog_kb_mouse_response(0x04, &sleep_pad), None);
+        assert!(is_non_battery_asus_device("AURA LED Controller"));
+        assert!(!is_non_battery_asus_device("ROG GLADIUS IV ACE"));
+        assert_eq!(infer_device_kind("ROG Cetra True Wireless", 0, 0), BatteryDeviceKind::Headset);
+        assert_eq!(infer_device_kind("ROG RAIKIRI II XBOX WIRELESS", 0, 0), BatteryDeviceKind::Gamepad);
     }
 
     #[test]
