@@ -1181,6 +1181,7 @@ pub enum ControlId {
     BtnCalendarCancelComposer,
     BtnCalendarFilter(u8),
     BtnCalendarAddSchedule,
+    BtnCalendarEditSchedule(u64),
     BtnCalendarSetRepeat(ScheduleRepeat),
     BtnCalendarQuickDate(i32),
     BtnCalendarQuickTime(u8),
@@ -1330,6 +1331,7 @@ pub struct SettingsWindow {
     cal_repeat_draft: ScheduleRepeat,
     cal_form_hint: String,
     cal_composer_open: bool,
+    cal_editing_id: Option<u64>,
     cal_list_filter: u8,
     cal_delete_confirm: Option<(u64, std::time::Instant)>,
 }
@@ -1485,6 +1487,7 @@ impl SettingsWindow {
                 cal_repeat_draft: ScheduleRepeat::Once,
                 cal_form_hint: String::new(),
                 cal_composer_open: false,
+                cal_editing_id: None,
                 cal_list_filter: 0,
                 cal_delete_confirm: None,
             })
@@ -1677,6 +1680,7 @@ impl SettingsWindow {
                     | ControlId::BtnCalendarCancelComposer
                     | ControlId::BtnCalendarFilter(_)
                     | ControlId::BtnCalendarAddSchedule
+                    | ControlId::BtnCalendarEditSchedule(_)
                     | ControlId::BtnCalendarSetRepeat(_)
                     | ControlId::BtnCalendarQuickDate(_)
                     | ControlId::BtnCalendarQuickTime(_)
@@ -2328,8 +2332,14 @@ impl SettingsWindow {
             }
             ControlId::BtnCalendarToggleComposer => {
                 self.cal_composer_open = !self.cal_composer_open;
+                self.cal_editing_id = None;
                 self.cal_form_hint.clear();
                 if self.cal_composer_open {
+                    let (y, m, d, _) = crate::calendar::local_now();
+                    self.cal_title_buf.clear();
+                    self.cal_date_buf = crate::calendar::format_ymd(y, m, d);
+                    self.cal_time_buf.clear();
+                    self.cal_repeat_draft = ScheduleRepeat::Once;
                     self.focused_input = Some(WeatherInputField::CalendarTitle);
                 } else {
                     self.focused_input = None;
@@ -2338,8 +2348,26 @@ impl SettingsWindow {
             }
             ControlId::BtnCalendarCancelComposer => {
                 self.cal_composer_open = false;
+                self.cal_editing_id = None;
+                self.cal_title_buf.clear();
+                self.cal_time_buf.clear();
+                self.cal_repeat_draft = ScheduleRepeat::Once;
                 self.cal_form_hint.clear();
                 self.focused_input = None;
+                SettingsAction::None
+            }
+            ControlId::BtnCalendarEditSchedule(id) => {
+                if let Some(item) = cfg.calendar_schedules.iter().find(|s| s.id == id) {
+                    self.cal_editing_id = Some(id);
+                    self.cal_title_buf = item.title.clone();
+                    self.cal_date_buf = item.date.clone();
+                    self.cal_time_buf = item.time.clone();
+                    self.cal_repeat_draft = item.repeat;
+                    self.cal_form_hint.clear();
+                    self.cal_composer_open = true;
+                    self.focused_input = Some(WeatherInputField::CalendarTitle);
+                    self.scroll_y = self.scroll_y.min(110.0);
+                }
                 SettingsAction::None
             }
             ControlId::BtnCalendarFilter(filter) => {
@@ -2385,21 +2413,31 @@ impl SettingsWindow {
                     self.cal_form_hint = "时间格式应为 HH:MM（留空为全天）".to_string();
                     return SettingsAction::None;
                 }
-                let next_id = cfg
-                    .calendar_schedules
-                    .iter()
-                    .map(|s| s.id)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                cfg.calendar_schedules.push(LocalScheduleItem {
-                    id: next_id,
-                    title,
-                    date,
-                    time,
-                    repeat: self.cal_repeat_draft,
-                    done_dates: Vec::new(),
-                });
+                if let Some(edit_id) = self.cal_editing_id {
+                    if let Some(existing) = cfg.calendar_schedules.iter_mut().find(|s| s.id == edit_id) {
+                        existing.title = title;
+                        existing.date = date;
+                        existing.time = time;
+                        existing.repeat = self.cal_repeat_draft;
+                    }
+                } else {
+                    let next_id = cfg
+                        .calendar_schedules
+                        .iter()
+                        .map(|s| s.id)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    cfg.calendar_schedules.push(LocalScheduleItem {
+                        id: next_id,
+                        title,
+                        date,
+                        time,
+                        repeat: self.cal_repeat_draft,
+                        done_dates: Vec::new(),
+                    });
+                }
+                self.cal_editing_id = None;
                 self.cal_title_buf.clear();
                 self.cal_time_buf.clear();
                 self.cal_repeat_draft = ScheduleRepeat::Once;
@@ -2417,6 +2455,11 @@ impl SettingsWindow {
                     return SettingsAction::None;
                 }
                 self.cal_delete_confirm = None;
+                if self.cal_editing_id == Some(id) {
+                    self.cal_editing_id = None;
+                    self.cal_composer_open = false;
+                    self.focused_input = None;
+                }
                 let before = cfg.calendar_schedules.len();
                 cfg.calendar_schedules.retain(|s| s.id != id);
                 if cfg.calendar_schedules.len() != before {
@@ -7446,10 +7489,11 @@ impl SettingsWindow {
         );
         y += 30.0;
 
-        // Progressive disclosure: inline flat composer only appears when user clicks "+ 新建日程"
+        // Progressive disclosure: inline flat composer only appears when user clicks "+ 新建日程" or clicks a row to edit
         if self.cal_composer_open {
-            let title_r = Rect { x: cx, y, w: cw - 124.0, h: 28.0 };
-            let save_r = Rect { x: title_r.x + title_r.w + 6.0, y, w: 58.0, h: 28.0 };
+            let save_w = if self.cal_editing_id.is_some() { 68.0 } else { 58.0 };
+            let title_r = Rect { x: cx, y, w: cw - save_w - 66.0, h: 28.0 };
+            let save_r = Rect { x: title_r.x + title_r.w + 6.0, y, w: save_w, h: 28.0 };
             let cancel_r = Rect { x: save_r.x + save_r.w + 4.0, y, w: 56.0, h: 28.0 };
 
             let row_b_y = y + 34.0;
@@ -7510,7 +7554,7 @@ impl SettingsWindow {
             stroke_rr(&self.dc, save_r, 5.0, 1.0, theme.accent);
             draw_text_s(
                 &self.dc,
-                "保存",
+                if self.cal_editing_id.is_some() { "保存修改" } else { "保存" },
                 &self.fmt_btn,
                 Rect { x: save_r.x, y: save_r.y + 5.0, w: save_r.w, h: 18.0 },
                 theme.text_primary,
@@ -7617,7 +7661,36 @@ impl SettingsWindow {
                 let row_y = list_start_y + (pos as f32) * row_step;
                 let is_today = item.date == today_key;
                 let ir = Rect { x: cx, y: row_y, w: cw, h: 28.0 };
-                fill_rr(&self.dc, ir, 5.0, theme.card_bg);
+
+                let arm_del = self
+                    .cal_delete_confirm
+                    .is_some_and(|(cid, at)| cid == item.id && at.elapsed().as_secs_f32() <= 4.0);
+                let edit_id = ControlId::BtnCalendarEditSchedule(item.id);
+                let is_editing = self.cal_editing_id == Some(item.id);
+                let edit_r = Rect {
+                    x: ir.x,
+                    y: ir.y,
+                    w: (ir.w - if arm_del { 72.0 } else { 40.0 }).max(80.0),
+                    h: ir.h,
+                };
+                self.zones.push(HitZone { id: edit_id, rect: edit_r });
+                let ehov = self.hovered == Some(edit_id);
+
+                fill_rr(
+                    &self.dc,
+                    ir,
+                    5.0,
+                    if is_editing {
+                        theme.active_bg
+                    } else if ehov {
+                        theme.hover_bg
+                    } else {
+                        theme.card_bg
+                    },
+                );
+                if is_editing {
+                    stroke_rr(&self.dc, ir, 5.0, 1.0, theme.accent);
+                }
 
                 let date_part = if is_today { "今天" } else { item.date.as_str() };
                 let time_part = if item.time.is_empty() { "全天" } else { item.time.as_str() };
@@ -7629,10 +7702,7 @@ impl SettingsWindow {
                     if is_today { theme.accent } else { theme.text_secondary },
                 );
 
-                let arm_del = self
-                    .cal_delete_confirm
-                    .is_some_and(|(cid, at)| cid == item.id && at.elapsed().as_secs_f32() <= 4.0);
-                let right_reserved = if arm_del { 78.0 } else { 94.0 };
+                let right_reserved = if arm_del { 78.0 } else { 126.0 };
                 draw_text_s(
                     &self.dc,
                     &item.title,
@@ -7669,9 +7739,18 @@ impl SettingsWindow {
                         &self.dc,
                         item.repeat.label_zh(),
                         &self.fmt_row_sub,
-                        Rect { x: ir.x + ir.w - 86.0, y: ir.y + 5.0, w: 46.0, h: 18.0 },
+                        Rect { x: ir.x + ir.w - 118.0, y: ir.y + 5.0, w: 42.0, h: 18.0 },
                         theme.text_muted,
                     );
+                    if is_editing || ehov {
+                        draw_text_s(
+                            &self.dc,
+                            if is_editing { "编辑中" } else { "编辑" },
+                            &self.fmt_row_sub,
+                            Rect { x: ir.x + ir.w - 76.0, y: ir.y + 5.0, w: 38.0, h: 18.0 },
+                            if is_editing { theme.accent } else { theme.text_secondary },
+                        );
+                    }
                     let del_r = Rect { x: ir.x + ir.w - 36.0, y: ir.y + 3.0, w: 30.0, h: 22.0 };
                     self.zones.push(HitZone { id: del_id, rect: del_r });
                     let dhov = self.hovered == Some(del_id);
