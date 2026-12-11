@@ -2565,7 +2565,15 @@ impl IslandRenderer {
         } else {
             HitTarget::None
         };
-        let combined_blur_pulse = track_blur_pulse.max(page_blur_pulse);
+        // Isolate media track-change blur strictly to the media view so switching songs
+        // in the background never blurs other expanded widgets, Toasts, or Banners.
+        let media_track_blur =
+            if expanded_widget.is_some() || toast.is_some() || power_banner.is_some() {
+                0.0
+            } else {
+                track_blur_pulse
+            };
+        let combined_blur_pulse = media_track_blur.max(page_blur_pulse);
         let sigma = transition_blur_sigma(allow_blur, morph_t, combined_blur_pulse);
         let metadata = media.artist_or_album();
         let slide_pill = if page_slide_x.abs() > 0.05 && toast.is_none() {
@@ -3269,7 +3277,10 @@ impl IslandRenderer {
                 fill,
                 clip.is_some() || compositor_clips_pill,
                 liquid_glass_prepass,
-                media.has_session,
+                media.has_session
+                    && !suppress_base_for_widget
+                    && toast.is_none()
+                    && power_banner.is_none(),
                 side_header.as_ref().map(|header| D2D_POINT_2F {
                     x: header.art.x + header.art.w * 0.5,
                     y: header.art.y + header.art.h * 0.5,

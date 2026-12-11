@@ -3,4 +3,6 @@ rustflags = [
     "-C", "link-arg=/OPT:REF",
     "-C", "link-arg=/OPT:ICF",
     "-C", "link-arg=/DEBUG:NONE",
+    "-C", "link-arg=/NOVCFEATURE",
+    "-C", "link-arg=/NOCOFFGRPINFO",
 ]
