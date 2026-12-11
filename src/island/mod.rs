@@ -529,6 +529,7 @@ pub struct IslandWindow {
     pub needs_gpu_recovery: bool,
     last_position: IslandPosition,
     active_toast: Option<ToastNotification>,
+    toast_started_at: Option<Instant>,
     toast_expires_at: Option<Instant>,
     active_banner: Option<Banner>,
     banner_width:f32,
@@ -793,6 +794,7 @@ impl IslandWindow {
                 needs_gpu_recovery: false,
                 last_position: cfg.island_position,
                 active_toast: None,
+                toast_started_at: None,
                 toast_expires_at: None,
                 active_banner: None,
                 banner_width:0.0,
@@ -852,11 +854,44 @@ impl IslandWindow {
     }
 
     pub fn show_toast(&mut self, notif: ToastNotification) {
+        let now = Instant::now();
         self.active_toast = Some(notif);
-        self.toast_expires_at = Some(Instant::now() + Duration::from_secs(5));
+        self.toast_started_at = Some(now);
+        self.toast_expires_at = Some(now + Duration::from_secs(5));
         self.expanded = false;
         self.expand_hover_bridge = None;
         self.dirty = true;
+    }
+
+    fn dispatch_due_calendar_reminders(&mut self, cfg: &AppConfig) {
+        if !cfg.calendar_widget_enabled {
+            return;
+        }
+        let reminders = self.widget_monitor.take_calendar_reminders();
+        if let Some((title, time_label)) = reminders.into_iter().next() {
+            if cfg.toast_enabled {
+                crate::toast::play_toast_sound(cfg.toast_sound, cfg.toast_volume_percent);
+            }
+            let now = Instant::now();
+            let id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            self.show_toast(ToastNotification {
+                id,
+                aumid: String::new(),
+                launch: String::new(),
+                activation_type: String::new(),
+                app_name: "日历日程".to_string(),
+                title,
+                body: format!("日程时间已到（{}）", time_label),
+                time_label,
+                avatar: None,
+                avatar_circle: false,
+                app_icon: None,
+                received_at: now,
+            });
+        }
     }
 
     pub fn show_power_banner(&mut self, banner: PowerBanner) {
@@ -914,6 +949,7 @@ impl IslandWindow {
     pub fn dismiss_toast(&mut self) -> Option<ToastNotification> {
         let taken = self.active_toast.take();
         if taken.is_some() {
+            self.toast_started_at = None;
             self.toast_expires_at = None;
             self.dirty = true;
         }
@@ -1599,6 +1635,7 @@ impl IslandWindow {
         {
             self.dirty = true;
         }
+        self.dispatch_due_calendar_reminders(cfg);
 
         let mut pt = POINT::default();
         let mut wr = RECT::default();
@@ -2284,6 +2321,7 @@ impl IslandWindow {
         if let Some(exp) = self.toast_expires_at {
             if Instant::now() >= exp {
                 self.active_toast = None;
+                self.toast_started_at = None;
                 self.toast_expires_at = None;
                 self.dirty = true;
             }
@@ -2693,6 +2731,7 @@ impl IslandWindow {
         if widgets_visible && self.widget_monitor.poll(cfg, self.active_expanded_widget()) {
             self.dirty = true;
         }
+        self.dispatch_due_calendar_reminders(cfg);
         let standalone_widgets = widgets_visible
             && !media.has_session
             && !self.xiaoyu.is_visible()
@@ -2859,6 +2898,16 @@ impl IslandWindow {
             || passthrough_animating
             || widget_anim_active;
         self.dirty |= was_morph_active && !morph_active;
+        let toast_comet_progress = if self.active_toast.is_some() && self.motion_enabled {
+            self.toast_started_at.map(|started| {
+                // Finish 50ms before the 5.0s toast closes for harmonious completion
+                let anim_dur = 5.0 - 0.050;
+                (started.elapsed().as_secs_f32() / anim_dur).clamp(0.0, 1.0)
+            })
+        } else {
+            None
+        };
+        let toast_comet_active = toast_comet_progress.is_some_and(|p| p < 1.0);
         let fast_animating = morph_active
             || self.cover_transition > 0.0
             || self.banner_phase != 0
@@ -2866,7 +2915,8 @@ impl IslandWindow {
             || self.lyric_transitioning
             || self.lyric_countdown_visible()
             || self.xiaoyu.wants_high_refresh(!side_mode)
-            || self.dragging_seek;
+            || self.dragging_seek
+            || toast_comet_active;
         let weather_vfx_active = !side_mode
             && self.expanded
             && self.expanded_target
@@ -3163,6 +3213,7 @@ impl IslandWindow {
             self.pressed_target,
             self.seek_preview,
             self.active_toast.as_ref(),
+            toast_comet_progress,
             self.active_banner.as_ref(),
             self.pager.slide_spring.value,
             self.pager.opacity * self.banner_opacity,

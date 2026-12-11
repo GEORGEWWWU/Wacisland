@@ -343,6 +343,9 @@ pub struct CalendarService {
     last_minute_key: (i32, u8, u8, u16),
     last_data_hash: u64,
     cached_index: Arc<CalendarIndex>,
+    reminded_day: (i32, u8, u8),
+    reminded_keys: std::collections::HashSet<String>,
+    pending_reminders: Vec<(String, String)>,
 }
 
 impl Default for CalendarService {
@@ -364,7 +367,14 @@ impl CalendarService {
             last_minute_key: (0, 0, 0, 0),
             last_data_hash: 0,
             cached_index: Arc::new(CalendarIndex::default()),
+            reminded_day: (0, 0, 0),
+            reminded_keys: std::collections::HashSet::new(),
+            pending_reminders: Vec::new(),
         }
+    }
+
+    pub fn take_due_reminders(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_reminders)
     }
 
     /// Polls clock minute boundary + ICS subscription refresh; rebuilds `CalendarIndex` ONLY when data changes.
@@ -385,9 +395,26 @@ impl CalendarService {
             self.last_data_hash = data_hash;
         }
 
+        // Queue due-time Toast reminders for undone timed schedules matching the current minute (deduped per day).
+        if (y, m, d) != self.reminded_day {
+            self.reminded_day = (y, m, d);
+            self.reminded_keys.clear();
+        }
+        let minute_key = (y, m, d, now_min);
+        if data_changed || minute_key != self.last_minute_key {
+            for ev in self.cached_index.events_for_date(y, m, d) {
+                if !ev.done && ev.start_min == Some(now_min) {
+                    let key = format!("{}:{}:{}:{}:{}", y, m, d, now_min, ev.title);
+                    if self.reminded_keys.insert(key) {
+                        let time_lbl = ev.time_label();
+                        self.pending_reminders.push((ev.title, time_lbl));
+                    }
+                }
+            }
+        }
+
         let (compact_label, compact_suffix, has_upcoming) =
             compute_compact_status_indexed(&self.cached_index, y, m, d, now_min);
-        let minute_key = (y, m, d, now_min);
         let compact_key = format!("{}|{}", compact_label, compact_suffix);
 
         let changed = data_changed

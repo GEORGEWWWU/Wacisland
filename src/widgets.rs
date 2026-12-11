@@ -427,6 +427,10 @@ impl WidgetMonitor {
         }
     }
 
+    pub fn take_calendar_reminders(&mut self) -> Vec<(String, String)> {
+        self.calendar_service.take_due_reminders()
+    }
+
     pub fn snapshot(&self) -> &WidgetSnapshot {
         &self.snapshot
     }
@@ -4005,17 +4009,15 @@ impl WidgetRenderer {
         // Top bar (strictly stops before pill.w - 44dp settings gear safe area)
         let hdr_y = pill.y + 13.0;
         let hdr_title = match view_mode {
-            CalendarViewMode::Day => format!("{}年{}月 ▾", vy, vm),
-            CalendarViewMode::Month => format!("{}年 ▾", vy),
+            CalendarViewMode::Day => format!("{}年{}月", vy, vm),
+            CalendarViewMode::Month => format!("{}年", vy),
             CalendarViewMode::Year => format!("{} - {}", decade_start, decade_start + 11),
         };
-        let drill_w = match view_mode {
-            CalendarViewMode::Day => 98.0,
-            CalendarViewMode::Month => 68.0,
-            CalendarViewMode::Year => 96.0,
-        };
+        let text_w = self.measure_text_width(&hdr_title, &self.fmt_exp_hdr_bold, 110.0);
+        let has_drill = view_mode != CalendarViewMode::Year;
+        let drill_w = (text_w + if has_drill { 20.0 } else { 8.0 }).clamp(58.0, 116.0);
         let drill_r = Rect { x: pill.x + pad_x - 4.0, y: hdr_y, w: drill_w, h: 22.0 };
-        if view_mode != CalendarViewMode::Year {
+        if has_drill {
             layout.zones.push((CalendarHit::DrillUp, drill_r));
             if hover == CalendarHit::DrillUp {
                 let bg = flat_surface(true);
@@ -4032,10 +4034,32 @@ impl WidgetRenderer {
             dc,
             &hdr_title,
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x, y: hdr_y + 0.5, w: drill_w, h: 20.0 },
+            Rect { x: pill.x + pad_x, y: hdr_y + 0.5, w: text_w + 4.0, h: 20.0 },
             brush,
             fg,
         );
+        if has_drill {
+            let ax = pill.x + pad_x + text_w + 6.0;
+            let ay = hdr_y + 11.0;
+            let chev_col = if hover == CalendarHit::DrillUp { fg } else { muted };
+            unsafe {
+                brush.SetColor(&chev_col);
+                dc.DrawLine(
+                    D2D_POINT_2F { x: ax, y: ay - 3.6 },
+                    D2D_POINT_2F { x: ax + 3.6, y: ay },
+                    brush,
+                    1.45,
+                    self.round_stroke.as_ref(),
+                );
+                dc.DrawLine(
+                    D2D_POINT_2F { x: ax + 3.6, y: ay },
+                    D2D_POINT_2F { x: ax, y: ay + 3.6 },
+                    brush,
+                    1.45,
+                    self.round_stroke.as_ref(),
+                );
+            }
+        }
 
         let nav_x = drill_r.x + drill_r.w + 6.0;
         let btn_prev = Rect { x: nav_x, y: hdr_y + 1.0, w: 24.0, h: 20.0 };

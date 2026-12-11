@@ -5,15 +5,16 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1Geometry, ID2D1RadialGradientBrush,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext5, ID2D1Effect, ID2D1Geometry,
+    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
     D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
-    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_CLUSTER_METRICS, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -1072,6 +1073,7 @@ pub struct IslandRenderer {
     toast_measure_id: u64,
     toast_measured_w: f32,
     toast_measured_right_w: f32,
+    comet_round_stroke: Option<ID2D1StrokeStyle>,
     idle_clock_measure_text: String,
     idle_clock_measured_w: f32,
     accent_rgb: [f32; 3],
@@ -1281,6 +1283,21 @@ impl IslandRenderer {
             toast_measure_id: 0,
             toast_measured_w: 230.0,
             toast_measured_right_w: 44.0,
+            comet_round_stroke: unsafe {
+                dc.GetFactory().ok().and_then(|f| {
+                    f.CreateStrokeStyle(
+                        &D2D1_STROKE_STYLE_PROPERTIES {
+                            startCap: D2D1_CAP_STYLE_ROUND,
+                            endCap: D2D1_CAP_STYLE_ROUND,
+                            dashCap: D2D1_CAP_STYLE_ROUND,
+                            lineJoin: D2D1_LINE_JOIN_ROUND,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .ok()
+                })
+            },
             idle_clock_measure_text: String::new(),
             idle_clock_measured_w: 0.0,
             accent_rgb: NEUTRAL_ACCENT,
@@ -2378,6 +2395,7 @@ impl IslandRenderer {
         pressed_target: HitTarget,
         seek_preview: Option<f32>,
         toast: Option<&ToastNotification>,
+        toast_comet_progress: Option<f32>,
         power_banner: Option<&Banner>,
         page_slide_x: f32,
         page_opacity: f32,
@@ -3325,12 +3343,111 @@ impl IslandRenderer {
                 }
             }
 
+            if let Some(progress) = toast_comet_progress {
+                if toast.is_some() && !side_mode && progress < 1.0 {
+                    self.draw_toast_comet_border(dc, pill, corner_r, progress);
+                }
+            }
+
             if let Some(mut params) = clip {
                 dc.PopLayer();
                 std::mem::ManuallyDrop::drop(&mut params.geometricMask);
             }
 
             let _ = dc.EndDraw(None, None);
+        }
+    }
+
+    /// Draws a cosmic comet light border traveling clockwise around the Toast pill:
+    /// - 3.5dp semi-transparent white snake body with round caps on both head & tail
+    /// - Soft trailing dispersion wake + multi-layer radial head glow
+    /// - Single-hump speed cubic-bezier (ease-in -> peak speed -> ease-out)
+    /// - Fades in at top-center (0%) and completes 50ms before Toast dismisses (100%)
+    fn draw_toast_comet_border(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        pill: Rect,
+        corner_r: f32,
+        progress: f32,
+    ) {
+        let t = progress.clamp(0.0, 1.0);
+        let fade_in = smoothstep(0.0, 0.08, t);
+        let fade_out = 1.0 - smoothstep(0.90, 1.0, t);
+        let env = fade_in * fade_out;
+        if env <= 0.002 || pill.w < 24.0 || pill.h < 16.0 {
+            return;
+        }
+
+        let (head_pos, speed_norm) = cubic_bezier_single_hump(t);
+        // Grow trail smoothly from top-center origin so 0% emerges organically without wrapping backward
+        let target_trail = 0.25 * smoothstep(0.0, 0.14, t) * (1.0 + 0.18 * speed_norm);
+        let trail_frac = target_trail.min(head_pos.max(0.004));
+
+        // Inset 2.0dp so the 3.5dp core + soft wake stay crisp inside the pill silhouette clip
+        let inset = 2.0;
+        let path_rect = Rect {
+            x: pill.x + inset,
+            y: pill.y + inset,
+            w: (pill.w - inset * 2.0).max(4.0),
+            h: (pill.h - inset * 2.0).max(4.0),
+        };
+        let path_r = (corner_r.min(pill.w * 0.5).min(pill.h * 0.5) - inset).max(1.0);
+
+        const SEGMENTS: usize = 36;
+        let mut pts = [D2D_POINT_2F { x: 0.0, y: 0.0 }; SEGMENTS + 1];
+        for (i, pt) in pts.iter_mut().enumerate() {
+            let k = i as f32 / SEGMENTS as f32;
+            let u = head_pos - trail_frac * (1.0 - k);
+            *pt = sample_rounded_rect_cw(path_rect, path_r, u);
+        }
+
+        let stroke = self.comet_round_stroke.as_ref();
+        unsafe {
+            // Pass 1: Wide soft cosmic dispersion wake trailing behind the comet head
+            for i in 0..SEGMENTS {
+                let k = (i as f32 + 0.5) / SEGMENTS as f32;
+                let a = 0.095 * k * k * env;
+                if a > 0.002 {
+                    self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, a));
+                    dc.DrawLine(pts[i], pts[i + 1], &self.solid_brush, 7.2 + 4.8 * k, stroke);
+                }
+            }
+            // Pass 2: Mid luminous transition halo
+            for i in 0..SEGMENTS {
+                let k = (i as f32 + 0.5) / SEGMENTS as f32;
+                let a = 0.20 * k.powf(1.5) * env;
+                if a > 0.002 {
+                    self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, a));
+                    dc.DrawLine(pts[i], pts[i + 1], &self.solid_brush, 5.0 + 1.4 * k, stroke);
+                }
+            }
+            // Pass 3: Core 3.5dp semi-transparent white snake-body border with round head & tail caps
+            for i in 0..SEGMENTS {
+                let k = (i as f32 + 0.5) / SEGMENTS as f32;
+                let a = 0.74 * k.powf(1.15) * env;
+                if a > 0.003 {
+                    self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, a));
+                    dc.DrawLine(pts[i], pts[i + 1], &self.solid_brush, 3.5, stroke);
+                }
+            }
+
+            // Pass 4: Soft radial light source at the comet head
+            let head = pts[SEGMENTS];
+            for (rad, alpha) in [
+                (12.5f32, 0.085 * env),
+                (6.8f32, 0.21 * env),
+                (1.9f32, 0.88 * env),
+            ] {
+                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, alpha));
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: head,
+                        radiusX: rad,
+                        radiusY: rad,
+                    },
+                    &self.solid_brush,
+                );
+            }
         }
     }
 
@@ -5778,5 +5895,158 @@ mod material_fallback_tests {
         assert_eq!(cfg.material, GlassMaterial::Acrylic);
         assert_eq!(cfg.acrylic_border_opacity_percent, 30);
         assert!(!cfg.dual_line_lyrics);
+    }
+
+    #[test]
+    fn comet_bezier_is_single_hump_and_perimeter_starts_top_center_clockwise() {
+        let (p0, v0) = cubic_bezier_single_hump(0.0);
+        let (p_mid, v_mid) = cubic_bezier_single_hump(0.5);
+        let (p1, v1) = cubic_bezier_single_hump(1.0);
+        assert!(p0.abs() < 1e-4);
+        assert!((p_mid - 0.5).abs() < 1e-3);
+        assert!((p1 - 1.0).abs() < 1e-4);
+        // Single-hump speed: low at start/end, peak at midpoint
+        assert!(v_mid > v0 + 0.5);
+        assert!(v_mid > v1 + 0.5);
+        let (_, v_q1) = cubic_bezier_single_hump(0.25);
+        let (_, v_q3) = cubic_bezier_single_hump(0.75);
+        assert!(v_mid > v_q1 && v_mid > v_q3);
+
+        // Perimeter starts at top-center and travels clockwise (right -> bottom -> left -> top)
+        let r = Rect { x: 10.0, y: 20.0, w: 200.0, h: 40.0 };
+        let start = sample_rounded_rect_cw(r, 18.0, 0.0);
+        assert!((start.x - 110.0).abs() < 0.1 && (start.y - 20.0).abs() < 0.1);
+        let step1 = sample_rounded_rect_cw(r, 18.0, 0.05);
+        assert!(step1.x > start.x); // moving right along top edge (clockwise)
+        let half = sample_rounded_rect_cw(r, 18.0, 0.5);
+        assert!((half.x - 110.0).abs() < 0.5 && (half.y - 60.0).abs() < 0.5); // bottom-center
+        let end = sample_rounded_rect_cw(r, 18.0, 1.0);
+        assert!((end.x - start.x).abs() < 0.1 && (end.y - start.y).abs() < 0.1);
+    }
+}
+
+/// Evaluates a single-hump speed cubic-bezier `cubic-bezier(0.65, 0.0, 0.35, 1.0)`:
+/// returns `(position_0_to_1, normalized_speed_0_to_1)` where speed eases in from 0,
+/// reaches a single peak at `t = 0.5`, and eases out smoothly back to 0.
+fn cubic_bezier_single_hump(t: f32) -> (f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if t >= 1.0 {
+        return (1.0, 0.0);
+    }
+    const X1: f32 = 0.65;
+    const X2: f32 = 0.35;
+    // Newton-Raphson inversion for x(u) = t
+    let mut u = t;
+    for _ in 0..6 {
+        let inv = 1.0 - u;
+        let x = 3.0 * inv * inv * u * X1 + 3.0 * inv * u * u * X2 + u * u * u;
+        let dx = 3.0 * inv * inv * X1
+            + 6.0 * inv * u * (X2 - X1)
+            + 3.0 * u * u * (1.0 - X2);
+        if dx.abs() < 1e-5 {
+            break;
+        }
+        u = (u - (x - t) / dx).clamp(0.0, 1.0);
+    }
+    let inv = 1.0 - u;
+    // y1 = 0.0, y2 = 1.0 -> y(u) = 3*(1-u)*u^2 + u^3
+    let y = 3.0 * inv * u * u + u * u * u;
+    let dx = (3.0 * inv * inv * X1
+        + 6.0 * inv * u * (X2 - X1)
+        + 3.0 * u * u * (1.0 - X2))
+        .max(1e-4);
+    let dy = 6.0 * inv * u;
+    let speed_norm = (dy / dx / 2.4).clamp(0.0, 1.0);
+    (y.clamp(0.0, 1.0), speed_norm)
+}
+
+/// Samples a point at normalized clockwise arc-length `frac` along a rounded rectangle,
+/// starting strictly at **top-center** (`frac = 0.0`) and returning to top-center (`frac = 1.0`).
+fn sample_rounded_rect_cw(rect: Rect, radius: f32, frac: f32) -> D2D_POINT_2F {
+    let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+    let w_str = (rect.w - 2.0 * r).max(0.0);
+    let h_str = (rect.h - 2.0 * r).max(0.0);
+    let top_half = w_str * 0.5;
+    let arc_len = std::f32::consts::FRAC_PI_2 * r;
+    let perim = (2.0 * w_str + 2.0 * h_str + 4.0 * arc_len).max(1e-3);
+
+    let mut d = frac.rem_euclid(1.0) * perim;
+    let left = rect.x;
+    let right = rect.x + rect.w;
+    let top = rect.y;
+    let bottom = rect.y + rect.h;
+    let cx = rect.x + rect.w * 0.5;
+
+    // 1. Top edge right half: (cx, top) -> (right - r, top)
+    if d <= top_half {
+        return D2D_POINT_2F { x: cx + d, y: top };
+    }
+    d -= top_half;
+
+    // 2. Top-right arc: -PI/2 -> 0
+    if d <= arc_len && r > 0.0 {
+        let ang = -std::f32::consts::FRAC_PI_2 + (d / r);
+        return D2D_POINT_2F {
+            x: (right - r) + r * ang.cos(),
+            y: (top + r) + r * ang.sin(),
+        };
+    }
+    d -= arc_len;
+
+    // 3. Right edge: (right, top + r) -> (right, bottom - r)
+    if d <= h_str {
+        return D2D_POINT_2F { x: right, y: top + r + d };
+    }
+    d -= h_str;
+
+    // 4. Bottom-right arc: 0 -> PI/2
+    if d <= arc_len && r > 0.0 {
+        let ang = d / r;
+        return D2D_POINT_2F {
+            x: (right - r) + r * ang.cos(),
+            y: (bottom - r) + r * ang.sin(),
+        };
+    }
+    d -= arc_len;
+
+    // 5. Bottom edge: (right - r, bottom) -> (left + r, bottom)
+    if d <= w_str {
+        return D2D_POINT_2F { x: right - r - d, y: bottom };
+    }
+    d -= w_str;
+
+    // 6. Bottom-left arc: PI/2 -> PI
+    if d <= arc_len && r > 0.0 {
+        let ang = std::f32::consts::FRAC_PI_2 + (d / r);
+        return D2D_POINT_2F {
+            x: (left + r) + r * ang.cos(),
+            y: (bottom - r) + r * ang.sin(),
+        };
+    }
+    d -= arc_len;
+
+    // 7. Left edge: (left, bottom - r) -> (left, top + r)
+    if d <= h_str {
+        return D2D_POINT_2F { x: left, y: bottom - r - d };
+    }
+    d -= h_str;
+
+    // 8. Top-left arc: PI -> 3*PI/2
+    if d <= arc_len && r > 0.0 {
+        let ang = std::f32::consts::PI + (d / r);
+        return D2D_POINT_2F {
+            x: (left + r) + r * ang.cos(),
+            y: (top + r) + r * ang.sin(),
+        };
+    }
+    d -= arc_len;
+
+    // 9. Top edge left half: (left + r, top) -> (cx, top)
+    D2D_POINT_2F {
+        x: (left + r + d).min(cx),
+        y: top,
     }
 }
