@@ -440,7 +440,7 @@ impl WidgetMonitor {
     }
 
     pub fn trigger_battery_refresh(&mut self) {
-        self.battery_service.poll_if_due(true);
+        self.battery_service.poll_if_due(true, false);
     }
 
     /// Polls enabled widgets on a 1-second cadence (with a fast 250ms first-sample warm-up).
@@ -471,8 +471,9 @@ impl WidgetMonitor {
         };
 
         let battery_changed = if cfg.battery_widget_enabled {
+            let is_batt_exp = expanded_widget == Some(WidgetKind::Battery);
             self.battery_service
-                .poll_if_due(expanded_widget == Some(WidgetKind::Battery) && self.snapshot.battery.devices.is_empty());
+                .poll_if_due(is_batt_exp && self.snapshot.battery.devices.is_empty(), is_batt_exp);
             let next_batt = self.battery_service.snapshot();
             if next_batt.revision != self.snapshot.battery.revision {
                 self.snapshot.battery = next_batt;

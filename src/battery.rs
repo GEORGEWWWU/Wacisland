@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 const REFRESH_INTERVAL_SECS: u64 = 45;
+const EMPTY_RETRY_INTERVAL_SECS: u64 = 3;
+const EXPANDED_REFRESH_SECS: u64 = 5;
+const HID_TRANSIENT_MISS_LIMIT: u8 = 10;
 const HID_IO_TIMEOUT_MS: u32 = 90;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -153,6 +156,7 @@ pub struct BatteryService {
     latest: Arc<Mutex<BatterySnapshot>>,
     in_flight: Arc<AtomicBool>,
     last_refresh: Option<Instant>,
+    miss_counts: Arc<Mutex<HashMap<String, u8>>>,
 }
 
 impl Default for BatteryService {
@@ -167,6 +171,7 @@ impl BatteryService {
             latest: Arc::new(Mutex::new(BatterySnapshot::default())),
             in_flight: Arc::new(AtomicBool::new(false)),
             last_refresh: None,
+            miss_counts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -177,11 +182,23 @@ impl BatteryService {
             .unwrap_or_default()
     }
 
-    pub fn poll_if_due(&mut self, force: bool) {
+    pub fn poll_if_due(&mut self, force: bool, expanded: bool) {
+        let is_empty = self
+            .latest
+            .lock()
+            .map(|g| g.devices.is_empty())
+            .unwrap_or(true);
+        let interval = if is_empty {
+            EMPTY_RETRY_INTERVAL_SECS
+        } else if expanded {
+            EXPANDED_REFRESH_SECS
+        } else {
+            REFRESH_INTERVAL_SECS
+        };
         let due = force
             || self
                 .last_refresh
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(REFRESH_INTERVAL_SECS));
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(interval));
         if !due {
             return;
         }
@@ -198,14 +215,20 @@ impl BatteryService {
         }
         let latest = Arc::clone(&self.latest);
         let in_flight = Arc::clone(&self.in_flight);
+        let miss_counts = Arc::clone(&self.miss_counts);
         let _ = std::thread::Builder::new()
             .name("wac-batt-probe".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                let devices = collect_all_batteries();
+                let fresh = collect_all_batteries();
                 if let Ok(mut g) = latest.lock() {
-                    if g.devices != devices {
-                        g.devices = devices;
+                    let merged = if let Ok(mut misses) = miss_counts.lock() {
+                        merge_with_24g_grace(&g.devices, fresh, &mut misses)
+                    } else {
+                        fresh
+                    };
+                    if g.devices != merged {
+                        g.devices = merged;
                         g.revision = g.revision.wrapping_add(1);
                     }
                     g.probing = false;
@@ -213,6 +236,51 @@ impl BatteryService {
                 in_flight.store(false, Ordering::Release);
             });
     }
+}
+
+/// Retains recently-seen 2.4G HID devices across transient probe timeouts / mouse micro-sleep
+/// (up to `HID_TRANSIENT_MISS_LIMIT` consecutive misses) so the island never randomly drops them.
+fn merge_with_24g_grace(
+    previous: &[BatteryDevice],
+    mut fresh: Vec<BatteryDevice>,
+    misses: &mut HashMap<String, u8>,
+) -> Vec<BatteryDevice> {
+    let mut fresh_keys: HashSet<String> = HashSet::with_capacity(fresh.len());
+    for dev in &fresh {
+        let key = normalize_name(&dev.name);
+        misses.remove(&key);
+        fresh_keys.insert(key);
+    }
+
+    for prev in previous {
+        if prev.transport != BatteryTransport::Wireless24G {
+            continue;
+        }
+        let key = normalize_name(&prev.name);
+        if fresh_keys.contains(&key) {
+            continue;
+        }
+        let count = misses.entry(key.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count <= HID_TRANSIENT_MISS_LIMIT {
+            fresh.push(prev.clone());
+            fresh_keys.insert(key);
+        } else {
+            misses.remove(&key);
+        }
+    }
+
+    fresh.sort_by(|a, b| {
+        let rank = |t: BatteryTransport| match t {
+            BatteryTransport::System => 0u8,
+            BatteryTransport::Wireless24G => 1u8,
+            BatteryTransport::Bluetooth => 2u8,
+        };
+        rank(a.transport)
+            .cmp(&rank(b.transport))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    fresh
 }
 
 pub fn collect_all_batteries() -> Vec<BatteryDevice> {
@@ -1722,6 +1790,41 @@ mod tests {
             probing: false,
         };
         assert_eq!(snap.primary_device().unwrap().id, "mouse");
+    }
+
+    #[test]
+    fn wireless_24g_device_survives_transient_missed_probes_and_recovers() {
+        let mouse = BatteryDevice {
+            id: "mchose:1021".into(),
+            name: "MCHOSE A7 Pro".into(),
+            percent: 48,
+            charging: false,
+            kind: BatteryDeviceKind::Mouse,
+            transport: BatteryTransport::Wireless24G,
+        };
+        let mut misses = HashMap::new();
+        let mut cur = vec![mouse.clone()];
+
+        // Survives transient HID misses (e.g. mouse micro-sleep) up to limit
+        for _ in 0..HID_TRANSIENT_MISS_LIMIT {
+            cur = merge_with_24g_grace(&cur, Vec::new(), &mut misses);
+            assert_eq!(cur.len(), 1);
+            assert_eq!(cur[0].percent, 48);
+        }
+
+        // Recovers immediately when mouse wakes and reports fresh battery
+        let mut woke = mouse.clone();
+        woke.percent = 45;
+        cur = merge_with_24g_grace(&cur, vec![woke], &mut misses);
+        assert_eq!(cur.len(), 1);
+        assert_eq!(cur[0].percent, 45);
+        assert!(misses.is_empty());
+
+        // Drops cleanly only after prolonged disconnect (> HID_TRANSIENT_MISS_LIMIT)
+        for _ in 0..=HID_TRANSIENT_MISS_LIMIT {
+            cur = merge_with_24g_grace(&cur, Vec::new(), &mut misses);
+        }
+        assert!(cur.is_empty());
     }
 
     #[test]
