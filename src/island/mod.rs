@@ -37,6 +37,7 @@ use crate::config::{
 };
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::liquid_glass::{BackdropUpdate, LiquidGlassEngine, LiquidGlassStyle};
+use crate::gfx::toast_comet::{ToastCometRenderer, COMET_OUTER_MARGIN_DIP};
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
     current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
@@ -472,6 +473,7 @@ pub struct IslandWindow {
     renderer: IslandRenderer,
     font_gen: u32,
     liquid_glass: LiquidGlassEngine,
+    toast_comet: ToastCometRenderer,
     capture_excluded: bool,
 
     // Spring physics state
@@ -751,6 +753,7 @@ impl IslandWindow {
                 renderer,
                 font_gen: crate::gfx::ui_font_generation(),
                 liquid_glass: LiquidGlassEngine::new(),
+                toast_comet: ToastCometRenderer::new(),
                 capture_excluded,
                 width_spring: Spring::new(init_w, k, bounce),
                 width_approaching_from_above: false,
@@ -1127,6 +1130,7 @@ impl IslandWindow {
         if !self.is_visible {
             self.renderer.release_hidden_surfaces();
             self.liquid_glass.release_resources();
+            self.toast_comet.release_swap_chain_target();
         }
     }
 
@@ -1553,6 +1557,7 @@ impl IslandWindow {
             };
             self.renderer.release_transient_blur_surfaces();
             self.liquid_glass.release_swap_chain_target();
+            self.toast_comet.release_swap_chain_target();
             self.dc.SetTarget(None);
             self.target_bitmap = dummy;
             let resized = self
@@ -3205,6 +3210,8 @@ impl IslandWindow {
             self.side_outline = None;
             self.composition.clear_side_outline();
         }
+        self.composition
+            .set_outer_overflow(!side_mode && toast_comet_active);
         self.composition.update_pill_backdrop(
             cfg.material,
             cfg.blur_strength,
@@ -3214,7 +3221,11 @@ impl IslandWindow {
             pixels.h,
             corner_r * scale,
         );
-        let comet_margin_dip = if !side_mode && toast_comet_active { 18.0 } else { 0.0 };
+        let comet_margin_dip = if !side_mode && toast_comet_active {
+            COMET_OUTER_MARGIN_DIP
+        } else {
+            0.0
+        };
         self.sync_window_rgn(pill, corner_r, cfg.material, side, comet_margin_dip);
         self.sync_capture_exclusion(cfg);
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
@@ -3341,7 +3352,6 @@ impl IslandWindow {
             self.pressed_target,
             self.seek_preview,
             self.active_toast.as_ref(),
-            toast_comet_progress,
             self.active_banner.as_ref(),
             self.pager.slide_spring.value,
             self.pager.opacity * self.banner_opacity,
@@ -3353,6 +3363,30 @@ impl IslandWindow {
             self.side_outline.as_ref().map(|(_, geometry)| geometry),
             liquid_glass_prepass,
         );
+
+        // 3. Render outer Toast comet / meteor streaming border via native D3D11 HLSL shader
+        //    strictly OUTSIDE the pill silhouette (unclipped by Composition when active).
+        if !side_mode && passthrough_opacity > 0.001 {
+            if let Some(progress) = toast_comet_progress {
+                if progress < 1.0 {
+                    let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+                    unsafe { self.dc.SetTarget(None) };
+                    self.toast_comet.render_to_swap_chain(
+                        gpu,
+                        &self.swap_chain,
+                        target_px.width,
+                        target_px.height,
+                        self.dpi,
+                        pill,
+                        corner_r,
+                        progress,
+                        cfg.is_dark_effective(),
+                        self.created_at.elapsed().as_secs_f32(),
+                    );
+                    unsafe { self.dc.SetTarget(&self.target_bitmap) };
+                }
+            }
+        }
 
         // Detect & log any abnormal single-frame screen-space pill jump for flicker diagnosis
         if let Some(wr) = {

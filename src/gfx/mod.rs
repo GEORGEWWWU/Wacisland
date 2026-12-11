@@ -2,6 +2,7 @@ pub mod album_art;
 pub mod backdrop;
 pub mod liquid_glass;
 pub mod svg;
+pub mod toast_comet;
 
 use std::mem::size_of;
 use std::sync::OnceLock;

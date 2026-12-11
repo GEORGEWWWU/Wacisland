@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/interface/LICENSE");
     println!("cargo:rerun-if-changed=assets/interface");
     println!("cargo:rerun-if-changed=src/gfx/liquid_glass.hlsl");
+    println!("cargo:rerun-if-changed=src/gfx/toast_comet.hlsl");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));
     prepare_interface_icons(&out_dir);
@@ -24,6 +25,18 @@ fn main() {
         "fs_glass",
         "ps_5_0",
         &out_dir.join("liquid_glass_ps.cso"),
+    );
+    compile_hlsl_shader(
+        Path::new("src/gfx/toast_comet.hlsl"),
+        "vs_comet",
+        "vs_5_0",
+        &out_dir.join("toast_comet_vs.cso"),
+    );
+    compile_hlsl_shader(
+        Path::new("src/gfx/toast_comet.hlsl"),
+        "fs_comet",
+        "ps_5_0",
+        &out_dir.join("toast_comet_ps.cso"),
     );
     let [major, minor, patch] = [
         env!("CARGO_PKG_VERSION_MAJOR"),

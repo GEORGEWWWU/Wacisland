@@ -365,6 +365,7 @@ pub struct IslandCompositionSurface {
     side_clip: Option<(CompositionGeometricClip, CompositionPathGeometry, f32)>,
     side_clip_failed: bool,
     clips_pill: bool,
+    outer_overflow: bool,
     _content_visual: SpriteVisual,
     backdrop_brush: Option<CompositionEffectBrush>,
     compositor: Compositor,
@@ -489,6 +490,7 @@ impl IslandCompositionSurface {
             side_clip: None,
             side_clip_failed: false,
             clips_pill,
+            outer_overflow: false,
             _content_visual: content_visual,
             backdrop_brush: None,
             compositor,
@@ -503,7 +505,29 @@ impl IslandCompositionSurface {
     }
 
     pub fn clips_pill(&self) -> bool {
-        self.clips_pill
+        self.clips_pill && !self.outer_overflow
+    }
+
+    /// Allows SwapChain foreground effects (e.g. the outer Toast comet border) to draw
+    /// strictly outside the pill silhouette while keeping the Acrylic backdrop clipped to `pill`.
+    pub fn set_outer_overflow(&mut self, allow: bool) {
+        if !self.clips_pill || self.use_win10_swca_fallback || self.side_clip.is_some() || self.side_clip_failed {
+            self.outer_overflow = false;
+            return;
+        }
+        if allow == self.outer_overflow {
+            return;
+        }
+        if allow {
+            let _ = self._root.SetClip(None);
+            let _ = self.backdrop_visual.SetBorderMode(CompositionBorderMode::Soft);
+            let _ = self.backdrop_visual.SetClip(&self.pill_clip);
+            self.outer_overflow = true;
+        } else {
+            let _ = self.backdrop_visual.SetClip(None);
+            let _ = self._root.SetClip(&self.pill_clip);
+            self.outer_overflow = false;
+        }
     }
 
     pub fn acrylic_available(&self) -> bool {
@@ -531,6 +555,9 @@ impl IslandCompositionSurface {
     }
 
     pub fn set_side_outline(&mut self, outline: &ID2D1Geometry, scale: f32) {
+        if self.outer_overflow {
+            self.set_outer_overflow(false);
+        }
         if self.use_win10_swca_fallback || self.side_clip_failed {
             return;
         }
@@ -661,7 +688,9 @@ impl IslandCompositionSurface {
                 self.use_win10_swca_fallback = true;
                 if self.clips_pill {
                     let _ = self._root.SetClip(None);
+                    let _ = self.backdrop_visual.SetClip(None);
                     self.clips_pill = false;
+                    self.outer_overflow = false;
                 }
                 logger::warn(
                     "GFX",
@@ -715,7 +744,9 @@ impl IslandCompositionSurface {
                         // supplies its own antialiased clip on this path.
                         if self.clips_pill {
                             let _ = self._root.SetClip(None);
+                            let _ = self.backdrop_visual.SetClip(None);
                             self.clips_pill = false;
+                            self.outer_overflow = false;
                         }
                     }
                     logger::warn("GFX", &format!("Host backdrop unavailable on {}: {err}", os.os_label()));
