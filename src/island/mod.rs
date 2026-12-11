@@ -979,10 +979,11 @@ impl IslandWindow {
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Calendar)
         {
             let max_s = self.renderer.layout.calendar_layout.max_scroll;
+            let step = if max_s > 16 { 3 } else { 1 };
             let next = if delta < 0 {
-                (self.calendar_scroll + 1).min(max_s)
+                (self.calendar_scroll + step).min(max_s)
             } else {
-                self.calendar_scroll.saturating_sub(1)
+                self.calendar_scroll.saturating_sub(step)
             };
             if next != self.calendar_scroll {
                 self.calendar_scroll = next;

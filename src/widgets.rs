@@ -4002,13 +4002,29 @@ impl WidgetRenderer {
         }
 
         let events = cal.events_for_date(cfg, sy, sm, sd);
+        let hero_idx = events.iter().position(|e| !e.done);
+        let rem_len = if hero_idx.is_some() {
+            events.len().saturating_sub(1)
+        } else {
+            events.len()
+        };
+        let visible_slots_hdr = if hero_idx.is_some() { 4usize } else { 6usize };
+        let max_scroll_hdr = rem_len.saturating_sub(visible_slots_hdr);
+        let scroll_start_hdr = scroll_offset.min(max_scroll_hdr);
         let wd_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
         let wd_str = wd_names[crate::calendar::weekday_mon0(sy, sm, sd) as usize];
         let is_sel_today = selected_ymd == cal.today;
-        let right_hdr = if is_sel_today {
-            format!("今天 · {}月{}日 {} · {} 项", sm, sd, wd_str, events.len())
+        let count_part = if max_scroll_hdr > 0 {
+            let shown_from = scroll_start_hdr + 1 + usize::from(hero_idx.is_some());
+            let shown_to = (shown_from + visible_slots_hdr - 1).min(events.len());
+            format!("{}-{} / {} 项", shown_from, shown_to, events.len())
         } else {
-            format!("{}月{}日 {} · {} 项", sm, sd, wd_str, events.len())
+            format!("{} 项", events.len())
+        };
+        let right_hdr = if is_sel_today {
+            format!("今天 · {}月{}日 {} · {}", sm, sd, wd_str, count_part)
+        } else {
+            format!("{}月{}日 {} · {}", sm, sd, wd_str, count_part)
         };
         let right_end = pill.x + pill.w - 44.0;
         let hdr_right_x = btn_next.x + btn_next.w + 10.0;

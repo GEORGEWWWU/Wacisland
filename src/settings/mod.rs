@@ -1177,6 +1177,9 @@ pub enum ControlId {
     ToggleBatteryWidget,
     SelectBatteryStyle(BatteryWidgetStyle),
     ToggleCalendarWidget,
+    BtnCalendarToggleComposer,
+    BtnCalendarCancelComposer,
+    BtnCalendarFilter(u8),
     BtnCalendarAddSchedule,
     BtnCalendarSetRepeat(ScheduleRepeat),
     BtnCalendarQuickDate(i32),
@@ -1326,6 +1329,9 @@ pub struct SettingsWindow {
     cal_time_buf: String,
     cal_repeat_draft: ScheduleRepeat,
     cal_form_hint: String,
+    cal_composer_open: bool,
+    cal_list_filter: u8,
+    cal_delete_confirm: Option<(u64, std::time::Instant)>,
 }
 
 impl SettingsWindow {
@@ -1478,6 +1484,9 @@ impl SettingsWindow {
                 cal_time_buf: String::new(),
                 cal_repeat_draft: ScheduleRepeat::Once,
                 cal_form_hint: String::new(),
+                cal_composer_open: false,
+                cal_list_filter: 0,
+                cal_delete_confirm: None,
             })
         }
     }
@@ -1664,6 +1673,9 @@ impl SettingsWindow {
                     | ControlId::ToggleBatteryWidget
                     | ControlId::SelectBatteryStyle(_)
                     | ControlId::ToggleCalendarWidget
+                    | ControlId::BtnCalendarToggleComposer
+                    | ControlId::BtnCalendarCancelComposer
+                    | ControlId::BtnCalendarFilter(_)
                     | ControlId::BtnCalendarAddSchedule
                     | ControlId::BtnCalendarSetRepeat(_)
                     | ControlId::BtnCalendarQuickDate(_)
@@ -1945,6 +1957,10 @@ impl SettingsWindow {
         if self.open_dropdown.is_some() {
             self.open_dropdown = None;
             return SettingsAction::None;
+        }
+
+        if !matches!(hit, ControlId::BtnCalendarDeleteSchedule(_)) {
+            self.cal_delete_confirm = None;
         }
 
         match hit {
@@ -2310,6 +2326,27 @@ impl SettingsWindow {
                 logger::info("SETTINGS", &format!("Calendar widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
+            ControlId::BtnCalendarToggleComposer => {
+                self.cal_composer_open = !self.cal_composer_open;
+                self.cal_form_hint.clear();
+                if self.cal_composer_open {
+                    self.focused_input = Some(WeatherInputField::CalendarTitle);
+                } else {
+                    self.focused_input = None;
+                }
+                SettingsAction::None
+            }
+            ControlId::BtnCalendarCancelComposer => {
+                self.cal_composer_open = false;
+                self.cal_form_hint.clear();
+                self.focused_input = None;
+                SettingsAction::None
+            }
+            ControlId::BtnCalendarFilter(filter) => {
+                self.cal_list_filter = filter;
+                self.scroll_y = 0.0;
+                SettingsAction::None
+            }
             ControlId::BtnCalendarSetRepeat(rep) => {
                 self.cal_repeat_draft = rep;
                 SettingsAction::None
@@ -2365,11 +2402,21 @@ impl SettingsWindow {
                 });
                 self.cal_title_buf.clear();
                 self.cal_time_buf.clear();
-                self.cal_form_hint = "已添加日程".to_string();
+                self.cal_repeat_draft = ScheduleRepeat::Once;
+                self.cal_form_hint.clear();
+                self.cal_composer_open = false;
                 self.focused_input = None;
                 SettingsAction::ConfigChanged
             }
             ControlId::BtnCalendarDeleteSchedule(id) => {
+                let confirmed = self
+                    .cal_delete_confirm
+                    .is_some_and(|(cid, at)| cid == id && at.elapsed().as_secs_f32() <= 4.0);
+                if !confirmed {
+                    self.cal_delete_confirm = Some((id, std::time::Instant::now()));
+                    return SettingsAction::None;
+                }
+                self.cal_delete_confirm = None;
                 let before = cfg.calendar_schedules.len();
                 cfg.calendar_schedules.retain(|s| s.id != id);
                 if cfg.calendar_schedules.len() != before {
@@ -7189,9 +7236,59 @@ impl SettingsWindow {
 
         let clip_top = 48.0;
         let clip_h = SETTINGS_H_DIP - clip_top - 10.0;
-        let sched_count = cfg.calendar_schedules.len();
-        let list_h = if sched_count == 0 { 30.0 } else { (sched_count as f32) * 32.0 + 6.0 };
-        let total_h = 46.0 + 10.0 + 46.0 + 16.0 + 136.0 + 16.0 + 24.0 + list_h + 14.0 + 46.0 + 24.0;
+        let (ty, tm, td, _) = crate::calendar::local_now();
+        let today_key = crate::calendar::format_ymd(ty, tm, td);
+        let (wy, wm, wd) = crate::calendar::add_days(ty, tm, td, 7);
+        let week_end_key = crate::calendar::format_ymd(wy, wm, wd);
+
+        let all_cnt = cfg.calendar_schedules.len();
+        let today_cnt = cfg
+            .calendar_schedules
+            .iter()
+            .filter(|s| s.date == today_key || (s.repeat == ScheduleRepeat::Daily && s.date <= today_key))
+            .count();
+        let recent_cnt = cfg
+            .calendar_schedules
+            .iter()
+            .filter(|s| {
+                (s.date >= today_key && s.date <= week_end_key)
+                    || (s.repeat != ScheduleRepeat::Once && s.date <= week_end_key)
+            })
+            .count();
+
+        let mut filtered: Vec<usize> = cfg
+            .calendar_schedules
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| match self.cal_list_filter {
+                1 => s.date == today_key || (s.repeat == ScheduleRepeat::Daily && s.date <= today_key),
+                2 => {
+                    (s.date >= today_key && s.date <= week_end_key)
+                        || (s.repeat != ScheduleRepeat::Once && s.date <= week_end_key)
+                }
+                _ => true,
+            })
+            .map(|(i, _)| i)
+            .collect();
+        filtered.sort_by(|&a, &b| {
+            let sa = &cfg.calendar_schedules[a];
+            let sb = &cfg.calendar_schedules[b];
+            let a_today = sa.date == today_key;
+            let b_today = sb.date == today_key;
+            (!a_today)
+                .cmp(&(!b_today))
+                .then_with(|| sa.date.cmp(&sb.date))
+                .then_with(|| sa.time.cmp(&sb.time))
+        });
+
+        let row_step = 32.0;
+        let composer_h = if self.cal_composer_open { 112.0 } else { 0.0 };
+        let list_h = if filtered.is_empty() {
+            34.0
+        } else {
+            (filtered.len() as f32) * row_step + 4.0
+        };
+        let total_h = 46.0 + 10.0 + 46.0 + 16.0 + 30.0 + composer_h + list_h + 14.0 + 46.0 + 24.0;
         self.max_scroll_y = (total_h - clip_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
@@ -7284,174 +7381,245 @@ impl SettingsWindow {
         );
         y += card2.h + 16.0;
 
-        // Section 3: Pure-flat Quick-Add Schedule (NO outer card box -> zero 2nd/3rd-level container nesting!)
-        draw_text_s(
-            &self.dc,
-            "快速添加日程",
-            &self.fmt_row_title,
-            Rect { x: cx + 2.0, y, w: 140.0, h: 18.0 },
-            theme.text_primary,
-        );
-        if !self.cal_form_hint.is_empty() {
+        // Section 3: Calm Agenda Header — flat filter tabs + single "+ 新建日程" toggle
+        let mut tab_x = cx;
+        for (filter_idx, label) in [
+            (0u8, format!("全部 ({})", all_cnt)),
+            (1u8, format!("今日 ({})", today_cnt)),
+            (2u8, format!("近期 ({})", recent_cnt)),
+        ] {
+            let tw = (label.chars().count() as f32 * 8.5 + 18.0).clamp(62.0, 108.0);
+            let tr = Rect { x: tab_x, y, w: tw, h: 24.0 };
+            let id = ControlId::BtnCalendarFilter(filter_idx);
+            if tr.y + tr.h > clip_top && tr.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone { id, rect: tr });
+            }
+            let active = self.cal_list_filter == filter_idx;
+            let hov = self.hovered == Some(id);
+            if active || hov {
+                fill_rr(
+                    &self.dc,
+                    tr,
+                    5.0,
+                    if active { theme.active_bg } else { theme.hover_bg },
+                );
+            }
             draw_text_s(
                 &self.dc,
-                &self.cal_form_hint,
-                &self.fmt_row_sub,
-                Rect { x: cx + 110.0, y: y + 1.0, w: cw - 114.0, h: 16.0 },
+                &label,
+                &self.fmt_btn,
+                Rect { x: tr.x, y: tr.y + 3.0, w: tr.w, h: 18.0 },
+                if active { theme.text_primary } else { theme.text_secondary },
+            );
+            tab_x += tw + 6.0;
+        }
+
+        let toggle_add_r = Rect { x: cx + cw - 88.0, y, w: 88.0, h: 24.0 };
+        if toggle_add_r.y + toggle_add_r.h > clip_top && toggle_add_r.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::BtnCalendarToggleComposer,
+                rect: toggle_add_r,
+            });
+        }
+        let tog_hov = self.hovered == Some(ControlId::BtnCalendarToggleComposer);
+        fill_rr(
+            &self.dc,
+            toggle_add_r,
+            5.0,
+            if self.cal_composer_open {
+                theme.card_bg
+            } else if tog_hov {
+                theme.hover_bg
+            } else {
+                theme.active_bg
+            },
+        );
+        if !self.cal_composer_open {
+            stroke_rr(&self.dc, toggle_add_r, 5.0, 1.0, theme.accent);
+        }
+        draw_text_s(
+            &self.dc,
+            if self.cal_composer_open { "收起" } else { "+ 新建日程" },
+            &self.fmt_btn,
+            Rect { x: toggle_add_r.x, y: toggle_add_r.y + 3.0, w: toggle_add_r.w, h: 18.0 },
+            if self.cal_composer_open { theme.text_secondary } else { theme.text_primary },
+        );
+        y += 30.0;
+
+        // Progressive disclosure: inline flat composer only appears when user clicks "+ 新建日程"
+        if self.cal_composer_open {
+            let title_r = Rect { x: cx, y, w: cw - 124.0, h: 28.0 };
+            let save_r = Rect { x: title_r.x + title_r.w + 6.0, y, w: 58.0, h: 28.0 };
+            let cancel_r = Rect { x: save_r.x + save_r.w + 4.0, y, w: 56.0, h: 28.0 };
+
+            let row_b_y = y + 34.0;
+            let qd_w = 42.0;
+            let date_r = Rect { x: cx + (qd_w + 4.0) * 3.0 + 4.0, y: row_b_y, w: 108.0, h: 26.0 };
+
+            let row_c_y = row_b_y + 32.0;
+            let qt_w = 46.0;
+            let time_r = Rect { x: cx + (qt_w + 4.0) * 4.0 + 4.0, y: row_c_y, w: 74.0, h: 26.0 };
+
+            for (box_r, field, val, placeholder) in [
+                (title_r, WeatherInputField::CalendarTitle, self.cal_title_buf.as_str(), "输入日程标题（如 产品评审、取快递）"),
+                (date_r, WeatherInputField::CalendarDate, self.cal_date_buf.as_str(), "YYYY-MM-DD"),
+                (time_r, WeatherInputField::CalendarTime, self.cal_time_buf.as_str(), "HH:MM"),
+            ] {
+                let id = ControlId::InputWeather(field);
+                if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
+                    self.zones.push(HitZone { id, rect: box_r });
+                }
+                let focused = self.focused_input == Some(field);
+                let hovered = self.hovered == Some(id);
+                fill_rr(
+                    &self.dc,
+                    box_r,
+                    5.0,
+                    if focused {
+                        theme.active_bg
+                    } else if hovered {
+                        theme.hover_bg
+                    } else {
+                        theme.card_bg
+                    },
+                );
+                if focused {
+                    stroke_rr(&self.dc, box_r, 5.0, 1.2, theme.accent);
+                }
+                let display = if val.is_empty() {
+                    if focused { "|".to_string() } else { placeholder.to_string() }
+                } else if focused {
+                    format!("{val}|")
+                } else {
+                    val.to_string()
+                };
+                draw_text_s(
+                    &self.dc,
+                    &display,
+                    &self.fmt_btn,
+                    Rect { x: box_r.x + 8.0, y: box_r.y + (box_r.h - 18.0) * 0.5, w: box_r.w - 16.0, h: 18.0 },
+                    if val.is_empty() && !focused { theme.text_muted } else { theme.text_primary },
+                );
+            }
+
+            if save_r.y + save_r.h > clip_top && save_r.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone { id: ControlId::BtnCalendarAddSchedule, rect: save_r });
+            }
+            let save_hov = self.hovered == Some(ControlId::BtnCalendarAddSchedule);
+            fill_rr(&self.dc, save_r, 5.0, if save_hov { theme.hover_bg } else { theme.active_bg });
+            stroke_rr(&self.dc, save_r, 5.0, 1.0, theme.accent);
+            draw_text_s(
+                &self.dc,
+                "保存",
+                &self.fmt_btn,
+                Rect { x: save_r.x, y: save_r.y + 5.0, w: save_r.w, h: 18.0 },
+                theme.text_primary,
+            );
+
+            if cancel_r.y + cancel_r.h > clip_top && cancel_r.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone { id: ControlId::BtnCalendarCancelComposer, rect: cancel_r });
+            }
+            let cancel_hov = self.hovered == Some(ControlId::BtnCalendarCancelComposer);
+            fill_rr(&self.dc, cancel_r, 5.0, if cancel_hov { theme.hover_bg } else { theme.card_bg });
+            draw_text_s(
+                &self.dc,
+                "取消",
+                &self.fmt_btn,
+                Rect { x: cancel_r.x, y: cancel_r.y + 5.0, w: cancel_r.w, h: 18.0 },
                 theme.text_secondary,
             );
+
+            for (i, (lbl, offset)) in [("今天", 0i32), ("明天", 1), ("后天", 2)].iter().enumerate() {
+                let (ey, em, ed) = crate::calendar::add_days(ty, tm, td, *offset);
+                let active = self.cal_date_buf == crate::calendar::format_ymd(ey, em, ed);
+                let br = Rect { x: cx + (i as f32) * (qd_w + 4.0), y: row_b_y, w: qd_w, h: 26.0 };
+                let id = ControlId::BtnCalendarQuickDate(*offset);
+                if br.y + br.h > clip_top && br.y < SETTINGS_H_DIP {
+                    self.zones.push(HitZone { id, rect: br });
+                }
+                let hov = self.hovered == Some(id);
+                fill_rr(&self.dc, br, 5.0, if active { theme.active_bg } else if hov { theme.hover_bg } else { theme.card_bg });
+                draw_text_s(&self.dc, lbl, &self.fmt_btn, Rect { x: br.x, y: br.y + 4.0, w: br.w, h: 18.0 }, if active { theme.text_primary } else { theme.text_secondary });
+            }
+
+            let rep_start_x = date_r.x + date_r.w + 10.0;
+            let rep_w = ((cx + cw - rep_start_x - 12.0) / 4.0).clamp(40.0, 56.0);
+            for (i, rep) in ScheduleRepeat::ALL.iter().enumerate() {
+                let rr = Rect { x: rep_start_x + (i as f32) * (rep_w + 4.0), y: row_b_y, w: rep_w, h: 26.0 };
+                let id = ControlId::BtnCalendarSetRepeat(*rep);
+                if rr.y + rr.h > clip_top && rr.y < SETTINGS_H_DIP {
+                    self.zones.push(HitZone { id, rect: rr });
+                }
+                let active = self.cal_repeat_draft == *rep;
+                let hov = self.hovered == Some(id);
+                fill_rr(&self.dc, rr, 5.0, if active { theme.active_bg } else if hov { theme.hover_bg } else { theme.card_bg });
+                draw_text_s(&self.dc, rep.label_zh(), &self.fmt_btn, Rect { x: rr.x, y: rr.y + 4.0, w: rr.w, h: 18.0 }, if active { theme.text_primary } else { theme.text_secondary });
+            }
+
+            for (i, (lbl, preset, val_match)) in [
+                ("全天", 0u8, ""),
+                ("09:00", 1, "09:00"),
+                ("14:00", 2, "14:00"),
+                ("20:00", 3, "20:00"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let active = self.cal_time_buf.trim() == *val_match;
+                let br = Rect { x: cx + (i as f32) * (qt_w + 4.0), y: row_c_y, w: qt_w, h: 26.0 };
+                let id = ControlId::BtnCalendarQuickTime(*preset);
+                if br.y + br.h > clip_top && br.y < SETTINGS_H_DIP {
+                    self.zones.push(HitZone { id, rect: br });
+                }
+                let hov = self.hovered == Some(id);
+                fill_rr(&self.dc, br, 5.0, if active { theme.active_bg } else if hov { theme.hover_bg } else { theme.card_bg });
+                draw_text_s(&self.dc, lbl, &self.fmt_btn, Rect { x: br.x, y: br.y + 4.0, w: br.w, h: 18.0 }, if active { theme.text_primary } else { theme.text_secondary });
+            }
+
+            if !self.cal_form_hint.is_empty() {
+                let hint_x = time_r.x + time_r.w + 10.0;
+                draw_text_s(
+                    &self.dc,
+                    &self.cal_form_hint,
+                    &self.fmt_row_sub,
+                    Rect { x: hint_x, y: row_c_y + 4.0, w: (cx + cw - hint_x).max(60.0), h: 18.0 },
+                    rgba(0.92, 0.38, 0.38, 1.0),
+                );
+            }
+
+            y += composer_h;
         }
-        y += 24.0;
 
-        // Row A: Title input + Primary Add button
-        let title_r = Rect { x: cx, y, w: cw - 86.0, h: 28.0 };
-        let add_r = Rect { x: title_r.x + title_r.w + 8.0, y, w: 78.0, h: 28.0 };
-
-        // Row B: Quick Date chips (今天/明天/后天) + Date input
-        let row_b_y = y + 36.0;
-        let qd_w = 42.0;
-        let date_r = Rect { x: cx + (qd_w + 4.0) * 3.0 + 4.0, y: row_b_y, w: 108.0, h: 26.0 };
-        // Quick Time chips (全天/09:00/14:00/20:00) + Time input on Row C
-        let row_c_y = row_b_y + 34.0;
-        let qt_w = 46.0;
-        let time_r = Rect { x: cx + (qt_w + 4.0) * 4.0 + 4.0, y: row_c_y, w: 74.0, h: 26.0 };
-
-        // Flat single-level inputs
-        for (box_r, field, val, placeholder) in [
-            (title_r, WeatherInputField::CalendarTitle, self.cal_title_buf.as_str(), "输入日程标题（如 产品评审、取快递）"),
-            (date_r, WeatherInputField::CalendarDate, self.cal_date_buf.as_str(), "YYYY-MM-DD"),
-            (time_r, WeatherInputField::CalendarTime, self.cal_time_buf.as_str(), "HH:MM"),
-        ] {
-            let id = ControlId::InputWeather(field);
-            if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
-                self.zones.push(HitZone { id, rect: box_r });
-            }
-            let focused = self.focused_input == Some(field);
-            let hovered = self.hovered == Some(id);
-            fill_rr(&self.dc, box_r, 5.0, if focused { theme.active_bg } else if hovered { theme.hover_bg } else { theme.card_bg });
-            if focused {
-                stroke_rr(&self.dc, box_r, 5.0, 1.2, theme.accent);
-            }
-            let display = if val.is_empty() {
-                if focused { "|".to_string() } else { placeholder.to_string() }
-            } else if focused {
-                format!("{val}|")
-            } else {
-                val.to_string()
+        // Section 4: O(1) Virtualized Flat Agenda List (scales smoothly to 999+ schedules!)
+        let list_start_y = y;
+        if filtered.is_empty() {
+            let empty_msg = match self.cal_list_filter {
+                1 => "今日暂无日程，点击右上角「+ 新建日程」添加",
+                2 => "未来 7 天暂无日程，点击右上角「+ 新建日程」添加",
+                _ => "暂无本地日程，点击右上角「+ 新建日程」添加",
             };
             draw_text_s(
                 &self.dc,
-                &display,
-                &self.fmt_btn,
-                Rect { x: box_r.x + 8.0, y: box_r.y + (box_r.h - 18.0) * 0.5, w: box_r.w - 16.0, h: 18.0 },
-                if val.is_empty() && !focused { theme.text_muted } else { theme.text_primary },
-            );
-        }
-
-        // Primary Add button
-        if add_r.y + add_r.h > clip_top && add_r.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone { id: ControlId::BtnCalendarAddSchedule, rect: add_r });
-        }
-        let add_hov = self.hovered == Some(ControlId::BtnCalendarAddSchedule);
-        fill_rr(&self.dc, add_r, 5.0, if add_hov { theme.hover_bg } else { theme.active_bg });
-        stroke_rr(&self.dc, add_r, 5.0, 1.0, theme.accent);
-        draw_text_s(
-            &self.dc,
-            "添加日程",
-            &self.fmt_btn,
-            Rect { x: add_r.x, y: add_r.y + 5.0, w: add_r.w, h: 18.0 },
-            theme.text_primary,
-        );
-
-        // Quick date pills: 今天 / 明天 / 后天
-        let (ty, tm, td, _) = crate::calendar::local_now();
-        for (i, (lbl, offset)) in [("今天", 0i32), ("明天", 1), ("后天", 2)].iter().enumerate() {
-            let (ey, em, ed) = crate::calendar::add_days(ty, tm, td, *offset);
-            let active = self.cal_date_buf == crate::calendar::format_ymd(ey, em, ed);
-            let br = Rect { x: cx + (i as f32) * (qd_w + 4.0), y: row_b_y, w: qd_w, h: 26.0 };
-            let id = ControlId::BtnCalendarQuickDate(*offset);
-            if br.y + br.h > clip_top && br.y < SETTINGS_H_DIP {
-                self.zones.push(HitZone { id, rect: br });
-            }
-            let hov = self.hovered == Some(id);
-            fill_rr(&self.dc, br, 5.0, if active { theme.active_bg } else if hov { theme.hover_bg } else { theme.card_bg });
-            draw_text_s(&self.dc, lbl, &self.fmt_btn, Rect { x: br.x, y: br.y + 4.0, w: br.w, h: 18.0 }, if active { theme.text_primary } else { theme.text_secondary });
-        }
-
-        // Inline Repeat choices on right half of Row B: 仅一次 | 每天 | 每周 | 每月
-        let rep_start_x = date_r.x + date_r.w + 10.0;
-        let rep_w = ((cx + cw - rep_start_x - 12.0) / 4.0).clamp(40.0, 56.0);
-        for (i, rep) in ScheduleRepeat::ALL.iter().enumerate() {
-            let rr = Rect { x: rep_start_x + (i as f32) * (rep_w + 4.0), y: row_b_y, w: rep_w, h: 26.0 };
-            let id = ControlId::BtnCalendarSetRepeat(*rep);
-            if rr.y + rr.h > clip_top && rr.y < SETTINGS_H_DIP {
-                self.zones.push(HitZone { id, rect: rr });
-            }
-            let active = self.cal_repeat_draft == *rep;
-            let hov = self.hovered == Some(id);
-            fill_rr(&self.dc, rr, 5.0, if active { theme.active_bg } else if hov { theme.hover_bg } else { theme.card_bg });
-            draw_text_s(&self.dc, rep.label_zh(), &self.fmt_btn, Rect { x: rr.x, y: rr.y + 4.0, w: rr.w, h: 18.0 }, if active { theme.text_primary } else { theme.text_secondary });
-        }
-
-        // Quick time pills: 全天 / 09:00 / 14:00 / 20:00
-        for (i, (lbl, preset, val_match)) in [
-            ("全天", 0u8, ""),
-            ("09:00", 1, "09:00"),
-            ("14:00", 2, "14:00"),
-            ("20:00", 3, "20:00"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let active = self.cal_time_buf.trim() == *val_match;
-            let br = Rect { x: cx + (i as f32) * (qt_w + 4.0), y: row_c_y, w: qt_w, h: 26.0 };
-            let id = ControlId::BtnCalendarQuickTime(*preset);
-            if br.y + br.h > clip_top && br.y < SETTINGS_H_DIP {
-                self.zones.push(HitZone { id, rect: br });
-            }
-            let hov = self.hovered == Some(id);
-            fill_rr(&self.dc, br, 5.0, if active { theme.active_bg } else if hov { theme.hover_bg } else { theme.card_bg });
-            draw_text_s(&self.dc, lbl, &self.fmt_btn, Rect { x: br.x, y: br.y + 4.0, w: br.w, h: 18.0 }, if active { theme.text_primary } else { theme.text_secondary });
-        }
-
-        y = row_c_y + 42.0;
-
-        // Section 4: Flat Agenda List (Today first, zero nested 2nd/3rd-level boxes!)
-        let today_key = crate::calendar::format_ymd(ty, tm, td);
-        let today_cnt = cfg.calendar_schedules.iter().filter(|s| s.date == today_key).count();
-        let list_hdr = format!("已安排日程（共 {} 项 · 今日 {} 项）", cfg.calendar_schedules.len(), today_cnt);
-        draw_text_s(
-            &self.dc,
-            &list_hdr,
-            &self.fmt_row_title,
-            Rect { x: cx + 2.0, y, w: cw, h: 18.0 },
-            theme.text_primary,
-        );
-        y += 24.0;
-
-        if cfg.calendar_schedules.is_empty() {
-            draw_text_s(
-                &self.dc,
-                "暂无本地日程，可在上方一键选择今天/明天并快速添加",
+                empty_msg,
                 &self.fmt_row_sub,
-                Rect { x: cx + 2.0, y: y + 2.0, w: cw, h: 18.0 },
+                Rect { x: cx + 2.0, y: list_start_y + 6.0, w: cw, h: 18.0 },
                 theme.text_muted,
             );
-            y += 30.0;
+            y = list_start_y + list_h;
         } else {
-            // Sort today's schedules first so you immediately see today's agenda
-            let mut order: Vec<usize> = (0..cfg.calendar_schedules.len()).collect();
-            order.sort_by_key(|&i| {
-                let s = &cfg.calendar_schedules[i];
-                (s.date != today_key, s.date.clone(), s.time.clone())
-            });
-            for idx in order {
-                let item = &cfg.calendar_schedules[idx];
+            let first_vis = (((clip_top - list_start_y) / row_step).floor().max(0.0) as usize)
+                .min(filtered.len());
+            let last_vis = ((((SETTINGS_H_DIP - list_start_y) / row_step).ceil().max(0.0) as usize) + 1)
+                .min(filtered.len());
+
+            for pos in first_vis..last_vis {
+                let item = &cfg.calendar_schedules[filtered[pos]];
+                let row_y = list_start_y + (pos as f32) * row_step;
                 let is_today = item.date == today_key;
-                let ir = Rect { x: cx, y, w: cw, h: 28.0 };
-                // Single flat low-opacity surface per schedule row (zero nested boxes inside!)
+                let ir = Rect { x: cx, y: row_y, w: cw, h: 28.0 };
                 fill_rr(&self.dc, ir, 5.0, theme.card_bg);
-                let date_part = if is_today { "今天".to_string() } else { item.date.clone() };
+
+                let date_part = if is_today { "今天" } else { item.date.as_str() };
                 let time_part = if item.time.is_empty() { "全天" } else { item.time.as_str() };
                 draw_text_s(
                     &self.dc,
@@ -7460,40 +7628,66 @@ impl SettingsWindow {
                     Rect { x: ir.x + 10.0, y: ir.y + 5.0, w: 112.0, h: 18.0 },
                     if is_today { theme.accent } else { theme.text_secondary },
                 );
+
+                let arm_del = self
+                    .cal_delete_confirm
+                    .is_some_and(|(cid, at)| cid == item.id && at.elapsed().as_secs_f32() <= 4.0);
+                let right_reserved = if arm_del { 78.0 } else { 94.0 };
                 draw_text_s(
                     &self.dc,
                     &item.title,
                     &self.fmt_row_sub,
-                    Rect { x: ir.x + 126.0, y: ir.y + 5.0, w: (ir.w - 220.0).max(60.0), h: 18.0 },
+                    Rect {
+                        x: ir.x + 126.0,
+                        y: ir.y + 5.0,
+                        w: (ir.w - 126.0 - right_reserved).max(60.0),
+                        h: 18.0,
+                    },
                     theme.text_primary,
                 );
-                draw_text_s(
-                    &self.dc,
-                    item.repeat.label_zh(),
-                    &self.fmt_row_sub,
-                    Rect { x: ir.x + ir.w - 86.0, y: ir.y + 5.0, w: 46.0, h: 18.0 },
-                    theme.text_muted,
-                );
-                // Borderless flat hover-only delete text button (NO 3rd-level box!)
-                let del_r = Rect { x: ir.x + ir.w - 36.0, y: ir.y + 3.0, w: 30.0, h: 22.0 };
+
                 let del_id = ControlId::BtnCalendarDeleteSchedule(item.id);
-                if del_r.y + del_r.h > clip_top && del_r.y < SETTINGS_H_DIP {
+                if arm_del {
+                    let del_r = Rect { x: ir.x + ir.w - 68.0, y: ir.y + 3.0, w: 62.0, h: 22.0 };
                     self.zones.push(HitZone { id: del_id, rect: del_r });
+                    let dhov = self.hovered == Some(del_id);
+                    fill_rr(
+                        &self.dc,
+                        del_r,
+                        4.0,
+                        rgba(if dhov { 0.94 } else { 0.84 }, 0.22, 0.22, 0.95),
+                    );
+                    draw_text_s(
+                        &self.dc,
+                        "确认删除",
+                        &self.fmt_btn,
+                        Rect { x: del_r.x, y: del_r.y + 2.0, w: del_r.w, h: 18.0 },
+                        rgba(1.0, 1.0, 1.0, 1.0),
+                    );
+                } else {
+                    draw_text_s(
+                        &self.dc,
+                        item.repeat.label_zh(),
+                        &self.fmt_row_sub,
+                        Rect { x: ir.x + ir.w - 86.0, y: ir.y + 5.0, w: 46.0, h: 18.0 },
+                        theme.text_muted,
+                    );
+                    let del_r = Rect { x: ir.x + ir.w - 36.0, y: ir.y + 3.0, w: 30.0, h: 22.0 };
+                    self.zones.push(HitZone { id: del_id, rect: del_r });
+                    let dhov = self.hovered == Some(del_id);
+                    if dhov {
+                        fill_rr(&self.dc, del_r, 4.0, theme.hover_bg);
+                    }
+                    draw_text_s(
+                        &self.dc,
+                        "×",
+                        &self.fmt_row_title,
+                        Rect { x: del_r.x + 8.0, y: del_r.y + 1.0, w: 16.0, h: 18.0 },
+                        if dhov { theme.text_primary } else { theme.text_muted },
+                    );
                 }
-                let dhov = self.hovered == Some(del_id);
-                if dhov {
-                    fill_rr(&self.dc, del_r, 4.0, theme.hover_bg);
-                }
-                draw_text_s(
-                    &self.dc,
-                    "×",
-                    &self.fmt_row_title,
-                    Rect { x: del_r.x + 8.0, y: del_r.y + 1.0, w: 16.0, h: 18.0 },
-                    if dhov { theme.text_primary } else { theme.text_muted },
-                );
-                y += 32.0;
             }
-            y += 6.0;
+            y = list_start_y + list_h;
         }
         y += 14.0;
 
