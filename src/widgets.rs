@@ -1563,6 +1563,24 @@ fn estimate_weather_text_width(text: &str) -> f32 {
     w.max(20.0)
 }
 
+fn estimate_calendar_text_width(text: &str) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            w += match ch {
+                ' ' | '.' | ':' => 3.8,
+                'm' | 'w' | 'M' | 'W' => 10.6,
+                _ => 7.4,
+            };
+        } else if ch == '…' {
+            w += 10.0;
+        } else {
+            w += 12.2;
+        }
+    }
+    w
+}
+
 pub fn measure_widget_width(
     cfg: &AppConfig,
     kind: WidgetKind,
@@ -1692,7 +1710,13 @@ pub fn measure_widget_width(
             } else {
                 calendar.compact_label.as_str()
             };
-            (estimate_weather_text_width(lbl) + 6.0).clamp(38.0, 126.0)
+            let title_w = estimate_calendar_text_width(lbl).min(80.0);
+            if calendar.compact_suffix.is_empty() {
+                (title_w + 6.0).clamp(40.0, 96.0)
+            } else {
+                let suf_w = estimate_calendar_text_width(&calendar.compact_suffix) + 4.0;
+                (title_w + 5.0 + suf_w + 6.0).clamp(64.0, 148.0)
+            }
         }
     }
 }
@@ -3867,19 +3891,53 @@ impl WidgetRenderer {
         } else {
             cal.compact_label.as_str()
         };
-        self.draw_direct_text(
-            dc,
-            lbl,
-            &self.fmt_clip_row,
-            Rect {
-                x: slot.x + 2.0,
-                y: single_line_y(cy),
-                w: (slot.w - 4.0).max(28.0),
-                h: SINGLE_LINE_H,
-            },
-            brush,
-            if cal.has_upcoming { fg } else { muted },
-        );
+        if cal.compact_suffix.is_empty() {
+            self.draw_direct_text(
+                dc,
+                lbl,
+                &self.fmt_clip_row,
+                Rect {
+                    x: slot.x + 2.0,
+                    y: single_line_y(cy),
+                    w: (slot.w - 4.0).max(28.0),
+                    h: SINGLE_LINE_H,
+                },
+                brush,
+                if cal.has_upcoming { fg } else { muted },
+            );
+        } else {
+            // Reserve full unclipped width for countdown suffix (e.g. "24m后") on the right;
+            // only the schedule title on the left may ellipsis-truncate.
+            let suf_w = (estimate_calendar_text_width(&cal.compact_suffix) + 4.0)
+                .min((slot.w - 22.0).max(28.0));
+            let title_w = (slot.w - suf_w - 8.0).max(16.0);
+            self.draw_direct_text(
+                dc,
+                lbl,
+                &self.fmt_clip_row,
+                Rect {
+                    x: slot.x + 2.0,
+                    y: single_line_y(cy),
+                    w: title_w,
+                    h: SINGLE_LINE_H,
+                },
+                brush,
+                fg,
+            );
+            self.draw_direct_text(
+                dc,
+                &cal.compact_suffix,
+                &self.fmt_single_trail,
+                Rect {
+                    x: slot.x + slot.w - suf_w - 2.0,
+                    y: single_line_y(cy),
+                    w: suf_w,
+                    h: SINGLE_LINE_H,
+                },
+                brush,
+                muted,
+            );
+        }
     }
 
     /// Extra-Large pure-flat dual-column Calendar + Up-Next Schedule card
@@ -7577,6 +7635,7 @@ fn compute_widget_cache_key(
     if cfg.calendar_widget_enabled {
         mix(&mut h, snap.calendar.revision);
         mix(&mut h, fnv_str(&snap.calendar.compact_label));
+        mix(&mut h, fnv_str(&snap.calendar.compact_suffix));
     }
     for i in 0..WidgetKind::COUNT {
         mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);

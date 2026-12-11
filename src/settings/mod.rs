@@ -7355,7 +7355,7 @@ impl SettingsWindow {
             card1,
             IconKind::Calendar,
             "开启日历日程",
-            "常态仅显示「无日程」或「距XXX… 42m」，超大展开态支持年月钻取与双栏日程",
+            "常态仅显示「无日程」或「取快递 24m后」，超大展开态支持年月钻取与双栏日程",
             theme,
             &self.fmt_row_title,
             &self.fmt_row_sub,

@@ -271,8 +271,10 @@ fn matches_indexed_occurrence(
 #[derive(Debug, Clone)]
 pub struct CalendarSnapshot {
     pub today: (i32, u8, u8),
-    /// Strictly `"无日程"` or `"距XXX… 42m"` (or `"今日 XXX…"` for all-day).
+    /// Title portion (or `"无日程"` when no upcoming schedule).
     pub compact_label: String,
+    /// Countdown / status suffix (e.g. `"24m后"`, `"1h30m后"`, `"进行中"`, `"全天"`), guaranteed never truncated.
+    pub compact_suffix: String,
     pub has_upcoming: bool,
     pub index: Arc<CalendarIndex>,
     pub revision: u64,
@@ -284,6 +286,7 @@ impl Default for CalendarSnapshot {
         Self {
             today: (y, m, d),
             compact_label: "无日程".to_string(),
+            compact_suffix: String::new(),
             has_upcoming: false,
             index: Arc::new(CalendarIndex::default()),
             revision: 0,
@@ -382,23 +385,25 @@ impl CalendarService {
             self.last_data_hash = data_hash;
         }
 
-        let (compact_label, has_upcoming) =
+        let (compact_label, compact_suffix, has_upcoming) =
             compute_compact_status_indexed(&self.cached_index, y, m, d, now_min);
         let minute_key = (y, m, d, now_min);
+        let compact_key = format!("{}|{}", compact_label, compact_suffix);
 
         let changed = data_changed
             || minute_key != self.last_minute_key
-            || compact_label != self.last_compact;
+            || compact_key != self.last_compact;
         if !changed {
             return None;
         }
         self.last_minute_key = minute_key;
-        self.last_compact = compact_label.clone();
+        self.last_compact = compact_key;
         self.last_revision = self.last_revision.wrapping_add(1).max(1);
 
         Some(CalendarSnapshot {
             today: (y, m, d),
             compact_label,
+            compact_suffix,
             has_upcoming,
             index: Arc::clone(&self.cached_index),
             revision: self.last_revision,
@@ -527,8 +532,8 @@ fn hash_calendar_sources(schedules: &[LocalScheduleItem], ics: &[IcsEvent]) -> u
     h
 }
 
-/// Computes the exact compact Dynamic Island text:
-/// strictly `"无日程"` OR `"距XXX… 42m"` (or `"今日 XXX…"` for all-day).
+/// Computes the exact compact Dynamic Island text pair:
+/// `("无日程", "", false)` OR `("取快递", "24m后", true)` (title may truncate, countdown suffix is always preserved intact).
 #[cfg(test)]
 pub fn compute_compact_status(
     cfg: &AppConfig,
@@ -537,7 +542,7 @@ pub fn compute_compact_status(
     today_m: u8,
     today_d: u8,
     now_min: u16,
-) -> (String, bool) {
+) -> (String, String, bool) {
     let index = CalendarIndex::build(&cfg.calendar_schedules, ics_events);
     compute_compact_status_indexed(&index, today_y, today_m, today_d, now_min)
 }
@@ -548,7 +553,7 @@ fn compute_compact_status_indexed(
     today_m: u8,
     today_d: u8,
     now_min: u16,
-) -> (String, bool) {
+) -> (String, String, bool) {
     let today_events = index.events_for_date(today_y, today_m, today_d);
 
     // 1. Prefer nearest upcoming timed undone event today
@@ -577,9 +582,9 @@ fn compute_compact_status_indexed(
     if let Some((diff, ev)) = best_timed {
         let short = short_title(&ev.title, 6);
         if diff <= 0 {
-            return (format!("进行中 {}", short), true);
+            return (short, "进行中".to_string(), true);
         }
-        return (format!("距{} {}", short, format_countdown(diff)), true);
+        return (short, format!("{}后", format_countdown(diff)), true);
     }
 
     // 2. Check tomorrow's timed events if within 12 hours (e.g., late evening)
@@ -599,16 +604,16 @@ fn compute_compact_status_indexed(
     }
     if let Some((diff, ev)) = best_tmr {
         let short = short_title(&ev.title, 6);
-        return (format!("距{} {}", short, format_countdown(diff)), true);
+        return (short, format!("{}后", format_countdown(diff)), true);
     }
 
     // 3. All-day undone event today
     if let Some(ev) = first_allday {
-        let short = short_title(&ev.title, 7);
-        return (format!("今日 {}", short), true);
+        let short = short_title(&ev.title, 6);
+        return (short, "全天".to_string(), true);
     }
 
-    ("无日程".to_string(), false)
+    ("无日程".to_string(), String::new(), false)
 }
 
 pub fn format_countdown(diff_mins: i32) -> String {
@@ -919,8 +924,9 @@ mod tests {
     #[test]
     fn compact_status_strictly_matches_two_modes() {
         let mut cfg = AppConfig::default();
-        let (lbl, has) = compute_compact_status(&cfg, &[], 2026, 12, 11, 10 * 60);
+        let (lbl, suf, has) = compute_compact_status(&cfg, &[], 2026, 12, 11, 10 * 60);
         assert_eq!(lbl, "无日程");
+        assert_eq!(suf, "");
         assert!(!has);
 
         cfg.calendar_schedules.push(LocalScheduleItem {
@@ -931,8 +937,9 @@ mod tests {
             repeat: ScheduleRepeat::Once,
             done_dates: Vec::new(),
         });
-        let (lbl2, has2) = compute_compact_status(&cfg, &[], 2026, 12, 11, 10 * 60);
-        assert_eq!(lbl2, "距产品需求评审… 42m");
+        let (lbl2, suf2, has2) = compute_compact_status(&cfg, &[], 2026, 12, 11, 10 * 60);
+        assert_eq!(lbl2, "产品需求评审…");
+        assert_eq!(suf2, "42m后");
         assert!(has2);
     }
 
