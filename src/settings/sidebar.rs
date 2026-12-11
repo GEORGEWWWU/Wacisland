@@ -110,10 +110,11 @@ mod tests {
                 WidgetKind::Weather,
                 WidgetKind::Clipboard,
                 WidgetKind::Battery,
+                WidgetKind::Calendar,
                 WidgetKind::Resource
             ]
         );
-        assert_eq!(s.y[0], TOP + 4.0 * STEP);
+        assert_eq!(s.y[0], TOP + 5.0 * STEP);
         s.advance(1.0 / 60.0);
         assert!(s.y[1] > TOP && s.y[1] < TOP + STEP);
         s.finish();
@@ -134,7 +135,8 @@ mod tests {
                 WidgetKind::Resource,
                 WidgetKind::Network,
                 WidgetKind::Clipboard,
-                WidgetKind::Battery
+                WidgetKind::Battery,
+                WidgetKind::Calendar
             ]
         );
         s.begin(WidgetKind::Weather, TOP);

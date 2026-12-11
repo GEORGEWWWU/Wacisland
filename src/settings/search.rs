@@ -368,6 +368,22 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "悬停、点击或翻页至设备电量时的有光 Bento 卡片样式",
     ),
     (SettingsTab::WidgetBattery, "组件排序", "灵动岛组件显示顺序"),
+    (
+        SettingsTab::WidgetCalendar,
+        "开启日历日程",
+        "常态仅显示「无日程」或「距XXX… 42m」，超大展开态双栏管理日历与日程",
+    ),
+    (
+        SettingsTab::WidgetCalendar,
+        "ICS 日历订阅（可选）",
+        "粘贴 iCloud / Outlook / 飞书 / 钉钉 .ics 链接或本地文件路径",
+    ),
+    (
+        SettingsTab::WidgetCalendar,
+        "本地日程管理",
+        "快速新增、重复与管理本地日程",
+    ),
+    (SettingsTab::WidgetCalendar, "组件排序", "灵动岛组件显示顺序"),
 ];
 
 /// Visibility means rendered on the page, including rows reached by scrolling.

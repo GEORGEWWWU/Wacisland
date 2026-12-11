@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
+use crate::calendar::LocalScheduleItem;
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::logger;
 use crate::weather::{
@@ -402,6 +403,13 @@ pub struct AppConfig {
     pub battery_expand_mode: WidgetExpandMode,
     pub battery_style: BatteryWidgetStyle,
     pub battery_expanded_style: BatteryExpandedStyle,
+    pub calendar_widget_enabled: bool,
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub calendar_expand_mode: WidgetExpandMode,
+    #[serde(default)]
+    pub calendar_ics_url: String,
+    #[serde(default)]
+    pub calendar_schedules: Vec<LocalScheduleItem>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -509,6 +517,10 @@ impl Default for AppConfig {
             battery_expand_mode: WidgetExpandMode::Expandable,
             battery_style: BatteryWidgetStyle::RingPercent,
             battery_expanded_style: BatteryExpandedStyle::QuadRings,
+            calendar_widget_enabled: false,
+            calendar_expand_mode: WidgetExpandMode::Expandable,
+            calendar_ics_url: String::new(),
+            calendar_schedules: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -522,6 +534,7 @@ impl AppConfig {
             WidgetKind::Weather => self.weather_expand_mode,
             WidgetKind::Clipboard => self.clipboard_expand_mode,
             WidgetKind::Battery => self.battery_expand_mode,
+            WidgetKind::Calendar => self.calendar_expand_mode,
         }
     }
 
@@ -740,6 +753,7 @@ impl AppConfig {
             WidgetKind::Weather => self.weather_widget_enabled,
             WidgetKind::Clipboard => self.clipboard_widget_enabled,
             WidgetKind::Battery => self.battery_widget_enabled,
+            WidgetKind::Calendar => self.calendar_widget_enabled,
         }
     }
 
@@ -752,6 +766,7 @@ impl AppConfig {
             WidgetKind::Weather => self.weather_widget_enabled = enabled,
             WidgetKind::Clipboard => self.clipboard_widget_enabled = enabled,
             WidgetKind::Battery => self.battery_widget_enabled = enabled,
+            WidgetKind::Calendar => self.calendar_widget_enabled = enabled,
         }
         if enabled {
             if !self.widget_order.contains(&kind) {
@@ -868,7 +883,8 @@ mod tests {
                 WidgetKind::Resource,
                 WidgetKind::Network,
                 WidgetKind::Clipboard,
-                WidgetKind::Battery
+                WidgetKind::Battery,
+                WidgetKind::Calendar
             ]
         );
         cfg.set_widget_enabled(WidgetKind::Resource, true);

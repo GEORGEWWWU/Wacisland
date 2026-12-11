@@ -39,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
+use crate::calendar::{LocalScheduleItem, ScheduleRepeat};
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::config::{
     AppConfig, AutoHideAction, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
@@ -90,6 +91,7 @@ pub enum SettingsTab {
     WidgetWeather = 7,
     WidgetClipboard = 8,
     WidgetBattery = 9,
+    WidgetCalendar = 10,
 }
 
 const EXPAND_DELAY_PRESETS_MS: [u32; 8] = [0, 50, 100, 150, 200, 300, 500, 800];
@@ -141,6 +143,7 @@ pub enum DropdownKind {
     ClipboardExpandMode,
     BatteryExpandedStyle,
     BatteryExpandMode,
+    CalendarExpandMode,
     ResourceGpu,
     UiFont,
 }
@@ -230,7 +233,8 @@ impl DropdownKind {
             | Self::NetworkExpandMode
             | Self::WeatherExpandMode
             | Self::ClipboardExpandMode
-            | Self::BatteryExpandMode => &["可展开", "仅翻页", "不交互"],
+            | Self::BatteryExpandMode
+            | Self::CalendarExpandMode => &["可展开", "仅翻页", "不交互"],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
             Self::UiFont => &["系统默认"],
         }
@@ -379,6 +383,10 @@ impl DropdownKind {
             Self::BatteryExpandMode => WidgetExpandMode::ALL
                 .iter()
                 .position(|&m| m == cfg.battery_expand_mode)
+                .unwrap_or(0),
+            Self::CalendarExpandMode => WidgetExpandMode::ALL
+                .iter()
+                .position(|&m| m == cfg.calendar_expand_mode)
                 .unwrap_or(0),
             Self::ResourceGpu => 0,
         }
@@ -701,6 +709,14 @@ impl DropdownKind {
                     }
                 }
             }
+            Self::CalendarExpandMode => {
+                if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
+                    if cfg.calendar_expand_mode != v {
+                        cfg.calendar_expand_mode = v;
+                        return true;
+                    }
+                }
+            }
             // Handled by SettingsWindow::on_lbutton_down with the dynamic font list.
             Self::UiFont => {}
         }
@@ -782,6 +798,7 @@ pub enum ResetField {
     BatteryWidgetEnabled,
     BatteryStyle,
     BatteryExpandedStyle,
+    CalendarWidgetEnabled,
 }
 
 impl ResetField {
@@ -933,6 +950,11 @@ impl ResetField {
             Self::BatteryExpandedStyle => {
                 cfg.battery_expanded_style != def.battery_expanded_style
             }
+            Self::CalendarWidgetEnabled => {
+                cfg.calendar_widget_enabled != def.calendar_widget_enabled
+                    || (cfg.widget_expand_enabled
+                        && cfg.calendar_expand_mode != def.calendar_expand_mode)
+            }
         }
     }
 
@@ -1078,6 +1100,10 @@ impl ResetField {
             Self::BatteryExpandedStyle => {
                 cfg.battery_expanded_style = def.battery_expanded_style
             }
+            Self::CalendarWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::Calendar, def.calendar_widget_enabled);
+                cfg.calendar_expand_mode = def.calendar_expand_mode;
+            }
         }
         true
     }
@@ -1089,6 +1115,10 @@ pub enum WeatherInputField {
     QWeatherHost,
     QWeatherKey,
     OwmKey,
+    CalendarIcsUrl,
+    CalendarTitle,
+    CalendarDate,
+    CalendarTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1146,6 +1176,10 @@ pub enum ControlId {
     SelectClipboardStyle(ClipboardWidgetStyle),
     ToggleBatteryWidget,
     SelectBatteryStyle(BatteryWidgetStyle),
+    ToggleCalendarWidget,
+    BtnCalendarAddSchedule,
+    BtnCalendarCycleRepeat,
+    BtnCalendarDeleteSchedule(u64),
     InputWeather(WeatherInputField),
     BtnWeatherSearchCity,
     SelectWeatherCity(usize),
@@ -1285,6 +1319,11 @@ pub struct SettingsWindow {
     city_search_pending: bool,
     city_search_status: String,
     city_search_slot: std::sync::Arc<std::sync::Mutex<Option<CitySearchResult>>>,
+    cal_title_buf: String,
+    cal_date_buf: String,
+    cal_time_buf: String,
+    cal_repeat_draft: ScheduleRepeat,
+    cal_form_hint: String,
 }
 
 impl SettingsWindow {
@@ -1429,6 +1468,14 @@ impl SettingsWindow {
                 city_search_pending: false,
                 city_search_status: String::new(),
                 city_search_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                cal_title_buf: String::new(),
+                cal_date_buf: {
+                    let (y, m, d, _) = crate::calendar::local_now();
+                    crate::calendar::format_ymd(y, m, d)
+                },
+                cal_time_buf: String::new(),
+                cal_repeat_draft: ScheduleRepeat::Once,
+                cal_form_hint: String::new(),
             })
         }
     }
@@ -1614,6 +1661,10 @@ impl SettingsWindow {
                     | ControlId::SelectClipboardStyle(_)
                     | ControlId::ToggleBatteryWidget
                     | ControlId::SelectBatteryStyle(_)
+                    | ControlId::ToggleCalendarWidget
+                    | ControlId::BtnCalendarAddSchedule
+                    | ControlId::BtnCalendarCycleRepeat
+                    | ControlId::BtnCalendarDeleteSchedule(_)
                     | ControlId::InputWeather(_)
                     | ControlId::BtnWeatherSearchCity
                     | ControlId::SelectWeatherCity(_)
@@ -2249,6 +2300,65 @@ impl SettingsWindow {
                 }
                 SettingsAction::None
             }
+            ControlId::ToggleCalendarWidget => {
+                let next = !cfg.calendar_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::Calendar, next);
+                logger::info("SETTINGS", &format!("Calendar widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnCalendarCycleRepeat => {
+                let idx = ScheduleRepeat::ALL
+                    .iter()
+                    .position(|&r| r == self.cal_repeat_draft)
+                    .unwrap_or(0);
+                self.cal_repeat_draft = ScheduleRepeat::ALL[(idx + 1) % ScheduleRepeat::ALL.len()];
+                SettingsAction::None
+            }
+            ControlId::BtnCalendarAddSchedule => {
+                let title = self.cal_title_buf.trim().to_string();
+                let date = self.cal_date_buf.trim().to_string();
+                let time = self.cal_time_buf.trim().to_string();
+                if title.is_empty() {
+                    self.cal_form_hint = "请填写日程标题".to_string();
+                    return SettingsAction::None;
+                }
+                if crate::calendar::parse_ymd(&date).is_none() {
+                    self.cal_form_hint = "日期格式应为 YYYY-MM-DD".to_string();
+                    return SettingsAction::None;
+                }
+                if !time.is_empty() && crate::calendar::parse_hm(&time).is_none() {
+                    self.cal_form_hint = "时间格式应为 HH:MM（留空为全天）".to_string();
+                    return SettingsAction::None;
+                }
+                let next_id = cfg
+                    .calendar_schedules
+                    .iter()
+                    .map(|s| s.id)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                cfg.calendar_schedules.push(LocalScheduleItem {
+                    id: next_id,
+                    title,
+                    date,
+                    time,
+                    repeat: self.cal_repeat_draft,
+                    done_dates: Vec::new(),
+                });
+                self.cal_title_buf.clear();
+                self.cal_time_buf.clear();
+                self.cal_form_hint = "已添加日程".to_string();
+                self.focused_input = None;
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnCalendarDeleteSchedule(id) => {
+                let before = cfg.calendar_schedules.len();
+                cfg.calendar_schedules.retain(|s| s.id != id);
+                if cfg.calendar_schedules.len() != before {
+                    return SettingsAction::ConfigChanged;
+                }
+                SettingsAction::None
+            }
             ControlId::InputWeather(field) => {
                 self.focused_input = Some(field);
                 SettingsAction::None
@@ -2470,13 +2580,15 @@ impl SettingsWindow {
                 | SettingsTab::WidgetNetwork
                 | SettingsTab::WidgetWeather
                 | SettingsTab::WidgetClipboard
-                | SettingsTab::WidgetBattery => {
+                | SettingsTab::WidgetBattery
+                | SettingsTab::WidgetCalendar => {
                     let kind = match tab {
                         SettingsTab::WidgetResource => WidgetKind::Resource,
                         SettingsTab::WidgetNetwork => WidgetKind::Network,
                         SettingsTab::WidgetWeather => WidgetKind::Weather,
                         SettingsTab::WidgetClipboard => WidgetKind::Clipboard,
-                        _ => WidgetKind::Battery,
+                        SettingsTab::WidgetBattery => WidgetKind::Battery,
+                        _ => WidgetKind::Calendar,
                     };
                     5 + cfg.sidebar_order.iter().position(|k| *k == kind).unwrap_or(kind.index())
                 }
@@ -2494,7 +2606,7 @@ impl SettingsWindow {
             if r.y + r.h <= 48.0 || r.y >= SETTINGS_H_DIP - 10.0 { continue; }
             fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
             draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
-            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量" };
+            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程" };
             draw_text_s(&self.dc, &format!("{page} · {desc}"), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
             self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
         }
@@ -2516,6 +2628,7 @@ impl SettingsWindow {
                 WidgetKind::Weather => (SettingsTab::WidgetWeather, IconKind::Weather),
                 WidgetKind::Clipboard => (SettingsTab::WidgetClipboard, IconKind::Log),
                 WidgetKind::Battery => (SettingsTab::WidgetBattery, IconKind::Power),
+                WidgetKind::Calendar => (SettingsTab::WidgetCalendar, IconKind::Calendar),
             };
             let lift = if self.sidebar.floating == Some(kind) { self.sidebar.lift } else { 0.0 };
             let nr = Rect { x: 8.0, y: self.sidebar.y[kind.index()], w: 156.0, h: 30.0 };
@@ -2958,6 +3071,9 @@ impl SettingsWindow {
                     self.max_scroll_y = 0.0;
                     self.scroll_y = 0.0;
                     self.render_battery_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetCalendar => {
+                    self.render_calendar_widget_tab(content_x, content_w, cfg, &theme);
                 }
             }
 
@@ -5801,6 +5917,31 @@ impl SettingsWindow {
                 }
                 (true, true)
             }
+            WeatherInputField::CalendarIcsUrl => {
+                if cfg.calendar_ics_url.len() < 256 {
+                    cfg.calendar_ics_url.push(ch);
+                    cfg.save();
+                }
+                (true, true)
+            }
+            WeatherInputField::CalendarTitle => {
+                if self.cal_title_buf.chars().count() < 40 {
+                    self.cal_title_buf.push(ch);
+                }
+                (true, false)
+            }
+            WeatherInputField::CalendarDate => {
+                if self.cal_date_buf.len() < 10 && (ch.is_ascii_digit() || ch == '-') {
+                    self.cal_date_buf.push(ch);
+                }
+                (true, false)
+            }
+            WeatherInputField::CalendarTime => {
+                if self.cal_time_buf.len() < 5 && (ch.is_ascii_digit() || ch == ':') {
+                    self.cal_time_buf.push(ch);
+                }
+                (true, false)
+            }
         }
     }
 
@@ -5846,6 +5987,23 @@ impl SettingsWindow {
                     cfg.save();
                     (true, true)
                 }
+                WeatherInputField::CalendarIcsUrl => {
+                    cfg.calendar_ics_url.pop();
+                    cfg.save();
+                    (true, true)
+                }
+                WeatherInputField::CalendarTitle => {
+                    self.cal_title_buf.pop();
+                    (true, false)
+                }
+                WeatherInputField::CalendarDate => {
+                    self.cal_date_buf.pop();
+                    (true, false)
+                }
+                WeatherInputField::CalendarTime => {
+                    self.cal_time_buf.pop();
+                    (true, false)
+                }
             },
             0x0D => {
                 if field == WeatherInputField::CityQuery {
@@ -5888,6 +6046,23 @@ impl SettingsWindow {
                                 cfg.weather_owm_key.push_str(&clean);
                                 cfg.save();
                                 return (true, true);
+                            }
+                            WeatherInputField::CalendarIcsUrl => {
+                                cfg.calendar_ics_url.push_str(&clean);
+                                cfg.save();
+                                return (true, true);
+                            }
+                            WeatherInputField::CalendarTitle => {
+                                self.cal_title_buf.push_str(&clean);
+                                return (true, false);
+                            }
+                            WeatherInputField::CalendarDate => {
+                                self.cal_date_buf.push_str(&clean);
+                                return (true, false);
+                            }
+                            WeatherInputField::CalendarTime => {
+                                self.cal_time_buf.push_str(&clean);
+                                return (true, false);
                             }
                         }
                     }
@@ -6977,6 +7152,248 @@ impl SettingsWindow {
             cfg,
             theme,
         );
+    }
+
+    fn render_calendar_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "日历日程",
+            &self.fmt_page_title,
+            Rect { x: cx, y: 16.0, w: cw, h: 24.0 },
+            theme.text_primary,
+        );
+
+        let clip_top = 48.0;
+        let clip_h = SETTINGS_H_DIP - clip_top - 10.0;
+        let sched_count = cfg.calendar_schedules.len();
+        let list_extra = if sched_count == 0 { 26.0 } else { (sched_count as f32) * 32.0 + 4.0 };
+        let total_h = 46.0 + 12.0 + 46.0 + 12.0 + 116.0 + list_extra + 12.0 + 46.0 + 20.0;
+        self.max_scroll_y = (total_h - clip_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        unsafe {
+            self.dc.PushAxisAlignedClip(
+                &Rect { x: cx - 2.0, y: clip_top, w: cw + 4.0, h: clip_h }.d2d(),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        let mut y = 52.0 - self.scroll_y;
+        let row_h = 46.0;
+
+        // Card 1: Master toggle + 3-state expand dropdown (no compact/expanded style selectors)
+        let card1 = Rect { x: cx, y, w: cw, h: row_h };
+        draw_card(&self.dc, card1, theme);
+        let show_expand_dd = cfg.widget_expand_enabled;
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            card1,
+            IconKind::Calendar,
+            "开启日历日程",
+            "常态仅显示「无日程」或「距XXX… 42m」，超大展开态双栏管理日历与日程",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            if show_expand_dd { 174.0 } else { 88.0 },
+        );
+        let toggle = Rect {
+            x: card1.x + card1.w - 78.0,
+            y: card1.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        if show_expand_dd {
+            let dd_exp = Rect {
+                x: toggle.x - 86.0,
+                y: card1.y + (row_h - 24.0) * 0.5,
+                w: 78.0,
+                h: 24.0,
+            };
+            if dd_exp.y + dd_exp.h > clip_top && dd_exp.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone {
+                    id: ControlId::Dropdown(DropdownKind::CalendarExpandMode),
+                    rect: dd_exp,
+                });
+            }
+            draw_dropdown(
+                &self.dc,
+                &mut self.svg,
+                dd_exp,
+                cfg.calendar_expand_mode.label_zh(),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::CalendarExpandMode)),
+                self.open_dropdown
+                    .is_some_and(|(k, _)| k == DropdownKind::CalendarExpandMode),
+                theme,
+                &self.fmt_btn,
+            );
+        }
+        if toggle.y + toggle.h > clip_top && toggle.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone {
+                id: ControlId::ToggleCalendarWidget,
+                rect: toggle,
+            });
+        }
+        draw_toggle(
+            &self.dc,
+            toggle,
+            cfg.calendar_widget_enabled,
+            self.hovered == Some(ControlId::ToggleCalendarWidget),
+            theme,
+        );
+        self.push_reset_btn(card1, ResetField::CalendarWidgetEnabled, cfg, theme);
+        y += card1.h + 12.0;
+
+        // Card 2: ICS Subscription URL / Local .ics path
+        let card2 = Rect { x: cx, y, w: cw, h: row_h };
+        draw_card(&self.dc, card2, theme);
+        self.draw_weather_input_row(
+            card2,
+            "ICS 日历订阅（可选）",
+            "粘贴 iCloud / Outlook / 飞书 / 钉钉 .ics 链接或本地文件路径",
+            WeatherInputField::CalendarIcsUrl,
+            &cfg.calendar_ics_url,
+            "https://... 或本地 .ics 路径",
+            false,
+            clip_top,
+            theme,
+        );
+        y += card2.h + 12.0;
+
+        // Card 3: Local Schedule Quick-Add & List
+        let card3_h = 116.0 + list_extra;
+        let card3 = Rect { x: cx, y, w: cw, h: card3_h };
+        draw_card(&self.dc, card3, theme);
+        let hdr3 = Rect { x: cx, y, w: cw, h: 40.0 };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            hdr3,
+            IconKind::Calendar,
+            "本地日程管理",
+            if self.cal_form_hint.is_empty() {
+                "填写标题、日期（YYYY-MM-DD）与时间（HH:MM，留空为全天）"
+            } else {
+                self.cal_form_hint.as_str()
+            },
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            24.0,
+        );
+
+        let pad_x = 12.0;
+        let row1_y = y + 44.0;
+        let title_r = Rect { x: cx + pad_x, y: row1_y, w: cw - pad_x * 2.0 - 70.0, h: 26.0 };
+        let add_r = Rect { x: title_r.x + title_r.w + 8.0, y: row1_y, w: 62.0, h: 26.0 };
+        let row2_y = row1_y + 32.0;
+        let date_r = Rect { x: cx + pad_x, y: row2_y, w: 120.0, h: 26.0 };
+        let time_r = Rect { x: date_r.x + date_r.w + 8.0, y: row2_y, w: 86.0, h: 26.0 };
+        let rep_r = Rect { x: time_r.x + time_r.w + 8.0, y: row2_y, w: 76.0, h: 26.0 };
+
+        for (box_r, field, val, placeholder) in [
+            (title_r, WeatherInputField::CalendarTitle, self.cal_title_buf.as_str(), "日程标题（如 产品评审）"),
+            (date_r, WeatherInputField::CalendarDate, self.cal_date_buf.as_str(), "YYYY-MM-DD"),
+            (time_r, WeatherInputField::CalendarTime, self.cal_time_buf.as_str(), "HH:MM 全天"),
+        ] {
+            let id = ControlId::InputWeather(field);
+            if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone { id, rect: box_r });
+            }
+            let focused = self.focused_input == Some(field);
+            let hovered = self.hovered == Some(id);
+            fill_rr(&self.dc, box_r, 5.0, if focused { theme.active_bg } else if hovered { theme.hover_bg } else { theme.pill_bg });
+            stroke_rr(&self.dc, box_r, 5.0, if focused { 1.3 } else { 1.0 }, if focused { theme.accent } else { theme.card_border });
+            let display = if val.is_empty() {
+                if focused { "|".to_string() } else { placeholder.to_string() }
+            } else if focused {
+                format!("{val}|")
+            } else {
+                val.to_string()
+            };
+            draw_text_s(
+                &self.dc,
+                &display,
+                &self.fmt_btn,
+                Rect { x: box_r.x + 8.0, y: box_r.y + 4.0, w: box_r.w - 16.0, h: 18.0 },
+                if val.is_empty() && !focused { theme.text_muted } else { theme.text_primary },
+            );
+        }
+
+        // Repeat cycle pill & Add button
+        for (br, id, lbl) in [
+            (rep_r, ControlId::BtnCalendarCycleRepeat, self.cal_repeat_draft.label_zh()),
+            (add_r, ControlId::BtnCalendarAddSchedule, "添加"),
+        ] {
+            if br.y + br.h > clip_top && br.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone { id, rect: br });
+            }
+            let hovered = self.hovered == Some(id);
+            fill_rr(&self.dc, br, 5.0, if hovered { theme.hover_bg } else { theme.pill_bg });
+            stroke_rr(&self.dc, br, 5.0, 1.0, theme.card_border);
+            draw_text_s(
+                &self.dc,
+                lbl,
+                &self.fmt_btn,
+                Rect { x: br.x, y: br.y + 4.0, w: br.w, h: 18.0 },
+                theme.text_primary,
+            );
+        }
+
+        // Local schedules list
+        let mut ly = row2_y + 34.0;
+        if cfg.calendar_schedules.is_empty() {
+            draw_text_s(
+                &self.dc,
+                "暂无本地日程，可在上方快速添加",
+                &self.fmt_row_sub,
+                Rect { x: cx + pad_x, y: ly + 2.0, w: cw - pad_x * 2.0, h: 18.0 },
+                theme.text_muted,
+            );
+        } else {
+            for item in &cfg.calendar_schedules {
+                let ir = Rect { x: cx + pad_x, y: ly, w: cw - pad_x * 2.0, h: 26.0 };
+                fill_rr(&self.dc, ir, 5.0, theme.pill_bg);
+                let time_part = if item.time.is_empty() { "全天" } else { item.time.as_str() };
+                let summary = format!("{} {} · {}（{}）", item.date, time_part, item.title, item.repeat.label_zh());
+                draw_text_s(
+                    &self.dc,
+                    &summary,
+                    &self.fmt_row_sub,
+                    Rect { x: ir.x + 8.0, y: ir.y + 4.0, w: ir.w - 58.0, h: 18.0 },
+                    theme.text_primary,
+                );
+                let del_r = Rect { x: ir.x + ir.w - 44.0, y: ir.y + 3.0, w: 38.0, h: 20.0 };
+                let del_id = ControlId::BtnCalendarDeleteSchedule(item.id);
+                if del_r.y + del_r.h > clip_top && del_r.y < SETTINGS_H_DIP {
+                    self.zones.push(HitZone { id: del_id, rect: del_r });
+                }
+                let dhov = self.hovered == Some(del_id);
+                fill_rr(&self.dc, del_r, 4.0, if dhov { theme.hover_bg } else { theme.card_bg });
+                draw_text_s(
+                    &self.dc,
+                    "删除",
+                    &self.fmt_btn,
+                    Rect { x: del_r.x, y: del_r.y + 1.0, w: del_r.w, h: 18.0 },
+                    theme.text_secondary,
+                );
+                ly += 32.0;
+            }
+        }
+        y += card3.h + 12.0;
+
+        // Card 4: Island display ordering (< >)
+        self.render_widget_order_card(cx, y, cw, WidgetKind::Calendar, cfg, theme);
+
+        unsafe {
+            self.dc.PopAxisAlignedClip();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

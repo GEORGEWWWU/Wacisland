@@ -450,6 +450,7 @@ pub enum HitTarget {
     NextSession,
     AlbumArt,
     Clipboard(crate::widgets::ClipboardHit),
+    Calendar(crate::widgets::CalendarHit),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -507,6 +508,7 @@ pub struct IslandLayout {
     pub art_hit: Rect,
     pub widget_hits: [Rect; crate::widgets::WidgetKind::COUNT],
     pub clipboard_layout: crate::widgets::ClipboardCardLayout,
+    pub calendar_layout: crate::widgets::CalendarCardLayout,
     panel_opacity: f32,
     side_shape: Option<SideShape>,
 }
@@ -2245,6 +2247,14 @@ impl IslandRenderer {
                     HitTarget::None
                 };
             }
+            let cal_hit = layout.calendar_layout.hit_test(x, y);
+            if cal_hit != crate::widgets::CalendarHit::None {
+                return if layout.panel_opacity >= 0.65 {
+                    HitTarget::Calendar(cal_hit)
+                } else {
+                    HitTarget::None
+                };
+            }
         }
         if layout.art_hit.contains(x, y) {
             return HitTarget::AlbumArt;
@@ -2356,6 +2366,9 @@ impl IslandRenderer {
         clip_cat_slider_alpha: f32,
         clip_scroll: usize,
         battery_scroll: usize,
+        cal_view_ym: (i32, u8),
+        cal_selected_ymd: (i32, u8, u8),
+        cal_scroll: usize,
         weather_vfx_time: f32,
         cover_transition: f32,
         track_blur_pulse: f32,
@@ -2559,6 +2572,7 @@ impl IslandRenderer {
             pill
         };
         self.layout.clipboard_layout.clear();
+        self.layout.calendar_layout.clear();
         let clip_hover = match hover_target {
             HitTarget::Clipboard(ch) => ch,
             _ => crate::widgets::ClipboardHit::None,
@@ -3070,8 +3084,16 @@ impl IslandRenderer {
                         clip_cat_slider_alpha,
                         clip_scroll,
                         battery_scroll,
+                        cal_view_ym,
+                        cal_selected_ymd,
+                        cal_scroll,
                         clip_hover,
+                        match hover_target {
+                            HitTarget::Calendar(ch) => ch,
+                            _ => crate::widgets::CalendarHit::None,
+                        },
                         &mut renderer.layout.clipboard_layout,
+                        &mut renderer.layout.calendar_layout,
                     );
                     renderer.draw_widget_card_settings_btn(
                         dc,

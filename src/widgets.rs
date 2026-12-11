@@ -32,6 +32,7 @@ use crate::battery::{
     BatteryDevice, BatteryDeviceKind, BatteryExpandedStyle, BatteryService, BatterySnapshot,
     BatteryWidgetStyle,
 };
+use crate::calendar::{CalendarService, CalendarSnapshot};
 use crate::clipboard::{
     ClipboardContent, ClipboardExpandedStyle, ClipboardFilter, ClipboardSnapshot, ClipboardThumb,
     ClipboardWidgetStyle,
@@ -60,16 +61,18 @@ pub enum WidgetKind {
     Weather,
     Clipboard,
     Battery,
+    Calendar,
 }
 
 impl WidgetKind {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Resource,
         Self::Network,
         Self::Weather,
         Self::Clipboard,
         Self::Battery,
+        Self::Calendar,
     ];
 
     #[inline]
@@ -80,6 +83,7 @@ impl WidgetKind {
             Self::Weather => 2,
             Self::Clipboard => 3,
             Self::Battery => 4,
+            Self::Calendar => 5,
         }
     }
 
@@ -90,7 +94,41 @@ impl WidgetKind {
             Self::Weather => "实时天气",
             Self::Clipboard => "剪贴板",
             Self::Battery => "设备电量",
+            Self::Calendar => "日历日程",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CalendarHit {
+    #[default]
+    None,
+    PrevMonth,
+    NextMonth,
+    Today,
+    SelectDay(u8),
+    ToggleDone(u64),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CalendarCardLayout {
+    pub zones: Vec<(CalendarHit, Rect)>,
+    pub max_scroll: usize,
+}
+
+impl CalendarCardLayout {
+    pub fn clear(&mut self) {
+        self.zones.clear();
+        self.max_scroll = 0;
+    }
+
+    pub fn hit_test(&self, x: f32, y: f32) -> CalendarHit {
+        for &(hit, r) in &self.zones {
+            if r.contains(x, y) {
+                return hit;
+            }
+        }
+        CalendarHit::None
     }
 }
 
@@ -296,6 +334,7 @@ pub struct WidgetSnapshot {
     pub weather: WeatherData,
     pub clipboard: ClipboardSnapshot,
     pub battery: BatterySnapshot,
+    pub calendar: CalendarSnapshot,
 }
 
 impl Default for WidgetSnapshot {
@@ -333,6 +372,7 @@ impl Default for WidgetSnapshot {
             weather: WeatherData::default(),
             clipboard: ClipboardSnapshot::default(),
             battery: BatterySnapshot::default(),
+            calendar: CalendarSnapshot::default(),
         }
     }
 }
@@ -356,6 +396,7 @@ pub struct WidgetMonitor {
     prev_net: Option<(u64, u64, Instant)>,
     weather_service: WeatherService,
     battery_service: BatteryService,
+    calendar_service: CalendarService,
     primed: bool,
 }
 
@@ -378,6 +419,7 @@ impl WidgetMonitor {
             prev_net: None,
             weather_service: WeatherService::new(),
             battery_service: BatteryService::new(),
+            calendar_service: CalendarService::new(),
             primed: false,
         }
     }
@@ -435,6 +477,17 @@ impl WidgetMonitor {
             false
         };
 
+        let calendar_changed = if cfg.calendar_widget_enabled {
+            if let Some(next_cal) = self.calendar_service.poll(cfg) {
+                self.snapshot.calendar = next_cal;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         if !want_cpu && !want_gpu && !want_ram && !want_net {
             self.last_sample_at = None;
             self.prev_cpu = None;
@@ -443,7 +496,7 @@ impl WidgetMonitor {
             self.prev_gpu_at = None;
             self.prev_net = None;
             self.primed = false;
-            return weather_changed || battery_changed;
+            return weather_changed || battery_changed || calendar_changed;
         }
 
         // 首次需要 GPU 或使用者於設定頁切換監控顯卡時，即時同步更新 WDDM LUID、IDXGIAdapter3 與展開態顯卡簡稱。
@@ -474,7 +527,7 @@ impl WidgetMonitor {
         let interval_ms = if self.primed { 1000 } else { 250 };
         if let Some(last) = self.last_sample_at {
             if now.duration_since(last).as_millis() < interval_ms {
-                return weather_changed || battery_changed;
+                return weather_changed || battery_changed || calendar_changed;
             }
         }
 
@@ -1397,6 +1450,7 @@ pub fn compute_widget_hit_rects(
         (WidgetKind::Weather, Rect::default()),
         (WidgetKind::Clipboard, Rect::default()),
         (WidgetKind::Battery, Rect::default()),
+        (WidgetKind::Calendar, Rect::default()),
     ];
     let half_gap = WIDGET_ITEM_GAP * 0.5;
     for kind in WidgetKind::ALL {
@@ -1471,6 +1525,7 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
         WidgetKind::Weather => cfg.weather_widget_enabled,
         WidgetKind::Clipboard => cfg.clipboard_widget_enabled,
         WidgetKind::Battery => cfg.battery_widget_enabled,
+        WidgetKind::Calendar => cfg.calendar_widget_enabled,
     }
 }
 
@@ -1510,6 +1565,7 @@ pub fn measure_widget_width(
     kind: WidgetKind,
     weather: &WeatherData,
     clipboard: &ClipboardSnapshot,
+    calendar: &CalendarSnapshot,
 ) -> f32 {
     match kind {
         WidgetKind::Resource => match cfg.resource_style {
@@ -1624,6 +1680,17 @@ pub fn measure_widget_width(
                 BatteryWidgetStyle::DualRings => 90.0,
             }
         }
+        WidgetKind::Calendar => {
+            if !cfg.calendar_widget_enabled {
+                return 0.0;
+            }
+            let lbl = if calendar.compact_label.is_empty() {
+                "无日程"
+            } else {
+                calendar.compact_label.as_str()
+            };
+            (estimate_weather_text_width(lbl) + 6.0).clamp(38.0, 126.0)
+        }
     }
 }
 
@@ -1631,11 +1698,12 @@ pub fn measure_widgets_content_width(
     cfg: &AppConfig,
     weather: &WeatherData,
     clipboard: &ClipboardSnapshot,
+    calendar: &CalendarSnapshot,
 ) -> f32 {
     let mut total = 0.0f32;
     let mut count = 0usize;
     for kind in visible_widgets(cfg).into_iter().flatten() {
-        let w = measure_widget_width(cfg, kind, weather, clipboard);
+        let w = measure_widget_width(cfg, kind, weather, clipboard, calendar);
         if w > 0.0 {
             if count > 0 {
                 total += WIDGET_ITEM_GAP;
@@ -1651,8 +1719,9 @@ pub fn measure_widgets_extension_width(
     cfg: &AppConfig,
     weather: &WeatherData,
     clipboard: &ClipboardSnapshot,
+    calendar: &CalendarSnapshot,
 ) -> f32 {
-    let content = measure_widgets_content_width(cfg, weather, clipboard);
+    let content = measure_widgets_content_width(cfg, weather, clipboard, calendar);
     if content <= 0.0 {
         0.0
     } else {
@@ -1664,8 +1733,9 @@ pub fn measure_widgets_standalone_width(
     cfg: &AppConfig,
     weather: &WeatherData,
     clipboard: &ClipboardSnapshot,
+    calendar: &CalendarSnapshot,
 ) -> f32 {
-    let content = measure_widgets_content_width(cfg, weather, clipboard);
+    let content = measure_widgets_content_width(cfg, weather, clipboard, calendar);
     if content <= 0.0 {
         0.0
     } else {
@@ -1706,8 +1776,9 @@ impl WidgetAnimator {
     pub fn new(cfg: &AppConfig, stiffness: f32, bounce: f32) -> Self {
         let def_w = WeatherData::default();
         let def_c = ClipboardSnapshot::default();
-        let init_content = measure_widgets_content_width(cfg, &def_w, &def_c);
-        let init_ext = measure_widgets_extension_width(cfg, &def_w, &def_c);
+        let def_cal = CalendarSnapshot::default();
+        let init_content = measure_widgets_content_width(cfg, &def_w, &def_c, &def_cal);
+        let init_ext = measure_widgets_extension_width(cfg, &def_w, &def_c, &def_cal);
         let mut slot_x = [0.0f32; WidgetKind::COUNT];
         let mut slot_w = [0.0f32; WidgetKind::COUNT];
         let mut opacity = [0.0f32; WidgetKind::COUNT];
@@ -1715,7 +1786,7 @@ impl WidgetAnimator {
         let mut cursor = 0.0f32;
         let mut count = 0usize;
         for kind in visible_widgets(cfg).into_iter().flatten() {
-            let w = measure_widget_width(cfg, kind, &def_w, &def_c);
+            let w = measure_widget_width(cfg, kind, &def_w, &def_c, &def_cal);
             if w > 0.0 {
                 if count > 0 {
                     cursor += WIDGET_ITEM_GAP;
@@ -1767,6 +1838,7 @@ impl WidgetAnimator {
         cfg: &AppConfig,
         weather: &WeatherData,
         clipboard: &ClipboardSnapshot,
+        calendar: &CalendarSnapshot,
         side_mode: bool,
         standalone_mode: bool,
         dt: f32,
@@ -1780,7 +1852,7 @@ impl WidgetAnimator {
         let mut count = 0usize;
         if !side_mode {
             for kind in visible_widgets(cfg).into_iter().flatten() {
-                let w = measure_widget_width(cfg, kind, weather, clipboard);
+                let w = measure_widget_width(cfg, kind, weather, clipboard, calendar);
                 if w > 0.0 {
                     if count > 0 {
                         cursor += WIDGET_ITEM_GAP;
@@ -2347,6 +2419,9 @@ impl WidgetRenderer {
                 WidgetKind::Battery => {
                     self.draw_battery_widget(dc, brush, cfg, &snap.battery, slot, is_dark, item_alpha);
                 }
+                WidgetKind::Calendar => {
+                    self.draw_calendar_widget(dc, brush, &snap.calendar, slot, is_dark, item_alpha);
+                }
             }
         }
 
@@ -2376,8 +2451,13 @@ impl WidgetRenderer {
         clip_cat_slider_alpha: f32,
         clip_scroll: usize,
         battery_scroll: usize,
+        cal_view_ym: (i32, u8),
+        cal_selected_ymd: (i32, u8, u8),
+        cal_scroll: usize,
         clip_hover: ClipboardHit,
+        cal_hover: CalendarHit,
         clip_layout: &mut ClipboardCardLayout,
+        cal_layout: &mut CalendarCardLayout,
     ) {
         if alpha <= 0.01 || pill.w < 160.0 || pill.h < 90.0 {
             return;
@@ -2420,6 +2500,22 @@ impl WidgetRenderer {
                     is_dark,
                     alpha,
                     battery_scroll,
+                );
+            }
+            WidgetKind::Calendar => {
+                self.draw_expanded_calendar(
+                    dc,
+                    brush,
+                    cfg,
+                    &snap.calendar,
+                    pill,
+                    is_dark,
+                    alpha,
+                    cal_view_ym,
+                    cal_selected_ymd,
+                    cal_scroll,
+                    cal_hover,
+                    cal_layout,
                 );
             }
         }
@@ -3744,6 +3840,435 @@ impl WidgetRenderer {
                         None,
                     );
                 }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_calendar_widget(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cal: &CalendarSnapshot,
+        slot: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let fg = primary_text_color(is_dark, alpha);
+        let muted = secondary_text_color(is_dark, alpha);
+        let cy = slot.y + slot.h * 0.5;
+        let lbl = if cal.compact_label.is_empty() {
+            "无日程"
+        } else {
+            cal.compact_label.as_str()
+        };
+        self.draw_direct_text(
+            dc,
+            lbl,
+            &self.fmt_clip_row,
+            Rect {
+                x: slot.x + 2.0,
+                y: single_line_y(cy),
+                w: (slot.w - 4.0).max(28.0),
+                h: SINGLE_LINE_H,
+            },
+            brush,
+            if cal.has_upcoming { fg } else { muted },
+        );
+    }
+
+    /// Extra-Large pure-flat dual-column Calendar + Schedule card (1.5x Clipboard size, zero divider lines, zero glows).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_calendar(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        cal: &CalendarSnapshot,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+        view_ym: (i32, u8),
+        selected_ymd: (i32, u8, u8),
+        scroll_offset: usize,
+        hover: CalendarHit,
+        layout: &mut CalendarCardLayout,
+    ) {
+        layout.clear();
+        let fg = primary_text_color(is_dark, alpha);
+        let muted = secondary_text_color(is_dark, alpha);
+        let inv_bg = if is_dark {
+            rgba(0.96, 0.96, 0.97, 0.94 * alpha)
+        } else {
+            rgba(0.09, 0.09, 0.11, 0.92 * alpha)
+        };
+        let inv_fg = if is_dark {
+            rgba(0.07, 0.07, 0.09, 0.98 * alpha)
+        } else {
+            rgba(0.98, 0.98, 0.99, 0.98 * alpha)
+        };
+        let flat_surface = |hovered: bool| -> D2D1_COLOR_F {
+            let a = if hovered {
+                if is_dark { 0.12 } else { 0.09 }
+            } else if is_dark {
+                0.055
+            } else {
+                0.045
+            };
+            if is_dark {
+                rgba(1.0, 1.0, 1.0, a * alpha)
+            } else {
+                rgba(0.0, 0.0, 0.0, a * alpha)
+            }
+        };
+
+        let pad_x = 16.0;
+        let inner_w = (pill.w - pad_x * 2.0).max(240.0);
+        let (vy, vm) = view_ym;
+        let (sy, sm, sd) = selected_ymd;
+
+        // Top bar (strictly stops before pill.w - 44dp settings gear safe area)
+        let hdr_y = pill.y + 14.0;
+        let ym_label = format!("{}年{}月", vy, vm);
+        self.draw_direct_text(
+            dc,
+            &ym_label,
+            &self.fmt_exp_hdr_bold,
+            Rect { x: pill.x + pad_x, y: hdr_y, w: 96.0, h: 20.0 },
+            brush,
+            fg,
+        );
+
+        let btn_prev = Rect { x: pill.x + pad_x + 98.0, y: hdr_y, w: 24.0, h: 20.0 };
+        let btn_today = Rect { x: btn_prev.x + btn_prev.w + 4.0, y: hdr_y, w: 38.0, h: 20.0 };
+        let btn_next = Rect { x: btn_today.x + btn_today.w + 4.0, y: hdr_y, w: 24.0, h: 20.0 };
+        layout.zones.push((CalendarHit::PrevMonth, btn_prev));
+        layout.zones.push((CalendarHit::Today, btn_today));
+        layout.zones.push((CalendarHit::NextMonth, btn_next));
+
+        for (rect, label, hit_kind) in [
+            (btn_prev, "‹", CalendarHit::PrevMonth),
+            (btn_today, "今天", CalendarHit::Today),
+            (btn_next, "›", CalendarHit::NextMonth),
+        ] {
+            let bg = flat_surface(hover == hit_kind);
+            unsafe {
+                brush.SetColor(&bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: rect.d2d(), radiusX: 5.5, radiusY: 5.5 },
+                    brush,
+                );
+            }
+            self.draw_direct_text(
+                dc,
+                label,
+                &self.fmt_exp_btn,
+                Rect { y: rect.y - 0.5, ..rect },
+                brush,
+                if hover == hit_kind { fg } else { muted },
+            );
+        }
+
+        let events = cal.events_for_date(cfg, sy, sm, sd);
+        let wd_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+        let wd_str = wd_names[crate::calendar::weekday_mon0(sy, sm, sd) as usize];
+        let right_hdr = format!("{}月{}日 {} · {} 项", sm, sd, wd_str, events.len());
+        let right_end = pill.x + pill.w - 44.0;
+        let hdr_right_x = btn_next.x + btn_next.w + 10.0;
+        if right_end > hdr_right_x + 60.0 {
+            self.draw_direct_text(
+                dc,
+                &right_hdr,
+                &self.fmt_exp_right_sub,
+                Rect { x: hdr_right_x, y: hdr_y + 1.0, w: right_end - hdr_right_x, h: 18.0 },
+                brush,
+                muted,
+            );
+        }
+
+        // Dual-column body (strictly starts at y = pill.y + 44.0, clear of y = 12..36 settings gear!)
+        let body_top = pill.y + 44.0;
+        let body_h = (pill.h - 58.0).max(120.0);
+        let col_gap = 16.0;
+        let left_w = ((inner_w - col_gap) * 0.50).clamp(180.0, 290.0);
+        let right_x = pill.x + pad_x + left_w + col_gap;
+        let right_w = (pill.x + pill.w - pad_x - right_x).max(160.0);
+
+        // ---- Left column: pure-flat 7x6 month calendar (zero nested containers, zero divider lines) ----
+        let week_hdr_h = 18.0;
+        let cell_w = left_w / 7.0;
+        let cell_h = ((body_h - week_hdr_h) / 6.0).clamp(20.0, 34.0);
+        for (i, wlbl) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
+            self.draw_direct_text(
+                dc,
+                wlbl,
+                &self.fmt_exp_tiny_center,
+                Rect {
+                    x: pill.x + pad_x + (i as f32) * cell_w,
+                    y: body_top,
+                    w: cell_w,
+                    h: week_hdr_h,
+                },
+                brush,
+                muted,
+            );
+        }
+
+        let first_wd = crate::calendar::weekday_mon0(vy, vm, 1) as usize;
+        let dim = crate::calendar::days_in_month(vy, vm);
+        let event_mask = cal.month_event_mask(cfg, vy, vm);
+        let grid_top = body_top + week_hdr_h + 2.0;
+
+        for day in 1..=dim {
+            let slot_idx = first_wd + (day as usize - 1);
+            let row = slot_idx / 7;
+            let col = slot_idx % 7;
+            if row >= 6 {
+                break;
+            }
+            let cell = Rect {
+                x: pill.x + pad_x + (col as f32) * cell_w,
+                y: grid_top + (row as f32) * cell_h,
+                w: cell_w,
+                h: cell_h,
+            };
+            let hit = CalendarHit::SelectDay(day);
+            layout.zones.push((hit, cell));
+
+            let is_today = (vy, vm, day) == cal.today;
+            let is_sel = (vy, vm, day) == selected_ymd;
+            let is_hov = hover == hit;
+            let has_evt = (event_mask & (1u32 << day)) != 0;
+
+            let cx = cell.x + cell.w * 0.5;
+            let cy = cell.y + cell.h * 0.48;
+            let pill_r = (cell_h.min(cell_w) * 0.42).clamp(9.5, 13.0);
+
+            unsafe {
+                if is_sel {
+                    brush.SetColor(&inv_bg);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: pill_r,
+                            radiusY: pill_r,
+                        },
+                        brush,
+                    );
+                } else if is_hov {
+                    let hbg = flat_surface(true);
+                    brush.SetColor(&hbg);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: pill_r,
+                            radiusY: pill_r,
+                        },
+                        brush,
+                    );
+                }
+                if is_today && !is_sel {
+                    brush.SetColor(&fg);
+                    dc.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: pill_r,
+                            radiusY: pill_r,
+                        },
+                        brush,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+
+            let dtxt = format!("{}", day);
+            self.draw_direct_text(
+                dc,
+                &dtxt,
+                &self.fmt_single_center,
+                Rect { x: cell.x, y: cy - 8.5, w: cell.w, h: 17.0 },
+                brush,
+                if is_sel {
+                    inv_fg
+                } else if is_today {
+                    fg
+                } else if col >= 5 {
+                    muted
+                } else {
+                    fg
+                },
+            );
+
+            if has_evt {
+                unsafe {
+                    brush.SetColor(if is_sel { &inv_fg } else { &fg });
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cell.y + cell.h - 3.2 },
+                            radiusX: 1.6,
+                            radiusY: 1.6,
+                        },
+                        brush,
+                    );
+                }
+            }
+        }
+
+        // ---- Right column: schedule list for selected date (necessary flat low-opacity item blocks) ----
+        if events.is_empty() {
+            self.draw_direct_text(
+                dc,
+                "当天暂无日程",
+                &self.fmt_exp_center,
+                Rect {
+                    x: right_x,
+                    y: body_top + body_h * 0.44 - 10.0,
+                    w: right_w,
+                    h: 20.0,
+                },
+                brush,
+                muted,
+            );
+            self.draw_direct_text(
+                dc,
+                "在设置 → 日历日程中添加或订阅 ICS",
+                &self.fmt_exp_tiny_center,
+                Rect {
+                    x: right_x,
+                    y: body_top + body_h * 0.44 + 12.0,
+                    w: right_w,
+                    h: 16.0,
+                },
+                brush,
+                muted,
+            );
+            return;
+        }
+
+        let visible_slots = 6usize;
+        layout.max_scroll = events.len().saturating_sub(visible_slots);
+        let start = scroll_offset.min(layout.max_scroll);
+        let gap = 5.0;
+        let row_h = ((body_h - gap * 5.0) / 6.0).clamp(24.0, 32.0);
+        let has_scroll = layout.max_scroll > 0;
+        let list_w = if has_scroll { right_w - 6.0 } else { right_w };
+
+        for (slot_idx, ev) in events.iter().skip(start).take(visible_slots).enumerate() {
+            let rr = Rect {
+                x: right_x,
+                y: body_top + (slot_idx as f32) * (row_h + gap),
+                w: list_w,
+                h: row_h,
+            };
+            let hit = ev
+                .local_id
+                .map(CalendarHit::ToggleDone)
+                .unwrap_or(CalendarHit::None);
+            if hit != CalendarHit::None {
+                layout.zones.push((hit, rr));
+            }
+            let hovered = hit != CalendarHit::None && hover == hit;
+            let bg = flat_surface(hovered);
+            unsafe {
+                brush.SetColor(&bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: rr.d2d(), radiusX: 7.0, radiusY: 7.0 },
+                    brush,
+                );
+            }
+
+            let cy = rr.y + rr.h * 0.5;
+            // Flat monochrome checkbox circle
+            let chk_cx = rr.x + 13.0;
+            unsafe {
+                if ev.done {
+                    brush.SetColor(&fg);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: chk_cx, y: cy },
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        brush,
+                    );
+                } else {
+                    brush.SetColor(&muted);
+                    dc.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: chk_cx, y: cy },
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        brush,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+
+            let time_s = ev.time_label();
+            let time_x = rr.x + 24.0;
+            let time_w = 38.0;
+            self.draw_direct_text(
+                dc,
+                &time_s,
+                &self.fmt_exp_tiny_left,
+                Rect { x: time_x, y: rr.y, w: time_w, h: rr.h },
+                brush,
+                muted,
+            );
+
+            let tag_w = if ev.from_ics { 26.0 } else { 0.0 };
+            let title_x = time_x + time_w + 2.0;
+            let title_w = (rr.x + rr.w - title_x - tag_w - 8.0).max(40.0);
+            self.draw_direct_text(
+                dc,
+                &ev.title,
+                &self.fmt_clip_row,
+                Rect { x: title_x, y: rr.y - 0.5, w: title_w, h: rr.h },
+                brush,
+                if ev.done { muted } else { fg },
+            );
+
+            if ev.from_ics {
+                self.draw_direct_text(
+                    dc,
+                    "订阅",
+                    &self.fmt_exp_tiny_center,
+                    Rect { x: rr.x + rr.w - 30.0, y: rr.y, w: 26.0, h: rr.h },
+                    brush,
+                    muted,
+                );
+            }
+        }
+
+        if has_scroll {
+            let track_x = right_x + right_w - 2.2;
+            let thumb_h = (body_h * (visible_slots as f32 / events.len() as f32))
+                .clamp(18.0, body_h - 6.0);
+            let frac = start as f32 / layout.max_scroll.max(1) as f32;
+            let thumb_y = body_top + (body_h - thumb_h) * frac;
+            let thumb_col = if is_dark {
+                rgba(1.0, 1.0, 1.0, 0.26 * alpha)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.24 * alpha)
+            };
+            unsafe {
+                brush.SetColor(&thumb_col);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: track_x,
+                            top: thumb_y,
+                            right: track_x + 2.2,
+                            bottom: thumb_y + thumb_h,
+                        },
+                        radiusX: 1.1,
+                        radiusY: 1.1,
+                    },
+                    brush,
+                );
             }
         }
     }
@@ -6777,6 +7302,10 @@ fn compute_widget_cache_key(
         mix(&mut h, snap.battery.revision);
         mix(&mut h, snap.battery.devices.len() as u64);
     }
+    if cfg.calendar_widget_enabled {
+        mix(&mut h, snap.calendar.revision);
+        mix(&mut h, fnv_str(&snap.calendar.compact_label));
+    }
     for i in 0..WidgetKind::COUNT {
         mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);
         mix(&mut h, (anim.slot_w[i] * 4.0).round() as i64 as u64);
@@ -6894,23 +7423,25 @@ mod tests {
         let mut cfg = AppConfig::default();
         let w = WeatherData::default();
         let c = ClipboardSnapshot::default();
-        assert_eq!(measure_widgets_extension_width(&cfg, &w, &c), 0.0);
+        let cal = CalendarSnapshot::default();
+        assert_eq!(measure_widgets_extension_width(&cfg, &w, &c, &cal), 0.0);
 
         cfg.set_widget_enabled(WidgetKind::Resource, true);
-        let res_w = measure_widgets_extension_width(&cfg, &w, &c);
+        let res_w = measure_widgets_extension_width(&cfg, &w, &c, &cal);
         assert!(res_w > 120.0);
 
         cfg.set_widget_enabled(WidgetKind::Network, true);
-        let both_w = measure_widgets_extension_width(&cfg, &w, &c);
+        let both_w = measure_widgets_extension_width(&cfg, &w, &c, &cal);
         assert!(both_w > res_w + 40.0);
 
         cfg.set_widget_enabled(WidgetKind::Weather, true);
-        let three_w = measure_widgets_extension_width(&cfg, &w, &c);
+        let three_w = measure_widgets_extension_width(&cfg, &w, &c, &cal);
         assert!(three_w > both_w + 30.0);
 
         cfg.set_widget_enabled(WidgetKind::Clipboard, true);
         cfg.set_widget_enabled(WidgetKind::Battery, true);
-        let four_w = measure_widgets_extension_width(&cfg, &w, &c);
+        cfg.set_widget_enabled(WidgetKind::Calendar, true);
+        let four_w = measure_widgets_extension_width(&cfg, &w, &c, &cal);
         assert!(four_w > three_w + 15.0);
     }
 
@@ -6919,16 +7450,17 @@ mod tests {
         let mut cfg = AppConfig::default();
         let w = WeatherData::default();
         let c = ClipboardSnapshot::default();
+        let cal = CalendarSnapshot::default();
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Network, true);
 
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
-        let (f0, _) = anim.update(&cfg, &w, &c, false, false, 0.016, true);
+        let (f0, _) = anim.update(&cfg, &w, &c, &cal, false, false, 0.016, true);
         assert_eq!(f0.slot_x[WidgetKind::Resource.index()], 0.0);
         assert!(f0.slot_x[WidgetKind::Network.index()] > 120.0);
 
         assert!(cfg.move_widget_order(WidgetKind::Network, -1));
-        let (f1, active) = anim.update(&cfg, &w, &c, false, false, 0.016, true);
+        let (f1, active) = anim.update(&cfg, &w, &c, &cal, false, false, 0.016, true);
         assert!(active);
         assert!(f1.slot_x[WidgetKind::Resource.index()] > 0.0);
         assert!(f1.slot_x[WidgetKind::Resource.index()] < f0.slot_x[WidgetKind::Network.index()]);
@@ -6936,7 +7468,7 @@ mod tests {
 
         let mut final_frame = f1;
         for _ in 0..180 {
-            let (f, _) = anim.update(&cfg, &w, &c, false, false, 0.016, true);
+            let (f, _) = anim.update(&cfg, &w, &c, &cal, false, false, 0.016, true);
             final_frame = f;
         }
         assert!(final_frame.slot_x[WidgetKind::Network.index()].abs() < 0.2);
@@ -7080,15 +7612,17 @@ mod tests {
         let mut cfg = AppConfig::default();
         let w = WeatherData::default();
         let c = ClipboardSnapshot::default();
+        let cal = CalendarSnapshot::default();
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Network, true);
         cfg.set_widget_enabled(WidgetKind::Weather, true);
         cfg.set_widget_enabled(WidgetKind::Clipboard, true);
         cfg.set_widget_enabled(WidgetKind::Battery, true);
+        cfg.set_widget_enabled(WidgetKind::Calendar, true);
 
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
-        let (frame, _) = anim.update(&cfg, &w, &c, false, false, 0.016, false);
-        let pill = Rect { x: 100.0, y: 10.0, w: 420.0, h: 28.0 };
+        let (frame, _) = anim.update(&cfg, &w, &c, &cal, false, false, 0.016, false);
+        let pill = Rect { x: 100.0, y: 10.0, w: 500.0, h: 28.0 };
         let hits = compute_widget_hit_rects(frame, pill, false);
 
         // All 3 active widgets must have non-empty hit rects inside pill bounds

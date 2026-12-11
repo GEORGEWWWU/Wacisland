@@ -113,6 +113,7 @@ pub enum IslandEvent {
     MediaCmd(MediaCommand),
     SelectSession(String),
     SaveClipboardPinned(Vec<String>),
+    ToggleCalendarDone { id: u64, date_key: String },
 }
 
 /// Unified expanded page order across Media sessions, Idle card, and expandable functional widgets.
@@ -565,6 +566,9 @@ pub struct IslandWindow {
     clipboard_cat_alpha: Spring,
     clipboard_scroll: usize,
     battery_scroll: usize,
+    calendar_view_ym: (i32, u8),
+    calendar_selected_ymd: (i32, u8, u8),
+    calendar_scroll: usize,
     clipboard_was_expanded: bool,
     clipboard_was_enabled: bool,
     expanded_target: crate::widgets::ExpandedTarget,
@@ -823,6 +827,15 @@ impl IslandWindow {
                 clipboard_cat_alpha: Spring::new(0.0, 320.0, 0.0),
                 clipboard_scroll: 0,
                 battery_scroll: 0,
+                calendar_view_ym: {
+                    let (y, m, _, _) = crate::calendar::local_now();
+                    (y, m)
+                },
+                calendar_selected_ymd: {
+                    let (y, m, d, _) = crate::calendar::local_now();
+                    (y, m, d)
+                },
+                calendar_scroll: 0,
                 clipboard_was_expanded: false,
                 clipboard_was_enabled: cfg.clipboard_widget_enabled,
                 expanded_target: crate::widgets::ExpandedTarget::Base,
@@ -957,6 +970,20 @@ impl IslandWindow {
             };
             if next != self.battery_scroll {
                 self.battery_scroll = next;
+                self.dirty = true;
+            }
+        } else if self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Calendar)
+        {
+            let max_s = self.renderer.layout.calendar_layout.max_scroll;
+            let next = if delta < 0 {
+                (self.calendar_scroll + 1).min(max_s)
+            } else {
+                self.calendar_scroll.saturating_sub(1)
+            };
+            if next != self.calendar_scroll {
+                self.calendar_scroll = next;
                 self.dirty = true;
             }
         }
@@ -1759,7 +1786,8 @@ impl IslandWindow {
             | HitTarget::PrevSession
             | HitTarget::NextSession
             | HitTarget::AlbumArt
-            | HitTarget::Clipboard(_) => true,
+            | HitTarget::Clipboard(_)
+            | HitTarget::Calendar(_) => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
@@ -2073,6 +2101,48 @@ impl IslandWindow {
                         IslandEvent::None
                     }
                     ClipboardHit::None => IslandEvent::None,
+                }
+            }
+            HitTarget::Calendar(cal_hit) => {
+                use crate::widgets::CalendarHit;
+                match cal_hit {
+                    CalendarHit::PrevMonth => {
+                        self.calendar_view_ym =
+                            crate::calendar::shift_month(self.calendar_view_ym.0, self.calendar_view_ym.1, -1);
+                        self.calendar_scroll = 0;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    CalendarHit::NextMonth => {
+                        self.calendar_view_ym =
+                            crate::calendar::shift_month(self.calendar_view_ym.0, self.calendar_view_ym.1, 1);
+                        self.calendar_scroll = 0;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    CalendarHit::Today => {
+                        let (y, m, d, _) = crate::calendar::local_now();
+                        self.calendar_view_ym = (y, m);
+                        self.calendar_selected_ymd = (y, m, d);
+                        self.calendar_scroll = 0;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    CalendarHit::SelectDay(day) => {
+                        self.calendar_selected_ymd =
+                            (self.calendar_view_ym.0, self.calendar_view_ym.1, day);
+                        self.calendar_scroll = 0;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    CalendarHit::ToggleDone(id) => {
+                        let (y, m, d) = self.calendar_selected_ymd;
+                        IslandEvent::ToggleCalendarDone {
+                            id,
+                            date_key: crate::calendar::format_ymd(y, m, d),
+                        }
+                    }
+                    CalendarHit::None => IslandEvent::None,
                 }
             }
             HitTarget::PillBody => {
@@ -2562,6 +2632,7 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Weather => cfg.weather_widget_enabled,
                 crate::widgets::WidgetKind::Clipboard => cfg.clipboard_widget_enabled,
                 crate::widgets::WidgetKind::Battery => cfg.battery_widget_enabled,
+                crate::widgets::WidgetKind::Calendar => cfg.calendar_widget_enabled,
             };
             if side_mode || !enabled || !cfg.can_page_widget(wk) {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
@@ -2576,15 +2647,16 @@ impl IslandWindow {
             && cfg.idle_content == IdleContent::Blank;
         let weather_snap = &self.widget_monitor.snapshot().weather;
         let clip_snap = &self.widget_monitor.snapshot().clipboard;
+        let cal_snap = &self.widget_monitor.snapshot().calendar;
         let (compact_width, widget_base_w) = if widgets_visible {
             if standalone_widgets {
                 (
-                    crate::widgets::measure_widgets_standalone_width(cfg, weather_snap, clip_snap),
+                    crate::widgets::measure_widgets_standalone_width(cfg, weather_snap, clip_snap, cal_snap),
                     0.0,
                 )
             } else {
                 let ext =
-                    crate::widgets::measure_widgets_extension_width(cfg, weather_snap, clip_snap);
+                    crate::widgets::measure_widgets_extension_width(cfg, weather_snap, clip_snap, cal_snap);
                 let base = base_compact_width - if media.has_session { 0.0 } else { renderer::IDLE_WIDGET_RIGHT_TRIM };
                 (
                     (base + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0),
@@ -2633,9 +2705,15 @@ impl IslandWindow {
             };
             (width, height, MINI_SIZE * 0.5)
         } else if self.expanded_target
+            == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Calendar)
+        {
+            // Extra-Large Expanded Tier (1.5x Clipboard = 1.77x expanded_width x 261dp)
+            let cw = (cfg.expanded_width * 1.18 * 1.5).clamp(520.0, (mon_w_dip - 32.0).max(520.0));
+            (cw, 261.0, 28.0)
+        } else if self.expanded_target
             == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
         {
-            // Clipboard gets proportionally wider & taller card for clean multi-row text reading
+            // Large Expanded Tier (1.18x expanded_width x 174dp)
             let cw = (cfg.expanded_width * 1.18).clamp(360.0, (mon_w_dip - 32.0).max(360.0));
             (cw, 174.0, 28.0)
         } else if matches!(self.expanded_target, crate::widgets::ExpandedTarget::Widget(_)) {
@@ -2713,6 +2791,7 @@ impl IslandWindow {
             cfg,
             &self.widget_monitor.snapshot().weather,
             &self.widget_monitor.snapshot().clipboard,
+            &self.widget_monitor.snapshot().calendar,
             side_mode,
             standalone_widgets,
             dt,
@@ -2771,21 +2850,40 @@ impl IslandWindow {
             mon_w_dip
         };
         let needed_w = target_w.max(self.width_spring.value) + 28.0;
+        let needed_h = target_h.max(self.height_spring.value) + 26.0;
         let base_w = if side_mode {
             SIDE_CANVAS_W
         } else {
             MIN_CANVAS_W_DIP
         };
-        if needed_w > self.canvas_w_dip && self.canvas_w_dip < max_canvas_w {
-            let next_cw = (needed_w + 120.0).min(max_canvas_w);
+        let base_h = if side_mode {
+            self.canvas_h_dip
+        } else {
+            CANVAS_H_DIP
+        };
+        let max_canvas_h = if side_mode { base_h } else { 320.0 };
+        if (needed_w > self.canvas_w_dip && self.canvas_w_dip < max_canvas_w)
+            || (!side_mode && needed_h > self.canvas_h_dip && self.canvas_h_dip < max_canvas_h)
+        {
+            let next_cw = if needed_w > self.canvas_w_dip {
+                (needed_w + 120.0).min(max_canvas_w)
+            } else {
+                self.canvas_w_dip
+            };
+            let next_ch = if !side_mode && needed_h > self.canvas_h_dip {
+                (needed_h + 16.0).min(max_canvas_h)
+            } else {
+                self.canvas_h_dip
+            };
             self.canvas_shrink_eligible_at = None;
-            self.resize_surface(gpu, self.dpi, next_cw, self.canvas_h_dip);
+            self.resize_surface(gpu, self.dpi, next_cw, next_ch);
         } else if !morph_active
             && !self.lyric_transitioning
             && !self.dragging_seek
-            && self.canvas_w_dip > base_w
+            && (self.canvas_w_dip > base_w || (!side_mode && self.canvas_h_dip > base_h))
             && target_w <= base_w - 40.0
             && self.width_spring.value <= base_w - 40.0
+            && (side_mode || (target_h <= base_h - 28.0 && self.height_spring.value <= base_h - 28.0))
         {
             match self.canvas_shrink_eligible_at {
                 None => {
@@ -2794,7 +2892,7 @@ impl IslandWindow {
                 }
                 Some(deadline) if now >= deadline || !media.has_session => {
                     self.canvas_shrink_eligible_at = None;
-                    self.resize_surface(gpu, self.dpi, base_w, self.canvas_h_dip);
+                    self.resize_surface(gpu, self.dpi, base_w, base_h);
                     self.trim_after = Some(now + Duration::from_secs(1));
                 }
                 _ => {}
@@ -3001,6 +3099,9 @@ impl IslandWindow {
             self.clipboard_cat_alpha.value,
             self.clipboard_scroll,
             self.battery_scroll,
+            self.calendar_view_ym,
+            self.calendar_selected_ymd,
+            self.calendar_scroll,
             self.created_at.elapsed().as_secs_f32(),
             self.cover_transition,
             self.track_blur_pulse,

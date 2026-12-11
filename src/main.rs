@@ -19,6 +19,7 @@ mod update;
 mod weather;
 mod clipboard;
 mod battery;
+mod calendar;
 mod widgets;
 mod xiaoyu;
 
@@ -680,6 +681,21 @@ fn handle_island_event(
         IslandEvent::SaveClipboardPinned(pinned) => {
             app.cfg.clipboard_pinned = pinned;
             app.cfg.save();
+        }
+        IslandEvent::ToggleCalendarDone { id, date_key } => {
+            if let Some(item) = app.cfg.calendar_schedules.iter_mut().find(|s| s.id == id) {
+                if let Some(pos) = item.done_dates.iter().position(|d| d == &date_key) {
+                    item.done_dates.remove(pos);
+                } else {
+                    item.done_dates.push(date_key);
+                    if item.done_dates.len() > 32 {
+                        let drop_n = item.done_dates.len() - 32;
+                        item.done_dates.drain(0..drop_n);
+                    }
+                }
+                app.cfg.save();
+                app.island.mark_dirty();
+            }
         }
     }
 }
