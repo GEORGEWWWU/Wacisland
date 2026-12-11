@@ -478,7 +478,7 @@ impl Default for AppConfig {
             lyric_transition: LyricTransition::SlideBlur,
             lyric_transition_fallback: LyricTransition::SlideBlur,
             widget_order: Vec::new(),
-            sidebar_order: WidgetKind::ALL.to_vec(),
+            sidebar_order: WidgetKind::DEFAULT_SIDEBAR_ORDER.to_vec(),
             resource_widget_enabled: false,
             resource_expand_mode: WidgetExpandMode::Expandable,
             resource_show_cpu: true,
@@ -740,7 +740,12 @@ impl AppConfig {
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
         self.sync_widget_order();
         let mut order = Vec::with_capacity(WidgetKind::COUNT);
-        for kind in self.sidebar_order.iter().copied().chain(WidgetKind::ALL) {
+        for kind in self
+            .sidebar_order
+            .iter()
+            .copied()
+            .chain(WidgetKind::DEFAULT_SIDEBAR_ORDER)
+        {
             if !order.contains(&kind) { order.push(kind); }
         }
         self.sidebar_order = order;
@@ -880,11 +885,11 @@ mod tests {
             cfg.sidebar_order,
             [
                 WidgetKind::Weather,
+                WidgetKind::Calendar,
                 WidgetKind::Resource,
                 WidgetKind::Network,
-                WidgetKind::Clipboard,
                 WidgetKind::Battery,
-                WidgetKind::Calendar
+                WidgetKind::Clipboard
             ]
         );
         cfg.set_widget_enabled(WidgetKind::Resource, true);
@@ -894,7 +899,7 @@ mod tests {
         restored.sanitize();
         assert_eq!(restored.sidebar_order, cfg.sidebar_order);
         let legacy: AppConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.sidebar_order, WidgetKind::ALL);
+        assert_eq!(legacy.sidebar_order, WidgetKind::DEFAULT_SIDEBAR_ORDER);
     }
 
     #[test]

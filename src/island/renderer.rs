@@ -39,7 +39,7 @@ use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
 use super::side::{Side, SideShape, MINI_MEDIA_H, MINI_SIZE};
 use super::COMPACT_PILL_H;
 
-pub const MIN_CANVAS_W_DIP: f32 = 680.0;
+pub const MIN_CANVAS_W_DIP: f32 = 760.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
 pub const CANVAS_H_DIP: f32 = 224.0;
 pub const LYRIC_COUNTDOWN_CONTENT_W: f32 = 38.0;

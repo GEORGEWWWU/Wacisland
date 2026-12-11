@@ -342,6 +342,13 @@ impl ClipboardStore {
         }
     }
 
+    /// Ultra-cheap 50ns check for whether the OS clipboard sequence counter changed
+    /// since our last sync (catches missed `WM_CLIPBOARDUPDATE` from elevated apps).
+    pub fn has_sequence_changed(&self) -> bool {
+        let seq = get_clipboard_sequence_number();
+        seq != 0 && seq != self.last_seq
+    }
+
     /// Called directly from `WM_CLIPBOARDUPDATE` (0% polling overhead).
     pub fn on_clipboard_update(&mut self, max_items: usize) -> bool {
         let seq = get_clipboard_sequence_number();

@@ -1,7 +1,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::System::Diagnostics::Debug::{
     SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -10,8 +12,11 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static LAST_CLEANUP_SECS: AtomicU64 = AtomicU64::new(0);
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const LOG_RETENTION_SECS: u64 = 3 * 24 * 3600;
+const CLEANUP_CHECK_INTERVAL_SECS: u64 = 6 * 3600;
 
 pub fn log_path() -> PathBuf {
     if let Some(p) = LOG_PATH.get() {
@@ -33,11 +38,22 @@ pub fn init() {
 
     if let Ok(meta) = fs::metadata(&path) {
         if meta.len() >= MAX_LOG_BYTES {
-            let rotated = path.with_extension("log.1");
+            let st = unsafe { GetLocalTime() };
+            let stamp = format!(
+                "wacisland-{:04}{:02}{:02}-{:02}{:02}{:02}.log",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+            );
+            let rotated = path
+                .parent()
+                .map(|d| d.join(&stamp))
+                .unwrap_or_else(|| path.with_extension("log.1"));
             let _ = fs::remove_file(&rotated);
             let _ = fs::rename(&path, &rotated);
         }
     }
+
+    cleanup_expired_logs(&path);
+    LAST_CLEANUP_SECS.store(unix_now_secs(), Ordering::Relaxed);
 
     if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = LOG_FILE.set(Mutex::new(file));
@@ -108,11 +124,74 @@ fn timestamp_now() -> String {
 }
 
 fn write_line(level: &str, module: &str, msg: &str) {
+    let now_s = unix_now_secs();
+    let prev = LAST_CLEANUP_SECS.load(Ordering::Relaxed);
+    if now_s.saturating_sub(prev) >= CLEANUP_CHECK_INTERVAL_SECS
+        && LAST_CLEANUP_SECS
+            .compare_exchange(prev, now_s, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        if let Some(p) = LOG_PATH.get() {
+            cleanup_expired_logs(p);
+        }
+    }
     let line = format!("[{}] [{}] [{}] {}\r\n", timestamp_now(), level, module, msg);
     if let Some(lock) = LOG_FILE.get() {
         if let Ok(mut f) = lock.lock() {
             let _ = f.write_all(line.as_bytes());
             let _ = f.flush();
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_wacisland_log_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".log")
+        || lower.contains(".log.")
+        || (lower.starts_with("wacisland") && lower.contains("log"))
+}
+
+/// Removes rotated and legacy Wacisland log files older than 3 days (never deletes the active file).
+fn cleanup_expired_logs(active_path: &Path) {
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(LOG_RETENTION_SECS);
+    let mut dirs = Vec::new();
+    if let Some(log_dir) = active_path.parent() {
+        dirs.push(log_dir.to_path_buf());
+        if let Some(exe_dir) = log_dir.parent() {
+            // Also sweep legacy log files that older versions placed directly next to the exe
+            dirs.push(exe_dir.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p == active_path || !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_wacisland_log_filename(name) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if now.duration_since(modified).unwrap_or_default() >= max_age {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
         }
     }
 }

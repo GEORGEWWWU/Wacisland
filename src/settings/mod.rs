@@ -2586,9 +2586,16 @@ impl SettingsWindow {
             }
             ControlId::BtnOpenLogFile => {
                 let path = logger::log_path();
-                let wide = windows::core::HSTRING::from(path.as_os_str());
-                unsafe {
-                    ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOW);
+                if path.exists() {
+                    let arg = windows::core::HSTRING::from(format!("/select,\"{}\"", path.display()));
+                    unsafe {
+                        ShellExecuteW(None, w!("open"), w!("explorer.exe"), &arg, None, SW_SHOW);
+                    }
+                } else if let Some(dir) = path.parent() {
+                    let wide = windows::core::HSTRING::from(dir.as_os_str());
+                    unsafe {
+                        ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOW);
+                    }
                 }
                 SettingsAction::None
             }
@@ -5243,7 +5250,7 @@ impl SettingsWindow {
         self.zones.push(HitZone { id: ControlId::BtnOpenLogFile, rect: btn_log });
         self.zones.push(HitZone { id: ControlId::BtnResetDefaults, rect: btn_reset });
         draw_action_button(&self.dc, &mut self.svg, btn_dir, IconKind::Folder, "打开配置目录", false, self.hovered == Some(ControlId::BtnOpenConfigDir), theme, &self.fmt_btn);
-        draw_action_button(&self.dc, &mut self.svg, btn_log, IconKind::Log, "打开运行日志", false, self.hovered == Some(ControlId::BtnOpenLogFile), theme, &self.fmt_btn);
+        draw_action_button(&self.dc, &mut self.svg, btn_log, IconKind::Log, "定位运行日志", false, self.hovered == Some(ControlId::BtnOpenLogFile), theme, &self.fmt_btn);
         if self.reset_confirm_pending {
             draw_danger_button(
                 &self.dc,

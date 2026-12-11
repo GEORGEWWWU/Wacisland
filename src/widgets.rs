@@ -74,6 +74,15 @@ impl WidgetKind {
         Self::Battery,
         Self::Calendar,
     ];
+    /// Default order shown in the Settings sidebar: 日历日程、实时天气、资源监控、网络监控、设备电量、剪切板.
+    pub const DEFAULT_SIDEBAR_ORDER: [Self; Self::COUNT] = [
+        Self::Calendar,
+        Self::Weather,
+        Self::Resource,
+        Self::Network,
+        Self::Battery,
+        Self::Clipboard,
+    ];
 
     #[inline]
     pub const fn index(self) -> usize {

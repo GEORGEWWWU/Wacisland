@@ -22,7 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetCursorPos, GetWindowLongW, GetWindowRect, LoadCursorW, RegisterClassExW,
     SetCursor, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
     GWL_EXSTYLE, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SPI_GETCLIENTAREAANIMATION,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOREDRAW, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -558,10 +559,13 @@ pub struct IslandWindow {
     lyric_countdown_remaining: f32,
     lyric_karaoke_scan: Option<(usize, usize, f32)>,
     canvas_shrink_eligible_at: Option<Instant>,
+    last_screen_pill: Option<(f32, f32, f32, f32)>,
+    last_flicker_log_at: Option<Instant>,
     xiaoyu: XiaoyuController,
     widget_monitor: crate::widgets::WidgetMonitor,
     widget_anim: crate::widgets::WidgetAnimator,
     clipboard_store: crate::clipboard::ClipboardStore,
+    clipboard_resync_at: Option<Instant>,
     clipboard_filter: crate::clipboard::ClipboardFilter,
     clipboard_cat_pos: Spring,
     clipboard_cat_alpha: Spring,
@@ -821,10 +825,13 @@ impl IslandWindow {
                 lyric_countdown_remaining: 0.0,
                 lyric_karaoke_scan: None,
                 canvas_shrink_eligible_at: None,
+                last_screen_pill: None,
+                last_flicker_log_at: None,
                 xiaoyu,
                 widget_monitor,
                 widget_anim: crate::widgets::WidgetAnimator::new(cfg, k, bounce),
                 clipboard_store,
+                clipboard_resync_at: None,
                 clipboard_filter: crate::clipboard::ClipboardFilter::All,
                 clipboard_cat_pos: Spring::new(0.0, 340.0, 0.08),
                 clipboard_cat_alpha: Spring::new(0.0, 320.0, 0.0),
@@ -960,6 +967,10 @@ impl IslandWindow {
         if !cfg.clipboard_widget_enabled {
             return false;
         }
+        // Windows Win+V history service (`cbdhsvc`) often commits the newly copied item
+        // 100-350ms AFTER `WM_CLIPBOARDUPDATE` fires. Schedule an automatic one-shot resync
+        // so the compact island count updates immediately without needing to open the card!
+        self.clipboard_resync_at = Some(Instant::now() + Duration::from_millis(350));
         if self
             .clipboard_store
             .on_clipboard_update(cfg.clipboard_max_items as usize)
@@ -1442,7 +1453,7 @@ impl IslandWindow {
     }
 
     pub fn should_render_on_cursor_timer(&self, cfg: &AppConfig) -> bool {
-        self.frame_timer_ms == 0 && (cfg.performance_mode || !self.needs_continuous_render())
+        self.dirty || (self.frame_timer_ms == 0 && (cfg.performance_mode || !self.needs_continuous_render()))
     }
 
     /// True only during active morph/transition/drag bursts where trimming could cause micro-stutter.
@@ -1578,12 +1589,13 @@ impl IslandWindow {
                 win_y,
                 w_px,
                 h_px,
-                SWP_NOACTIVATE | SWP_NOZORDER,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
             );
             self.composition.resize(w_px as f32, h_px as f32);
             self.renderer.set_canvas_dpi(target_dpi);
             self.last_region = None;
             self.side_outline = None;
+            self.last_screen_pill = None;
             self.dirty = true;
             logger::info(
                 "ISLAND",
@@ -1650,6 +1662,32 @@ impl IslandWindow {
                 || self.expanded
             {
                 self.dirty = true;
+            }
+        }
+        if cfg.clipboard_widget_enabled {
+            let resync_due = self
+                .clipboard_resync_at
+                .is_some_and(|at| Instant::now() >= at);
+            if resync_due {
+                self.clipboard_resync_at = None;
+                if self
+                    .clipboard_store
+                    .sync_from_system(cfg.clipboard_max_items as usize)
+                {
+                    self.widget_monitor
+                        .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                    self.dirty = true;
+                }
+            } else if self.clipboard_store.has_sequence_changed() {
+                self.clipboard_resync_at = Some(Instant::now() + Duration::from_millis(350));
+                if self
+                    .clipboard_store
+                    .on_clipboard_update(cfg.clipboard_max_items as usize)
+                {
+                    self.widget_monitor
+                        .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                    self.dirty = true;
+                }
             }
         }
         if !cfg.island_position.is_side()
@@ -3000,10 +3038,28 @@ impl IslandWindow {
                 self.canvas_h_dip
             };
             self.canvas_shrink_eligible_at = None;
+            logger::info(
+                "FLICKER",
+                &format!(
+                    "Canvas grow {:.0}x{:.0} -> {:.0}x{:.0} (target={:.0}x{:.0} morph={} xiaoyu={})",
+                    self.canvas_w_dip,
+                    self.canvas_h_dip,
+                    next_cw,
+                    next_ch,
+                    target_w,
+                    target_h,
+                    morph_active,
+                    self.xiaoyu.is_visible()
+                ),
+            );
             self.resize_surface(gpu, self.dpi, next_cw, next_ch);
         } else if !morph_active
             && !self.lyric_transitioning
             && !self.dragging_seek
+            && !self.expanded
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && !self.xiaoyu.is_visible()
             && (self.canvas_w_dip > base_w || (!side_mode && self.canvas_h_dip > base_h))
             && target_w <= base_w - 40.0
             && self.width_spring.value <= base_w - 40.0
@@ -3014,8 +3070,15 @@ impl IslandWindow {
                     self.canvas_shrink_eligible_at =
                         Some(now + Duration::from_secs(CANVAS_SHRINK_COOLDOWN_SECS));
                 }
-                Some(deadline) if now >= deadline || !media.has_session => {
+                Some(deadline) if now >= deadline => {
                     self.canvas_shrink_eligible_at = None;
+                    logger::info(
+                        "FLICKER",
+                        &format!(
+                            "Canvas cooldown shrink {:.0}x{:.0} -> {:.0}x{:.0}",
+                            self.canvas_w_dip, self.canvas_h_dip, base_w, base_h
+                        ),
+                    );
                     self.resize_surface(gpu, self.dpi, base_w, base_h);
                     self.trim_after = Some(now + Duration::from_secs(1));
                 }
@@ -3249,10 +3312,63 @@ impl IslandWindow {
             liquid_glass_prepass,
         );
 
+        // Detect & log any abnormal single-frame screen-space pill jump for flicker diagnosis
+        if let Some(wr) = {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(self.hwnd, &mut r).ok().map(|_| r) }
+        } {
+            let cur = (
+                wr.left as f32 + pixels.x + pixels.w * 0.5,
+                wr.top as f32 + pixels.y,
+                pixels.w,
+                pixels.h,
+            );
+            if let Some((pcx, py, pw, ph)) = self.last_screen_pill {
+                let dcx = (cur.0 - pcx).abs();
+                let dy = (cur.1 - py).abs();
+                if (dcx > 12.0 || dy > 12.0)
+                    && self
+                        .last_flicker_log_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                {
+                    self.last_flicker_log_at = Some(now);
+                    logger::warn(
+                        "FLICKER",
+                        &format!(
+                            "Screen pill jump dcx={:.1}px dy={:.1}px dw={:.1}px dh={:.1}px canvas={:.0}x{:.0} morph_t={:.2} track_blur={:.2} xiaoyu={}",
+                            dcx,
+                            dy,
+                            cur.2 - pw,
+                            cur.3 - ph,
+                            self.canvas_w_dip,
+                            self.canvas_h_dip,
+                            morph_t,
+                            self.track_blur_pulse,
+                            self.xiaoyu.is_visible()
+                        ),
+                    );
+                }
+            }
+            self.last_screen_pill = Some(cur);
+        }
+
         // Non-blocking Present(0, 0) for CreateSwapChainForComposition:
         // DWM composites the surface on hardware VSync, and main() paces continuous animation
         // with DwmFlush(). This guarantees wndproc / mouse / settings NEVER stall on Present!
         let present_hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        if present_hr.is_err()
+            && present_hr != DXGI_ERROR_DEVICE_REMOVED
+            && present_hr != DXGI_ERROR_DEVICE_RESET
+            && self
+                .last_flicker_log_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.last_flicker_log_at = Some(now);
+            logger::warn(
+                "FLICKER",
+                &format!("SwapChain Present abnormal HRESULT=0x{:08X}", present_hr.0 as u32),
+            );
+        }
         self.trim_after = Some(now + Duration::from_secs(8));
 
         if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {

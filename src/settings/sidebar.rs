@@ -16,7 +16,11 @@ pub(super) struct Sidebar {
 impl Sidebar {
     pub fn new(order: &[WidgetKind]) -> Self {
         let mut normalized = Vec::with_capacity(WidgetKind::COUNT);
-        for kind in order.iter().copied().chain(WidgetKind::ALL) {
+        for kind in order
+            .iter()
+            .copied()
+            .chain(WidgetKind::DEFAULT_SIDEBAR_ORDER)
+        {
             if !normalized.contains(&kind) {
                 normalized.push(kind);
             }
@@ -132,11 +136,11 @@ mod tests {
             s.order,
             [
                 WidgetKind::Weather,
+                WidgetKind::Calendar,
                 WidgetKind::Resource,
                 WidgetKind::Network,
-                WidgetKind::Clipboard,
                 WidgetKind::Battery,
-                WidgetKind::Calendar
+                WidgetKind::Clipboard
             ]
         );
         s.begin(WidgetKind::Weather, TOP);
