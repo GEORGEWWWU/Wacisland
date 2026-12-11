@@ -1771,7 +1771,44 @@ impl IslandWindow {
         let in_expand_bridge = if self.expanded && cfg.collapse_trigger == CollapseTrigger::Leave {
             if let Some(bridge) = self.expand_hover_bridge {
                 let pad = (3.0 * scale).round() as i32;
-                let hit = point_in_screen_rect(pt.x, pt.y, bridge, pad);
+                let expanded_rect = if !cfg.island_position.is_side()
+                    && layout.pill.w > 1.0
+                    && layout.pill.h > 1.0
+                {
+                    let cx = layout.pill.x + layout.pill.w * 0.5;
+                    let ew = if self.morph_spring.target > 0.5 && self.width_spring.target > 1.0 {
+                        self.width_spring.target
+                    } else {
+                        layout.pill.w
+                    };
+                    let eh = if self.morph_spring.target > 0.5 && self.height_spring.target > 1.0 {
+                        self.height_spring.target.max(layout.pill.h)
+                    } else {
+                        layout.pill.h
+                    };
+                    let ex = cx - ew * 0.5;
+                    let ey = match cfg.island_position {
+                        IslandPosition::Bottom => layout.pill.y + layout.pill.h - eh,
+                        _ => layout.pill.y,
+                    };
+                    Some(RECT {
+                        left: wr.left + (ex * scale).round() as i32,
+                        top: wr.top + (ey * scale).round() as i32,
+                        right: wr.left + ((ex + ew) * scale).round() as i32,
+                        bottom: wr.top + ((ey + eh) * scale).round() as i32,
+                    })
+                } else {
+                    None
+                };
+                let is_bottom = cfg.island_position == IslandPosition::Bottom;
+                let hit = point_in_expand_bridge(
+                    pt.x,
+                    pt.y,
+                    bridge,
+                    expanded_rect,
+                    is_bottom,
+                    pad,
+                );
                 if !hit {
                     self.expand_hover_bridge = None;
                 }
@@ -1782,6 +1819,11 @@ impl IslandWindow {
         } else {
             false
         };
+        let in_pager_keep_zone = self.expanded
+            && cfg.collapse_trigger == CollapseTrigger::Leave
+            && !cfg.island_position.is_side()
+            && point_in_pager_keep_margin(layout, lx, ly, PAGER_OUTER_KEEP_MARGIN_DIP);
+        let in_keep_alive = in_expand_bridge || in_pager_keep_zone;
 
         if inside || self.dragging_seek {
             self.outside_mouse_down = false;
@@ -1839,7 +1881,7 @@ impl IslandWindow {
                 self.hover_target = HitTarget::None;
                 self.pressed_target = HitTarget::None;
                 self.hover_enter_at = None;
-                self.hover_leave_at = if in_expand_bridge {
+                self.hover_leave_at = if in_keep_alive {
                     None
                 } else {
                     Some(Instant::now())
@@ -1849,7 +1891,7 @@ impl IslandWindow {
             if self.expanded {
                 match cfg.collapse_trigger {
                     CollapseTrigger::Leave => {
-                        if in_expand_bridge {
+                        if in_keep_alive {
                             self.hover_leave_at = None;
                         } else {
                             let t_leave = *self.hover_leave_at.get_or_insert_with(Instant::now);
@@ -3882,10 +3924,102 @@ mod pager_tests {
             right: 1180,
             bottom: 36,
         };
+        let expanded_card = RECT {
+            left: 860,
+            top: 8,
+            right: 1060,
+            bottom: 150,
+        };
         // Stationary cursor on right wing stays inside bridge (with 3px pad)
         assert!(point_in_screen_rect(1170, 20, compact_wing, 3));
-        // Moving down below the compact wing exits the bridge cleanly
-        assert!(!point_in_screen_rect(1170, 50, compact_wing, 3));
+        // Diagonal corridor inside left & right triangles stays retained while moving to expanded card
+        assert!(point_in_expand_bridge(
+            820,
+            70,
+            compact_wing,
+            Some(expanded_card),
+            false,
+            3
+        ));
+        assert!(point_in_expand_bridge(
+            1100,
+            70,
+            compact_wing,
+            Some(expanded_card),
+            false,
+            3
+        ));
+        // Below the diagonal hypotenuse exits the bridge cleanly
+        assert!(!point_in_expand_bridge(
+            750,
+            120,
+            compact_wing,
+            Some(expanded_card),
+            false,
+            3
+        ));
+        assert!(!point_in_expand_bridge(
+            1170,
+            120,
+            compact_wing,
+            Some(expanded_card),
+            false,
+            3
+        ));
+        // Bottom island mirrors triangles upward
+        let bottom_compact = RECT {
+            left: 740,
+            top: 1044,
+            right: 1180,
+            bottom: 1072,
+        };
+        let bottom_expanded = RECT {
+            left: 860,
+            top: 930,
+            right: 1060,
+            bottom: 1072,
+        };
+        assert!(point_in_expand_bridge(
+            820,
+            1000,
+            bottom_compact,
+            Some(bottom_expanded),
+            true,
+            3
+        ));
+        assert!(!point_in_expand_bridge(
+            750,
+            950,
+            bottom_compact,
+            Some(bottom_expanded),
+            true,
+            3
+        ));
+        // Pager outer 10dp keep-alive margin retains slight overshoot outside prev/next buttons
+        let mut layout = renderer::IslandLayout::default();
+        layout.pill = renderer::Rect {
+            x: 100.0,
+            y: 10.0,
+            w: 320.0,
+            h: 142.0,
+        };
+        layout.btn_page_prev = renderer::Rect {
+            x: 101.0,
+            y: 64.0,
+            w: 14.0,
+            h: 34.0,
+        };
+        layout.btn_page_next = renderer::Rect {
+            x: 405.0,
+            y: 64.0,
+            w: 14.0,
+            h: 34.0,
+        };
+        assert!(point_in_pager_keep_margin(&layout, 92.0, 80.0, 10.0));
+        assert!(point_in_pager_keep_margin(&layout, 428.0, 80.0, 10.0));
+        assert!(!point_in_pager_keep_margin(&layout, 88.0, 80.0, 10.0));
+        assert!(!point_in_pager_keep_margin(&layout, 432.0, 80.0, 10.0));
+        assert!(!point_in_pager_keep_margin(&layout, 95.0, 20.0, 10.0));
         // Micro-jitter <= 3px does not clear collapse anchor, deliberate move >= 4px does
         assert!(!cursor_moved_beyond((1170, 20), (1172, 21), 4));
         assert!(cursor_moved_beyond((1170, 20), (1174, 20), 4));
@@ -3926,9 +4060,104 @@ mod pager_tests {
     }
 }
 
+const PAGER_OUTER_KEEP_MARGIN_DIP: f32 = 10.0;
+
 #[inline]
 fn point_in_screen_rect(x: i32, y: i32, r: RECT, pad: i32) -> bool {
     x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
+}
+
+/// Checks whether `(x, y)` lies inside the pre-expand compact pill footprint or the left/right
+/// diagonal safe triangles connecting the compact wings to the expanded card's outer corners.
+fn point_in_expand_bridge(
+    x: i32,
+    y: i32,
+    bridge: RECT,
+    expanded: Option<RECT>,
+    is_bottom: bool,
+    pad: i32,
+) -> bool {
+    if point_in_screen_rect(x, y, bridge, pad) {
+        return true;
+    }
+    let Some(exp) = expanded else {
+        return false;
+    };
+    let b_left = bridge.left - pad;
+    let b_right = bridge.right + pad;
+    let b_top = bridge.top - pad;
+    let b_bottom = bridge.bottom + pad;
+    let e_left = exp.left - pad;
+    let e_right = exp.right + pad;
+    let e_top = exp.top - pad;
+    let e_bottom = exp.bottom + pad;
+
+    if !is_bottom {
+        let dy = e_bottom - b_bottom;
+        if dy > 0 && y >= b_bottom && y <= e_bottom {
+            let t = (y - b_bottom) as f32 / dy as f32;
+            if b_left < e_left {
+                let min_x = b_left as f32 + t * (e_left - b_left) as f32;
+                if (x as f32) >= min_x && x <= e_left {
+                    return true;
+                }
+            }
+            if b_right > e_right {
+                let max_x = b_right as f32 + t * (e_right - b_right) as f32;
+                if x >= e_right && (x as f32) <= max_x {
+                    return true;
+                }
+            }
+        }
+    } else {
+        let dy = b_top - e_top;
+        if dy > 0 && y >= e_top && y <= b_top {
+            let t = (b_top - y) as f32 / dy as f32;
+            if b_left < e_left {
+                let min_x = b_left as f32 + t * (e_left - b_left) as f32;
+                if (x as f32) >= min_x && x <= e_left {
+                    return true;
+                }
+            }
+            if b_right > e_right {
+                let max_x = b_right as f32 + t * (e_right - b_right) as f32;
+                if x >= e_right && (x as f32) <= max_x {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Retains expanded state when the cursor overshoots up to `margin` DIPs outside a visible pager button.
+#[inline]
+fn point_in_pager_keep_margin(
+    layout: &renderer::IslandLayout,
+    lx: f32,
+    ly: f32,
+    margin: f32,
+) -> bool {
+    let pill_top = layout.pill.y;
+    let pill_bottom = layout.pill.y + layout.pill.h;
+    let prev = layout.btn_page_prev;
+    if prev.w > 0.0 && prev.h > 0.0 {
+        let y0 = (prev.y - 6.0).max(pill_top);
+        let y1 = (prev.y + prev.h + 6.0).min(pill_bottom);
+        if ly >= y0 && ly <= y1 && lx >= layout.pill.x - margin && lx <= layout.pill.x + 2.0 {
+            return true;
+        }
+    }
+    let next = layout.btn_page_next;
+    if next.w > 0.0 && next.h > 0.0 {
+        let y0 = (next.y - 6.0).max(pill_top);
+        let y1 = (next.y + next.h + 6.0).min(pill_bottom);
+        let pill_right = layout.pill.x + layout.pill.w;
+        if ly >= y0 && ly <= y1 && lx >= pill_right - 2.0 && lx <= pill_right + margin {
+            return true;
+        }
+    }
+    false
 }
 
 fn step_passthrough_fade(current: f32, target: f32, dt: f32, motion_enabled: bool) -> (f32, f32, bool) {
