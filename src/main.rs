@@ -46,12 +46,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
     RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION,
-    HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-    SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS, WM_ACTIVATE, WM_CLOSE,
-    WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
-    WM_WINDOWPOSCHANGING,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE,
+    PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 use crate::audio::AudioSpectrum;
@@ -735,6 +735,7 @@ unsafe extern "system" fn island_wndproc(
     }
 
     let mut handled = false;
+    let mut custom_result: Option<LRESULT> = None;
     let mut pending_menu: Option<Option<(i32, i32)>> = None;
 
     APP.with(|cell| {
@@ -949,6 +950,19 @@ unsafe extern "system" fn island_wndproc(
                 app.schedule_memory_trim(3);
                 handled = true;
             }
+            WM_NCHITTEST => {
+                // Keep any outer visual-only effects (e.g. Toast cosmic comet border)
+                // strictly outside the interactive hit region of the island.
+                let inside = app
+                    .island
+                    .point_inside_pill(loword_i32(lparam), hiword_i32(lparam));
+                custom_result = Some(LRESULT(if inside {
+                    HTCLIENT as isize
+                } else {
+                    HTTRANSPARENT as isize
+                }));
+                handled = true;
+            }
             WM_MOUSEMOVE => {
                 app.island.on_mouse_move(loword_i32(lparam), hiword_i32(lparam));
                 app.island.apply_cursor(&app.cfg);
@@ -1145,7 +1159,9 @@ unsafe extern "system" fn island_wndproc(
         });
     }
 
-    if handled {
+    if let Some(res) = custom_result {
+        res
+    } else if handled {
         LRESULT(0)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)

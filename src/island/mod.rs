@@ -1585,6 +1585,19 @@ impl IslandWindow {
         }
     }
 
+    /// Returns true only when screen coordinates fall inside the actual island pill
+    /// (excludes outer visual-only halos such as the Toast cosmic comet border).
+    pub fn point_inside_pill(&self, x_scr: i32, y_scr: i32) -> bool {
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut wr).is_err() } {
+            return true;
+        }
+        let scale = (self.dpi / 96.0).max(0.5);
+        let lx = (x_scr - wr.left) as f32 / scale;
+        let ly = (y_scr - wr.top) as f32 / scale;
+        self.renderer.layout.pill.contains(lx, ly)
+    }
+
     /// Keeps input within the pill pixels without clipping fractional visual alpha.
     fn sync_window_rgn(
         &mut self,
@@ -1592,16 +1605,18 @@ impl IslandWindow {
         radius: f32,
         material: GlassMaterial,
         side: Option<Side>,
+        comet_margin_dip: f32,
     ) {
         // The side scan already rounds its full silhouette outward, including
         // the two concave fillets. Inflating the body here would admit empty
         // corner pixels into the HWND during fractional-DPI morphs.
+        let scale = self.dpi / 96.0;
         let padding = if side.is_some() {
             0.0
         } else {
-            region_padding(&self.composition, material)
+            region_padding(&self.composition, material) + comet_margin_dip * scale
         };
-        let region = pixel_region(pill, radius, self.dpi / 96.0, padding, side);
+        let region = pixel_region(pill, radius, scale, padding, side);
         let redraw = self.composition.uses_hwnd_acrylic();
         if self.last_region != Some(region)
             && apply_window_region(self.hwnd, region, &mut self.region_buffer, redraw)
@@ -3087,7 +3102,8 @@ impl IslandWindow {
             pixels.h,
             corner_r * scale,
         );
-        self.sync_window_rgn(pill, corner_r, cfg.material, side);
+        let comet_margin_dip = if !side_mode && toast_comet_active { 18.0 } else { 0.0 };
+        self.sync_window_rgn(pill, corner_r, cfg.material, side, comet_margin_dip);
         self.sync_capture_exclusion(cfg);
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
             if passthrough_opacity <= 0.001 {
