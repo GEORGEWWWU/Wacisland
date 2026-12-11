@@ -3859,7 +3859,80 @@ impl WidgetRenderer {
                         self.round_stroke.as_ref(),
                     );
                 }
-                BatteryDeviceKind::Gamepad | BatteryDeviceKind::Generic => {
+                BatteryDeviceKind::Gamepad => {
+                    let w = r * 1.65;
+                    let h = r * 1.05;
+                    dc.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - w * 0.5,
+                                top: cy - h * 0.5,
+                                right: cx + w * 0.5,
+                                bottom: cy + h * 0.5,
+                            },
+                            radiusX: h * 0.48,
+                            radiusY: h * 0.48,
+                        },
+                        brush,
+                        sw,
+                        None,
+                    );
+                    if r >= 4.0 {
+                        let dpad_x = cx - w * 0.22;
+                        let dpad_r = r * 0.20;
+                        let inner_sw = (sw * 0.85).max(0.85);
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: dpad_x - dpad_r, y: cy },
+                            D2D_POINT_2F { x: dpad_x + dpad_r, y: cy },
+                            brush,
+                            inner_sw,
+                            self.round_stroke.as_ref(),
+                        );
+                        dc.DrawLine(
+                            D2D_POINT_2F { x: dpad_x, y: cy - dpad_r },
+                            D2D_POINT_2F { x: dpad_x, y: cy + dpad_r },
+                            brush,
+                            inner_sw,
+                            self.round_stroke.as_ref(),
+                        );
+                        let dot = (r * 0.115).clamp(0.55, 0.9);
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx + w * 0.17, y: cy - h * 0.13 },
+                                radiusX: dot,
+                                radiusY: dot,
+                            },
+                            brush,
+                        );
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx + w * 0.29, y: cy + h * 0.12 },
+                                radiusX: dot,
+                                radiusY: dot,
+                            },
+                            brush,
+                        );
+                    } else {
+                        let dot = (r * 0.18).clamp(0.55, 0.75);
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx - w * 0.20, y: cy },
+                                radiusX: dot,
+                                radiusY: dot,
+                            },
+                            brush,
+                        );
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx + w * 0.20, y: cy },
+                                radiusX: dot,
+                                radiusY: dot,
+                            },
+                            brush,
+                        );
+                    }
+                }
+                BatteryDeviceKind::Generic => {
                     dc.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
