@@ -1415,7 +1415,13 @@ unsafe extern "system" fn settings_wndproc(
                 ) as u16
                     & 0x8000)
                     != 0;
-                let (ui_changed, cfg_changed) = sw.on_keydown(wparam.0 as u32, ctrl, &mut app.cfg);
+                let shift = (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
+                ) as u16
+                    & 0x8000)
+                    != 0;
+                let (ui_changed, cfg_changed) =
+                    sw.on_keydown(wparam.0 as u32, ctrl, shift, &mut app.cfg);
                 if cfg_changed {
                     let snap = app.smtc.snapshot();
                     app.island.mark_dirty();

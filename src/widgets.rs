@@ -1568,14 +1568,14 @@ fn estimate_calendar_text_width(text: &str) -> f32 {
     for ch in text.chars() {
         if ch.is_ascii() {
             w += match ch {
-                ' ' | '.' | ':' => 3.8,
-                'm' | 'w' | 'M' | 'W' => 10.6,
-                _ => 7.4,
+                ' ' | '.' | ':' => 3.5,
+                'm' | 'w' | 'M' | 'W' => 9.8,
+                _ => 6.6,
             };
         } else if ch == '…' {
-            w += 10.0;
+            w += 9.5;
         } else {
-            w += 12.2;
+            w += 11.5;
         }
     }
     w
@@ -1710,12 +1710,12 @@ pub fn measure_widget_width(
             } else {
                 calendar.compact_label.as_str()
             };
-            let title_w = estimate_calendar_text_width(lbl).min(80.0);
+            let title_w = estimate_calendar_text_width(lbl).min(72.0);
             if calendar.compact_suffix.is_empty() {
-                (title_w + 6.0).clamp(40.0, 96.0)
+                (title_w + 6.0).clamp(38.0, 90.0)
             } else {
-                let suf_w = estimate_calendar_text_width(&calendar.compact_suffix) + 4.0;
-                (title_w + 5.0 + suf_w + 6.0).clamp(64.0, 148.0)
+                let suf_w = estimate_calendar_text_width(&calendar.compact_suffix);
+                (title_w + 5.0 + suf_w + 6.0).clamp(52.0, 134.0)
             }
         }
     }
@@ -2071,6 +2071,7 @@ impl CachedText {
 pub struct WidgetRenderer {
     weather_svg: std::cell::RefCell<crate::gfx::svg::SvgIconCache>,
     d2d_factory: Option<ID2D1Factory>,
+    dwrite_factory: windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     fmt_single_lead: IDWriteTextFormat,
     fmt_single_trail: IDWriteTextFormat,
     fmt_dual_center: IDWriteTextFormat,
@@ -2288,6 +2289,7 @@ impl WidgetRenderer {
         Ok(Self {
             weather_svg: std::cell::RefCell::new(crate::gfx::svg::SvgIconCache::new()),
             d2d_factory,
+            dwrite_factory: gpu.dwrite_factory.clone(),
             fmt_single_lead,
             fmt_single_trail,
             fmt_dual_center,
@@ -3895,7 +3897,7 @@ impl WidgetRenderer {
             self.draw_direct_text(
                 dc,
                 lbl,
-                &self.fmt_clip_row,
+                &self.fmt_single_center,
                 Rect {
                     x: slot.x + 2.0,
                     y: single_line_y(cy),
@@ -3906,19 +3908,26 @@ impl WidgetRenderer {
                 if cal.has_upcoming { fg } else { muted },
             );
         } else {
-            // Reserve full unclipped width for countdown suffix (e.g. "24m后") on the right;
-            // only the schedule title on the left may ellipsis-truncate.
-            let suf_w = (estimate_calendar_text_width(&cal.compact_suffix) + 4.0)
-                .min((slot.w - 22.0).max(28.0));
-            let title_w = (slot.w - suf_w - 8.0).max(16.0);
+            // Measure exact DirectWrite glyph widths so title and countdown sit snugly 5dp apart
+            // with zero awkward gap, while countdown is guaranteed 100% unclipped.
+            let gap = 5.0;
+            let suf_w = self
+                .measure_text_width(&cal.compact_suffix, &self.fmt_single_lead, 72.0)
+                .clamp(22.0, (slot.w - 22.0).max(22.0));
+            let max_title_w = (slot.w - suf_w - gap - 4.0).max(16.0);
+            let actual_title_w = self
+                .measure_text_width(lbl, &self.fmt_clip_row, max_title_w)
+                .min(max_title_w);
+            let total_w = actual_title_w + gap + suf_w;
+            let start_x = slot.x + ((slot.w - total_w) * 0.5).max(2.0);
             self.draw_direct_text(
                 dc,
                 lbl,
                 &self.fmt_clip_row,
                 Rect {
-                    x: slot.x + 2.0,
+                    x: start_x,
                     y: single_line_y(cy),
-                    w: title_w,
+                    w: actual_title_w + 1.5,
                     h: SINGLE_LINE_H,
                 },
                 brush,
@@ -3927,11 +3936,11 @@ impl WidgetRenderer {
             self.draw_direct_text(
                 dc,
                 &cal.compact_suffix,
-                &self.fmt_single_trail,
+                &self.fmt_single_lead,
                 Rect {
-                    x: slot.x + slot.w - suf_w - 2.0,
+                    x: start_x + actual_title_w + gap,
                     y: single_line_y(cy),
-                    w: suf_w,
+                    w: suf_w + 2.0,
                     h: SINGLE_LINE_H,
                 },
                 brush,
@@ -4445,8 +4454,8 @@ impl WidgetRenderer {
             self.draw_direct_text(
                 dc,
                 &status_txt,
-                &self.fmt_exp_tiny_left,
-                Rect { x: hr.x + 15.0, y: hr.y + 8.0, w: (hr.w - 76.0).max(50.0), h: 14.0 },
+                &self.fmt_single_lead,
+                Rect { x: hr.x + 15.0, y: hr.y + 6.0, w: (hr.w - 82.0).max(50.0), h: 17.0 },
                 brush,
                 muted,
             );
@@ -4454,8 +4463,8 @@ impl WidgetRenderer {
             self.draw_direct_text(
                 dc,
                 &time_s,
-                &self.fmt_exp_right_sub,
-                Rect { x: hr.x + hr.w - 60.0, y: hr.y + 8.0, w: 48.0, h: 14.0 },
+                &self.fmt_single_trail,
+                Rect { x: hr.x + hr.w - 66.0, y: hr.y + 6.0, w: 54.0, h: 17.0 },
                 brush,
                 fg,
             );
@@ -4463,7 +4472,7 @@ impl WidgetRenderer {
                 dc,
                 &hero.title,
                 &self.fmt_exp_hdr_bold,
-                Rect { x: hr.x + 15.0, y: hr.y + 25.0, w: (hr.w - 28.0).max(60.0), h: 21.0 },
+                Rect { x: hr.x + 15.0, y: hr.y + 26.0, w: (hr.w - 28.0).max(60.0), h: 21.0 },
                 brush,
                 fg,
             );
@@ -4539,18 +4548,18 @@ impl WidgetRenderer {
 
             let time_s = ev.time_label();
             let time_x = rr.x + 22.0;
-            let time_w = 38.0;
+            let time_w = 46.0;
             self.draw_direct_text(
                 dc,
                 &time_s,
-                &self.fmt_exp_tiny_left,
-                Rect { x: time_x, y: rr.y, w: time_w, h: rr.h },
+                &self.fmt_single_lead,
+                Rect { x: time_x, y: rr.y - 0.5, w: time_w, h: rr.h },
                 brush,
-                muted,
+                if ev.done { muted } else { fg },
             );
 
             let tag_w = if ev.from_ics { 26.0 } else { 0.0 };
-            let title_x = time_x + time_w + 2.0;
+            let title_x = time_x + time_w + 4.0;
             let title_w = (rr.x + rr.w - title_x - tag_w - 8.0).max(40.0);
             self.draw_direct_text(
                 dc,
@@ -6548,6 +6557,27 @@ impl WidgetRenderer {
                 );
             }
         }
+    }
+
+    fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        crate::gfx::with_utf16(text, |wide| unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(wide, fmt, max_w.max(8.0), 24.0)
+            else {
+                return estimate_calendar_text_width(text).min(max_w);
+            };
+            let mut metrics =
+                windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.widthIncludingTrailingWhitespace.min(max_w)
+            } else {
+                estimate_calendar_text_width(text).min(max_w)
+            }
+        })
     }
 
     fn draw_direct_text(

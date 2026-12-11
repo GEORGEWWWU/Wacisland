@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext5, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
@@ -33,7 +33,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetSystemMetrics, GetWindowRect, IsIconic, KillTimer,
     LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
-    HCURSOR, IDC_ARROW, IDC_HAND, IDC_SIZENS, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    HCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     WNDCLASSEXW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
     WS_VISIBLE,
 };
@@ -1253,7 +1253,7 @@ mod persistence_tests {
 /// Completely destroyed when closed -> 0 bytes resident RAM when idle!
 /// Builds all settings-window text formats from the current shared UI font.
 /// Kept in one place so a runtime font change can rebuild every cached format.
-fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 9]> {
+fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 10]> {
     let display = windows_version().ui_display_font();
     let text = windows_version().ui_text_font();
     let make = |family, size, weight, align, ellipsis| gpu.create_text_format(
@@ -1268,6 +1268,7 @@ fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 
         make("Microsoft YaHei UI", 10.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
         make(display, 18.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
         make("Microsoft YaHei UI", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
+        make("Microsoft YaHei UI", 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
     ])
 }
 
@@ -1278,8 +1279,10 @@ pub struct SettingsWindow {
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
     cursor_drag: HCURSOR,
+    cursor_ibeam: HCURSOR,
     swap_chain: IDXGISwapChain1,
     dc: ID2D1DeviceContext5,
+    dwrite_factory: windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     target_bitmap: Option<ID2D1Bitmap1>,
     general_error: Option<&'static str>,
     _comp: WindowSwapChainComposition,
@@ -1294,6 +1297,7 @@ pub struct SettingsWindow {
     fmt_tag: IDWriteTextFormat,
     fmt_stat_val: IDWriteTextFormat,
     fmt_btn: IDWriteTextFormat,
+    fmt_input: IDWriteTextFormat,
 
     active_tab: SettingsTab,
     scroll_y: f32,
@@ -1320,6 +1324,10 @@ pub struct SettingsWindow {
     last_tele_priv_tenth: u32,
     last_tele_fps: u32,
     focused_input: Option<WeatherInputField>,
+    input_caret: usize,
+    input_anchor: usize,
+    dragging_input: Option<(WeatherInputField, Rect)>,
+    last_input_click: Option<(WeatherInputField, Instant)>,
     city_query_buf: String,
     city_candidates: Vec<WeatherCityCandidate>,
     city_search_pending: bool,
@@ -1350,6 +1358,7 @@ impl SettingsWindow {
             let cursor_arrow = LoadCursorW(None, IDC_ARROW)?;
             let cursor_hand = LoadCursorW(None, IDC_HAND)?;
             let cursor_drag = LoadCursorW(None, IDC_SIZENS)?;
+            let cursor_ibeam = LoadCursorW(None, IDC_IBEAM)?;
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(wndproc),
@@ -1421,6 +1430,7 @@ impl SettingsWindow {
                 fmt_tag,
                 fmt_stat_val,
                 fmt_btn,
+                fmt_input,
             ] = create_settings_text_formats(gpu)?;
 
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1432,8 +1442,10 @@ impl SettingsWindow {
                 cursor_arrow,
                 cursor_hand,
                 cursor_drag,
+                cursor_ibeam,
                 swap_chain,
                 dc,
+                dwrite_factory: gpu.dwrite_factory.clone(),
                 target_bitmap: Some(target_bitmap),
                 general_error: None,
                 _comp: comp,
@@ -1447,6 +1459,7 @@ impl SettingsWindow {
                 fmt_tag,
                 fmt_stat_val,
                 fmt_btn,
+                fmt_input,
                 active_tab: SettingsTab::Appearance,
                 scroll_y: 0.0,
                 max_scroll_y: 0.0,
@@ -1473,6 +1486,10 @@ impl SettingsWindow {
                 last_tele_priv_tenth: 0,
                 last_tele_fps: 0,
                 focused_input: None,
+                input_caret: 0,
+                input_anchor: 0,
+                dragging_input: None,
+                last_input_click: None,
                 city_query_buf: cfg.weather_city_name.clone(),
                 city_candidates: Vec::new(),
                 city_search_pending: false,
@@ -1685,7 +1702,6 @@ impl SettingsWindow {
                     | ControlId::BtnCalendarQuickDate(_)
                     | ControlId::BtnCalendarQuickTime(_)
                     | ControlId::BtnCalendarDeleteSchedule(_)
-                    | ControlId::InputWeather(_)
                     | ControlId::BtnWeatherSearchCity
                     | ControlId::SelectWeatherCity(_)
                     | ControlId::BtnWidgetOrderPrev(_)
@@ -1719,8 +1735,15 @@ impl SettingsWindow {
                     | ControlId::BtnClose
             )
         );
+        let ibeam = self.dragging_input.is_some()
+            || matches!(
+                self.hovered,
+                Some(ControlId::InputWeather(_) | ControlId::SearchInput)
+            );
         unsafe {
-            SetCursor(if pointer {
+            SetCursor(if ibeam {
+                self.cursor_ibeam
+            } else if pointer {
                 self.cursor_hand
             } else {
                 self.cursor_arrow
@@ -1758,6 +1781,19 @@ impl SettingsWindow {
             self.last_activity_at = Instant::now();
             self.sidebar.move_to(ly);
             return (SettingsAction::None, true);
+        }
+
+        if let Some((field, box_r)) = self.dragging_input {
+            self.last_activity_at = Instant::now();
+            let text = self.input_text_clone(field, cfg);
+            let inner_w = (box_r.w - 16.0).max(16.0);
+            let scroll_x = self.compute_input_scroll_x(&text, self.input_caret, inner_w);
+            let next_caret = self.hit_test_input_x(&text, (lx - (box_r.x + 8.0)) + scroll_x);
+            if next_caret != self.input_caret {
+                self.input_caret = next_caret;
+                return (SettingsAction::None, true);
+            }
+            return (SettingsAction::None, false);
         }
 
         if let Some(sid) = self.dragging_slider {
@@ -1798,6 +1834,8 @@ impl SettingsWindow {
         let Some(hit) = self.hit_test(lx, ly) else {
             self.open_dropdown = None;
             self.reset_confirm_pending = false;
+            self.focused_input = None;
+            self.cal_delete_confirm = None;
             return SettingsAction::None;
         };
 
@@ -2341,6 +2379,8 @@ impl SettingsWindow {
                     self.cal_time_buf.clear();
                     self.cal_repeat_draft = ScheduleRepeat::Once;
                     self.focused_input = Some(WeatherInputField::CalendarTitle);
+                    self.input_caret = 0;
+                    self.input_anchor = 0;
                 } else {
                     self.focused_input = None;
                 }
@@ -2366,6 +2406,9 @@ impl SettingsWindow {
                     self.cal_form_hint.clear();
                     self.cal_composer_open = true;
                     self.focused_input = Some(WeatherInputField::CalendarTitle);
+                    let end = self.cal_title_buf.chars().count();
+                    self.input_caret = end;
+                    self.input_anchor = end;
                     self.scroll_y = self.scroll_y.min(110.0);
                 }
                 SettingsAction::None
@@ -2398,53 +2441,11 @@ impl SettingsWindow {
                 SettingsAction::None
             }
             ControlId::BtnCalendarAddSchedule => {
-                let title = self.cal_title_buf.trim().to_string();
-                let date = self.cal_date_buf.trim().to_string();
-                let time = self.cal_time_buf.trim().to_string();
-                if title.is_empty() {
-                    self.cal_form_hint = "请填写日程标题".to_string();
-                    return SettingsAction::None;
-                }
-                if crate::calendar::parse_ymd(&date).is_none() {
-                    self.cal_form_hint = "日期格式应为 YYYY-MM-DD".to_string();
-                    return SettingsAction::None;
-                }
-                if !time.is_empty() && crate::calendar::parse_hm(&time).is_none() {
-                    self.cal_form_hint = "时间格式应为 HH:MM（留空为全天）".to_string();
-                    return SettingsAction::None;
-                }
-                if let Some(edit_id) = self.cal_editing_id {
-                    if let Some(existing) = cfg.calendar_schedules.iter_mut().find(|s| s.id == edit_id) {
-                        existing.title = title;
-                        existing.date = date;
-                        existing.time = time;
-                        existing.repeat = self.cal_repeat_draft;
-                    }
+                if self.commit_calendar_composer(cfg) {
+                    SettingsAction::ConfigChanged
                 } else {
-                    let next_id = cfg
-                        .calendar_schedules
-                        .iter()
-                        .map(|s| s.id)
-                        .max()
-                        .unwrap_or(0)
-                        + 1;
-                    cfg.calendar_schedules.push(LocalScheduleItem {
-                        id: next_id,
-                        title,
-                        date,
-                        time,
-                        repeat: self.cal_repeat_draft,
-                        done_dates: Vec::new(),
-                    });
+                    SettingsAction::None
                 }
-                self.cal_editing_id = None;
-                self.cal_title_buf.clear();
-                self.cal_time_buf.clear();
-                self.cal_repeat_draft = ScheduleRepeat::Once;
-                self.cal_form_hint.clear();
-                self.cal_composer_open = false;
-                self.focused_input = None;
-                SettingsAction::ConfigChanged
             }
             ControlId::BtnCalendarDeleteSchedule(id) => {
                 let confirmed = self
@@ -2468,7 +2469,37 @@ impl SettingsWindow {
                 SettingsAction::None
             }
             ControlId::InputWeather(field) => {
+                let text = self.input_text_clone(field, cfg);
+                let char_len = text.chars().count();
+                let is_double = self
+                    .last_input_click
+                    .is_some_and(|(f, at)| f == field && at.elapsed().as_millis() <= 360);
+                let was_focused = self.focused_input == Some(field);
                 self.focused_input = Some(field);
+                if is_double {
+                    self.input_anchor = 0;
+                    self.input_caret = char_len;
+                    self.last_input_click = None;
+                    self.dragging_input = None;
+                } else if let Some(box_r) = self.slider_rect(ControlId::InputWeather(field)) {
+                    let inner_w = (box_r.w - 16.0).max(16.0);
+                    let scroll_x = if was_focused {
+                        self.compute_input_scroll_x(&text, self.input_caret, inner_w)
+                    } else {
+                        0.0
+                    };
+                    let idx = self.hit_test_input_x(&text, (lx - (box_r.x + 8.0)) + scroll_x);
+                    self.input_caret = idx;
+                    self.input_anchor = idx;
+                    self.last_input_click = Some((field, Instant::now()));
+                    self.dragging_input = Some((field, box_r));
+                    unsafe {
+                        let _ = SetCapture(self.hwnd);
+                    }
+                } else {
+                    self.input_caret = char_len;
+                    self.input_anchor = char_len;
+                }
                 SettingsAction::None
             }
             ControlId::BtnWeatherSearchCity => {
@@ -2604,6 +2635,13 @@ impl SettingsWindow {
                 cfg.save();
             }
             unsafe { let _ = ReleaseCapture(); }
+            return true;
+        }
+        if self.dragging_input.take().is_some() {
+            self.last_activity_at = Instant::now();
+            unsafe {
+                let _ = ReleaseCapture();
+            }
             return true;
         }
         if self.dragging_slider.take().is_some() {
@@ -2798,6 +2836,7 @@ impl SettingsWindow {
             fmt_tag,
             fmt_stat_val,
             fmt_btn,
+            fmt_input,
         ]) = create_settings_text_formats(gpu)
         {
             self.font_gen = gen;
@@ -2810,6 +2849,7 @@ impl SettingsWindow {
             self.fmt_tag = fmt_tag;
             self.fmt_stat_val = fmt_stat_val;
             self.fmt_btn = fmt_btn;
+            self.fmt_input = fmt_input;
         }
     }
 
@@ -5997,63 +6037,18 @@ impl SettingsWindow {
             return (false, false);
         }
         self.last_activity_at = Instant::now();
-        match field {
-            WeatherInputField::CityQuery => {
-                if self.city_query_buf.chars().count() < 32 {
-                    self.city_query_buf.push(ch);
-                }
-                (true, false)
-            }
-            WeatherInputField::QWeatherHost => {
-                if cfg.weather_qweather_host.len() < 96 {
-                    cfg.weather_qweather_host.push(ch);
-                    cfg.save();
-                }
-                (true, true)
-            }
-            WeatherInputField::QWeatherKey => {
-                if cfg.weather_qweather_key.len() < 128 {
-                    cfg.weather_qweather_key.push(ch);
-                    cfg.save();
-                }
-                (true, true)
-            }
-            WeatherInputField::OwmKey => {
-                if cfg.weather_owm_key.len() < 128 {
-                    cfg.weather_owm_key.push(ch);
-                    cfg.save();
-                }
-                (true, true)
-            }
-            WeatherInputField::CalendarIcsUrl => {
-                if cfg.calendar_ics_url.len() < 256 {
-                    cfg.calendar_ics_url.push(ch);
-                    cfg.save();
-                }
-                (true, true)
-            }
-            WeatherInputField::CalendarTitle => {
-                if self.cal_title_buf.chars().count() < 40 {
-                    self.cal_title_buf.push(ch);
-                }
-                (true, false)
-            }
-            WeatherInputField::CalendarDate => {
-                if self.cal_date_buf.len() < 10 && (ch.is_ascii_digit() || ch == '-') {
-                    self.cal_date_buf.push(ch);
-                }
-                (true, false)
-            }
-            WeatherInputField::CalendarTime => {
-                if self.cal_time_buf.len() < 5 && (ch.is_ascii_digit() || ch == ':') {
-                    self.cal_time_buf.push(ch);
-                }
-                (true, false)
-            }
-        }
+        let mut s = [0u8; 4];
+        let ins = ch.encode_utf8(&mut s);
+        self.apply_input_insert(field, ins, cfg)
     }
 
-    pub fn on_keydown(&mut self, vk: u32, ctrl: bool, cfg: &mut AppConfig) -> (bool, bool) {
+    pub fn on_keydown(
+        &mut self,
+        vk: u32,
+        ctrl: bool,
+        shift: bool,
+        cfg: &mut AppConfig,
+    ) -> (bool, bool) {
         if self.search_focused {
             match vk {
                 0x08 => { self.search_text.pop(); }
@@ -6073,50 +6068,97 @@ impl SettingsWindow {
             return (false, false);
         };
         self.last_activity_at = Instant::now();
-        // VK_BACK = 0x08, VK_RETURN = 0x0D, VK_ESCAPE = 0x1B, 'V' = 0x56
+        // VK_BACK=0x08, VK_RETURN=0x0D, VK_ESCAPE=0x1B, VK_END=0x23, VK_HOME=0x24,
+        // VK_LEFT=0x25, VK_RIGHT=0x27, VK_DELETE=0x2E, A=0x41, C=0x43, V=0x56, X=0x58
         match vk {
-            0x08 => match field {
-                WeatherInputField::CityQuery => {
-                    self.city_query_buf.pop();
-                    (true, false)
+            0x25 => {
+                // VK_LEFT
+                let text = self.input_text_clone(field, cfg);
+                let len = text.chars().count();
+                let (sel_s, sel_e) = text_selection_range(self.input_caret, self.input_anchor, len);
+                let target = if !shift && sel_s < sel_e {
+                    sel_s
+                } else {
+                    self.input_caret.min(len).saturating_sub(1)
+                };
+                text_move_caret(len, &mut self.input_caret, &mut self.input_anchor, target, shift);
+                (true, false)
+            }
+            0x27 => {
+                // VK_RIGHT
+                let text = self.input_text_clone(field, cfg);
+                let len = text.chars().count();
+                let (sel_s, sel_e) = text_selection_range(self.input_caret, self.input_anchor, len);
+                let target = if !shift && sel_s < sel_e {
+                    sel_e
+                } else {
+                    (self.input_caret.min(len) + 1).min(len)
+                };
+                text_move_caret(len, &mut self.input_caret, &mut self.input_anchor, target, shift);
+                (true, false)
+            }
+            0x24 => {
+                // VK_HOME
+                let len = self.input_text_clone(field, cfg).chars().count();
+                text_move_caret(len, &mut self.input_caret, &mut self.input_anchor, 0, shift);
+                (true, false)
+            }
+            0x23 => {
+                // VK_END
+                let len = self.input_text_clone(field, cfg).chars().count();
+                text_move_caret(len, &mut self.input_caret, &mut self.input_anchor, len, shift);
+                (true, false)
+            }
+            0x41 if ctrl => {
+                // Ctrl+A
+                let len = self.input_text_clone(field, cfg).chars().count();
+                self.input_anchor = 0;
+                self.input_caret = len;
+                (true, false)
+            }
+            0x43 if ctrl => {
+                // Ctrl+C
+                let text = self.input_text_clone(field, cfg);
+                let sel = text_selected_slice(&text, self.input_caret, self.input_anchor);
+                let to_copy = if sel.is_empty() { text.as_str() } else { sel };
+                if !to_copy.is_empty() {
+                    write_clipboard_unicode(to_copy);
                 }
-                WeatherInputField::QWeatherHost => {
-                    cfg.weather_qweather_host.pop();
-                    cfg.save();
-                    (true, true)
+                (false, false)
+            }
+            0x58 if ctrl => {
+                // Ctrl+X
+                let text = self.input_text_clone(field, cfg);
+                let sel = text_selected_slice(&text, self.input_caret, self.input_anchor);
+                if sel.is_empty() {
+                    if !text.is_empty() {
+                        write_clipboard_unicode(&text);
+                        self.input_anchor = 0;
+                        self.input_caret = text.chars().count();
+                        return self.apply_input_backspace(field, cfg);
+                    }
+                    return (false, false);
                 }
-                WeatherInputField::QWeatherKey => {
-                    cfg.weather_qweather_key.pop();
-                    cfg.save();
-                    (true, true)
-                }
-                WeatherInputField::OwmKey => {
-                    cfg.weather_owm_key.pop();
-                    cfg.save();
-                    (true, true)
-                }
-                WeatherInputField::CalendarIcsUrl => {
-                    cfg.calendar_ics_url.pop();
-                    cfg.save();
-                    (true, true)
-                }
-                WeatherInputField::CalendarTitle => {
-                    self.cal_title_buf.pop();
-                    (true, false)
-                }
-                WeatherInputField::CalendarDate => {
-                    self.cal_date_buf.pop();
-                    (true, false)
-                }
-                WeatherInputField::CalendarTime => {
-                    self.cal_time_buf.pop();
-                    (true, false)
-                }
-            },
+                write_clipboard_unicode(sel);
+                self.apply_input_backspace(field, cfg)
+            }
+            0x08 => self.apply_input_backspace(field, cfg),
+            0x2E => self.apply_input_delete_forward(field, cfg),
             0x0D => {
                 if field == WeatherInputField::CityQuery {
                     self.trigger_city_search(cfg);
                     (true, false)
+                } else if matches!(
+                    field,
+                    WeatherInputField::CalendarTitle
+                        | WeatherInputField::CalendarDate
+                        | WeatherInputField::CalendarTime
+                ) {
+                    let saved = self.commit_calendar_composer(cfg);
+                    if saved {
+                        cfg.save();
+                    }
+                    (true, saved)
                 } else {
                     self.focused_input = None;
                     cfg.save();
@@ -6132,52 +6174,370 @@ impl SettingsWindow {
                     let clean: String = clip
                         .chars()
                         .filter(|c| !c.is_control())
-                        .take(96)
+                        .take(128)
                         .collect();
                     if !clean.is_empty() {
-                        match field {
-                            WeatherInputField::CityQuery => {
-                                self.city_query_buf.push_str(&clean);
-                                return (true, false);
-                            }
-                            WeatherInputField::QWeatherHost => {
-                                cfg.weather_qweather_host.push_str(&clean);
-                                cfg.save();
-                                return (true, true);
-                            }
-                            WeatherInputField::QWeatherKey => {
-                                cfg.weather_qweather_key.push_str(&clean);
-                                cfg.save();
-                                return (true, true);
-                            }
-                            WeatherInputField::OwmKey => {
-                                cfg.weather_owm_key.push_str(&clean);
-                                cfg.save();
-                                return (true, true);
-                            }
-                            WeatherInputField::CalendarIcsUrl => {
-                                cfg.calendar_ics_url.push_str(&clean);
-                                cfg.save();
-                                return (true, true);
-                            }
-                            WeatherInputField::CalendarTitle => {
-                                self.cal_title_buf.push_str(&clean);
-                                return (true, false);
-                            }
-                            WeatherInputField::CalendarDate => {
-                                self.cal_date_buf.push_str(&clean);
-                                return (true, false);
-                            }
-                            WeatherInputField::CalendarTime => {
-                                self.cal_time_buf.push_str(&clean);
-                                return (true, false);
-                            }
-                        }
+                        return self.apply_input_insert(field, &clean, cfg);
                     }
                 }
                 (false, false)
             }
             _ => (false, false),
+        }
+    }
+
+    fn commit_calendar_composer(&mut self, cfg: &mut AppConfig) -> bool {
+        let title = self.cal_title_buf.trim().to_string();
+        let date = self.cal_date_buf.trim().to_string();
+        let time = self.cal_time_buf.trim().to_string();
+        if title.is_empty() {
+            self.cal_form_hint = "请填写日程标题".to_string();
+            return false;
+        }
+        if crate::calendar::parse_ymd(&date).is_none() {
+            self.cal_form_hint = "日期格式应为 YYYY-MM-DD".to_string();
+            return false;
+        }
+        if !time.is_empty() && crate::calendar::parse_hm(&time).is_none() {
+            self.cal_form_hint = "时间格式应为 HH:MM（留空为全天）".to_string();
+            return false;
+        }
+        if let Some(edit_id) = self.cal_editing_id {
+            if let Some(existing) = cfg.calendar_schedules.iter_mut().find(|s| s.id == edit_id) {
+                existing.title = title;
+                existing.date = date;
+                existing.time = time;
+                existing.repeat = self.cal_repeat_draft;
+            }
+        } else {
+            let next_id = cfg
+                .calendar_schedules
+                .iter()
+                .map(|s| s.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            cfg.calendar_schedules.push(LocalScheduleItem {
+                id: next_id,
+                title,
+                date,
+                time,
+                repeat: self.cal_repeat_draft,
+                done_dates: Vec::new(),
+            });
+        }
+        self.cal_editing_id = None;
+        self.cal_title_buf.clear();
+        self.cal_time_buf.clear();
+        self.cal_repeat_draft = ScheduleRepeat::Once;
+        self.cal_form_hint.clear();
+        self.cal_composer_open = false;
+        self.focused_input = None;
+        true
+    }
+
+    fn input_text_clone(&self, field: WeatherInputField, cfg: &AppConfig) -> String {
+        match field {
+            WeatherInputField::CityQuery => self.city_query_buf.clone(),
+            WeatherInputField::QWeatherHost => cfg.weather_qweather_host.clone(),
+            WeatherInputField::QWeatherKey => cfg.weather_qweather_key.clone(),
+            WeatherInputField::OwmKey => cfg.weather_owm_key.clone(),
+            WeatherInputField::CalendarIcsUrl => cfg.calendar_ics_url.clone(),
+            WeatherInputField::CalendarTitle => self.cal_title_buf.clone(),
+            WeatherInputField::CalendarDate => self.cal_date_buf.clone(),
+            WeatherInputField::CalendarTime => self.cal_time_buf.clone(),
+        }
+    }
+
+    fn input_field_limits(field: WeatherInputField) -> (usize, bool) {
+        // Returns (max_chars, persists_to_cfg_immediately)
+        match field {
+            WeatherInputField::CityQuery => (32, false),
+            WeatherInputField::QWeatherHost => (96, true),
+            WeatherInputField::QWeatherKey => (128, true),
+            WeatherInputField::OwmKey => (128, true),
+            WeatherInputField::CalendarIcsUrl => (256, true),
+            WeatherInputField::CalendarTitle => (40, false),
+            WeatherInputField::CalendarDate => (10, false),
+            WeatherInputField::CalendarTime => (5, false),
+        }
+    }
+
+    fn input_char_allowed(field: WeatherInputField, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        match field {
+            WeatherInputField::CalendarDate => ch.is_ascii_digit() || ch == '-',
+            WeatherInputField::CalendarTime => ch.is_ascii_digit() || ch == ':',
+            _ => true,
+        }
+    }
+
+    fn mutate_input_buf<F>(
+        &mut self,
+        field: WeatherInputField,
+        cfg: &mut AppConfig,
+        f: F,
+    ) -> (bool, bool)
+    where
+        F: FnOnce(&mut String, &mut usize, &mut usize) -> bool,
+    {
+        let (_, save_cfg) = Self::input_field_limits(field);
+        let mut caret = self.input_caret;
+        let mut anchor = self.input_anchor;
+        let changed = match field {
+            WeatherInputField::CityQuery => f(&mut self.city_query_buf, &mut caret, &mut anchor),
+            WeatherInputField::QWeatherHost => f(&mut cfg.weather_qweather_host, &mut caret, &mut anchor),
+            WeatherInputField::QWeatherKey => f(&mut cfg.weather_qweather_key, &mut caret, &mut anchor),
+            WeatherInputField::OwmKey => f(&mut cfg.weather_owm_key, &mut caret, &mut anchor),
+            WeatherInputField::CalendarIcsUrl => f(&mut cfg.calendar_ics_url, &mut caret, &mut anchor),
+            WeatherInputField::CalendarTitle => f(&mut self.cal_title_buf, &mut caret, &mut anchor),
+            WeatherInputField::CalendarDate => f(&mut self.cal_date_buf, &mut caret, &mut anchor),
+            WeatherInputField::CalendarTime => f(&mut self.cal_time_buf, &mut caret, &mut anchor),
+        };
+        self.input_caret = caret;
+        self.input_anchor = anchor;
+        if changed && save_cfg {
+            cfg.save();
+            (true, true)
+        } else {
+            (changed, false)
+        }
+    }
+
+    fn apply_input_insert(
+        &mut self,
+        field: WeatherInputField,
+        insert: &str,
+        cfg: &mut AppConfig,
+    ) -> (bool, bool) {
+        let (max_chars, _) = Self::input_field_limits(field);
+        self.mutate_input_buf(field, cfg, |buf, caret, anchor| {
+            text_insert_str(buf, caret, anchor, insert, max_chars, |c| {
+                Self::input_char_allowed(field, c)
+            })
+        })
+    }
+
+    fn apply_input_backspace(
+        &mut self,
+        field: WeatherInputField,
+        cfg: &mut AppConfig,
+    ) -> (bool, bool) {
+        self.mutate_input_buf(field, cfg, text_backspace)
+    }
+
+    fn apply_input_delete_forward(
+        &mut self,
+        field: WeatherInputField,
+        cfg: &mut AppConfig,
+    ) -> (bool, bool) {
+        self.mutate_input_buf(field, cfg, text_delete_forward)
+    }
+
+    fn caret_x_for_index(&self, text: &str, char_idx: usize) -> f32 {
+        if text.is_empty() || char_idx == 0 {
+            return 0.0;
+        }
+        let utf16_pos: u32 = text
+            .chars()
+            .take(char_idx)
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        crate::gfx::with_utf16(text, |wide| unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(wide, &self.fmt_input, 4096.0, 26.0)
+            else {
+                return 0.0;
+            };
+            let mut px = 0.0f32;
+            let mut py = 0.0f32;
+            let mut metrics =
+                windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+            if layout
+                .HitTestTextPosition(utf16_pos, false, &mut px, &mut py, &mut metrics)
+                .is_ok()
+            {
+                px.max(0.0)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    fn hit_test_input_x(&self, text: &str, local_x: f32) -> usize {
+        if text.is_empty() || local_x <= 0.0 {
+            return 0;
+        }
+        crate::gfx::with_utf16(text, |wide| unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(wide, &self.fmt_input, 4096.0, 26.0)
+            else {
+                return text.chars().count();
+            };
+            let mut is_trailing = windows::Win32::Foundation::BOOL(0);
+            let mut is_inside = windows::Win32::Foundation::BOOL(0);
+            let mut metrics =
+                windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+            if layout
+                .HitTestPoint(local_x, 12.0, &mut is_trailing, &mut is_inside, &mut metrics)
+                .is_err()
+            {
+                return text.chars().count();
+            }
+            let target_u16 =
+                metrics.textPosition as usize + usize::from(is_trailing.as_bool());
+            let mut u16_acc = 0usize;
+            for (ci, ch) in text.chars().enumerate() {
+                if u16_acc >= target_u16 {
+                    return ci;
+                }
+                u16_acc += ch.len_utf16();
+            }
+            text.chars().count()
+        })
+    }
+
+    fn compute_input_scroll_x(&self, text: &str, caret: usize, inner_w: f32) -> f32 {
+        let cx = self.caret_x_for_index(text, caret);
+        let pad = 6.0;
+        if cx > inner_w - pad {
+            (cx - (inner_w - pad)).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_editable_input_box(
+        &mut self,
+        box_r: Rect,
+        field: WeatherInputField,
+        val: &str,
+        placeholder: &str,
+        mask: bool,
+        clip_top: f32,
+        theme: &Theme,
+        unfocused_bg: D2D1_COLOR_F,
+        unfocused_border: bool,
+    ) {
+        let id = ControlId::InputWeather(field);
+        if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
+            self.zones.push(HitZone { id, rect: box_r });
+        }
+        let focused = self.focused_input == Some(field);
+        let hovered = self.hovered == Some(id);
+        fill_rr(
+            &self.dc,
+            box_r,
+            5.0,
+            if focused {
+                theme.active_bg
+            } else if hovered {
+                theme.hover_bg
+            } else {
+                unfocused_bg
+            },
+        );
+        if focused {
+            stroke_rr(&self.dc, box_r, 5.0, 1.3, theme.accent);
+        } else if unfocused_border {
+            stroke_rr(&self.dc, box_r, 5.0, 1.0, theme.card_border);
+        }
+
+        let inner_r = Rect {
+            x: box_r.x + 8.0,
+            y: box_r.y,
+            w: (box_r.w - 16.0).max(16.0),
+            h: box_r.h,
+        };
+        unsafe {
+            self.dc
+                .PushAxisAlignedClip(&inner_r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        if val.is_empty() {
+            if !focused {
+                draw_text_s(
+                    &self.dc,
+                    placeholder,
+                    &self.fmt_input,
+                    inner_r,
+                    theme.text_muted,
+                );
+            } else {
+                let caret_r = Rect {
+                    x: inner_r.x + 0.5,
+                    y: inner_r.y + (inner_r.h - 15.0) * 0.5,
+                    w: 1.4,
+                    h: 15.0,
+                };
+                fill_rr(&self.dc, caret_r, 0.7, theme.text_primary);
+            }
+        } else if !focused {
+            let disp = if mask && val.len() > 6 {
+                format!("{}••••{}", &val[..3], &val[val.len() - 3..])
+            } else {
+                val.to_string()
+            };
+            draw_text_s(
+                &self.dc,
+                &disp,
+                &self.fmt_input,
+                Rect { w: 4096.0, ..inner_r },
+                theme.text_primary,
+            );
+        } else {
+            let char_len = val.chars().count();
+            let caret = self.input_caret.min(char_len);
+            let anchor = self.input_anchor.min(char_len);
+            let scroll_x = self.compute_input_scroll_x(val, caret, inner_r.w);
+            let (sel_s, sel_e) = text_selection_range(caret, anchor, char_len);
+            if sel_s < sel_e {
+                let x0 = self.caret_x_for_index(val, sel_s) - scroll_x;
+                let x1 = self.caret_x_for_index(val, sel_e) - scroll_x;
+                if x1 > x0 {
+                    let sel_r = Rect {
+                        x: inner_r.x + x0,
+                        y: inner_r.y + (inner_r.h - 16.0) * 0.5,
+                        w: (x1 - x0).max(2.0),
+                        h: 16.0,
+                    };
+                    fill_rr(
+                        &self.dc,
+                        sel_r,
+                        2.5,
+                        rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.34),
+                    );
+                }
+            }
+            draw_text_s(
+                &self.dc,
+                val,
+                &self.fmt_input,
+                Rect {
+                    x: inner_r.x - scroll_x,
+                    y: inner_r.y,
+                    w: 4096.0,
+                    h: inner_r.h,
+                },
+                theme.text_primary,
+            );
+            let cx = self.caret_x_for_index(val, caret) - scroll_x;
+            let caret_r = Rect {
+                x: inner_r.x + cx,
+                y: inner_r.y + (inner_r.h - 15.0) * 0.5,
+                w: 1.4,
+                h: 15.0,
+            };
+            fill_rr(&self.dc, caret_r, 0.7, theme.text_primary);
+        }
+
+        unsafe {
+            self.dc.PopAxisAlignedClip();
         }
     }
 
@@ -6478,59 +6838,17 @@ impl SettingsWindow {
                 w: 66.0,
                 h: 28.0,
             };
-            let focused = self.focused_input == Some(WeatherInputField::CityQuery);
-            let hovered = self.hovered == Some(ControlId::InputWeather(WeatherInputField::CityQuery));
-            if input_r.y + input_r.h > clip_top && input_r.y < SETTINGS_H_DIP {
-                self.zones.push(HitZone {
-                    id: ControlId::InputWeather(WeatherInputField::CityQuery),
-                    rect: input_r,
-                });
-            }
-            fill_rr(
-                &self.dc,
+            let city_q = self.city_query_buf.clone();
+            self.draw_editable_input_box(
                 input_r,
-                5.0,
-                if focused {
-                    theme.active_bg
-                } else if hovered {
-                    theme.hover_bg
-                } else {
-                    theme.pill_bg
-                },
-            );
-            stroke_rr(
-                &self.dc,
-                input_r,
-                5.0,
-                if focused { 1.4 } else { 1.0 },
-                if focused {
-                    theme.accent
-                } else {
-                    theme.card_border
-                },
-            );
-            let disp = if self.city_query_buf.is_empty() {
-                if focused { "|".to_string() } else { "输入城市名（如 上海 / Beijing）…".to_string() }
-            } else if focused {
-                format!("{}|", self.city_query_buf)
-            } else {
-                self.city_query_buf.clone()
-            };
-            draw_text_s(
-                &self.dc,
-                &disp,
-                &self.fmt_btn,
-                Rect {
-                    x: input_r.x + 10.0,
-                    y: input_r.y,
-                    w: input_r.w - 20.0,
-                    h: input_r.h,
-                },
-                if self.city_query_buf.is_empty() && !focused {
-                    theme.text_muted
-                } else {
-                    theme.text_primary
-                },
+                WeatherInputField::CityQuery,
+                &city_q,
+                "输入城市名（如 上海 / Beijing）…",
+                false,
+                clip_top,
+                theme,
+                theme.pill_bg,
+                true,
             );
             if btn_r.y + btn_r.h > clip_top && btn_r.y < SETTINGS_H_DIP {
                 self.zones.push(HitZone {
@@ -7504,45 +7822,24 @@ impl SettingsWindow {
             let qt_w = 46.0;
             let time_r = Rect { x: cx + (qt_w + 4.0) * 4.0 + 4.0, y: row_c_y, w: 74.0, h: 26.0 };
 
+            let cal_t = self.cal_title_buf.clone();
+            let cal_d = self.cal_date_buf.clone();
+            let cal_m = self.cal_time_buf.clone();
             for (box_r, field, val, placeholder) in [
-                (title_r, WeatherInputField::CalendarTitle, self.cal_title_buf.as_str(), "输入日程标题（如 产品评审、取快递）"),
-                (date_r, WeatherInputField::CalendarDate, self.cal_date_buf.as_str(), "YYYY-MM-DD"),
-                (time_r, WeatherInputField::CalendarTime, self.cal_time_buf.as_str(), "HH:MM"),
+                (title_r, WeatherInputField::CalendarTitle, cal_t.as_str(), "输入日程标题（如 产品评审、取快递）"),
+                (date_r, WeatherInputField::CalendarDate, cal_d.as_str(), "YYYY-MM-DD"),
+                (time_r, WeatherInputField::CalendarTime, cal_m.as_str(), "HH:MM"),
             ] {
-                let id = ControlId::InputWeather(field);
-                if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
-                    self.zones.push(HitZone { id, rect: box_r });
-                }
-                let focused = self.focused_input == Some(field);
-                let hovered = self.hovered == Some(id);
-                fill_rr(
-                    &self.dc,
+                self.draw_editable_input_box(
                     box_r,
-                    5.0,
-                    if focused {
-                        theme.active_bg
-                    } else if hovered {
-                        theme.hover_bg
-                    } else {
-                        theme.card_bg
-                    },
-                );
-                if focused {
-                    stroke_rr(&self.dc, box_r, 5.0, 1.2, theme.accent);
-                }
-                let display = if val.is_empty() {
-                    if focused { "|".to_string() } else { placeholder.to_string() }
-                } else if focused {
-                    format!("{val}|")
-                } else {
-                    val.to_string()
-                };
-                draw_text_s(
-                    &self.dc,
-                    &display,
-                    &self.fmt_btn,
-                    Rect { x: box_r.x + 8.0, y: box_r.y + (box_r.h - 18.0) * 0.5, w: box_r.w - 16.0, h: 18.0 },
-                    if val.is_empty() && !focused { theme.text_muted } else { theme.text_primary },
+                    field,
+                    val,
+                    placeholder,
+                    false,
+                    clip_top,
+                    theme,
+                    theme.card_bg,
+                    false,
                 );
             }
 
@@ -7810,55 +8107,16 @@ impl SettingsWindow {
             w: 210.0,
             h: 26.0,
         };
-        let id = ControlId::InputWeather(field);
-        if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone { id, rect: box_r });
-        }
-        let focused = self.focused_input == Some(field);
-        let hovered = self.hovered == Some(id);
-        fill_rr(
-            &self.dc,
+        self.draw_editable_input_box(
             box_r,
-            5.0,
-            if focused {
-                theme.active_bg
-            } else if hovered {
-                theme.hover_bg
-            } else {
-                theme.pill_bg
-            },
-        );
-        stroke_rr(
-            &self.dc,
-            box_r,
-            5.0,
-            if focused { 1.4 } else { 1.0 },
-            if focused { theme.accent } else { theme.card_border },
-        );
-        let disp = if value.is_empty() {
-            if focused { "|".to_string() } else { placeholder.to_string() }
-        } else if mask && !focused && value.len() > 6 {
-            format!("{}••••{}", &value[..3], &value[value.len() - 3..])
-        } else if focused {
-            format!("{}|", value)
-        } else {
-            value.to_string()
-        };
-        draw_text_s(
-            &self.dc,
-            &disp,
-            &self.fmt_btn,
-            Rect {
-                x: box_r.x + 8.0,
-                y: box_r.y,
-                w: box_r.w - 16.0,
-                h: box_r.h,
-            },
-            if value.is_empty() && !focused {
-                theme.text_muted
-            } else {
-                theme.text_primary
-            },
+            field,
+            value,
+            placeholder,
+            mask,
+            clip_top,
+            theme,
+            theme.pill_bg,
+            true,
         );
     }
 
@@ -8230,6 +8488,162 @@ fn read_clipboard_unicode() -> Option<String> {
     }
 }
 
+fn write_clipboard_unicode(text: &str) {
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn CloseClipboard() -> i32;
+        fn SetClipboardData(format: u32, hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+        fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if !hmem.is_null() {
+            let dst = GlobalLock(hmem) as *mut u16;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                    let _ = GlobalFree(hmem);
+                }
+            } else {
+                let _ = GlobalFree(hmem);
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn text_selection_range(caret: usize, anchor: usize, len: usize) -> (usize, usize) {
+    let c = caret.min(len);
+    let a = anchor.min(len);
+    (c.min(a), c.max(a))
+}
+
+fn text_selected_slice<'a>(buf: &'a str, caret: usize, anchor: usize) -> &'a str {
+    let len = buf.chars().count();
+    let (s, e) = text_selection_range(caret, anchor, len);
+    if s == e {
+        ""
+    } else {
+        &buf[char_to_byte(buf, s)..char_to_byte(buf, e)]
+    }
+}
+
+fn text_delete_selection(buf: &mut String, caret: &mut usize, anchor: &mut usize) -> bool {
+    let len = buf.chars().count();
+    let (s, e) = text_selection_range(*caret, *anchor, len);
+    if s == e {
+        return false;
+    }
+    let sb = char_to_byte(buf, s);
+    let eb = char_to_byte(buf, e);
+    buf.replace_range(sb..eb, "");
+    *caret = s;
+    *anchor = s;
+    true
+}
+
+fn text_insert_str(
+    buf: &mut String,
+    caret: &mut usize,
+    anchor: &mut usize,
+    insert: &str,
+    max_chars: usize,
+    allow: impl Fn(char) -> bool,
+) -> bool {
+    let len = buf.chars().count();
+    let (s, e) = text_selection_range(*caret, *anchor, len);
+    let sel_len = e - s;
+    let remaining = max_chars.saturating_sub(len.saturating_sub(sel_len));
+    let filtered: String = insert.chars().filter(|&c| allow(c)).take(remaining).collect();
+    if filtered.is_empty() && sel_len == 0 {
+        return false;
+    }
+    let sb = char_to_byte(buf, s);
+    let eb = char_to_byte(buf, e);
+    buf.replace_range(sb..eb, &filtered);
+    let next = s + filtered.chars().count();
+    *caret = next;
+    *anchor = next;
+    true
+}
+
+fn text_backspace(buf: &mut String, caret: &mut usize, anchor: &mut usize) -> bool {
+    if text_delete_selection(buf, caret, anchor) {
+        return true;
+    }
+    let len = buf.chars().count();
+    let c = (*caret).min(len);
+    if c == 0 {
+        *caret = 0;
+        *anchor = 0;
+        return false;
+    }
+    let sb = char_to_byte(buf, c - 1);
+    let eb = char_to_byte(buf, c);
+    buf.replace_range(sb..eb, "");
+    *caret = c - 1;
+    *anchor = c - 1;
+    true
+}
+
+fn text_delete_forward(buf: &mut String, caret: &mut usize, anchor: &mut usize) -> bool {
+    if text_delete_selection(buf, caret, anchor) {
+        return true;
+    }
+    let len = buf.chars().count();
+    let c = (*caret).min(len);
+    if c >= len {
+        *caret = len;
+        *anchor = len;
+        return false;
+    }
+    let sb = char_to_byte(buf, c);
+    let eb = char_to_byte(buf, c + 1);
+    buf.replace_range(sb..eb, "");
+    *caret = c;
+    *anchor = c;
+    true
+}
+
+fn text_move_caret(
+    len: usize,
+    caret: &mut usize,
+    anchor: &mut usize,
+    target: usize,
+    extend_sel: bool,
+) {
+    let t = target.min(len);
+    *caret = t;
+    if !extend_sel {
+        *anchor = t;
+    }
+}
+
 fn format_lyric_offset(secs: f32) -> String {
     if secs.abs() < 0.05 {
         "0.0s".to_string()
@@ -8436,5 +8850,43 @@ mod tests {
         assert!(ResetField::IdleDateTime.reset(&mut cfg));
         assert_eq!(cfg.idle_time_style, IdleTimeStyle::MonthDayCn);
         assert!(cfg.use_24h_time);
+    }
+
+    #[test]
+    fn editable_input_supports_mid_string_caret_selection_and_cjk() {
+        let mut buf = "2026-12-11 取快递".to_string();
+        let mut caret = 11usize; // right before '取'
+        let mut anchor = 11usize;
+
+        // Mid-string CJK insert without deleting trailing text
+        assert!(text_insert_str(&mut buf, &mut caret, &mut anchor, "去驿站", 40, |_| true));
+        assert_eq!(buf, "2026-12-11 去驿站取快递");
+        assert_eq!((caret, anchor), (14, 14));
+
+        // Forward delete removes '取' at caret
+        assert!(text_delete_forward(&mut buf, &mut caret, &mut anchor));
+        assert_eq!(buf, "2026-12-11 去驿站快递");
+        assert_eq!((caret, anchor), (14, 14));
+
+        // Backspace removes '站' before caret
+        assert!(text_backspace(&mut buf, &mut caret, &mut anchor));
+        assert_eq!(buf, "2026-12-11 去驿快递");
+        assert_eq!((caret, anchor), (13, 13));
+
+        // Shift-select across "去驿" (11..13) and replace with "拿"
+        text_move_caret(buf.chars().count(), &mut caret, &mut anchor, 11, true);
+        assert_eq!(text_selected_slice(&buf, caret, anchor), "去驿");
+        assert!(text_insert_str(&mut buf, &mut caret, &mut anchor, "拿", 40, |_| true));
+        assert_eq!(buf, "2026-12-11 拿快递");
+        assert_eq!((caret, anchor), (12, 12));
+
+        // Time field filter rejects invalid chars while preserving valid digits/colon
+        let mut time_buf = "14:30".to_string();
+        let (mut tc, mut ta) = (3usize, 5usize); // select "30"
+        assert!(text_insert_str(&mut time_buf, &mut tc, &mut ta, "45abc", 5, |c| {
+            c.is_ascii_digit() || c == ':'
+        }));
+        assert_eq!(time_buf, "14:45");
+        assert_eq!((tc, ta), (5, 5));
     }
 }
