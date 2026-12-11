@@ -504,12 +504,30 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     } else if flush_us < 250 {
                         fast_flush_streak = fast_flush_streak.saturating_add(1);
                         if fast_flush_streak >= 4 {
-                            let _ = MsgWaitForMultipleObjectsEx(
-                                None,
-                                16,
-                                QS_ALLINPUT,
-                                MWMO_INPUTAVAILABLE,
-                            );
+                            // Never drop to 60Hz (16ms) on VRR/high-refresh displays!
+                            // Pace strictly to the monitor's native refresh interval (`target_frame_us`).
+                            let rem_us = target_frame_us.saturating_sub(elapsed_us) as i64;
+                            if rem_us > 250 {
+                                if let Some(timer) = high_res_timer {
+                                    let due = -(rem_us * 10);
+                                    if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                                        let _ = MsgWaitForMultipleObjectsEx(
+                                            Some(&[timer]),
+                                            16,
+                                            QS_ALLINPUT,
+                                            MWMO_INPUTAVAILABLE,
+                                        );
+                                    }
+                                } else {
+                                    let wait_ms = ((rem_us / 1000) as u32).clamp(1, 16);
+                                    let _ = MsgWaitForMultipleObjectsEx(
+                                        None,
+                                        wait_ms,
+                                        QS_ALLINPUT,
+                                        MWMO_INPUTAVAILABLE,
+                                    );
+                                }
+                            }
                         }
                     } else {
                         fast_flush_streak = 0;

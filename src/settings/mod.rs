@@ -144,6 +144,8 @@ pub enum DropdownKind {
     BatteryExpandedStyle,
     BatteryExpandMode,
     CalendarExpandMode,
+    CalendarRepeat,
+    CalendarDuration,
     ResourceGpu,
     UiFont,
 }
@@ -235,6 +237,8 @@ impl DropdownKind {
             | Self::ClipboardExpandMode
             | Self::BatteryExpandMode
             | Self::CalendarExpandMode => &["可展开", "仅翻页", "不交互"],
+            Self::CalendarRepeat => &["仅一次", "每天", "每周", "每月"],
+            Self::CalendarDuration => &["单点提醒", "15 分钟", "30 分钟", "1 小时", "2 小时", "全天"],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
             Self::UiFont => &["系统默认"],
         }
@@ -388,7 +392,7 @@ impl DropdownKind {
                 .iter()
                 .position(|&m| m == cfg.calendar_expand_mode)
                 .unwrap_or(0),
-            Self::ResourceGpu => 0,
+            Self::CalendarRepeat | Self::CalendarDuration | Self::ResourceGpu => 0,
         }
     }
 
@@ -717,8 +721,8 @@ impl DropdownKind {
                     }
                 }
             }
-            // Handled by SettingsWindow::on_lbutton_down with the dynamic font list.
-            Self::UiFont => {}
+            // Handled by SettingsWindow::on_lbutton_down with dynamic/draft state.
+            Self::UiFont | Self::CalendarRepeat | Self::CalendarDuration => {}
         }
         false
     }
@@ -1119,6 +1123,7 @@ pub enum WeatherInputField {
     CalendarTitle,
     CalendarDate,
     CalendarTime,
+    CalendarEndTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1182,9 +1187,6 @@ pub enum ControlId {
     BtnCalendarFilter(u8),
     BtnCalendarAddSchedule,
     BtnCalendarEditSchedule(u64),
-    BtnCalendarSetRepeat(ScheduleRepeat),
-    BtnCalendarQuickDate(i32),
-    BtnCalendarQuickTime(u8),
     BtnCalendarDeleteSchedule(u64),
     InputWeather(WeatherInputField),
     BtnWeatherSearchCity,
@@ -1336,6 +1338,7 @@ pub struct SettingsWindow {
     cal_title_buf: String,
     cal_date_buf: String,
     cal_time_buf: String,
+    cal_end_time_buf: String,
     cal_repeat_draft: ScheduleRepeat,
     cal_form_hint: String,
     cal_composer_open: bool,
@@ -1501,6 +1504,7 @@ impl SettingsWindow {
                     crate::calendar::format_ymd(y, m, d)
                 },
                 cal_time_buf: String::new(),
+                cal_end_time_buf: String::new(),
                 cal_repeat_draft: ScheduleRepeat::Once,
                 cal_form_hint: String::new(),
                 cal_composer_open: false,
@@ -1698,9 +1702,6 @@ impl SettingsWindow {
                     | ControlId::BtnCalendarFilter(_)
                     | ControlId::BtnCalendarAddSchedule
                     | ControlId::BtnCalendarEditSchedule(_)
-                    | ControlId::BtnCalendarSetRepeat(_)
-                    | ControlId::BtnCalendarQuickDate(_)
-                    | ControlId::BtnCalendarQuickTime(_)
                     | ControlId::BtnCalendarDeleteSchedule(_)
                     | ControlId::BtnWeatherSearchCity
                     | ControlId::SelectWeatherCity(_)
@@ -1913,6 +1914,16 @@ impl SettingsWindow {
                 return SettingsAction::None;
             }
             self.open_dropdown = None;
+            if kind == DropdownKind::CalendarRepeat {
+                if let Some(&rep) = ScheduleRepeat::ALL.get(idx) {
+                    self.cal_repeat_draft = rep;
+                }
+                return SettingsAction::None;
+            }
+            if kind == DropdownKind::CalendarDuration {
+                self.apply_calendar_duration_preset(idx);
+                return SettingsAction::None;
+            }
             if kind == DropdownKind::TargetMonitor {
                 if let Some((mon_id, label)) = self.monitor_choices.get(idx) {
                     if !cfg.target_monitor_id.eq_ignore_ascii_case(mon_id) {
@@ -2377,6 +2388,7 @@ impl SettingsWindow {
                     self.cal_title_buf.clear();
                     self.cal_date_buf = crate::calendar::format_ymd(y, m, d);
                     self.cal_time_buf.clear();
+                    self.cal_end_time_buf.clear();
                     self.cal_repeat_draft = ScheduleRepeat::Once;
                     self.focused_input = Some(WeatherInputField::CalendarTitle);
                     self.input_caret = 0;
@@ -2391,6 +2403,7 @@ impl SettingsWindow {
                 self.cal_editing_id = None;
                 self.cal_title_buf.clear();
                 self.cal_time_buf.clear();
+                self.cal_end_time_buf.clear();
                 self.cal_repeat_draft = ScheduleRepeat::Once;
                 self.cal_form_hint.clear();
                 self.focused_input = None;
@@ -2402,6 +2415,7 @@ impl SettingsWindow {
                     self.cal_title_buf = item.title.clone();
                     self.cal_date_buf = item.date.clone();
                     self.cal_time_buf = item.time.clone();
+                    self.cal_end_time_buf = item.end_time.clone();
                     self.cal_repeat_draft = item.repeat;
                     self.cal_form_hint.clear();
                     self.cal_composer_open = true;
@@ -2416,28 +2430,6 @@ impl SettingsWindow {
             ControlId::BtnCalendarFilter(filter) => {
                 self.cal_list_filter = filter;
                 self.scroll_y = 0.0;
-                SettingsAction::None
-            }
-            ControlId::BtnCalendarSetRepeat(rep) => {
-                self.cal_repeat_draft = rep;
-                SettingsAction::None
-            }
-            ControlId::BtnCalendarQuickDate(offset_days) => {
-                let (y, m, d, _) = crate::calendar::local_now();
-                let (ny, nm, nd) = crate::calendar::add_days(y, m, d, offset_days);
-                self.cal_date_buf = crate::calendar::format_ymd(ny, nm, nd);
-                self.cal_form_hint.clear();
-                SettingsAction::None
-            }
-            ControlId::BtnCalendarQuickTime(preset) => {
-                self.cal_time_buf = match preset {
-                    0 => String::new(),
-                    1 => "09:00".to_string(),
-                    2 => "14:00".to_string(),
-                    3 => "20:00".to_string(),
-                    _ => String::new(),
-                };
-                self.cal_form_hint.clear();
                 SettingsAction::None
             }
             ControlId::BtnCalendarAddSchedule => {
@@ -3325,6 +3317,13 @@ impl SettingsWindow {
                 };
                 let selected_idx = if kind == DropdownKind::SmtcSession {
                     multi_selected.first().copied().unwrap_or(usize::MAX)
+                } else if kind == DropdownKind::CalendarRepeat {
+                    ScheduleRepeat::ALL
+                        .iter()
+                        .position(|&r| r == self.cal_repeat_draft)
+                        .unwrap_or(0)
+                } else if kind == DropdownKind::CalendarDuration {
+                    self.cal_duration_index()
                 } else if kind == DropdownKind::TargetMonitor {
                     if cfg.target_monitor_id.is_empty() {
                         0
@@ -6153,6 +6152,7 @@ impl SettingsWindow {
                     WeatherInputField::CalendarTitle
                         | WeatherInputField::CalendarDate
                         | WeatherInputField::CalendarTime
+                        | WeatherInputField::CalendarEndTime
                 ) {
                     let saved = self.commit_calendar_composer(cfg);
                     if saved {
@@ -6186,10 +6186,73 @@ impl SettingsWindow {
         }
     }
 
+    fn cal_duration_index(&self) -> usize {
+        let st_s = self.cal_time_buf.trim();
+        let ed_s = self.cal_end_time_buf.trim();
+        if st_s.is_empty() {
+            return 5; // 全天
+        }
+        if ed_s.is_empty() {
+            return 0; // 单点提醒
+        }
+        if let (Some(st), Some(ed)) = (crate::calendar::parse_hm(st_s), crate::calendar::parse_hm(ed_s)) {
+            if ed > st {
+                return match ed - st {
+                    15 => 1,
+                    30 => 2,
+                    60 => 3,
+                    120 => 4,
+                    _ => usize::MAX,
+                };
+            }
+        }
+        usize::MAX
+    }
+
+    fn cal_duration_label(&self) -> &'static str {
+        match self.cal_duration_index() {
+            0 => "单点提醒",
+            1 => "15 分钟",
+            2 => "30 分钟",
+            3 => "1 小时",
+            4 => "2 小时",
+            5 => "全天",
+            _ => "自定义时长",
+        }
+    }
+
+    fn apply_calendar_duration_preset(&mut self, idx: usize) {
+        self.cal_form_hint.clear();
+        if idx == 5 {
+            self.cal_time_buf.clear();
+            self.cal_end_time_buf.clear();
+            return;
+        }
+        let start_min = crate::calendar::parse_hm(self.cal_time_buf.trim()).unwrap_or_else(|| {
+            let (_, _, _, now_min) = crate::calendar::local_now();
+            self.cal_time_buf = format!("{:02}:{:02}", now_min / 60, now_min % 60);
+            now_min
+        });
+        let dur = match idx {
+            1 => Some(15u16),
+            2 => Some(30),
+            3 => Some(60),
+            4 => Some(120),
+            _ => None,
+        };
+        if let Some(d) = dur {
+            let end_min = (start_min + d).min(23 * 60 + 59);
+            self.cal_end_time_buf = format!("{:02}:{:02}", end_min / 60, end_min % 60);
+        } else {
+            self.cal_end_time_buf.clear();
+        }
+    }
+
     fn commit_calendar_composer(&mut self, cfg: &mut AppConfig) -> bool {
         let title = self.cal_title_buf.trim().to_string();
         let date = self.cal_date_buf.trim().to_string();
         let time = self.cal_time_buf.trim().to_string();
+        let end_time = self.cal_end_time_buf.trim().to_string();
         if title.is_empty() {
             self.cal_form_hint = "请填写日程标题".to_string();
             return false;
@@ -6198,15 +6261,40 @@ impl SettingsWindow {
             self.cal_form_hint = "日期格式应为 YYYY-MM-DD".to_string();
             return false;
         }
-        if !time.is_empty() && crate::calendar::parse_hm(&time).is_none() {
-            self.cal_form_hint = "时间格式应为 HH:MM（留空为全天）".to_string();
-            return false;
+        let start_min = if time.is_empty() {
+            None
+        } else {
+            match crate::calendar::parse_hm(&time) {
+                Some(m) => Some(m),
+                None => {
+                    self.cal_form_hint = "开始时间格式应为 HH:MM（留空为全天）".to_string();
+                    return false;
+                }
+            }
+        };
+        if !end_time.is_empty() {
+            let Some(st) = start_min else {
+                self.cal_form_hint = "填写结束时间前请先填写开始时间".to_string();
+                return false;
+            };
+            match crate::calendar::parse_hm(&end_time) {
+                Some(ed) if ed > st => {}
+                Some(_) => {
+                    self.cal_form_hint = "结束时间必须晚于开始时间".to_string();
+                    return false;
+                }
+                None => {
+                    self.cal_form_hint = "结束时间格式应为 HH:MM".to_string();
+                    return false;
+                }
+            }
         }
         if let Some(edit_id) = self.cal_editing_id {
             if let Some(existing) = cfg.calendar_schedules.iter_mut().find(|s| s.id == edit_id) {
                 existing.title = title;
                 existing.date = date;
                 existing.time = time;
+                existing.end_time = end_time;
                 existing.repeat = self.cal_repeat_draft;
             }
         } else {
@@ -6222,6 +6310,7 @@ impl SettingsWindow {
                 title,
                 date,
                 time,
+                end_time,
                 repeat: self.cal_repeat_draft,
                 done_dates: Vec::new(),
             });
@@ -6229,6 +6318,7 @@ impl SettingsWindow {
         self.cal_editing_id = None;
         self.cal_title_buf.clear();
         self.cal_time_buf.clear();
+        self.cal_end_time_buf.clear();
         self.cal_repeat_draft = ScheduleRepeat::Once;
         self.cal_form_hint.clear();
         self.cal_composer_open = false;
@@ -6246,6 +6336,7 @@ impl SettingsWindow {
             WeatherInputField::CalendarTitle => self.cal_title_buf.clone(),
             WeatherInputField::CalendarDate => self.cal_date_buf.clone(),
             WeatherInputField::CalendarTime => self.cal_time_buf.clone(),
+            WeatherInputField::CalendarEndTime => self.cal_end_time_buf.clone(),
         }
     }
 
@@ -6259,7 +6350,7 @@ impl SettingsWindow {
             WeatherInputField::CalendarIcsUrl => (256, true),
             WeatherInputField::CalendarTitle => (40, false),
             WeatherInputField::CalendarDate => (10, false),
-            WeatherInputField::CalendarTime => (5, false),
+            WeatherInputField::CalendarTime | WeatherInputField::CalendarEndTime => (5, false),
         }
     }
 
@@ -6269,7 +6360,9 @@ impl SettingsWindow {
         }
         match field {
             WeatherInputField::CalendarDate => ch.is_ascii_digit() || ch == '-',
-            WeatherInputField::CalendarTime => ch.is_ascii_digit() || ch == ':',
+            WeatherInputField::CalendarTime | WeatherInputField::CalendarEndTime => {
+                ch.is_ascii_digit() || ch == ':'
+            }
             _ => true,
         }
     }
@@ -6295,6 +6388,7 @@ impl SettingsWindow {
             WeatherInputField::CalendarTitle => f(&mut self.cal_title_buf, &mut caret, &mut anchor),
             WeatherInputField::CalendarDate => f(&mut self.cal_date_buf, &mut caret, &mut anchor),
             WeatherInputField::CalendarTime => f(&mut self.cal_time_buf, &mut caret, &mut anchor),
+            WeatherInputField::CalendarEndTime => f(&mut self.cal_end_time_buf, &mut caret, &mut anchor),
         };
         self.input_caret = caret;
         self.input_anchor = anchor;
@@ -7643,7 +7737,11 @@ impl SettingsWindow {
         });
 
         let row_step = 32.0;
-        let composer_h = if self.cal_composer_open { 112.0 } else { 0.0 };
+        let composer_h = if self.cal_composer_open {
+            if self.cal_form_hint.is_empty() { 76.0 } else { 96.0 }
+        } else {
+            0.0
+        };
         let list_h = if filtered.is_empty() {
             34.0
         } else {
@@ -7814,21 +7912,26 @@ impl SettingsWindow {
             let save_r = Rect { x: title_r.x + title_r.w + 6.0, y, w: save_w, h: 28.0 };
             let cancel_r = Rect { x: save_r.x + save_r.w + 4.0, y, w: 56.0, h: 28.0 };
 
-            let row_b_y = y + 34.0;
-            let qd_w = 42.0;
-            let date_r = Rect { x: cx + (qd_w + 4.0) * 3.0 + 4.0, y: row_b_y, w: 108.0, h: 26.0 };
-
-            let row_c_y = row_b_y + 32.0;
-            let qt_w = 46.0;
-            let time_r = Rect { x: cx + (qt_w + 4.0) * 4.0 + 4.0, y: row_c_y, w: 74.0, h: 26.0 };
+            // Row 2: Compact structured Notion/Apple-Calendar bar — Date + Start - End + Duration dropdown + Repeat dropdown
+            let row_b_y = y + 36.0;
+            let date_r = Rect { x: cx, y: row_b_y, w: 94.0, h: 26.0 };
+            let start_r = Rect { x: date_r.x + date_r.w + 6.0, y: row_b_y, w: 58.0, h: 26.0 };
+            let dash_x = start_r.x + start_r.w + 2.0;
+            let end_r = Rect { x: dash_x + 12.0, y: row_b_y, w: 58.0, h: 26.0 };
+            let rep_w = 78.0;
+            let dur_w = (cx + cw - (end_r.x + end_r.w + 8.0) - rep_w - 6.0).clamp(78.0, 108.0);
+            let dur_r = Rect { x: cx + cw - rep_w - 6.0 - dur_w, y: row_b_y, w: dur_w, h: 26.0 };
+            let rep_r = Rect { x: cx + cw - rep_w, y: row_b_y, w: rep_w, h: 26.0 };
 
             let cal_t = self.cal_title_buf.clone();
             let cal_d = self.cal_date_buf.clone();
             let cal_m = self.cal_time_buf.clone();
+            let cal_e = self.cal_end_time_buf.clone();
             for (box_r, field, val, placeholder) in [
-                (title_r, WeatherInputField::CalendarTitle, cal_t.as_str(), "输入日程标题（如 产品评审、取快递）"),
+                (title_r, WeatherInputField::CalendarTitle, cal_t.as_str(), "输入日程标题（按 Enter 直接保存）"),
                 (date_r, WeatherInputField::CalendarDate, cal_d.as_str(), "YYYY-MM-DD"),
-                (time_r, WeatherInputField::CalendarTime, cal_m.as_str(), "HH:MM"),
+                (start_r, WeatherInputField::CalendarTime, cal_m.as_str(), "开始"),
+                (end_r, WeatherInputField::CalendarEndTime, cal_e.as_str(), "结束"),
             ] {
                 self.draw_editable_input_box(
                     box_r,
@@ -7842,6 +7945,13 @@ impl SettingsWindow {
                     false,
                 );
             }
+            draw_text_s(
+                &self.dc,
+                "-",
+                &self.fmt_btn,
+                Rect { x: dash_x, y: row_b_y + 4.0, w: 10.0, h: 18.0 },
+                theme.text_muted,
+            );
 
             if save_r.y + save_r.h > clip_top && save_r.y < SETTINGS_H_DIP {
                 self.zones.push(HitZone { id: ControlId::BtnCalendarAddSchedule, rect: save_r });
@@ -7870,60 +7980,51 @@ impl SettingsWindow {
                 theme.text_secondary,
             );
 
-            for (i, (lbl, offset)) in [("今天", 0i32), ("明天", 1), ("后天", 2)].iter().enumerate() {
-                let (ey, em, ed) = crate::calendar::add_days(ty, tm, td, *offset);
-                let active = self.cal_date_buf == crate::calendar::format_ymd(ey, em, ed);
-                let br = Rect { x: cx + (i as f32) * (qd_w + 4.0), y: row_b_y, w: qd_w, h: 26.0 };
-                let id = ControlId::BtnCalendarQuickDate(*offset);
-                if br.y + br.h > clip_top && br.y < SETTINGS_H_DIP {
-                    self.zones.push(HitZone { id, rect: br });
-                }
-                let hov = self.hovered == Some(id);
-                fill_rr(&self.dc, br, 5.0, if active { theme.active_bg } else if hov { theme.hover_bg } else { theme.card_bg });
-                draw_text_s(&self.dc, lbl, &self.fmt_btn, Rect { x: br.x, y: br.y + 4.0, w: br.w, h: 18.0 }, if active { theme.text_primary } else { theme.text_secondary });
+            // Duration preset dropdown (单点提醒 / 15分钟 / 30分钟 / 1小时 / 2小时 / 全天)
+            if dur_r.y + dur_r.h > clip_top && dur_r.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone {
+                    id: ControlId::Dropdown(DropdownKind::CalendarDuration),
+                    rect: dur_r,
+                });
             }
+            let dur_lbl = self.cal_duration_label();
+            draw_dropdown(
+                &self.dc,
+                &mut self.svg,
+                dur_r,
+                dur_lbl,
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::CalendarDuration)),
+                self.open_dropdown
+                    .is_some_and(|(k, _)| k == DropdownKind::CalendarDuration),
+                theme,
+                &self.fmt_btn,
+            );
 
-            let rep_start_x = date_r.x + date_r.w + 10.0;
-            let rep_w = ((cx + cw - rep_start_x - 12.0) / 4.0).clamp(40.0, 56.0);
-            for (i, rep) in ScheduleRepeat::ALL.iter().enumerate() {
-                let rr = Rect { x: rep_start_x + (i as f32) * (rep_w + 4.0), y: row_b_y, w: rep_w, h: 26.0 };
-                let id = ControlId::BtnCalendarSetRepeat(*rep);
-                if rr.y + rr.h > clip_top && rr.y < SETTINGS_H_DIP {
-                    self.zones.push(HitZone { id, rect: rr });
-                }
-                let active = self.cal_repeat_draft == *rep;
-                let hov = self.hovered == Some(id);
-                fill_rr(&self.dc, rr, 5.0, if active { theme.active_bg } else if hov { theme.hover_bg } else { theme.card_bg });
-                draw_text_s(&self.dc, rep.label_zh(), &self.fmt_btn, Rect { x: rr.x, y: rr.y + 4.0, w: rr.w, h: 18.0 }, if active { theme.text_primary } else { theme.text_secondary });
+            // Repeat cycle dropdown (仅一次 / 每天 / 每周 / 每月)
+            if rep_r.y + rep_r.h > clip_top && rep_r.y < SETTINGS_H_DIP {
+                self.zones.push(HitZone {
+                    id: ControlId::Dropdown(DropdownKind::CalendarRepeat),
+                    rect: rep_r,
+                });
             }
-
-            for (i, (lbl, preset, val_match)) in [
-                ("全天", 0u8, ""),
-                ("09:00", 1, "09:00"),
-                ("14:00", 2, "14:00"),
-                ("20:00", 3, "20:00"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let active = self.cal_time_buf.trim() == *val_match;
-                let br = Rect { x: cx + (i as f32) * (qt_w + 4.0), y: row_c_y, w: qt_w, h: 26.0 };
-                let id = ControlId::BtnCalendarQuickTime(*preset);
-                if br.y + br.h > clip_top && br.y < SETTINGS_H_DIP {
-                    self.zones.push(HitZone { id, rect: br });
-                }
-                let hov = self.hovered == Some(id);
-                fill_rr(&self.dc, br, 5.0, if active { theme.active_bg } else if hov { theme.hover_bg } else { theme.card_bg });
-                draw_text_s(&self.dc, lbl, &self.fmt_btn, Rect { x: br.x, y: br.y + 4.0, w: br.w, h: 18.0 }, if active { theme.text_primary } else { theme.text_secondary });
-            }
+            draw_dropdown(
+                &self.dc,
+                &mut self.svg,
+                rep_r,
+                self.cal_repeat_draft.label_zh(),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::CalendarRepeat)),
+                self.open_dropdown
+                    .is_some_and(|(k, _)| k == DropdownKind::CalendarRepeat),
+                theme,
+                &self.fmt_btn,
+            );
 
             if !self.cal_form_hint.is_empty() {
-                let hint_x = time_r.x + time_r.w + 10.0;
                 draw_text_s(
                     &self.dc,
                     &self.cal_form_hint,
                     &self.fmt_row_sub,
-                    Rect { x: hint_x, y: row_c_y + 4.0, w: (cx + cw - hint_x).max(60.0), h: 18.0 },
+                    Rect { x: cx + 2.0, y: row_b_y + 30.0, w: cw - 4.0, h: 16.0 },
                     rgba(0.92, 0.38, 0.38, 1.0),
                 );
             }
@@ -7990,12 +8091,18 @@ impl SettingsWindow {
                 }
 
                 let date_part = if is_today { "今天" } else { item.date.as_str() };
-                let time_part = if item.time.is_empty() { "全天" } else { item.time.as_str() };
+                let time_part = if item.time.is_empty() {
+                    "全天".to_string()
+                } else if !item.end_time.is_empty() {
+                    format!("{}-{}", item.time, item.end_time)
+                } else {
+                    item.time.clone()
+                };
                 draw_text_s(
                     &self.dc,
                     &format!("{} {}", date_part, time_part),
                     &self.fmt_row_sub,
-                    Rect { x: ir.x + 10.0, y: ir.y + 5.0, w: 112.0, h: 18.0 },
+                    Rect { x: ir.x + 10.0, y: ir.y + 5.0, w: 146.0, h: 18.0 },
                     if is_today { theme.accent } else { theme.text_secondary },
                 );
 
@@ -8005,9 +8112,9 @@ impl SettingsWindow {
                     &item.title,
                     &self.fmt_row_sub,
                     Rect {
-                        x: ir.x + 126.0,
+                        x: ir.x + 160.0,
                         y: ir.y + 5.0,
-                        w: (ir.w - 126.0 - right_reserved).max(60.0),
+                        w: (ir.w - 160.0 - right_reserved).max(60.0),
                         h: 18.0,
                     },
                     theme.text_primary,

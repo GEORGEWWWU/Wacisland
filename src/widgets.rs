@@ -4039,21 +4039,22 @@ impl WidgetRenderer {
             fg,
         );
         if has_drill {
-            let ax = pill.x + pad_x + text_w + 6.0;
+            // Crisp downward linear chevron (v) matching the original downward drill direction
+            let ax = pill.x + pad_x + text_w + 5.0;
             let ay = hdr_y + 11.0;
             let chev_col = if hover == CalendarHit::DrillUp { fg } else { muted };
             unsafe {
                 brush.SetColor(&chev_col);
                 dc.DrawLine(
-                    D2D_POINT_2F { x: ax, y: ay - 3.6 },
-                    D2D_POINT_2F { x: ax + 3.6, y: ay },
+                    D2D_POINT_2F { x: ax, y: ay - 1.8 },
+                    D2D_POINT_2F { x: ax + 3.6, y: ay + 2.0 },
                     brush,
                     1.45,
                     self.round_stroke.as_ref(),
                 );
                 dc.DrawLine(
-                    D2D_POINT_2F { x: ax + 3.6, y: ay },
-                    D2D_POINT_2F { x: ax, y: ay + 3.6 },
+                    D2D_POINT_2F { x: ax + 3.6, y: ay + 2.0 },
+                    D2D_POINT_2F { x: ax + 7.2, y: ay - 1.8 },
                     brush,
                     1.45,
                     self.round_stroke.as_ref(),
@@ -4415,9 +4416,16 @@ impl WidgetRenderer {
             return;
         }
 
-        // Identify Hero "Up Next" event (first undone event on the selected day)
+        // Identify Hero "Up Next" event (prefer ongoing/upcoming undone event on today)
         let (_, _, _, now_min) = crate::calendar::local_now();
-        let hero_idx = events.iter().position(|e| !e.done);
+        let hero_idx = if is_sel_today {
+            events
+                .iter()
+                .position(|e| !e.done && !e.is_ended_at(now_min))
+                .or_else(|| events.iter().position(|e| !e.done))
+        } else {
+            events.iter().position(|e| !e.done)
+        };
         let mut list_top = body_top;
         let mut remaining_indices: Vec<usize> = (0..events.len()).collect();
 
@@ -4462,10 +4470,12 @@ impl WidgetRenderer {
                 match hero.start_min {
                     Some(st) => {
                         let diff = st as i32 - now_min as i32;
-                        if diff <= 0 && diff >= -30 {
+                        if hero.is_ongoing_at(now_min) {
                             "进行中".to_string()
                         } else if diff > 0 {
                             format!("{} 后开始", crate::calendar::format_countdown(diff))
+                        } else if hero.is_ended_at(now_min) {
+                            "已结束".to_string()
                         } else {
                             "今日日程".to_string()
                         }
@@ -4475,20 +4485,26 @@ impl WidgetRenderer {
             } else {
                 "接下来".to_string()
             };
+            let time_s = hero.time_label();
+            let time_box_w = if hero.end_min.is_some() { 86.0 } else { 54.0 };
             self.draw_direct_text(
                 dc,
                 &status_txt,
                 &self.fmt_single_lead,
-                Rect { x: hr.x + 15.0, y: hr.y + 6.0, w: (hr.w - 82.0).max(50.0), h: 17.0 },
+                Rect {
+                    x: hr.x + 15.0,
+                    y: hr.y + 6.0,
+                    w: (hr.w - time_box_w - 28.0).max(50.0),
+                    h: 17.0,
+                },
                 brush,
                 muted,
             );
-            let time_s = hero.time_label();
             self.draw_direct_text(
                 dc,
                 &time_s,
                 &self.fmt_single_trail,
-                Rect { x: hr.x + hr.w - 66.0, y: hr.y + 6.0, w: 54.0, h: 17.0 },
+                Rect { x: hr.x + hr.w - time_box_w - 12.0, y: hr.y + 6.0, w: time_box_w, h: 17.0 },
                 brush,
                 fg,
             );

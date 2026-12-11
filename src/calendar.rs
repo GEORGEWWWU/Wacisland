@@ -54,6 +54,9 @@ pub struct LocalScheduleItem {
     /// `"HH:MM"` or empty for all-day
     #[serde(default)]
     pub time: String,
+    /// Optional `"HH:MM"` end time; empty means point-in-time reminder (1-minute window).
+    #[serde(default)]
+    pub end_time: String,
     #[serde(default)]
     pub repeat: ScheduleRepeat,
     /// Dates (`"YYYY-MM-DD"`) on which this schedule was marked completed.
@@ -69,6 +72,7 @@ pub struct IcsEvent {
     pub month: u8,
     pub day: u8,
     pub start_min: Option<u16>,
+    pub end_min: Option<u16>,
     pub repeat: ScheduleRepeat,
 }
 
@@ -79,15 +83,42 @@ pub struct CalendarEvent {
     pub title: String,
     pub date_key: String,
     pub start_min: Option<u16>,
+    pub end_min: Option<u16>,
     pub done: bool,
     pub from_ics: bool,
 }
 
 impl CalendarEvent {
     pub fn time_label(&self) -> String {
-        match self.start_min {
-            Some(m) => format!("{:02}:{:02}", m / 60, m % 60),
-            None => "全天".to_string(),
+        match (self.start_min, self.end_min) {
+            (Some(s), Some(e)) if e > s => {
+                format!("{:02}:{:02}-{:02}:{:02}", s / 60, s % 60, e / 60, e % 60)
+            }
+            (Some(m), _) => format!("{:02}:{:02}", m / 60, m % 60),
+            (None, _) => "全天".to_string(),
+        }
+    }
+
+    pub fn effective_end_min(&self) -> Option<u16> {
+        let st = self.start_min?;
+        Some(match self.end_min {
+            Some(ed) if ed > st => ed,
+            // Point-in-time reminder without explicit end_time: active strictly for its scheduled minute
+            _ => st.saturating_add(1),
+        })
+    }
+
+    pub fn is_ongoing_at(&self, now_min: u16) -> bool {
+        match (self.start_min, self.effective_end_min()) {
+            (Some(st), Some(ed)) => now_min >= st && now_min < ed,
+            _ => false,
+        }
+    }
+
+    pub fn is_ended_at(&self, now_min: u16) -> bool {
+        match self.effective_end_min() {
+            Some(ed) => now_min >= ed,
+            None => false,
         }
     }
 }
@@ -102,6 +133,7 @@ struct IndexedEvent {
     orig_d: u8,
     orig_wd: u8,
     start_min: Option<u16>,
+    end_min: Option<u16>,
     repeat: ScheduleRepeat,
     done_dates: Vec<String>,
     from_ics: bool,
@@ -124,6 +156,8 @@ impl CalendarIndex {
             let Some((iy, im, id)) = parse_ymd(&item.date) else {
                 continue;
             };
+            let start_min = parse_hm(&item.time);
+            let end_min = start_min.and_then(|st| parse_hm(&item.end_time).filter(|&ed| ed > st));
             let ev = IndexedEvent {
                 id: format!("local:{}", item.id),
                 local_id: Some(item.id),
@@ -132,7 +166,8 @@ impl CalendarIndex {
                 orig_m: im,
                 orig_d: id,
                 orig_wd: weekday_mon0(iy, im, id),
-                start_min: parse_hm(&item.time),
+                start_min,
+                end_min,
                 repeat: item.repeat,
                 done_dates: item.done_dates.clone(),
                 from_ics: false,
@@ -154,6 +189,7 @@ impl CalendarIndex {
                 orig_d: ev.day,
                 orig_wd: weekday_mon0(ev.year, ev.month, ev.day),
                 start_min: ev.start_min,
+                end_min: ev.end_min,
                 repeat: ev.repeat,
                 done_dates: Vec::new(),
                 from_ics: true,
@@ -183,6 +219,7 @@ impl CalendarIndex {
                         title: ev.title.clone(),
                         date_key: date_key.clone(),
                         start_min: ev.start_min,
+                        end_min: ev.end_min,
                         done,
                         from_ics: ev.from_ics,
                     });
@@ -199,6 +236,7 @@ impl CalendarIndex {
                     title: ev.title.clone(),
                     date_key: date_key.clone(),
                     start_min: ev.start_min,
+                    end_min: ev.end_min,
                     done,
                     from_ics: ev.from_ics,
                 });
@@ -543,6 +581,7 @@ fn hash_calendar_sources(schedules: &[LocalScheduleItem], ics: &[IcsEvent]) -> u
         mix_str(&mut h, &s.title);
         mix_str(&mut h, &s.date);
         mix_str(&mut h, &s.time);
+        mix_str(&mut h, &s.end_time);
         mix(&mut h, s.repeat as u64);
         mix(&mut h, s.done_dates.len() as u64);
         for d in &s.done_dates {
@@ -592,9 +631,11 @@ fn compute_compact_status_indexed(
         }
         match ev.start_min {
             Some(st) => {
+                if ev.is_ended_at(now_min) {
+                    continue;
+                }
                 let diff = st as i32 - now_min as i32;
-                // Show upcoming events (or just-started within 15m)
-                if diff >= -15 && best_timed.is_none_or(|(bd, _)| diff < bd) {
+                if best_timed.is_none_or(|(bd, _)| diff < bd) {
                     best_timed = Some((diff, ev));
                 }
             }
@@ -689,6 +730,7 @@ pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
     let mut uid = String::new();
     let mut summary = String::new();
     let mut dtstart: Option<(i32, u8, u8, Option<u16>)> = None;
+    let mut dtend: Option<(i32, u8, u8, Option<u16>)> = None;
     let mut repeat = ScheduleRepeat::Once;
 
     for line in &lines {
@@ -697,6 +739,7 @@ pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
             uid.clear();
             summary.clear();
             dtstart = None;
+            dtend = None;
             repeat = ScheduleRepeat::Once;
             continue;
         }
@@ -709,6 +752,13 @@ pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
                         } else {
                             uid.clone()
                         };
+                        let end_min = start_min.and_then(|st| {
+                            dtend
+                                .and_then(|(ey, em, ed, emn)| {
+                                    if (ey, em, ed) == (y, m, d) { emn } else { None }
+                                })
+                                .filter(|&ed| ed > st)
+                        });
                         out.push(IcsEvent {
                             uid: id,
                             title: unescape_ics_text(&summary),
@@ -716,6 +766,7 @@ pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
                             month: m,
                             day: d,
                             start_min,
+                            end_min,
                             repeat,
                         });
                         if out.len() >= MAX_ICS_EVENTS {
@@ -740,6 +791,8 @@ pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
             summary = val.trim().to_string();
         } else if key.eq_ignore_ascii_case("DTSTART") {
             dtstart = parse_ics_dtstart(val.trim());
+        } else if key.eq_ignore_ascii_case("DTEND") {
+            dtend = parse_ics_dtstart(val.trim());
         } else if key.eq_ignore_ascii_case("RRULE") {
             let up = val.to_ascii_uppercase();
             if up.contains("FREQ=DAILY") {
@@ -961,6 +1014,7 @@ mod tests {
             title: "产品需求评审会议".into(),
             date: "2026-12-11".into(),
             time: "10:42".into(),
+            end_time: String::new(),
             repeat: ScheduleRepeat::Once,
             done_dates: Vec::new(),
         });
@@ -968,6 +1022,22 @@ mod tests {
         assert_eq!(lbl2, "产品需求评审…");
         assert_eq!(suf2, "42m后");
         assert!(has2);
+
+        // Point-in-time schedule (no end_time): ongoing at 10:42, ended by 10:43 (never stuck for 15m!)
+        let (_, suf_on, has_on) = compute_compact_status(&cfg, &[], 2026, 12, 11, 10 * 60 + 42);
+        assert_eq!(suf_on, "进行中");
+        assert!(has_on);
+        let (lbl_end, _, has_end) = compute_compact_status(&cfg, &[], 2026, 12, 11, 10 * 60 + 43);
+        assert_eq!(lbl_end, "无日程");
+        assert!(!has_end);
+
+        // Explicit end_time: ongoing until 11:00, ended at 11:00
+        cfg.calendar_schedules[0].end_time = "11:00".into();
+        let (_, suf_mid, _) = compute_compact_status(&cfg, &[], 2026, 12, 11, 10 * 60 + 55);
+        assert_eq!(suf_mid, "进行中");
+        let (lbl_done, _, has_done) = compute_compact_status(&cfg, &[], 2026, 12, 11, 11 * 60);
+        assert_eq!(lbl_done, "无日程");
+        assert!(!has_done);
     }
 
     #[test]
@@ -991,6 +1061,7 @@ mod tests {
                 title: format!("日程 #{i}"),
                 date: format!("2026-{:02}-{:02}", month, day),
                 time: format!("{:02}:{:02}", (i % 24), (i % 60)),
+                end_time: String::new(),
                 repeat: ScheduleRepeat::Once,
                 done_dates: Vec::new(),
             });

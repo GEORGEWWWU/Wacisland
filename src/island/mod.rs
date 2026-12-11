@@ -1468,6 +1468,8 @@ impl IslandWindow {
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
+            || self.clipboard_cat_pos.is_active(0.002)
+            || self.clipboard_cat_alpha.is_active(0.002)
             || self.pager.is_active()
             || self.widget_anim.is_active()
             || self.cover_transition > 0.0
@@ -1475,6 +1477,11 @@ impl IslandWindow {
             || self.track_blur_pulse > 0.0
             || self.lyric_transitioning
             || self.lyric_countdown_visible()
+            || (self.active_toast.is_some()
+                && self.motion_enabled
+                && self
+                    .toast_started_at
+                    .is_some_and(|s| s.elapsed().as_secs_f32() < 4.95))
             || (self.passthrough_fade - self.passthrough_target).abs() > 0.001
             || self
                 .xiaoyu
@@ -3261,29 +3268,34 @@ impl IslandWindow {
             return;
         }
 
-        // Update FPS meter on a responsive 0.25s window so high-refresh (280/300Hz) bursts
-        // are not diluted by adjacent 60Hz ambient-timer intervals in a 1-second average.
-        self.fps_frames += 1;
+        // Update FPS meter on a responsive 0.25s window; reset cleanly when waking from idle
+        // so prior idle time never dilutes the live interactive refresh rate readout.
         let win_elapsed = self.fps_window_start.elapsed().as_secs_f32();
-        if win_elapsed >= 0.25 {
-            self.current_fps = (self.fps_frames as f32) / win_elapsed;
-            self.fps_frames = 0;
+        if self.fps_frames == 0 && win_elapsed > 0.15 {
             self.fps_window_start = Instant::now();
-            if !self.fps_logged && self.created_at.elapsed().as_secs() >= 3 {
-                self.fps_logged = true;
-                logger::info(
-                    "PERF",
-                    &format!(
-                        "Live render={:.1} FPS (perf_mode={}) | WASAPI 5-bands=[{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]",
-                        self.current_fps,
-                        cfg.performance_mode,
-                        spectrum_levels[0],
-                        spectrum_levels[1],
-                        spectrum_levels[2],
-                        spectrum_levels[3],
-                        spectrum_levels[4]
-                    ),
-                );
+            self.fps_frames = 1;
+        } else {
+            self.fps_frames += 1;
+            if win_elapsed >= 0.25 {
+                self.current_fps = (self.fps_frames as f32) / win_elapsed;
+                self.fps_frames = 0;
+                self.fps_window_start = Instant::now();
+                if !self.fps_logged && self.created_at.elapsed().as_secs() >= 3 {
+                    self.fps_logged = true;
+                    logger::info(
+                        "PERF",
+                        &format!(
+                            "Live render={:.1} FPS (perf_mode={}) | WASAPI 5-bands=[{:.2}, {:.2}, {:.2}, {:.2}, {:.2}]",
+                            self.current_fps,
+                            cfg.performance_mode,
+                            spectrum_levels[0],
+                            spectrum_levels[1],
+                            spectrum_levels[2],
+                            spectrum_levels[3],
+                            spectrum_levels[4]
+                        ),
+                    );
+                }
             }
         }
 
