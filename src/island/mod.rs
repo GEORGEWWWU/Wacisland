@@ -566,6 +566,7 @@ pub struct IslandWindow {
     clipboard_cat_alpha: Spring,
     clipboard_scroll: usize,
     battery_scroll: usize,
+    calendar_view_mode: crate::calendar::CalendarViewMode,
     calendar_view_ym: (i32, u8),
     calendar_selected_ymd: (i32, u8, u8),
     calendar_scroll: usize,
@@ -827,6 +828,7 @@ impl IslandWindow {
                 clipboard_cat_alpha: Spring::new(0.0, 320.0, 0.0),
                 clipboard_scroll: 0,
                 battery_scroll: 0,
+                calendar_view_mode: crate::calendar::CalendarViewMode::Day,
                 calendar_view_ym: {
                     let (y, m, _, _) = crate::calendar::local_now();
                     (y, m)
@@ -2104,27 +2106,76 @@ impl IslandWindow {
                 }
             }
             HitTarget::Calendar(cal_hit) => {
+                use crate::calendar::CalendarViewMode;
                 use crate::widgets::CalendarHit;
                 match cal_hit {
-                    CalendarHit::PrevMonth => {
-                        self.calendar_view_ym =
-                            crate::calendar::shift_month(self.calendar_view_ym.0, self.calendar_view_ym.1, -1);
+                    CalendarHit::DrillUp => {
+                        self.calendar_view_mode = match self.calendar_view_mode {
+                            CalendarViewMode::Day => CalendarViewMode::Month,
+                            CalendarViewMode::Month => CalendarViewMode::Year,
+                            CalendarViewMode::Year => CalendarViewMode::Year,
+                        };
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    CalendarHit::PrevPage => {
+                        match self.calendar_view_mode {
+                            CalendarViewMode::Day => {
+                                self.calendar_view_ym = crate::calendar::shift_month(
+                                    self.calendar_view_ym.0,
+                                    self.calendar_view_ym.1,
+                                    -1,
+                                );
+                            }
+                            CalendarViewMode::Month => {
+                                self.calendar_view_ym.0 = (self.calendar_view_ym.0 - 1).clamp(1900, 2200);
+                            }
+                            CalendarViewMode::Year => {
+                                self.calendar_view_ym.0 = (self.calendar_view_ym.0 - 12).clamp(1900, 2200);
+                            }
+                        }
                         self.calendar_scroll = 0;
                         self.dirty = true;
                         IslandEvent::None
                     }
-                    CalendarHit::NextMonth => {
-                        self.calendar_view_ym =
-                            crate::calendar::shift_month(self.calendar_view_ym.0, self.calendar_view_ym.1, 1);
+                    CalendarHit::NextPage => {
+                        match self.calendar_view_mode {
+                            CalendarViewMode::Day => {
+                                self.calendar_view_ym = crate::calendar::shift_month(
+                                    self.calendar_view_ym.0,
+                                    self.calendar_view_ym.1,
+                                    1,
+                                );
+                            }
+                            CalendarViewMode::Month => {
+                                self.calendar_view_ym.0 = (self.calendar_view_ym.0 + 1).clamp(1900, 2200);
+                            }
+                            CalendarViewMode::Year => {
+                                self.calendar_view_ym.0 = (self.calendar_view_ym.0 + 12).clamp(1900, 2200);
+                            }
+                        }
                         self.calendar_scroll = 0;
                         self.dirty = true;
                         IslandEvent::None
                     }
                     CalendarHit::Today => {
                         let (y, m, d, _) = crate::calendar::local_now();
+                        self.calendar_view_mode = CalendarViewMode::Day;
                         self.calendar_view_ym = (y, m);
                         self.calendar_selected_ymd = (y, m, d);
                         self.calendar_scroll = 0;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    CalendarHit::SelectYear(year) => {
+                        self.calendar_view_ym.0 = year.clamp(1900, 2200);
+                        self.calendar_view_mode = CalendarViewMode::Month;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    CalendarHit::SelectMonth(month) => {
+                        self.calendar_view_ym.1 = month.clamp(1, 12);
+                        self.calendar_view_mode = CalendarViewMode::Day;
                         self.dirty = true;
                         IslandEvent::None
                     }
@@ -3099,6 +3150,7 @@ impl IslandWindow {
             self.clipboard_cat_alpha.value,
             self.clipboard_scroll,
             self.battery_scroll,
+            self.calendar_view_mode,
             self.calendar_view_ym,
             self.calendar_selected_ymd,
             self.calendar_scroll,

@@ -14,6 +14,14 @@ const ICS_REFRESH_SECS: u64 = 45 * 60;
 const MAX_ICS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ICS_EVENTS: usize = 200;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CalendarViewMode {
+    #[default]
+    Day,
+    Month,
+    Year,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ScheduleRepeat {
     #[default]
@@ -177,6 +185,36 @@ impl CalendarSnapshot {
             }
         }
         mask
+    }
+
+    /// 12-bit bitmask (`bit m` for `m in 1..=12`) indicating which months in `year` have schedules.
+    pub fn year_event_months_mask(&self, cfg: &AppConfig, year: i32) -> u16 {
+        let mut mask = 0u16;
+        for m in 1..=12u8 {
+            if self.month_event_mask(cfg, year, m) != 0 {
+                mask |= 1u16 << m;
+            }
+        }
+        mask
+    }
+
+    /// Finds the next upcoming undone event within the next 14 days (for empty-day preview).
+    pub fn next_upcoming_summary(&self, cfg: &AppConfig, from_y: i32, from_m: u8, from_d: u8) -> Option<String> {
+        for offset in 1..=14i32 {
+            let (y, m, d) = add_days(from_y, from_m, from_d, offset);
+            let evs = self.events_for_date(cfg, y, m, d);
+            if let Some(ev) = evs.into_iter().find(|e| !e.done) {
+                let day_lbl = if offset == 1 {
+                    "明天".to_string()
+                } else if offset == 2 {
+                    "后天".to_string()
+                } else {
+                    format!("{}月{}日", m, d)
+                };
+                return Some(format!("下一项：{} {} · {}", day_lbl, ev.time_label(), ev.title));
+            }
+        }
+        None
     }
 }
 

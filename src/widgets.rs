@@ -32,7 +32,7 @@ use crate::battery::{
     BatteryDevice, BatteryDeviceKind, BatteryExpandedStyle, BatteryService, BatterySnapshot,
     BatteryWidgetStyle,
 };
-use crate::calendar::{CalendarService, CalendarSnapshot};
+use crate::calendar::{CalendarService, CalendarSnapshot, CalendarViewMode};
 use crate::clipboard::{
     ClipboardContent, ClipboardExpandedStyle, ClipboardFilter, ClipboardSnapshot, ClipboardThumb,
     ClipboardWidgetStyle,
@@ -103,9 +103,12 @@ impl WidgetKind {
 pub enum CalendarHit {
     #[default]
     None,
-    PrevMonth,
-    NextMonth,
+    DrillUp,
+    PrevPage,
+    NextPage,
     Today,
+    SelectYear(i32),
+    SelectMonth(u8),
     SelectDay(u8),
     ToggleDone(u64),
 }
@@ -2451,6 +2454,7 @@ impl WidgetRenderer {
         clip_cat_slider_alpha: f32,
         clip_scroll: usize,
         battery_scroll: usize,
+        cal_view_mode: CalendarViewMode,
         cal_view_ym: (i32, u8),
         cal_selected_ymd: (i32, u8, u8),
         cal_scroll: usize,
@@ -2511,6 +2515,7 @@ impl WidgetRenderer {
                     pill,
                     is_dark,
                     alpha,
+                    cal_view_mode,
                     cal_view_ym,
                     cal_selected_ymd,
                     cal_scroll,
@@ -3877,7 +3882,8 @@ impl WidgetRenderer {
         );
     }
 
-    /// Extra-Large pure-flat dual-column Calendar + Schedule card (1.5x Clipboard size, zero divider lines, zero glows).
+    /// Extra-Large pure-flat dual-column Calendar + Up-Next Schedule card
+    /// (Fluent 2 Day/Month/Year drill-up + Apple HIG Up Next + Notion flat timeline).
     #[allow(clippy::too_many_arguments)]
     fn draw_expanded_calendar(
         &self,
@@ -3888,6 +3894,7 @@ impl WidgetRenderer {
         pill: Rect,
         is_dark: bool,
         alpha: f32,
+        view_mode: CalendarViewMode,
         view_ym: (i32, u8),
         selected_ymd: (i32, u8, u8),
         scroll_offset: usize,
@@ -3926,30 +3933,55 @@ impl WidgetRenderer {
         let inner_w = (pill.w - pad_x * 2.0).max(240.0);
         let (vy, vm) = view_ym;
         let (sy, sm, sd) = selected_ymd;
+        let decade_start = (vy / 12) * 12;
 
         // Top bar (strictly stops before pill.w - 44dp settings gear safe area)
-        let hdr_y = pill.y + 14.0;
-        let ym_label = format!("{}年{}月", vy, vm);
+        let hdr_y = pill.y + 13.0;
+        let hdr_title = match view_mode {
+            CalendarViewMode::Day => format!("{}年{}月 ▾", vy, vm),
+            CalendarViewMode::Month => format!("{}年 ▾", vy),
+            CalendarViewMode::Year => format!("{} - {}", decade_start, decade_start + 11),
+        };
+        let drill_w = match view_mode {
+            CalendarViewMode::Day => 98.0,
+            CalendarViewMode::Month => 68.0,
+            CalendarViewMode::Year => 96.0,
+        };
+        let drill_r = Rect { x: pill.x + pad_x - 4.0, y: hdr_y, w: drill_w, h: 22.0 };
+        if view_mode != CalendarViewMode::Year {
+            layout.zones.push((CalendarHit::DrillUp, drill_r));
+            if hover == CalendarHit::DrillUp {
+                let bg = flat_surface(true);
+                unsafe {
+                    brush.SetColor(&bg);
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: drill_r.d2d(), radiusX: 5.5, radiusY: 5.5 },
+                        brush,
+                    );
+                }
+            }
+        }
         self.draw_direct_text(
             dc,
-            &ym_label,
+            &hdr_title,
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x, y: hdr_y, w: 96.0, h: 20.0 },
+            Rect { x: pill.x + pad_x, y: hdr_y + 0.5, w: drill_w, h: 20.0 },
             brush,
             fg,
         );
 
-        let btn_prev = Rect { x: pill.x + pad_x + 98.0, y: hdr_y, w: 24.0, h: 20.0 };
-        let btn_today = Rect { x: btn_prev.x + btn_prev.w + 4.0, y: hdr_y, w: 38.0, h: 20.0 };
-        let btn_next = Rect { x: btn_today.x + btn_today.w + 4.0, y: hdr_y, w: 24.0, h: 20.0 };
-        layout.zones.push((CalendarHit::PrevMonth, btn_prev));
+        let nav_x = drill_r.x + drill_r.w + 6.0;
+        let btn_prev = Rect { x: nav_x, y: hdr_y + 1.0, w: 24.0, h: 20.0 };
+        let btn_today = Rect { x: btn_prev.x + btn_prev.w + 4.0, y: hdr_y + 1.0, w: 38.0, h: 20.0 };
+        let btn_next = Rect { x: btn_today.x + btn_today.w + 4.0, y: hdr_y + 1.0, w: 24.0, h: 20.0 };
+        layout.zones.push((CalendarHit::PrevPage, btn_prev));
         layout.zones.push((CalendarHit::Today, btn_today));
-        layout.zones.push((CalendarHit::NextMonth, btn_next));
+        layout.zones.push((CalendarHit::NextPage, btn_next));
 
         for (rect, label, hit_kind) in [
-            (btn_prev, "‹", CalendarHit::PrevMonth),
+            (btn_prev, "‹", CalendarHit::PrevPage),
             (btn_today, "今天", CalendarHit::Today),
-            (btn_next, "›", CalendarHit::NextMonth),
+            (btn_next, "›", CalendarHit::NextPage),
         ] {
             let bg = flat_surface(hover == hit_kind);
             unsafe {
@@ -3972,7 +4004,12 @@ impl WidgetRenderer {
         let events = cal.events_for_date(cfg, sy, sm, sd);
         let wd_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
         let wd_str = wd_names[crate::calendar::weekday_mon0(sy, sm, sd) as usize];
-        let right_hdr = format!("{}月{}日 {} · {} 项", sm, sd, wd_str, events.len());
+        let is_sel_today = selected_ymd == cal.today;
+        let right_hdr = if is_sel_today {
+            format!("今天 · {}月{}日 {} · {} 项", sm, sd, wd_str, events.len())
+        } else {
+            format!("{}月{}日 {} · {} 项", sm, sd, wd_str, events.len())
+        };
         let right_end = pill.x + pill.w - 44.0;
         let hdr_right_x = btn_next.x + btn_next.w + 10.0;
         if right_end > hdr_right_x + 60.0 {
@@ -3980,7 +4017,7 @@ impl WidgetRenderer {
                 dc,
                 &right_hdr,
                 &self.fmt_exp_right_sub,
-                Rect { x: hdr_right_x, y: hdr_y + 1.0, w: right_end - hdr_right_x, h: 18.0 },
+                Rect { x: hdr_right_x, y: hdr_y + 2.0, w: right_end - hdr_right_x, h: 18.0 },
                 brush,
                 muted,
             );
@@ -3989,154 +4026,279 @@ impl WidgetRenderer {
         // Dual-column body (strictly starts at y = pill.y + 44.0, clear of y = 12..36 settings gear!)
         let body_top = pill.y + 44.0;
         let body_h = (pill.h - 58.0).max(120.0);
-        let col_gap = 16.0;
-        let left_w = ((inner_w - col_gap) * 0.50).clamp(180.0, 290.0);
+        let col_gap = 18.0;
+        let left_w = ((inner_w - col_gap) * 0.49).clamp(180.0, 290.0);
         let right_x = pill.x + pad_x + left_w + col_gap;
         let right_w = (pill.x + pill.w - pad_x - right_x).max(160.0);
 
-        // ---- Left column: pure-flat 7x6 month calendar (zero nested containers, zero divider lines) ----
-        let week_hdr_h = 18.0;
-        let cell_w = left_w / 7.0;
-        let cell_h = ((body_h - week_hdr_h) / 6.0).clamp(20.0, 34.0);
-        for (i, wlbl) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
-            self.draw_direct_text(
-                dc,
-                wlbl,
-                &self.fmt_exp_tiny_center,
-                Rect {
-                    x: pill.x + pad_x + (i as f32) * cell_w,
-                    y: body_top,
-                    w: cell_w,
-                    h: week_hdr_h,
-                },
-                brush,
-                muted,
-            );
+        // ---- Left column: Fluent 2 3-level calendar (Day / Month / Year) ----
+        match view_mode {
+            CalendarViewMode::Day => {
+                let week_hdr_h = 18.0;
+                let cell_w = left_w / 7.0;
+                let cell_h = ((body_h - week_hdr_h) / 6.0).clamp(24.0, 34.0);
+                for (i, wlbl) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
+                    self.draw_direct_text(
+                        dc,
+                        wlbl,
+                        &self.fmt_exp_tiny_center,
+                        Rect {
+                            x: pill.x + pad_x + (i as f32) * cell_w,
+                            y: body_top,
+                            w: cell_w,
+                            h: week_hdr_h,
+                        },
+                        brush,
+                        muted,
+                    );
+                }
+
+                let first_wd = crate::calendar::weekday_mon0(vy, vm, 1) as usize;
+                let dim = crate::calendar::days_in_month(vy, vm);
+                let event_mask = cal.month_event_mask(cfg, vy, vm);
+                let grid_top = body_top + week_hdr_h + 2.0;
+
+                for day in 1..=dim {
+                    let slot_idx = first_wd + (day as usize - 1);
+                    let row = slot_idx / 7;
+                    let col = slot_idx % 7;
+                    if row >= 6 {
+                        break;
+                    }
+                    let cell = Rect {
+                        x: pill.x + pad_x + (col as f32) * cell_w,
+                        y: grid_top + (row as f32) * cell_h,
+                        w: cell_w,
+                        h: cell_h,
+                    };
+                    let hit = CalendarHit::SelectDay(day);
+                    layout.zones.push((hit, cell));
+
+                    let is_today = (vy, vm, day) == cal.today;
+                    let is_sel = (vy, vm, day) == selected_ymd;
+                    let is_hov = hover == hit;
+                    let has_evt = (event_mask & (1u32 << day)) != 0;
+
+                    // Precise geometry: circle centered in upper 40% with radius 9.0dp,
+                    // schedule dot sits cleanly OUTSIDE below the circle with >= 3.0dp clearance!
+                    let cx = cell.x + cell.w * 0.5;
+                    let pill_r = (cell_h * 0.30).clamp(8.5, 9.5);
+                    let cy = cell.y + pill_r + 2.0;
+                    let dot_y = (cy + pill_r + 3.6).min(cell.y + cell.h - 2.6);
+
+                    unsafe {
+                        if is_sel {
+                            brush.SetColor(&inv_bg);
+                            dc.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: cx, y: cy },
+                                    radiusX: pill_r,
+                                    radiusY: pill_r,
+                                },
+                                brush,
+                            );
+                        } else if is_hov {
+                            let hbg = flat_surface(true);
+                            brush.SetColor(&hbg);
+                            dc.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: cx, y: cy },
+                                    radiusX: pill_r,
+                                    radiusY: pill_r,
+                                },
+                                brush,
+                            );
+                        }
+                        if is_today && !is_sel {
+                            brush.SetColor(&fg);
+                            dc.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: cx, y: cy },
+                                    radiusX: pill_r,
+                                    radiusY: pill_r,
+                                },
+                                brush,
+                                1.0,
+                                None,
+                            );
+                        }
+                    }
+
+                    let dtxt = format!("{}", day);
+                    self.draw_direct_text(
+                        dc,
+                        &dtxt,
+                        &self.fmt_single_center,
+                        Rect { x: cell.x, y: cy - 8.5, w: cell.w, h: 17.0 },
+                        brush,
+                        if is_sel {
+                            inv_fg
+                        } else if is_today {
+                            fg
+                        } else if col >= 5 {
+                            muted
+                        } else {
+                            fg
+                        },
+                    );
+
+                    if has_evt {
+                        unsafe {
+                            brush.SetColor(&fg);
+                            dc.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: cx, y: dot_y },
+                                    radiusX: 1.7,
+                                    radiusY: 1.7,
+                                },
+                                brush,
+                            );
+                        }
+                    }
+                }
+            }
+            CalendarViewMode::Month => {
+                // 4x3 flat month grid (click a month to drill down into Day view)
+                let cols = 4usize;
+                let rows = 3usize;
+                let gap = 8.0;
+                let mw = (left_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                let mh = ((body_h - gap * (rows as f32 - 1.0)) / rows as f32).clamp(38.0, 58.0);
+                let month_mask = cal.year_event_months_mask(cfg, vy);
+
+                for m in 1..=12u8 {
+                    let idx = (m - 1) as usize;
+                    let r = idx / cols;
+                    let c = idx % cols;
+                    let mr = Rect {
+                        x: pill.x + pad_x + (c as f32) * (mw + gap),
+                        y: body_top + (r as f32) * (mh + gap),
+                        w: mw,
+                        h: mh,
+                    };
+                    let hit = CalendarHit::SelectMonth(m);
+                    layout.zones.push((hit, mr));
+                    let is_cur = (vy, m) == (cal.today.0, cal.today.1);
+                    let is_sel = m == vm;
+                    let is_hov = hover == hit;
+                    let has_evt = (month_mask & (1u16 << m)) != 0;
+
+                    unsafe {
+                        let rr = D2D1_ROUNDED_RECT { rect: mr.d2d(), radiusX: 8.0, radiusY: 8.0 };
+                        if is_sel {
+                            brush.SetColor(&inv_bg);
+                            dc.FillRoundedRectangle(&rr, brush);
+                        } else if is_hov {
+                            let bg = flat_surface(true);
+                            brush.SetColor(&bg);
+                            dc.FillRoundedRectangle(&rr, brush);
+                        }
+                        if is_cur && !is_sel {
+                            brush.SetColor(&fg);
+                            dc.DrawRoundedRectangle(&rr, brush, 1.0, None);
+                        }
+                    }
+                    let lbl = format!("{}月", m);
+                    self.draw_direct_text(
+                        dc,
+                        &lbl,
+                        &self.fmt_single_center,
+                        Rect { x: mr.x, y: mr.y + mr.h * 0.5 - 9.0, w: mr.w, h: 17.0 },
+                        brush,
+                        if is_sel { inv_fg } else { fg },
+                    );
+                    if has_evt {
+                        unsafe {
+                            brush.SetColor(if is_sel { &inv_fg } else { &fg });
+                            dc.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: mr.x + mr.w * 0.5, y: mr.y + mr.h - 6.0 },
+                                    radiusX: 1.7,
+                                    radiusY: 1.7,
+                                },
+                                brush,
+                            );
+                        }
+                    }
+                }
+            }
+            CalendarViewMode::Year => {
+                // 4x3 flat decade/12-year grid (click a year to drill down into Month view)
+                let cols = 4usize;
+                let rows = 3usize;
+                let gap = 8.0;
+                let yw = (left_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                let yh = ((body_h - gap * (rows as f32 - 1.0)) / rows as f32).clamp(38.0, 58.0);
+
+                for idx in 0..12usize {
+                    let yr = decade_start + idx as i32;
+                    let r = idx / cols;
+                    let c = idx % cols;
+                    let yr_r = Rect {
+                        x: pill.x + pad_x + (c as f32) * (yw + gap),
+                        y: body_top + (r as f32) * (yh + gap),
+                        w: yw,
+                        h: yh,
+                    };
+                    let hit = CalendarHit::SelectYear(yr);
+                    layout.zones.push((hit, yr_r));
+                    let is_cur = yr == cal.today.0;
+                    let is_sel = yr == vy;
+                    let is_hov = hover == hit;
+
+                    unsafe {
+                        let rr = D2D1_ROUNDED_RECT { rect: yr_r.d2d(), radiusX: 8.0, radiusY: 8.0 };
+                        if is_sel {
+                            brush.SetColor(&inv_bg);
+                            dc.FillRoundedRectangle(&rr, brush);
+                        } else if is_hov {
+                            let bg = flat_surface(true);
+                            brush.SetColor(&bg);
+                            dc.FillRoundedRectangle(&rr, brush);
+                        }
+                        if is_cur && !is_sel {
+                            brush.SetColor(&fg);
+                            dc.DrawRoundedRectangle(&rr, brush, 1.0, None);
+                        }
+                    }
+                    let lbl = format!("{}", yr);
+                    self.draw_direct_text(
+                        dc,
+                        &lbl,
+                        &self.fmt_single_center,
+                        Rect { x: yr_r.x, y: yr_r.y + yr_r.h * 0.5 - 8.5, w: yr_r.w, h: 17.0 },
+                        brush,
+                        if is_sel { inv_fg } else { fg },
+                    );
+                }
+            }
         }
 
-        let first_wd = crate::calendar::weekday_mon0(vy, vm, 1) as usize;
-        let dim = crate::calendar::days_in_month(vy, vm);
-        let event_mask = cal.month_event_mask(cfg, vy, vm);
-        let grid_top = body_top + week_hdr_h + 2.0;
-
-        for day in 1..=dim {
-            let slot_idx = first_wd + (day as usize - 1);
-            let row = slot_idx / 7;
-            let col = slot_idx % 7;
-            if row >= 6 {
-                break;
-            }
-            let cell = Rect {
-                x: pill.x + pad_x + (col as f32) * cell_w,
-                y: grid_top + (row as f32) * cell_h,
-                w: cell_w,
-                h: cell_h,
-            };
-            let hit = CalendarHit::SelectDay(day);
-            layout.zones.push((hit, cell));
-
-            let is_today = (vy, vm, day) == cal.today;
-            let is_sel = (vy, vm, day) == selected_ymd;
-            let is_hov = hover == hit;
-            let has_evt = (event_mask & (1u32 << day)) != 0;
-
-            let cx = cell.x + cell.w * 0.5;
-            let cy = cell.y + cell.h * 0.48;
-            let pill_r = (cell_h.min(cell_w) * 0.42).clamp(9.5, 13.0);
-
-            unsafe {
-                if is_sel {
-                    brush.SetColor(&inv_bg);
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: pill_r,
-                            radiusY: pill_r,
-                        },
-                        brush,
-                    );
-                } else if is_hov {
-                    let hbg = flat_surface(true);
-                    brush.SetColor(&hbg);
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: pill_r,
-                            radiusY: pill_r,
-                        },
-                        brush,
-                    );
-                }
-                if is_today && !is_sel {
-                    brush.SetColor(&fg);
-                    dc.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: pill_r,
-                            radiusY: pill_r,
-                        },
-                        brush,
-                        1.0,
-                        None,
-                    );
-                }
-            }
-
-            let dtxt = format!("{}", day);
-            self.draw_direct_text(
-                dc,
-                &dtxt,
-                &self.fmt_single_center,
-                Rect { x: cell.x, y: cy - 8.5, w: cell.w, h: 17.0 },
-                brush,
-                if is_sel {
-                    inv_fg
-                } else if is_today {
-                    fg
-                } else if col >= 5 {
-                    muted
-                } else {
-                    fg
-                },
-            );
-
-            if has_evt {
-                unsafe {
-                    brush.SetColor(if is_sel { &inv_fg } else { &fg });
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cell.y + cell.h - 3.2 },
-                            radiusX: 1.6,
-                            radiusY: 1.6,
-                        },
-                        brush,
-                    );
-                }
-            }
-        }
-
-        // ---- Right column: schedule list for selected date (necessary flat low-opacity item blocks) ----
+        // ---- Right column: Apple HIG "Up Next" Hero + Flat Agenda Timeline ----
         if events.is_empty() {
             self.draw_direct_text(
                 dc,
-                "当天暂无日程",
+                if is_sel_today { "今天暂无日程" } else { "当天暂无日程" },
                 &self.fmt_exp_center,
                 Rect {
                     x: right_x,
-                    y: body_top + body_h * 0.44 - 10.0,
+                    y: body_top + body_h * 0.40 - 10.0,
                     w: right_w,
                     h: 20.0,
                 },
                 brush,
                 muted,
             );
+            let sub = cal
+                .next_upcoming_summary(cfg, sy, sm, sd)
+                .unwrap_or_else(|| "在设置 → 日历日程中添加或订阅 ICS".to_string());
             self.draw_direct_text(
                 dc,
-                "在设置 → 日历日程中添加或订阅 ICS",
+                &sub,
                 &self.fmt_exp_tiny_center,
                 Rect {
                     x: right_x,
-                    y: body_top + body_h * 0.44 + 12.0,
+                    y: body_top + body_h * 0.40 + 13.0,
                     w: right_w,
                     h: 16.0,
                 },
@@ -4146,18 +4308,113 @@ impl WidgetRenderer {
             return;
         }
 
-        let visible_slots = 6usize;
-        layout.max_scroll = events.len().saturating_sub(visible_slots);
+        // Identify Hero "Up Next" event (first undone event on the selected day)
+        let (_, _, _, now_min) = crate::calendar::local_now();
+        let hero_idx = events.iter().position(|e| !e.done);
+        let mut list_top = body_top;
+        let mut remaining_indices: Vec<usize> = (0..events.len()).collect();
+
+        if let Some(hi) = hero_idx {
+            let hero = &events[hi];
+            remaining_indices.retain(|&idx| idx != hi);
+            let hero_h = 54.0;
+            let hr = Rect { x: right_x, y: body_top, w: right_w, h: hero_h };
+            let hit = hero
+                .local_id
+                .map(CalendarHit::ToggleDone)
+                .unwrap_or(CalendarHit::None);
+            if hit != CalendarHit::None {
+                layout.zones.push((hit, hr));
+            }
+            let hovered = hit != CalendarHit::None && hover == hit;
+            let bg = flat_surface(hovered);
+            unsafe {
+                brush.SetColor(&bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: hr.d2d(), radiusX: 9.0, radiusY: 9.0 },
+                    brush,
+                );
+                // Crisp 3dp monochrome left status bar (Fantastical/Notion Up-Next anchor)
+                brush.SetColor(&fg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: hr.x + 5.0,
+                            top: hr.y + 9.0,
+                            right: hr.x + 8.0,
+                            bottom: hr.y + hr.h - 9.0,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    brush,
+                );
+            }
+
+            let status_txt = if is_sel_today {
+                match hero.start_min {
+                    Some(st) => {
+                        let diff = st as i32 - now_min as i32;
+                        if diff <= 0 && diff >= -30 {
+                            "进行中".to_string()
+                        } else if diff > 0 {
+                            format!("{} 后开始", crate::calendar::format_countdown(diff))
+                        } else {
+                            "今日日程".to_string()
+                        }
+                    }
+                    None => "今日全天".to_string(),
+                }
+            } else {
+                "接下来".to_string()
+            };
+            self.draw_direct_text(
+                dc,
+                &status_txt,
+                &self.fmt_exp_tiny_left,
+                Rect { x: hr.x + 15.0, y: hr.y + 8.0, w: (hr.w - 76.0).max(50.0), h: 14.0 },
+                brush,
+                muted,
+            );
+            let time_s = hero.time_label();
+            self.draw_direct_text(
+                dc,
+                &time_s,
+                &self.fmt_exp_right_sub,
+                Rect { x: hr.x + hr.w - 60.0, y: hr.y + 8.0, w: 48.0, h: 14.0 },
+                brush,
+                fg,
+            );
+            self.draw_direct_text(
+                dc,
+                &hero.title,
+                &self.fmt_exp_hdr_bold,
+                Rect { x: hr.x + 15.0, y: hr.y + 25.0, w: (hr.w - 28.0).max(60.0), h: 21.0 },
+                brush,
+                fg,
+            );
+            list_top = body_top + hero_h + 8.0;
+        }
+
+        if remaining_indices.is_empty() {
+            return;
+        }
+
+        let avail_h = (body_top + body_h - list_top).max(40.0);
+        let visible_slots = if hero_idx.is_some() { 4usize } else { 6usize };
+        layout.max_scroll = remaining_indices.len().saturating_sub(visible_slots);
         let start = scroll_offset.min(layout.max_scroll);
         let gap = 5.0;
-        let row_h = ((body_h - gap * 5.0) / 6.0).clamp(24.0, 32.0);
+        let row_h = ((avail_h - gap * (visible_slots.saturating_sub(1) as f32)) / visible_slots as f32)
+            .clamp(24.0, 32.0);
         let has_scroll = layout.max_scroll > 0;
         let list_w = if has_scroll { right_w - 6.0 } else { right_w };
 
-        for (slot_idx, ev) in events.iter().skip(start).take(visible_slots).enumerate() {
+        for (slot_idx, &ev_idx) in remaining_indices.iter().skip(start).take(visible_slots).enumerate() {
+            let ev = &events[ev_idx];
             let rr = Rect {
                 x: right_x,
-                y: body_top + (slot_idx as f32) * (row_h + gap),
+                y: list_top + (slot_idx as f32) * (row_h + gap),
                 w: list_w,
                 h: row_h,
             };
@@ -4179,16 +4436,15 @@ impl WidgetRenderer {
             }
 
             let cy = rr.y + rr.h * 0.5;
-            // Flat monochrome checkbox circle
-            let chk_cx = rr.x + 13.0;
+            let chk_cx = rr.x + 12.0;
             unsafe {
                 if ev.done {
                     brush.SetColor(&fg);
                     dc.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: D2D_POINT_2F { x: chk_cx, y: cy },
-                            radiusX: 5.0,
-                            radiusY: 5.0,
+                            radiusX: 4.6,
+                            radiusY: 4.6,
                         },
                         brush,
                     );
@@ -4197,8 +4453,8 @@ impl WidgetRenderer {
                     dc.DrawEllipse(
                         &D2D1_ELLIPSE {
                             point: D2D_POINT_2F { x: chk_cx, y: cy },
-                            radiusX: 5.0,
-                            radiusY: 5.0,
+                            radiusX: 4.6,
+                            radiusY: 4.6,
                         },
                         brush,
                         1.0,
@@ -4208,7 +4464,7 @@ impl WidgetRenderer {
             }
 
             let time_s = ev.time_label();
-            let time_x = rr.x + 24.0;
+            let time_x = rr.x + 22.0;
             let time_w = 38.0;
             self.draw_direct_text(
                 dc,
@@ -4245,10 +4501,10 @@ impl WidgetRenderer {
 
         if has_scroll {
             let track_x = right_x + right_w - 2.2;
-            let thumb_h = (body_h * (visible_slots as f32 / events.len() as f32))
-                .clamp(18.0, body_h - 6.0);
+            let thumb_h = (avail_h * (visible_slots as f32 / remaining_indices.len() as f32))
+                .clamp(16.0, avail_h - 6.0);
             let frac = start as f32 / layout.max_scroll.max(1) as f32;
-            let thumb_y = body_top + (body_h - thumb_h) * frac;
+            let thumb_y = list_top + (avail_h - thumb_h) * frac;
             let thumb_col = if is_dark {
                 rgba(1.0, 1.0, 1.0, 0.26 * alpha)
             } else {
