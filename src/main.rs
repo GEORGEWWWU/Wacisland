@@ -17,6 +17,7 @@ mod toast;
 mod tray;
 mod update;
 mod weather;
+mod weather_vfx;
 mod clipboard;
 mod battery;
 mod calendar;
