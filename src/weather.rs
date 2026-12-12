@@ -174,6 +174,7 @@ pub struct WeatherData {
     pub city: String,
     pub condition: String,
     pub icon: WeatherIcon,
+    pub is_day: bool,
     pub temp_c: f32,
     pub feels_like_c: f32,
     pub humidity: u8,
@@ -197,6 +198,7 @@ impl Default for WeatherData {
             city: String::new(),
             condition: String::new(),
             icon: WeatherIcon::ClearDay,
+            is_day: true,
             temp_c: 0.0,
             feels_like_c: 0.0,
             humidity: 0,
@@ -1106,6 +1108,7 @@ fn fetch_open_meteo(
         city: city.to_string(),
         condition: cond.to_string(),
         icon,
+        is_day,
         temp_c: temp,
         feels_like_c: feels,
         humidity,
@@ -1190,7 +1193,12 @@ fn fetch_qweather(
         .get("vis")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<f32>().ok());
-    let icon = zh_condition_to_icon(text);
+    let is_day = match now.get("icon").and_then(Value::as_str) {
+        Some(code) if matches!(code, "150" | "151" | "152" | "153" | "350" | "351" | "456" | "457") => false,
+        Some(_) => true,
+        None => local_is_day_fallback(),
+    };
+    let icon = zh_condition_to_icon(text, is_day);
 
     Ok(WeatherData {
         valid: true,
@@ -1198,6 +1206,7 @@ fn fetch_qweather(
         city: city.to_string(),
         condition: text.to_string(),
         icon,
+        is_day,
         temp_c: temp,
         feels_like_c: feels,
         humidity,
@@ -1275,7 +1284,18 @@ fn fetch_openweathermap(
         .and_then(|w| w.get("description"))
         .and_then(Value::as_str)
         .unwrap_or("晴");
-    let icon = zh_condition_to_icon(cond);
+    let owm_icon = v
+        .get("weather")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|w| w.get("icon"))
+        .and_then(Value::as_str);
+    let is_day = match owm_icon {
+        Some(code) if code.ends_with('n') => false,
+        Some(code) if code.ends_with('d') => true,
+        _ => local_is_day_fallback(),
+    };
+    let icon = zh_condition_to_icon(cond, is_day);
 
     Ok(WeatherData {
         valid: true,
@@ -1283,6 +1303,7 @@ fn fetch_openweathermap(
         city: city.to_string(),
         condition: cond.to_string(),
         icon,
+        is_day,
         temp_c: temp,
         feels_like_c: feels,
         humidity,
@@ -1361,7 +1382,12 @@ pub fn wmo_code_to_zh_and_icon(code: u32, is_day: bool) -> (&'static str, Weathe
     }
 }
 
-fn zh_condition_to_icon(text: &str) -> WeatherIcon {
+fn local_is_day_fallback() -> bool {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (6..18).contains(&st.wHour)
+}
+
+fn zh_condition_to_icon(text: &str, is_day: bool) -> WeatherIcon {
     if text.contains('雷') {
         WeatherIcon::Storm
     } else if text.contains('雪') || text.contains('雹') {
@@ -1374,8 +1400,10 @@ fn zh_condition_to_icon(text: &str) -> WeatherIcon {
         WeatherIcon::Cloudy
     } else if text.contains('云') {
         WeatherIcon::PartlyCloudy
-    } else {
+    } else if is_day {
         WeatherIcon::ClearDay
+    } else {
+        WeatherIcon::ClearNight
     }
 }
 
