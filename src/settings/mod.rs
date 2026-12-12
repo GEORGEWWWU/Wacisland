@@ -67,8 +67,8 @@ use crate::physics::clamp01;
 use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
     draw_dropdown_popup, draw_feature_tag, draw_material_card, draw_reset_icon_btn,
-    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle, fill_rr,
-    stroke_rr, Theme,
+    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle,
+    draw_toggle_disabled, fill_rr, stroke_rr, Theme,
 };
 use crate::smtc::MediaSnapshot;
 use crate::weather::{
@@ -742,6 +742,7 @@ pub enum ResetField {
     AutoCheckUpdates,
     UiFont,
     ToastEnabled,
+    ToastCometBorder,
     ToastSound,
     ToastVolume,
     PerformanceMode,
@@ -824,6 +825,9 @@ impl ResetField {
                     || cfg.ui_font_size_px != def.ui_font_size_px
             }
             Self::ToastEnabled => cfg.toast_enabled != def.toast_enabled,
+            Self::ToastCometBorder => {
+                !cfg.performance_mode && cfg.toast_comet_border != def.toast_comet_border
+            }
             Self::ToastSound => cfg.toast_sound != def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent != def.toast_volume_percent,
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
@@ -982,6 +986,11 @@ impl ResetField {
                 cfg.ui_font_size_px = def.ui_font_size_px;
             }
             Self::ToastEnabled => cfg.toast_enabled = def.toast_enabled,
+            Self::ToastCometBorder => {
+                if !cfg.performance_mode {
+                    cfg.toast_comet_border = def.toast_comet_border;
+                }
+            }
             Self::ToastSound => cfg.toast_sound = def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent = def.toast_volume_percent,
             Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
@@ -1149,6 +1158,7 @@ pub enum ControlId {
     ToggleAutoCheckUpdates,
     BtnCheckUpdates,
     ToggleToastEnabled,
+    ToggleToastCometBorder,
     TogglePerformanceMode,
     SliderBlur,
     SliderOpacity,
@@ -1315,6 +1325,8 @@ pub struct SettingsWindow {
     dragging_slider: Option<ControlId>,
     sidebar: sidebar::Sidebar,
     sidebar_tick: Instant,
+    sidebar_animating: bool,
+    mouse_leave_tracked: bool,
     search_text: String,
     search_focused: bool,
     search_highlight: Option<(usize, Instant, Option<Instant>)>,
@@ -1477,6 +1489,8 @@ impl SettingsWindow {
                 dragging_slider: None,
                 sidebar: sidebar::Sidebar::new(&cfg.sidebar_order),
                 sidebar_tick: Instant::now(),
+                sidebar_animating: false,
+                mouse_leave_tracked: false,
                 search_text: String::new(),
                 search_focused: false,
                 search_highlight: None,
@@ -1669,6 +1683,7 @@ impl SettingsWindow {
                     | ControlId::SidebarGrip(_)
                     | ControlId::MaterialCard(_)
                     | ControlId::ToggleToastEnabled
+                    | ControlId::ToggleToastCometBorder
                     | ControlId::TogglePerformanceMode
                     | ControlId::ToggleAutoCheckUpdates
                     | ControlId::BtnCheckUpdates
@@ -1817,10 +1832,55 @@ impl SettingsWindow {
         let new_h = self.hit_test(lx, ly);
         if new_h != self.hovered {
             self.hovered = new_h;
+            if !self.sidebar_animating {
+                self.sidebar_tick = Instant::now();
+            }
             self.last_activity_at = Instant::now();
             return (SettingsAction::None, true);
         }
         (SettingsAction::None, false)
+    }
+
+    pub fn track_mouse_leave(&mut self) {
+        if !self.mouse_leave_tracked {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+            };
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            if unsafe { TrackMouseEvent(&mut tme).is_ok() } {
+                self.mouse_leave_tracked = true;
+            }
+        }
+    }
+
+    pub fn on_mouse_leave(&mut self) -> bool {
+        self.mouse_leave_tracked = false;
+        if self.hovered.is_some() {
+            self.hovered = None;
+            if !self.sidebar_animating {
+                self.sidebar_tick = Instant::now();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn sidebar_hovered_widget(&self) -> Option<WidgetKind> {
+        match self.hovered {
+            Some(ControlId::SidebarGrip(kind)) => Some(kind),
+            Some(ControlId::Nav(SettingsTab::WidgetResource)) => Some(WidgetKind::Resource),
+            Some(ControlId::Nav(SettingsTab::WidgetNetwork)) => Some(WidgetKind::Network),
+            Some(ControlId::Nav(SettingsTab::WidgetWeather)) => Some(WidgetKind::Weather),
+            Some(ControlId::Nav(SettingsTab::WidgetClipboard)) => Some(WidgetKind::Clipboard),
+            Some(ControlId::Nav(SettingsTab::WidgetBattery)) => Some(WidgetKind::Battery),
+            Some(ControlId::Nav(SettingsTab::WidgetCalendar)) => Some(WidgetKind::Calendar),
+            _ => None,
+        }
     }
 
     pub fn on_lbutton_down(
@@ -2132,6 +2192,17 @@ impl SettingsWindow {
                 );
                 SettingsAction::ConfigChanged
             }
+            ControlId::ToggleToastCometBorder => {
+                if cfg.performance_mode {
+                    return SettingsAction::None;
+                }
+                cfg.toast_comet_border = !cfg.toast_comet_border;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Toast comet border -> {}", cfg.toast_comet_border),
+                );
+                SettingsAction::ConfigChanged
+            }
             ControlId::TogglePerformanceMode => {
                 cfg.performance_mode = !cfg.performance_mode;
 
@@ -2293,6 +2364,10 @@ impl SettingsWindow {
             ControlId::ToggleResourceWidget => {
                 let next = !cfg.resource_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Resource, next);
+                if !next {
+                    self.open_dropdown = None;
+                    self.scroll_y = 0.0;
+                }
 
                 logger::info("SETTINGS", &format!("Resource widget -> {}", next));
                 SettingsAction::ConfigChanged
@@ -2323,6 +2398,10 @@ impl SettingsWindow {
             ControlId::ToggleNetworkWidget => {
                 let next = !cfg.network_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Network, next);
+                if !next {
+                    self.open_dropdown = None;
+                    self.scroll_y = 0.0;
+                }
 
                 logger::info("SETTINGS", &format!("Network widget -> {}", next));
                 SettingsAction::ConfigChanged
@@ -2348,6 +2427,12 @@ impl SettingsWindow {
             ControlId::ToggleWeatherWidget => {
                 let next = !cfg.weather_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Weather, next);
+                if !next {
+                    self.open_dropdown = None;
+                    self.focused_input = None;
+                    self.dragging_input = None;
+                    self.scroll_y = 0.0;
+                }
 
                 logger::info("SETTINGS", &format!("Weather widget -> {}", next));
                 SettingsAction::ConfigChanged
@@ -2355,6 +2440,10 @@ impl SettingsWindow {
             ControlId::ToggleClipboardWidget => {
                 let next = !cfg.clipboard_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Clipboard, next);
+                if !next {
+                    self.open_dropdown = None;
+                    self.scroll_y = 0.0;
+                }
 
                 logger::info("SETTINGS", &format!("Clipboard widget -> {}", next));
                 SettingsAction::ConfigChanged
@@ -2369,6 +2458,10 @@ impl SettingsWindow {
             ControlId::ToggleBatteryWidget => {
                 let next = !cfg.battery_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Battery, next);
+                if !next {
+                    self.open_dropdown = None;
+                    self.scroll_y = 0.0;
+                }
                 logger::info("SETTINGS", &format!("Battery widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
@@ -2382,6 +2475,13 @@ impl SettingsWindow {
             ControlId::ToggleCalendarWidget => {
                 let next = !cfg.calendar_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Calendar, next);
+                if !next {
+                    self.open_dropdown = None;
+                    self.focused_input = None;
+                    self.dragging_input = None;
+                    self.cal_composer_open = false;
+                    self.scroll_y = 0.0;
+                }
                 logger::info("SETTINGS", &format!("Calendar widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
@@ -2814,10 +2914,18 @@ impl SettingsWindow {
             draw_text_s(&self.dc, kind.label_zh(), &self.fmt_nav,
                 Rect { x: nr.x + 34.0, y: nr.y, w: nr.w - 62.0, h: nr.h },
                 if active { theme.text_primary } else { theme.text_secondary });
-            // Two rounded bars with a generous 26 DIP grab target.
-            for offset in [-2.0, 2.0] {
-                fill_rr(&self.dc, Rect { x: nr.x + nr.w - 19.0,
-                    y: nr.y + 14.3 + offset, w: 10.0, h: 1.4 }, 0.7, theme.text_muted);
+            // Two rounded bars with a generous 26 DIP grab target; fade in/out over 0.2s on hover.
+            let raw_alpha = self.sidebar.grip_alpha[kind.index()];
+            if raw_alpha > 0.001 {
+                let eased = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
+                let grip_color = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                    a: theme.text_muted.a * eased,
+                    ..theme.text_muted
+                };
+                for offset in [-2.0, 2.0] {
+                    fill_rr(&self.dc, Rect { x: nr.x + nr.w - 19.0,
+                        y: nr.y + 14.3 + offset, w: 10.0, h: 1.4 }, 0.7, grip_color);
+                }
             }
             self.zones.push(HitZone { id: ControlId::Nav(tab), rect: nr });
             self.zones.push(HitZone { id: ControlId::SidebarGrip(kind),
@@ -2874,7 +2982,14 @@ impl SettingsWindow {
             self.sidebar = sidebar::Sidebar::new(&cfg.sidebar_order);
         }
         let now = Instant::now();
-        let moving = self.sidebar.advance(now.duration_since(self.sidebar_tick).as_secs_f32());
+        let hovered_widget = self.sidebar_hovered_widget();
+        let dt = if self.sidebar_animating {
+            now.duration_since(self.sidebar_tick).as_secs_f32()
+        } else {
+            0.0
+        };
+        let moving = self.sidebar.advance(dt, hovered_widget);
+        self.sidebar_animating = moving;
         self.sidebar_tick = now;
         unsafe {
             if moving || self.search_highlight.is_some() { SetTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID, 16, None); }
@@ -3680,9 +3795,9 @@ impl SettingsWindow {
         let toast_rows = if !cfg.toast_enabled {
             1.0
         } else if cfg.toast_sound == ToastSound::Mute {
-            2.0
-        } else {
             3.0
+        } else {
+            4.0
         };
         let card2 = Rect { x: cx, y: update_card.y + update_card.h + 12.0, w: cw, h: row_h * toast_rows };
         draw_card(&self.dc, card2, theme);
@@ -3700,9 +3815,10 @@ impl SettingsWindow {
         self.push_reset_btn(tr0, ResetField::ToastEnabled, cfg, theme);
 
         if cfg.toast_enabled {
-            self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
+            let mut next_row = 1.0f32;
+            self.draw_divider(card2.x + 12.0, card2.y + row_h * next_row, card2.w - 24.0, theme);
 
-            let tr1 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
+            let tr1 = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, tr1, IconKind::BellRing,
                 "通知提示音",
@@ -3719,11 +3835,12 @@ impl SettingsWindow {
                 theme, &self.fmt_nav,
             );
             self.push_reset_btn(tr1, ResetField::ToastSound, cfg, theme);
+            next_row += 1.0;
 
             if cfg.toast_sound != ToastSound::Mute {
-                self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
+                self.draw_divider(card2.x + 12.0, card2.y + row_h * next_row, card2.w - 24.0, theme);
 
-                let tr2 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
+                let tr2 = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
                 draw_setting_row_header(
                     &self.dc, &mut self.svg, tr2, IconKind::Volume,
                     "提示音音量",
@@ -3740,6 +3857,47 @@ impl SettingsWindow {
                     theme, &self.fmt_nav,
                 );
                 self.push_reset_btn(tr2, ResetField::ToastVolume, cfg, theme);
+                next_row += 1.0;
+            }
+
+            self.draw_divider(card2.x + 12.0, card2.y + row_h * next_row, card2.w - 24.0, theme);
+            let tr_comet = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
+            let comet_sub = if cfg.performance_mode {
+                "性能模式下已自动关闭，关闭性能模式后可开启"
+            } else {
+                "收到系统通知时在灵动岛外侧显示彗星流光边框特效"
+            };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, tr_comet, IconKind::Sparkles,
+                "流光边框特效",
+                comet_sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let tt_comet = Rect {
+                x: tr_comet.x + tr_comet.w - 78.0,
+                y: tr_comet.y + (row_h - 20.0) * 0.5,
+                w: 38.0,
+                h: 20.0,
+            };
+            if cfg.performance_mode {
+                draw_toggle_disabled(&self.dc, tt_comet, theme);
+                let rb = Rect {
+                    x: tr_comet.x + tr_comet.w - 30.0,
+                    y: tr_comet.y + (tr_comet.h - 22.0) * 0.5,
+                    w: 22.0,
+                    h: 22.0,
+                };
+                draw_reset_icon_btn(&self.dc, &mut self.svg, rb, false, false, theme);
+            } else {
+                self.zones.push(HitZone { id: ControlId::ToggleToastCometBorder, rect: tt_comet });
+                draw_toggle(
+                    &self.dc,
+                    tt_comet,
+                    cfg.toast_comet_border,
+                    self.hovered == Some(ControlId::ToggleToastCometBorder),
+                    theme,
+                );
+                self.push_reset_btn(tr_comet, ResetField::ToastCometBorder, cfg, theme);
             }
         }
 
@@ -4974,7 +5132,7 @@ impl SettingsWindow {
         let s4 = Rect { x: g3.x + g3.w - 226.0, y: g3.y + 12.0, w: 128.0, h: 24.0 };
         push_zone_clipped(&mut self.zones, ControlId::SliderExpandedWidth, s4);
         draw_slider(
-            &self.dc, s4, (cfg.expanded_width - 280.0) / 140.0,
+            &self.dc, s4, (cfg.expanded_width - 280.0) / 80.0,
             &format!("{:.0} px", cfg.expanded_width),
             self.hovered == Some(ControlId::SliderExpandedWidth),
             self.dragging_slider == Some(ControlId::SliderExpandedWidth),
@@ -5316,7 +5474,7 @@ impl SettingsWindow {
             x: cx,
             y: 50.0 - self.scroll_y,
             w: cw,
-            h: row_h * 5.0,
+            h: if cfg.resource_widget_enabled { row_h * 5.0 } else { row_h },
         };
         draw_card(&self.dc, card1, theme);
         let top_rows = [
@@ -5345,7 +5503,8 @@ impl SettingsWindow {
                 cfg.resource_show_gpu,
             ),
         ];
-        for (i, (icon, title, desc, control, reset, enabled)) in top_rows.into_iter().enumerate() {
+        let visible_top_rows = if cfg.resource_widget_enabled { top_rows.len() } else { 1 };
+        for (i, (icon, title, desc, control, reset, enabled)) in top_rows.into_iter().take(visible_top_rows).enumerate() {
             let row = Rect {
                 y: card1.y + row_h * i as f32,
                 h: row_h,
@@ -5354,7 +5513,7 @@ impl SettingsWindow {
             if i > 0 {
                 self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
             }
-            let show_expand_dd = i == 0 && cfg.widget_expand_enabled;
+            let show_expand_dd = i == 0 && cfg.resource_widget_enabled && cfg.widget_expand_enabled;
             draw_setting_row_header(
                 &self.dc,
                 &mut self.svg,
@@ -5412,6 +5571,15 @@ impl SettingsWindow {
                 theme,
             );
             self.push_reset_btn_clipped(row, reset, cfg, theme, clip_top);
+        }
+
+        if !cfg.resource_widget_enabled {
+            self.max_scroll_y = 0.0;
+            self.scroll_y = 0.0;
+            unsafe {
+                self.dc.PopAxisAlignedClip();
+            }
+            return;
         }
 
         // Row 3: 监控显卡选择（位于「显示 GPU 占用」正下方，默认自动最高性能显卡）
@@ -5735,7 +5903,7 @@ impl SettingsWindow {
             x: cx,
             y: 52.0,
             w: cw,
-            h: row_h * 3.0,
+            h: if cfg.network_widget_enabled { row_h * 3.0 } else { row_h },
         };
         draw_card(&self.dc, card1, theme);
         let rows = [
@@ -5764,7 +5932,8 @@ impl SettingsWindow {
                 cfg.network_show_upload,
             ),
         ];
-        for (i, (icon, title, desc, control, reset, enabled)) in rows.into_iter().enumerate() {
+        let visible_rows = if cfg.network_widget_enabled { rows.len() } else { 1 };
+        for (i, (icon, title, desc, control, reset, enabled)) in rows.into_iter().take(visible_rows).enumerate() {
             let row = Rect {
                 y: card1.y + row_h * i as f32,
                 h: row_h,
@@ -5773,7 +5942,7 @@ impl SettingsWindow {
             if i > 0 {
                 self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
             }
-            let show_expand_dd = i == 0 && cfg.widget_expand_enabled;
+            let show_expand_dd = i == 0 && cfg.network_widget_enabled && cfg.widget_expand_enabled;
             draw_setting_row_header(
                 &self.dc,
                 &mut self.svg,
@@ -5827,6 +5996,10 @@ impl SettingsWindow {
                 theme,
             );
             self.push_reset_btn(row, reset, cfg, theme);
+        }
+
+        if !cfg.network_widget_enabled {
+            return;
         }
 
         // Style selector card (2x2 grid)
@@ -6690,7 +6863,11 @@ impl SettingsWindow {
             WeatherProvider::QWeather => 2usize,
             WeatherProvider::OpenWeatherMap => 1usize,
         };
-        let card1_h = row_h * (2 + extra_api_rows) as f32;
+        let card1_h = if cfg.weather_widget_enabled {
+            row_h * (2 + extra_api_rows) as f32
+        } else {
+            row_h
+        };
         let card1 = Rect {
             x: cx,
             y,
@@ -6701,7 +6878,7 @@ impl SettingsWindow {
 
         // Row 1: Master toggle (+ per-widget expand mode dropdown when global widget expand is on)
         let r0 = Rect { h: row_h, ..card1 };
-        let show_weather_expand_dd = cfg.widget_expand_enabled;
+        let show_weather_expand_dd = cfg.weather_widget_enabled && cfg.widget_expand_enabled;
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -6759,6 +6936,15 @@ impl SettingsWindow {
             theme,
         );
         self.push_reset_btn_clipped(r0, ResetField::WeatherWidgetEnabled, cfg, theme, clip_top);
+
+        if !cfg.weather_widget_enabled {
+            self.max_scroll_y = 0.0;
+            self.scroll_y = 0.0;
+            unsafe {
+                self.dc.PopAxisAlignedClip();
+            }
+            return;
+        }
 
         // Row 2: Weather Provider dropdown
         let r1 = Rect {
@@ -7203,13 +7389,13 @@ impl SettingsWindow {
             x: cx,
             y: 52.0,
             w: cw,
-            h: row_h * 2.0,
+            h: if cfg.clipboard_widget_enabled { row_h * 2.0 } else { row_h },
         };
         draw_card(&self.dc, card1, theme);
 
         // Row 0: Master toggle + per-widget expand mode dropdown
         let r0 = Rect { h: row_h, ..card1 };
-        let show_expand_dd = cfg.widget_expand_enabled;
+        let show_expand_dd = cfg.clipboard_widget_enabled && cfg.widget_expand_enabled;
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -7263,6 +7449,10 @@ impl SettingsWindow {
             theme,
         );
         self.push_reset_btn(r0, ResetField::ClipboardWidgetEnabled, cfg, theme);
+
+        if !cfg.clipboard_widget_enabled {
+            return;
+        }
 
         // Row 1: Max retained items dropdown
         let r1 = Rect {
@@ -7486,7 +7676,7 @@ impl SettingsWindow {
         let card1 = Rect { x: cx, y: 52.0, w: cw, h: row_h };
         draw_card(&self.dc, card1, theme);
 
-        let show_expand_dd = cfg.widget_expand_enabled;
+        let show_expand_dd = cfg.battery_widget_enabled && cfg.widget_expand_enabled;
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -7540,6 +7730,10 @@ impl SettingsWindow {
             theme,
         );
         self.push_reset_btn(card1, ResetField::BatteryWidgetEnabled, cfg, theme);
+
+        if !cfg.battery_widget_enabled {
+            return;
+        }
 
         // Card 2: Compact island display style (3 tiles)
         let style_card = Rect {
@@ -7760,7 +7954,11 @@ impl SettingsWindow {
         } else {
             (filtered.len() as f32) * row_step + 4.0
         };
-        let total_h = 46.0 + 10.0 + 46.0 + 16.0 + 30.0 + composer_h + list_h + 14.0 + 46.0 + 24.0;
+        let total_h = if cfg.calendar_widget_enabled {
+            46.0 + 10.0 + 46.0 + 16.0 + 30.0 + composer_h + list_h + 14.0 + 46.0 + 24.0
+        } else {
+            46.0
+        };
         self.max_scroll_y = (total_h - clip_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
@@ -7777,7 +7975,7 @@ impl SettingsWindow {
         // Section 1: Master toggle + 3-state expand dropdown (single flat card)
         let card1 = Rect { x: cx, y, w: cw, h: row_h };
         draw_card(&self.dc, card1, theme);
-        let show_expand_dd = cfg.widget_expand_enabled;
+        let show_expand_dd = cfg.calendar_widget_enabled && cfg.widget_expand_enabled;
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -7835,6 +8033,12 @@ impl SettingsWindow {
             theme,
         );
         self.push_reset_btn(card1, ResetField::CalendarWidgetEnabled, cfg, theme);
+        if !cfg.calendar_widget_enabled {
+            unsafe {
+                self.dc.PopAxisAlignedClip();
+            }
+            return;
+        }
         y += card1.h + 10.0;
 
         // Section 2: ICS Subscription URL / Local .ics path (single flat card)
@@ -8480,7 +8684,7 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             }
         }
         ControlId::SliderExpandedWidth => {
-            let v = (280.0 + r * 140.0).round();
+            let v = (280.0 + r * 80.0).round();
             if (cfg.expanded_width - v).abs() > 0.1 {
                 cfg.expanded_width = v;
                 return true;

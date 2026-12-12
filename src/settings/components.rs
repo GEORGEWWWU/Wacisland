@@ -549,6 +549,35 @@ pub fn draw_toggle(
     }
 }
 
+/// Greyed-out, non-interactive OFF toggle switch (used when locked by Performance Mode).
+pub fn draw_toggle_disabled(dc: &ID2D1DeviceContext5, rect: Rect, theme: &Theme) {
+    let r = rect.h * 0.5;
+    unsafe {
+        fill_rr(dc, rect, r, theme.pill_bg);
+        stroke_rr(dc, rect, r, 1.0, theme.divider);
+
+        let pad = 2.5;
+        let knob_r = (rect.h - pad * 2.0) * 0.5;
+        let kx = rect.x + pad + knob_r;
+        let ky = rect.y + rect.h * 0.5;
+        let knob_color = if theme.dark {
+            rgba(0.62, 0.62, 0.66, 0.38)
+        } else {
+            rgba(0.45, 0.45, 0.50, 0.36)
+        };
+        if let Ok(kb) = dc.CreateSolidColorBrush(&knob_color, None) {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: kx, y: ky },
+                    radiusX: knob_r,
+                    radiusY: knob_r,
+                },
+                &kb,
+            );
+        }
+    }
+}
+
 /// Crisp flat slider + compact 4dp numeric badge.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_slider(

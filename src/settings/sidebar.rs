@@ -3,10 +3,12 @@ use crate::widgets::WidgetKind;
 
 pub(super) const TOP: f32 = 311.0;
 pub(super) const STEP: f32 = 33.0;
+const GRIP_FADE_DURATION: f32 = 0.2;
 
 pub(super) struct Sidebar {
     pub order: Vec<WidgetKind>,
     pub y: [f32; WidgetKind::COUNT],
+    pub grip_alpha: [f32; WidgetKind::COUNT],
     pub floating: Option<WidgetKind>,
     pub dragging: bool,
     pub lift: f32,
@@ -32,6 +34,7 @@ impl Sidebar {
         Self {
             order: normalized,
             y,
+            grip_alpha: [0.0; WidgetKind::COUNT],
             floating: None,
             dragging: false,
             lift: 0.0,
@@ -68,9 +71,10 @@ impl Sidebar {
         self.finish();
     }
 
-    /// Exponential easing is frame-rate independent and cannot overshoot.
-    pub fn advance(&mut self, dt: f32) -> bool {
-        let t = 1.0 - (-24.0 * dt.clamp(0.0, 0.05)).exp();
+    /// Exponential easing for drag reordering + 0.2s fade-in/out for hover drag grip bars.
+    pub fn advance(&mut self, dt: f32, hovered: Option<WidgetKind>) -> bool {
+        let clamped_dt = dt.clamp(0.0, 0.05);
+        let t = 1.0 - (-24.0 * clamped_dt).exp();
         let mut moving = false;
         for (slot, kind) in self.order.iter().enumerate() {
             if self.dragging && self.floating == Some(*kind) {
@@ -91,6 +95,21 @@ impl Sidebar {
             self.lift = target;
         } else {
             moving = true;
+        }
+        let fade_step = clamped_dt / GRIP_FADE_DURATION;
+        for &kind in &WidgetKind::ALL {
+            let show_grip = hovered == Some(kind) || (self.dragging && self.floating == Some(kind));
+            let target_alpha = if show_grip { 1.0 } else { 0.0 };
+            let alpha = &mut self.grip_alpha[kind.index()];
+            if (*alpha - target_alpha).abs() <= fade_step + 0.0005 {
+                *alpha = target_alpha;
+            } else if *alpha < target_alpha {
+                *alpha = (*alpha + fade_step).min(1.0);
+                moving = true;
+            } else {
+                *alpha = (*alpha - fade_step).max(0.0);
+                moving = true;
+            }
         }
         if !moving && !self.dragging {
             self.floating = None;
@@ -119,15 +138,36 @@ mod tests {
             ]
         );
         assert_eq!(s.y[0], TOP + 5.0 * STEP);
-        s.advance(1.0 / 60.0);
+        s.advance(1.0 / 60.0, None);
         assert!(s.y[1] > TOP && s.y[1] < TOP + STEP);
         s.finish();
         for _ in 0..120 {
-            s.advance(1.0 / 60.0);
+            s.advance(1.0 / 60.0, None);
         }
-        assert!(!s.advance(1.0 / 60.0));
+        assert!(!s.advance(1.0 / 60.0, None));
         assert!(s.floating.is_none());
         assert_eq!(s.y[1], TOP);
+    }
+    #[test]
+    fn hover_grip_bar_fades_in_and_out_over_200ms() {
+        let mut s = Sidebar::new(&WidgetKind::ALL);
+        let idx = WidgetKind::Weather.index();
+        assert_eq!(s.grip_alpha[idx], 0.0);
+        // Halfway through 0.2s fade-in (2 steps of 0.05s = 0.1s -> 0.5)
+        assert!(s.advance(0.05, Some(WidgetKind::Weather)));
+        assert!(s.advance(0.05, Some(WidgetKind::Weather)));
+        assert!((s.grip_alpha[idx] - 0.5).abs() < 0.01);
+        // Complete 0.2s fade-in
+        s.advance(0.05, Some(WidgetKind::Weather));
+        assert!(!s.advance(0.05, Some(WidgetKind::Weather)));
+        assert_eq!(s.grip_alpha[idx], 1.0);
+        // Fade out over 0.2s when hover leaves
+        assert!(s.advance(0.05, None));
+        assert!((s.grip_alpha[idx] - 0.75).abs() < 0.01);
+        s.advance(0.05, None);
+        s.advance(0.05, None);
+        assert!(!s.advance(0.05, None));
+        assert_eq!(s.grip_alpha[idx], 0.0);
     }
     #[test]
     fn cancel_restores_saved_order_and_normalizes_missing_entries() {

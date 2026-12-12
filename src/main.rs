@@ -1296,6 +1296,7 @@ unsafe extern "system" fn settings_wndproc(
 
         match msg {
             WM_MOUSEMOVE => {
+                sw.track_mouse_leave();
                 let (act, needs_redraw) =
                     sw.on_mouse_move(loword_i32(lparam), hiword_i32(lparam), &mut app.cfg);
                 sw.apply_cursor();
@@ -1316,6 +1317,14 @@ unsafe extern "system" fn settings_wndproc(
                         );
                     }
                     app.schedule_memory_trim(4);
+                }
+                handled = true;
+            }
+            0x02A3 => {
+                // WM_MOUSELEAVE: clear hover so sidebar grip bar smoothly fades out
+                if sw.on_mouse_leave() {
+                    let snap = app.smtc.snapshot();
+                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                 }
                 handled = true;
             }

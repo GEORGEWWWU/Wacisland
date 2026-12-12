@@ -336,6 +336,7 @@ pub struct AppConfig {
     pub hide_from_capture: bool,
     pub auto_check_updates: bool,
     pub toast_enabled: bool,
+    pub toast_comet_border: bool,
     pub toast_sound: ToastSound,
     pub toast_volume_percent: u32,
     pub lyrics_enabled: bool,
@@ -441,7 +442,7 @@ impl Default for AppConfig {
             top_offset: 10.0,
             bottom_offset: 10.0,
             // Apple iOS Dynamic Island media proportions scaled for desktop
-            expanded_width: 326.0,
+            expanded_width: 295.0,
             auto_scale: true,
             manual_scale_percent: 100,
             expand_trigger: ExpandTrigger::Hover,
@@ -467,6 +468,7 @@ impl Default for AppConfig {
             hide_from_capture: false,
             auto_check_updates: true,
             toast_enabled: true,
+            toast_comet_border: true,
             toast_sound: ToastSound::Telegram,
             toast_volume_percent: 50,
             lyrics_enabled: true,
@@ -716,7 +718,7 @@ impl AppConfig {
         self.solid_opacity = self.solid_opacity.clamp(0.05, 1.0);
         self.top_offset = self.top_offset.clamp(0.0, 48.0);
         self.bottom_offset = self.bottom_offset.clamp(0.0, 48.0);
-        self.expanded_width = self.expanded_width.clamp(280.0, 420.0);
+        self.expanded_width = self.expanded_width.clamp(280.0, 360.0);
         self.manual_scale_percent = match self.manual_scale_percent {
             100 | 125 | 150 | 175 | 200 | 225 | 250 => self.manual_scale_percent,
             v => {

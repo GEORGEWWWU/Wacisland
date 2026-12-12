@@ -48,6 +48,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "提示音音量",
         "调节系统通知提示音的播放音量",
     ),
+    (
+        SettingsTab::General,
+        "流光边框特效",
+        "收到系统通知时在灵动岛外侧显示彗星流光边框特效",
+    ),
     (SettingsTab::Appearance, "材质", "纯色 亚克力 液态玻璃"),
     (
         SettingsTab::Appearance,
@@ -392,7 +397,7 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
     use crate::config::{GlassMaterial, IdleContent, IslandPosition, LyricSourceMode, ToastSound};
     use crate::weather::WeatherProvider;
     match (tab, title) {
-        (SettingsTab::General, "通知提示音") => cfg.toast_enabled,
+        (SettingsTab::General, "通知提示音" | "流光边框特效") => cfg.toast_enabled,
         (SettingsTab::General, "提示音音量") => {
             cfg.toast_enabled && cfg.toast_sound != ToastSound::Mute
         }
@@ -422,12 +427,24 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
             cfg.island_position == IslandPosition::Bottom
         }
         (SettingsTab::Layout, "屏幕顶部距离") => cfg.island_position == IslandPosition::Top,
+        (SettingsTab::WidgetResource, "开启资源监控") => true,
+        (SettingsTab::WidgetResource, _) => cfg.resource_widget_enabled,
+        (SettingsTab::WidgetNetwork, "开启网络监控") => true,
+        (SettingsTab::WidgetNetwork, _) => cfg.network_widget_enabled,
+        (SettingsTab::WidgetWeather, "开启天气显示") => true,
         (SettingsTab::WidgetWeather, "和风 API Host" | "和风 API Key") => {
-            cfg.weather_provider == WeatherProvider::QWeather
+            cfg.weather_widget_enabled && cfg.weather_provider == WeatherProvider::QWeather
         }
         (SettingsTab::WidgetWeather, "OpenWeatherMap Key") => {
-            cfg.weather_provider == WeatherProvider::OpenWeatherMap
+            cfg.weather_widget_enabled && cfg.weather_provider == WeatherProvider::OpenWeatherMap
         }
+        (SettingsTab::WidgetWeather, _) => cfg.weather_widget_enabled,
+        (SettingsTab::WidgetClipboard, "开启剪贴板") => true,
+        (SettingsTab::WidgetClipboard, _) => cfg.clipboard_widget_enabled,
+        (SettingsTab::WidgetBattery, "开启设备电量") => true,
+        (SettingsTab::WidgetBattery, _) => cfg.battery_widget_enabled,
+        (SettingsTab::WidgetCalendar, "开启日历日程") => true,
+        (SettingsTab::WidgetCalendar, _) => cfg.calendar_widget_enabled,
         _ => true,
     }
 }
@@ -528,9 +545,11 @@ mod visibility_tests {
         assert!(!visible(&cfg, SettingsTab::Media, "手动歌词源"));
         cfg.toast_enabled = false;
         assert!(!visible(&cfg, SettingsTab::General, "通知提示音"));
+        assert!(!visible(&cfg, SettingsTab::General, "流光边框特效"));
         cfg.toast_enabled = true;
         cfg.toast_sound = ToastSound::Mute;
         assert!(visible(&cfg, SettingsTab::General, "通知提示音"));
+        assert!(visible(&cfg, SettingsTab::General, "流光边框特效"));
         assert!(!visible(&cfg, SettingsTab::General, "提示音音量"));
         cfg.auto_scale = true;
         assert!(!visible(&cfg, SettingsTab::Appearance, "灵动岛手动缩放"));
@@ -538,6 +557,7 @@ mod visibility_tests {
     #[test]
     fn provider_position_and_idle_visibility_preserve_scrollable_and_disabled_rows() {
         let mut cfg = AppConfig::default();
+        cfg.weather_widget_enabled = true;
         for provider in [
             WeatherProvider::OpenMeteo,
             WeatherProvider::QWeather,
@@ -563,7 +583,12 @@ mod visibility_tests {
         assert!(!visible(&cfg, SettingsTab::Media, "待机显示内容"));
         assert!(!visible(&cfg, SettingsTab::Media, "时间与日期"));
         cfg.resource_widget_enabled = false;
-        assert!(visible(&cfg, SettingsTab::WidgetResource, "显示 CPU 占用"));
+        assert!(visible(&cfg, SettingsTab::WidgetResource, "开启资源监控"));
+        assert!(!visible(&cfg, SettingsTab::WidgetResource, "显示 CPU 占用"));
+        cfg.weather_widget_enabled = false;
+        assert!(visible(&cfg, SettingsTab::WidgetWeather, "开启天气显示"));
+        assert!(!visible(&cfg, SettingsTab::WidgetWeather, "组件排序"));
+        cfg.weather_widget_enabled = true;
         assert!(visible(&cfg, SettingsTab::WidgetWeather, "组件排序"));
     }
 }
