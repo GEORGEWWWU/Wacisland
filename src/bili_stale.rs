@@ -16,7 +16,8 @@ unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
     }
     let mut title = [0u16; 256];
     let title_len = GetWindowTextW(hwnd, &mut title);
-    if title_len <= 0 || client_name(&String::from_utf16_lossy(&title[..title_len as usize])) {
+    let heading = String::from_utf16_lossy(&title[..title_len as usize]).trim().to_ascii_lowercase();
+    if title_len <= 0 || heading.is_empty() || heading == "bilibili" || heading == "哔哩哔哩" {
         return true.into();
     }
     let mut pid = 0u32;
@@ -32,6 +33,8 @@ unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
     }
     true.into()
 }
+pub fn reset() { MISSES.store(0, Ordering::Relaxed); }
+
 pub fn is_stale() -> bool {
     let mut found = false;
     unsafe {
@@ -41,6 +44,8 @@ pub fn is_stale() -> bool {
         MISSES.store(0, Ordering::Relaxed);
         false
     } else {
-        MISSES.fetch_add(1, Ordering::Relaxed) + 1 >= 2
+        let misses = MISSES.load(Ordering::Relaxed);
+        if misses < 2 { MISSES.store(misses + 1, Ordering::Relaxed); }
+        misses + 1 >= 2
     }
 }
