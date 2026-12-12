@@ -328,6 +328,10 @@ pub struct AppConfig {
         deserialize_with = "deserialize_smtc_manual_source_ids"
     )]
     pub smtc_manual_source_ids: Vec<String>,
+    pub media_enhance_enabled: bool,
+    pub media_enhance_netease: bool,
+    pub media_enhance_kugou: bool,
+    pub media_enhance_bilibili: bool,
     pub spring_stiffness: f32,
     pub spring_bounce: u32,
     pub theme_mode: ThemeMode,
@@ -460,6 +464,10 @@ impl Default for AppConfig {
             show_visualizer: true,
             smtc_auto_select: true,
             smtc_manual_source_ids: Vec::new(),
+            media_enhance_enabled: false,
+            media_enhance_netease: true,
+            media_enhance_kugou: true,
+            media_enhance_bilibili: true,
             spring_stiffness: 290.0,
             spring_bounce: 34,
             theme_mode: ThemeMode::Auto,

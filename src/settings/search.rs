@@ -146,6 +146,14 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "选择 QQ 音乐、网易云音乐、LRCLIB、酷狗音乐或酷我音乐",
     ),
     (SettingsTab::Media, "歌词过渡效果", ""),
+    (SettingsTab::Media, "网易云音乐 (CDP)", "只读取网易云播放时间轴"),
+    (SettingsTab::Media, "酷狗音乐 (CDP)", "只读取酷狗播放时间轴"),
+    (SettingsTab::Media, "哔哩哔哩 (CDP)", "只读取B站播放时间轴"),
+    (
+        SettingsTab::Media,
+        "媒体增强",
+        "仅为网易云、酷狗、哔哩哔哩补充精确播放时间轴，其他逻辑走系统媒体会话",
+    ),
     (
         SettingsTab::Media,
         "自动选择媒体会话",
@@ -417,6 +425,8 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
             cfg.lyrics_enabled && cfg.lyrics_source_mode == LyricSourceMode::Manual
         }
         (SettingsTab::Media, "手动选择媒体会话") => !cfg.smtc_auto_select,
+        (SettingsTab::Media, "媒体增强") => true,
+        (SettingsTab::Media, "网易云音乐 (CDP)" | "酷狗音乐 (CDP)" | "哔哩哔哩 (CDP)") => cfg.media_enhance_enabled,
         (SettingsTab::Media, "待机显示内容") => cfg.auto_hide_action.keeps_idle(),
         (SettingsTab::Media, "时间与日期") => {
             cfg.auto_hide_action.keeps_idle()
@@ -592,3 +602,4 @@ mod visibility_tests {
         assert!(visible(&cfg, SettingsTab::WidgetWeather, "组件排序"));
     }
 }
+
