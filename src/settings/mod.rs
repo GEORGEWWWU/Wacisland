@@ -1316,6 +1316,7 @@ pub struct SettingsWindow {
     fmt_stat_val: IDWriteTextFormat,
     fmt_btn: IDWriteTextFormat,
     fmt_input: IDWriteTextFormat,
+    dev_avatar: Option<ID2D1Bitmap1>,
 
     active_tab: SettingsTab,
     scroll_y: f32,
@@ -1481,6 +1482,7 @@ impl SettingsWindow {
                 fmt_stat_val,
                 fmt_btn,
                 fmt_input,
+                dev_avatar: None,
                 active_tab: SettingsTab::Appearance,
                 scroll_y: 0.0,
                 max_scroll_y: 0.0,
@@ -5330,15 +5332,64 @@ impl SettingsWindow {
         // Card 2: Developer Ryenryen + Homepage & Blog buttons
         let c_dev = Rect { x: cx + card_w + gap, y: card_y, w: card_w, h: card_h };
         draw_card(&self.dc, c_dev, theme);
-        self.svg.draw(
-            &self.dc,
-            IconKind::User,
-            c_dev.x + 26.0,
-            c_dev.y + 30.0,
-            22.0,
-            theme.icon_primary,
-            0.94,
-        );
+        if self.dev_avatar.is_none() {
+            const DEV_AVATAR_JPG: &[u8] = include_bytes!("../../assets/dev_avatar.jpg");
+            if let Ok(art) = crate::gfx::album_art::AlbumArt::decode_with_max_edge(DEV_AVATAR_JPG, 96) {
+                if let Ok(bmp) = art.upload(&self.dc) {
+                    self.dev_avatar = Some(bmp);
+                }
+            }
+        }
+        let avatar_cx = c_dev.x + 26.0;
+        let avatar_cy = c_dev.y + 30.0;
+        let avatar_r = 14.0f32;
+        if let Some(ref bmp) = self.dev_avatar {
+            unsafe {
+                use windows::Win32::Graphics::Direct2D::{
+                    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                };
+                use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
+                use windows::Foundation::Numerics::Matrix3x2;
+                let bmp_sz = bmp.GetSize();
+                let diameter = avatar_r * 2.0;
+                let scale = diameter / bmp_sz.width.max(1.0);
+                let bprops = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                };
+                if let Ok(brush) = self.dc.CreateBitmapBrush(bmp, Some(&bprops), None) {
+                    brush.SetTransform(&Matrix3x2 {
+                        M11: scale,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: scale,
+                        M31: avatar_cx - avatar_r,
+                        M32: avatar_cy - avatar_r,
+                    });
+                    let ellipse = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: avatar_cx, y: avatar_cy },
+                        radiusX: avatar_r,
+                        radiusY: avatar_r,
+                    };
+                    self.dc.FillEllipse(&ellipse, &brush);
+                    if let Ok(ring) = self.dc.CreateSolidColorBrush(&theme.card_border, None) {
+                        self.dc.DrawEllipse(&ellipse, &ring, 1.0, None);
+                    }
+                }
+            }
+        } else {
+            self.svg.draw(
+                &self.dc,
+                IconKind::User,
+                avatar_cx,
+                avatar_cy,
+                22.0,
+                theme.icon_primary,
+                0.94,
+            );
+        }
         draw_text_s(
             &self.dc,
             "Ryenryen",
