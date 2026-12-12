@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::{
 
 use crate::logger;
 use crate::gfx::album_art::AlbumArt;
+use crate::media_enhance::{EnhanceState, MergeState};
 
 pub const WM_APP_SMTC_UPDATED: u32 = 0x8000 + 101;
 
@@ -125,7 +126,7 @@ pub struct SmtcController {
 }
 
 impl SmtcController {
-    pub fn start(auto_select: bool, manual_source_ids: Vec<String>) -> Self {
+    pub fn start(auto_select: bool, manual_source_ids: Vec<String>, enhance: Arc<Mutex<EnhanceState>>, enhance_active: Arc<AtomicBool>) -> Self {
         let state = Arc::new(Mutex::new(Arc::new(MediaSnapshot::default())));
         let selection = Arc::new(Mutex::new((auto_select, manual_source_ids, String::new())));
         let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCommand>();
@@ -136,12 +137,14 @@ impl SmtcController {
         let sel_clone = Arc::clone(&selection);
         let stop_clone = Arc::clone(&stop);
         let hwnd_clone = Arc::clone(&notify_hwnd);
+        let enhance_clone = Arc::clone(&enhance);
+        let enhance_active_clone = Arc::clone(&enhance_active);
 
         let _ = thread::Builder::new()
             .name("wacisland-smtc".into())
             .stack_size(512 * 1024) // Slim 512KB stack for ultra-low memory
             .spawn(move || {
-                smtc_worker_loop(s_clone, sel_clone, cmd_rx, stop_clone, hwnd_clone);
+                smtc_worker_loop(s_clone, sel_clone, cmd_rx, stop_clone, hwnd_clone, enhance_clone, enhance_active_clone);
             });
 
         Self {
@@ -238,6 +241,8 @@ fn smtc_worker_loop(
     cmd_rx: Receiver<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
+    enhance: Arc<Mutex<EnhanceState>>,
+    enhance_active: Arc<AtomicBool>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -254,6 +259,7 @@ fn smtc_worker_loop(
     let mut cover = CoverState::new();
     let mut track_rev: u64 = 0;
     let mut last_poll = Instant::now() - Duration::from_secs(10);
+    let mut enhance_merge = MergeState;
 
     while !stop.load(Ordering::Relaxed) {
         if manager.is_none() {
@@ -265,18 +271,18 @@ fn smtc_worker_loop(
         }
 
         // Wait for either an explicit user command or next lightweight poll interval
-        let poll_interval = {
-            let playing = state.lock().map(|s| s.is_playing).unwrap_or(false);
-            let has_sess = state.lock().map(|s| s.has_session).unwrap_or(false);
-            if cover.is_waiting_for_new_art() {
-                Duration::from_millis(350)
-            } else if playing {
-                Duration::from_millis(650)
-            } else if has_sess {
-                Duration::from_millis(1200)
-            } else {
-                Duration::from_millis(3000)
-            }
+        let playing = state.lock().map(|s| s.is_playing).unwrap_or(false);
+        let has_sess = state.lock().map(|s| s.has_session).unwrap_or(false);
+        let poll_interval = if cover.is_waiting_for_new_art() {
+            Duration::from_millis(350)
+        } else if enhance_active.load(Ordering::Relaxed) && playing {
+            Duration::from_millis(500)
+        } else if playing {
+            Duration::from_millis(650)
+        } else if has_sess {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_millis(3000)
         };
 
         let wait_time = poll_interval.saturating_sub(last_poll.elapsed());
@@ -334,6 +340,8 @@ fn smtc_worker_loop(
                     auto_select,
                     &manual_source_ids,
                     &override_source_id,
+                    &enhance,
+                    &mut enhance_merge,
                 );
                 if clear_override {
                     if let Ok(mut guard) = selection.lock() {
@@ -632,6 +640,8 @@ fn poll_smtc(
     auto_select: bool,
     manual_source_ids: &[String],
     override_source_id: &str,
+    enhance: &Arc<Mutex<EnhanceState>>,
+    enhance_merge: &mut MergeState,
 ) -> bool {
     let (chosen, available_sessions, override_expired) = pick_session_and_list(
         mgr,
@@ -645,7 +655,7 @@ fn poll_smtc(
             available_sessions,
             ..MediaSnapshot::default()
         };
-        publish_media(state, notify_hwnd, empty);
+        publish_media(state, notify_hwnd, enhance, enhance_merge, empty);
         last_track_key.clear();
         *cover = CoverState::new();
         return override_expired;
@@ -689,7 +699,7 @@ fn poll_smtc(
             available_sessions,
             ..MediaSnapshot::default()
         };
-        publish_media(state, notify_hwnd, empty);
+        publish_media(state, notify_hwnd, enhance, enhance_merge, empty);
         last_track_key.clear();
         *cover = CoverState::new();
         return override_expired;
@@ -732,20 +742,23 @@ fn poll_smtc(
     if track_changed {
         // Some players change the title before replacing the thumbnail stream.
         // Publish the new title and its placeholder before reading that stream.
-        publish_media(state, notify_hwnd, snapshot.clone());
+        publish_media(state, notify_hwnd, enhance, enhance_merge, snapshot.clone());
     }
     cover.fetch(thumb_ref, &snapshot.app_id, &snapshot.album);
     snapshot.art_revision = cover.revision;
     snapshot.art = cover.art.clone();
-    publish_media(state, notify_hwnd, snapshot);
+    publish_media(state, notify_hwnd, enhance, enhance_merge, snapshot);
     override_expired
 }
 
 fn publish_media(
     state: &Mutex<Arc<MediaSnapshot>>,
     notify_hwnd: &Arc<Mutex<isize>>,
-    next: MediaSnapshot,
+    enhance: &Arc<Mutex<EnhanceState>>,
+    enhance_merge: &mut MergeState,
+    mut next: MediaSnapshot,
 ) {
+    crate::media_enhance::merge_into(&mut next, enhance, enhance_merge);
     let Ok(mut current) = state.lock() else { return };
     let changed = current.has_session != next.has_session
         || current.is_playing != next.is_playing
@@ -933,3 +946,4 @@ mod manual_score_tests {
         assert!(manual_session_score(0, false, false) > manual_session_score(1, false, false));
     }
 }
+
