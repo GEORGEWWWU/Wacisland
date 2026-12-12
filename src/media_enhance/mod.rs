@@ -3,40 +3,62 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::config::AppConfig;
+use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA1_ALG_HANDLE};
 use crate::smtc::MediaSnapshot;
 
 pub const NETEASE_PORT: u16 = 9222;
 const TICK: Duration = Duration::from_millis(500);
+const IDLE_TICK: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Live {
     pos: f64,
     dur: f64,
-    at: Instant,
+    title: String,
 }
 
 pub struct EnhanceState {
     pub enabled: bool,
+    wanted: bool,
+    playing: bool,
+    title: String,
     live: Option<Live>,
 }
 
 #[derive(Default)]
 pub struct MergeState;
 
+fn normalize(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn same_track(cdp: &str, smtc: &str) -> bool {
+    let cdp = normalize(cdp);
+    let smtc = normalize(smtc);
+    !cdp.is_empty() && !smtc.is_empty() && (cdp == smtc || cdp.contains(&smtc) || smtc.contains(&cdp))
+}
+
 pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _merge: &mut MergeState) {
-    let Ok(state) = shared.lock() else { return };
-    if !state.enabled || !base.app_id.to_ascii_lowercase().contains("cloudmusic") {
+    let Ok(mut state) = shared.lock() else { return };
+    let is_netease = base.app_id.to_ascii_lowercase().contains("cloudmusic");
+    state.wanted = state.enabled && is_netease && base.has_session;
+    state.playing = base.is_playing;
+    state.title = base.title.clone();
+    if !state.wanted {
         return;
     }
-    let Some(live) = state.live else { return };
-    let elapsed = live.at.elapsed().as_secs_f64();
-    let mut position = live.pos + if base.is_playing { elapsed } else { 0.0 };
+    let Some(live) = state.live.clone() else { return };
+    // Never let a lagging CDP sample overwrite a newly switched track.
+    if !same_track(&live.title, &base.title) {
+        return;
+    }
+    let mut position = live.pos;
     if live.dur > 1.0 {
         position = position.min(live.dur);
         base.duration_secs = live.dur;
@@ -72,11 +94,36 @@ fn http_json(port: u16) -> Option<String> {
             return None;
         }
     }
-    if !raw.starts_with(b"HTTP/1.1 200") && !raw.starts_with(b"HTTP/1.0 200") {
+    let split = raw.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    if !head.starts_with("http/1.1 200") && !head.starts_with("http/1.0 200") {
         return None;
     }
-    let split = raw.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
-    String::from_utf8(raw[split..].to_vec()).ok()
+    let body = raw[split..].to_vec();
+    if head.contains("transfer-encoding: chunked") {
+        decode_chunked(&body)
+    } else {
+        String::from_utf8(body).ok()
+    }
+}
+
+fn decode_chunked(body: &[u8]) -> Option<String> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest.windows(2).position(|window| window == b"\r\n")?;
+        let size = usize::from_str_radix(std::str::from_utf8(&rest[..line_end]).ok()?.trim(), 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if rest.len() < size {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[(size + 2).min(rest.len())..];
+    }
+    String::from_utf8(out).ok()
 }
 
 fn pick_page() -> Option<String> {
@@ -84,19 +131,57 @@ fn pick_page() -> Option<String> {
     let pages: Vec<TargetRaw> = targets
         .into_iter()
         .filter(|target| target.kind == "page" && !target.ws.is_empty())
-        .filter(|target| !target.url.to_ascii_lowercase().contains("subapp"))
+        .filter(|target| {
+            let url = target.url.to_ascii_lowercase();
+            url.contains("music.163.com") && !url.contains("subapp")
+        })
         .collect();
-    for keyword in ["pub/app.html", "orpheus", "music.163.com"] {
+    for keyword in ["pub/app.html", "orpheus"] {
         if let Some(target) = pages.iter().find(|target| target.url.to_ascii_lowercase().contains(keyword)) {
             return Some(target.ws.clone());
         }
     }
+    // Only ever attach to a Netease page: never fall back to an arbitrary debug target.
     pages.first().map(|target| target.ws.clone())
+}
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_nanos() as u64).unwrap_or(0x9E37_79B9_7F4A_7C15);
+    (0..len)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 24) as u8
+        })
+        .collect()
+}
+
+fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    unsafe {
+        let _ = BCryptHash(BCRYPT_SHA1_ALG_HANDLE, None, data, &mut out);
+    }
+    out
 }
 
 struct Ws {
     stream: TcpStream,
     next_id: u32,
+    mask: [u8; 4],
 }
 
 impl Ws {
@@ -109,7 +194,8 @@ impl Ws {
         let mut stream = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_millis(2000)).ok()?;
         stream.set_read_timeout(Some(Duration::from_millis(2500))).ok()?;
         stream.set_write_timeout(Some(Duration::from_millis(2500))).ok()?;
-        stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).ok()?;
+        let key = base64(&random_bytes(16));
+        stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).ok()?;
         let mut header = Vec::new();
         let mut byte = [0u8; 1];
         while header.len() < 16 * 1024 {
@@ -121,14 +207,21 @@ impl Ws {
                 break;
             }
         }
-        if !header.starts_with(b"HTTP/1.1 101") && !header.starts_with(b"HTTP/1.0 101") {
+        let head = String::from_utf8_lossy(&header).to_ascii_lowercase();
+        if !head.starts_with("http/1.1 101") && !head.starts_with("http/1.0 101") {
             return None;
         }
-        Some(Self { stream, next_id: 1 })
+        let expected = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+        let accept = base64(&sha1(expected.as_bytes()));
+        if !head.contains(&format!("sec-websocket-accept: {}", accept.to_ascii_lowercase())) {
+            return None;
+        }
+        let mask = random_bytes(4);
+        Some(Self { stream, next_id: 1, mask: [mask[0], mask[1], mask[2], mask[3]] })
     }
 
     fn send(&mut self, opcode: u8, payload: &[u8]) -> Option<()> {
-        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+        let mask = self.mask;
         let mut frame = vec![0x80 | opcode];
         match payload.len() {
             len if len < 126 => frame.push(0x80 | len as u8),
@@ -222,26 +315,87 @@ impl Ws {
     }
 }
 
+struct Player {
+    ws: Option<Ws>,
+    sec: f64,
+    sec_at: Instant,
+}
+
+impl Player {
+    fn new() -> Self { Self { ws: None, sec: -1.0, sec_at: Instant::now() } }
+    fn reset(&mut self) {
+        self.ws = None;
+        self.sec = -1.0;
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<Live> {
+        let text = self.eval_netease()?;
+        #[derive(Deserialize, Default)]
+        struct Raw {
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            pos: f64,
+            #[serde(default)]
+            dur: f64,
+        }
+        let raw: Raw = serde_json::from_str(&text).ok()?;
+        if raw.title.trim().is_empty() {
+            self.reset();
+            return None;
+        }
+        if raw.pos != self.sec {
+            self.sec = raw.pos;
+            self.sec_at = now;
+        }
+        let fraction = now.saturating_duration_since(self.sec_at).as_secs_f64();
+        // The DOM only exposes whole seconds; if it stops advancing while the track is
+        // playing, treat the sample as stale instead of inventing progress.
+        if fraction > 2.0 {
+            return None;
+        }
+        Some(Live { pos: raw.pos + fraction.min(0.95), dur: raw.dur.max(0.0), title: raw.title })
+    }
+
+    fn eval_netease(&mut self) -> Option<String> {
+        if let Some(connection) = self.ws.as_mut() {
+            if let Some(value) = connection.eval(NETEASE) {
+                if let Some(text) = value.as_str() {
+                    return Some(text.to_string());
+                }
+            }
+            self.ws = None;
+        }
+        let url = pick_page()?;
+        let mut connection = Ws::connect(&url)?;
+        let value = connection.eval(NETEASE)?;
+        let text = value.as_str()?.to_string();
+        self.ws = Some(connection);
+        Some(text)
+    }
+}
+
 pub struct MediaEnhanceController {
     shared: Arc<Mutex<EnhanceState>>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<()>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl MediaEnhanceController {
     pub fn start(cfg: &AppConfig) -> Self {
-        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, live: None }));
+        let shared = Arc::new(Mutex::new(EnhanceState {
+            enabled: cfg.media_enhance_enabled,
+            wanted: false,
+            playing: false,
+            title: String::new(),
+            live: None,
+        }));
         let active = Arc::new(AtomicBool::new(cfg.media_enhance_enabled));
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let worker = {
-            let shared = Arc::clone(&shared);
-            let stop = Arc::clone(&stop);
-            thread::Builder::new().name("wacisland-media-cdp".into()).stack_size(256 * 1024)
-                .spawn(move || worker_loop(shared, cmd_rx, stop)).ok()
-        };
+        let worker = Mutex::new(spawn_worker(Arc::clone(&shared), cmd_rx, Arc::clone(&stop)));
         Self { shared, active, stop, cmd_tx, worker }
     }
     pub fn shared(&self) -> Arc<Mutex<EnhanceState>> { Arc::clone(&self.shared) }
@@ -250,6 +404,9 @@ impl MediaEnhanceController {
         self.active.store(cfg.media_enhance_enabled, Ordering::Relaxed);
         if let Ok(mut state) = self.shared.lock() {
             state.enabled = cfg.media_enhance_enabled;
+            if !cfg.media_enhance_enabled {
+                state.live = None;
+            }
         }
         let _ = self.cmd_tx.send(());
     }
@@ -259,68 +416,82 @@ impl Drop for MediaEnhanceController {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.send(());
-        self.worker.take();
+        if let Ok(mut worker) = self.worker.lock() {
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
+fn spawn_worker(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, stop: Arc<AtomicBool>) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("wacisland-media-cdp".into())
+        .stack_size(128 * 1024)
+        .spawn(move || worker_loop(shared, cmd_rx, stop))
+        .ok()
+}
+
 fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, stop: Arc<AtomicBool>) {
-    let mut ws: Option<Ws> = None;
+    let mut player = Player::new();
     while !stop.load(Ordering::Relaxed) {
-        let enabled = shared.lock().map(|state| state.enabled).unwrap_or(false);
-        let live = if enabled { poll_netease(&mut ws) } else { None };
+        let (enabled, wanted) = shared.lock().map(|state| (state.enabled, state.wanted)).unwrap_or((false, false));
+        if !enabled || !wanted {
+            player.reset();
+            if let Ok(mut state) = shared.lock() {
+                state.live = None;
+            }
+            // Disabled: block until config changes (zero wakeups). Enabled but no Netease
+            // session: only wake once per second, and never touch TCP.
+            let wait = cmd_rx.recv_timeout(if enabled { IDLE_TICK } else { Duration::from_secs(3600) });
+            match wait {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let now = Instant::now();
+        let live = player.poll(now);
         if let Ok(mut state) = shared.lock() {
             state.live = live;
         }
-        let wait = if enabled { TICK } else { Duration::from_secs(2) };
-        match cmd_rx.recv_timeout(wait) {
+        match cmd_rx.recv_timeout(TICK) {
             Ok(()) => continue,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-}
-
-fn poll_netease(ws: &mut Option<Ws>) -> Option<Live> {
-    let text = eval_netease(ws)?;
-    #[derive(Deserialize, Default)]
-    struct Raw {
-        #[serde(default)]
-        title: String,
-        #[serde(default)]
-        pos: f64,
-        #[serde(default)]
-        dur: f64,
-    }
-    let raw: Raw = serde_json::from_str(&text).ok()?;
-    if raw.title.trim().is_empty() {
-        return None;
-    }
-    Some(Live { pos: (raw.pos + 0.5).max(0.0), dur: raw.dur.max(0.0), at: Instant::now() })
-}
-
-fn eval_netease(ws: &mut Option<Ws>) -> Option<String> {
-    if let Some(connection) = ws.as_mut() {
-        if let Some(value) = connection.eval(NETEASE) {
-            if let Some(text) = value.as_str() {
-                return Some(text.to_string());
-            }
-        }
-        *ws = None;
-    }
-    let url = pick_page()?;
-    let mut connection = Ws::connect(&url)?;
-    let value = connection.eval(NETEASE)?;
-    let text = value.as_str()?.to_string();
-    *ws = Some(connection);
-    Some(text)
+    player.reset();
 }
 
 const NETEASE: &str = r#"(function(){try{
 var bar=document.querySelector('.default-bar-wrapper');var title='';
 if(bar){var box=bar.querySelector('.main-title');if(box){var t=box.querySelector('.title');title=((t||box).textContent||'').trim();}}
 var timeEl=document.querySelector('.slider-default .curtime-thumb')||document.querySelector('.curtime-thumb');
-function sec(s){var p=(''+s).split(':');if(p.length===3)return(+p[0])*3600+(+p[1])*60+(+p[2]);if(p.length===2)return(+p[0])*60+(+p[1]);return 0;}
-var pos=0,dur=0;
+function sec(s){var p=(''+s).split(':');if(p.length===3)return(+p[0])*3600+(+p[1])*60+(+p[2]);if(p.length===2)return(+p[0])*60+(+p[1]);return -1;}
+var pos=-1,dur=0;
 if(timeEl){var m=/^\s*([0-9:]+)\s*\/\s*([0-9:]+)\s*$/.exec((timeEl.textContent||'').trim());if(m){pos=sec(m[1]);dur=sec(m[2]);}}
 return JSON.stringify({title:title,pos:pos,dur:dur});
 }catch(e){return null;}})()"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_accept_matches_rfc6455_example() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let accept = base64(&sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+        assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn chunked_body_is_decoded() {
+        assert_eq!(decode_chunked(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").as_deref(), Some("Wikipedia"));
+    }
+
+    #[test]
+    fn track_identity_requires_a_match() {
+        assert!(same_track("晴天 - 周杰伦", "晴天"));
+        assert!(!same_track("七里香", "晴天"));
+    }
+}

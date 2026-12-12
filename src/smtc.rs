@@ -273,12 +273,8 @@ fn smtc_worker_loop(
         // Wait for either an explicit user command or next lightweight poll interval
         let playing = state.lock().map(|s| s.is_playing).unwrap_or(false);
         let has_sess = state.lock().map(|s| s.has_session).unwrap_or(false);
-        let poll_interval = if enhance_active.load(Ordering::Relaxed) {
-            if playing {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_millis(1200)
-            }
+        let poll_interval = if enhance_active.load(Ordering::Relaxed) && playing {
+            Duration::from_millis(500)
         } else if cover.is_waiting_for_new_art() {
             Duration::from_millis(350)
         } else if playing {

@@ -763,6 +763,7 @@ pub enum ResetField {
     SmtcAutoSelect,
     SmtcManualSession,
     Visualizer,
+    MediaEnhance,
     AutoHideAction,
     IdleContent,
     IdleDateTime,
@@ -869,6 +870,7 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select != def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
+            Self::MediaEnhance => cfg.media_enhance_enabled != def.media_enhance_enabled,
             Self::AutoHideAction => cfg.auto_hide_action != def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -1026,6 +1028,7 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select = def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids.clone_from(&def.smtc_manual_source_ids),
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
+            Self::MediaEnhance => cfg.media_enhance_enabled = def.media_enhance_enabled,
             Self::AutoHideAction => cfg.auto_hide_action = def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -4809,12 +4812,13 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, er, IconKind::Music,
             "媒体增强",
-            "只为三家客户端补充精确播放时间轴，其他逻辑仍走系统媒体会话",
+            "只为网易云音乐补充精确播放时间轴，其他逻辑仍走系统媒体会话",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let et = Rect { x: er.x + er.w - 78.0, y: er.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
         push_zone_clipped(&mut self.zones, ControlId::ToggleMediaEnhance, et);
         draw_toggle(&self.dc, et, cfg.media_enhance_enabled, self.hovered == Some(ControlId::ToggleMediaEnhance), theme);
+        self.push_reset_btn_clipped(er, ResetField::MediaEnhance, cfg, theme, view_top);
         unsafe {
             self.dc.PopAxisAlignedClip();
         }

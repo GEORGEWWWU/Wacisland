@@ -149,7 +149,7 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (
         SettingsTab::Media,
         "媒体增强",
-        "仅为网易云、酷狗、哔哩哔哩补充精确播放时间轴，其他逻辑走系统媒体会话",
+        "仅为网易云音乐补充精确播放时间轴，其他逻辑走系统媒体会话",
     ),
     (
         SettingsTab::Media,
