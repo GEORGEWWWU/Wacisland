@@ -220,6 +220,7 @@ impl WeatherVfxEngine {
         intensity: f32,
         is_dark: bool,
         icon: WeatherIcon,
+        is_day: bool,
     ) -> bool {
         if canvas_w_px == 0 || canvas_h_px == 0 || intensity <= 0.01 || pill_dip.w < 120.0 || pill_dip.h < 60.0 {
             return false;
@@ -270,7 +271,9 @@ impl WeatherVfxEngine {
             self.backbuffer_rtv = Some(rtv);
         }
 
-        let moon_phase = if icon == WeatherIcon::ClearNight {
+        let needs_moon = icon == WeatherIcon::ClearNight
+            || (icon == WeatherIcon::PartlyCloudy && !is_day);
+        let moon_phase = if needs_moon {
             self.cached_moon_phase(anim_time)
         } else {
             0.0
@@ -306,7 +309,7 @@ impl WeatherVfxEngine {
                 if is_dark { 1.0 } else { 0.0 },
                 super::weather_icon_to_mode(icon),
             ],
-            extra_params: [moon_phase, 0.0, 0.0, 0.0],
+            extra_params: [moon_phase, if is_day { 1.0 } else { 0.0 }, 0.0, 0.0],
         };
         let src_box = D3D11_BOX {
             left: sc_left as u32,

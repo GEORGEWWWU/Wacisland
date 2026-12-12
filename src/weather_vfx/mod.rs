@@ -67,6 +67,20 @@ impl WeatherVfxPreview {
             Self::Snow => WeatherIcon::Snow,
         }
     }
+
+    /// 依預覽模式與實時晝夜狀態解析特效是否為白天（`Auto` 夜間多雲跟隨 `live_is_day = false`）。
+    #[inline]
+    pub fn resolve_is_day(self, live_is_day: bool, resolved_icon: WeatherIcon) -> bool {
+        match self {
+            Self::Auto => match resolved_icon {
+                WeatherIcon::ClearDay => true,
+                WeatherIcon::ClearNight => false,
+                _ => live_is_day,
+            },
+            Self::ClearNight => false,
+            _ => true,
+        }
+    }
 }
 
 /// 容錯反序列化：遇到舊版設定檔或未知字串時安全回退 `Auto`。
@@ -148,6 +162,10 @@ mod tests {
         assert_eq!(WeatherVfxPreview::ALL.len(), 9);
         assert_eq!(WeatherVfxPreview::LABELS_ZH.len(), 9);
         assert_eq!(WeatherVfxPreview::Auto.resolve(WeatherIcon::Snow), WeatherIcon::Snow);
+        assert!(!WeatherVfxPreview::Auto.resolve_is_day(false, WeatherIcon::PartlyCloudy));
+        assert!(WeatherVfxPreview::Auto.resolve_is_day(true, WeatherIcon::PartlyCloudy));
+        assert!(WeatherVfxPreview::PartlyCloudy.resolve_is_day(false, WeatherIcon::PartlyCloudy));
+        assert!(!WeatherVfxPreview::ClearNight.resolve_is_day(true, WeatherIcon::ClearNight));
 
         let icons = [
             (WeatherVfxPreview::ClearDay, WeatherIcon::ClearDay, 0.0),

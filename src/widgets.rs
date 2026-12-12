@@ -4969,8 +4969,9 @@ impl WidgetRenderer {
         anim_time: f32,
     ) {
         let vfx_icon = cfg.weather_vfx_preview.resolve(w.icon);
+        let vfx_is_day = cfg.weather_vfx_preview.resolve_is_day(w.is_day, vfx_icon);
         // 1. Contextual multi-stop sky gradient (iOS Weather / ColorOS Luminous Atmosphere)
-        self.draw_weather_sky_backdrop(dc, vfx_icon, pill, is_dark, alpha);
+        self.draw_weather_sky_backdrop(dc, vfx_icon, vfx_is_day, pill, is_dark, alpha);
         // 2. 全 8 天氣 Direct2D 背景氛圍層（太陽、繁星流星、多雲/陰雲、濃霧、雙層斜雨、樹狀閃電、三層飄雪）
         crate::weather_vfx::d2d::draw_weather_background_vfx(
             dc,
@@ -5458,27 +5459,30 @@ impl WidgetRenderer {
         &self,
         dc: &ID2D1DeviceContext5,
         icon: WeatherIcon,
+        is_day: bool,
         pill: Rect,
         is_dark: bool,
         alpha: f32,
     ) {
-        let (top_rgb, bot_rgb, top_a, bot_a) = match (icon, is_dark) {
-            (WeatherIcon::ClearDay, true) => ([0.20, 0.48, 0.90], [0.40, 0.66, 0.96], 0.38, 0.24),
-            (WeatherIcon::ClearDay, false) => ([0.26, 0.58, 0.96], [0.54, 0.78, 0.99], 0.28, 0.18),
-            (WeatherIcon::ClearNight, true) => ([0.08, 0.14, 0.34], [0.04, 0.07, 0.18], 0.36, 0.18),
-            (WeatherIcon::ClearNight, false) => ([0.18, 0.26, 0.52], [0.34, 0.42, 0.68], 0.22, 0.10),
-            (WeatherIcon::PartlyCloudy, true) => ([0.20, 0.44, 0.78], [0.34, 0.52, 0.76], 0.30, 0.16),
-            (WeatherIcon::PartlyCloudy, false) => ([0.30, 0.56, 0.88], [0.56, 0.72, 0.90], 0.22, 0.12),
-            (WeatherIcon::Cloudy, true) => ([0.20, 0.27, 0.37], [0.13, 0.18, 0.26], 0.30, 0.16),
-            (WeatherIcon::Cloudy, false) => ([0.42, 0.50, 0.60], [0.58, 0.65, 0.74], 0.20, 0.10),
-            (WeatherIcon::Fog, true) => ([0.34, 0.41, 0.50], [0.22, 0.27, 0.34], 0.30, 0.18),
-            (WeatherIcon::Fog, false) => ([0.56, 0.63, 0.70], [0.72, 0.77, 0.83], 0.22, 0.12),
-            (WeatherIcon::Rain, true) => ([0.11, 0.24, 0.42], [0.06, 0.13, 0.24], 0.32, 0.16),
-            (WeatherIcon::Rain, false) => ([0.24, 0.40, 0.58], [0.40, 0.52, 0.66], 0.20, 0.10),
-            (WeatherIcon::Storm, true) => ([0.10, 0.15, 0.30], [0.05, 0.08, 0.18], 0.38, 0.20),
-            (WeatherIcon::Storm, false) => ([0.20, 0.28, 0.46], [0.34, 0.40, 0.56], 0.24, 0.12),
-            (WeatherIcon::Snow, true) => ([0.30, 0.50, 0.72], [0.18, 0.30, 0.46], 0.30, 0.16),
-            (WeatherIcon::Snow, false) => ([0.50, 0.72, 0.92], [0.74, 0.86, 0.97], 0.22, 0.12),
+        let (top_rgb, bot_rgb, top_a, bot_a) = match (icon, is_day, is_dark) {
+            (WeatherIcon::ClearDay, _, true) => ([0.20, 0.48, 0.90], [0.40, 0.66, 0.96], 0.38, 0.24),
+            (WeatherIcon::ClearDay, _, false) => ([0.26, 0.58, 0.96], [0.54, 0.78, 0.99], 0.28, 0.18),
+            (WeatherIcon::ClearNight, _, true) => ([0.08, 0.14, 0.34], [0.04, 0.07, 0.18], 0.36, 0.18),
+            (WeatherIcon::ClearNight, _, false) => ([0.18, 0.26, 0.52], [0.34, 0.42, 0.68], 0.22, 0.10),
+            (WeatherIcon::PartlyCloudy, true, true) => ([0.20, 0.44, 0.78], [0.34, 0.52, 0.76], 0.30, 0.16),
+            (WeatherIcon::PartlyCloudy, true, false) => ([0.30, 0.56, 0.88], [0.56, 0.72, 0.90], 0.22, 0.12),
+            (WeatherIcon::PartlyCloudy, false, true) => ([0.09, 0.14, 0.28], [0.05, 0.08, 0.17], 0.34, 0.18),
+            (WeatherIcon::PartlyCloudy, false, false) => ([0.20, 0.27, 0.46], [0.34, 0.41, 0.58], 0.22, 0.11),
+            (WeatherIcon::Cloudy, _, true) => ([0.20, 0.27, 0.37], [0.13, 0.18, 0.26], 0.30, 0.16),
+            (WeatherIcon::Cloudy, _, false) => ([0.42, 0.50, 0.60], [0.58, 0.65, 0.74], 0.20, 0.10),
+            (WeatherIcon::Fog, _, true) => ([0.34, 0.41, 0.50], [0.22, 0.27, 0.34], 0.30, 0.18),
+            (WeatherIcon::Fog, _, false) => ([0.56, 0.63, 0.70], [0.72, 0.77, 0.83], 0.22, 0.12),
+            (WeatherIcon::Rain, _, true) => ([0.11, 0.24, 0.42], [0.06, 0.13, 0.24], 0.32, 0.16),
+            (WeatherIcon::Rain, _, false) => ([0.24, 0.40, 0.58], [0.40, 0.52, 0.66], 0.20, 0.10),
+            (WeatherIcon::Storm, _, true) => ([0.10, 0.15, 0.30], [0.05, 0.08, 0.18], 0.38, 0.20),
+            (WeatherIcon::Storm, _, false) => ([0.20, 0.28, 0.46], [0.34, 0.40, 0.56], 0.24, 0.12),
+            (WeatherIcon::Snow, _, true) => ([0.30, 0.50, 0.72], [0.18, 0.30, 0.46], 0.30, 0.16),
+            (WeatherIcon::Snow, _, false) => ([0.50, 0.72, 0.92], [0.74, 0.86, 0.97], 0.22, 0.12),
         };
         let stops = [
             D2D1_GRADIENT_STOP {

@@ -8,7 +8,7 @@ cbuffer WeatherVfxParams : register(b0) {
     float4 copy_rect;     // (copy_x_px, copy_y_px, 1/copy_tex_w, 1/copy_tex_h)
     float4 copy_bounds;   // (copy_valid_w_px, copy_valid_h_px, corner_r_px, dpi_scale)
     float4 anim_params;   // (time_sec, intensity, is_dark, weather_mode 0..7)
-    float4 extra_params;  // (moon_phase 0..1, reserved...)
+    float4 extra_params;  // (moon_phase 0..1, is_day 0/1, reserved...)
 };
 
 Texture2D<float4> src_tex : register(t0);
@@ -427,6 +427,46 @@ float4 eval_clear_day(VfxCtx c) {
 // 模式 1：晴朗（夜間）— 午夜星河帶 ＋ 遠星微塵 ＋ 真實 3D 球面月相與克制冷銀薄暈
 // ============================================================================
 
+// 共用真實 3D 球面月相（陰晴圓缺＋雙層月海＋暗面地球照＋克制冷銀薄暈），供晴夜與夜間多雲共用
+float3 eval_lunar_disc(
+    VfxCtx c, inout float3 col, float2 moon_uv, float moon_r,
+    float moon_phase, float occlude_trans, out float halo_scale, out float d_moon, out float2 m_delta
+) {
+    m_delta = (c.uv_n - moon_uv) * float2(c.aspect, 1.0);
+    d_moon = length(m_delta);
+    float2 m_local = m_delta / moon_r;
+    float r_norm = length(m_local);
+
+    float phi = moon_phase * 6.2831853;
+    float illum = 0.5 - 0.5 * cos(phi);
+    float3 sun_dir = normalize(float3(sin(phi), 0.18, -cos(phi)));
+    float disk_aa = smoothstep(1.035, 0.935, r_norm);
+
+    float3 moon_body = float3(0.0, 0.0, 0.0);
+    if (disk_aa > 0.001) {
+        float nz = sqrt(max(1.0 - dot(m_local, m_local), 0.0));
+        float3 n_sph = float3(m_local.x, -m_local.y, nz);
+        float ndotl = dot(n_sph, sun_dir);
+        float lit = smoothstep(-0.08, 0.20, ndotl);
+        float diffuse = (0.72 + 0.28 * saturate(ndotl)) * pow(max(nz, 0.001), 0.26);
+
+        float maria = saturate(smoothstep(0.28, 0.72, fbm2(n_sph.xy * 2.8 + float2(1.4, -0.7))) * 0.80 + fbm2(n_sph.xy * 7.6 + float2(5.2, 3.1)) * 0.20);
+        float3 albedo = lerp(float3(0.50, 0.58, 0.74), float3(0.84, 0.90, 0.98), maria);
+
+        col = lerp_premul_tint(col, float3(0.04, 0.06, 0.13), disk_aa * (1.0 - lit * 0.92) * c.bg_protect * c.fade * 0.68 * occlude_trans, c.out_a);
+
+        float new_rim = pow(1.0 - nz, 2.2) * smoothstep(-0.22, 0.30, n_sph.x * 0.7 + n_sph.y * 0.7) * (1.0 - smoothstep(0.02, 0.12, illum));
+        float3 earthshine = float3(0.18, 0.26, 0.42) * (0.14 + 0.12 * maria) * (0.45 + 0.55 * (1.0 - nz)) * (1.0 - lit * 0.85);
+        moon_body = (albedo * (lit * diffuse * 0.54) + earthshine + float3(0.58, 0.70, 0.90) * (new_rim * 0.28)) * disk_aa * occlude_trans;
+    }
+
+    float pulse = 0.96 + 0.04 * sin(c.t * 0.7);
+    halo_scale = 0.26 + 0.74 * illum;
+    float moon_glow = exp(-max(d_moon - moon_r * 0.78, 0.0) * 7.2) * 0.17 * halo_scale * pulse * (0.45 + 0.55 * occlude_trans);
+    float moon_mist = exp(-d_moon * 2.5) * 0.055 * halo_scale * (0.50 + 0.50 * occlude_trans);
+    return moon_body + float3(0.64, 0.78, 0.98) * moon_glow + float3(0.46, 0.64, 0.94) * moon_mist;
+}
+
 float4 eval_clear_night(VfxCtx c, float moon_phase) {
     float3 col = c.rgb;
     float3 night_sky = lerp(float3(0.06, 0.11, 0.25), float3(0.03, 0.05, 0.12), c.uv_n.y);
@@ -451,41 +491,12 @@ float4 eval_clear_night(VfxCtx c, float moon_phase) {
         col = add_premul_screen(col, s_col * (dot_v * (c.is_dark > 0.5 ? 0.42 : 0.26) * c.bg_protect * c.fade), c.out_a);
     }
 
-    // 3. 右上角真實 3D 球面月相（陰晴圓缺＋雙層月海＋暗面地球照＋低亮度冷銀微暈）
-    float2 m_delta = (c.uv_n - float2(0.74, 0.21)) * float2(c.aspect, 1.0);
-    float d_moon = length(m_delta);
-    float moon_r = 0.086;
-    float2 m_local = m_delta / moon_r;
-    float r_norm = length(m_local);
-
-    float phi = moon_phase * 6.2831853;
-    float illum = 0.5 - 0.5 * cos(phi);
-    float3 sun_dir = normalize(float3(sin(phi), 0.18, -cos(phi)));
-    float disk_aa = smoothstep(1.035, 0.935, r_norm);
-
-    float3 moon_body = float3(0.0, 0.0, 0.0);
-    if (disk_aa > 0.001) {
-        float nz = sqrt(max(1.0 - dot(m_local, m_local), 0.0));
-        float3 n_sph = float3(m_local.x, -m_local.y, nz);
-        float ndotl = dot(n_sph, sun_dir);
-        float lit = smoothstep(-0.08, 0.20, ndotl);
-        float diffuse = (0.72 + 0.28 * saturate(ndotl)) * pow(max(nz, 0.001), 0.26);
-
-        float maria = saturate(smoothstep(0.28, 0.72, fbm2(n_sph.xy * 2.8 + float2(1.4, -0.7))) * 0.80 + fbm2(n_sph.xy * 7.6 + float2(5.2, 3.1)) * 0.20);
-        float3 albedo = lerp(float3(0.50, 0.58, 0.74), float3(0.84, 0.90, 0.98), maria);
-
-        col = lerp_premul_tint(col, float3(0.04, 0.06, 0.13), disk_aa * (1.0 - lit * 0.92) * c.bg_protect * c.fade * 0.68, c.out_a);
-
-        float new_rim = pow(1.0 - nz, 2.2) * smoothstep(-0.22, 0.30, n_sph.x * 0.7 + n_sph.y * 0.7) * (1.0 - smoothstep(0.02, 0.12, illum));
-        float3 earthshine = float3(0.18, 0.26, 0.42) * (0.14 + 0.12 * maria) * (0.45 + 0.55 * (1.0 - nz)) * (1.0 - lit * 0.85);
-        moon_body = (albedo * (lit * diffuse * 0.54) + earthshine + float3(0.58, 0.70, 0.90) * (new_rim * 0.28)) * disk_aa;
-    }
+    // 3. 右上角真實 3D 球面月相與克制冷銀月暈
+    float halo_scale, d_moon;
+    float2 m_delta;
+    float3 lunar_core = eval_lunar_disc(c, col, float2(0.74, 0.21), 0.086, moon_phase, 1.0, halo_scale, d_moon, m_delta);
 
     float pulse = 0.96 + 0.04 * sin(c.t * 0.7);
-    float halo_scale = 0.26 + 0.74 * illum;
-    float moon_glow = exp(-max(d_moon - moon_r * 0.78, 0.0) * 7.2) * 0.17 * halo_scale * pulse;
-    float moon_mist = exp(-d_moon * 2.5) * 0.055 * halo_scale;
-
     float lunar_r = clamp(c.aspect * 0.26, 0.42, 0.62);
     float lunar_arc = 0.45 + 0.55 * smoothstep(-0.25, 0.75, dot(m_delta / max(d_moon, 1e-4), normalize(float2(-0.72, 0.69))));
     float3 lunar_halo = (
@@ -495,25 +506,20 @@ float4 eval_clear_night(VfxCtx c, float moon_phase) {
 
     float rim = exp(-c.d_in * 0.48) * smoothstep(0.58, 0.0, c.uv_n.y * 0.8 + (1.0 - c.uv_n.x) * 0.35);
     float strength = (c.is_dark > 0.5 ? 0.82 : 0.62) * c.fade * lerp(0.32, 1.0, c.bg_protect);
-    float3 add_light = (
-        moon_body
-        + float3(0.64, 0.78, 0.98) * moon_glow
-        + float3(0.46, 0.64, 0.94) * moon_mist
-        + lunar_halo * 0.34
-    ) * strength + float3(0.64, 0.78, 0.96) * (rim * 0.11 * halo_scale * c.fade);
+    float3 add_light = (lunar_core + lunar_halo * 0.34) * strength + float3(0.64, 0.78, 0.96) * (rim * 0.11 * halo_scale * c.fade);
 
     return float4(add_premul_screen(col, max(add_light + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
 }
 
 // ============================================================================
-// 模式 2 & 3：多雲 / 陰天 — 共享域扭曲 3D 體積雲海、物理太陽與 3-tap 雲隙丁達爾光
+// 模式 2 & 3：多雲（日／夜自適應） / 陰天 — 3D 體積雲海、日間太陽與夜間穿雲冷月
 // ============================================================================
 
-float4 eval_clouds(VfxCtx c, bool overcast) {
+float4 eval_clouds(VfxCtx c, bool overcast, float moon_phase, bool is_day) {
     float3 col = c.rgb;
     float2 cloud_p = float2(c.uv_n.x * c.aspect * 1.38, c.uv_n.y * 1.62);
 
-    if (!overcast) {
+    if (!overcast && is_day) {
         float2 sun_uv = float2(0.76, 0.10);
         float2 sun_delta = (c.uv_n - sun_uv) * float2(c.aspect, 1.0);
         float d_sun = length(sun_delta);
@@ -562,6 +568,50 @@ float4 eval_clouds(VfxCtx c, bool overcast) {
         float3 sun_comp = (solar * 0.72 + float3(1.00, 0.96, 0.87) * (silver * 0.52 + god_ray * 0.34)) * sky_mask * lerp(0.32, 1.0, c.bg_protect);
         float3 fg_veil = cloud_hi * (c_near * 0.050 * sky_mask);
         col = add_premul_screen(col, max((sun_comp + fg_veil) * (c.is_dark > 0.5 ? 1.0 : 0.78) + dither8(c.dip_pos, c.t), 0.0), c.out_a);
+    } else if (!overcast) {
+        // 夜間多雲：深藍夜空 ＋ 雲隙微星 ＋ 暗夜立體雲海 ＋ 受雲遮擋的真實 3D 冷月
+        float2 moon_uv = float2(0.74, 0.20);
+        float2 moon_dir = normalize(float2(0.74, -0.66));
+        float sky_mask = smoothstep(1.06, 0.08, c.uv_n.y) * c.fade;
+
+        col = lerp_premul_tint(col, lerp(float3(0.06, 0.11, 0.24), float3(0.03, 0.06, 0.14), c.uv_n.y), (c.is_dark > 0.5 ? 0.22 : 0.14) * c.bg_protect * c.fade, c.out_a);
+
+        float c_far = sample_cloud(cloud_p * 0.82 + float2(3.1, 1.4), c.t, 0.040, 0.34);
+        float2 cn = sample_cloud_lit(cloud_p * 1.30 + float2(11.7, 4.9), c.t, 0.072, 0.38, moon_dir * 0.14);
+        float c_near = cn.x;
+        float direct_light = saturate((cn.x - cn.y) * 2.8 + 0.30);
+
+        // 透過雲縫若隱若現的遠景微星
+        float star_vis = saturate(1.0 - (c_far * 0.55 + c_near * 0.85));
+        if (star_vis > 0.18) {
+            float2 s_cell = floor(c.dip_pos * 0.28);
+            float2 sr = hash22(s_cell + float2(13.1, 47.7));
+            if (sr.x > 0.88) {
+                float sd = length((frac(c.dip_pos * 0.28) - 0.5) - (sr - 0.5) * 0.55);
+                float tw = 0.40 + 0.60 * (0.5 + 0.5 * sin(c.t * (1.1 + sr.y * 2.2) + sr.x * 31.0));
+                float dot_v = smoothstep(0.22, 0.02, sd) * tw * star_vis * sky_mask;
+                col = add_premul_screen(col, float3(0.84, 0.91, 1.0) * (dot_v * (c.is_dark > 0.5 ? 0.30 : 0.18) * c.bg_protect), c.out_a);
+            }
+        }
+
+        // 右上角真實 3D 球面月相（依近雲覆蓋度自然柔化遮擋）
+        float moon_trans = clamp(exp(-c_near * 1.35), 0.28, 1.0);
+        float halo_scale, d_moon;
+        float2 m_delta;
+        float3 lunar_core = eval_lunar_disc(c, col, moon_uv, 0.082, moon_phase, moon_trans, halo_scale, d_moon, m_delta);
+
+        // 暗夜立體雲層（冷銀藍受光面 ＋ 深藍夜影背光面）
+        col = lerp_premul_tint(col, c.is_dark > 0.5 ? float3(0.16, 0.22, 0.34) : float3(0.36, 0.43, 0.56), c_far * 0.55 * sky_mask * (c.is_dark > 0.5 ? 0.24 : 0.18) * c.bg_protect, c.out_a);
+        float3 n_hi = c.is_dark > 0.5 ? float3(0.46, 0.56, 0.72) : float3(0.64, 0.72, 0.84);
+        float3 n_lo = c.is_dark > 0.5 ? float3(0.11, 0.16, 0.26) : float3(0.28, 0.35, 0.48);
+        float3 near_col = lerp(n_lo, n_hi, saturate(direct_light * 0.72 + smoothstep(0.85, 0.05, c.uv_n.y) * 0.18));
+        col = lerp_premul_tint(col, near_col, c_near * 0.80 * sky_mask * (c.is_dark > 0.5 ? 0.34 : 0.25) * c.bg_protect, c.out_a);
+
+        // 柔和冷月銀邊（無刺眼日間太陽光柱）
+        float silver = exp(-d_moon * 1.75) * pow(saturate(direct_light), 1.45) * c_near * (1.0 - c_near * 0.35) * halo_scale;
+        float strength = (c.is_dark > 0.5 ? 0.80 : 0.62) * sky_mask * lerp(0.32, 1.0, c.bg_protect);
+        float3 night_comp = (lunar_core + float3(0.68, 0.80, 0.98) * (silver * 0.30)) * strength;
+        col = add_premul_screen(col, max(night_comp + dither8(c.dip_pos, c.t), 0.0), c.out_a);
     } else {
         col = lerp_premul_tint(col, lerp(float3(0.18, 0.24, 0.33), float3(0.25, 0.31, 0.40), c.uv_n.y), (c.is_dark > 0.5 ? 0.18 : 0.12) * c.bg_protect * c.fade, c.out_a);
 
@@ -676,7 +726,7 @@ float4 ps_weather(float4 pos : SV_Position) : SV_Target {
     else if (mode == 7) return eval_snow(c);
     else if (mode == 0) return eval_clear_day(c);
     else if (mode == 1) return eval_clear_night(c, extra_params.x);
-    else if (mode == 2 || mode == 3) return eval_clouds(c, mode == 3);
+    else if (mode == 2 || mode == 3) return eval_clouds(c, mode == 3, extra_params.x, extra_params.y > 0.5);
     else if (mode == 4) return eval_fog(c);
     return base_col;
 }
