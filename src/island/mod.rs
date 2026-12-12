@@ -2668,7 +2668,10 @@ impl IslandWindow {
 
         let monitor_width = self.monitor_w_px as f32 / (self.dpi / 96.0);
         let mon_w_dip = monitor_width.max(MIN_CANVAS_W_DIP);
-        let has_active_lyric_slot = cfg.lyrics_enabled && !self.lyric_current.is_empty();
+        // Count both lyric rows so a translation-only (secondary) line also keeps
+        // the boost engaged while the primary row is momentarily empty.
+        let has_active_lyric_slot = cfg.lyrics_enabled
+            && (!self.lyric_current.is_empty() || self.lyric_secondary.is_some());
         let wanted = cfg.lyric_boost_enabled
             && media.has_session
             && media.is_playing

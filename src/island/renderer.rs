@@ -706,7 +706,7 @@ impl MediaHeader {
         } else {
             0.0
         };
-        let compact_h_clamped = pill.h.clamp(28.0, DUAL_LYRIC_COMPACT_H);
+        let compact_h_clamped = compact_content_h(pill.h, t);
         let compact_cy = compact_h_clamped * 0.5;
         // Scale compact album cover smoothly from 18dp (single-line 28dp pill) to 26dp (dual-line 36dp pill)
         // for optical balance with stacked dual-line lyrics while keeping identical 5dp top/bottom margins.
@@ -757,6 +757,19 @@ impl MediaHeader {
 
     fn cover_opacity(&self, playing: bool, transition: f32) -> f32 {
         lerp(if playing { 1.0 } else { 0.65 }, 1.0, self.progress) * (1.0 - 0.25 * transition)
+    }
+}
+
+/// Returns the compact content height used to vertically center cover, lyrics and
+/// visualizer. Lyric boost grows the compact pill past its normal dual-line height
+/// while `morph` stays near zero, so the real pill height must be used there or
+/// the content sits too high. Once the pill morphs into the expanded card, fall
+/// back to the fixed dual-line height so the fading compact lane never stretches.
+fn compact_content_h(pill_h: f32, morph: f32) -> f32 {
+    if morph < 0.15 {
+        pill_h.max(COMPACT_PILL_H)
+    } else {
+        DUAL_LYRIC_COMPACT_H
     }
 }
 
@@ -4356,7 +4369,7 @@ impl IslandRenderer {
                     x: lane_left,
                     y: pill.y,
                     w: lane_right - lane_left,
-                    h: pill.h.clamp(COMPACT_PILL_H, DUAL_LYRIC_COMPACT_H),
+                    h: compact_content_h(pill.h, t),
                 };
                 self.draw_lyric_lane(
                     dc,
@@ -4612,10 +4625,17 @@ impl IslandRenderer {
         }
 
         // Dual-line lyrics mode (36dp pill: 11.2pt Line 1 + 8.6pt Line 2, tight 11.8dp spacing,
-        // optically centered on lane_center_y to match the 26dp album cover and visualizer)
+        // optically centered on lane_center_y to match the 26dp album cover and visualizer).
+        // Scale the row gap by the same factor as the enlarged glyphs so taller
+        // (e.g. all-Latin) lines do not collide when lyric boost is active.
         if lyrics.dual_active {
-            let y_line1 = lane_center_y - 5.6;
-            let y_line2 = lane_center_y + 6.2;
+            let spacing_scale = if self.lyric_boost_active {
+                LYRIC_BOOST_FACTOR
+            } else {
+                1.0
+            };
+            let y_line1 = lane_center_y - 5.6 * spacing_scale;
+            let y_line2 = lane_center_y + 6.2 * spacing_scale;
             if lyrics.transition_mode == LyricTransition::LineCarousel && lyrics.transitioning {
                 let s = clamp01(lyrics.spring_value);
                 let is_promote = lyrics.outgoing_secondary.is_some()
