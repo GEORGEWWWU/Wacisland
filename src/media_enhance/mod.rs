@@ -14,6 +14,7 @@ use crate::smtc::MediaSnapshot;
 
 pub const NETEASE_PORT: u16 = 9222;
 pub const KUGOU_PORT: u16 = 12233;
+pub const BILIBILI_PORT: u16 = 9333;
 const TICK: Duration = Duration::from_millis(500);
 const IDLE_TICK: Duration = Duration::from_secs(1);
 
@@ -28,8 +29,10 @@ pub struct EnhanceState {
     pub enabled: bool,
     wanted: bool,
     wanted_kugou: bool,
+    wanted_bilibili: bool,
     live: Option<Live>,
     live_kugou: Option<Live>,
+    live_bilibili: Option<Live>,
 }
 
 #[derive(Default)]
@@ -50,9 +53,14 @@ pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _
     let app = base.app_id.to_ascii_lowercase();
     let is_netease = app.contains("cloudmusic");
     let is_kugou = app.contains("kugou") || app.contains("kgmusic");
+    let is_bilibili = app.contains("bilibili");
     state.wanted = state.enabled && is_netease && base.has_session;
     state.wanted_kugou = state.enabled && is_kugou && base.has_session;
-    let live = if state.wanted { state.live.clone() } else if state.wanted_kugou { state.live_kugou.clone() } else { None };
+    state.wanted_bilibili = state.enabled && is_bilibili && base.has_session;
+    let live = if state.wanted { state.live.clone() }
+        else if state.wanted_kugou { state.live_kugou.clone() }
+        else if state.wanted_bilibili { state.live_bilibili.clone() }
+        else { None };
     let Some(live) = live else { return };
     if !same_track(&live.title, &base.title) { return; }
     let mut position = live.pos;
@@ -405,6 +413,30 @@ impl Player {
         Some(Live { pos: (pos_ms / 1000.0).max(0.0), dur: dur_ms / 1000.0, title })
     }
 
+    fn eval_bilibili(&mut self) -> Option<String> {
+        if let Some(connection) = self.ws.as_mut() {
+            if let Some(value) = connection.eval(BILIBILI) {
+                if let Some(text) = value.as_str() { return Some(text.to_string()); }
+            }
+            self.ws = None;
+        }
+        let url = pick_page_for(BILIBILI_PORT, &["bilibili"], &[], &["player.html", "index.html"])?;
+        let mut connection = Ws::connect(&url)?;
+        let value = connection.eval(BILIBILI)?;
+        let text = value.as_str()?.to_string();
+        self.ws = Some(connection);
+        Some(text)
+    }
+
+    fn poll_bilibili(&mut self) -> Option<Live> {
+        let text = self.eval_bilibili()?;
+        #[derive(Deserialize, Default)]
+        struct Raw { #[serde(default)] has: bool, #[serde(default)] pos: f64, #[serde(default)] dur: f64, #[serde(default)] title: String }
+        let raw: Raw = serde_json::from_str(&text).ok()?;
+        if !raw.has || !raw.dur.is_finite() || raw.dur <= 0.0 { self.reset(); return None; }
+        Some(Live { pos: raw.pos.max(0.0), dur: raw.dur, title: raw.title })
+    }
+
     fn eval_netease(&mut self) -> Option<String> {
         if let Some(connection) = self.ws.as_mut() {
             if let Some(value) = connection.eval(NETEASE) {
@@ -437,7 +469,7 @@ struct Worker {
 
 impl MediaEnhanceController {
     pub fn start(cfg: &AppConfig) -> Self {
-        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, wanted: false, wanted_kugou: false, live: None, live_kugou: None }));
+        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, wanted: false, wanted_kugou: false, wanted_bilibili: false, live: None, live_kugou: None, live_bilibili: None }));
         let active = Arc::new(AtomicBool::new(cfg.media_enhance_enabled));
         let controller = Self { shared, active, worker: Mutex::new(None) };
         if cfg.media_enhance_enabled {
@@ -473,6 +505,7 @@ impl MediaEnhanceController {
             if !cfg.media_enhance_enabled {
                 state.live = None;
                 state.live_kugou = None;
+                state.live_bilibili = None;
             }
         }
         if cfg.media_enhance_enabled { self.ensure_worker() } else { self.stop_worker(true) }
@@ -488,14 +521,19 @@ impl Drop for MediaEnhanceController {
 fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, stop: Arc<AtomicBool>) {
     let mut player = Player::new();
     let mut kugou = Player::new();
+    let mut bilibili = Player::new();
     while !stop.load(Ordering::Relaxed) {
-        let (enabled, wanted, kugou_wanted) = shared.lock().map(|state| (state.enabled, state.wanted, state.wanted_kugou)).unwrap_or((false, false, false));
-        if !enabled || (!wanted && !kugou_wanted) {
+        let (enabled, wanted, kugou_wanted, bilibili_wanted) = shared.lock()
+            .map(|state| (state.enabled, state.wanted, state.wanted_kugou, state.wanted_bilibili))
+            .unwrap_or((false, false, false, false));
+        if !enabled || (!wanted && !kugou_wanted && !bilibili_wanted) {
             player.reset();
             kugou.reset();
+            bilibili.reset();
             if let Ok(mut state) = shared.lock() {
                 state.live = None;
                 state.live_kugou = None;
+                state.live_bilibili = None;
             }
             // Disabled: block until config changes (zero wakeups). Enabled but no Netease
             // session: only wake once per second, and never touch TCP.
@@ -508,9 +546,11 @@ fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, sto
         let now = Instant::now();
         let live = if wanted { player.poll(now) } else { player.reset(); None };
         let live_kugou = if kugou_wanted { kugou.poll_kugou() } else { kugou.reset(); None };
+        let live_bilibili = if bilibili_wanted { bilibili.poll_bilibili() } else { bilibili.reset(); None };
         if let Ok(mut state) = shared.lock() {
             state.live = live;
             state.live_kugou = live_kugou;
+            state.live_bilibili = live_bilibili;
         }
         match cmd_rx.recv_timeout(TICK) {
             Ok(()) => continue,
@@ -519,6 +559,8 @@ fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, sto
         }
     }
     player.reset();
+    kugou.reset();
+    bilibili.reset();
 }
 
 const NETEASE: &str = r#"(function(){try{
@@ -560,3 +602,5 @@ function cleanup(){try{delete window[name];}catch(e){}}
 window[name]=function(data){if(done)return;done=true;cleanup();resolve(typeof data==='string'?data:JSON.stringify(data));};
 try{window.external.SuperCall(864,JSON.stringify({callback:name}));}catch(e){done=true;cleanup();resolve('');}
 setTimeout(function(){if(done)return;done=true;cleanup();resolve('');},2000);})"#;
+
+const BILIBILI: &str = r#"(function(){try{var vids=document.querySelectorAll('video');var v=null;for(var i=0;i<vids.length;i++){var c=vids[i];if(!isFinite(c.duration)||c.duration<=0)continue;if(v===null||(!c.paused&&v.paused)||(c.paused===v.paused&&c.duration>v.duration))v=c;}if(!v)return '{"has":false}';return JSON.stringify({has:true,pos:v.currentTime,dur:v.duration,title:document.title||''});}catch(e){return '{"has":false}'};})()"#;
