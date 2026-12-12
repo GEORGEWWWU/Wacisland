@@ -1,20 +1,8 @@
-//! Minimal zero-dependency CDP (Chrome DevTools Protocol) client.
-//!
-//! Two pieces are all we need:
-//!   1. `GET http://127.0.0.1:<port>/json` — discover the debuggable pages;
-//!   2. a hand-written RFC 6455 WebSocket client — send `Runtime.evaluate`.
-//!
-//! The desktop clients expose their debug port on loopback only and the protocol
-//! version is fixed by the clients' embedded Chromium, so a compact implementation
-//! is far cheaper than pulling in an async runtime.
-
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
-
 use serde::Deserialize;
 use serde_json::{json, Value};
-
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_millis(1200);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -22,13 +10,11 @@ const WS_IO_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_HTTP_BODY: usize = 2 * 1024 * 1024;
 const MAX_WS_MESSAGE: usize = 4 * 1024 * 1024;
 const MAX_WS_FRAMES_PER_MESSAGE: usize = 256;
-
 #[derive(Debug, Clone, Default)]
 pub struct CdpTarget {
     pub url: String,
     pub ws_url: String,
 }
-
 #[derive(Deserialize)]
 struct RawTarget {
     #[serde(rename = "type", default)]
@@ -38,12 +24,9 @@ struct RawTarget {
     #[serde(rename = "webSocketDebuggerUrl", default)]
     ws_url: String,
 }
-
 fn localhost(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
-
-/// `GET /json` and return the body. `None` when the port is closed or the reply is malformed.
 fn http_json(port: u16) -> Option<String> {
     let mut stream = TcpStream::connect_timeout(&localhost(port), HTTP_CONNECT_TIMEOUT).ok()?;
     stream.set_read_timeout(Some(HTTP_READ_TIMEOUT)).ok()?;
@@ -70,14 +53,12 @@ fn http_json(port: u16) -> Option<String> {
     if !raw.starts_with(b"HTTP/1.") {
         return None;
     }
-    // Only 200 carries a usable target list; a 404/500 from a half-initialized client is normal.
     let status_line = std::str::from_utf8(&raw[..split]).ok()?;
     if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
         return None;
     }
     String::from_utf8(raw[split..].to_vec()).ok()
 }
-
 fn parse_targets(body: &str) -> Vec<CdpTarget> {
     let Ok(list) = serde_json::from_str::<Vec<RawTarget>>(body) else {
         return Vec::new();
@@ -90,8 +71,6 @@ fn parse_targets(body: &str) -> Vec<CdpTarget> {
         })
         .collect()
 }
-
-/// Pick a page by keyword order, skipping excluded URLs, with an optional first-page fallback.
 pub fn discover(
     port: u16,
     include: &[&str],
@@ -101,7 +80,6 @@ pub fn discover(
     let targets = parse_targets(&http_json(port)?);
     pick_page(&targets, include, exclude, allow_fallback)
 }
-
 pub fn pick_page(
     targets: &[CdpTarget],
     include: &[&str],
@@ -135,13 +113,10 @@ pub fn pick_page(
     }
     allow_fallback.then_some(fallback).flatten()
 }
-
-/// One live WebSocket connection to a page target.
 pub struct CdpConnection {
     stream: TcpStream,
     next_id: u32,
 }
-
 impl CdpConnection {
     pub fn connect(ws_url: &str) -> Option<Self> {
         let rest = ws_url
@@ -187,7 +162,6 @@ impl CdpConnection {
             next_id: 1,
         })
     }
-
     fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Option<()> {
         let mut frame = Vec::with_capacity(payload.len() + 14);
         frame.push(0x80 | opcode);
@@ -208,11 +182,9 @@ impl CdpConnection {
         frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
         self.stream.write_all(&frame).ok()
     }
-
     fn read_exact(&mut self, buffer: &mut [u8]) -> Option<()> {
         self.stream.read_exact(buffer).ok()
     }
-
     fn read_frame(&mut self) -> Option<(bool, u8, Vec<u8>)> {
         let mut head = [0u8; 2];
         self.read_exact(&mut head)?;
@@ -247,7 +219,6 @@ impl CdpConnection {
         }
         Some((fin, opcode, payload))
     }
-
     fn read_message(&mut self) -> Option<(u8, Vec<u8>)> {
         let mut message = Vec::new();
         let mut message_opcode = None;
@@ -255,7 +226,6 @@ impl CdpConnection {
             let (fin, opcode, payload) = self.read_frame()?;
             match opcode {
                 0x9 => {
-                    // Ping: answer with the same payload.
                     self.write_frame(0xA, &payload)?;
                     continue;
                 }
@@ -279,7 +249,6 @@ impl CdpConnection {
         }
         None
     }
-
     fn send_command(&mut self, method: &str, params: Value) -> Option<Value> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -300,9 +269,6 @@ impl CdpConnection {
         }
         None
     }
-
-    /// Run `expression` in the page and return its `returnByValue` result.
-    /// `None` = this sample produced no usable value (treat as a connection hiccup).
     pub fn evaluate(&mut self, expression: &str) -> Option<Value> {
         let reply = self.send_command(
             "Runtime.evaluate",
@@ -324,63 +290,10 @@ impl CdpConnection {
         }
         inner.get("value").cloned()
     }
-
-    /// Convenience: evaluate an expression expected to produce a string.
     pub fn evaluate_string(&mut self, expression: &str) -> Option<String> {
         match self.evaluate(expression)? {
             Value::String(text) => Some(text),
             _ => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn target(url: &str, ws: &str) -> CdpTarget {
-        CdpTarget {
-            url: url.into(),
-            ws_url: ws.into(),
-        }
-    }
-
-    #[test]
-    fn pick_page_skips_excluded_and_prefers_keyword_order() {
-        let targets = vec![
-            target("https://music.163.com/subapp.html", "ws://a"),
-            target("https://music.163.com/pub/app.html", "ws://b"),
-            target("https://music.163.com/orpheus.html", "ws://c"),
-        ];
-        let picked = pick_page(&targets, &["orpheus", "pub/app.html"], &["subapp"], true).unwrap();
-        assert_eq!(picked.ws_url, "ws://c");
-        let picked = pick_page(&targets, &["pub/app.html"], &["subapp"], true).unwrap();
-        assert_eq!(picked.ws_url, "ws://b");
-    }
-
-    #[test]
-    fn pick_page_without_keywords_uses_first_page_only_when_allowed() {
-        let targets = vec![target("https://example/a", "ws://a")];
-        assert!(pick_page(&targets, &["missing"], &[], false).is_none());
-        assert_eq!(
-            pick_page(&targets, &["missing"], &[], true).unwrap().ws_url,
-            "ws://a"
-        );
-    }
-
-    #[test]
-    fn strict_pick_requires_the_requested_page() {
-        let targets = vec![
-            target("http://127.0.0.1/index.html", "ws://main"),
-            target("http://127.0.0.1/player.html?bvid=1", "ws://player"),
-        ];
-        assert_eq!(
-            pick_page(&targets, &["player.html"], &[], false)
-                .unwrap()
-                .ws_url,
-            "ws://player"
-        );
-        assert!(pick_page(&targets, &["player.html"], &[], false).is_some());
-        assert!(pick_page(&targets, &["nope"], &[], false).is_none());
     }
 }

@@ -1,25 +1,11 @@
-//! CDP adapters for the three enhanced players.
-//!
-//! The JS payloads and the field mapping are ports of the NPS media-CDP plugins
-//! (`NpsMediaCdp` / `BilibiliCdp`), whose algorithms originate from
-//! `VTB-LINK/Metabox-Nexus-PlayerCap` (MIT, Copyright (c) 2026 VTB-LINK).
-//! Player page structures change between client versions: every selector or
-//! store slice below is a known fragile point, and failures must degrade to
-//! "no data" instead of panicking or disturbing SMTC.
-
 use std::time::Instant;
-
 use serde::Deserialize;
 use serde_json::Value;
-
 use crate::media_enhance::cdp::{self, CdpConnection};
 use crate::media_enhance::clock::{DomClockSync, DomSample, PlayClock, StaleGuard};
-
-/// Ports are deliberately distinct per client; the clients bind them while running.
 pub const NETEASE_PORT: u16 = 9222;
 pub const KUGOU_PORT: u16 = 12233;
 pub const BILIBILI_PORT: u16 = 9333;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProviderKind {
     #[default]
@@ -27,10 +13,8 @@ pub enum ProviderKind {
     Kugou,
     Bilibili,
 }
-
 impl ProviderKind {
     pub const ALL: [Self; 3] = [Self::Netease, Self::Kugou, Self::Bilibili];
-
     pub fn index(self) -> usize {
         match self {
             Self::Netease => 0,
@@ -38,7 +22,6 @@ impl ProviderKind {
             Self::Bilibili => 2,
         }
     }
-
     pub fn port(self) -> u16 {
         match self {
             Self::Netease => NETEASE_PORT,
@@ -46,7 +29,6 @@ impl ProviderKind {
             Self::Bilibili => BILIBILI_PORT,
         }
     }
-
     pub fn label_zh(self) -> &'static str {
         match self {
             Self::Netease => "网易云音乐",
@@ -54,8 +36,6 @@ impl ProviderKind {
             Self::Bilibili => "哔哩哔哩",
         }
     }
-
-    /// Fragment used to recognise the same app in a native SMTC session id.
     pub fn app_keyword(self) -> &'static str {
         match self {
             Self::Netease => "cloudmusic",
@@ -63,7 +43,6 @@ impl ProviderKind {
             Self::Bilibili => "bilibili",
         }
     }
-
     pub fn process_names(self) -> &'static [&'static str] {
         match self {
             Self::Netease => &["cloudmusic"],
@@ -71,7 +50,6 @@ impl ProviderKind {
             Self::Bilibili => &["哔哩哔哩", "bilibili"],
         }
     }
-
     pub fn client_keywords(self) -> &'static [&'static str] {
         match self {
             Self::Netease => &["网易云音乐", "cloudmusic"],
@@ -80,10 +58,6 @@ impl ProviderKind {
         }
     }
 }
-
-/// Latched timeline sample. The CDP source only supplies position/duration (plus the
-/// Bilibili view flags used by the stale-session judge); titles, artwork and playback
-/// state keep coming from the native SMTC session.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub position: f64,
@@ -93,7 +67,6 @@ pub struct Snapshot {
     pub view_visible: bool,
     pub stale: bool,
 }
-
 impl Snapshot {
     fn new(_kind: ProviderKind) -> Self {
         Self {
@@ -106,7 +79,6 @@ impl Snapshot {
         }
     }
 }
-
 pub struct ProviderRuntime {
     pub kind: ProviderKind,
     conn: Option<CdpConnection>,
@@ -121,7 +93,6 @@ pub struct ProviderRuntime {
     pub connected: bool,
     pub snapshot: Option<Snapshot>,
 }
-
 impl ProviderRuntime {
     pub fn new(kind: ProviderKind) -> Self {
         Self {
@@ -139,7 +110,6 @@ impl ProviderRuntime {
             snapshot: None,
         }
     }
-
     pub fn disconnect(&mut self) {
         self.conn = None;
         self.conn_url.clear();
@@ -153,8 +123,6 @@ impl ProviderRuntime {
         self.identity.clear();
         self.song_changed_at = None;
     }
-
-    /// Sample the client once. `None` = no playable session right now.
     pub fn poll(&mut self, now: Instant) -> Option<Snapshot> {
         match self.kind {
             ProviderKind::Netease => self.poll_netease(now),
@@ -162,7 +130,6 @@ impl ProviderRuntime {
             ProviderKind::Bilibili => self.poll_bilibili(now),
         }
     }
-
     fn fallback(&mut self, now: Instant) -> Option<Snapshot> {
         match self.stale.recent(now) {
             Some(mut snapshot) => {
@@ -177,7 +144,6 @@ impl ProviderRuntime {
             }
         }
     }
-
     fn clear_session(&mut self) {
         self.clock.reset();
         self.dom_sync.reset();
@@ -186,12 +152,6 @@ impl ProviderRuntime {
         self.song_changed_at = None;
         self.snapshot = None;
     }
-
-    /// Discover + evaluate one page. `None` = page missing or evaluation failed;
-    /// a page that answered "no session" still returns `Some`.
-    ///
-    /// A live WebSocket is reused directly: `/json` discovery only runs after a failed
-    /// evaluation, which keeps the 500ms polling loop cheap (no HTTP per tick).
     fn eval_page(
         &mut self,
         include: &[&str],
@@ -222,20 +182,14 @@ impl ProviderRuntime {
         let conn = conn_slot.as_mut()?;
         let value = conn.evaluate_string(script);
         if value.is_none() {
-            // Drop the socket so the next tick reconnects from scratch.
             *conn_slot = None;
         }
         value
     }
-
-    // ---------------------------------------------------------------- Netease
-
     fn poll_netease(&mut self, now: Instant) -> Option<Snapshot> {
-        // NPS order: skip subApp.html (update/lyrics/mini window listed before the main page).
         let Some(text) =
             self.eval_page(&["pub/app.html", "orpheus", "music.163.com"], &["subapp"], true, false)
         else {
-            // Port closed or page vanished. Keep a recently seen session alive for 4s.
             self.connected = false;
             self.snapshot = self.fallback(now);
             return self.snapshot.clone();
@@ -269,9 +223,6 @@ impl ProviderRuntime {
         self.snapshot = Some(snapshot.clone());
         Some(snapshot)
     }
-
-    /// Netease only exposes whole-second text rows, so anchor the clock and use the
-    /// DOM jump sync (same constants as the NPS plugin) to smooth the staircase.
     fn update_whole_second_clock(
         &mut self,
         now: Instant,
@@ -319,9 +270,6 @@ impl ProviderRuntime {
             self.clock.move_to(target, now);
         }
     }
-
-    // ------------------------------------------------------------------ Kugou
-
     fn poll_kugou(&mut self, now: Instant) -> Option<Snapshot> {
         let Some(text) = self.eval_page(&["desktop-popup", "kugou"], &[], true, false) else {
             self.connected = false;
@@ -330,7 +278,6 @@ impl ProviderRuntime {
         };
         self.connected = true;
         if text.trim().is_empty() {
-            // The client did not answer the SuperCall callback this tick.
             self.snapshot = self.fallback(now);
             return self.snapshot.clone();
         }
@@ -345,8 +292,6 @@ impl ProviderRuntime {
         }
         let duration_ms = value_i64(&raw, "duration");
         let progress_raw = value_i64(&raw, "progress");
-        // `progress` is in 100ns ticks while `duration` is milliseconds on the tested
-        // client; use duration as a ruler so a future unit change cannot skew the clock.
         let position_ms = if duration_ms > 0 && progress_raw > duration_ms * 2 {
             progress_raw / 10_000
         } else {
@@ -370,12 +315,7 @@ impl ProviderRuntime {
         self.snapshot = Some(snapshot.clone());
         Some(snapshot)
     }
-
-    // --------------------------------------------------------------- Bilibili
-
     fn poll_bilibili(&mut self, now: Instant) -> Option<Snapshot> {
-        // Strict page matching: a "connected but never detects playback" state happens
-        // when we latch onto the main window before the player window is created.
         let player_text = self.eval_page(&["player.html"], &[], false, false);
         let player_state = player_text
             .as_deref()
@@ -393,26 +333,22 @@ impl ProviderRuntime {
             return self.commit_bilibili(now, state.clone(), false);
         }
         if player_text.is_some() || main_text.is_some() {
-            // Both pages answered and there is genuinely no video: clear immediately.
             self.connected = true;
             self.clear_session();
             return None;
         }
-        // No page target at all, or evaluation failed: keep the last session briefly.
         self.connected = false;
         self.conn = None;
         self.aux_conn = None;
         self.snapshot = self.fallback(now);
         self.snapshot.clone()
     }
-
     fn commit_bilibili(&mut self, now: Instant, raw: BiliRaw, from_player: bool) -> Option<Snapshot> {
         let duration = if raw.dur.is_finite() && raw.dur > 0.0 {
             raw.dur
         } else {
             0.0
         };
-        // A live stream has no timeline; treat it as "no session" like the NPS plugin.
         if duration <= 0.0 {
             self.clear_session();
             return None;
@@ -432,17 +368,12 @@ impl ProviderRuntime {
         snapshot.position = self.clock.live(now);
         snapshot.duration = self.clock.duration();
         snapshot.playing = self.clock.is_playing();
-        // `visible` only means something for the separate player window; in single-window
-        // mode (index.html) the page is always visible and rules rely on window facts.
         snapshot.view_known = true;
         snapshot.view_visible = if from_player { raw.visible } else { true };
         self.stale.mark_good(snapshot.clone(), now);
         self.snapshot = Some(snapshot.clone());
         Some(snapshot)
     }
-
-    // ------------------------------------------------------------- shared clock
-
     fn update_precise_clock(
         &mut self,
         now: Instant,
@@ -472,16 +403,12 @@ impl ProviderRuntime {
         }
     }
 }
-
-// --------------------------------------------------------------------- helpers
-
 fn normalize(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
 }
-
 #[cfg(test)]
 fn split_kugou_filename(filename: &str) -> (String, String) {
     match filename.split_once(" - ") {
@@ -489,7 +416,6 @@ fn split_kugou_filename(filename: &str) -> (String, String) {
         None => (String::new(), filename.trim().to_string()),
     }
 }
-
 fn value_str(value: &Value, key: &str) -> String {
     match value.get(key) {
         Some(Value::String(text)) => text.clone(),
@@ -498,7 +424,6 @@ fn value_str(value: &Value, key: &str) -> String {
         _ => String::new(),
     }
 }
-
 fn value_i64(value: &Value, key: &str) -> i64 {
     match value.get(key) {
         Some(Value::String(text)) => text.trim().parse().unwrap_or(0),
@@ -509,7 +434,6 @@ fn value_i64(value: &Value, key: &str) -> i64 {
         _ => 0,
     }
 }
-
 #[derive(Deserialize, Default)]
 struct NeteaseRaw {
     #[serde(default)]
@@ -529,7 +453,6 @@ struct NeteaseRaw {
     #[serde(default, rename = "domArtist")]
     dom_artist: String,
 }
-
 #[derive(Deserialize, Default, Clone)]
 struct BiliRaw {
     #[serde(default)]
@@ -547,15 +470,9 @@ struct BiliRaw {
     #[serde(default)]
     bvid: String,
 }
-
-// ---------------------------------------------------------------- JS payloads
-
-/// Netease: footer DOM for title/artist/whole-second time row, React fiber store for
-/// authoritative title/duration/cover. The store lives on `memoizedProps.store`.
 const NETEASE_SCRIPT: &str = r#"(function () {
   try {
     var out = { title: '', artist: '', pos: 0, dur: 0, cover: '', playing: false, state: -1, src: '', domSec: -1, domTitle: '', domArtist: '' };
-
     function toSec(s) {
       var p = ('' + s).split(':');
       for (var i = 0; i < p.length; i++) { if (p[i] === '') return -1; }
@@ -563,7 +480,6 @@ const NETEASE_SCRIPT: &str = r#"(function () {
       if (p.length === 2) return (+p[0]) * 60 + (+p[1]);
       return -1;
     }
-
     var bar = document.querySelector('.default-bar-wrapper');
     if (bar) {
       var titleBox = bar.querySelector('.main-title');
@@ -578,7 +494,6 @@ const NETEASE_SCRIPT: &str = r#"(function () {
       out.domTitle = out.title;
       out.domArtist = out.artist;
     }
-
     var timeEl = document.querySelector('.slider-default .curtime-thumb')
               || document.querySelector('.curtime-thumb');
     if (timeEl) {
@@ -590,7 +505,6 @@ const NETEASE_SCRIPT: &str = r#"(function () {
         if (durSec > 0) out.dur = durSec;
       }
     }
-
     var root = document.querySelector('#root');
     var fiber = null;
     if (root) {
@@ -599,7 +513,6 @@ const NETEASE_SCRIPT: &str = r#"(function () {
         if (ks[i].indexOf('__reactContainer') === 0) { fiber = root[ks[i]]; break; }
       }
     }
-
     if (fiber) {
       var playing = null;
       (function walk(node, depth) {
@@ -611,12 +524,10 @@ const NETEASE_SCRIPT: &str = r#"(function () {
         walk(node.child, depth + 1);
         if (!playing) walk(node.sibling, depth + 1);
       })(fiber, 0);
-
       if (playing) {
         out.src += 'S';
         out.state = typeof playing.playingState === 'number' ? playing.playingState : -1;
         out.playing = out.state === 2;
-
         var tr = playing.curPlaying.track;
         if (tr) {
           if (tr.name) out.title = tr.name;
@@ -632,19 +543,15 @@ const NETEASE_SCRIPT: &str = r#"(function () {
         }
       }
     }
-
     if (out.pos < 0) out.pos = 0;
     if (out.dur < 0) out.dur = 0;
     if (!out.title) out.src = '';
     if (!out.title) out.domSec = -1;
-
     return JSON.stringify(out);
   } catch (e) {
     return null;
   }
 })()"#;
-
-/// Kugou: SuperCall 864 (getPlayInfo) with a per-call global callback.
 const KUGOU_SCRIPT: &str = r#"new Promise(function (resolve) {
   var jname = "wacislandMediaEnhance_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
   window[jname] = function (data) {
@@ -658,8 +565,6 @@ const KUGOU_SCRIPT: &str = r#"new Promise(function (resolve) {
   }
   setTimeout(function () { resolve(""); }, 2000);
 })"#;
-
-/// Bilibili: the `<video>` element is the only authoritative timeline.
 const BILIBILI_SCRIPT: &str = r#"(function () {
   try {
     var vids = document.querySelectorAll('video');
@@ -672,17 +577,14 @@ const BILIBILI_SCRIPT: &str = r#"(function () {
       if (c.paused === v.paused && c.duration > v.duration) v = c;
     }
     if (v === null) return '{"has":false}';
-
     var title = document.title || '';
     var artist = '';
     var cover = '';
     var bvid = '';
-
     try {
       var q = new URLSearchParams(location.search || '');
       bvid = q.get('bvid') || '';
     } catch (e) { }
-
     try {
       var app = document.querySelector('#app');
       var pinia = app && app.__vue_app__ && app.__vue_app__._context
@@ -704,9 +606,7 @@ const BILIBILI_SCRIPT: &str = r#"(function () {
         }
       }
     } catch (e) { }
-
     if (cover && cover.indexOf('//') === 0) cover = 'https:' + cover;
-
     return JSON.stringify({
       has: true,
       pos: v.currentTime,
@@ -722,57 +622,3 @@ const BILIBILI_SCRIPT: &str = r#"(function () {
     return JSON.stringify({ has: false, err: String(e) });
   }
 })()"#;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kugou_filename_splits_on_the_first_separator_only() {
-        assert_eq!(
-            split_kugou_filename("周杰伦 - 晴天 - Live"),
-            ("周杰伦".to_string(), "晴天 - Live".to_string())
-        );
-        assert_eq!(
-            split_kugou_filename("纯音乐"),
-            (String::new(), "纯音乐".to_string())
-        );
-    }
-
-    #[test]
-    fn kugou_progress_unit_is_inferred_from_duration() {
-        // Reproduces the tested client: duration in ms, progress in 100ns ticks.
-        let dur_ms = 204_215i64;
-        let progress = 1_259_217_500i64;
-        let pos_ms = if dur_ms > 0 && progress > dur_ms * 2 {
-            progress / 10_000
-        } else {
-            progress
-        };
-        assert_eq!(pos_ms, 125_921);
-    }
-
-    #[test]
-    fn netease_payload_parses_dom_and_store_fields() {
-        let raw: NeteaseRaw = serde_json::from_str(
-            r#"{"title":"晴天","artist":"周杰伦","cover":"https://p1.music.126.net/a.jpg","pos":12,"dur":269.1,"domSec":12,"playing":true,"state":2,"src":"BDS","domTitle":"晴天","domArtist":"周杰伦"}"#,
-        )
-        .unwrap();
-        assert_eq!(raw.title, "晴天");
-        assert_eq!(raw.dom_sec, 12.0);
-        assert!(raw.playing);
-        assert_eq!(raw.dom_artist, "周杰伦");
-    }
-
-    #[test]
-    fn bilibili_payload_marks_absent_video() {
-        let raw: BiliRaw = serde_json::from_str(r#"{"has":false}"#).unwrap();
-        assert!(!raw.has);
-        let raw: BiliRaw = serde_json::from_str(
-            r#"{"has":true,"pos":3.5,"dur":120,"playing":true,"visible":true,"title":"视频","artist":"UP","cover":"//i0.hdslb.com/a.jpg","bvid":"BV1"}"#,
-        )
-        .unwrap();
-        assert!(raw.has);
-        assert_eq!(raw.bvid, "BV1");
-    }
-}

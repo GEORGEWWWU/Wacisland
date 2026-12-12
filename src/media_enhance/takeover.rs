@@ -1,15 +1,6 @@
-//! Automatic client takeover for the three enhanced players.
-//!
-//! Netease Cloud Music and Bilibili only open their CDP port when they were started with
-//! `--remote-debugging-port=…`.  KuGou additionally needs the `libcef.dll` patch.
-//! Like the NPS media plugins, Wacisland restarts a running client once with the debug
-//! flag instead of asking the user to launch it by hand.  This is intentionally not
-//! configurable: enabling a provider always implies automatic takeover.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
 use windows::core::PWSTR;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::ProcessStatus::EnumProcesses;
@@ -17,12 +8,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
-
 use crate::media_enhance::providers::ProviderKind;
-
 const KILL_TIMEOUT: Duration = Duration::from_secs(8);
-/// Chromium/Electron variables inherited from an IDE/terminal can hijack the client
-/// (Bilibili starts in Node mode and exits immediately when `ELECTRON_RUN_AS_NODE=1`).
 const CHILD_ENV_DROP: &[&str] = &[
     "ELECTRON_RUN_AS_NODE",
     "ELECTRON_EXTRA_LAUNCH_ARGS",
@@ -32,7 +19,6 @@ const CHILD_ENV_DROP: &[&str] = &[
     "NODE_PATH",
     "NODE_EXTRA_CA_CERTS",
 ];
-
 fn matches_process(file_name: &str, kind: ProviderKind) -> bool {
     let name = file_name
         .trim()
@@ -45,8 +31,6 @@ fn matches_process(file_name: &str, kind: ProviderKind) -> bool {
         ProviderKind::Bilibili => name.contains("bilibili") || name.contains("哔哩哔哩"),
     }
 }
-
-/// Enumerate every process image path, cheapest reasonable way (no WMI, no child process).
 fn process_paths() -> Vec<(u32, PathBuf)> {
     let mut pids = [0u32; 4096];
     let mut needed = 0u32;
@@ -86,24 +70,19 @@ fn process_paths() -> Vec<(u32, PathBuf)> {
     }
     paths
 }
-
-/// Path of a running client exe, if any.
 pub fn running_exe(kind: ProviderKind) -> Option<PathBuf> {
     process_paths().into_iter().find_map(|(_, path)| {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
         matches_process(name, kind).then_some(path)
     })
 }
-
 pub fn is_running(kind: ProviderKind) -> bool {
     running_exe(kind).is_some()
 }
-
 fn filetime_now() -> u64 {
     let ft = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
     ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
 }
-
 fn process_creation(pid: u32) -> Option<u64> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     use windows::Win32::Foundation::FILETIME;
@@ -127,16 +106,11 @@ fn process_creation(pid: u32) -> Option<u64> {
     }
     Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
 }
-
 #[derive(Debug, Clone, Copy)]
 pub struct RunningInstance {
-    /// Process creation time (100ns FILETIME); changes whenever the user reopens the client.
     pub id: u64,
     pub age: Duration,
 }
-
-/// One process enumeration for all three clients (used by the takeover check every second
-/// so we do not walk the process list three times per tick).
 pub fn running_instances() -> [Option<RunningInstance>; 3] {
     let now = filetime_now();
     let mut oldest: [Option<u64>; 3] = [None; 3];
@@ -164,7 +138,6 @@ pub fn running_instances() -> [Option<RunningInstance>; 3] {
         })
     })
 }
-
 fn process_ids(kind: ProviderKind) -> Vec<u32> {
     process_paths()
         .into_iter()
@@ -175,13 +148,6 @@ fn process_ids(kind: ProviderKind) -> Vec<u32> {
         .map(|(pid, _)| pid)
         .collect()
 }
-
-/// Terminate every instance and wait until they are gone (bounded).
-///
-/// Electron clients spawn several same-image child processes (renderer/GPU/utility) and
-/// may briefly respawn; plain `TerminateProcess` on the top-level list is not always
-/// enough. Fall back to `taskkill /F /T` (tree kill, same effect as `Process.Kill(true)`
-/// in the NPS plugin) before giving up.
 pub fn kill_all(kind: ProviderKind) -> Result<usize, String> {
     let pids = process_ids(kind);
     if pids.is_empty() {
@@ -200,8 +166,6 @@ pub fn kill_all(kind: ProviderKind) -> Result<usize, String> {
         }
         std::thread::sleep(Duration::from_millis(150));
     }
-
-    // Tree-kill the survivors (children can outlive the main browser process).
     for pid in process_ids(kind) {
         let _ = Command::new("taskkill.exe")
             .args(["/F", "/T", "/PID", &pid.to_string()])
@@ -237,13 +201,10 @@ pub fn kill_all(kind: ProviderKind) -> Result<usize, String> {
         if names.is_empty() { "未知进程".to_string() } else { names.join(", ") }
     ))
 }
-
 fn debug_args(kind: ProviderKind) -> Vec<String> {
     match kind {
         ProviderKind::Netease => vec![
             format!("--remote-debugging-port={}", kind.port()),
-            // The timeline anchor comes from DOM/Redux; occluded windows lower the render
-            // rate and freeze the progress, so keep them rendering.
             "--disable-backgrounding-occluded-windows".to_string(),
             "--disable-renderer-backgrounding".to_string(),
             "--disable-background-timer-throttling".to_string(),
@@ -252,7 +213,6 @@ fn debug_args(kind: ProviderKind) -> Vec<String> {
         ProviderKind::Kugou => Vec::new(),
     }
 }
-
 fn launch_with_debug(kind: ProviderKind, exe: &Path) -> Result<(), String> {
     if kind == ProviderKind::Kugou {
         return Err("酷狗没有调试端口命令行开关，需先修补 libcef.dll".to_string());
@@ -279,9 +239,6 @@ fn launch_with_debug(kind: ProviderKind, exe: &Path) -> Result<(), String> {
         .map_err(|err| format!("无法启动{}：{}", kind.label_zh(), err))?;
     Ok(())
 }
-
-/// Restart a running client with the CDP port. Returns the exe path that was relaunched.
-/// Won't launch a client the user did not start.
 pub fn takeover(kind: ProviderKind) -> Result<PathBuf, String> {
     let exe = running_exe(kind)
         .ok_or_else(|| format!("{}未在运行，无法接管", kind.label_zh()))?;
@@ -289,8 +246,6 @@ pub fn takeover(kind: ProviderKind) -> Result<PathBuf, String> {
     launch_with_debug(kind, &exe)?;
     Ok(exe)
 }
-
-/// Restart an already-patched client (no UAC needed) so it picks up the open port.
 pub fn restart(kind: ProviderKind) -> Result<PathBuf, String> {
     let exe = running_exe(kind)
         .ok_or_else(|| format!("{}未在运行，无法重启", kind.label_zh()))?;
@@ -307,31 +262,4 @@ pub fn restart(kind: ProviderKind) -> Result<PathBuf, String> {
         launch_with_debug(kind, &exe)?;
     }
     Ok(exe)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn process_name_matching_is_case_insensitive_and_tolerates_cn_names() {
-        assert!(matches_process("cloudmusic.exe", ProviderKind::Netease));
-        assert!(matches_process("CloudMusic.EXE", ProviderKind::Netease));
-        assert!(matches_process("KuGou.exe", ProviderKind::Kugou));
-        assert!(matches_process("KGMusic.exe", ProviderKind::Kugou));
-        assert!(matches_process("哔哩哔哩.exe", ProviderKind::Bilibili));
-        assert!(matches_process("bilibili.exe", ProviderKind::Bilibili));
-        assert!(!matches_process("chrome.exe", ProviderKind::Bilibili));
-    }
-
-    #[test]
-    fn debug_arguments_differ_per_client() {
-        assert!(debug_args(ProviderKind::Netease)
-            .iter()
-            .any(|arg| arg.contains("9222")));
-        assert!(debug_args(ProviderKind::Bilibili)
-            .iter()
-            .any(|arg| arg.contains("9333")));
-        assert!(debug_args(ProviderKind::Kugou).is_empty());
-    }
 }

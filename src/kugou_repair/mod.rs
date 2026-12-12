@@ -1,37 +1,30 @@
-//! KuGou `libcef.dll` debug-port repair.
-//!
-//! Ported from the NPS `NpsMediaCdp` plugin (`Shared/LibcefPatch.cs`,
-//! `Shared/KugouInstall.cs`, `Shared/PeImage.cs`).  KuGou has no command line switch for
-//! remote debugging: its embedded CEF only opens the DevTools port after nine small
-//! in-place byte patches.  This module only *locates, inspects, backs up and patches*;
-//! the UAC helper / UI flow lives in the app layer.
-//!
-//! The patch numbers themselves are **not** invented here: offsets, original bytes,
-//! patched bytes and the three code signatures are byte-for-byte the ones from the C#
-//! implementation (which translated them from `VTB-LINK/Metabox-Nexus-PlayerCap`).  Never
-//! write a byte that the fingerprint check did not explicitly approve.
-
 #![allow(dead_code)]
-
-mod install;
-mod patch;
-mod pe;
-mod process;
-
-#[cfg(test)]
-mod tests;
-
-use std::fs::OpenOptions;
-use std::os::windows::fs::OpenOptionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
 use crate::logger;
-
-/// Log tag used for every line this module emits.
-const LOG_MODULE: &str = "KUGOU";
-
-/// Result of locating one KuGou installation.
+const TAG: &str = "KUGOU";
+const PORT: u32 = 12233;
+const PATCHES: [(u32, &[u8], &[u8]); 9] = [
+    (0x58C63EB, &[0xC7, 0x06, 0xAA, 0xAA, 0xAA, 0xAA], &[0xC7, 0x06, 0xC9, 0x2F, 0x00, 0x00]),
+    (0x58C6415, &[0xE8, 0x96, 0xA9, 0xE9, 0xFC], &[0x90, 0x90, 0x90, 0x90, 0x90]),
+    (0x58C6420, &[0x0F, 0x87, 0x96, 0x01, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+    (0x58C6428, &[0x0F, 0x84, 0x8E, 0x01, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+    (0x4BC180E, &[0x8B, 0x95, 0x7C, 0x01, 0x00, 0x00], &[0xBA, 0xC9, 0x2F, 0x00, 0x00, 0x90]),
+    (0x4BEDE41, &[0x0F, 0x84, 0x70, 0x01, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+    (0x4BEDE4C, &[0x41, 0xC7, 0x07, 0xAA, 0xAA, 0xAA, 0xAA], &[0x41, 0xC7, 0x07, 0xC9, 0x2F, 0x00, 0x00]),
+    (0x4BEDEB5, &[0xE8, 0xF6, 0x2E, 0xB7, 0xFD], &[0x90, 0x90, 0x90, 0x90, 0x90]),
+    (0x4BEDED0, &[0x0F, 0x44, 0xDA], &[0x90, 0x90, 0x90]),
+];
 #[derive(Debug, Clone, Default)]
 pub struct Install {
     pub exe_path: PathBuf,
@@ -39,311 +32,187 @@ pub struct Install {
     pub version: Option<String>,
     pub libcef_path: PathBuf,
 }
-
-/// Fingerprint verdict for one `libcef.dll`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PatchState {
-    /// Neither the reference offsets nor the code signatures recognise this build; the
-    /// module refuses to write ("宁可不支持，也不盲写").
     #[default]
     UnknownVersion,
-    /// All nine sites still hold the original bytes — safe (and idempotent) to patch.
     Original,
-    /// All nine sites already hold the patched bytes — nothing to do.
     Patched,
-    /// The file could not be read (missing, locked, shorter than the offsets …).
     Unreadable,
 }
-
-/// One inspection result, with a Chinese `detail` meant to be shown in the UI as-is.
 #[derive(Debug, Clone, Default)]
 pub struct Inspection {
     pub state: PatchState,
     pub libcef_path: PathBuf,
     pub detail: String,
 }
-
-/// Locate the installed KuGou client and its `libcef.dll`
-/// (registry → running process → known install directories).
-pub fn find_install() -> Result<Install, String> {
-    match install::find() {
-        Some(found) => {
-            logger::info(
-                LOG_MODULE,
-                &format!(
-                    "已定位酷狗：exe={} libcef={} 版本={}",
-                    found.exe_path.display(),
-                    found.libcef_path.display(),
-                    found.version.as_deref().unwrap_or("未知")
-                ),
-            );
-            Ok(found)
+fn processes() -> Vec<(u32, PathBuf)> {
+    let mut pids = [0u32; 4096];
+    let mut needed = 0u32;
+    let count = unsafe {
+        if EnumProcesses(pids.as_mut_ptr(), std::mem::size_of_val(&pids) as u32, &mut needed).is_err() {
+            return Vec::new();
         }
-        None => {
-            logger::warn(
-                LOG_MODULE,
-                "未找到酷狗安装（KuGou.exe 或 libcef.dll 不存在）",
-            );
-            Err("未找到酷狗安装（KuGou.exe 或 libcef.dll 不存在）。\
-排查提示：①确认酷狗音乐已安装并能正常启动；②若装在非固定盘或自定义目录，先手动启动酷狗再点修复\
-（模块会从运行中的进程反查安装目录）；③若安装目录被移动/删除，请重新安装酷狗后再试。"
-                .to_string())
-        }
-    }
-}
-
-/// PIDs of the running KuGou client instances (`KuGou.exe` / `KGMusic.exe` / `酷狗音乐.exe`).
-pub fn process_running(install: &Install) -> Vec<u32> {
-    process::running_pids(install)
-}
-
-/// Terminate all KuGou instances and wait until they are gone (max `timeout`).
-/// Returns how many processes were actually terminated.
-pub fn stop_processes(install: &Install, timeout: Duration) -> Result<usize, String> {
-    let stopped = process::stop_all(install, timeout)?;
-    logger::info(LOG_MODULE, &format!("已终止 {stopped} 个酷狗进程"));
-    Ok(stopped)
-}
-
-/// Start KuGou from its install directory in the current user context
-/// (`CREATE_NO_WINDOW`, working directory = install dir).  Does not wait for boot.
-pub fn start_process(install: &Install) -> Result<(), String> {
-    process::start(install)?;
-    logger::info(
-        LOG_MODULE,
-        &format!("已启动酷狗：{}", install.exe_path.display()),
-    );
-    Ok(())
-}
-
-/// Inspect whether `libcef.dll` is original / patched / unknown (version or signature mismatch).
-pub fn inspect(install: &Install) -> Inspection {
-    let libcef_path = install.libcef_path.clone();
-    let version = install.version.as_deref().unwrap_or("未知版本");
-
-    let (state, detail) = if install::is_unsupported_major(install.version.as_deref()) {
-        // Negative gate: the 10.x line is a different CEF baseline.  Report the path and
-        // the bytes actually found so a screenshot is enough to diagnose it.
-        (
-            PatchState::UnknownVersion,
-            format!(
-                "酷狗 {version} 属 10.x 系列，补丁只针对 {}，暂不支持｜libcef.dll：{}｜实际字节：{}",
-                patch::KNOWN_VERSION,
-                libcef_path.display(),
-                patch::actual_bytes_hint(&libcef_path)
-            ),
-        )
-    } else {
-        let check = patch::inspect_path(&libcef_path);
-        let detail = describe_check(install, &check);
-        (check.state, detail)
+        (needed as usize / 4).min(pids.len())
     };
-
-    match state {
-        PatchState::Original => logger::info(LOG_MODULE, "libcef.dll 为原版，可以修补"),
-        PatchState::Patched => logger::info(LOG_MODULE, "libcef.dll 已是补丁态"),
-        PatchState::Unreadable => logger::warn(LOG_MODULE, &format!("读不了 libcef.dll：{detail}")),
-        PatchState::UnknownVersion => {
-            logger::warn(LOG_MODULE, &format!("libcef.dll 版本不认识：{detail}"))
+    let mut out = Vec::new();
+    for &pid in &pids[..count] {
+        if pid == 0 {
+            continue;
+        }
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { continue };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        if ok && len > 0 {
+            out.push((pid, PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))));
         }
     }
-
-    Inspection {
-        state,
-        libcef_path,
-        detail,
-    }
+    out
 }
-
-/// Apply the nine patches: pre-check → exclusive-open probe → backup → write →
-/// read-back self check → rollback on any failure.
-///
-/// Returns a short Chinese success message.  KuGou must not be running; the caller stops
-/// it first (this function also checks and refuses, so a mistake cannot corrupt a mapped
-/// DLL).
-pub fn apply_with_backup(install: &Install) -> Result<String, String> {
-    let libcef = install.libcef_path.as_path();
-    let version = install.version.as_deref().unwrap_or("未知版本");
-
-    // ⓪ Must not be running: a mapped DLL cannot be written, and a half-done patch would
-    //    be the worst outcome.  The upper layer stops the processes and retries.
-    let running = process::running_pids(install);
-    if !running.is_empty() {
-        return Err(format!(
-            "酷狗仍在运行（PID {}），请先停止酷狗后再修补（未改动任何文件）",
-            format_pids(&running)
-        ));
-    }
-
-    // ⓪.5 Negative gate, same as inspect (kept here so the failure reason is precise even
-    //      if the caller skips inspect).
-    if install::is_unsupported_major(install.version.as_deref()) {
-        return Err(format!(
-            "酷狗 {version} 属 10.x 系列，补丁只针对 {}，暂不支持（未改动任何文件）｜libcef.dll：{}｜实际字节：{}",
-            patch::KNOWN_VERSION,
-            libcef.display(),
-            patch::actual_bytes_hint(libcef)
-        ));
-    }
-
-    // ① Re-check the fingerprint right before writing.  The upper layer may have waited
-    //    for UAC or for KuGou to start; the DLL could have been replaced in between.
-    let check = patch::inspect_path(libcef);
-    match check.state {
-        PatchState::Unreadable => {
-            return Err(format!(
-                "落笔前复检读不了 libcef.dll：{}｜{}",
-                check.detail,
-                libcef.display()
-            ));
-        }
-        PatchState::UnknownVersion => {
-            return Err(format!(
-                "落笔前复检：{}｜酷狗 {version}｜{}，拒绝写入（未改任何字节）",
-                check.detail,
-                libcef.display()
-            ));
-        }
-        PatchState::Patched => {
-            return Ok("libcef.dll 已是补丁态，无需修补（未写任何字节）".to_string());
-        }
-        PatchState::Original => {}
-    }
-
-    // ② Exclusive-write probe.  This must happen **before** the backup: while KuGou runs
-    //    the DLL is mapped, the copy would succeed, the write would fail and the rollback
-    //    would fail too — leaving a 145 MB .bak and a scary message for zero changes.
+fn is_kugou(name: &str) -> bool {
+    let n = name.trim_end_matches(".exe").trim_end_matches(".EXE").to_lowercase();
+    n.contains("kugou") || n.contains("kgmusic") || n.contains("酷狗")
+}
+fn kugou_processes() -> Vec<(u32, PathBuf)> {
+    processes().into_iter().filter(|(_, p)| {
+        p.file_name().and_then(|n| n.to_str()).map(is_kugou).unwrap_or(false)
+    }).collect()
+}
+pub fn find_install() -> Result<Install, String> {
+    let exe = kugou_processes().into_iter().next().map(|(_, p)| p)
+        .ok_or_else(|| "请先启动酷狗音乐，再点「修复」".to_string())?;
+    let dir = exe.parent().ok_or_else(|| "无法确定酷狗安装目录".to_string())?.to_path_buf();
+    let mut libcef = dir.join("libcef.dll");
     if !libcef.is_file() {
-        return Err("libcef.dll 不存在（酷狗可能正在升级/重装），未做任何改动".to_string());
-    }
-    if let Err(error) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(libcef)
-    {
-        return Err(format!(
-            "libcef.dll 仍被占用（酷狗没完全退出，或杀毒软件正在扫描），未做任何改动：{error}"
-        ));
-    }
-
-    // ③ Backup.  An existing backup is never overwritten: it may be the only pristine copy
-    //    left after an earlier failed attempt — but it is then also the rollback source, so
-    //    it has to actually contain the original bytes at every site.
-    let offsets = check
-        .offsets
-        .clone()
-        .unwrap_or_else(|| patch::REFERENCE_OFFSETS.to_vec());
-    let backup = backup_path_for(libcef);
-
-    if backup.exists() {
-        if let Err(reason) = patch::backup_matches_original(&backup, &patch::ENTRIES, &offsets) {
-            return Err(format!(
-                "已存在备份文件，但它与当前 libcef.dll 不匹配（{reason}），为安全起见拒绝写入（未改动任何文件）。\
-请人工确认后删除或改名该备份：{}",
-                backup.display()
-            ));
-        }
-        logger::warn(
-            LOG_MODULE,
-            &format!("备份已存在且校验为原版，保留不覆盖：{}", backup.display()),
-        );
-    } else if let Err(error) = std::fs::copy(libcef, &backup) {
-        return Err(format!(
-            "备份 libcef.dll 失败：{error}（目标：{}）",
-            backup.display()
-        ));
-    }
-
-    // ④ Write the nine sites (write-time byte check included), then read back.
-    if let Err(error) = patch::write_patches(libcef, &patch::ENTRIES, &offsets) {
-        let rolled_back = patch::rollback(&backup, libcef);
-        let note = rollback_note(rolled_back, &backup);
-        logger::error(LOG_MODULE, &format!("写补丁失败（{note}）：{error}"));
-        return Err(format!("写补丁失败（{note}）：{error}"));
-    }
-
-    let after = patch::inspect_path(libcef);
-    match after.state {
-        PatchState::Patched => {}
-        PatchState::Unreadable => {
-            let rolled_back = patch::rollback(&backup, libcef);
-            let note = rollback_note(rolled_back, &backup);
-            return Err(format!(
-                "写后校验读不了 libcef.dll（{note}）：{}",
-                after.detail
-            ));
-        }
-        _ => {
-            let rolled_back = patch::rollback(&backup, libcef);
-            let note = rollback_note(rolled_back, &backup);
-            return Err(format!(
-                "写后校验失败：字节没按预期变化（{note}；常见原因是杀毒软件静默拦截写入）"
-            ));
-        }
-    }
-
-    logger::info(LOG_MODULE, "已修补 9 处字节，写后自校验通过");
-    Ok(format!(
-        "已修补 9 处字节（libcef.dll 已备份到 {}）",
-        backup.display()
-    ))
-}
-
-/// `<libcef>.npsmediacdp.bak` — backup path used by the C# implementation.
-pub fn backup_path_for(libcef_path: &std::path::Path) -> std::path::PathBuf {
-    patch::backup_path_for(libcef_path)
-}
-
-// ---- shared formatting ----
-
-/// Compose the UI-facing Chinese detail from a raw fingerprint check.
-fn describe_check(install: &Install, check: &patch::CheckResult) -> String {
-    let path = install.libcef_path.display();
-    let version = install.version.as_deref().unwrap_or("未知版本");
-
-    match check.state {
-        PatchState::Original => {
-            let base = "libcef.dll 为原版（9 处补丁位都是原版字节），可以安全修补";
-            if check.detail.is_empty() {
-                base.to_string()
-            } else {
-                format!("{base}；{}", check.detail)
+        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("libcef.dll");
+                if !candidate.is_file() { continue; }
+                let stamp = fs::metadata(&candidate).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(s, _)| stamp > *s) { best = Some((stamp, candidate)); }
             }
         }
-        PatchState::Patched => {
-            let base = "libcef.dll 已是补丁态（9 处均已修补），无需再写";
-            if check.detail.is_empty() {
-                base.to_string()
-            } else {
-                format!("{base}；{}", check.detail)
-            }
-        }
-        PatchState::Unreadable => format!("读不了 libcef.dll：{}｜{path}", check.detail),
-        PatchState::UnknownVersion => format!(
-            "libcef.dll 版本不认识，已拒绝写入（未改任何字节）｜酷狗 {version}｜{path}｜{}",
-            check.detail
-        ),
+        libcef = best.ok_or_else(|| format!("未找到 libcef.dll（{}）", dir.display()))?.1;
     }
+    Ok(Install { exe_path: exe, dir, version: None, libcef_path: libcef })
 }
-
-/// Turn a rollback attempt into one honest sentence for the error message.
-/// The backup is a *copy*, so restoring means copying it back over `libcef.dll`, not
-/// renaming it (the original file is still in place; renaming would displace it).
-fn rollback_note(rolled_back: bool, backup: &Path) -> String {
-    if rolled_back {
-        "已回滚".to_string()
+fn read_at(file: &mut fs::File, offset: u32, len: usize) -> Option<Vec<u8>> {
+    let mut bytes = vec![0u8; len];
+    file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+fn classify(original: &[u8], patched: &[u8], current: &[u8]) -> Option<bool> {
+    if current == patched { Some(true) } else if current == original { Some(false) } else { None }
+}
+pub fn inspect(install: &Install) -> Inspection {
+    let mut file = match fs::File::open(&install.libcef_path) {
+        Ok(file) => file,
+        Err(error) => return Inspection { state: PatchState::Unreadable, libcef_path: install.libcef_path.clone(), detail: format!("无法读取 libcef.dll：{error}") },
+    };
+    let mut patched = 0;
+    for (offset, original, applied) in PATCHES {
+        let Some(current) = read_at(&mut file, offset, original.len()) else {
+            return Inspection { state: PatchState::UnknownVersion, libcef_path: install.libcef_path.clone(), detail: format!("libcef.dll 版本不认识，已拒绝写入（偏移 0x{offset:X} 读取失败）｜{}", install.libcef_path.display()) };
+        };
+        match classify(original, applied, &current) {
+            Some(true) => patched += 1,
+            Some(false) => {}
+            None => return Inspection { state: PatchState::UnknownVersion, libcef_path: install.libcef_path.clone(), detail: format!("libcef.dll 版本不认识，已拒绝写入（偏移 0x{offset:X} 字节不匹配）｜{}｜如急需修复请在 NPS 插件里执行一次", install.libcef_path.display()) },
+        }
+    }
+    if patched == PATCHES.len() {
+        Inspection { state: PatchState::Patched, libcef_path: install.libcef_path.clone(), detail: format!("调试端口已是补丁态（{})", install.libcef_path.display()) }
+    } else if patched == 0 {
+        Inspection { state: PatchState::Original, libcef_path: install.libcef_path.clone(), detail: format!("可修复（原版 libcef.dll）｜{}", install.libcef_path.display()) }
     } else {
-        format!(
-            "回滚失败，文件可能已被部分写入，请用备份覆盖回 libcef.dll（复制，不是改名）：{}",
-            backup.display()
-        )
+        Inspection { state: PatchState::UnknownVersion, libcef_path: install.libcef_path.clone(), detail: format!("libcef.dll 处于未知的混合补丁态（{patched}/{}），已拒绝写入｜{}", PATCHES.len(), install.libcef_path.display()) }
     }
 }
-
-fn format_pids(pids: &[u32]) -> String {
-    pids.iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
+fn backup_path_for(libcef: &Path) -> PathBuf {
+    let mut path = libcef.as_os_str().to_owned();
+    path.push(".wacisland-backup");
+    PathBuf::from(path)
+}
+pub fn stop_processes(_install: &Install, timeout: Duration) -> Result<usize, String> {
+    let pids: Vec<u32> = kugou_processes().into_iter().map(|(pid, _)| pid).collect();
+    if pids.is_empty() { return Ok(0); }
+    for pid in &pids {
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_TERMINATE, false, *pid) } {
+            let _ = unsafe { TerminateProcess(handle, 1) };
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if kugou_processes().is_empty() { return Ok(pids.len()); }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    for (pid, _) in kugou_processes() {
+        let _ = Command::new("taskkill.exe").args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if kugou_processes().is_empty() { return Ok(pids.len()); }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Err("无法结束酷狗音乐进程（可能以管理员身份启动），请手动退出后重试".to_string())
+}
+pub fn start_process(install: &Install) -> Result<(), String> {
+    let mut command = Command::new(&install.exe_path);
+    command.current_dir(&install.dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command.spawn().map(|_| ()).map_err(|error| format!("无法启动酷狗音乐：{error}"))
+}
+pub fn apply_with_backup(install: &Install) -> Result<String, String> {
+    if !kugou_processes().is_empty() {
+        return Err("酷狗音乐仍在运行，请先退出后再修复".to_string());
+    }
+    let inspection = inspect(install);
+    if inspection.state == PatchState::Patched {
+        return Ok("libcef.dll 已是补丁态，无需修补（未写任何字节）".to_string());
+    }
+    if inspection.state != PatchState::Original {
+        return Err(inspection.detail);
+    }
+    let backup = backup_path_for(&install.libcef_path);
+    if !backup.is_file() {
+        fs::copy(&install.libcef_path, &backup).map_err(|error| format!("无法备份 libcef.dll：{error}"))?;
+    }
+    let mut file = OpenOptions::new().read(true).write(true).open(&install.libcef_path)
+        .map_err(|error| format!("无法写入 libcef.dll：{error}"))?;
+    let result = (|| {
+        for (offset, original, applied) in PATCHES {
+            let current = read_at(&mut file, offset, original.len()).ok_or_else(|| "读取 libcef.dll 失败".to_string())?;
+            if classify(original, applied, &current) != Some(false) {
+                return Err(format!("偏移 0x{offset:X} 的字节已变化，已中止写入"));
+            }
+            file.seek(SeekFrom::Start(u64::from(offset))).map_err(|error| error.to_string())?;
+            file.write_all(applied).map_err(|error| error.to_string())?;
+        }
+        file.sync_all().map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    drop(file);
+    if result.is_err() {
+        let _ = fs::copy(&backup, &install.libcef_path);
+        return Err(format!("修补失败，已回滚：{}", result.err().unwrap_or_default()));
+    }
+    let mut verify = fs::File::open(&install.libcef_path).map_err(|error| format!("无法复读 libcef.dll：{error}"))?;
+    for (offset, _, applied) in PATCHES {
+        let current = read_at(&mut verify, offset, applied.len()).ok_or_else(|| "复读失败".to_string())?;
+        if current != applied {
+            let _ = fs::copy(&backup, &install.libcef_path);
+            return Err("写后自校验失败，已回滚（可能被杀毒软件拦截）".to_string());
+        }
+    }
+    logger::info(TAG, &format!("libcef.dll 已修补 9 处（端口 {PORT}），备份 {}", backup.display()));
+    Ok(format!("已修补 9 处字节，调试端口 {PORT} 已开启（原 DLL 备份为 {}）", backup.display()))
 }

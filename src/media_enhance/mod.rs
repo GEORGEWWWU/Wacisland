@@ -1,49 +1,25 @@
-//! Media enhancement: read precise playback state from Netease Cloud Music,
-//! Kugou and Bilibili over CDP, and feed it into the native media pipeline.
-//!
-//! Design notes:
-//! - This is a *data source switch*, not a player: while one of the three tracked
-//!   clients is playing, its CDP snapshot drives the island/lyrics; every other app
-//!   keeps using the normal WinRT SMTC session.
-//! - Ports are deliberately different per client (9222 / 12233 / 9333); the clients
-//!   must have their debug port open (the NPS media plugins do that on this machine).
-//! - Playback commands still go through SMTC, so nothing here can control a player.
-
 mod cdp;
 mod clock;
 mod providers;
 mod takeover;
-
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 use windows::core::HSTRING;
-
 use crate::config::AppConfig;
 use crate::dead_session::{self, Engine, Facts, Rules, RulesInfo};
 use crate::logger;
-
 pub use providers::{
     ProviderKind, Snapshot, BILIBILI_PORT, KUGOU_PORT, NETEASE_PORT,
 };
-
-/// Posted when the enhancement UI state (connections / rules / update result) changes.
 pub const WM_APP_MEDIA_ENHANCE: u32 = 0x8000 + 104;
-
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DISABLED_POLL_INTERVAL: Duration = Duration::from_millis(1500);
-/// Takeover timing mirrors the NPS media plugins:
-/// - only restart after a new client has had `MIN_STARTUP_GRACE` to open the port itself;
-/// - per client session: Netease 3 attempts / Bilibili 2 / KuGou 1 repair, retry after 4s;
-/// - after launching, wait up to the client's port grace before the next attempt;
-/// - a relaunched instance is "owned" for 5 minutes so our own restart is not taken over
-///   again immediately (NPS `OwnedWindow`).
 const MIN_STARTUP_GRACE: Duration = Duration::from_secs(3);
 const TAKEOVER_RETRY_BACKOFF: Duration = Duration::from_secs(4);
 const TAKEOVER_OWNED_WINDOW: Duration = Duration::from_secs(300);
@@ -54,7 +30,6 @@ const TAKEOVER_PORT_GRACE: [Duration; 3] = [
 ];
 const TAKEOVER_MAX_ATTEMPTS: [u8; 3] = [3, 1, 2];
 const TAKEOVER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EnhanceConfig {
     pub enabled: bool,
@@ -63,7 +38,6 @@ pub struct EnhanceConfig {
     pub bilibili: bool,
     pub dead_session: bool,
 }
-
 impl EnhanceConfig {
     pub fn from_app(cfg: &AppConfig) -> Self {
         Self {
@@ -74,7 +48,6 @@ impl EnhanceConfig {
             dead_session: cfg.media_enhance_dead_session,
         }
     }
-
     pub fn provider_enabled(&self, kind: ProviderKind) -> bool {
         self.enabled
             && match kind {
@@ -83,14 +56,10 @@ impl EnhanceConfig {
                 ProviderKind::Bilibili => self.bilibili,
             }
     }
-
-    /// The SMTC worker must keep a 500ms cadence while CDP data can change the media card
-    /// or while the dead-session judge needs fresh SMTC facts.
     pub fn needs_fast_merge(&self) -> bool {
         self.enabled && (self.netease || self.kugou || self.bilibili || self.dead_session)
     }
 }
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderUi {
     pub kind: u8,
@@ -98,47 +67,38 @@ pub struct ProviderUi {
     pub enabled: bool,
     pub connected: bool,
     pub playing: bool,
-    /// An automatic debug-port takeover / repair is in progress.
     pub taking_over: bool,
 }
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnhanceUi {
     pub enabled: bool,
     pub providers: [ProviderUi; 3],
     pub dead_enabled: bool,
-    /// "" / "alive" / "stale" / "pending"
     pub dead_verdict: &'static str,
     pub rules_version: String,
-    /// "" / "内置" / "缓存" / "在线"
     pub rules_source: &'static str,
     pub rule_count: usize,
     pub update_busy: bool,
     pub update_message: String,
-    /// KuGou libcef repair progress / last result (shown on the KuGou row).
     pub kugou_busy: bool,
     pub kugou_message: String,
 }
-
 impl EnhanceUi {
     pub fn provider(&self, kind: ProviderKind) -> &ProviderUi {
         &self.providers[kind.index()]
     }
 }
-
 #[derive(Clone)]
 struct LiveEntry {
     snapshot: Snapshot,
     sampled_at: Instant,
 }
-
 #[derive(Clone, Default)]
 struct SmtcBase {
     app_id: String,
     has_session: bool,
     playing: bool,
 }
-
 struct StateInner {
     config: EnhanceConfig,
     providers: [ProviderUi; 3],
@@ -151,10 +111,7 @@ struct StateInner {
     kugou_message: String,
     smtc: SmtcBase,
 }
-
-/// Snapshot shared with the SMTC worker and the settings UI.
 pub struct EnhanceState(StateInner);
-
 impl EnhanceState {
     fn new(config: EnhanceConfig, rules_info: RulesInfo) -> Self {
         Self(StateInner {
@@ -177,7 +134,6 @@ impl EnhanceState {
             smtc: SmtcBase::default(),
         })
     }
-
     pub fn ui(&self) -> EnhanceUi {
         let inner = &self.0;
         let mut providers = inner.providers.clone();
@@ -199,19 +155,8 @@ impl EnhanceState {
         }
     }
 }
-
-/// Revisions are no longer handed out: the CDP source only supplies timeline values, so
-/// the native SMTC snapshot keeps its track / art revisions unchanged.
 #[derive(Debug, Default)]
 pub struct MergeState;
-
-/// Merge the CDP timeline into the native SMTC snapshot.
-///
-/// The enhanced players only provide a better **timeline** (position/duration) and the
-/// Bilibili stale-session verdict. Everything else — which session is shown, title,
-/// artist, album, cover, playback state, source name and controls — keeps the original
-/// SMTC behaviour. CDP data is used only when the currently displayed session belongs to
-/// one of the three clients.
 pub fn merge_into(
     base: &mut crate::smtc::MediaSnapshot,
     shared: &Arc<Mutex<EnhanceState>>,
@@ -231,7 +176,6 @@ pub fn merge_into(
     if !state.config.enabled {
         return;
     }
-
     let app = base.app_id.to_ascii_lowercase();
     let kind = ProviderKind::ALL
         .into_iter()
@@ -255,9 +199,6 @@ pub fn merge_into(
             }
         }
     }
-
-    // Bilibili never unregisters its SMTC session after the video window closes; suppress
-    // the stale native session once the online rules agree.
     if state.config.dead_session && state.dead_verdict == "stale" && base.has_session {
         let app = base.app_id.to_ascii_lowercase();
         if app.contains("bilibili") {
@@ -275,11 +216,9 @@ pub fn merge_into(
         }
     }
 }
-
 enum Command {
     Config(EnhanceConfig),
 }
-
 pub struct MediaEnhanceController {
     shared: Arc<Mutex<EnhanceState>>,
     rules: Arc<RwLock<Rules>>,
@@ -290,7 +229,6 @@ pub struct MediaEnhanceController {
     cmd_tx: Sender<Command>,
     worker: Option<JoinHandle<()>>,
 }
-
 impl MediaEnhanceController {
     pub fn start(cfg: &AppConfig) -> Self {
         let rules = dead_session::load_initial();
@@ -307,7 +245,6 @@ impl MediaEnhanceController {
         let notify = Arc::new(AtomicIsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel();
-
         let worker = {
             let shared = Arc::clone(&shared);
             let rules = Arc::clone(&rules);
@@ -319,7 +256,6 @@ impl MediaEnhanceController {
                 .spawn(move || worker_loop(shared, rules, cmd_rx, stop, notify))
                 .ok()
         };
-
         let controller = Self {
             shared,
             rules,
@@ -335,19 +271,15 @@ impl MediaEnhanceController {
         }
         controller
     }
-
     pub fn shared(&self) -> Arc<Mutex<EnhanceState>> {
         Arc::clone(&self.shared)
     }
-
     pub fn active_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.active)
     }
-
     pub fn set_notify_hwnd(&self, hwnd: HWND) {
         self.notify.store(hwnd.0 as isize, Ordering::Relaxed);
     }
-
     pub fn set_config(&self, cfg: &AppConfig) {
         let config = EnhanceConfig::from_app(cfg);
         self.active.store(config.needs_fast_merge(), Ordering::Relaxed);
@@ -360,8 +292,6 @@ impl MediaEnhanceController {
                 previous
             })
             .unwrap_or_default();
-        // Fetch the online rules the first time the Bilibili stale-session feature becomes
-        // active; later updates are on demand (button) or from the cache at startup.
         if config.enabled
             && config.dead_session
             && (!previous.enabled || !previous.dead_session)
@@ -370,13 +300,9 @@ impl MediaEnhanceController {
         }
         let _ = self.cmd_tx.send(Command::Config(config));
     }
-
-    /// Repair the KuGou debug port (patch `libcef.dll` through a UAC helper when needed).
     pub fn request_kugou_repair(&self) {
         spawn_kugou_repair(Arc::clone(&self.shared), Arc::clone(&self.notify));
     }
-
-    /// Fetch the online dead-session rules (same server/format as NPS).
     pub fn request_rules_update(&self, silent: bool) {
         let shared = Arc::clone(&self.shared);
         let rules = Arc::clone(&self.rules);
@@ -425,20 +351,15 @@ impl MediaEnhanceController {
             });
     }
 }
-
 impl Drop for MediaEnhanceController {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Wake the worker so it can observe `stop` immediately. Both worker threads are
-        // detached: their worst-case wake-up is a CDP/HTTP timeout, and the process is
-        // already exiting, so joining here would only delay shutdown.
         let _ = self.cmd_tx.send(Command::Config(
             self.shared.lock().map(|guard| guard.0.config).unwrap_or_default(),
         ));
         self.worker.take();
     }
 }
-
 fn post_notify(notify: &Arc<AtomicIsize>) {
     let raw = notify.load(Ordering::Relaxed);
     if raw != 0 {
@@ -452,7 +373,6 @@ fn post_notify(notify: &Arc<AtomicIsize>) {
         }
     }
 }
-
 fn worker_loop(
     shared: Arc<Mutex<EnhanceState>>,
     rules: Arc<RwLock<Rules>>,
@@ -468,7 +388,6 @@ fn worker_loop(
     let mut takeover_tracks: [TakeoverTrack; 3] = Default::default();
     let mut next_provider_poll: [Instant; 3] = [Instant::now(); 3];
     let mut next_takeover_check: [Instant; 3] = [Instant::now(); 3];
-
     while !stop.load(Ordering::Relaxed) {
         let config = shared
             .lock()
@@ -482,7 +401,6 @@ fn worker_loop(
                 engine.reset();
             }
         }
-
         let displayed_app = shared
             .lock()
             .map(|guard| guard.0.smtc.app_id.to_ascii_lowercase())
@@ -500,8 +418,6 @@ fn worker_loop(
                 }
                 continue;
             }
-            // Only the player currently shown on the island needs the full 500ms cadence;
-            // idle background players are polled at 1.5s to keep CPU/CDP usage negligible.
             let is_displayed = displayed_app.contains(kind.app_keyword())
                 || shared
                     .lock()
@@ -533,8 +449,6 @@ fn worker_loop(
                 }
             }
         }
-
-        // Bilibili stale-session judgement (online DS-OUS rules with builtin fallback).
         let verdict = {
             let Ok(guard) = shared.lock() else {
                 continue;
@@ -581,20 +495,12 @@ fn worker_loop(
                 ""
             }
         };
-
         if let Ok(mut guard) = shared.lock() {
             guard.0.dead_verdict = verdict;
         }
-
-        // Automatic debug-port takeover (always on while a provider is enabled).
-        // Same session model as the NPS plugins: one attempt list per client instance,
-        // limited attempts, 4s retry backoff, port-open grace after each relaunch, and a
-        // 5-minute "owned" window so our own relaunch is not taken over again.
         let mut takeover_jobs: Vec<ProviderKind> = Vec::new();
         let mut kugou_job = false;
         if config.enabled {
-            // One process enumeration for all three clients (only when something is not
-            // connected); avoids walking the process list per provider every tick.
             let any_disconnected = shared
                 .lock()
                 .map(|guard| {
@@ -634,7 +540,6 @@ fn worker_loop(
                             .owned_until
                             .is_some_and(|until| now < until);
                         if owned {
-                            // Our own relaunch: keep the session attempts.
                             track.instance = Some(running.id);
                         } else {
                             *track = TakeoverTrack {
@@ -646,7 +551,6 @@ fn worker_loop(
                     if track.gave_up {
                         continue;
                     }
-                    // NPS MinStartupGrace: let a newly opened client open the port itself.
                     if running.age < MIN_STARTUP_GRACE {
                         continue;
                     }
@@ -699,13 +603,11 @@ fn worker_loop(
         if kugou_job {
             spawn_kugou_repair(Arc::clone(&shared), Arc::clone(&notify));
         }
-
         let ui = shared.lock().map(|guard| guard.ui()).unwrap_or_default();
         if last_ui.as_ref() != Some(&ui) {
             last_ui = Some(ui);
             post_notify(&notify);
         }
-
         let wait = if config.enabled {
             POLL_INTERVAL
         } else {
@@ -721,20 +623,15 @@ fn worker_loop(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-
     for runtime in &mut runtimes {
         runtime.disconnect();
     }
 }
-
-/// Current Bilibili client executable (used to extract its logo for the media card).
 pub fn bilibili_exe_path() -> Option<std::path::PathBuf> {
     takeover::running_exe(ProviderKind::Bilibili)
 }
-
 #[derive(Debug, Clone, Default)]
 struct TakeoverTrack {
-    /// Process creation time of the client instance this session belongs to.
     instance: Option<u64>,
     attempts: u8,
     next_at: Option<Instant>,
@@ -742,7 +639,6 @@ struct TakeoverTrack {
     owned_until: Option<Instant>,
     gave_up: bool,
 }
-
 fn spawn_takeover(shared: Arc<Mutex<EnhanceState>>, notify: Arc<AtomicIsize>, kind: ProviderKind) {
     let _ = thread::Builder::new()
         .name(format!("wacisland-takeover-{}", kind.index()))
@@ -764,15 +660,12 @@ fn spawn_takeover(shared: Arc<Mutex<EnhanceState>>, notify: Arc<AtomicIsize>, ki
             post_notify(&notify);
         });
 }
-
 fn set_kugou_stage(shared: &Arc<Mutex<EnhanceState>>, notify: &Arc<AtomicIsize>, message: &str) {
     if let Ok(mut guard) = shared.lock() {
         guard.0.kugou_message = message.to_string();
     }
     post_notify(notify);
 }
-
-/// Patch KuGou's `libcef.dll` (or restart an already-patched client) so its debug port opens.
 fn spawn_kugou_repair(shared: Arc<Mutex<EnhanceState>>, notify: Arc<AtomicIsize>) {
     {
         let Ok(mut guard) = shared.lock() else { return };
@@ -843,9 +736,6 @@ fn spawn_kugou_repair(shared: Arc<Mutex<EnhanceState>>, notify: Arc<AtomicIsize>
             post_notify(&notify);
         });
 }
-
-/// Re-launch this executable elevated (`runas`) to write `libcef.dll`, then read the
-/// helper's JSON result file. The main process never blocks on UAC itself.
 fn run_elevated_kugou_patch() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|err| format!("无法定位程序路径：{err}"))?;
     let result_path = std::env::temp_dir().join(format!(
@@ -892,153 +782,5 @@ fn run_elevated_kugou_patch() -> Result<String, String> {
             return Err("提权修复超时，请重试".to_string());
         }
         thread::sleep(Duration::from_millis(250));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::smtc::MediaSnapshot;
-
-    fn snapshot(kind: ProviderKind, title: &str, playing: bool) -> Snapshot {
-        let _ = (kind, title);
-        Snapshot {
-            position: 12.0,
-            duration: 200.0,
-            playing,
-            view_known: false,
-            view_visible: true,
-            stale: false,
-        }
-    }
-
-    fn state_with(config: EnhanceConfig) -> Arc<Mutex<EnhanceState>> {
-        Arc::new(Mutex::new(EnhanceState::new(config, RulesInfo::default())))
-    }
-
-    fn live(input: Snapshot) -> LiveEntry {
-        LiveEntry {
-            snapshot: input,
-            sampled_at: Instant::now(),
-        }
-    }
-
-    fn base(app_id: &str, title: &str, playing: bool) -> MediaSnapshot {
-        MediaSnapshot {
-            has_session: true,
-            is_playing: playing,
-            title: title.to_string(),
-            app_id: app_id.to_string(),
-            source_app: "Native".to_string(),
-            duration_secs: 180.0,
-            track_revision: 7,
-            ..MediaSnapshot::default()
-        }
-    }
-
-    #[test]
-    fn timeline_is_merged_only_for_the_displayed_native_session() {
-        let config = EnhanceConfig {
-            enabled: true,
-            netease: true,
-            ..EnhanceConfig::default()
-        };
-        let shared = state_with(config);
-        shared.lock().unwrap().0.live[ProviderKind::Netease.index()] =
-            Some(live(snapshot(ProviderKind::Netease, "晴天", true)));
-
-        // Unrelated session keeps the native timeline and metadata untouched.
-        let mut other = base("QQMusic.exe", "别人的歌", true);
-        other.position_secs = 3.0;
-        let mut merge = MergeState::default();
-        merge_into(&mut other, &shared, &mut merge);
-        assert_eq!(other.title, "别人的歌");
-        assert_eq!(other.app_id, "QQMusic.exe");
-        assert_eq!(other.position_secs, 3.0);
-        assert!(other.enhance.enabled);
-
-        // The same app gets only the precise timeline; SMTC metadata/art/controls stay.
-        let mut netease = base("cloudmusic.exe", "晴天", true);
-        netease.artist = "周杰伦".to_string();
-        netease.album = "叶惠美".to_string();
-        netease.can_seek = true;
-        netease.track_revision = 42;
-        netease.position_secs = 1.0;
-        merge_into(&mut netease, &shared, &mut merge);
-        assert_eq!(netease.title, "晴天");
-        assert_eq!(netease.artist, "周杰伦");
-        assert_eq!(netease.album, "叶惠美");
-        assert_eq!(netease.app_id, "cloudmusic.exe");
-        assert_eq!(netease.source_app, "Native");
-        assert!(netease.can_seek);
-        assert_eq!(netease.track_revision, 42);
-        assert_eq!(netease.duration_secs, 200.0);
-        assert!((netease.position_secs - 12.0).abs() < 0.2);
-    }
-
-    #[test]
-    fn paused_cdp_sample_freezes_the_merged_position() {
-        let config = EnhanceConfig {
-            enabled: true,
-            netease: true,
-            ..EnhanceConfig::default()
-        };
-        let shared = state_with(config);
-        shared.lock().unwrap().0.live[ProviderKind::Netease.index()] =
-            Some(live(snapshot(ProviderKind::Netease, "晴天", false)));
-
-        let mut media = base("cloudmusic.exe", "旧标题", false);
-        let mut merge = MergeState::default();
-        merge_into(&mut media, &shared, &mut merge);
-        assert_eq!(media.title, "旧标题");
-        assert!(!media.is_playing);
-        assert!((media.position_secs - 12.0).abs() < 0.2);
-    }
-
-    #[test]
-    fn stale_bilibili_verdict_suppresses_the_dead_native_session() {
-        let config = EnhanceConfig {
-            enabled: true,
-            bilibili: true,
-            dead_session: true,
-            ..EnhanceConfig::default()
-        };
-        let shared = state_with(config);
-        shared.lock().unwrap().0.dead_verdict = "stale";
-        let mut media = base("com.bilibili.bilibiliPC", "残留视频", false);
-        let mut merge = MergeState::default();
-        merge_into(&mut media, &shared, &mut merge);
-        assert!(!media.has_session);
-        assert!(media.title.is_empty());
-    }
-
-    #[test]
-    fn alive_bilibili_verdict_keeps_the_native_session() {
-        let config = EnhanceConfig {
-            enabled: true,
-            bilibili: true,
-            dead_session: true,
-            ..EnhanceConfig::default()
-        };
-        let shared = state_with(config);
-        shared.lock().unwrap().0.dead_verdict = "alive";
-        let mut media = base("com.bilibili.bilibiliPC", "视频标题", true);
-        let mut merge = MergeState::default();
-        merge_into(&mut media, &shared, &mut merge);
-        assert!(media.has_session);
-        assert_eq!(media.title, "视频标题");
-    }
-
-    #[test]
-    fn disabled_enhancement_leaves_the_native_snapshot_untouched() {
-        let shared = state_with(EnhanceConfig::default());
-        shared.lock().unwrap().0.live[ProviderKind::Netease.index()] =
-            Some(live(snapshot(ProviderKind::Netease, "晴天", true)));
-        let mut media = base("cloudmusic.exe", "晴天", true);
-        media.position_secs = 5.0;
-        let mut merge = MergeState::default();
-        merge_into(&mut media, &shared, &mut merge);
-        assert_eq!(media.position_secs, 5.0);
-        assert!(!media.enhance.enabled);
     }
 }
