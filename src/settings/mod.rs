@@ -117,6 +117,7 @@ pub enum DropdownKind {
     ThemeMode,
     AcrylicBorderOpacity,
     ManualScale,
+    LyricBoostScale,
     ExpandTrigger,
     ExpandDelay,
     CollapseTrigger,
@@ -164,6 +165,7 @@ impl DropdownKind {
                 "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%",
             ],
             Self::ManualScale => &["100%", "125%", "150%", "175%", "200%", "225%", "250%"],
+            Self::LyricBoostScale => &["100%", "110%", "125%", "150%", "175%"],
             Self::ExpandTrigger => &["悬停展开", "点击展开"],
             Self::ExpandDelay => &["0 ms", "50 ms", "100 ms", "150 ms", "200 ms", "300 ms", "500 ms", "800 ms"],
             Self::CollapseTrigger => &["离开后收缩", "点击岛外收缩"],
@@ -267,6 +269,13 @@ impl DropdownKind {
                 200 => 4,
                 225 => 5,
                 250 => 6,
+                _ => 0,
+            },
+            Self::LyricBoostScale => match cfg.lyric_boost_percent {
+                110 => 1,
+                125 => 2,
+                150 => 3,
+                175 => 4,
                 _ => 0,
             },
             Self::ExpandTrigger => {
@@ -430,6 +439,14 @@ impl DropdownKind {
                 let v = pcts.get(idx).copied().unwrap_or(100);
                 if cfg.manual_scale_percent != v {
                     cfg.manual_scale_percent = v;
+                    return true;
+                }
+            }
+            Self::LyricBoostScale => {
+                let pcts = [100u32, 110, 125, 150, 175];
+                let v = pcts.get(idx).copied().unwrap_or(125);
+                if cfg.lyric_boost_percent != v {
+                    cfg.lyric_boost_percent = v;
                     return true;
                 }
             }
@@ -767,6 +784,7 @@ pub enum ResetField {
     IdleContent,
     IdleDateTime,
     LyricsEnabled,
+    LyricBoost,
     WordByWordLyrics,
     DualLineLyrics,
     LyricsOffset,
@@ -882,6 +900,8 @@ impl ResetField {
                     || cfg.idle_time_style != def.idle_time_style
             }
             Self::LyricsEnabled => cfg.lyrics_enabled != def.lyrics_enabled,
+            Self::LyricBoost => cfg.lyric_boost_enabled != def.lyric_boost_enabled
+                || cfg.lyric_boost_percent != def.lyric_boost_percent,
             Self::WordByWordLyrics => cfg.word_by_word_lyrics != def.word_by_word_lyrics,
             Self::DualLineLyrics => cfg.dual_line_lyrics != def.dual_line_lyrics,
             Self::LyricsOffset => (cfg.lyrics_offset_secs - def.lyrics_offset_secs).abs() > 0.01,
@@ -1039,6 +1059,10 @@ impl ResetField {
                 cfg.idle_time_style = def.idle_time_style;
             }
             Self::LyricsEnabled => cfg.lyrics_enabled = def.lyrics_enabled,
+            Self::LyricBoost => {
+                cfg.lyric_boost_enabled = def.lyric_boost_enabled;
+                cfg.lyric_boost_percent = def.lyric_boost_percent;
+            }
             Self::WordByWordLyrics => cfg.word_by_word_lyrics = def.word_by_word_lyrics,
             Self::DualLineLyrics => cfg.dual_line_lyrics = def.dual_line_lyrics,
             Self::LyricsOffset => cfg.lyrics_offset_secs = def.lyrics_offset_secs,
@@ -1179,6 +1203,7 @@ pub enum ControlId {
     ToggleSmtcAutoSelect,
     ToggleVisualizer,
     ToggleLyricsEnabled,
+    ToggleLyricBoost,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
     ToggleMousePassthrough,
@@ -1701,6 +1726,7 @@ impl SettingsWindow {
                     | ControlId::ToggleSmtcAutoSelect
                     | ControlId::ToggleVisualizer
                     | ControlId::ToggleLyricsEnabled
+                    | ControlId::ToggleLyricBoost
                     | ControlId::ToggleWordByWordLyrics
                     | ControlId::ToggleDualLineLyrics
                     | ControlId::ToggleMousePassthrough
@@ -2313,6 +2339,11 @@ impl SettingsWindow {
                 cfg.lyrics_enabled = !cfg.lyrics_enabled;
 
                 logger::info("SETTINGS", &format!("Lyrics enabled -> {}", cfg.lyrics_enabled));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleLyricBoost => {
+                cfg.lyric_boost_enabled = !cfg.lyric_boost_enabled;
+                logger::info("SETTINGS", &format!("Lyric boost -> {} ({}%)", cfg.lyric_boost_enabled, cfg.lyric_boost_percent));
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleWordByWordLyrics => {
@@ -3983,7 +4014,9 @@ impl SettingsWindow {
             GlassMaterial::Solid => 1.0,
         };
         let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
-        let row_count = material_rows + 4.0 + scale_rows;
+        // The lyric boost toggle is always drawn; its ratio dropdown only appears when enabled.
+        let boost_rows = if cfg.lyric_boost_enabled { 2.0 } else { 1.0 };
+        let row_count = material_rows + 4.0 + scale_rows + boost_rows;
         let row_h = if row_count >= 9.0 { 41.0 } else { 44.0 };
         let card = Rect {
             x: cx,
@@ -4318,6 +4351,41 @@ impl SettingsWindow {
                 theme, &self.fmt_nav,
             );
             self.push_reset_btn(r7, ResetField::ManualScale, cfg, theme);
+            idx += 1.0;
+        }
+
+        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+        let r8 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r8, IconKind::AutoScale,
+            "播放歌词时放大灵动岛",
+            "播放且识别到歌词时平滑放大灵动岛与歌词，暂停后自动恢复",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+        );
+        let t8 = Rect { x: r8.x + r8.w - 78.0, y: r8.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        self.zones.push(HitZone { id: ControlId::ToggleLyricBoost, rect: t8 });
+        draw_toggle(&self.dc, t8, cfg.lyric_boost_enabled, self.hovered == Some(ControlId::ToggleLyricBoost), theme);
+        self.push_reset_btn(r8, ResetField::LyricBoost, cfg, theme);
+        idx += 1.0;
+
+        if cfg.lyric_boost_enabled {
+            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
+            let r9 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, r9, IconKind::Scale,
+                "歌词放大倍率",
+                "在基础尺寸之上叠加的额外比例",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+            );
+            let dd_boost = Rect { x: r9.x + r9.w - 172.0, y: r9.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
+            self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::LyricBoostScale), rect: dd_boost });
+            draw_dropdown(
+                &self.dc, &mut self.svg, dd_boost,
+                DropdownKind::LyricBoostScale.options()[DropdownKind::LyricBoostScale.selected_index(cfg)],
+                matches!(self.open_dropdown, Some((DropdownKind::LyricBoostScale, _))),
+                self.hovered == Some(ControlId::Dropdown(DropdownKind::LyricBoostScale)),
+                theme, &self.fmt_nav,
+            );
         }
     }
 

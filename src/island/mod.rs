@@ -482,6 +482,10 @@ pub struct IslandWindow {
     height_spring: Spring,
     radius_spring: Spring,
     morph_spring: Spring,
+    /// 0..=1 spring driving the visual size boost; retargeted by playback/lyric state.
+    lyric_boost_spring: Spring,
+    /// Grace deadline for brief lyric gaps so the size does not pulse on each interlude.
+    lyric_boost_grace_until: Option<Instant>,
     pager: SessionPager,
     cover_transition: f32,
     track_blur_pulse: f32,
@@ -760,6 +764,8 @@ impl IslandWindow {
                 height_spring: Spring::new(init_h, k, bounce),
                 radius_spring: Spring::new(init_r, k, bounce),
                 morph_spring: Spring::new(0.0, k * 1.05, 0.0),
+                lyric_boost_spring: Spring::new(0.0, k * 0.8, 0.0),
+                lyric_boost_grace_until: None,
                 pager: SessionPager::new(k, bounce),
                 cover_transition: 0.0,
                 track_blur_pulse: 0.0,
@@ -1483,6 +1489,7 @@ impl IslandWindow {
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
+            || self.lyric_boost_spring.is_active(0.001)
             || self.clipboard_cat_pos.is_active(0.002)
             || self.clipboard_cat_alpha.is_active(0.002)
             || self.pager.is_active()
@@ -2662,6 +2669,27 @@ impl IslandWindow {
         let monitor_width = self.monitor_w_px as f32 / (self.dpi / 96.0);
         let mon_w_dip = monitor_width.max(MIN_CANVAS_W_DIP);
         let has_active_lyric_slot = cfg.lyrics_enabled && !self.lyric_current.is_empty();
+        let wanted = cfg.lyric_boost_enabled
+            && media.has_session
+            && media.is_playing
+            && has_active_lyric_slot;
+        if wanted {
+            self.lyric_boost_grace_until = None;
+        } else if self.lyric_boost_spring.target > 0.5 {
+            match self.lyric_boost_grace_until {
+                None => self.lyric_boost_grace_until = Some(now + Duration::from_millis(700)),
+                Some(deadline) if now >= deadline => {
+                    self.lyric_boost_grace_until = None;
+                    self.lyric_boost_spring.set_target(0.0);
+                }
+                _ => {}
+            }
+        } else {
+            self.lyric_boost_grace_until = None;
+        }
+        if wanted && self.lyric_boost_spring.target < 0.5 {
+            self.lyric_boost_spring.set_target(1.0);
+        }
         // Always keep title width cached so expanded-state ellipsis stabilization knows if title overflows
         if !side_mode && media.has_session && !media.title.trim().is_empty() {
             let _ = self.renderer.measure_compact_title_width(gpu, &media.title);
@@ -2939,7 +2967,7 @@ impl IslandWindow {
             self.side_lyric_scroll_since = None;
             (0.0, false)
         };
-        let (mut target_w, target_h, target_r, target_morph) = if self.active_banner.is_some() {
+        let (mut target_w, mut target_h, mut target_r, target_morph) = if self.active_banner.is_some() {
             (self.banner_width.max(self.banner_min_width), 36.0, 18.0, 0.0)
         } else if let Some(ref notif) = self.active_toast {
             let max_toast_w = if side_mode { SIDE_CANVAS_W - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
@@ -2954,6 +2982,14 @@ impl IslandWindow {
             // A changing lyric must not move the endpoints under the captured pointer.
             target_w = self.width_spring.target;
         }
+
+        // Lyric boost scales the visual target in DIP space. The existing springs then
+        // animate into it smoothly, exactly like expand/collapse morphs do.
+        let boost_factor = 1.0
+            + (cfg.lyric_boost_percent as f32 / 100.0 - 1.0) * self.lyric_boost_spring.value;
+        target_w *= boost_factor;
+        target_h *= boost_factor;
+        target_r *= boost_factor;
 
         if (self.width_spring.target - target_w).abs() > 0.25 {
             self.width_approaching_from_above = self.width_spring.value > target_w;
@@ -2983,6 +3019,7 @@ impl IslandWindow {
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
+        let a5 = self.lyric_boost_spring.update(dt, 0.001);
         let a_clip_pos = self.clipboard_cat_pos.update(dt, 0.002);
         let a_clip_alpha = self.clipboard_cat_alpha.update(dt, 0.002);
         let (widget_anim_frame, widget_anim_active) = self.widget_anim.update(
@@ -2995,10 +3032,18 @@ impl IslandWindow {
             dt,
             self.motion_enabled,
         );
+        // Switch glyph size at the spring midpoint so the font jump is masked by
+        // the already-visible size change, rather than happening at frame zero.
+        let want_big_lyrics = self.lyric_boost_spring.value > 0.5;
+        if self.renderer.lyric_boost_active() != want_big_lyrics {
+            self.renderer.set_lyric_boost(want_big_lyrics);
+            self.dirty = true;
+        }
         let morph_active = a1
             || a2
             || a3
             || a4
+            || a5
             || a_clip_pos
             || a_clip_alpha
             || pager_active

@@ -50,6 +50,9 @@ pub const LYRIC_GAP_RIGHT_PLAIN: f32 = 8.5;
 /// Visual optical-center compensation for Microsoft YaHei UI CJK/Latin metrics inside compact pill.
 const LYRIC_TEXT_OPTICAL_Y_OFFSET: f32 = -0.35;
 const NEUTRAL_ACCENT: [f32; 3] = [0.34, 0.74, 1.0];
+/// Lyric glyph scale used while the boost spring is past its midpoint. Width
+/// measurement keeps base formats so the boost never grows the canvas.
+const LYRIC_BOOST_FACTOR: f32 = 1.25;
 const LYRIC_BLUR_PAD_X: f32 = 10.0;
 const LYRIC_BLUR_LANE_H: f32 = COMPACT_PILL_H;
 const COMPACT_ART_SIZE: f32 = 18.0;
@@ -1032,6 +1035,12 @@ pub struct IslandRenderer {
     fmt_compact_lyric_leading: IDWriteTextFormat,
     fmt_dual_lyric_primary: IDWriteTextFormat,
     fmt_dual_lyric_secondary: IDWriteTextFormat,
+    /// Enlarged lyric formats used for drawing only; measurement stays on base formats.
+    fmt_compact_lyric_big: IDWriteTextFormat,
+    fmt_compact_lyric_leading_big: IDWriteTextFormat,
+    fmt_dual_lyric_primary_big: IDWriteTextFormat,
+    fmt_dual_lyric_secondary_big: IDWriteTextFormat,
+    lyric_boost_active: bool,
     fmt_idle_time: IDWriteTextFormat,
     fmt_idle_sub: IDWriteTextFormat,
     fmt_exp_title: IDWriteTextFormat,
@@ -1146,6 +1155,39 @@ impl IslandRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
+        // Enlarged lyric formats: identical family/weight/alignment, only the size is scaled.
+        let fmt_compact_lyric_big = gpu.create_text_format(
+            font,
+            11.5 * LYRIC_BOOST_FACTOR,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_compact_lyric_leading_big = gpu.create_text_format(
+            font,
+            11.5 * LYRIC_BOOST_FACTOR,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_dual_lyric_primary_big = gpu.create_text_format(
+            font,
+            11.2 * LYRIC_BOOST_FACTOR,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let fmt_dual_lyric_secondary_big = gpu.create_text_format(
+            font,
+            8.6 * LYRIC_BOOST_FACTOR,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
         let fmt_idle_time = gpu.create_text_format(
             font,
             11.6,
@@ -1243,6 +1285,11 @@ impl IslandRenderer {
             fmt_compact_lyric_leading,
             fmt_dual_lyric_primary,
             fmt_dual_lyric_secondary,
+            fmt_compact_lyric_big,
+            fmt_compact_lyric_leading_big,
+            fmt_dual_lyric_primary_big,
+            fmt_dual_lyric_secondary_big,
+            lyric_boost_active: false,
             fmt_idle_time,
             fmt_idle_sub,
             fmt_exp_title,
@@ -2216,6 +2263,32 @@ impl IslandRenderer {
         false
     }
 
+    pub fn lyric_boost_active(&self) -> bool {
+        self.lyric_boost_active
+    }
+
+    /// Toggles enlarged lyric glyphs. Only flips a flag and drops the per-character
+    /// layout cache; no GPU resources are touched.
+    pub fn set_lyric_boost(&mut self, active: bool) {
+        if self.lyric_boost_active == active {
+            return;
+        }
+        self.lyric_boost_active = active;
+        // Cluster layouts were built from the previous format and must be rebuilt.
+        self.wave_in_cache = CachedWaveLayout::default();
+        self.wave_out_cache = CachedWaveLayout::default();
+    }
+
+    /// Picks the draw format by boost state. Width measurement must always use base.
+    /// Associated fn so it borrows only the two named fields, leaving caches mutable.
+    fn lyric_fmt<'a>(
+        active: bool,
+        base: &'a IDWriteTextFormat,
+        big: &'a IDWriteTextFormat,
+    ) -> &'a IDWriteTextFormat {
+        if active { big } else { base }
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> HitTarget {
         let layout = &self.layout;
         if !layout.contains(x, y, 0.0) {
@@ -2677,19 +2750,24 @@ impl IslandRenderer {
         // Pre-sync cached per-character DirectWrite cluster metrics for wave modes AND Karaoke scan (zero per-frame alloc).
         // When the previous `current` line becomes `outgoing`, swap caches in O(1) to avoid rebuilding its DirectWrite layout on frame 0!
         if has_lyric && lyric_alpha > 0.01 {
+            // Cluster metrics must use the same format as drawing, otherwise glyph
+            // positions drift from the rendered text when boost is active.
+            let leading_fmt = Self::lyric_fmt(
+                self.lyric_boost_active,
+                &self.fmt_compact_lyric_leading,
+                &self.fmt_compact_lyric_leading_big,
+            );
             if lyrics.transitioning && is_wave_mode {
                 if let LyricContent::Text(out_txt) = lyrics.outgoing {
                     if self.wave_out_cache.text != out_txt && self.wave_in_cache.text == out_txt {
                         std::mem::swap(&mut self.wave_out_cache, &mut self.wave_in_cache);
                     }
-                    self.wave_out_cache
-                        .sync(gpu, &self.fmt_compact_lyric_leading, out_txt);
+                    self.wave_out_cache.sync(gpu, leading_fmt, out_txt);
                 }
             }
             if (lyrics.transitioning && is_wave_mode) || lyrics.karaoke_scan.is_some() {
                 if let LyricContent::Text(in_txt) = lyrics.current {
-                    self.wave_in_cache
-                        .sync(gpu, &self.fmt_compact_lyric_leading, in_txt);
+                    self.wave_in_cache.sync(gpu, leading_fmt, in_txt);
                 }
             }
             if !lyrics.transitioning && !self.wave_out_cache.clusters.is_empty() {
@@ -3719,10 +3797,13 @@ impl IslandRenderer {
                                     D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
                                 );
                             }
-                        } else if cached {
-                            draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, &self.fmt_compact_lyric, rect, &self.solid_brush);
                         } else {
-                            draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                            let fmt = Self::lyric_fmt(self.lyric_boost_active, &self.fmt_compact_lyric, &self.fmt_compact_lyric_big);
+                            if cached {
+                                draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, fmt, rect, &self.solid_brush);
+                            } else {
+                                draw_text_no_snap(dc, text, fmt, rect, &self.solid_brush);
+                            }
                         }
                         // Pass 2: crisp bright Karaoke highlight clipped strictly to [line_left .. scan_x]
                         if scan_dx > 0.25 {
@@ -3746,10 +3827,13 @@ impl IslandRenderer {
                                         D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
                                     );
                                 }
-                            } else if cached {
-                                draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, &self.fmt_compact_lyric, rect, &self.solid_brush);
                             } else {
-                                draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                                let fmt = Self::lyric_fmt(self.lyric_boost_active, &self.fmt_compact_lyric, &self.fmt_compact_lyric_big);
+                                if cached {
+                                    draw_text_utf16_no_snap(dc, &self.cached_lyric_utf16, fmt, rect, &self.solid_brush);
+                                } else {
+                                    draw_text_no_snap(dc, text, fmt, rect, &self.solid_brush);
+                                }
                             }
                             unsafe {
                                 dc.PopAxisAlignedClip();
@@ -3761,16 +3845,17 @@ impl IslandRenderer {
                 unsafe {
                     self.solid_brush.SetColor(&rgba(tone, tone, tone, alpha));
                 }
+                let fmt = Self::lyric_fmt(self.lyric_boost_active, &self.fmt_compact_lyric, &self.fmt_compact_lyric_big);
                 if cached {
                     draw_text_utf16_no_snap(
                         dc,
                         &self.cached_lyric_utf16,
-                        &self.fmt_compact_lyric,
+                        fmt,
                         rect,
                         &self.solid_brush,
                     );
                 } else {
-                    draw_text_no_snap(dc, text, &self.fmt_compact_lyric, rect, &self.solid_brush);
+                    draw_text_no_snap(dc, text, fmt, rect, &self.solid_brush);
                 }
             }
             LyricContent::Countdown => {
@@ -4520,6 +4605,8 @@ impl IslandRenderer {
         let lane_center_x = lane.x + lane.w * 0.5;
         let incoming_x = lane_center_x + lyrics.horizontal_offset;
         let lane_center_y = lane.y + lane.h * 0.5;
+        let dual_fmt = Self::lyric_fmt(self.lyric_boost_active, &self.fmt_dual_lyric_primary, &self.fmt_dual_lyric_primary_big);
+        let dual_sec_fmt = Self::lyric_fmt(self.lyric_boost_active, &self.fmt_dual_lyric_secondary, &self.fmt_dual_lyric_secondary_big);
         unsafe {
             dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
@@ -4538,7 +4625,7 @@ impl IslandRenderer {
                     if let LyricContent::Text(out_txt) = lyrics.outgoing {
                         let out_a = 0.97 * alpha * (1.0 - smoothstep(0.0, 0.55, s));
                         self.draw_dual_text_scaled(
-                            dc, out_txt, &self.fmt_dual_lyric_primary, tone, out_a,
+                            dc, out_txt, dual_fmt, tone, out_a,
                             lane_center_x, lerp(y_line1, lane.y - 2.0, s), 1.0, None,
                         );
                     }
@@ -4546,14 +4633,14 @@ impl IslandRenderer {
                         let scale = lerp(8.6 / 11.2, 1.0, s);
                         let cur_a = lerp(0.66, 0.97, s) * alpha;
                         self.draw_dual_text_scaled(
-                            dc, cur_txt, &self.fmt_dual_lyric_primary, tone, cur_a,
+                            dc, cur_txt, dual_fmt, tone, cur_a,
                             incoming_x, lerp(y_line2, y_line1, s), scale, lyrics.karaoke_scan,
                         );
                     }
                     if let Some(sec_txt) = lyrics.secondary {
                         let sec_a = 0.66 * alpha * smoothstep(0.15, 0.85, s);
                         self.draw_dual_text_scaled(
-                            dc, sec_txt, &self.fmt_dual_lyric_secondary, tone, sec_a,
+                            dc, sec_txt, dual_sec_fmt, tone, sec_a,
                             incoming_x, lerp(lane.y + 36.5, y_line2, s), 1.0, None,
                         );
                     }
@@ -4565,25 +4652,25 @@ impl IslandRenderer {
                     let in_dy = 13.0 * (1.0 - s);
                     if let LyricContent::Text(out_txt) = lyrics.outgoing {
                         self.draw_dual_text_scaled(
-                            dc, out_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * out_a,
+                            dc, out_txt, dual_fmt, tone, 0.97 * out_a,
                             lane_center_x, y_line1 + out_dy, 1.0, None,
                         );
                     }
                     if let Some(out_sec) = lyrics.outgoing_secondary {
                         self.draw_dual_text_scaled(
-                            dc, out_sec, &self.fmt_dual_lyric_secondary, tone, 0.66 * out_a,
+                            dc, out_sec, dual_sec_fmt, tone, 0.66 * out_a,
                             lane_center_x, y_line2 + out_dy, 1.0, None,
                         );
                     }
                     if let LyricContent::Text(cur_txt) = lyrics.current {
                         self.draw_dual_text_scaled(
-                            dc, cur_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * in_a,
+                            dc, cur_txt, dual_fmt, tone, 0.97 * in_a,
                             incoming_x, y_line1 + in_dy, 1.0, lyrics.karaoke_scan,
                         );
                     }
                     if let Some(sec_txt) = lyrics.secondary {
                         self.draw_dual_text_scaled(
-                            dc, sec_txt, &self.fmt_dual_lyric_secondary, tone, 0.66 * in_a,
+                            dc, sec_txt, dual_sec_fmt, tone, 0.66 * in_a,
                             incoming_x, y_line2 + in_dy, 1.0, None,
                         );
                     }
@@ -4592,38 +4679,38 @@ impl IslandRenderer {
                 // Non-carousel transition modes in dual-line layout
                 if let LyricContent::Text(out_txt) = lyrics.outgoing {
                     self.draw_dual_text_scaled(
-                        dc, out_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * alpha * kin_out.alpha,
+                        dc, out_txt, dual_fmt, tone, 0.97 * alpha * kin_out.alpha,
                         lane_center_x, y_line1 + kin_out.dy * 0.75, 1.0, None,
                     );
                 }
                 if let Some(out_sec) = lyrics.outgoing_secondary {
                     self.draw_dual_text_scaled(
-                        dc, out_sec, &self.fmt_dual_lyric_secondary, tone, 0.66 * alpha * kin_out.alpha,
+                        dc, out_sec, dual_sec_fmt, tone, 0.66 * alpha * kin_out.alpha,
                         lane_center_x, y_line2 + kin_out.dy * 0.75, 1.0, None,
                     );
                 }
                 if let LyricContent::Text(cur_txt) = lyrics.current {
                     self.draw_dual_text_scaled(
-                        dc, cur_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * alpha * kin_in.alpha,
+                        dc, cur_txt, dual_fmt, tone, 0.97 * alpha * kin_in.alpha,
                         incoming_x, y_line1 + kin_in.dy * 0.75, 1.0, lyrics.karaoke_scan,
                     );
                 }
                 if let Some(sec_txt) = lyrics.secondary {
                     self.draw_dual_text_scaled(
-                        dc, sec_txt, &self.fmt_dual_lyric_secondary, tone, 0.66 * alpha * kin_in.alpha,
+                        dc, sec_txt, dual_sec_fmt, tone, 0.66 * alpha * kin_in.alpha,
                         incoming_x, y_line2 + kin_in.dy * 0.75, 1.0, None,
                     );
                 }
             } else {
                 if let LyricContent::Text(cur_txt) = lyrics.current {
                     self.draw_dual_text_scaled(
-                        dc, cur_txt, &self.fmt_dual_lyric_primary, tone, 0.97 * alpha,
+                        dc, cur_txt, dual_fmt, tone, 0.97 * alpha,
                         incoming_x, y_line1, 1.0, lyrics.karaoke_scan,
                     );
                 }
                 if let Some(sec_txt) = lyrics.secondary {
                     self.draw_dual_text_scaled(
-                        dc, sec_txt, &self.fmt_dual_lyric_secondary, tone, 0.66 * alpha,
+                        dc, sec_txt, dual_sec_fmt, tone, 0.66 * alpha,
                         incoming_x, y_line2, 1.0, None,
                     );
                 }

@@ -340,6 +340,10 @@ pub struct AppConfig {
     pub toast_sound: ToastSound,
     pub toast_volume_percent: u32,
     pub lyrics_enabled: bool,
+    /// Enlarge the island and its lyrics while a track with lyrics is playing.
+    pub lyric_boost_enabled: bool,
+    /// Visual size multiplier applied to the island while boost is active (100..=175).
+    pub lyric_boost_percent: u32,
     pub word_by_word_lyrics: bool,
     pub dual_line_lyrics: bool,
     pub lyrics_offset_secs: f32,
@@ -472,6 +476,8 @@ impl Default for AppConfig {
             toast_sound: ToastSound::Telegram,
             toast_volume_percent: 50,
             lyrics_enabled: true,
+            lyric_boost_enabled: false,
+            lyric_boost_percent: 125,
             word_by_word_lyrics: true,
             dual_line_lyrics: false,
             lyrics_offset_secs: 0.0,
@@ -729,6 +735,14 @@ impl AppConfig {
                     .min_by_key(|&&s| s.abs_diff(v))
                     .unwrap_or(&100)
             }
+        };
+        // Lyric boost is a multiplier on the island's visual size.
+        self.lyric_boost_percent = match self.lyric_boost_percent {
+            100 | 110 | 125 | 150 | 175 => self.lyric_boost_percent,
+            v => *[100u32, 110, 125, 150, 175]
+                .iter()
+                .min_by_key(|&&s| s.abs_diff(v))
+                .unwrap_or(&125),
         };
         self.expand_delay_ms = self.expand_delay_ms.min(800);
         self.collapse_delay_ms = self.collapse_delay_ms.min(1500);
