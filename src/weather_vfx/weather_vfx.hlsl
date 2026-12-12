@@ -514,6 +514,53 @@ float4 eval_snow(
 // 模式 0：晴天（日間）— HyperOS 3 晴空藍絲狀捲雲 ＋ 白熾太陽 ＋ 彩虹大日暈環 ＋ 對角光斑
 // ============================================================================
 
+// 攝影級連續物理太陽點擴散函式（Solar PSF）：
+// 過曝柔焦日核 ＋ 洛倫茲連續內日冕 ＋ 廣域米氏大氣前向散射 ＋ 僅位於核心之外的微柔衍射星芒
+// 全程光滑連續衰減＋軟肩壓縮，絕無硬邊同心圓或圓心切線。
+float3 eval_optical_sun(
+    float2 delta,
+    float dist,
+    float angle,
+    float t,
+    float cloud_trans,
+    float warm_shift
+) {
+    float pulse = 0.96 + 0.04 * sin(t * 0.92);
+    float2 dir = delta / max(dist, 1e-4);
+    float2 to_subject = normalize(float2(-0.78, 0.62));
+    float forward_bias = 0.38 + 0.62 * smoothstep(-0.35, 0.72, dot(dir, to_subject));
+
+    // 1. 過曝柔焦太陽本體（高斯內核＋大氣羽化光球，中心自然亮白絕不發灰）
+    float photosphere = smoothstep(0.082, 0.016, dist) * 0.62;
+    float hot_core = exp(-pow(dist / 0.068, 2.0)) * 1.25;
+    float core = (photosphere + hot_core) * cloud_trans;
+
+    // 2. 洛倫茲連續內日冕（Lorentzian Halation：物理長尾漸層，徹底消除洋蔥圈階層）
+    float corona_in = 1.0 / (1.0 + pow(dist / 0.108, 2.35));
+    float corona_mid = 1.0 / (1.0 + pow(dist / 0.245, 2.10));
+    float corona = (corona_in * 0.56 + corona_mid * 0.28) * (0.40 + 0.60 * cloud_trans) * pulse;
+
+    // 3. 廣域米氏前向散射（Mie Atmospheric Wash）
+    float mie = (exp(-dist * 1.95) * 0.38 + exp(-dist * 0.85) * 0.18) * (0.50 + 0.50 * cloud_trans);
+
+    // 4. 外緣攝影衍射柔芒（核心內部平滑歸零，不旋轉、僅隨大氣微幅呼吸）
+    float ray_inner_mask = smoothstep(0.060, 0.22, dist);
+    float spoke6 = pow(abs(cos((angle - 0.30) * 3.0)), 10.0);
+    float spoke12 = pow(abs(cos((angle + 0.18) * 6.0)), 16.0);
+    float breath = 0.88 + 0.12 * sin(t * 0.72 + angle * 2.0);
+    float starburst = (spoke6 * 0.65 + spoke12 * 0.35)
+        * ray_inner_mask * exp(-dist * 2.20) * forward_bias * breath * cloud_trans * 0.36;
+
+    // 5. 真實光譜色溫過渡：純白過曝核 → 溫潤暖白日冕 → 清透天光散射
+    float3 col_core = float3(1.00, 0.996, 0.985);
+    float3 col_corona = lerp(float3(1.00, 0.965, 0.885), float3(1.00, 0.935, 0.810), warm_shift);
+    float3 col_mie = lerp(float3(0.84, 0.92, 1.00), float3(0.95, 0.92, 0.87), warm_shift * 0.50);
+
+    float3 raw = col_core * core + col_corona * (corona + starburst) + col_mie * mie;
+    // Filmic 軟肩動態壓縮：避免高曝中心遭 clamp 硬截斷產生死白平頂邊緣
+    return raw / (1.0 + raw * 0.34);
+}
+
 float4 eval_clear_day(
     float4 base_col,
     float2 dip_pos,
@@ -531,8 +578,8 @@ float4 eval_clear_day(
 
     float3 col_rgb = base_col.rgb;
 
-    // 太陽主光心位於卡片右上方（與 D2D 背景層同心）
-    float2 sun_uv = float2(0.84, 0.17);
+    // 太陽位於右上偏高天際（避開最右角齒輪與右側數據文字，光芒由高空斜灑而下）
+    float2 sun_uv = float2(0.76, 0.09);
     float2 delta = (uv_n - sun_uv) * float2(aspect, 1.0);
     float dist = length(delta);
     float angle = atan2(delta.y, delta.x);
@@ -551,84 +598,77 @@ float4 eval_clear_day(
     float cirrus = cirrus_raw * (0.28 + 0.72 * sky_vert);
 
     float3 sky_tint = lerp(float3(0.22, 0.50, 0.92), float3(0.46, 0.72, 0.99), uv_n.y);
-    float sky_mix = (is_dark > 0.5 ? 0.18 : 0.12) * bg_protect * intensity * edge_fade;
+    float sky_mix = (is_dark > 0.5 ? 0.19 : 0.13) * bg_protect * intensity * edge_fade;
     col_rgb = lerp_premul_tint(col_rgb, sky_tint, sky_mix, out_a);
 
     float sun_lit_cloud = exp(-dist * 1.40);
-    float3 cirrus_col = lerp(float3(0.76, 0.88, 1.0), float3(0.99, 1.0, 1.0), 0.38 + 0.62 * sun_lit_cloud);
+    float3 cirrus_col = lerp(float3(0.78, 0.89, 1.0), float3(1.00, 0.99, 0.97), 0.38 + 0.62 * sun_lit_cloud);
     float cirrus_amt = cirrus * (is_dark > 0.5 ? 0.26 : 0.20) * bg_protect * intensity * edge_fade;
     col_rgb = add_premul_screen(col_rgb, cirrus_col * cirrus_amt, out_a);
 
-    // 2. 右上角高曝純白太陽核心與廣域晴空擴散
-    float pulse = 0.94 + 0.06 * sin(t * 1.1);
-    float sun_core = exp(-dist * 13.5) * 1.12;
-    float sun_bloom = exp(-dist * 3.6) * 0.64 * pulse;
-    float sun_wash = exp(-dist * 1.35) * 0.28;
+    // 2. 攝影級物理太陽核心、洛倫茲日冕與外緣柔芒（100% 連續漸層，零硬邊）
+    float3 solar_light = eval_optical_sun(delta, dist, angle, t, 1.0, 0.15);
 
     // 3. 標誌性大彩虹色散日暈環（HyperOS 3 Chromatic 22° Solar Halo）
-    float halo_r = clamp(aspect * 0.34, 0.58, 0.84);
+    float halo_r = clamp(aspect * 0.33, 0.56, 0.80);
     float2 to_subject = normalize(float2(-0.78, 0.62));
-    float arc_bias = 0.44 + 0.56 * smoothstep(-0.35, 0.72, dot(dir_from_sun, to_subject));
-    float arc_breath = (0.86 + 0.14 * sin(angle * 3.0 - t * 0.24)) * (0.94 + 0.06 * sin(t * 0.85));
+    float arc_bias = 0.40 + 0.60 * smoothstep(-0.35, 0.72, dot(dir_from_sun, to_subject));
+    float arc_breath = (0.88 + 0.12 * sin(angle * 3.0 - t * 0.22)) * (0.95 + 0.05 * sin(t * 0.80));
     float arc_mod = arc_bias * arc_breath;
 
-    float band_r = exp(-pow((dist - (halo_r - 0.044)) / 0.056, 2.0));
-    float band_g = exp(-pow((dist -  halo_r         ) / 0.064, 2.0));
-    float band_b = exp(-pow((dist - (halo_r + 0.048)) / 0.068, 2.0));
-    float band_v = exp(-pow((dist - (halo_r + 0.088)) / 0.064, 2.0));
-    float band_w = exp(-pow((dist - (halo_r - 0.004)) / 0.115, 2.0)) * 0.26;
+    float band_r = exp(-pow((dist - (halo_r - 0.044)) / 0.058, 2.0));
+    float band_g = exp(-pow((dist -  halo_r         ) / 0.066, 2.0));
+    float band_b = exp(-pow((dist - (halo_r + 0.048)) / 0.070, 2.0));
+    float band_v = exp(-pow((dist - (halo_r + 0.088)) / 0.066, 2.0));
+    float band_w = exp(-pow((dist - (halo_r - 0.004)) / 0.120, 2.0)) * 0.24;
 
     float3 rainbow_halo = (
-        float3(1.00, 0.58, 0.50) * band_r * 0.58 +
-        float3(0.92, 0.99, 0.76) * band_g * 0.46 +
-        float3(0.48, 0.78, 1.00) * band_b * 0.60 +
-        float3(0.76, 0.56, 1.00) * band_v * 0.46 +
+        float3(1.00, 0.58, 0.50) * band_r * 0.56 +
+        float3(0.92, 0.99, 0.76) * band_g * 0.44 +
+        float3(0.48, 0.78, 1.00) * band_b * 0.58 +
+        float3(0.76, 0.56, 1.00) * band_v * 0.44 +
         float3(0.94, 0.97, 1.00) * band_w
     ) * arc_mod;
 
-    // 4. 柔和斜向白藍太陽光薄紗
-    float ray1 = 0.5 + 0.5 * sin(angle * 5.0 + t * 0.18 + 0.6);
-    float ray2 = 0.5 + 0.5 * sin(angle * 9.0 - t * 0.14 + 2.3);
-    float rays = pow(saturate(ray1 * 0.58 + ray2 * 0.42), 1.85);
-    float soft_beams = rays * arc_bias * exp(-dist * 1.20) * 0.24;
-
-    // 5. 對角光學鏡頭光斑串（Optical Bokeh Flares）
-    float2 flare_axis = float2(0.45, 0.56) - sun_uv;
-    float2 f1_pos = sun_uv + flare_axis * (0.44 + 0.022 * sin(t * 0.46));
-    float2 f2_pos = sun_uv + flare_axis * (0.88 + 0.028 * cos(t * 0.36));
-    float2 f3_pos = sun_uv + flare_axis * (1.30 + 0.020 * sin(t * 0.54));
+    // 4. 對角光學鏡頭光斑串（極柔失焦 Bokeh Flares，無硬圈）
+    float2 flare_axis = float2(0.42, 0.58) - sun_uv;
+    float2 f1_pos = sun_uv + flare_axis * (0.46 + 0.018 * sin(t * 0.42));
+    float2 f2_pos = sun_uv + flare_axis * (0.90 + 0.022 * cos(t * 0.34));
+    float2 f3_pos = sun_uv + flare_axis * (1.32 + 0.016 * sin(t * 0.50));
 
     float d_f1 = length((uv_n - f1_pos) * float2(aspect, 1.0));
     float d_f2 = length((uv_n - f2_pos) * float2(aspect, 1.0));
     float d_f3 = length((uv_n - f3_pos) * float2(aspect, 1.0));
 
-    float flare1 = exp(-pow(d_f1 / 0.155, 2.0)) * 0.34;
-    float r_f2 = 0.165;
-    float flare2_disk = smoothstep(r_f2 + 0.028, r_f2 - 0.028, d_f2) * 0.21;
-    float flare2_ring = exp(-pow((d_f2 - r_f2) / 0.017, 2.0)) * 0.11;
-    float flare3_disk = smoothstep(0.105, 0.025, d_f3) * 0.12;
-    float flare3_rim  = exp(-pow((d_f3 - 0.095) / 0.018, 2.0)) * 0.09;
+    float flare1 = exp(-pow(d_f1 / 0.165, 2.0)) * 0.26;
+    float r_f2 = 0.160;
+    float flare2_disk = exp(-pow(d_f2 / r_f2, 2.6)) * 0.15;
+    float flare2_ring = exp(-pow((d_f2 - r_f2) / 0.026, 2.0)) * 0.08;
+    float flare3_disk = exp(-pow(d_f3 / 0.095, 2.4)) * 0.10;
+    float flare3_rim  = exp(-pow((d_f3 - 0.092) / 0.024, 2.0)) * 0.06;
 
-    // 6. 頂緣清透日光冰白反光
+    // 5. 頂緣清透日光冰白反光
     float sweep_x = frac(t * 0.11) * 1.6 - 0.3;
     float glint_x = exp(-pow((uv_n.x - sweep_x) * 4.2, 2.0));
     float top_rim = exp(-max(-d_pill_dip, 0.0) * 0.48) * smoothstep(0.40, 0.0, uv_n.y);
-    float rim_glint = top_rim * (0.10 + 0.22 * glint_x);
+    float rim_glint = top_rim * (0.10 + 0.20 * glint_x);
 
-    float strength = (is_dark > 0.5 ? 0.52 : 0.44) * intensity * edge_fade;
+    // 保護高對比前景文字，背景區完整呈現清透陽光
+    float text_safe = lerp(0.34, 1.0, bg_protect);
+    float strength = (is_dark > 0.5 ? 0.82 : 0.66) * intensity * edge_fade * text_safe;
     float3 add_light = (
-        float3(1.00, 1.00, 0.99) * sun_core
-        + float3(1.00, 0.99, 0.96) * sun_bloom
-        + float3(0.84, 0.93, 1.00) * (sun_wash + soft_beams)
-        + rainbow_halo * 0.70
+        solar_light
+        + rainbow_halo * 0.54
         + float3(0.94, 0.98, 1.00) * flare1
         + float3(0.86, 0.94, 1.00) * (flare2_disk + flare2_ring)
         + float3(0.76, 0.90, 1.00) * flare3_disk
         + float3(0.82, 0.72, 1.00) * flare3_rim
     ) * strength
-    + float3(0.92, 0.97, 1.00) * (rim_glint * intensity * edge_fade * 0.45);
+    + float3(0.92, 0.97, 1.00) * (rim_glint * intensity * edge_fade * 0.40);
 
-    col_rgb = add_premul_screen(col_rgb, add_light, out_a);
+    // 微弱螢幕空間抖動消除 8-bit 漸層色帶
+    float dither = (hash12(dip_pos + frac(t) * 13.7) - 0.5) * (1.2 / 255.0);
+    col_rgb = add_premul_screen(col_rgb, max(add_light + dither, 0.0), out_a);
     return float4(col_rgb, out_a);
 }
 
@@ -691,31 +731,35 @@ float4 eval_clear_night(
         );
     }
 
-    // 4. 右上角真實冷月光暈 ＋ 標誌性淡銀藍 22° 月暈環（Lunar Halo）
-    float2 moon_uv = float2(0.84, 0.19);
+    // 4. 右上角連續冷月柔盤（含微弱月海質地與洛倫茲月暈，零硬邊）＋ 淡銀藍 22° 月暈環
+    float2 moon_uv = float2(0.77, 0.13);
     float2 m_delta = (uv_n - moon_uv) * float2(aspect, 1.0);
     float d_moon = length(m_delta);
-    float pulse = 0.93 + 0.07 * sin(t * 0.8);
-    float moon_core_glow = exp(-d_moon * 5.2) * 0.68 * pulse;
-    float moon_outer_glow = exp(-d_moon * 1.65) * 0.28;
+    float pulse = 0.94 + 0.06 * sin(t * 0.8);
+    float moon_disk = smoothstep(0.066, 0.044, d_moon);
+    float maria = 0.88 + 0.12 * fbm3(m_delta * 26.0 + float2(4.2, 7.1));
+    float moon_corona = (1.0 / (1.0 + pow(d_moon / 0.105, 2.3))) * 0.52 * pulse;
+    float moon_outer_glow = exp(-d_moon * 1.65) * 0.24;
 
     float lunar_r = clamp(aspect * 0.28, 0.46, 0.68);
     float lunar_ring_in = exp(-pow((d_moon - (lunar_r - 0.022)) / 0.044, 2.0));
     float lunar_ring_out = exp(-pow((d_moon - (lunar_r + 0.024)) / 0.056, 2.0));
     float lunar_arc = 0.50 + 0.50 * smoothstep(-0.3, 0.7, dot(m_delta / max(d_moon, 1e-4), normalize(float2(-0.75, 0.66))));
     float3 lunar_halo = (
-        float3(0.76, 0.88, 1.00) * lunar_ring_in * 0.36 +
-        float3(0.56, 0.72, 1.00) * lunar_ring_out * 0.26
+        float3(0.76, 0.88, 1.00) * lunar_ring_in * 0.34 +
+        float3(0.56, 0.72, 1.00) * lunar_ring_out * 0.24
     ) * lunar_arc * pulse;
 
     // 5. 頂部與右上極柔冷銀月光輪廓邊
     float rim = exp(-max(-d_pill_dip, 0.0) * 0.46) * smoothstep(0.60, 0.0, uv_n.y * 0.8 + (1.0 - uv_n.x) * 0.35);
 
-    float strength = (is_dark > 0.5 ? 0.44 : 0.28) * intensity * edge_fade;
+    float text_safe = lerp(0.36, 1.0, bg_protect);
+    float strength = (is_dark > 0.5 ? 0.62 : 0.42) * intensity * edge_fade * text_safe;
     float3 add_light = (
-        float3(0.90, 0.95, 1.00) * moon_core_glow
+        float3(0.96, 0.98, 1.00) * (moon_disk * maria * 0.88)
+        + float3(0.84, 0.92, 1.00) * moon_corona
         + float3(0.58, 0.76, 1.00) * moon_outer_glow
-        + lunar_halo * 0.52
+        + lunar_halo * 0.48
     ) * strength
     + float3(0.76, 0.88, 1.00) * (rim * 0.20 * intensity * edge_fade);
 
@@ -743,7 +787,7 @@ float4 eval_clouds(
     float bg_protect = calc_bg_protect(base_col.rgb, out_a, is_dark);
 
     float2 cloud_p = float2(uv_n.x * aspect * 1.38, uv_n.y * 1.62);
-    float2 sun_uv = float2(0.84, 0.16);
+    float2 sun_uv = float2(0.76, 0.10);
     float2 sun_delta = (uv_n - sun_uv) * float2(aspect, 1.0);
     float d_sun = length(sun_delta);
     float2 sun_dir = normalize(float2(0.76, -0.65));
@@ -751,9 +795,9 @@ float4 eval_clouds(
     float3 col_rgb = base_col.rgb;
 
     if (!overcast) {
-        // --- 多雲：HyperOS 3 晴藍天空 ＋ 雙層立體蓬鬆積雲海 ＋ 次表面銀邊與雲隙光束 ---
+        // --- 多雲：HyperOS 3 晴藍天空 ＋ 3D 積雲遮蔽物理太陽 ＋ 4-tap 真實雲隙丁達爾光 ---
         float3 sky_blue = lerp(float3(0.20, 0.46, 0.84), float3(0.38, 0.60, 0.88), uv_n.y);
-        col_rgb = lerp_premul_tint(col_rgb, sky_blue, (is_dark > 0.5 ? 0.15 : 0.10) * bg_protect * intensity * edge_fade, out_a);
+        col_rgb = lerp_premul_tint(col_rgb, sky_blue, (is_dark > 0.5 ? 0.16 : 0.11) * bg_protect * intensity * edge_fade, out_a);
 
         float c_far = sample_volumetric_cloud(cloud_p * 0.82 + float2(3.1, 1.4), t, 0.048, 0.36);
         float c_near = sample_volumetric_cloud(cloud_p * 1.32 + float2(11.7, 4.9), t, 0.088, 0.42);
@@ -777,18 +821,41 @@ float4 eval_clouds(
         float3 near_col = lerp(cloud_lo, cloud_hi, saturate(direct_light * 0.78 + height_grad * 0.22));
         col_rgb = lerp_premul_tint(col_rgb, near_col, near_amt * (is_dark > 0.5 ? 0.32 : 0.24) * bg_protect, out_a);
 
-        // 太陽藏於右上雲層後方：雲隙次表面銀邊散射（Silver Lining）＋ 柔和丁達爾雲隙光束
-        float gap = saturate(1.0 - c_near * 0.82);
+        // 雲層物理透光率：雲薄處太陽自然露臉過曝，厚雲飄過時柔和半遮蔽並激發金銀亮邊
+        float2 sun_cp = float2(sun_uv.x * aspect * 1.38, sun_uv.y * 1.62);
+        float c_at_sun = sample_volumetric_cloud(sun_cp * 1.32 + float2(11.7, 4.9), t, 0.088, 0.42);
+        float cloud_trans = clamp(exp(-(c_near * 0.92 + c_at_sun * 0.42) * 1.45), 0.26, 1.0);
         float angle = atan2(sun_delta.y, sun_delta.x);
-        float ray_wave = pow(0.5 + 0.5 * sin(angle * 7.0 + t * 0.16), 2.2) * (0.55 + 0.45 * sin(angle * 13.0 - t * 0.12));
-        float dir_mask = smoothstep(-0.30, 0.65, dot(sun_delta / max(d_sun, 1e-4), normalize(float2(-0.76, 0.65))));
-        float crepuscular = ray_wave * dir_mask * exp(-d_sun * 1.25) * (0.35 + 0.65 * gap);
-        float silver_edge = exp(-d_sun * 1.55) * (pow(saturate(direct_light), 1.6) * c_near * 0.85 + gap * 0.45);
+        float3 solar_light = eval_optical_sun(sun_delta, d_sun, angle, t, cloud_trans, 0.58);
 
-        float3 sun_glow = float3(1.00, 0.96, 0.88) * (silver_edge * 0.44 + crepuscular * 0.28) * sky_mask;
+        // 4-tap 螢幕空間徑向體積雲隙光（真・丁達爾光束隨雲隙飄移開合，徹底取代假風車射線）
+        float god_ray = 0.0;
+        float2 to_sun_uv = sun_uv - uv_n;
+        float ray_inner = smoothstep(0.08, 0.28, d_sun);
+        float dir_mask = smoothstep(-0.28, 0.65, dot(sun_delta / max(d_sun, 1e-4), normalize(float2(-0.76, 0.65))));
+        float2 cloud_drift = float2(-t * 0.088, sin(t * 0.07) * 0.06);
+        [unroll]
+        for (int s = 1; s <= 4; s++) {
+            float k = (float)s * 0.21;
+            float2 sp_uv = uv_n + to_sun_uv * k;
+            float2 sp_cp = float2(sp_uv.x * aspect * 1.38, sp_uv.y * 1.62) * 1.32 + float2(11.7, 4.9);
+            float occl = fbm3(sp_cp + cloud_drift);
+            god_ray += smoothstep(0.68, 0.36, occl) * (1.0 - k * 0.42);
+        }
+        god_ray = (god_ray * 0.25) * ray_inner * dir_mask * exp(-d_sun * 1.18) * (0.42 + 0.58 * (1.0 - c_near * 0.65));
+
+        // 雲緣次表面銀金亮邊（Silver Lining）
+        float silver_edge = exp(-d_sun * 1.60) * pow(saturate(direct_light), 1.50) * c_near * (1.0 - c_near * 0.35);
+
+        float text_safe = lerp(0.32, 1.0, bg_protect);
+        float3 sun_composite = (
+            solar_light * 0.72
+            + float3(1.00, 0.96, 0.87) * (silver_edge * 0.52 + god_ray * 0.34)
+        ) * sky_mask * text_safe;
         // 極輕薄的前景空間穿透雲紗（不遮擋文字，卻讓文字宛如置身雲層之中）
-        float3 fg_veil = cloud_hi * (c_near * 0.055 * sky_mask);
-        col_rgb = add_premul_screen(col_rgb, (sun_glow + fg_veil) * (is_dark > 0.5 ? 1.0 : 0.75), out_a);
+        float3 fg_veil = cloud_hi * (c_near * 0.050 * sky_mask);
+        float dither = (hash12(dip_pos + frac(t) * 17.3) - 0.5) * (1.2 / 255.0);
+        col_rgb = add_premul_screen(col_rgb, max((sun_composite + fg_veil) * (is_dark > 0.5 ? 1.0 : 0.78) + dither, 0.0), out_a);
     } else {
         // --- 陰天：HyperOS 3 低飽和青灰藍 3D 厚重層積陰雲（立體翻湧感） ---
         float3 ov_sky = lerp(float3(0.18, 0.24, 0.33), float3(0.25, 0.31, 0.40), uv_n.y);
