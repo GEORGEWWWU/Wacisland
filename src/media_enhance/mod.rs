@@ -13,6 +13,7 @@ use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA1_ALG_HANDLE}
 use crate::smtc::MediaSnapshot;
 
 pub const NETEASE_PORT: u16 = 9222;
+pub const KUGOU_PORT: u16 = 12233;
 const TICK: Duration = Duration::from_millis(500);
 const IDLE_TICK: Duration = Duration::from_secs(1);
 
@@ -26,7 +27,9 @@ struct Live {
 pub struct EnhanceState {
     pub enabled: bool,
     wanted: bool,
+    wanted_kugou: bool,
     live: Option<Live>,
+    live_kugou: Option<Live>,
 }
 
 #[derive(Default)]
@@ -44,16 +47,14 @@ fn same_track(cdp: &str, smtc: &str) -> bool {
 
 pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _merge: &mut MergeState) {
     let Ok(mut state) = shared.lock() else { return };
-    let is_netease = base.app_id.to_ascii_lowercase().contains("cloudmusic");
+    let app = base.app_id.to_ascii_lowercase();
+    let is_netease = app.contains("cloudmusic");
+    let is_kugou = app.contains("kugou") || app.contains("kgmusic");
     state.wanted = state.enabled && is_netease && base.has_session;
-    if !state.wanted {
-        return;
-    }
-    let Some(live) = state.live.clone() else { return };
-    // Never let a lagging CDP sample overwrite a newly switched track.
-    if !same_track(&live.title, &base.title) {
-        return;
-    }
+    state.wanted_kugou = state.enabled && is_kugou && base.has_session;
+    let live = if state.wanted { state.live.clone() } else if state.wanted_kugou { state.live_kugou.clone() } else { None };
+    let Some(live) = live else { return };
+    if !same_track(&live.title, &base.title) { return; }
     let mut position = live.pos;
     if live.dur > 1.0 {
         position = position.min(live.dur);
@@ -120,6 +121,26 @@ fn decode_chunked(body: &[u8]) -> Option<String> {
         rest = &rest[(size + 2).min(rest.len())..];
     }
     String::from_utf8(out).ok()
+}
+
+fn pick_page_for(port: u16, require: &[&str], exclude: &[&str], include: &[&str]) -> Option<String> {
+    let targets: Vec<TargetRaw> = serde_json::from_str(&http_json(port)?).ok()?;
+    let pages: Vec<TargetRaw> = targets
+        .into_iter()
+        .filter(|target| target.kind == "page" && !target.ws.is_empty())
+        .filter(|target| {
+            let url = target.url.to_ascii_lowercase();
+            require.iter().any(|keyword| url.contains(&keyword.to_ascii_lowercase()))
+                && !exclude.iter().any(|keyword| url.contains(&keyword.to_ascii_lowercase()))
+        })
+        .collect();
+    for keyword in include {
+        let keyword = keyword.to_ascii_lowercase();
+        if let Some(target) = pages.iter().find(|target| target.url.to_ascii_lowercase().contains(&keyword)) {
+            return Some(target.ws.clone());
+        }
+    }
+    pages.first().map(|target| target.ws.clone())
 }
 
 fn pick_page() -> Option<String> {
@@ -353,6 +374,37 @@ impl Player {
         Some(Live { pos: raw.pos + fraction.min(0.95), dur: raw.dur.max(0.0), title: raw.title })
     }
 
+    fn eval_kugou(&mut self) -> Option<String> {
+        if let Some(connection) = self.ws.as_mut() {
+            if let Some(value) = connection.eval(KUGOU) {
+                if let Some(text) = value.as_str() {
+                    return Some(text.to_string());
+                }
+            }
+            self.ws = None;
+        }
+        let url = pick_page_for(KUGOU_PORT, &["kugou", "desktop-popup"], &[], &["desktop-popup", "kugou"])?;
+        let mut connection = Ws::connect(&url)?;
+        let value = connection.eval(KUGOU)?;
+        let text = value.as_str()?.to_string();
+        self.ws = Some(connection);
+        Some(text)
+    }
+
+    fn poll_kugou(&mut self) -> Option<Live> {
+        let text = self.eval_kugou()?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        let title = value.get("filename").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if title.is_empty() { self.reset(); return None; }
+        let number = |key: &str| -> f64 {
+            value.get(key).map_or(0.0, |raw| raw.as_f64().or_else(|| raw.as_str().and_then(|text| text.trim().parse().ok())).unwrap_or(0.0))
+        };
+        let dur_ms = number("duration").max(0.0);
+        let raw = number("progress").max(0.0);
+        let pos_ms = if dur_ms > 0.0 && raw > dur_ms * 2.0 { raw / 10_000.0 } else { raw };
+        Some(Live { pos: (pos_ms / 1000.0).max(0.0), dur: dur_ms / 1000.0, title })
+    }
+
     fn eval_netease(&mut self) -> Option<String> {
         if let Some(connection) = self.ws.as_mut() {
             if let Some(value) = connection.eval(NETEASE) {
@@ -385,7 +437,7 @@ struct Worker {
 
 impl MediaEnhanceController {
     pub fn start(cfg: &AppConfig) -> Self {
-        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, wanted: false, live: None }));
+        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, wanted: false, wanted_kugou: false, live: None, live_kugou: None }));
         let active = Arc::new(AtomicBool::new(cfg.media_enhance_enabled));
         let controller = Self { shared, active, worker: Mutex::new(None) };
         if cfg.media_enhance_enabled {
@@ -420,6 +472,7 @@ impl MediaEnhanceController {
             state.enabled = cfg.media_enhance_enabled;
             if !cfg.media_enhance_enabled {
                 state.live = None;
+                state.live_kugou = None;
             }
         }
         if cfg.media_enhance_enabled { self.ensure_worker() } else { self.stop_worker(true) }
@@ -434,12 +487,15 @@ impl Drop for MediaEnhanceController {
 
 fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, stop: Arc<AtomicBool>) {
     let mut player = Player::new();
+    let mut kugou = Player::new();
     while !stop.load(Ordering::Relaxed) {
-        let (enabled, wanted) = shared.lock().map(|state| (state.enabled, state.wanted)).unwrap_or((false, false));
-        if !enabled || !wanted {
+        let (enabled, wanted, kugou_wanted) = shared.lock().map(|state| (state.enabled, state.wanted, state.wanted_kugou)).unwrap_or((false, false, false));
+        if !enabled || (!wanted && !kugou_wanted) {
             player.reset();
+            kugou.reset();
             if let Ok(mut state) = shared.lock() {
                 state.live = None;
+                state.live_kugou = None;
             }
             // Disabled: block until config changes (zero wakeups). Enabled but no Netease
             // session: only wake once per second, and never touch TCP.
@@ -450,9 +506,11 @@ fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, sto
             }
         }
         let now = Instant::now();
-        let live = player.poll(now);
+        let live = if wanted { player.poll(now) } else { player.reset(); None };
+        let live_kugou = if kugou_wanted { kugou.poll_kugou() } else { kugou.reset(); None };
         if let Ok(mut state) = shared.lock() {
             state.live = live;
+            state.live_kugou = live_kugou;
         }
         match cmd_rx.recv_timeout(TICK) {
             Ok(()) => continue,
@@ -495,3 +553,10 @@ mod tests {
         assert!(!same_track("七里香", "晴天"));
     }
 }
+
+const KUGOU: &str = r#"new Promise(function(resolve){
+var name='wacislandCdp_'+Date.now()+'_'+Math.floor(Math.random()*1e5);var done=false;
+function cleanup(){try{delete window[name];}catch(e){}}
+window[name]=function(data){if(done)return;done=true;cleanup();resolve(typeof data==='string'?data:JSON.stringify(data));};
+try{window.external.SuperCall(864,JSON.stringify({callback:name}));}catch(e){done=true;cleanup();resolve('');}
+setTimeout(function(){if(done)return;done=true;cleanup();resolve('');},2000);})"#;
