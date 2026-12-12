@@ -22,6 +22,7 @@ cbuffer WeatherVfxParams : register(b0) {
     float4 copy_rect;     // (copy_x_px, copy_y_px, 1/copy_tex_w, 1/copy_tex_h)
     float4 copy_bounds;   // (copy_valid_w_px, copy_valid_h_px, corner_r_px, dpi_scale)
     float4 anim_params;   // (time_sec, intensity, is_dark, weather_mode 0..7)
+    float4 extra_params;  // (moon_phase 0..1, reserved, reserved, reserved)
 };
 
 Texture2D<float4> src_tex : register(t0);
@@ -684,7 +685,8 @@ float4 eval_clear_night(
     float intensity,
     float edge_fade,
     float is_dark,
-    float t
+    float t,
+    float moon_phase
 ) {
     float out_a = base_col.a;
     float2 uv_n = dip_pos / max(pill_sz_dip, float2(1.0, 1.0));
@@ -731,39 +733,81 @@ float4 eval_clear_night(
         );
     }
 
-    // 4. 右上角連續冷月柔盤（含微弱月海質地與洛倫茲月暈，零硬邊）＋ 淡銀藍 22° 月暈環
-    float2 moon_uv = float2(0.77, 0.13);
+    // 4. 右上角真實 3D 球面月相（依今日農曆陰晴圓缺渲染，低亮度冷銀＋清晰月海＋暗面地球照，徹底區隔太陽）
+    float2 moon_uv = float2(0.74, 0.21);
     float2 m_delta = (uv_n - moon_uv) * float2(aspect, 1.0);
     float d_moon = length(m_delta);
-    float pulse = 0.94 + 0.06 * sin(t * 0.8);
-    float moon_disk = smoothstep(0.066, 0.044, d_moon);
-    float maria = 0.88 + 0.12 * fbm3(m_delta * 26.0 + float2(4.2, 7.1));
-    float moon_corona = (1.0 / (1.0 + pow(d_moon / 0.105, 2.3))) * 0.52 * pulse;
-    float moon_outer_glow = exp(-d_moon * 1.65) * 0.24;
+    float moon_r = 0.086;
+    float2 m_local = m_delta / moon_r;
+    float r_norm = length(m_local);
 
-    float lunar_r = clamp(aspect * 0.28, 0.46, 0.68);
-    float lunar_ring_in = exp(-pow((d_moon - (lunar_r - 0.022)) / 0.044, 2.0));
-    float lunar_ring_out = exp(-pow((d_moon - (lunar_r + 0.024)) / 0.056, 2.0));
-    float lunar_arc = 0.50 + 0.50 * smoothstep(-0.3, 0.7, dot(m_delta / max(d_moon, 1e-4), normalize(float2(-0.75, 0.66))));
+    // 真實月相光向：phase=0 新月、0.25 上弦（右亮）、0.5 滿月、0.75 下弦（左亮）
+    float phi = moon_phase * 6.2831853;
+    float illum = 0.5 - 0.5 * cos(phi);
+    float3 sun_dir = normalize(float3(sin(phi), 0.18, -cos(phi)));
+
+    float disk_aa = smoothstep(1.035, 0.935, r_norm);
+    float text_safe = lerp(0.32, 1.0, bg_protect);
+
+    float3 moon_body = float3(0.0, 0.0, 0.0);
+    if (disk_aa > 0.001) {
+        float nz = sqrt(max(1.0 - dot(m_local, m_local), 0.0));
+        float3 n_sph = float3(m_local.x, -m_local.y, nz);
+        float ndotl = dot(n_sph, sun_dir);
+
+        // 柔和明暗交界線（Terminator）與粗糙球面邊緣壓暗（Limb Darkening）
+        float lit_mask = smoothstep(-0.08, 0.20, ndotl);
+        float diffuse = (0.72 + 0.28 * saturate(ndotl)) * pow(max(nz, 0.001), 0.26);
+
+        // 雙尺度月海暗斑與微細環形山質地（使滿月與凸月亦保有鮮明月球紋理）
+        float maria_low = fbm3(n_sph.xy * 2.8 + float2(1.4, -0.7));
+        float crater_hi = fbm3(n_sph.xy * 7.6 + float2(5.2, 3.1));
+        float maria_tone = saturate(smoothstep(0.28, 0.72, maria_low) * 0.80 + crater_hi * 0.20);
+        float3 lit_albedo = lerp(float3(0.50, 0.58, 0.74), float3(0.84, 0.90, 0.98), maria_tone);
+
+        // 實體暗面輕度遮蔽背後星塵與銀河，保留微弱冷靛地球照（Earthshine）與纖細暗輪廓
+        float dark_occlude = disk_aa * (1.0 - lit_mask * 0.92) * bg_protect * intensity * edge_fade;
+        col_rgb = lerp_premul_tint(col_rgb, float3(0.04, 0.06, 0.13), dark_occlude * 0.68, out_a);
+
+        // 農曆初一極新月保底極細微光輪廓，避免完全隱身
+        float new_moon_rim = pow(1.0 - nz, 2.2) * smoothstep(-0.22, 0.30, n_sph.x * 0.7 + n_sph.y * 0.7) * (1.0 - smoothstep(0.02, 0.12, illum));
+        float3 earthshine = float3(0.18, 0.26, 0.42) * (0.14 + 0.12 * maria_tone) * (0.45 + 0.55 * (1.0 - nz)) * (1.0 - lit_mask * 0.85);
+        float3 lit_surface = lit_albedo * (lit_mask * diffuse * 0.54);
+        moon_body = (lit_surface + earthshine + float3(0.58, 0.70, 0.90) * (new_moon_rim * 0.28)) * disk_aa;
+    }
+
+    // 克制低亮度貼身冷藍銀微暈（隨月相盈虧縮放，絕不過曝像太陽）
+    float pulse = 0.96 + 0.04 * sin(t * 0.7);
+    float halo_scale = 0.26 + 0.74 * illum;
+    float d_edge = max(d_moon - moon_r * 0.78, 0.0);
+    float moon_glow = exp(-d_edge * 7.2) * 0.17 * halo_scale * pulse;
+    float moon_mist = exp(-d_moon * 2.5) * 0.055 * halo_scale;
+
+    // 淡銀藍 22° 月暈環：輕薄詩意，主要於弦月至滿月浮現
+    float lunar_r = clamp(aspect * 0.26, 0.42, 0.62);
+    float lunar_ring_in = exp(-pow((d_moon - (lunar_r - 0.018)) / 0.040, 2.0));
+    float lunar_ring_out = exp(-pow((d_moon - (lunar_r + 0.020)) / 0.052, 2.0));
+    float lunar_arc = 0.45 + 0.55 * smoothstep(-0.25, 0.75, dot(m_delta / max(d_moon, 1e-4), normalize(float2(-0.72, 0.69))));
     float3 lunar_halo = (
-        float3(0.76, 0.88, 1.00) * lunar_ring_in * 0.34 +
-        float3(0.56, 0.72, 1.00) * lunar_ring_out * 0.24
-    ) * lunar_arc * pulse;
+        float3(0.68, 0.80, 0.98) * lunar_ring_in * 0.22 +
+        float3(0.50, 0.66, 0.96) * lunar_ring_out * 0.14
+    ) * lunar_arc * halo_scale * pulse;
 
-    // 5. 頂部與右上極柔冷銀月光輪廓邊
-    float rim = exp(-max(-d_pill_dip, 0.0) * 0.46) * smoothstep(0.60, 0.0, uv_n.y * 0.8 + (1.0 - uv_n.x) * 0.35);
+    // 5. 頂部與右上極輕冷銀月光輪廓邊
+    float rim = exp(-max(-d_pill_dip, 0.0) * 0.48) * smoothstep(0.58, 0.0, uv_n.y * 0.8 + (1.0 - uv_n.x) * 0.35);
 
-    float text_safe = lerp(0.36, 1.0, bg_protect);
-    float strength = (is_dark > 0.5 ? 0.62 : 0.42) * intensity * edge_fade * text_safe;
+    float strength = (is_dark > 0.5 ? 0.82 : 0.62) * intensity * edge_fade * text_safe;
     float3 add_light = (
-        float3(0.96, 0.98, 1.00) * (moon_disk * maria * 0.88)
-        + float3(0.84, 0.92, 1.00) * moon_corona
-        + float3(0.58, 0.76, 1.00) * moon_outer_glow
-        + lunar_halo * 0.48
+        moon_body
+        + float3(0.64, 0.78, 0.98) * moon_glow
+        + float3(0.46, 0.64, 0.94) * moon_mist
+        + lunar_halo * 0.34
     ) * strength
-    + float3(0.76, 0.88, 1.00) * (rim * 0.20 * intensity * edge_fade);
+    + float3(0.64, 0.78, 0.96) * (rim * 0.11 * halo_scale * intensity * edge_fade);
 
-    col_rgb = add_premul_screen(col_rgb, add_light, out_a);
+    // 8-bit 抗色帶微抖動
+    float dither = (hash12(dip_pos + frac(t) * 19.3) - 0.5) * (1.2 / 255.0);
+    col_rgb = add_premul_screen(col_rgb, max(add_light + dither, 0.0), out_a);
     return float4(col_rgb, out_a);
 }
 
@@ -1076,7 +1120,8 @@ float4 ps_weather(float4 pos : SV_Position) : SV_Target {
             intensity,
             edge_fade,
             is_dark,
-            t
+            t,
+            extra_params.x
         );
     } else if (mode == 2 || mode == 3) {
         return eval_clouds(

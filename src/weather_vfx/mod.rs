@@ -125,6 +125,26 @@ pub(crate) fn hash12_cpu(x: f32, y: f32) -> f32 {
     ((px + py) * pz).rem_euclid(1.0)
 }
 
+/// 依指定 Unix 秒數計算真實天文月相（0.0 = 新月、0.25 = 上弦、0.5 = 滿月、0.75 = 下弦）。
+/// 以 2000-01-06 18:14:00 UTC 朔月為基準，採平均朔望月週期 29.53058867 天。
+#[inline]
+pub(crate) fn moon_phase_from_unix_secs(unix_secs: f64) -> f32 {
+    const KNOWN_NEW_MOON_SECS: f64 = 947_182_440.0;
+    const SYNODIC_MONTH_SECS: f64 = 29.530_588_67 * 86_400.0;
+    let cycles = (unix_secs - KNOWN_NEW_MOON_SECS) / SYNODIC_MONTH_SECS;
+    cycles.rem_euclid(1.0) as f32
+}
+
+/// 取得目前系統時間對應的真實月相（0.0..1.0）。
+#[inline]
+pub(crate) fn current_moon_phase() -> f32 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(947_182_440.0 + 6.0 * 86_400.0);
+    moon_phase_from_unix_secs(secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,8 +182,18 @@ mod tests {
 
     #[test]
     fn weather_vfx_cbuffer_alignment_and_ledges_stay_within_pill() {
-        assert_eq!(std::mem::size_of::<gpu::WeatherVfxConstants>(), 80);
+        assert_eq!(std::mem::size_of::<gpu::WeatherVfxConstants>(), 96);
         assert_eq!(std::mem::size_of::<gpu::WeatherVfxConstants>() % 16, 0);
+
+        // 驗證真實月相計算：已知朔月、上弦、滿月、下弦
+        let synodic = 29.530_588_67 * 86_400.0;
+        let base = 947_182_440.0;
+        assert!(moon_phase_from_unix_secs(base).abs() < 1e-4);
+        assert!((moon_phase_from_unix_secs(base + synodic * 0.25) - 0.25).abs() < 1e-4);
+        assert!((moon_phase_from_unix_secs(base + synodic * 0.50) - 0.50).abs() < 1e-4);
+        assert!((moon_phase_from_unix_secs(base + synodic * 0.75) - 0.75).abs() < 1e-4);
+        let now_phase = current_moon_phase();
+        assert!((0.0..1.0).contains(&now_phase));
 
         let pill = Rect {
             x: 100.0,

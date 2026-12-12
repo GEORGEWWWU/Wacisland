@@ -43,6 +43,7 @@ pub(crate) struct WeatherVfxConstants {
     pub copy_rect: [f32; 4],
     pub copy_bounds: [f32; 4],
     pub anim_params: [f32; 4],
+    pub extra_params: [f32; 4],
 }
 
 struct WeatherVfxPipeline {
@@ -313,6 +314,12 @@ impl WeatherVfxEngine {
             return false;
         };
 
+        let moon_phase = if icon == WeatherIcon::ClearNight {
+            super::current_moon_phase()
+        } else {
+            0.0
+        };
+
         let constants = WeatherVfxConstants {
             viewport: [
                 canvas_w_px as f32,
@@ -334,6 +341,7 @@ impl WeatherVfxEngine {
                 if is_dark { 1.0 } else { 0.0 },
                 super::weather_icon_to_mode(icon),
             ],
+            extra_params: [moon_phase, 0.0, 0.0, 0.0],
         };
 
         let src_box = D3D11_BOX {
