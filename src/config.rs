@@ -328,7 +328,15 @@ pub struct AppConfig {
         deserialize_with = "deserialize_smtc_manual_source_ids"
     )]
     pub smtc_manual_source_ids: Vec<String>,
+    /// Media enhancement: read precise playback state from these desktop clients over CDP.
+    /// Only these three players take over the media card while they are playing; every other
+    /// app keeps using the native SMTC pipeline.
     pub media_enhance_enabled: bool,
+    pub media_enhance_netease: bool,
+    pub media_enhance_kugou: bool,
+    pub media_enhance_bilibili: bool,
+    /// Bilibili stale ("dead") session detection driven by the online DS-OUS rules.
+    pub media_enhance_dead_session: bool,
     pub spring_stiffness: f32,
     pub spring_bounce: u32,
     pub theme_mode: ThemeMode,
@@ -462,6 +470,10 @@ impl Default for AppConfig {
             smtc_auto_select: true,
             smtc_manual_source_ids: Vec::new(),
             media_enhance_enabled: false,
+            media_enhance_netease: true,
+            media_enhance_kugou: true,
+            media_enhance_bilibili: true,
+            media_enhance_dead_session: true,
             spring_stiffness: 290.0,
             spring_bounce: 34,
             theme_mode: ThemeMode::Auto,
@@ -1051,6 +1063,27 @@ mod tests {
         saved.acrylic_border_opacity_percent = u32::MAX;
         saved.sanitize();
         assert_eq!(saved.acrylic_border_opacity_percent, 100);
+    }
+
+    #[test]
+    fn media_enhancement_defaults_off_and_round_trips() {
+        let mut cfg: AppConfig = serde_json::from_str("{}").expect("legacy empty json");
+        assert!(!cfg.media_enhance_enabled);
+        assert!(cfg.media_enhance_netease);
+        assert!(cfg.media_enhance_kugou);
+        assert!(cfg.media_enhance_bilibili);
+        assert!(cfg.media_enhance_dead_session);
+
+        cfg.media_enhance_enabled = true;
+        cfg.media_enhance_kugou = false;
+        cfg.media_enhance_dead_session = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(parsed.media_enhance_enabled);
+        assert!(parsed.media_enhance_netease);
+        assert!(!parsed.media_enhance_kugou);
+        assert!(parsed.media_enhance_bilibili);
+        assert!(!parsed.media_enhance_dead_session);
     }
 
     #[test]

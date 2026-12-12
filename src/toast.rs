@@ -539,7 +539,7 @@ fn decode_local_image(uri: &str) -> Option<Arc<AlbumArt>> {
     AlbumArt::decode_toast_icon(&bytes).ok().map(Arc::new)
 }
 
-fn extract_exe_icon(path: &str) -> Option<Arc<AlbumArt>> {
+pub(crate) fn extract_exe_icon(path: &str) -> Option<Arc<AlbumArt>> {
     let utf16: Vec<u16> = path.encode_utf16().collect();
     if utf16.is_empty() || utf16.len() >= 260 {
         return None;

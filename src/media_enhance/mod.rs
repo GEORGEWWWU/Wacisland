@@ -1,326 +1,786 @@
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
+mod cdp;
+mod clock;
+mod providers;
+mod takeover;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
-use serde::Deserialize;
-use serde_json::{json, Value};
-
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
+use windows::core::HSTRING;
 use crate::config::AppConfig;
-use crate::smtc::MediaSnapshot;
-
-pub const NETEASE_PORT: u16 = 9222;
-const TICK: Duration = Duration::from_millis(500);
-
-#[derive(Clone, Copy)]
-struct Live {
-    pos: f64,
-    dur: f64,
-    at: Instant,
-}
-
-pub struct EnhanceState {
+use crate::dead_session::{self, Engine, Facts, Rules, RulesInfo};
+use crate::logger;
+pub use providers::{
+    ProviderKind, Snapshot, BILIBILI_PORT, KUGOU_PORT, NETEASE_PORT,
+};
+pub const WM_APP_MEDIA_ENHANCE: u32 = 0x8000 + 104;
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const DISABLED_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const MIN_STARTUP_GRACE: Duration = Duration::from_secs(3);
+const TAKEOVER_RETRY_BACKOFF: Duration = Duration::from_secs(4);
+const TAKEOVER_OWNED_WINDOW: Duration = Duration::from_secs(300);
+const TAKEOVER_PORT_GRACE: [Duration; 3] = [
+    Duration::from_secs(20),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+];
+const TAKEOVER_MAX_ATTEMPTS: [u8; 3] = [3, 1, 2];
+const TAKEOVER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EnhanceConfig {
     pub enabled: bool,
-    live: Option<Live>,
+    pub netease: bool,
+    pub kugou: bool,
+    pub bilibili: bool,
+    pub dead_session: bool,
 }
-
-#[derive(Default)]
+impl EnhanceConfig {
+    pub fn from_app(cfg: &AppConfig) -> Self {
+        Self {
+            enabled: cfg.media_enhance_enabled,
+            netease: cfg.media_enhance_netease,
+            kugou: cfg.media_enhance_kugou,
+            bilibili: cfg.media_enhance_bilibili,
+            dead_session: cfg.media_enhance_dead_session,
+        }
+    }
+    pub fn provider_enabled(&self, kind: ProviderKind) -> bool {
+        self.enabled
+            && match kind {
+                ProviderKind::Netease => self.netease,
+                ProviderKind::Kugou => self.kugou,
+                ProviderKind::Bilibili => self.bilibili,
+            }
+    }
+    pub fn needs_fast_merge(&self) -> bool {
+        self.enabled && (self.netease || self.kugou || self.bilibili || self.dead_session)
+    }
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderUi {
+    pub kind: u8,
+    pub port: u16,
+    pub enabled: bool,
+    pub connected: bool,
+    pub playing: bool,
+    pub taking_over: bool,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnhanceUi {
+    pub enabled: bool,
+    pub providers: [ProviderUi; 3],
+    pub dead_enabled: bool,
+    pub dead_verdict: &'static str,
+    pub rules_version: String,
+    pub rules_source: &'static str,
+    pub rule_count: usize,
+    pub update_busy: bool,
+    pub update_message: String,
+    pub kugou_busy: bool,
+    pub kugou_message: String,
+}
+impl EnhanceUi {
+    pub fn provider(&self, kind: ProviderKind) -> &ProviderUi {
+        &self.providers[kind.index()]
+    }
+}
+#[derive(Clone)]
+struct LiveEntry {
+    snapshot: Snapshot,
+    sampled_at: Instant,
+}
+#[derive(Clone, Default)]
+struct SmtcBase {
+    app_id: String,
+    has_session: bool,
+    playing: bool,
+}
+struct StateInner {
+    config: EnhanceConfig,
+    providers: [ProviderUi; 3],
+    live: [Option<LiveEntry>; 3],
+    rules_info: RulesInfo,
+    dead_verdict: &'static str,
+    update_busy: bool,
+    update_message: String,
+    kugou_busy: bool,
+    kugou_message: String,
+    smtc: SmtcBase,
+}
+pub struct EnhanceState(StateInner);
+impl EnhanceState {
+    fn new(config: EnhanceConfig, rules_info: RulesInfo) -> Self {
+        Self(StateInner {
+            config,
+            providers: std::array::from_fn(|index| ProviderUi {
+                kind: index as u8,
+                port: ProviderKind::ALL[index].port(),
+                enabled: false,
+                connected: false,
+                playing: false,
+                taking_over: false,
+            }),
+            live: std::array::from_fn(|_| None),
+            rules_info,
+            dead_verdict: "",
+            update_busy: false,
+            update_message: String::new(),
+            kugou_busy: false,
+            kugou_message: String::new(),
+            smtc: SmtcBase::default(),
+        })
+    }
+    pub fn ui(&self) -> EnhanceUi {
+        let inner = &self.0;
+        let mut providers = inner.providers.clone();
+        for (index, provider) in providers.iter_mut().enumerate() {
+            provider.enabled = inner.config.provider_enabled(ProviderKind::ALL[index]);
+        }
+        EnhanceUi {
+            enabled: inner.config.enabled,
+            providers,
+            dead_enabled: inner.config.enabled && inner.config.dead_session,
+            dead_verdict: inner.dead_verdict,
+            rules_version: inner.rules_info.version.clone(),
+            rules_source: inner.rules_info.source.label_zh(),
+            rule_count: inner.rules_info.app_count,
+            update_busy: inner.update_busy,
+            update_message: inner.update_message.clone(),
+            kugou_busy: inner.kugou_busy,
+            kugou_message: inner.kugou_message.clone(),
+        }
+    }
+}
+#[derive(Debug, Default)]
 pub struct MergeState;
-
-pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _merge: &mut MergeState) {
-    let Ok(state) = shared.lock() else { return };
-    if !state.enabled || !base.app_id.to_ascii_lowercase().contains("cloudmusic") {
+pub fn merge_into(
+    base: &mut crate::smtc::MediaSnapshot,
+    shared: &Arc<Mutex<EnhanceState>>,
+    _merge: &mut MergeState,
+) {
+    let Ok(mut guard) = shared.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    guard.0.smtc = SmtcBase {
+        app_id: base.app_id.clone(),
+        has_session: base.has_session,
+        playing: base.is_playing,
+    };
+    base.enhance = guard.ui();
+    let state = &mut guard.0;
+    if !state.config.enabled {
         return;
     }
-    let Some(live) = state.live else { return };
-    let elapsed = live.at.elapsed().as_secs_f64();
-    let mut position = live.pos + if base.is_playing { elapsed } else { 0.0 };
-    if live.dur > 1.0 {
-        position = position.min(live.dur);
-        base.duration_secs = live.dur;
-    }
-    base.position_secs = position.max(0.0);
-    base.captured_at = Instant::now();
-}
-
-#[derive(Deserialize)]
-struct TargetRaw {
-    #[serde(rename = "type", default)]
-    kind: String,
-    #[serde(default)]
-    url: String,
-    #[serde(rename = "webSocketDebuggerUrl", default)]
-    ws: String,
-}
-
-fn http_json(port: u16) -> Option<String> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(300)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_millis(1200))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_millis(1200))).ok()?;
-    stream.write_all(format!("GET /json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
-        }
-        if raw.len() > 2 * 1024 * 1024 {
-            return None;
-        }
-    }
-    if !raw.starts_with(b"HTTP/1.1 200") && !raw.starts_with(b"HTTP/1.0 200") {
-        return None;
-    }
-    let split = raw.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
-    String::from_utf8(raw[split..].to_vec()).ok()
-}
-
-fn pick_page() -> Option<String> {
-    let targets: Vec<TargetRaw> = serde_json::from_str(&http_json(NETEASE_PORT)?).ok()?;
-    let pages: Vec<TargetRaw> = targets
+    let app = base.app_id.to_ascii_lowercase();
+    let kind = ProviderKind::ALL
         .into_iter()
-        .filter(|target| target.kind == "page" && !target.ws.is_empty())
-        .filter(|target| !target.url.to_ascii_lowercase().contains("subapp"))
-        .collect();
-    for keyword in ["pub/app.html", "orpheus", "music.163.com"] {
-        if let Some(target) = pages.iter().find(|target| target.url.to_ascii_lowercase().contains(keyword)) {
-            return Some(target.ws.clone());
-        }
-    }
-    pages.first().map(|target| target.ws.clone())
-}
-
-struct Ws {
-    stream: TcpStream,
-    next_id: u32,
-}
-
-impl Ws {
-    fn connect(url: &str) -> Option<Self> {
-        let rest = url.strip_prefix("ws://")?;
-        let (authority, path) = rest.find('/').map_or((rest, "/"), |index| (&rest[..index], &rest[index..]));
-        let (host, port) = authority.rsplit_once(':')?;
-        let port = port.parse::<u16>().ok()?;
-        let ip = if host.eq_ignore_ascii_case("localhost") { Ipv4Addr::LOCALHOST } else { host.parse::<Ipv4Addr>().ok()? };
-        let mut stream = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_millis(2000)).ok()?;
-        stream.set_read_timeout(Some(Duration::from_millis(2500))).ok()?;
-        stream.set_write_timeout(Some(Duration::from_millis(2500))).ok()?;
-        stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).ok()?;
-        let mut header = Vec::new();
-        let mut byte = [0u8; 1];
-        while header.len() < 16 * 1024 {
-            if stream.read(&mut byte).ok()? == 0 {
-                return None;
-            }
-            header.push(byte[0]);
-            if header.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        if !header.starts_with(b"HTTP/1.1 101") && !header.starts_with(b"HTTP/1.0 101") {
-            return None;
-        }
-        Some(Self { stream, next_id: 1 })
-    }
-
-    fn send(&mut self, opcode: u8, payload: &[u8]) -> Option<()> {
-        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
-        let mut frame = vec![0x80 | opcode];
-        match payload.len() {
-            len if len < 126 => frame.push(0x80 | len as u8),
-            len if len <= u16::MAX as usize => {
-                frame.push(0x80 | 126);
-                frame.extend_from_slice(&(len as u16).to_be_bytes());
-            }
-            len => {
-                frame.push(0x80 | 127);
-                frame.extend_from_slice(&(len as u64).to_be_bytes());
-            }
-        }
-        frame.extend_from_slice(&mask);
-        frame.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ mask[index % 4]));
-        self.stream.write_all(&frame).ok()
-    }
-
-    fn frame(&mut self) -> Option<(bool, u8, Vec<u8>)> {
-        let mut head = [0u8; 2];
-        self.stream.read_exact(&mut head).ok()?;
-        let fin = head[0] & 0x80 != 0;
-        let opcode = head[0] & 0x0f;
-        let masked = head[1] & 0x80 != 0;
-        let mut length = (head[1] & 0x7f) as usize;
-        if length == 126 {
-            let mut ext = [0u8; 2];
-            self.stream.read_exact(&mut ext).ok()?;
-            length = u16::from_be_bytes(ext) as usize;
-        } else if length == 127 {
-            let mut ext = [0u8; 8];
-            self.stream.read_exact(&mut ext).ok()?;
-            length = usize::try_from(u64::from_be_bytes(ext)).ok()?;
-        }
-        if length > 4 * 1024 * 1024 {
-            return None;
-        }
-        let mut mask = [0u8; 4];
-        if masked {
-            self.stream.read_exact(&mut mask).ok()?;
-        }
-        let mut payload = vec![0u8; length];
-        if length > 0 {
-            self.stream.read_exact(&mut payload).ok()?;
-        }
-        if masked {
-            for (index, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask[index % 4];
-            }
-        }
-        Some((fin, opcode, payload))
-    }
-
-    fn message(&mut self) -> Option<(u8, Vec<u8>)> {
-        let mut payload = Vec::new();
-        for _ in 0..64 {
-            let (fin, opcode, data) = self.frame()?;
-            match opcode {
-                0x9 => {
-                    self.send(0xA, &data)?;
-                    continue;
+        .find(|kind| app.contains(kind.app_keyword()));
+    if let Some(kind) = kind {
+        if state.config.provider_enabled(kind) {
+            if let Some(live) = state.live[kind.index()].clone() {
+                let elapsed = now.saturating_duration_since(live.sampled_at).as_secs_f64();
+                let mut position = live.snapshot.position
+                    + if live.snapshot.playing {
+                        elapsed
+                    } else {
+                        0.0
+                    };
+                if live.snapshot.duration > 0.0 {
+                    position = position.clamp(0.0, live.snapshot.duration);
+                    base.duration_secs = live.snapshot.duration;
                 }
-                0xA => continue,
-                0x8 => return None,
-                0x1 | 0x2 => payload = data,
-                0x0 => payload.extend_from_slice(&data),
-                _ => {}
-            }
-            if fin {
-                return Some((opcode, payload));
+                base.position_secs = position;
+                base.captured_at = now;
             }
         }
-        None
     }
-
-    fn eval(&mut self, expression: &str) -> Option<Value> {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.send(0x1, json!({"id": id, "method": "Runtime.evaluate", "params": {"expression": expression, "returnByValue": true, "awaitPromise": true}}).to_string().as_bytes())?;
-        for _ in 0..32 {
-            let (opcode, payload) = self.message()?;
-            if opcode != 0x1 {
-                continue;
-            }
-            let Ok(value) = serde_json::from_slice::<Value>(&payload) else { continue };
-            if value.get("id").and_then(Value::as_u64) != Some(u64::from(id)) {
-                continue;
-            }
-            return value.get("result")?.get("result")?.get("value").cloned();
+    if state.config.dead_session && state.dead_verdict == "stale" && base.has_session {
+        let app = base.app_id.to_ascii_lowercase();
+        if app.contains("bilibili") {
+            base.has_session = false;
+            base.is_playing = false;
+            base.title.clear();
+            base.artist.clear();
+            base.album.clear();
+            base.source_app.clear();
+            base.app_id.clear();
+            base.position_secs = 0.0;
+            base.duration_secs = 0.0;
+            base.can_seek = false;
+            base.art = None;
         }
-        None
     }
 }
-
+enum Command {
+    Config(EnhanceConfig),
+}
 pub struct MediaEnhanceController {
     shared: Arc<Mutex<EnhanceState>>,
+    rules: Arc<RwLock<Rules>>,
+    rules_info: Arc<Mutex<RulesInfo>>,
     active: Arc<AtomicBool>,
+    notify: Arc<AtomicIsize>,
     stop: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<()>,
-    worker: Option<thread::JoinHandle<()>>,
+    cmd_tx: Sender<Command>,
+    worker: Option<JoinHandle<()>>,
 }
-
 impl MediaEnhanceController {
     pub fn start(cfg: &AppConfig) -> Self {
-        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, live: None }));
-        let active = Arc::new(AtomicBool::new(cfg.media_enhance_enabled));
+        let rules = dead_session::load_initial();
+        let rules_info = rules.info.clone();
+        let shared = Arc::new(Mutex::new(EnhanceState::new(
+            EnhanceConfig::from_app(cfg),
+            rules_info.clone(),
+        )));
+        let rules = Arc::new(RwLock::new(rules));
+        let rules_info = Arc::new(Mutex::new(rules_info));
+        let active = Arc::new(AtomicBool::new(
+            EnhanceConfig::from_app(cfg).needs_fast_merge(),
+        ));
+        let notify = Arc::new(AtomicIsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let worker = {
             let shared = Arc::clone(&shared);
+            let rules = Arc::clone(&rules);
             let stop = Arc::clone(&stop);
-            thread::Builder::new().name("wacisland-media-cdp".into()).stack_size(256 * 1024)
-                .spawn(move || worker_loop(shared, cmd_rx, stop)).ok()
+            let notify = Arc::clone(&notify);
+            thread::Builder::new()
+                .name("wacisland-media-enhance".into())
+                .stack_size(256 * 1024)
+                .spawn(move || worker_loop(shared, rules, cmd_rx, stop, notify))
+                .ok()
         };
-        Self { shared, active, stop, cmd_tx, worker }
-    }
-    pub fn shared(&self) -> Arc<Mutex<EnhanceState>> { Arc::clone(&self.shared) }
-    pub fn active_flag(&self) -> Arc<AtomicBool> { Arc::clone(&self.active) }
-    pub fn set_config(&self, cfg: &AppConfig) {
-        self.active.store(cfg.media_enhance_enabled, Ordering::Relaxed);
-        if let Ok(mut state) = self.shared.lock() {
-            state.enabled = cfg.media_enhance_enabled;
+        let controller = Self {
+            shared,
+            rules,
+            rules_info,
+            active,
+            notify,
+            stop,
+            cmd_tx,
+            worker,
+        };
+        if cfg.media_enhance_enabled && cfg.media_enhance_dead_session {
+            controller.request_rules_update(true);
         }
-        let _ = self.cmd_tx.send(());
+        controller
+    }
+    pub fn shared(&self) -> Arc<Mutex<EnhanceState>> {
+        Arc::clone(&self.shared)
+    }
+    pub fn active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.active)
+    }
+    pub fn set_notify_hwnd(&self, hwnd: HWND) {
+        self.notify.store(hwnd.0 as isize, Ordering::Relaxed);
+    }
+    pub fn set_config(&self, cfg: &AppConfig) {
+        let config = EnhanceConfig::from_app(cfg);
+        self.active.store(config.needs_fast_merge(), Ordering::Relaxed);
+        let previous = self
+            .shared
+            .lock()
+            .map(|mut guard| {
+                let previous = guard.0.config;
+                guard.0.config = config;
+                previous
+            })
+            .unwrap_or_default();
+        if config.enabled
+            && config.dead_session
+            && (!previous.enabled || !previous.dead_session)
+        {
+            self.request_rules_update(false);
+        }
+        let _ = self.cmd_tx.send(Command::Config(config));
+    }
+    pub fn request_kugou_repair(&self) {
+        spawn_kugou_repair(Arc::clone(&self.shared), Arc::clone(&self.notify));
+    }
+    pub fn request_rules_update(&self, silent: bool) {
+        let shared = Arc::clone(&self.shared);
+        let rules = Arc::clone(&self.rules);
+        let rules_info = Arc::clone(&self.rules_info);
+        let notify = Arc::clone(&self.notify);
+        let _ = thread::Builder::new()
+            .name("wacisland-dsous-update".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                {
+                    let Ok(mut guard) = shared.lock() else { return };
+                    if guard.0.update_busy {
+                        return;
+                    }
+                    guard.0.update_busy = true;
+                    guard.0.update_message = "正在更新数据源…".to_string();
+                }
+                post_notify(&notify);
+                match dead_session::update_rules() {
+                    Ok(next) => {
+                        if let Ok(mut info) = rules_info.lock() {
+                            *info = next.info.clone();
+                        }
+                        if let Ok(mut guard) = rules.write() {
+                            *guard = next;
+                        }
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.0.update_busy = false;
+                            guard.0.rules_info =
+                                rules_info.lock().map(|info| info.clone()).unwrap_or_default();
+                            guard.0.update_message = format!("已更新到 v{}", guard.0.rules_info.version);
+                        }
+                        logger::info("MEDIA", "Dead-session rules updated from the online source");
+                    }
+                    Err(error) => {
+                        logger::warn("MEDIA", &format!("Dead-session rules update failed: {error}"));
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.0.update_busy = false;
+                            if !silent {
+                                guard.0.update_message = format!("更新失败：{error}");
+                            }
+                        }
+                    }
+                }
+                post_notify(&notify);
+            });
     }
 }
-
 impl Drop for MediaEnhanceController {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.cmd_tx.send(());
+        let _ = self.cmd_tx.send(Command::Config(
+            self.shared.lock().map(|guard| guard.0.config).unwrap_or_default(),
+        ));
         self.worker.take();
     }
 }
-
-fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, stop: Arc<AtomicBool>) {
-    let mut ws: Option<Ws> = None;
-    while !stop.load(Ordering::Relaxed) {
-        let enabled = shared.lock().map(|state| state.enabled).unwrap_or(false);
-        let live = if enabled { poll_netease(&mut ws) } else { None };
-        if let Ok(mut state) = shared.lock() {
-            state.live = live;
+fn post_notify(notify: &Arc<AtomicIsize>) {
+    let raw = notify.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut _),
+                WM_APP_MEDIA_ENHANCE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
         }
-        let wait = if enabled { TICK } else { Duration::from_secs(2) };
+    }
+}
+fn worker_loop(
+    shared: Arc<Mutex<EnhanceState>>,
+    rules: Arc<RwLock<Rules>>,
+    cmd_rx: Receiver<Command>,
+    stop: Arc<AtomicBool>,
+    notify: Arc<AtomicIsize>,
+) {
+    let mut runtimes: [providers::ProviderRuntime; 3] =
+        std::array::from_fn(|index| providers::ProviderRuntime::new(ProviderKind::ALL[index]));
+    let mut engine = Engine::new();
+    let mut last_ui: Option<EnhanceUi> = None;
+    let mut last_rules_version = String::new();
+    let mut takeover_tracks: [TakeoverTrack; 3] = Default::default();
+    let mut next_provider_poll: [Instant; 3] = [Instant::now(); 3];
+    let mut next_takeover_check: [Instant; 3] = [Instant::now(); 3];
+    while !stop.load(Ordering::Relaxed) {
+        let config = shared
+            .lock()
+            .map(|guard| guard.0.config)
+            .unwrap_or_default();
+        let started = Instant::now();
+        let rules_version = rules.read().map(|rules| rules.info.version.clone()).ok();
+        if let Some(version) = rules_version {
+            if last_rules_version != version {
+                last_rules_version = version;
+                engine.reset();
+            }
+        }
+        let displayed_app = shared
+            .lock()
+            .map(|guard| guard.0.smtc.app_id.to_ascii_lowercase())
+            .unwrap_or_default();
+        for kind in ProviderKind::ALL {
+            let enabled = config.provider_enabled(kind);
+            let runtime = &mut runtimes[kind.index()];
+            if !enabled {
+                runtime.disconnect();
+                if let Ok(mut guard) = shared.lock() {
+                    guard.0.providers[kind.index()].enabled = false;
+                    guard.0.providers[kind.index()].connected = false;
+                    guard.0.providers[kind.index()].playing = false;
+                    guard.0.live[kind.index()] = None;
+                }
+                continue;
+            }
+            let is_displayed = displayed_app.contains(kind.app_keyword())
+                || shared
+                    .lock()
+                    .is_ok_and(|guard| guard.0.providers[kind.index()].playing);
+            let interval = if is_displayed {
+                POLL_INTERVAL
+            } else {
+                Duration::from_millis(1500)
+            };
+            if started < next_provider_poll[kind.index()] {
+                continue;
+            }
+            next_provider_poll[kind.index()] = started + interval;
+            let snapshot = runtime.poll(started);
+            let playing = snapshot.as_ref().is_some_and(|snapshot| snapshot.playing && !snapshot.stale);
+            if let Ok(mut guard) = shared.lock() {
+                let state = &mut guard.0;
+                state.providers[kind.index()].enabled = true;
+                state.providers[kind.index()].connected = runtime.connected;
+                state.providers[kind.index()].playing = playing;
+                match snapshot.as_ref() {
+                    Some(snapshot) => {
+                        state.live[kind.index()] = Some(LiveEntry {
+                            snapshot: snapshot.clone(),
+                            sampled_at: started,
+                        });
+                    }
+                    None => state.live[kind.index()] = None,
+                }
+            }
+        }
+        let verdict = {
+            let Ok(guard) = shared.lock() else {
+                continue;
+            };
+            let state = &guard.0;
+            let base = &state.smtc;
+            let is_bilibili = base.app_id.to_ascii_lowercase().contains("bilibili");
+            if config.dead_session && is_bilibili && base.has_session {
+                let bili_live = state.live[ProviderKind::Bilibili.index()]
+                    .as_ref()
+                    .map(|live| live.snapshot.clone());
+                let process_names = ProviderKind::Bilibili.process_names();
+                let client_keywords = ProviderKind::Bilibili.client_keywords();
+                let facts = Facts {
+                    app_id: base.app_id.clone(),
+                    smtc_present: base.has_session,
+                    smtc_playing: base.playing,
+                    view_known: bili_live
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.view_known)
+                        && !dead_session::has_player_window(process_names, client_keywords),
+                    view_visible: bili_live
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.view_visible),
+                    ext_active: bili_live.as_ref().is_some_and(|snapshot| !snapshot.stale),
+                    ext_playing: bili_live
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.playing && !snapshot.stale),
+                    windows: dead_session::client_windows(process_names),
+                };
+                drop(guard);
+                match rules.read() {
+                    Ok(rules) => engine.evaluate(&rules, &facts),
+                    Err(_) => None,
+                }
+                .map(|verdict| match verdict.as_str() {
+                    "stale" => "stale",
+                    "alive" => "alive",
+                    "pending" => "pending",
+                    _ => "",
+                })
+                .unwrap_or("")
+            } else {
+                ""
+            }
+        };
+        if let Ok(mut guard) = shared.lock() {
+            guard.0.dead_verdict = verdict;
+        }
+        let mut takeover_jobs: Vec<ProviderKind> = Vec::new();
+        let mut kugou_job = false;
+        if config.enabled {
+            let any_disconnected = shared
+                .lock()
+                .map(|guard| {
+                    ProviderKind::ALL.iter().any(|kind| {
+                        config.provider_enabled(*kind)
+                            && !guard.0.providers[kind.index()].connected
+                    })
+                })
+                .unwrap_or(true);
+            let running = if any_disconnected {
+                takeover::running_instances()
+            } else {
+                [None, None, None]
+            };
+            if let Ok(mut guard) = shared.lock() {
+                for kind in ProviderKind::ALL {
+                    let index = kind.index();
+                    if !config.provider_enabled(kind) || guard.0.providers[index].connected {
+                        takeover_tracks[index] = TakeoverTrack::default();
+                        continue;
+                    }
+                    if guard.0.providers[index].taking_over {
+                        continue;
+                    }
+                    if started < next_takeover_check[index] {
+                        continue;
+                    }
+                    next_takeover_check[index] = started + TAKEOVER_CHECK_INTERVAL;
+                    let Some(running) = running[index] else {
+                        takeover_tracks[index] = TakeoverTrack::default();
+                        continue;
+                    };
+                    let now = Instant::now();
+                    let track = &mut takeover_tracks[index];
+                    if track.instance != Some(running.id) {
+                        let owned = track
+                            .owned_until
+                            .is_some_and(|until| now < until);
+                        if owned {
+                            track.instance = Some(running.id);
+                        } else {
+                            *track = TakeoverTrack {
+                                instance: Some(running.id),
+                                ..TakeoverTrack::default()
+                            };
+                        }
+                    }
+                    if track.gave_up {
+                        continue;
+                    }
+                    if running.age < MIN_STARTUP_GRACE {
+                        continue;
+                    }
+                    if track.waiting_until.is_some_and(|until| now < until) {
+                        continue;
+                    }
+                    if track.next_at.is_some_and(|next| now < next) {
+                        continue;
+                    }
+                    let limit = TAKEOVER_MAX_ATTEMPTS[index];
+                    if track.attempts >= limit {
+                        track.gave_up = true;
+                        logger::warn(
+                            "MEDIA",
+                            &format!(
+                                "自动接管{}失败：已尝试 {} 次（与 NPS 插件同策略），请手动处理或重开客户端",
+                                kind.label_zh(),
+                                track.attempts
+                            ),
+                        );
+                        continue;
+                    }
+                    track.attempts += 1;
+                    track.next_at = Some(now + TAKEOVER_RETRY_BACKOFF);
+                    track.waiting_until = Some(now + TAKEOVER_PORT_GRACE[index]);
+                    track.owned_until = Some(now + TAKEOVER_OWNED_WINDOW);
+                    logger::info(
+                        "MEDIA",
+                        &format!(
+                            "自动接管{}：第 {}/{} 次尝试",
+                            kind.label_zh(),
+                            track.attempts,
+                            limit
+                        ),
+                    );
+                    if kind == ProviderKind::Kugou {
+                        if !guard.0.kugou_busy {
+                            kugou_job = true;
+                        }
+                    } else {
+                        guard.0.providers[index].taking_over = true;
+                        takeover_jobs.push(kind);
+                    }
+                }
+            }
+        }
+        for kind in takeover_jobs {
+            spawn_takeover(Arc::clone(&shared), Arc::clone(&notify), kind);
+        }
+        if kugou_job {
+            spawn_kugou_repair(Arc::clone(&shared), Arc::clone(&notify));
+        }
+        let ui = shared.lock().map(|guard| guard.ui()).unwrap_or_default();
+        if last_ui.as_ref() != Some(&ui) {
+            last_ui = Some(ui);
+            post_notify(&notify);
+        }
+        let wait = if config.enabled {
+            POLL_INTERVAL
+        } else {
+            DISABLED_POLL_INTERVAL
+        };
         match cmd_rx.recv_timeout(wait) {
-            Ok(()) => continue,
+            Ok(Command::Config(config)) => {
+                if let Ok(mut guard) = shared.lock() {
+                    guard.0.config = config;
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-}
-
-fn poll_netease(ws: &mut Option<Ws>) -> Option<Live> {
-    let text = eval_netease(ws)?;
-    #[derive(Deserialize, Default)]
-    struct Raw {
-        #[serde(default)]
-        title: String,
-        #[serde(default)]
-        pos: f64,
-        #[serde(default)]
-        dur: f64,
+    for runtime in &mut runtimes {
+        runtime.disconnect();
     }
-    let raw: Raw = serde_json::from_str(&text).ok()?;
-    if raw.title.trim().is_empty() {
-        return None;
-    }
-    Some(Live { pos: (raw.pos + 0.5).max(0.0), dur: raw.dur.max(0.0), at: Instant::now() })
 }
-
-fn eval_netease(ws: &mut Option<Ws>) -> Option<String> {
-    if let Some(connection) = ws.as_mut() {
-        if let Some(value) = connection.eval(NETEASE) {
-            if let Some(text) = value.as_str() {
-                return Some(text.to_string());
+pub fn bilibili_exe_path() -> Option<std::path::PathBuf> {
+    takeover::running_exe(ProviderKind::Bilibili)
+}
+#[derive(Debug, Clone, Default)]
+struct TakeoverTrack {
+    instance: Option<u64>,
+    attempts: u8,
+    next_at: Option<Instant>,
+    waiting_until: Option<Instant>,
+    owned_until: Option<Instant>,
+    gave_up: bool,
+}
+fn spawn_takeover(shared: Arc<Mutex<EnhanceState>>, notify: Arc<AtomicIsize>, kind: ProviderKind) {
+    let _ = thread::Builder::new()
+        .name(format!("wacisland-takeover-{}", kind.index()))
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            match takeover::takeover(kind) {
+                Ok(path) => logger::info(
+                    "MEDIA",
+                    &format!("已带调试端口重启{}（{}）", kind.label_zh(), path.display()),
+                ),
+                Err(error) => logger::warn(
+                    "MEDIA",
+                    &format!("自动接管{}失败：{}", kind.label_zh(), error),
+                ),
             }
-        }
-        *ws = None;
-    }
-    let url = pick_page()?;
-    let mut connection = Ws::connect(&url)?;
-    let value = connection.eval(NETEASE)?;
-    let text = value.as_str()?.to_string();
-    *ws = Some(connection);
-    Some(text)
+            if let Ok(mut guard) = shared.lock() {
+                guard.0.providers[kind.index()].taking_over = false;
+            }
+            post_notify(&notify);
+        });
 }
-
-const NETEASE: &str = r#"(function(){try{
-var bar=document.querySelector('.default-bar-wrapper');var title='';
-if(bar){var box=bar.querySelector('.main-title');if(box){var t=box.querySelector('.title');title=((t||box).textContent||'').trim();}}
-var timeEl=document.querySelector('.slider-default .curtime-thumb')||document.querySelector('.curtime-thumb');
-function sec(s){var p=(''+s).split(':');if(p.length===3)return(+p[0])*3600+(+p[1])*60+(+p[2]);if(p.length===2)return(+p[0])*60+(+p[1]);return 0;}
-var pos=0,dur=0;
-if(timeEl){var m=/^\s*([0-9:]+)\s*\/\s*([0-9:]+)\s*$/.exec((timeEl.textContent||'').trim());if(m){pos=sec(m[1]);dur=sec(m[2]);}}
-return JSON.stringify({title:title,pos:pos,dur:dur});
-}catch(e){return null;}})()"#;
+fn set_kugou_stage(shared: &Arc<Mutex<EnhanceState>>, notify: &Arc<AtomicIsize>, message: &str) {
+    if let Ok(mut guard) = shared.lock() {
+        guard.0.kugou_message = message.to_string();
+    }
+    post_notify(notify);
+}
+fn spawn_kugou_repair(shared: Arc<Mutex<EnhanceState>>, notify: Arc<AtomicIsize>) {
+    {
+        let Ok(mut guard) = shared.lock() else { return };
+        if guard.0.kugou_busy {
+            return;
+        }
+        guard.0.kugou_busy = true;
+        guard.0.kugou_message = "正在检查酷狗安装…".to_string();
+    }
+    post_notify(&notify);
+    let _ = thread::Builder::new()
+        .name("wacisland-kugou-repair".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let result: Result<String, String> = (|| {
+                let install = crate::kugou_repair::find_install()?;
+                let inspection = crate::kugou_repair::inspect(&install);
+                match inspection.state {
+                    crate::kugou_repair::PatchState::Patched => {
+                        if takeover::is_running(ProviderKind::Kugou) {
+                            takeover::restart(ProviderKind::Kugou)?;
+                            Ok("调试端口已是补丁态，已重启酷狗音乐".to_string())
+                        } else {
+                            Ok("调试端口已是补丁态，启动酷狗音乐后即可连接".to_string())
+                        }
+                    }
+                    crate::kugou_repair::PatchState::Original => {
+                        set_kugou_stage(&shared, &notify, "正在关闭酷狗音乐…");
+                        let stopped = crate::kugou_repair::stop_processes(
+                            &install,
+                            Duration::from_secs(8),
+                        );
+                        if let Err(error) = stopped {
+                            logger::warn("MEDIA", &format!("停止酷狗失败：{error}"));
+                        }
+                        set_kugou_stage(
+                            &shared,
+                            &notify,
+                            "正在请求管理员权限，请在 UAC 弹窗中允许…",
+                        );
+                        let message = run_elevated_kugou_patch()?;
+                        let _ = crate::kugou_repair::start_process(&install);
+                        Ok(message)
+                    }
+                    crate::kugou_repair::PatchState::Unreadable
+                    | crate::kugou_repair::PatchState::UnknownVersion => {
+                        if inspection.detail.is_empty() {
+                            Err("酷狗版本无法识别，已拒绝盲打补丁".to_string())
+                        } else {
+                            Err(inspection.detail)
+                        }
+                    }
+                }
+            })();
+            if let Ok(mut guard) = shared.lock() {
+                guard.0.kugou_busy = false;
+                guard.0.kugou_message = match result {
+                    Ok(message) => {
+                        logger::info("MEDIA", &format!("酷狗调试端口修复完成：{message}"));
+                        message
+                    }
+                    Err(error) => {
+                        logger::warn("MEDIA", &format!("酷狗调试端口修复失败：{error}"));
+                        error
+                    }
+                };
+            }
+            post_notify(&notify);
+        });
+}
+fn run_elevated_kugou_patch() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|err| format!("无法定位程序路径：{err}"))?;
+    let result_path = std::env::temp_dir().join(format!(
+        "wacisland-kugou-repair-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&result_path);
+    let parameters = format!("--kugou-repair-helper \"{}\"", result_path.display());
+    let verb = HSTRING::from("runas");
+    let file = HSTRING::from(exe.as_os_str());
+    let params = HSTRING::from(parameters);
+    let outcome = unsafe { ShellExecuteW(None, &verb, &file, &params, None, SW_SHOWNORMAL) };
+    if (outcome.0 as isize) <= 32 {
+        return Err("已取消管理员授权，酷狗调试端口未修复".to_string());
+    }
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&result_path) {
+            let _ = std::fs::remove_file(&result_path);
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Err("提权修复返回了无效结果".to_string());
+            };
+            let ok = value.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let message = value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            return if ok {
+                Ok(if message.is_empty() {
+                    "酷狗调试端口已修复".to_string()
+                } else {
+                    message
+                })
+            } else {
+                Err(if message.is_empty() {
+                    "提权修复失败".to_string()
+                } else {
+                    message
+                })
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err("提权修复超时，请重试".to_string());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}

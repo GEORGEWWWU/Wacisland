@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,6 +54,8 @@ pub struct MediaSnapshot {
     pub art_revision: u64,
     pub art: Option<Arc<AlbumArt>>,
     pub available_sessions: Vec<SmtcSessionEntry>,
+    /// Media-enhancement connection/规则 status, rendered by the settings page.
+    pub enhance: crate::media_enhance::EnhanceUi,
 }
 
 impl Default for MediaSnapshot {
@@ -74,6 +76,7 @@ impl Default for MediaSnapshot {
             art_revision: 0,
             art: None,
             available_sessions: Vec::new(),
+            enhance: crate::media_enhance::EnhanceUi::default(),
         }
     }
 }
@@ -126,7 +129,12 @@ pub struct SmtcController {
 }
 
 impl SmtcController {
-    pub fn start(auto_select: bool, manual_source_ids: Vec<String>, enhance: Arc<Mutex<EnhanceState>>, enhance_active: Arc<AtomicBool>) -> Self {
+    pub fn start(
+        auto_select: bool,
+        manual_source_ids: Vec<String>,
+        enhance: Arc<Mutex<EnhanceState>>,
+        enhance_active: Arc<AtomicBool>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(Arc::new(MediaSnapshot::default())));
         let selection = Arc::new(Mutex::new((auto_select, manual_source_ids, String::new())));
         let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCommand>();
@@ -144,7 +152,15 @@ impl SmtcController {
             .name("wacisland-smtc".into())
             .stack_size(512 * 1024) // Slim 512KB stack for ultra-low memory
             .spawn(move || {
-                smtc_worker_loop(s_clone, sel_clone, cmd_rx, stop_clone, hwnd_clone, enhance_clone, enhance_active_clone);
+                smtc_worker_loop(
+                    s_clone,
+                    sel_clone,
+                    cmd_rx,
+                    stop_clone,
+                    hwnd_clone,
+                    enhance_clone,
+                    enhance_active_clone,
+                );
             });
 
         Self {
@@ -259,7 +275,7 @@ fn smtc_worker_loop(
     let mut cover = CoverState::new();
     let mut track_rev: u64 = 0;
     let mut last_poll = Instant::now() - Duration::from_secs(10);
-    let mut enhance_merge = MergeState;
+    let mut enhance_merge = MergeState::default();
 
     while !stop.load(Ordering::Relaxed) {
         if manager.is_none() {
@@ -270,9 +286,14 @@ fn smtc_worker_loop(
             }
         }
 
-        // Wait for either an explicit user command or next lightweight poll interval
+        // Wait for either an explicit user command or next lightweight poll interval.
+        // While media enhancement is enabled the CDP samples must reach the UI at the
+        // same cadence as their own 500ms polling, even without a native SMTC session.
         let playing = state.lock().map(|s| s.is_playing).unwrap_or(false);
         let has_sess = state.lock().map(|s| s.has_session).unwrap_or(false);
+        // While media enhancement is enabled the CDP samples must reach the UI at the
+        // same cadence as their own 500ms polling, but only while actually playing;
+        // a paused/no-media island keeps the cheaper cadence.
         let poll_interval = if enhance_active.load(Ordering::Relaxed) {
             if playing {
                 Duration::from_millis(500)
@@ -742,6 +763,7 @@ fn poll_smtc(
         art_revision: cover.revision,
         art: cover.art.clone(),
         available_sessions,
+        enhance: crate::media_enhance::EnhanceUi::default(),
     };
     if track_changed {
         // Some players change the title before replacing the thumbnail stream.
@@ -751,8 +773,30 @@ fn poll_smtc(
     cover.fetch(thumb_ref, &snapshot.app_id, &snapshot.album);
     snapshot.art_revision = cover.revision;
     snapshot.art = cover.art.clone();
+    // Bilibili usually reports no SMTC thumbnail; show the client's own logo instead of
+    // the generic placeholder. Cached once per process (icon extraction is not free).
+    if snapshot.app_id.to_ascii_lowercase().contains("bilibili") {
+        if let Some(logo) = bilibili_logo() {
+            snapshot.art = Some(logo);
+            snapshot.art_revision = snapshot.track_revision.wrapping_mul(2).wrapping_add(1);
+        }
+    }
     publish_media(state, notify_hwnd, enhance, enhance_merge, snapshot);
     override_expired
+}
+
+/// Cached Bilibili client logo used as cover when the native session has no thumbnail.
+fn bilibili_logo() -> Option<Arc<AlbumArt>> {
+    static CACHE: OnceLock<Mutex<Option<Arc<AlbumArt>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().ok()?;
+    if let Some(art) = guard.as_ref() {
+        return Some(Arc::clone(art));
+    }
+    let exe = crate::media_enhance::bilibili_exe_path()?;
+    let art = crate::toast::extract_exe_icon(exe.to_str()?)?;
+    *guard = Some(Arc::clone(&art));
+    Some(art)
 }
 
 fn publish_media(
@@ -772,6 +816,7 @@ fn publish_media(
         || current.art_revision != next.art_revision
         || current.duration_secs != next.duration_secs
         || current.available_sessions != next.available_sessions
+        || current.enhance != next.enhance
         || (current.live_position_secs() - next.position_secs).abs() > 0.8;
     *Arc::make_mut(&mut *current) = next;
     drop(current);
@@ -950,4 +995,3 @@ mod manual_score_tests {
         assert!(manual_session_score(0, false, false) > manual_session_score(1, false, false));
     }
 }
-
