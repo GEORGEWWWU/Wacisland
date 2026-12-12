@@ -40,6 +40,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::General,
+        "通知光效",
+        "收到系统通知时在灵动岛外围显示流光特效",
+    ),
+    (
+        SettingsTab::General,
         "通知提示音",
         "收到系统通知时播放的提示音",
     ),
@@ -392,7 +397,7 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
     use crate::config::{GlassMaterial, IdleContent, IslandPosition, LyricSourceMode, ToastSound};
     use crate::weather::WeatherProvider;
     match (tab, title) {
-        (SettingsTab::General, "通知提示音") => cfg.toast_enabled,
+        (SettingsTab::General, "通知光效" | "通知提示音") => cfg.toast_enabled,
         (SettingsTab::General, "提示音音量") => {
             cfg.toast_enabled && cfg.toast_sound != ToastSound::Mute
         }
@@ -527,9 +532,11 @@ mod visibility_tests {
         cfg.lyrics_source_mode = LyricSourceMode::Auto;
         assert!(!visible(&cfg, SettingsTab::Media, "手动歌词源"));
         cfg.toast_enabled = false;
+        assert!(!visible(&cfg, SettingsTab::General, "通知光效"));
         assert!(!visible(&cfg, SettingsTab::General, "通知提示音"));
         cfg.toast_enabled = true;
         cfg.toast_sound = ToastSound::Mute;
+        assert!(visible(&cfg, SettingsTab::General, "通知光效"));
         assert!(visible(&cfg, SettingsTab::General, "通知提示音"));
         assert!(!visible(&cfg, SettingsTab::General, "提示音音量"));
         cfg.auto_scale = true;

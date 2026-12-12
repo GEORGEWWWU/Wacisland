@@ -3005,15 +3005,16 @@ impl IslandWindow {
             || passthrough_animating
             || widget_anim_active;
         self.dirty |= was_morph_active && !morph_active;
-        let toast_comet_progress = if self.active_toast.is_some() && self.motion_enabled {
-            self.toast_started_at.map(|started| {
-                // Finish 50ms before the 5.0s toast closes for harmonious completion
-                let anim_dur = 5.0 - 0.050;
-                (started.elapsed().as_secs_f32() / anim_dur).clamp(0.0, 1.0)
-            })
-        } else {
-            None
-        };
+        let toast_comet_progress =
+            if self.active_toast.is_some() && self.motion_enabled && cfg.toast_comet_enabled {
+                self.toast_started_at.map(|started| {
+                    // Finish 50ms before the 5.0s toast closes for harmonious completion
+                    let anim_dur = 5.0 - 0.050;
+                    (started.elapsed().as_secs_f32() / anim_dur).clamp(0.0, 1.0)
+                })
+            } else {
+                None
+            };
         let toast_comet_active = toast_comet_progress.is_some_and(|p| p < 1.0);
         let fast_animating = morph_active
             || self.cover_transition > 0.0

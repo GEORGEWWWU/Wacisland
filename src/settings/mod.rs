@@ -742,6 +742,7 @@ pub enum ResetField {
     AutoCheckUpdates,
     UiFont,
     ToastEnabled,
+    ToastCometEnabled,
     ToastSound,
     ToastVolume,
     PerformanceMode,
@@ -824,6 +825,7 @@ impl ResetField {
                     || cfg.ui_font_size_px != def.ui_font_size_px
             }
             Self::ToastEnabled => cfg.toast_enabled != def.toast_enabled,
+            Self::ToastCometEnabled => cfg.toast_comet_enabled != def.toast_comet_enabled,
             Self::ToastSound => cfg.toast_sound != def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent != def.toast_volume_percent,
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
@@ -982,6 +984,7 @@ impl ResetField {
                 cfg.ui_font_size_px = def.ui_font_size_px;
             }
             Self::ToastEnabled => cfg.toast_enabled = def.toast_enabled,
+            Self::ToastCometEnabled => cfg.toast_comet_enabled = def.toast_comet_enabled,
             Self::ToastSound => cfg.toast_sound = def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent = def.toast_volume_percent,
             Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
@@ -1149,6 +1152,7 @@ pub enum ControlId {
     ToggleAutoCheckUpdates,
     BtnCheckUpdates,
     ToggleToastEnabled,
+    ToggleToastCometEnabled,
     TogglePerformanceMode,
     SliderBlur,
     SliderOpacity,
@@ -1669,6 +1673,7 @@ impl SettingsWindow {
                     | ControlId::SidebarGrip(_)
                     | ControlId::MaterialCard(_)
                     | ControlId::ToggleToastEnabled
+                    | ControlId::ToggleToastCometEnabled
                     | ControlId::TogglePerformanceMode
                     | ControlId::ToggleAutoCheckUpdates
                     | ControlId::BtnCheckUpdates
@@ -2129,6 +2134,14 @@ impl SettingsWindow {
                 logger::info(
                     "SETTINGS",
                     &format!("Toast notifications -> {}", cfg.toast_enabled),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleToastCometEnabled => {
+                cfg.toast_comet_enabled = !cfg.toast_comet_enabled;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Toast comet glow -> {}", cfg.toast_comet_enabled),
                 );
                 SettingsAction::ConfigChanged
             }
@@ -3680,9 +3693,9 @@ impl SettingsWindow {
         let toast_rows = if !cfg.toast_enabled {
             1.0
         } else if cfg.toast_sound == ToastSound::Mute {
-            2.0
-        } else {
             3.0
+        } else {
+            4.0
         };
         let card2 = Rect { x: cx, y: update_card.y + update_card.h + 12.0, w: cw, h: row_h * toast_rows };
         draw_card(&self.dc, card2, theme);
@@ -3702,7 +3715,32 @@ impl SettingsWindow {
         if cfg.toast_enabled {
             self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
 
-            let tr1 = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
+            let tr_comet = Rect { x: card2.x, y: card2.y + row_h, w: card2.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, tr_comet, IconKind::Sparkles,
+                "通知光效",
+                "收到系统通知时在灵动岛外围显示流光特效",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let tt_comet = Rect {
+                x: tr_comet.x + tr_comet.w - 78.0,
+                y: tr_comet.y + (row_h - 20.0) * 0.5,
+                w: 38.0,
+                h: 20.0,
+            };
+            self.zones.push(HitZone { id: ControlId::ToggleToastCometEnabled, rect: tt_comet });
+            draw_toggle(
+                &self.dc,
+                tt_comet,
+                cfg.toast_comet_enabled,
+                self.hovered == Some(ControlId::ToggleToastCometEnabled),
+                theme,
+            );
+            self.push_reset_btn(tr_comet, ResetField::ToastCometEnabled, cfg, theme);
+
+            self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
+
+            let tr1 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, tr1, IconKind::BellRing,
                 "通知提示音",
@@ -3721,9 +3759,9 @@ impl SettingsWindow {
             self.push_reset_btn(tr1, ResetField::ToastSound, cfg, theme);
 
             if cfg.toast_sound != ToastSound::Mute {
-                self.draw_divider(card2.x + 12.0, card2.y + row_h * 2.0, card2.w - 24.0, theme);
+                self.draw_divider(card2.x + 12.0, card2.y + row_h * 3.0, card2.w - 24.0, theme);
 
-                let tr2 = Rect { x: card2.x, y: card2.y + row_h * 2.0, w: card2.w, h: row_h };
+                let tr2 = Rect { x: card2.x, y: card2.y + row_h * 3.0, w: card2.w, h: row_h };
                 draw_setting_row_header(
                     &self.dc, &mut self.svg, tr2, IconKind::Volume,
                     "提示音音量",

@@ -336,6 +336,7 @@ pub struct AppConfig {
     pub hide_from_capture: bool,
     pub auto_check_updates: bool,
     pub toast_enabled: bool,
+    pub toast_comet_enabled: bool,
     pub toast_sound: ToastSound,
     pub toast_volume_percent: u32,
     pub lyrics_enabled: bool,
@@ -467,6 +468,7 @@ impl Default for AppConfig {
             hide_from_capture: false,
             auto_check_updates: true,
             toast_enabled: true,
+            toast_comet_enabled: true,
             toast_sound: ToastSound::Telegram,
             toast_volume_percent: 50,
             lyrics_enabled: true,
@@ -862,12 +864,14 @@ mod tests {
         for enabled in [false, true, false, true] {
             cfg.smtc_auto_select = enabled;
             cfg.toast_enabled = enabled;
+            cfg.toast_comet_enabled = enabled;
             cfg.dual_line_lyrics = enabled;
             cfg.save_to(&path).unwrap();
             let mut loaded: AppConfig = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
             loaded.sanitize();
             assert_eq!(loaded.smtc_auto_select, enabled);
             assert_eq!(loaded.toast_enabled, enabled);
+            assert_eq!(loaded.toast_comet_enabled, enabled);
             assert_eq!(loaded.dual_line_lyrics, enabled);
             assert_eq!(loaded.smtc_manual_source_ids, cfg.smtc_manual_source_ids);
             assert!(!path.with_extension(format!("json-{}.tmp", std::process::id())).exists());
