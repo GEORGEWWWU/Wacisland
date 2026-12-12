@@ -148,6 +148,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::Media, "歌词过渡效果", ""),
     (
         SettingsTab::Media,
+        "媒体增强",
+        "仅为网易云音乐补充精确播放时间轴，其他逻辑走系统媒体会话",
+    ),
+    (
+        SettingsTab::Media,
         "自动选择媒体会话",
         "自动优先跟踪正在播放的音乐与媒体会话",
     ),
@@ -417,6 +422,7 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
             cfg.lyrics_enabled && cfg.lyrics_source_mode == LyricSourceMode::Manual
         }
         (SettingsTab::Media, "手动选择媒体会话") => !cfg.smtc_auto_select,
+        (SettingsTab::Media, "媒体增强") => true,
         (SettingsTab::Media, "待机显示内容") => cfg.auto_hide_action.keeps_idle(),
         (SettingsTab::Media, "时间与日期") => {
             cfg.auto_hide_action.keeps_idle()
@@ -592,3 +598,4 @@ mod visibility_tests {
         assert!(visible(&cfg, SettingsTab::WidgetWeather, "组件排序"));
     }
 }
+
