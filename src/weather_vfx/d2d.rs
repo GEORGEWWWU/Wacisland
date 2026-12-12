@@ -151,25 +151,28 @@ pub fn draw_weather_background_vfx(
     }
 }
 
-/// 晴天（日間）：多層暖金太陽核心 ＋ 旋轉長短光輪 ＋ 緩慢漂浮暖金微塵
+/// 晴天（日間）：右上角高曝純白太陽核心 ＋ 柔霧冰白日冕 ＋ 極薄高空捲雲襯底
+/// （彩虹色散日暈環、細絲捲雲與對角鏡頭光斑由 HLSL 螢幕空間光學層精準接手）
 unsafe fn draw_bg_clear_day(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
-    stroke: Option<&ID2D1StrokeStyle>,
+    _stroke: Option<&ID2D1StrokeStyle>,
     pill: Rect,
     is_dark: bool,
     alpha: f32,
     t: f32,
 ) {
-    let cx = pill.x + pill.w - 54.0;
-    let cy = pill.y + 30.0;
-    let pulse = 1.0 + 0.06 * (t * 1.4).sin();
+    // 與 weather_vfx.hlsl 中 sun_uv = (0.84, 0.17) 完全同心對齊
+    let cx = pill.x + pill.w * 0.84;
+    let cy = pill.y + pill.h * 0.17;
+    let pulse = 1.0 + 0.04 * (t * 1.1).sin();
 
-    // 三層由外到內漸亮太陽大氣暈
-    let halos: [(f32, f32, [f32; 3]); 3] = [
-        (46.0 * pulse, if is_dark { 0.09 } else { 0.13 }, [1.0, 0.78, 0.28]),
-        (27.0 * pulse, if is_dark { 0.16 } else { 0.22 }, [1.0, 0.82, 0.32]),
-        (14.5 * pulse, if is_dark { 0.28 } else { 0.34 }, [1.0, 0.88, 0.44]),
+    // 1. 廣域晴空冰白日冕到純白高曝核心（去除卡通橘黃與刺線）
+    let halos: [(f32, f32, [f32; 3]); 4] = [
+        (58.0 * pulse, if is_dark { 0.09 } else { 0.12 }, [0.78, 0.90, 1.0]),
+        (34.0 * pulse, if is_dark { 0.16 } else { 0.20 }, [0.92, 0.97, 1.0]),
+        (19.0 * pulse, if is_dark { 0.30 } else { 0.36 }, [1.0, 0.99, 0.97]),
+        (10.5 * pulse, if is_dark { 0.62 } else { 0.72 }, [1.0, 1.0, 0.99]),
     ];
     for (r, a, rgb) in halos {
         brush.SetColor(&rgba(rgb[0], rgb[1], rgb[2], a * alpha));
@@ -183,60 +186,22 @@ unsafe fn draw_bg_clear_day(
         );
     }
 
-    // 太陽高溫中心
-    brush.SetColor(&rgba(1.0, 0.94, 0.68, (if is_dark { 0.62 } else { 0.75 }) * alpha));
-    dc.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: cx, y: cy },
-            radiusX: 7.4,
-            radiusY: 7.4,
-        },
-        brush,
-    );
-
-    // 12 條長短交錯旋轉太陽光芒
-    let rot = t * 0.18;
-    for i in 0..12 {
-        let ang = rot + (i as f32) * (std::f32::consts::TAU / 12.0);
-        let long_ray = i % 2 == 0;
-        let r0 = 10.5;
-        let r1 = if long_ray { 18.5 } else { 14.5 } + 1.4 * (t * 1.9 + i as f32).sin();
-        let ray_a = (if long_ray { 0.42 } else { 0.26 }) * alpha;
-        brush.SetColor(&rgba(1.0, 0.88, 0.48, ray_a));
-        dc.DrawLine(
-            D2D_POINT_2F {
-                x: cx + r0 * ang.cos(),
-                y: cy + r0 * ang.sin(),
-            },
-            D2D_POINT_2F {
-                x: cx + r1 * ang.cos(),
-                y: cy + r1 * ang.sin(),
-            },
-            brush,
-            if long_ray { 1.35 } else { 1.0 },
-            stroke,
-        );
-    }
-
-    // 18 顆陽光微塵浮粒（隨暖氣流斜向緩慢上飄與呼吸閃耀）
-    for i in 0..18 {
-        let s = i as f32;
-        let h1 = hash12_cpu(s * 1.37, 11.7);
-        let h2 = hash12_cpu(s * 2.91, 47.3);
-        let h3 = hash12_cpu(s * 5.13, 83.1);
-        let prog = (t * (0.045 + h2 * 0.04) + h1).fract();
-        let mx = pill.x + 22.0 + h1 * (pill.w - 44.0) - prog * 18.0 + (t * 0.9 + s).sin() * 4.5;
-        let my = pill.y + pill.h - 14.0 - prog * (pill.h - 24.0);
-        let env = (prog * std::f32::consts::PI).sin().clamp(0.0, 1.0);
-        let twinkle = 0.55 + 0.45 * (t * (1.8 + h3 * 2.0) + s * 2.1).sin();
-        let r = 0.85 + h3 * 1.25;
-        let mote_a = env * twinkle * (if is_dark { 0.34 } else { 0.40 }) * alpha;
-        brush.SetColor(&rgba(1.0, 0.91, 0.58, mote_a));
+    // 2. 極薄背景高空捲雲紗帶（緩慢向右飄移，與 Shader 細絲捲雲形成景深層次）
+    let wisp_rgb = [0.90_f32, 0.96, 1.0];
+    for i in 0..3 {
+        let fi = i as f32;
+        let drift = (t * (0.012 + fi * 0.004) + fi * 0.33).fract();
+        let wx = pill.x - 40.0 + drift * (pill.w + 80.0);
+        let wy = pill.y + pill.h * (0.18 + fi * 0.16) + (t * 0.35 + fi * 2.1).sin() * 3.0;
+        let rx = pill.w * (0.24 + fi * 0.04);
+        let ry = 8.0 + fi * 2.5;
+        let wisp_a = (if is_dark { 0.045 } else { 0.065 }) * alpha;
+        brush.SetColor(&rgba(wisp_rgb[0], wisp_rgb[1], wisp_rgb[2], wisp_a));
         dc.FillEllipse(
             &D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: mx, y: my },
-                radiusX: r,
-                radiusY: r,
+                point: D2D_POINT_2F { x: wx, y: wy },
+                radiusX: rx,
+                radiusY: ry,
             },
             brush,
         );
@@ -1225,7 +1190,7 @@ unsafe fn draw_fg_snow_ledges(
     }
 }
 
-/// 晴天前景：頂緣與內部分隔線上滑過的暖金鏡面掃光線（Sunlit Edge Glint）
+/// 晴天前景：頂緣與內部分隔線上滑過的清透日光冰白掃光線（Sunlit Edge Glint）
 unsafe fn draw_fg_sunlit_ledges(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
@@ -1237,7 +1202,7 @@ unsafe fn draw_fg_sunlit_ledges(
 ) {
     for (li, l) in ledges.iter().take(2).enumerate() {
         let span_x = (l.x2 - l.x1).max(20.0);
-        let prog = (t * (0.14 + li as f32 * 0.03) + li as f32 * 0.42).fract();
+        let prog = (t * (0.12 + li as f32 * 0.03) + li as f32 * 0.42).fract();
         let cx = l.x1 + prog * span_x;
         let half_len = (span_x * 0.16).clamp(22.0, 48.0);
         let x0 = (cx - half_len).max(l.x1);
@@ -1246,22 +1211,22 @@ unsafe fn draw_fg_sunlit_ledges(
             continue;
         }
         let env = (prog * std::f32::consts::PI).sin().clamp(0.0, 1.0);
-        let g_a = env * (if is_dark { 0.36 } else { 0.32 }) * alpha;
-        brush.SetColor(&rgba(1.0, 0.90, 0.56, g_a));
+        let g_a = env * (if is_dark { 0.28 } else { 0.24 }) * alpha;
+        brush.SetColor(&rgba(0.90, 0.96, 1.0, g_a));
         dc.DrawLine(
             D2D_POINT_2F { x: x0, y: l.y },
             D2D_POINT_2F { x: x1, y: l.y },
             brush,
-            if l.is_top_rim { 1.3 } else { 0.95 },
+            if l.is_top_rim { 1.2 } else { 0.9 },
             stroke,
         );
-        // 中心暖白鏡面高光點
-        brush.SetColor(&rgba(1.0, 0.97, 0.84, g_a * 1.15));
+        // 中心日光純白鏡面高光點
+        brush.SetColor(&rgba(1.0, 1.0, 1.0, g_a * 1.2));
         dc.FillEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: cx, y: l.y },
                 radiusX: 2.2,
-                radiusY: 0.9,
+                radiusY: 0.85,
             },
             brush,
         );

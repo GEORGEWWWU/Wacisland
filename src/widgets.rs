@@ -5463,8 +5463,8 @@ impl WidgetRenderer {
         alpha: f32,
     ) {
         let (top_rgb, bot_rgb, top_a, bot_a) = match (icon, is_dark) {
-            (WeatherIcon::ClearDay, true) => ([0.16, 0.48, 0.86], [0.96, 0.66, 0.18], 0.24, 0.10),
-            (WeatherIcon::ClearDay, false) => ([0.20, 0.58, 0.96], [0.98, 0.78, 0.34], 0.20, 0.12),
+            (WeatherIcon::ClearDay, true) => ([0.20, 0.48, 0.88], [0.38, 0.64, 0.94], 0.36, 0.22),
+            (WeatherIcon::ClearDay, false) => ([0.26, 0.58, 0.96], [0.52, 0.76, 0.98], 0.28, 0.18),
             (WeatherIcon::ClearNight, true) => ([0.18, 0.22, 0.58], [0.06, 0.08, 0.22], 0.30, 0.14),
             (WeatherIcon::ClearNight, false) => ([0.26, 0.32, 0.68], [0.46, 0.52, 0.78], 0.18, 0.08),
             (WeatherIcon::Rain | WeatherIcon::Storm, true) => ([0.12, 0.32, 0.56], [0.06, 0.14, 0.26], 0.28, 0.12),
