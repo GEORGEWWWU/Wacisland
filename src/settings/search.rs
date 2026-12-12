@@ -168,6 +168,41 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::Media,
+        "媒体增强",
+        "通过 CDP 读取网易云、酷狗、哔哩哔哩的精确播放数据；其他软件仍走系统媒体会话",
+    ),
+    (
+        SettingsTab::Media,
+        "网易云音乐 (CDP)",
+        "连接 127.0.0.1:9222 读取网易云播放进度与封面",
+    ),
+    (
+        SettingsTab::Media,
+        "酷狗音乐 (CDP)",
+        "连接 127.0.0.1:12233 读取酷狗播放进度与封面",
+    ),
+    (
+        SettingsTab::Media,
+        "哔哩哔哩 (CDP)",
+        "连接 127.0.0.1:9333 读取 B 站视频进度与死会话判定",
+    ),
+    (
+        SettingsTab::Media,
+        "修复酷狗调试端口",
+        "修补 libcef.dll 以打开 12233 调试端口，需要一次管理员授权",
+    ),
+    (
+        SettingsTab::Media,
+        "B 站死会话判定",
+        "关闭视频后自动过滤残留的系统媒体会话，规则可在线更新",
+    ),
+    (
+        SettingsTab::Media,
+        "更新数据源",
+        "与 NPS 同源的死会话在线规则：api.georgewu.top/nps-dsous/v1/rules",
+    ),
+    (
+        SettingsTab::Media,
         "自动隐藏操作",
         "无媒体时显示所选待机内容",
     ),
@@ -417,6 +452,18 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
             cfg.lyrics_enabled && cfg.lyrics_source_mode == LyricSourceMode::Manual
         }
         (SettingsTab::Media, "手动选择媒体会话") => !cfg.smtc_auto_select,
+        (SettingsTab::Media, "媒体增强") => true,
+        (
+            SettingsTab::Media,
+            "网易云音乐 (CDP)"
+            | "酷狗音乐 (CDP)"
+            | "哔哩哔哩 (CDP)"
+            | "B 站死会话判定"
+            | "更新数据源",
+        ) => cfg.media_enhance_enabled,
+        (SettingsTab::Media, "修复酷狗调试端口") => {
+            cfg.media_enhance_enabled && cfg.media_enhance_kugou
+        }
         (SettingsTab::Media, "待机显示内容") => cfg.auto_hide_action.keeps_idle(),
         (SettingsTab::Media, "时间与日期") => {
             cfg.auto_hide_action.keeps_idle()

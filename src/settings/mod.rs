@@ -10,7 +10,7 @@ use input::{
 
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Result};
+use windows::core::{w, HSTRING, Result};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
     HCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     WNDCLASSEXW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
-    WS_VISIBLE,
+    WS_VISIBLE, MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL,
 };
 
 use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
@@ -63,6 +63,7 @@ use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::gfx::{get_process_memory_mb, rgba, windows_version, GpuContext};
 use crate::island::renderer::Rect;
 use crate::logger;
+use crate::media_enhance::{ProviderKind, BILIBILI_PORT, KUGOU_PORT, NETEASE_PORT};
 use crate::physics::clamp01;
 use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
@@ -763,6 +764,7 @@ pub enum ResetField {
     SmtcAutoSelect,
     SmtcManualSession,
     Visualizer,
+    MediaEnhance,
     AutoHideAction,
     IdleContent,
     IdleDateTime,
@@ -869,6 +871,13 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select != def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
+            Self::MediaEnhance => {
+                cfg.media_enhance_enabled != def.media_enhance_enabled
+                    || cfg.media_enhance_netease != def.media_enhance_netease
+                    || cfg.media_enhance_kugou != def.media_enhance_kugou
+                    || cfg.media_enhance_bilibili != def.media_enhance_bilibili
+                    || cfg.media_enhance_dead_session != def.media_enhance_dead_session
+            }
             Self::AutoHideAction => cfg.auto_hide_action != def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -1026,6 +1035,13 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select = def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids.clone_from(&def.smtc_manual_source_ids),
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
+            Self::MediaEnhance => {
+                cfg.media_enhance_enabled = def.media_enhance_enabled;
+                cfg.media_enhance_netease = def.media_enhance_netease;
+                cfg.media_enhance_kugou = def.media_enhance_kugou;
+                cfg.media_enhance_bilibili = def.media_enhance_bilibili;
+                cfg.media_enhance_dead_session = def.media_enhance_dead_session;
+            }
             Self::AutoHideAction => cfg.auto_hide_action = def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -1178,6 +1194,13 @@ pub enum ControlId {
     ToggleCompactTitle,
     ToggleSmtcAutoSelect,
     ToggleVisualizer,
+    ToggleMediaEnhance,
+    ToggleMediaEnhanceNetease,
+    ToggleMediaEnhanceKugou,
+    ToggleMediaEnhanceBilibili,
+    ToggleMediaEnhanceDeadSession,
+    BtnMediaEnhanceUpdate,
+    BtnKugouRepair,
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
@@ -1243,12 +1266,37 @@ pub enum SettingsAction {
     StartDragTitleBar,
     CloseRequested,
     CheckUpdates,
+    MediaEnhanceUpdate,
+    KugouRepair,
 }
 
 // All click mutations commit here, including early returns from dropdown/reset paths.
 // Sliders retain their existing one-write-on-release behavior.
 fn persist_click_change(action: SettingsAction, dragging_slider: bool, save: impl FnOnce()) {
     if matches!(action, SettingsAction::ConfigChanged) && !dragging_slider { save(); }
+}
+
+/// One-time-per-enable usage declaration (similar to the NPS media plugin disclaimer):
+/// auto takeover restarts clients with a local debugging port and may request UAC to patch
+/// KuGou's DLL, so the user must explicitly acknowledge before the feature turns on.
+fn media_enhance_disclaimer(parent: HWND) -> bool {
+    let text = "开启「媒体增强」后，Wacisland 会：\n\n\
+        · 自动重启正在运行的网易云音乐 / 哔哩哔哩，并为它们开启本机 CDP 调试端口；\n\
+        · 自动重启可能让客户端短暂闪退或启动失败，遇到时手动重新打开客户端即可；\n\
+        · 在需要时请求管理员权限，为酷狗音乐的 libcef.dll 打补丁（修改前自动备份，失败回滚）；\n\
+        · 这些调试端口对本机其它程序可见，存在播放信息被本机程序读取的风险。\n\n\
+        该功能只为三家客户端补充精确播放时间轴与 B 站死会话判定，\n\
+        标题、封面、播放控制等仍走系统媒体会话。\n\n\
+        确认了解以上行为后再开启。是否继续？";
+    unsafe {
+        MessageBoxW(
+            parent,
+            &HSTRING::from(text),
+            &HSTRING::from("媒体增强 · 使用声明"),
+            MB_OKCANCEL | MB_ICONWARNING,
+        )
+        .0 == IDOK.0
+    }
 }
 
 #[cfg(test)]
@@ -1700,6 +1748,13 @@ impl SettingsWindow {
                     | ControlId::ToggleCompactTitle
                     | ControlId::ToggleSmtcAutoSelect
                     | ControlId::ToggleVisualizer
+                    | ControlId::ToggleMediaEnhance
+                    | ControlId::ToggleMediaEnhanceNetease
+                    | ControlId::ToggleMediaEnhanceKugou
+                    | ControlId::ToggleMediaEnhanceBilibili
+                    | ControlId::ToggleMediaEnhanceDeadSession
+                    | ControlId::BtnMediaEnhanceUpdate
+                    | ControlId::BtnKugouRepair
                     | ControlId::ToggleLyricsEnabled
                     | ControlId::ToggleWordByWordLyrics
                     | ControlId::ToggleDualLineLyrics
@@ -2309,6 +2364,57 @@ impl SettingsWindow {
 
                 SettingsAction::ConfigChanged
             }
+            ControlId::ToggleMediaEnhance => {
+                if cfg.media_enhance_enabled {
+                    cfg.media_enhance_enabled = false;
+                } else if media_enhance_disclaimer(self.hwnd) {
+                    cfg.media_enhance_enabled = true;
+                } else {
+                    return SettingsAction::None;
+                }
+                logger::info(
+                    "SETTINGS",
+                    &format!("Media enhancement -> {}", cfg.media_enhance_enabled),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleMediaEnhanceNetease => {
+                cfg.media_enhance_netease = !cfg.media_enhance_netease;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Media enhancement netease -> {}", cfg.media_enhance_netease),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleMediaEnhanceKugou => {
+                cfg.media_enhance_kugou = !cfg.media_enhance_kugou;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Media enhancement kugou -> {}", cfg.media_enhance_kugou),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleMediaEnhanceBilibili => {
+                cfg.media_enhance_bilibili = !cfg.media_enhance_bilibili;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Media enhancement bilibili -> {}", cfg.media_enhance_bilibili),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleMediaEnhanceDeadSession => {
+                cfg.media_enhance_dead_session = !cfg.media_enhance_dead_session;
+                logger::info(
+                    "SETTINGS",
+                    &format!(
+                        "Media enhancement dead-session -> {}",
+                        cfg.media_enhance_dead_session
+                    ),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnMediaEnhanceUpdate => SettingsAction::MediaEnhanceUpdate,
+            ControlId::BtnKugouRepair => SettingsAction::KugouRepair,
             ControlId::ToggleLyricsEnabled => {
                 cfg.lyrics_enabled = !cfg.lyrics_enabled;
 
@@ -4352,11 +4458,19 @@ impl SettingsWindow {
         } else {
             6.0
         };
+        // Master row + (three clients + dead-session + data source) when expanded.
+        let enhance_rows = if cfg.media_enhance_enabled { 6.0 } else { 1.0 };
 
         let view_top = 62.0;
         let view_bottom = SETTINGS_H_DIP - 8.0;
         let view_h = view_bottom - view_top;
-        let content_total_h = 4.0 + row_h * lyric_rows + 12.0 + row_h * media_rows + 12.0;
+        let content_total_h = 4.0
+            + row_h * lyric_rows
+            + 12.0
+            + row_h * media_rows
+            + 12.0
+            + row_h * enhance_rows
+            + 12.0;
         self.max_scroll_y = (content_total_h - view_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
@@ -4794,6 +4908,174 @@ impl SettingsWindow {
                 );
                 self.push_reset_btn_clipped(r5, ResetField::IdleDateTime, cfg, theme, view_top);
             }
+        }
+
+        // Card 3: Media enhancement over CDP (Netease / Kugou / Bilibili).
+        let enhance_card = Rect {
+            x: cx,
+            y: card.y + card.h + 12.0,
+            w: cw,
+            h: row_h * enhance_rows,
+        };
+        draw_card(&self.dc, enhance_card, theme);
+        let mut eidx = 0.0;
+
+        let er0 = Rect { x: enhance_card.x, y: enhance_card.y + row_h * eidx, w: enhance_card.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, er0, IconKind::Music,
+            "媒体增强",
+            if cfg.media_enhance_enabled {
+                "仅补充播放时间轴与 B 站死会话判定，标题 / 封面 / 控制仍走系统媒体会话"
+            } else {
+                "开启后连接三家客户端，只为它们补充精确时间轴与死会话判定"
+            },
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let et0 = Rect { x: er0.x + er0.w - 78.0, y: er0.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleMediaEnhance, et0);
+        draw_toggle(
+            &self.dc, et0, cfg.media_enhance_enabled,
+            self.hovered == Some(ControlId::ToggleMediaEnhance), theme,
+        );
+        self.push_reset_btn_clipped(er0, ResetField::MediaEnhance, cfg, theme, view_top);
+        eidx += 1.0;
+
+        if cfg.media_enhance_enabled {
+            let provider_rows = [
+                (ProviderKind::Netease, "网易云音乐", NETEASE_PORT, cfg.media_enhance_netease, ControlId::ToggleMediaEnhanceNetease),
+                (ProviderKind::Kugou, "酷狗音乐", KUGOU_PORT, cfg.media_enhance_kugou, ControlId::ToggleMediaEnhanceKugou),
+                (ProviderKind::Bilibili, "哔哩哔哩", BILIBILI_PORT, cfg.media_enhance_bilibili, ControlId::ToggleMediaEnhanceBilibili),
+            ];
+            for (kind, title, port, enabled, toggle_id) in provider_rows {
+                self.draw_divider(enhance_card.x + 12.0, enhance_card.y + row_h * eidx, enhance_card.w - 24.0, theme);
+                let row = Rect { x: enhance_card.x, y: enhance_card.y + row_h * eidx, w: enhance_card.w, h: row_h };
+                let state = media.enhance.provider(kind);
+                let status = if !enabled {
+                    "已关闭"
+                } else if state.taking_over {
+                    "正在自动接管…"
+                } else if state.connected {
+                    if state.playing { "已连接 · 播放中" } else { "已连接" }
+                } else {
+                    match kind {
+                        ProviderKind::Kugou => "未连接，需先修复酷狗调试端口",
+                        ProviderKind::Netease => "未连接，需以调试端口 9222 启动",
+                        ProviderKind::Bilibili => "未连接，需以调试端口 9333 启动",
+                    }
+                };
+                let mut subtitle = format!("CDP 127.0.0.1:{port} · {status}");
+                let mut right_reserve = 88.0;
+                if kind == ProviderKind::Kugou {
+                    right_reserve = 152.0;
+                    if media.enhance.kugou_busy {
+                        subtitle = format!("CDP 127.0.0.1:{port} · 修复中…");
+                    } else if !media.enhance.kugou_message.is_empty() {
+                        subtitle = format!(
+                            "CDP 127.0.0.1:{port} · {}",
+                            media.enhance.kugou_message
+                        );
+                    }
+                }
+                draw_setting_row_header(
+                    &self.dc, &mut self.svg, row, IconKind::Session,
+                    title, &subtitle,
+                    theme, &self.fmt_row_title, &self.fmt_row_sub, right_reserve,
+                );
+                if kind == ProviderKind::Kugou {
+                    let repair = Rect {
+                        x: row.x + row.w - 136.0,
+                        y: row.y + (row_h - 24.0) * 0.5,
+                        w: 50.0,
+                        h: 24.0,
+                    };
+                    push_zone_clipped(&mut self.zones, ControlId::BtnKugouRepair, repair);
+                    let hovered = self.hovered == Some(ControlId::BtnKugouRepair);
+                    fill_rr(
+                        &self.dc,
+                        repair,
+                        5.0,
+                        if hovered { theme.hover_bg } else { theme.pill_bg },
+                    );
+                    stroke_rr(&self.dc, repair, 5.0, 1.0, theme.card_border);
+                    draw_text_s(
+                        &self.dc,
+                        if media.enhance.kugou_busy { "修复中" } else { "修复" },
+                        &self.fmt_btn,
+                        repair,
+                        theme.text_primary,
+                    );
+                }
+                let toggle = Rect { x: row.x + row.w - 78.0, y: row.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+                push_zone_clipped(&mut self.zones, toggle_id, toggle);
+                draw_toggle(&self.dc, toggle, enabled, self.hovered == Some(toggle_id), theme);
+                eidx += 1.0;
+            }
+
+            self.draw_divider(enhance_card.x + 12.0, enhance_card.y + row_h * eidx, enhance_card.w - 24.0, theme);
+            let dead_row = Rect { x: enhance_card.x, y: enhance_card.y + row_h * eidx, w: enhance_card.w, h: row_h };
+            let dead_sub = if !cfg.media_enhance_dead_session {
+                "关闭后不再过滤 B 站关闭视频后残留的系统媒体会话".to_string()
+            } else if media.enhance.rules_version.is_empty() {
+                "规则未加载，使用内置兜底判定".to_string()
+            } else {
+                let verdict = match media.enhance.dead_verdict {
+                    "stale" => " · 当前判残留",
+                    "alive" => " · 当前有效",
+                    "pending" => " · 观察中",
+                    _ => "",
+                };
+                format!(
+                    "规则 v{} · {} · {} 个应用{}",
+                    media.enhance.rules_version,
+                    media.enhance.rules_source,
+                    media.enhance.rule_count,
+                    verdict
+                )
+            };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, dead_row, IconKind::Eye,
+                "B 站死会话判定", &dead_sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let dead_toggle = Rect {
+                x: dead_row.x + dead_row.w - 78.0,
+                y: dead_row.y + (row_h - 20.0) * 0.5,
+                w: 38.0,
+                h: 20.0,
+            };
+            push_zone_clipped(&mut self.zones, ControlId::ToggleMediaEnhanceDeadSession, dead_toggle);
+            draw_toggle(
+                &self.dc, dead_toggle, cfg.media_enhance_dead_session,
+                self.hovered == Some(ControlId::ToggleMediaEnhanceDeadSession), theme,
+            );
+            eidx += 1.0;
+
+            self.draw_divider(enhance_card.x + 12.0, enhance_card.y + row_h * eidx, enhance_card.w - 24.0, theme);
+            let source_row = Rect { x: enhance_card.x, y: enhance_card.y + row_h * eidx, w: enhance_card.w, h: row_h };
+            let update_sub = if !media.enhance.update_message.is_empty() {
+                media.enhance.update_message.clone()
+            } else if media.enhance.update_busy {
+                "正在更新…".to_string()
+            } else {
+                "与 NPS 同源：api.georgewu.top/nps-dsous/v1/rules".to_string()
+            };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, source_row, IconKind::Update,
+                "更新数据源", &update_sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 140.0,
+            );
+            let update_btn = Rect {
+                x: source_row.x + source_row.w - 132.0,
+                y: source_row.y + (row_h - 26.0) * 0.5,
+                w: 112.0,
+                h: 26.0,
+            };
+            push_zone_clipped(&mut self.zones, ControlId::BtnMediaEnhanceUpdate, update_btn);
+            let update_label = if media.enhance.update_busy { "更新中…" } else { "更新数据源" };
+            draw_action_button(
+                &self.dc, &mut self.svg, update_btn, IconKind::Update, update_label, false,
+                self.hovered == Some(ControlId::BtnMediaEnhanceUpdate), theme, &self.fmt_btn,
+            );
         }
 
         unsafe {

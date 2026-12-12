@@ -22,6 +22,9 @@ mod battery;
 mod calendar;
 mod widgets;
 mod xiaoyu;
+mod dead_session;
+mod media_enhance;
+mod kugou_repair;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -61,6 +64,7 @@ use crate::gfx::backdrop::CompositionHost;
 use crate::gfx::GpuContext;
 use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_FRAME_ID};
 use crate::lyrics::{LyricController, LyricTrack, WM_APP_LYRICS_UPDATED};
+use crate::media_enhance::{MediaEnhanceController, WM_APP_MEDIA_ENHANCE};
 use crate::power::{
     parse_preview_args, PowerBanner, PowerBannerKind, PowerMonitor, PBT_APMPOWERSTATUSCHANGE,
     WM_APP_POWER_PREVIEW, WM_POWERBROADCAST,
@@ -79,6 +83,7 @@ struct AppState {
     comp_host: CompositionHost,
     cfg: AppConfig,
     smtc: SmtcController,
+    enhance: MediaEnhanceController,
     lyrics: LyricController,
     active_lyric: Option<std::sync::Arc<LyricTrack>>,
     toast: ToastController,
@@ -167,6 +172,9 @@ thread_local! {
 }
 
 fn main() {
+    if let Some(code) = kugou_repair_helper_from_args() {
+        std::process::exit(code);
+    }
     let Some(update_startup) = update::Startup::from_args() else {
         return;
     };
@@ -306,7 +314,13 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         ),
     );
     let comp_host = CompositionHost::new()?;
-    let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_ids.clone());
+    let enhance = MediaEnhanceController::start(&cfg);
+    let smtc = SmtcController::start(
+        cfg.smtc_auto_select,
+        cfg.smtc_manual_source_ids.clone(),
+        enhance.shared(),
+        enhance.active_flag(),
+    );
     let lyrics = LyricController::start();
     let toast = ToastController::start(cfg.toast_enabled);
     let power = PowerMonitor::new();
@@ -320,6 +334,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     }
     let system_events = system_events::SystemMonitor::new(island.hwnd);
     smtc.set_notify_hwnd(island.hwnd);
+    enhance.set_notify_hwnd(island.hwnd);
     lyrics.set_notify_hwnd(island.hwnd);
     toast.set_notify_hwnd(island.hwnd);
     let tray = TrayIcon::new(island.hwnd);
@@ -333,6 +348,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         comp_host,
         cfg,
         smtc,
+        enhance,
         lyrics,
         active_lyric: None,
         toast,
@@ -605,6 +621,7 @@ fn recover_gpu_pipeline(app: &mut AppState) {
             match IslandWindow::create(&new_gpu, &app.comp_host, &app.cfg, island_wndproc) {
                 Ok(new_island) => {
                     app.smtc.set_notify_hwnd(new_island.hwnd);
+                    app.enhance.set_notify_hwnd(new_island.hwnd);
                     app.lyrics.set_notify_hwnd(new_island.hwnd);
                     app.toast.set_notify_hwnd(new_island.hwnd);
                     app._tray = TrayIcon::new(new_island.hwnd);
@@ -732,6 +749,48 @@ fn present_system_notice(app: &mut AppState, notice: system_events::SystemNotice
     let snap = app.smtc.snapshot();
     render_island(&mut app.island, &app.gpu, &app.cfg, &snap, &app.audio, app.active_lyric.as_deref());
     app.schedule_memory_trim(5);
+}
+
+/// Elevated helper mode for the KuGou `libcef.dll` repair.
+///
+/// The main (non-elevated) instance launches this same executable with `runas`; this mode
+/// must run before the single-instance mutex and before any GUI/GPU initialization.
+/// It writes a small JSON result file and returns an exit code.
+fn kugou_repair_helper_from_args() -> Option<i32> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let index = args
+        .iter()
+        .position(|arg| arg == "--kugou-repair-helper")?;
+    let result_path = args.get(index + 1).map(std::path::PathBuf::from);
+    let outcome: Result<String, String> = (|| {
+        let install = kugou_repair::find_install()?;
+        let inspection = kugou_repair::inspect(&install);
+        match inspection.state {
+            kugou_repair::PatchState::Patched => Ok("调试端口已是补丁态".to_string()),
+            kugou_repair::PatchState::Original => {
+                // The non-elevated caller has already closed KuGou; try once more in case a
+                // background process came back between the UAC prompt and this point.
+                let _ = kugou_repair::stop_processes(&install, Duration::from_secs(8));
+                kugou_repair::apply_with_backup(&install)
+            }
+            kugou_repair::PatchState::Unreadable | kugou_repair::PatchState::UnknownVersion => {
+                Err(if inspection.detail.is_empty() {
+                    "酷狗版本无法识别，已拒绝盲打补丁".to_string()
+                } else {
+                    inspection.detail
+                })
+            }
+        }
+    })();
+    let (ok, message) = match outcome {
+        Ok(message) => (true, message),
+        Err(error) => (false, error),
+    };
+    if let Some(path) = result_path {
+        let payload = serde_json::json!({ "ok": ok, "message": message });
+        let _ = std::fs::write(path, payload.to_string());
+    }
+    Some(if ok { 0 } else { 1 })
 }
 
 fn loword_i32(lp: LPARAM) -> i32 {
@@ -951,6 +1010,12 @@ unsafe extern "system" fn island_wndproc(
                     }
                 }
                 app.schedule_memory_trim(6);
+                handled = true;
+            }
+            WM_APP_MEDIA_ENHANCE => {
+                // Connection / rules / update-result status changed: ask the SMTC worker
+                // for an immediate merged snapshot; its publish posts WM_APP_SMTC_UPDATED.
+                app.smtc.send(crate::smtc::MediaCommand::Refresh);
                 handled = true;
             }
             WM_APP_LYRICS_UPDATED => {
@@ -1346,6 +1411,12 @@ unsafe extern "system" fn settings_wndproc(
                     SettingsAction::CheckUpdates => {
                         update_theme = Some(app.cfg.theme_mode);
                     }
+                    SettingsAction::MediaEnhanceUpdate => {
+                        app.enhance.request_rules_update(false);
+                    }
+                    SettingsAction::KugouRepair => {
+                        app.enhance.request_kugou_repair();
+                    }
                     SettingsAction::ConfigChanged => {
                         crate::gfx::set_ui_font(&app.cfg.ui_font_family, app.cfg.ui_font_size_px);
                         app.toast.set_enabled(app.cfg.toast_enabled);
@@ -1353,6 +1424,7 @@ unsafe extern "system" fn settings_wndproc(
                             app.cfg.smtc_auto_select,
                             app.cfg.smtc_manual_source_ids.clone(),
                         );
+                        app.enhance.set_config(&app.cfg);
                         let snap = app.smtc.snapshot();
                         app.lyrics.sync_media(&snap, &app.cfg);
                         app.active_lyric = app.lyrics.current_track();
