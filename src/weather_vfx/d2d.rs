@@ -329,7 +329,8 @@ unsafe fn draw_bg_clouds(
     _overcast: bool,
 ) {}
 
-/// 霧 / 霾：極柔和超寬漂移霧雲底襯 ＋ 輕盈氣溶膠微光點（搭配 HLSL 毛玻璃與絲綢濃霧）
+/// 霧 / 霾背景：移除純色硬邊大橢圓（絲綢濃霧波帶與四周毛玻璃柔焦 100% 交由 HLSL 連續渲染），
+/// 僅保留極細微懸浮氣溶膠微塵點（半徑 0.6..1.1 DIP）增強空氣立體感。
 unsafe fn draw_bg_fog(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
@@ -345,38 +346,19 @@ unsafe fn draw_bg_fog(
         [0.38_f32, 0.46, 0.56]
     };
 
-    // 4 層超寬無硬邊橫移柔霧雲團
-    for i in 0..4 {
-        let fi = i as f32;
-        let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
-        let shift = (t * (0.26 + fi * 0.06) * dir + fi * 1.5).sin() * 26.0;
-        let cx = pill.x + pill.w * (0.28 + fi * 0.15) + shift;
-        let cy = pill.y + pill.h * (0.24 + fi * 0.20);
-        let mist_a = (if is_dark { 0.055 } else { 0.048 }) * alpha;
-        brush.SetColor(&rgba(fog_rgb[0], fog_rgb[1], fog_rgb[2], mist_a));
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: cx, y: cy },
-                radiusX: pill.w * (0.30 + (fi * 1.3).sin().abs() * 0.08),
-                radiusY: 16.0 + fi * 3.5,
-            },
-            brush,
-        );
-    }
-
-    // 12 顆極淡懸浮微霧粒子
-    for i in 0..12 {
+    // 10 顆極微細懸浮微霧粒子（杜絕大圓圈痕跡）
+    for i in 0..10 {
         let s = i as f32;
         let h1 = hash12_cpu(s * 2.13, 19.7);
         let h2 = hash12_cpu(s * 4.71, 53.3);
-        let px = pill.x + ((h1 * pill.w + t * (4.5 + h2 * 5.0)).rem_euclid(pill.w));
-        let py = pill.y + 10.0 + h2 * (pill.h - 20.0) + (t * 0.55 + s).sin() * 2.5;
-        let r = 1.0 + h1 * 1.4;
+        let px = pill.x + ((h1 * pill.w + t * (3.8 + h2 * 4.2)).rem_euclid(pill.w));
+        let py = pill.y + 10.0 + h2 * (pill.h - 20.0) + (t * 0.50 + s).sin() * 2.2;
+        let r = 0.60 + h1 * 0.50;
         brush.SetColor(&rgba(
             fog_rgb[0],
             fog_rgb[1],
             fog_rgb[2],
-            (if is_dark { 0.12 } else { 0.09 }) * alpha,
+            (if is_dark { 0.14 } else { 0.10 }) * alpha,
         ));
         dc.FillEllipse(
             &D2D1_ELLIPSE {
@@ -473,20 +455,7 @@ unsafe fn draw_bg_rain(
             let bx = pill.x + pill.w * bolt_x_norm;
             let by = pill.y + 6.0;
 
-            // 雲際外爆閃光暈
-            brush.SetColor(&rgba(0.84, 0.91, 1.0, flash * 0.24 * alpha));
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: bx - 4.0,
-                        y: by + 20.0,
-                    },
-                    radiusX: 64.0,
-                    radiusY: 32.0,
-                },
-                brush,
-            );
-
+            // 雲際次表面爆閃光暈已由 HLSL 連續光場精準呈現，此處不再疊加純色硬邊大橢圓
             if flash > 0.22 {
                 let main_pts = [
                     D2D_POINT_2F { x: bx, y: by },

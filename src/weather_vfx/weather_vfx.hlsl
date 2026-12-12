@@ -891,21 +891,22 @@ float4 eval_clouds(
 // 模式 4：霧 / 霾 — HyperOS 3 高斯朦朧流霧、四周毛玻璃柔焦與失焦懸浮氣溶膠微粒
 // ============================================================================
 
+// 極細微大氣懸浮微塵（半徑 1.1..2.1 DIP，絕不形成明顯圓球圈）
 float eval_fog_motes(float2 dip_pos, float t) {
-    float2 cell = float2(74.0, 56.0);
-    float2 shifted = dip_pos - float2(t * 9.5, sin(t * 0.35 + dip_pos.x * 0.015) * 6.0);
+    float2 cell = float2(58.0, 44.0);
+    float2 shifted = dip_pos - float2(t * 7.5, sin(t * 0.32 + dip_pos.x * 0.014) * 4.5);
     float2 id = floor(shifted / cell);
     float2 gv = frac(shifted / cell) - 0.5;
     float2 rnd = hash22(id + float2(71.3, 19.9));
-    if (rnd.x < 0.56) {
+    if (rnd.x < 0.62) {
         return 0.0;
     }
-    float2 off = (rnd - 0.5) * 0.50;
+    float2 off = (rnd - 0.5) * 0.54;
     float2 d = (gv - off) * cell;
-    float r = 4.5 + rnd.y * 5.0;
+    float r = 1.1 + rnd.y * 1.0;
     float dist = length(d) / r;
-    float glow = exp(-dist * dist * 2.4) * smoothstep(1.0, 0.1, dist);
-    return glow * (0.45 + 0.55 * sin(t * (0.7 + rnd.y) + rnd.x * 16.0));
+    float glow = exp(-dist * dist * 2.8) * smoothstep(1.0, 0.15, dist);
+    return glow * (0.40 + 0.60 * sin(t * (0.65 + rnd.y) + rnd.x * 16.0));
 }
 
 float4 eval_fog(
@@ -926,8 +927,8 @@ float4 eval_fog(
     float dist_in = max(-d_pill_dip, 0.0);
     float bg_protect = calc_bg_protect(base_col.rgb, out_a, is_dark);
 
-    // 1. 四周與底部真實毛玻璃景深柔焦（9-tap 雙圈平滑柔焦，中央閱讀區 100% 清晰銳利）
-    float edge_mist = smoothstep(28.0, 0.0, dist_in) * 0.80 + smoothstep(0.56, 1.0, uv_n.y) * 0.34;
+    // 1. 四周與底部真實毛玻璃景深柔焦（平滑過渡，中央閱讀區 100% 清晰銳利）
+    float edge_mist = smoothstep(30.0, 0.0, dist_in) * 0.78 + smoothstep(0.54, 1.0, uv_n.y) * 0.36;
     float blur_mask = saturate(edge_mist) * intensity * edge_fade;
 
     float3 col_rgb = base_col.rgb;
@@ -945,31 +946,48 @@ float4 eval_fog(
         col_rgb = lerp(col_rgb, blurred, blur_mask * 0.58 * valid);
     }
 
-    // 2. 雙層域名扭曲（Domain Warping）絲綢流霧波帶
-    float2 fp = float2(uv_n.x * aspect * 1.08, uv_n.y * 1.85);
+    // 2. 三層連續域名扭曲（Domain Warping）絲綢濃霧流帶（完全無任何幾何圓形輪廓）
+    float2 fp = float2(uv_n.x * aspect * 1.02, uv_n.y * 1.75);
     float2 w1 = float2(
-        fbm3(fp + float2(-t * 0.052, 1.2)),
-        fbm3(fp + float2(t * 0.036, 5.8))
+        fbm3(fp * 0.92 + float2(-t * 0.046, 1.2)),
+        fbm3(fp * 0.92 + float2(t * 0.032, 5.8))
     );
-    float fog_a = fbm3(fp * 1.05 + w1 * 0.90 + float2(-t * 0.072, 0.0));
-    float fog_b = fbm3(fp * 1.65 - w1 * 0.58 + float2(t * 0.048, 3.7));
-    float fog_density = smoothstep(0.24, 0.80, fog_a * 0.60 + fog_b * 0.40);
+    float fog_far = fbm3(fp * 0.78 + w1 * 0.75 + float2(-t * 0.034, 0.4));
+    float fog_mid = fbm3(fp * 1.18 + w1 * 0.92 + float2(-t * 0.068, 2.1));
+    float fog_low = fbm3(fp * float2(0.95, 2.25) - w1 * 0.55 + float2(t * 0.044, 4.3));
 
-    float3 fog_tint = is_dark > 0.5 ? float3(0.72, 0.78, 0.85) : float3(0.88, 0.92, 0.96);
-    float3 fog_warm = is_dark > 0.5 ? float3(0.80, 0.84, 0.88) : float3(0.93, 0.95, 0.97);
-    float3 fog_col = lerp(fog_tint, fog_warm, smoothstep(0.3, 0.75, fog_b));
+    // 低空與四周略厚、中央自然透氣的真實霧霾濃度分佈
+    float low_band = smoothstep(0.22, 0.98, uv_n.y) * smoothstep(0.26, 0.78, fog_low);
+    float fog_density = saturate(
+        smoothstep(0.22, 0.82, fog_far * 0.45 + fog_mid * 0.55) * 0.82 + low_band * 0.42
+    );
 
-    // 底層濃霧鋪陳於文字背後
-    float bg_mist = fog_density * (is_dark > 0.5 ? 0.34 : 0.26) * bg_protect * intensity * edge_fade;
+    float3 fog_cool = is_dark > 0.5 ? float3(0.68, 0.75, 0.83) : float3(0.86, 0.90, 0.94);
+    float3 fog_warm = is_dark > 0.5 ? float3(0.79, 0.82, 0.85) : float3(0.93, 0.94, 0.95);
+    float3 fog_col = lerp(fog_cool, fog_warm, smoothstep(0.28, 0.76, fog_mid));
+
+    // 朦朧漫射天光（左上柔和散射，不出現圓形輪廓）
+    float diffuse_haze = exp(-length((uv_n - float2(0.70, 0.14)) * float2(aspect * 0.65, 1.15)) * 1.10);
+
+    // 底層絲綢濃霧鋪陳於文字背後
+    float bg_mist = fog_density * (is_dark > 0.5 ? 0.40 : 0.30) * bg_protect * intensity * edge_fade;
     col_rgb = lerp_premul_tint(col_rgb, fog_col, bg_mist, out_a);
 
-    // 極輕薄的前景流霧紗與四周冷凝白邊（營造文字隱現於霧中的呼吸感，絕不模糊文字）
-    float center_clear = 1.0 - 0.55 * exp(-length((uv_n - float2(0.42, 0.46)) * float2(1.4, 1.9)));
-    float fg_veil = fog_density * center_clear * (is_dark > 0.5 ? 0.10 : 0.08) * intensity * edge_fade;
-    float motes = eval_fog_motes(dip_pos, t) * (is_dark > 0.5 ? 0.14 : 0.10) * intensity * edge_fade;
+    // 輕柔前景流霧薄紗、漫射霾光與極細微懸浮塵點
+    float center_clear = 1.0 - 0.52 * exp(-length((uv_n - float2(0.42, 0.46)) * float2(1.4, 1.9)));
+    float fg_veil = (fog_density * 0.11 + low_band * 0.06) * center_clear * intensity * edge_fade;
+    float motes = eval_fog_motes(dip_pos, t) * (is_dark > 0.5 ? 0.09 : 0.06) * intensity * edge_fade;
+    float3 haze_glow = fog_warm * (diffuse_haze * (is_dark > 0.5 ? 0.14 : 0.09) * bg_protect * intensity * edge_fade);
+    float dither = (hash12(dip_pos + frac(t) * 19.1) - 0.5) * (1.2 / 255.0);
     col_rgb = add_premul_screen(
         col_rgb,
-        fog_col * (fg_veil + blur_mask * (is_dark > 0.5 ? 0.10 : 0.08)) + float3(0.92, 0.96, 1.0) * motes,
+        max(
+            fog_col * (fg_veil + blur_mask * (is_dark > 0.5 ? 0.09 : 0.07))
+                + haze_glow
+                + float3(0.90, 0.94, 0.98) * motes
+                + dither,
+            0.0
+        ),
         out_a
     );
 
