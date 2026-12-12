@@ -22,6 +22,7 @@ mod battery;
 mod calendar;
 mod widgets;
 mod xiaoyu;
+mod bili_stale;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};

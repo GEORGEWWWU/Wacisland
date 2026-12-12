@@ -729,6 +729,18 @@ fn poll_smtc(
         art: cover.art.clone(),
         available_sessions,
     };
+    let is_bilibili = snapshot.app_id.to_ascii_lowercase().contains("bilibili");
+    if is_bilibili && !snapshot.is_playing {
+        if crate::bili_stale::is_stale() {
+            let empty = MediaSnapshot { available_sessions: std::mem::take(&mut snapshot.available_sessions), ..MediaSnapshot::default() };
+            publish_media(state, notify_hwnd, empty);
+            last_track_key.clear();
+            *cover = CoverState::new();
+            return override_expired;
+        }
+    } else {
+        crate::bili_stale::reset();
+    }
     if track_changed {
         // Some players change the title before replacing the thumbnail stream.
         // Publish the new title and its placeholder before reading that stream.
