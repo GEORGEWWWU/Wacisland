@@ -4,96 +4,16 @@
 pub mod d2d;
 pub mod gpu;
 
-use serde::{Deserialize, Serialize};
-
 use crate::weather::WeatherIcon;
 
-/// 設定頁「天气特效预览」下拉選項（預設 `Auto` 隨真實天氣自動切換）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum WeatherVfxPreview {
-    #[default]
-    Auto,
-    ClearDay,
-    ClearNight,
-    PartlyCloudy,
-    Cloudy,
-    Fog,
-    Rain,
-    Storm,
-    Snow,
-}
-
-impl WeatherVfxPreview {
-    pub const ALL: [Self; 9] = [
-        Self::Auto,
-        Self::ClearDay,
-        Self::ClearNight,
-        Self::PartlyCloudy,
-        Self::Cloudy,
-        Self::Fog,
-        Self::Rain,
-        Self::Storm,
-        Self::Snow,
-    ];
-
-    pub const LABELS_ZH: [&'static str; 9] = [
-        "跟随实时天气（默认）",
-        "预览：晴朗（日间光束）",
-        "预览：晴夜（繁星流星）",
-        "预览：多云（体积流云）",
-        "预览：阴天（层积阴云）",
-        "预览：雾霾（流动浓雾）",
-        "预览：雨天（玻璃折射）",
-        "预览：雷雨（闪电暴雨）",
-        "预览：下雪（结霜积雪）",
-    ];
-
-    pub fn label_zh(self) -> &'static str {
-        Self::LABELS_ZH[self as usize]
+/// 依即時天氣與圖示種類解析特效晝夜狀態（`ClearDay` 恆為白天、`ClearNight` 恆為夜間，其餘跟隨 `live_is_day`）。
+#[inline]
+pub fn resolve_weather_is_day(live_is_day: bool, icon: WeatherIcon) -> bool {
+    match icon {
+        WeatherIcon::ClearDay => true,
+        WeatherIcon::ClearNight => false,
+        _ => live_is_day,
     }
-
-    /// 依設定的預覽模式解析最終生效的天氣特效種類。
-    #[inline]
-    pub fn resolve(self, actual: WeatherIcon) -> WeatherIcon {
-        match self {
-            Self::Auto => actual,
-            Self::ClearDay => WeatherIcon::ClearDay,
-            Self::ClearNight => WeatherIcon::ClearNight,
-            Self::PartlyCloudy => WeatherIcon::PartlyCloudy,
-            Self::Cloudy => WeatherIcon::Cloudy,
-            Self::Fog => WeatherIcon::Fog,
-            Self::Rain => WeatherIcon::Rain,
-            Self::Storm => WeatherIcon::Storm,
-            Self::Snow => WeatherIcon::Snow,
-        }
-    }
-
-    /// 依預覽模式與實時晝夜狀態解析特效是否為白天（`Auto` 夜間多雲跟隨 `live_is_day = false`）。
-    #[inline]
-    pub fn resolve_is_day(self, live_is_day: bool, resolved_icon: WeatherIcon) -> bool {
-        match self {
-            Self::Auto => match resolved_icon {
-                WeatherIcon::ClearDay => true,
-                WeatherIcon::ClearNight => false,
-                _ => live_is_day,
-            },
-            Self::ClearNight => false,
-            _ => true,
-        }
-    }
-}
-
-/// 容錯反序列化：遇到舊版設定檔或未知字串時安全回退 `Auto`。
-pub fn deserialize_weather_vfx_preview<'de, D>(
-    deserializer: D,
-) -> std::result::Result<WeatherVfxPreview, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<WeatherVfxPreview>::deserialize(deserializer)
-        .ok()
-        .flatten()
-        .unwrap_or_default())
 }
 
 /// 將 `WeatherIcon` 映射至 `weather_vfx.hlsl` 的 `weather_mode`（0.0..=7.0）。
@@ -158,31 +78,24 @@ mod tests {
     use crate::weather::WeatherExpandedStyle;
 
     #[test]
-    fn weather_vfx_preview_covers_all_eight_icons_and_roundtrips() {
-        assert_eq!(WeatherVfxPreview::ALL.len(), 9);
-        assert_eq!(WeatherVfxPreview::LABELS_ZH.len(), 9);
-        assert_eq!(WeatherVfxPreview::Auto.resolve(WeatherIcon::Snow), WeatherIcon::Snow);
-        assert!(!WeatherVfxPreview::Auto.resolve_is_day(false, WeatherIcon::PartlyCloudy));
-        assert!(WeatherVfxPreview::Auto.resolve_is_day(true, WeatherIcon::PartlyCloudy));
-        assert!(WeatherVfxPreview::PartlyCloudy.resolve_is_day(false, WeatherIcon::PartlyCloudy));
-        assert!(!WeatherVfxPreview::ClearNight.resolve_is_day(true, WeatherIcon::ClearNight));
+    fn weather_vfx_maps_all_eight_icons_and_resolves_day_night() {
+        assert!(!resolve_weather_is_day(false, WeatherIcon::PartlyCloudy));
+        assert!(resolve_weather_is_day(true, WeatherIcon::PartlyCloudy));
+        assert!(resolve_weather_is_day(false, WeatherIcon::ClearDay));
+        assert!(!resolve_weather_is_day(true, WeatherIcon::ClearNight));
 
         let icons = [
-            (WeatherVfxPreview::ClearDay, WeatherIcon::ClearDay, 0.0),
-            (WeatherVfxPreview::ClearNight, WeatherIcon::ClearNight, 1.0),
-            (WeatherVfxPreview::PartlyCloudy, WeatherIcon::PartlyCloudy, 2.0),
-            (WeatherVfxPreview::Cloudy, WeatherIcon::Cloudy, 3.0),
-            (WeatherVfxPreview::Fog, WeatherIcon::Fog, 4.0),
-            (WeatherVfxPreview::Rain, WeatherIcon::Rain, 5.0),
-            (WeatherVfxPreview::Storm, WeatherIcon::Storm, 6.0),
-            (WeatherVfxPreview::Snow, WeatherIcon::Snow, 7.0),
+            (WeatherIcon::ClearDay, 0.0),
+            (WeatherIcon::ClearNight, 1.0),
+            (WeatherIcon::PartlyCloudy, 2.0),
+            (WeatherIcon::Cloudy, 3.0),
+            (WeatherIcon::Fog, 4.0),
+            (WeatherIcon::Rain, 5.0),
+            (WeatherIcon::Storm, 6.0),
+            (WeatherIcon::Snow, 7.0),
         ];
-        for (preview, expected_icon, expected_mode) in icons {
-            assert_eq!(preview.resolve(WeatherIcon::ClearDay), expected_icon);
-            assert_eq!(weather_icon_to_mode(expected_icon), expected_mode);
-            assert!(!preview.label_zh().is_empty());
-            let json = serde_json::to_string(&preview).unwrap();
-            assert_eq!(serde_json::from_str::<WeatherVfxPreview>(&json).unwrap(), preview);
+        for (icon, expected_mode) in icons {
+            assert_eq!(weather_icon_to_mode(icon), expected_mode);
         }
     }
 

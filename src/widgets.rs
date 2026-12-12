@@ -4968,8 +4968,8 @@ impl WidgetRenderer {
         alpha: f32,
         anim_time: f32,
     ) {
-        let vfx_icon = cfg.weather_vfx_preview.resolve(w.icon);
-        let vfx_is_day = cfg.weather_vfx_preview.resolve_is_day(w.is_day, vfx_icon);
+        let vfx_icon = w.icon;
+        let vfx_is_day = crate::weather_vfx::resolve_weather_is_day(w.is_day, vfx_icon);
         // 1. Contextual multi-stop sky gradient (iOS Weather / ColorOS Luminous Atmosphere)
         self.draw_weather_sky_backdrop(dc, vfx_icon, vfx_is_day, pill, is_dark, alpha);
         // 2. 全 8 天氣 Direct2D 背景氛圍層（太陽、繁星流星、多雲/陰雲、濃霧、雙層斜雨、樹狀閃電、三層飄雪）

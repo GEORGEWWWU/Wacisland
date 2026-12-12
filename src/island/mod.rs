@@ -3412,8 +3412,8 @@ impl IslandWindow {
         };
         if weather_vfx_intensity > 0.01 {
             let weather_snap = &self.widget_monitor.snapshot().weather;
-            let vfx_icon = cfg.weather_vfx_preview.resolve(weather_snap.icon);
-            let vfx_is_day = cfg.weather_vfx_preview.resolve_is_day(weather_snap.is_day, vfx_icon);
+            let vfx_icon = weather_snap.icon;
+            let vfx_is_day = crate::weather_vfx::resolve_weather_is_day(weather_snap.is_day, vfx_icon);
             let target_px = unsafe { self.target_bitmap.GetPixelSize() };
             unsafe { self.dc.SetTarget(None) };
             let _ = self.weather_vfx.apply_to_swap_chain(

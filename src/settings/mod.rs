@@ -75,7 +75,6 @@ use crate::weather::{
     CitySearchResult, WeatherCityCandidate, WeatherExpandedStyle, WeatherExtraMetric,
     WeatherPrimaryLayout, WeatherProvider,
 };
-use crate::weather_vfx::WeatherVfxPreview;
 use crate::widgets::{
     NetworkExpandedStyle, NetworkWidgetStyle, ResourceExpandedStyle, ResourceWidgetStyle,
     WidgetKind,
@@ -142,7 +141,6 @@ pub enum DropdownKind {
     ResourceExpandedStyle,
     NetworkExpandedStyle,
     WeatherExpandedStyle,
-    WeatherVfxPreview,
     ClipboardExpandedStyle,
     ClipboardMaxItems,
     ResourceExpandMode,
@@ -236,7 +234,6 @@ impl DropdownKind {
                 "多日温差趋势卡（默认）",
                 "沉浸气象宫格",
             ],
-            Self::WeatherVfxPreview => &WeatherVfxPreview::LABELS_ZH,
             Self::ClipboardExpandedStyle => &["极简列表（默认）", "三列平面卡"],
             Self::BatteryExpandedStyle => &["四联电量环（默认）", "设备详情列表", "主从聚焦卡"],
             Self::ClipboardMaxItems => &["10 条", "20 条（默认）", "30 条", "50 条"],
@@ -367,10 +364,6 @@ impl DropdownKind {
             Self::WeatherExpandedStyle => WeatherExpandedStyle::ALL
                 .iter()
                 .position(|&s| s == cfg.weather_expanded_style)
-                .unwrap_or(0),
-            Self::WeatherVfxPreview => WeatherVfxPreview::ALL
-                .iter()
-                .position(|&v| v == cfg.weather_vfx_preview)
                 .unwrap_or(0),
             Self::ClipboardExpandedStyle => ClipboardExpandedStyle::ALL
                 .iter()
@@ -662,14 +655,6 @@ impl DropdownKind {
                     }
                 }
             }
-            Self::WeatherVfxPreview => {
-                if let Some(&v) = WeatherVfxPreview::ALL.get(idx) {
-                    if cfg.weather_vfx_preview != v {
-                        cfg.weather_vfx_preview = v;
-                        return true;
-                    }
-                }
-            }
             Self::ClipboardExpandedStyle => {
                 if let Some(&v) = ClipboardExpandedStyle::ALL.get(idx) {
                     if cfg.clipboard_expanded_style != v {
@@ -816,7 +801,6 @@ pub enum ResetField {
     WeatherPrimaryLayout,
     WeatherExtraMetric,
     WeatherExpandedStyle,
-    WeatherVfxPreview,
     ClipboardWidgetEnabled,
     ClipboardStyle,
     ClipboardExpandedStyle,
@@ -957,7 +941,6 @@ impl ResetField {
             }
             Self::WeatherExtraMetric => cfg.weather_extra_metric != def.weather_extra_metric,
             Self::WeatherExpandedStyle => cfg.weather_expanded_style != def.weather_expanded_style,
-            Self::WeatherVfxPreview => cfg.weather_vfx_preview != def.weather_vfx_preview,
             Self::ClipboardWidgetEnabled => {
                 cfg.clipboard_widget_enabled != def.clipboard_widget_enabled
                     || (cfg.widget_expand_enabled
@@ -1110,7 +1093,6 @@ impl ResetField {
             Self::WeatherPrimaryLayout => cfg.weather_primary_layout = def.weather_primary_layout,
             Self::WeatherExtraMetric => cfg.weather_extra_metric = def.weather_extra_metric,
             Self::WeatherExpandedStyle => cfg.weather_expanded_style = def.weather_expanded_style,
-            Self::WeatherVfxPreview => cfg.weather_vfx_preview = def.weather_vfx_preview,
             Self::ClipboardWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Clipboard, def.clipboard_widget_enabled);
                 cfg.clipboard_expand_mode = def.clipboard_expand_mode;
@@ -7049,7 +7031,7 @@ impl SettingsWindow {
             x: cx,
             y,
             w: cw,
-            h: row_h * 4.0,
+            h: row_h * 3.0,
         };
         draw_card(&self.dc, card3, theme);
 
@@ -7178,55 +7160,6 @@ impl SettingsWindow {
         self.push_reset_btn_clipped(
             wexp_row,
             ResetField::WeatherExpandedStyle,
-            cfg,
-            theme,
-            clip_top,
-        );
-
-        let wvfx_row = Rect {
-            y: card3.y + row_h * 3.0,
-            h: row_h,
-            ..card3
-        };
-        self.draw_divider(card3.x + 12.0, wvfx_row.y, card3.w - 24.0, theme);
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            wvfx_row,
-            IconKind::Style,
-            "全天气动效预览",
-            "随时强制预览全部 8 种天气的立体动效与玻璃光影（默认跟随实时天气）",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            210.0,
-        );
-        let dd_wvfx = Rect {
-            x: wvfx_row.x + wvfx_row.w - 200.0,
-            y: wvfx_row.y + (row_h - 26.0) * 0.5,
-            w: 162.0,
-            h: 26.0,
-        };
-        if dd_wvfx.y + dd_wvfx.h > clip_top && dd_wvfx.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::WeatherVfxPreview),
-                rect: dd_wvfx,
-            });
-        }
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_wvfx,
-            cfg.weather_vfx_preview.label_zh(),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherVfxPreview)),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::WeatherVfxPreview),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn_clipped(
-            wvfx_row,
-            ResetField::WeatherVfxPreview,
             cfg,
             theme,
             clip_top,

@@ -11,7 +11,6 @@ use crate::logger;
 use crate::weather::{
     WeatherExpandedStyle, WeatherExtraMetric, WeatherPrimaryLayout, WeatherProvider,
 };
-use crate::weather_vfx::{deserialize_weather_vfx_preview, WeatherVfxPreview};
 use crate::widgets::{
     NetworkExpandedStyle, NetworkWidgetStyle, ResourceExpandedStyle, ResourceWidgetStyle,
     WidgetKind,
@@ -392,8 +391,6 @@ pub struct AppConfig {
     pub weather_primary_layout: WeatherPrimaryLayout,
     pub weather_extra_metric: WeatherExtraMetric,
     pub weather_expanded_style: WeatherExpandedStyle,
-    #[serde(default, deserialize_with = "deserialize_weather_vfx_preview")]
-    pub weather_vfx_preview: WeatherVfxPreview,
     pub clipboard_widget_enabled: bool,
     #[serde(deserialize_with = "deserialize_widget_expand_mode")]
     pub clipboard_expand_mode: WidgetExpandMode,
@@ -510,7 +507,6 @@ impl Default for AppConfig {
             weather_primary_layout: WeatherPrimaryLayout::IconTemp,
             weather_extra_metric: WeatherExtraMetric::None,
             weather_expanded_style: WeatherExpandedStyle::Hourly,
-            weather_vfx_preview: WeatherVfxPreview::Auto,
             clipboard_widget_enabled: false,
             clipboard_expand_mode: WidgetExpandMode::Expandable,
             clipboard_style: ClipboardWidgetStyle::MinimalBadge,
