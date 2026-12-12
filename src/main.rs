@@ -22,6 +22,7 @@ mod battery;
 mod calendar;
 mod widgets;
 mod xiaoyu;
+mod media_enhance;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -79,6 +80,7 @@ struct AppState {
     comp_host: CompositionHost,
     cfg: AppConfig,
     smtc: SmtcController,
+    enhance: media_enhance::MediaEnhanceController,
     lyrics: LyricController,
     active_lyric: Option<std::sync::Arc<LyricTrack>>,
     toast: ToastController,
@@ -306,7 +308,13 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         ),
     );
     let comp_host = CompositionHost::new()?;
-    let smtc = SmtcController::start(cfg.smtc_auto_select, cfg.smtc_manual_source_ids.clone());
+    let enhance = media_enhance::MediaEnhanceController::start(&cfg);
+    let smtc = SmtcController::start(
+        cfg.smtc_auto_select,
+        cfg.smtc_manual_source_ids.clone(),
+        enhance.shared(),
+        enhance.active_flag(),
+    );
     let lyrics = LyricController::start();
     let toast = ToastController::start(cfg.toast_enabled);
     let power = PowerMonitor::new();
@@ -333,6 +341,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         comp_host,
         cfg,
         smtc,
+        enhance,
         lyrics,
         active_lyric: None,
         toast,
@@ -1353,6 +1362,7 @@ unsafe extern "system" fn settings_wndproc(
                             app.cfg.smtc_auto_select,
                             app.cfg.smtc_manual_source_ids.clone(),
                         );
+                        app.enhance.set_config(&app.cfg);
                         let snap = app.smtc.snapshot();
                         app.lyrics.sync_media(&snap, &app.cfg);
                         app.active_lyric = app.lyrics.current_track();
@@ -1532,3 +1542,4 @@ unsafe extern "system" fn settings_wndproc(
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 }
+

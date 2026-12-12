@@ -1178,6 +1178,7 @@ pub enum ControlId {
     ToggleCompactTitle,
     ToggleSmtcAutoSelect,
     ToggleVisualizer,
+    ToggleMediaEnhance,
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
@@ -1700,6 +1701,7 @@ impl SettingsWindow {
                     | ControlId::ToggleCompactTitle
                     | ControlId::ToggleSmtcAutoSelect
                     | ControlId::ToggleVisualizer
+                    | ControlId::ToggleMediaEnhance
                     | ControlId::ToggleLyricsEnabled
                     | ControlId::ToggleWordByWordLyrics
                     | ControlId::ToggleDualLineLyrics
@@ -2307,6 +2309,10 @@ impl SettingsWindow {
             ControlId::ToggleVisualizer => {
                 cfg.show_visualizer = !cfg.show_visualizer;
 
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleMediaEnhance => {
+                cfg.media_enhance_enabled = !cfg.media_enhance_enabled;
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLyricsEnabled => {
@@ -4356,7 +4362,8 @@ impl SettingsWindow {
         let view_top = 62.0;
         let view_bottom = SETTINGS_H_DIP - 8.0;
         let view_h = view_bottom - view_top;
-        let content_total_h = 4.0 + row_h * lyric_rows + 12.0 + row_h * media_rows + 12.0;
+        let enhance_rows = 1.0;
+        let content_total_h = 4.0 + row_h * lyric_rows + 12.0 + row_h * media_rows + 12.0 + row_h * enhance_rows + 12.0;
         self.max_scroll_y = (content_total_h - view_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
@@ -4796,6 +4803,18 @@ impl SettingsWindow {
             }
         }
 
+        let enhance_card = Rect { x: cx, y: card.y + card.h + 12.0, w: cw, h: row_h * enhance_rows };
+        draw_card(&self.dc, enhance_card, theme);
+        let er = Rect { x: enhance_card.x, y: enhance_card.y, w: enhance_card.w, h: row_h };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, er, IconKind::Music,
+            "媒体增强",
+            "只为三家客户端补充精确播放时间轴，其他逻辑仍走系统媒体会话",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let et = Rect { x: er.x + er.w - 78.0, y: er.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone_clipped(&mut self.zones, ControlId::ToggleMediaEnhance, et);
+        draw_toggle(&self.dc, et, cfg.media_enhance_enabled, self.hovered == Some(ControlId::ToggleMediaEnhance), theme);
         unsafe {
             self.dc.PopAxisAlignedClip();
         }
@@ -9031,3 +9050,4 @@ mod tests {
         assert!(cfg.use_24h_time);
     }
 }
+
