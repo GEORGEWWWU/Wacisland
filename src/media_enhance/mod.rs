@@ -27,6 +27,7 @@ struct Live {
 
 pub struct EnhanceState {
     pub enabled: bool,
+    providers: [bool; 3],
     wanted: bool,
     wanted_kugou: bool,
     wanted_bilibili: bool,
@@ -54,9 +55,9 @@ pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _
     let is_netease = app.contains("cloudmusic");
     let is_kugou = app.contains("kugou") || app.contains("kgmusic");
     let is_bilibili = app.contains("bilibili");
-    state.wanted = state.enabled && is_netease && base.has_session;
-    state.wanted_kugou = state.enabled && is_kugou && base.has_session;
-    state.wanted_bilibili = state.enabled && is_bilibili && base.has_session;
+    state.wanted = state.enabled && state.providers[0] && is_netease && base.has_session;
+    state.wanted_kugou = state.enabled && state.providers[1] && is_kugou && base.has_session;
+    state.wanted_bilibili = state.enabled && state.providers[2] && is_bilibili && base.has_session;
     let live = if state.wanted { state.live.clone() }
         else if state.wanted_kugou { state.live_kugou.clone() }
         else if state.wanted_bilibili { state.live_bilibili.clone() }
@@ -469,7 +470,7 @@ struct Worker {
 
 impl MediaEnhanceController {
     pub fn start(cfg: &AppConfig) -> Self {
-        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, wanted: false, wanted_kugou: false, wanted_bilibili: false, live: None, live_kugou: None, live_bilibili: None }));
+        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, providers: [cfg.media_enhance_netease, cfg.media_enhance_kugou, cfg.media_enhance_bilibili], wanted: false, wanted_kugou: false, wanted_bilibili: false, live: None, live_kugou: None, live_bilibili: None }));
         let active = Arc::new(AtomicBool::new(cfg.media_enhance_enabled));
         let controller = Self { shared, active, worker: Mutex::new(None) };
         if cfg.media_enhance_enabled {
@@ -502,6 +503,7 @@ impl MediaEnhanceController {
         self.active.store(cfg.media_enhance_enabled, Ordering::Relaxed);
         if let Ok(mut state) = self.shared.lock() {
             state.enabled = cfg.media_enhance_enabled;
+            state.providers = [cfg.media_enhance_netease, cfg.media_enhance_kugou, cfg.media_enhance_bilibili];
             if !cfg.media_enhance_enabled {
                 state.live = None;
                 state.live_kugou = None;

@@ -870,7 +870,10 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select != def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
-            Self::MediaEnhance => cfg.media_enhance_enabled != def.media_enhance_enabled,
+            Self::MediaEnhance => cfg.media_enhance_enabled != def.media_enhance_enabled
+                || cfg.media_enhance_netease != def.media_enhance_netease
+                || cfg.media_enhance_kugou != def.media_enhance_kugou
+                || cfg.media_enhance_bilibili != def.media_enhance_bilibili,
             Self::AutoHideAction => cfg.auto_hide_action != def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -1028,7 +1031,12 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select = def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids.clone_from(&def.smtc_manual_source_ids),
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
-            Self::MediaEnhance => cfg.media_enhance_enabled = def.media_enhance_enabled,
+            Self::MediaEnhance => {
+                cfg.media_enhance_enabled = def.media_enhance_enabled;
+                cfg.media_enhance_netease = def.media_enhance_netease;
+                cfg.media_enhance_kugou = def.media_enhance_kugou;
+                cfg.media_enhance_bilibili = def.media_enhance_bilibili;
+            }
             Self::AutoHideAction => cfg.auto_hide_action = def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -1182,6 +1190,9 @@ pub enum ControlId {
     ToggleSmtcAutoSelect,
     ToggleVisualizer,
     ToggleMediaEnhance,
+    ToggleMediaEnhanceNetease,
+    ToggleMediaEnhanceKugou,
+    ToggleMediaEnhanceBilibili,
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
@@ -1705,6 +1716,9 @@ impl SettingsWindow {
                     | ControlId::ToggleSmtcAutoSelect
                     | ControlId::ToggleVisualizer
                     | ControlId::ToggleMediaEnhance
+                    | ControlId::ToggleMediaEnhanceNetease
+                    | ControlId::ToggleMediaEnhanceKugou
+                    | ControlId::ToggleMediaEnhanceBilibili
                     | ControlId::ToggleLyricsEnabled
                     | ControlId::ToggleWordByWordLyrics
                     | ControlId::ToggleDualLineLyrics
@@ -2316,6 +2330,18 @@ impl SettingsWindow {
             }
             ControlId::ToggleMediaEnhance => {
                 cfg.media_enhance_enabled = !cfg.media_enhance_enabled;
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleMediaEnhanceNetease => {
+                cfg.media_enhance_netease = !cfg.media_enhance_netease;
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleMediaEnhanceKugou => {
+                cfg.media_enhance_kugou = !cfg.media_enhance_kugou;
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleMediaEnhanceBilibili => {
+                cfg.media_enhance_bilibili = !cfg.media_enhance_bilibili;
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLyricsEnabled => {
@@ -4365,7 +4391,7 @@ impl SettingsWindow {
         let view_top = 62.0;
         let view_bottom = SETTINGS_H_DIP - 8.0;
         let view_h = view_bottom - view_top;
-        let enhance_rows = 1.0;
+        let enhance_rows = if cfg.media_enhance_enabled { 4.0 } else { 1.0 };
         let content_total_h = 4.0 + row_h * lyric_rows + 12.0 + row_h * media_rows + 12.0 + row_h * enhance_rows + 12.0;
         self.max_scroll_y = (content_total_h - view_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
@@ -4812,13 +4838,32 @@ impl SettingsWindow {
         draw_setting_row_header(
             &self.dc, &mut self.svg, er, IconKind::Music,
             "媒体增强",
-            "只为网易云音乐补充精确播放时间轴，其他逻辑仍走系统媒体会话",
+            "仅为三家客户端补充精确播放时间轴，其他逻辑仍走系统媒体会话",
             theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
         );
         let et = Rect { x: er.x + er.w - 78.0, y: er.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
         push_zone_clipped(&mut self.zones, ControlId::ToggleMediaEnhance, et);
         draw_toggle(&self.dc, et, cfg.media_enhance_enabled, self.hovered == Some(ControlId::ToggleMediaEnhance), theme);
         self.push_reset_btn_clipped(er, ResetField::MediaEnhance, cfg, theme, view_top);
+        let mut eidx = 1.0;
+        if cfg.media_enhance_enabled {
+            let rows = [
+                ("网易云音乐", 9222, cfg.media_enhance_netease, ControlId::ToggleMediaEnhanceNetease),
+                ("酷狗音乐", 12233, cfg.media_enhance_kugou, ControlId::ToggleMediaEnhanceKugou),
+                ("哔哩哔哩", 9333, cfg.media_enhance_bilibili, ControlId::ToggleMediaEnhanceBilibili),
+            ];
+            for (title, port, enabled, id) in rows {
+                self.draw_divider(enhance_card.x + 12.0, enhance_card.y + row_h * eidx, enhance_card.w - 24.0, theme);
+                let row = Rect { x: enhance_card.x, y: enhance_card.y + row_h * eidx, w: enhance_card.w, h: row_h };
+                draw_setting_row_header(&self.dc, &mut self.svg, row, IconKind::Session, title,
+                    &format!("CDP 127.0.0.1:{port} · 只读取时间轴"),
+                    theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0);
+                let toggle = Rect { x: row.x + row.w - 78.0, y: row.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+                push_zone_clipped(&mut self.zones, id, toggle);
+                draw_toggle(&self.dc, toggle, enabled, self.hovered == Some(id), theme);
+                eidx += 1.0;
+            }
+        }
         unsafe {
             self.dc.PopAxisAlignedClip();
         }
