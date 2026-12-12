@@ -4014,9 +4014,7 @@ impl SettingsWindow {
             GlassMaterial::Solid => 1.0,
         };
         let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
-        // The lyric boost toggle is always drawn; its ratio dropdown only appears when enabled.
-        let boost_rows = if cfg.lyric_boost_enabled { 2.0 } else { 1.0 };
-        let row_count = material_rows + 4.0 + scale_rows + boost_rows;
+        let row_count = material_rows + 4.0 + scale_rows;
         let row_h = if row_count >= 9.0 { 41.0 } else { 44.0 };
         let card = Rect {
             x: cx,
@@ -4351,41 +4349,6 @@ impl SettingsWindow {
                 theme, &self.fmt_nav,
             );
             self.push_reset_btn(r7, ResetField::ManualScale, cfg, theme);
-            idx += 1.0;
-        }
-
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
-        let r8 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r8, IconKind::AutoScale,
-            "播放歌词时放大灵动岛",
-            "播放且识别到歌词时平滑放大灵动岛与歌词，暂停后自动恢复",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-        );
-        let t8 = Rect { x: r8.x + r8.w - 78.0, y: r8.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-        self.zones.push(HitZone { id: ControlId::ToggleLyricBoost, rect: t8 });
-        draw_toggle(&self.dc, t8, cfg.lyric_boost_enabled, self.hovered == Some(ControlId::ToggleLyricBoost), theme);
-        self.push_reset_btn(r8, ResetField::LyricBoost, cfg, theme);
-        idx += 1.0;
-
-        if cfg.lyric_boost_enabled {
-            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
-            let r9 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, r9, IconKind::Scale,
-                "歌词放大倍率",
-                "在基础尺寸之上叠加的额外比例",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-            );
-            let dd_boost = Rect { x: r9.x + r9.w - 172.0, y: r9.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
-            self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::LyricBoostScale), rect: dd_boost });
-            draw_dropdown(
-                &self.dc, &mut self.svg, dd_boost,
-                DropdownKind::LyricBoostScale.options()[DropdownKind::LyricBoostScale.selected_index(cfg)],
-                matches!(self.open_dropdown, Some((DropdownKind::LyricBoostScale, _))),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::LyricBoostScale)),
-                theme, &self.fmt_nav,
-            );
         }
     }
 
@@ -4415,10 +4378,10 @@ impl SettingsWindow {
             + (if show_datetime_row { 1.0 } else { 0.0 });
         let lyric_rows = if !cfg.lyrics_enabled {
             1.0
-        } else if cfg.lyrics_source_mode == LyricSourceMode::Manual {
-            7.0
         } else {
-            6.0
+            let base_rows = if cfg.lyrics_source_mode == LyricSourceMode::Manual { 7.0 } else { 6.0 };
+            // Lyric boost always adds a toggle, plus a ratio dropdown while enabled.
+            base_rows + 1.0 + if cfg.lyric_boost_enabled { 1.0 } else { 0.0 }
         };
 
         let view_top = 62.0;
@@ -4668,6 +4631,42 @@ impl SettingsWindow {
                     theme, &self.fmt_nav,
                 );
                 self.push_reset_btn_clipped(lr3, ResetField::LyricTransition, cfg, theme, view_top);
+            }
+            lidx += 1.0;
+
+            // Place the boost controls next to lyric transition settings instead of the appearance page.
+            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
+            let lr4 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lr4, IconKind::AutoScale,
+                "播放歌词时放大灵动岛",
+                "播放且识别到歌词时平滑放大灵动岛与歌词，暂停后自动恢复",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+            );
+            let t4 = Rect { x: lr4.x + lr4.w - 78.0, y: lr4.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+            push_zone_clipped(&mut self.zones, ControlId::ToggleLyricBoost, t4);
+            draw_toggle(&self.dc, t4, cfg.lyric_boost_enabled, self.hovered == Some(ControlId::ToggleLyricBoost), theme);
+            self.push_reset_btn_clipped(lr4, ResetField::LyricBoost, cfg, theme, view_top);
+            lidx += 1.0;
+
+            if cfg.lyric_boost_enabled {
+                self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
+                let lr5 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+                draw_setting_row_header(
+                    &self.dc, &mut self.svg, lr5, IconKind::Scale,
+                    "歌词放大倍率",
+                    "在基础尺寸之上叠加的额外比例",
+                    theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
+                );
+                let dd_boost = Rect { x: lr5.x + lr5.w - 172.0, y: lr5.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
+                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::LyricBoostScale), dd_boost);
+                draw_dropdown(
+                    &self.dc, &mut self.svg, dd_boost,
+                    DropdownKind::LyricBoostScale.options()[DropdownKind::LyricBoostScale.selected_index(cfg)],
+                    matches!(self.open_dropdown, Some((DropdownKind::LyricBoostScale, _))),
+                    self.hovered == Some(ControlId::Dropdown(DropdownKind::LyricBoostScale)),
+                    theme, &self.fmt_nav,
+                );
             }
         }
 

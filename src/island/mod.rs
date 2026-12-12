@@ -2983,10 +2983,18 @@ impl IslandWindow {
             target_w = self.width_spring.target;
         }
 
-        // Lyric boost scales the visual target in DIP space. The existing springs then
-        // animate into it smoothly, exactly like expand/collapse morphs do.
-        let boost_factor = 1.0
-            + (cfg.lyric_boost_percent as f32 / 100.0 - 1.0) * self.lyric_boost_spring.value;
+        // Lyric boost only scales the compact pill. The expanded media card uses fixed
+        // content offsets, so scaling its shell would leave unused space at the bottom.
+        let boost_factor = if self.expanded
+            || self.active_banner.is_some()
+            || self.active_toast.is_some()
+        {
+            1.0
+        } else {
+            1.0
+                + (cfg.lyric_boost_percent as f32 / 100.0 - 1.0)
+                    * self.lyric_boost_spring.value
+        };
         target_w *= boost_factor;
         target_h *= boost_factor;
         target_r *= boost_factor;
