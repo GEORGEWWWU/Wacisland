@@ -209,6 +209,8 @@ unsafe fn draw_bg_clear_day(
 }
 
 /// 晴夜：柔月光暈 ＋ 三色溫閃爍星群（含十字星芒）＋ 偶發對角劃過拖尾流星
+/// 晴夜：HyperOS 3 實拍柔亮冷月光盤 ＋ 多星等真實色溫閃爍星群 ＋ 雙軌道極細流星
+/// （斜向銀河星塵帶、遠星微塵與淡銀藍 22° 月暈環由 HLSL 螢幕空間光學層精準接手）
 unsafe fn draw_bg_clear_night(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
@@ -218,75 +220,61 @@ unsafe fn draw_bg_clear_night(
     alpha: f32,
     t: f32,
 ) {
-    let cx = pill.x + pill.w - 56.0;
-    let cy = pill.y + 30.0;
-    let pulse = 1.0 + 0.05 * (t * 0.9).sin();
+    // 與 weather_vfx.hlsl 中 moon_uv = (0.84, 0.19) 完全同心對齊
+    let cx = pill.x + pill.w * 0.84;
+    let cy = pill.y + pill.h * 0.19;
+    let pulse = 1.0 + 0.04 * (t * 0.8).sin();
 
-    // 柔和月光雙暈
-    brush.SetColor(&rgba(0.46, 0.68, 1.0, (if is_dark { 0.11 } else { 0.14 }) * alpha));
-    dc.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: cx, y: cy },
-            radiusX: 34.0 * pulse,
-            radiusY: 34.0 * pulse,
-        },
-        brush,
-    );
-    brush.SetColor(&rgba(0.68, 0.84, 1.0, (if is_dark { 0.20 } else { 0.22 }) * alpha));
-    dc.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: cx, y: cy },
-            radiusX: 16.5 * pulse,
-            radiusY: 16.5 * pulse,
-        },
-        brush,
-    );
-
-    // 精簡彎月弧光（由兩條偏移微弧與微亮點構成）
-    brush.SetColor(&rgba(0.92, 0.96, 1.0, 0.72 * alpha));
-    dc.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: cx, y: cy },
-            radiusX: 6.8,
-            radiusY: 6.8,
-        },
-        brush,
-    );
-    let cut_col = if is_dark {
-        rgba(0.10, 0.14, 0.30, 0.90 * alpha)
-    } else {
-        rgba(0.32, 0.40, 0.68, 0.82 * alpha)
-    };
-    brush.SetColor(&cut_col);
-    dc.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F {
-                x: cx + 3.0,
-                y: cy - 2.2,
-            },
-            radiusX: 5.8,
-            radiusY: 5.8,
-        },
-        brush,
-    );
-
-    // 22 顆多色溫閃爍繁星（右上與上方分布較密，部分亮星附柔和十字星芒）
-    let star_palettes: [[f32; 3]; 3] = [
-        [0.82, 0.91, 1.0], // 藍白星
-        [1.0, 0.98, 0.92], // 純白星
-        [1.0, 0.89, 0.68], // 暖黃星
+    // 1. 四層由外到內漸亮的柔和冷月光暈（淘汰硬切幾何彎月，呈現實拍柔和月盤）
+    let halos: [(f32, f32, [f32; 3]); 4] = [
+        (44.0 * pulse, if is_dark { 0.08 } else { 0.11 }, [0.46, 0.68, 1.0]),
+        (24.0 * pulse, if is_dark { 0.15 } else { 0.18 }, [0.68, 0.84, 1.0]),
+        (12.5 * pulse, if is_dark { 0.28 } else { 0.32 }, [0.86, 0.93, 1.0]),
+        (6.4 * pulse, if is_dark { 0.72 } else { 0.78 }, [0.96, 0.98, 1.0]),
     ];
-    for i in 0..22 {
+    for (r, a, rgb) in halos {
+        brush.SetColor(&rgba(rgb[0], rgb[1], rgb[2], a * alpha));
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            },
+            brush,
+        );
+    }
+
+    // 2. 28 顆分星等真實色溫閃爍繁星（主亮星附極細柔和十字星芒）
+    let star_palettes: [[f32; 3]; 3] = [
+        [0.80, 0.90, 1.0], // 藍白星
+        [1.0, 0.99, 0.95], // 純白星
+        [1.0, 0.91, 0.74], // 淡暖星
+    ];
+    for i in 0..28 {
         let s = i as f32;
         let h1 = hash12_cpu(s * 3.17, 7.13);
         let h2 = hash12_cpu(s * 6.41, 29.9);
         let h3 = hash12_cpu(s * 9.73, 61.3);
-        let sx = pill.x + 18.0 + (0.22 + h1 * 0.76) * (pill.w - 36.0);
-        let sy = pill.y + 8.0 + h2 * (pill.h * 0.76);
-        let tw = 0.22 + 0.78 * (0.5 + 0.5 * (t * (1.4 + h3 * 2.6) + h1 * 12.0).sin());
+        let sx = pill.x + 16.0 + (0.12 + h1 * 0.84) * (pill.w - 32.0);
+        let sy = pill.y + 7.0 + h2 * (pill.h * 0.78);
+        let tw = 0.24 + 0.76 * (0.5 + 0.5 * (t * (1.2 + h3 * 2.4) + h1 * 12.0).sin());
         let rgb = star_palettes[i % 3];
-        let base_a = (if is_dark { 0.72 } else { 0.56 }) * tw * alpha;
-        let r = 0.75 + h3 * 0.95;
+        let is_major = i % 6 == 0;
+        let base_a = (if is_dark { 0.68 } else { 0.50 }) * tw * (if is_major { 1.0 } else { 0.72 }) * alpha;
+        let r = if is_major { 1.15 + h3 * 0.55 } else { 0.55 + h3 * 0.65 };
+
+        if is_major {
+            // 主亮星柔和星暈
+            brush.SetColor(&rgba(rgb[0], rgb[1], rgb[2], base_a * 0.24));
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: sx, y: sy },
+                    radiusX: r * 2.8,
+                    radiusY: r * 2.8,
+                },
+                brush,
+            );
+        }
 
         brush.SetColor(&rgba(rgb[0], rgb[1], rgb[2], base_a));
         dc.FillEllipse(
@@ -298,54 +286,52 @@ unsafe fn draw_bg_clear_night(
             brush,
         );
 
-        // 5 顆主亮星加繪極細十字星芒
-        if i % 5 == 0 && tw > 0.55 {
-            let arm = 2.6 + tw * 2.2;
-            brush.SetColor(&rgba(rgb[0], rgb[1], rgb[2], base_a * 0.45));
+        if is_major && tw > 0.55 {
+            let arm = 2.4 + tw * 2.4;
+            brush.SetColor(&rgba(rgb[0], rgb[1], rgb[2], base_a * 0.42));
             dc.DrawLine(
                 D2D_POINT_2F { x: sx - arm, y: sy },
                 D2D_POINT_2F { x: sx + arm, y: sy },
                 brush,
-                0.7,
+                0.65,
                 stroke,
             );
             dc.DrawLine(
                 D2D_POINT_2F { x: sx, y: sy - arm },
                 D2D_POINT_2F { x: sx, y: sy + arm },
                 brush,
-                0.7,
+                0.65,
                 stroke,
             );
         }
     }
 
-    // 雙軌道偶發流星（每隔 4.2s / 6.7s 自右上斜向左下劃過，附多段漸消光尾）
+    // 3. 雙軌道極細自然拖尾流星（自右上斜向左下劃過）
     for slot in 0..2 {
-        let period = if slot == 0 { 4.6_f32 } else { 7.3_f32 };
-        let offset = if slot == 0 { 0.8_f32 } else { 3.9_f32 };
+        let period = if slot == 0 { 5.2_f32 } else { 8.1_f32 };
+        let offset = if slot == 0 { 1.1_f32 } else { 4.4_f32 };
         let cyc = ((t + offset) / period).floor();
         let ph = ((t + offset) / period).rem_euclid(1.0);
-        let active_dur = 0.14_f32;
+        let active_dur = 0.13_f32;
         if ph >= active_dur {
             continue;
         }
-        let u = ph / active_dur; // 0..1
+        let u = ph / active_dur;
         let env = (u * std::f32::consts::PI).sin().clamp(0.0, 1.0);
         let r1 = hash12_cpu(cyc + slot as f32 * 13.0, 41.7);
         let r2 = hash12_cpu(cyc + slot as f32 * 29.0, 88.3);
 
-        let start_x = pill.x + pill.w * (0.58 + r1 * 0.34);
-        let start_y = pill.y + 8.0 + r2 * (pill.h * 0.34);
-        let dx = -72.0 - r2 * 36.0;
-        let dy = 34.0 + r1 * 22.0;
+        let start_x = pill.x + pill.w * (0.56 + r1 * 0.34);
+        let start_y = pill.y + 8.0 + r2 * (pill.h * 0.32);
+        let dx = -78.0 - r2 * 38.0;
+        let dy = 32.0 + r1 * 22.0;
 
         let head_x = start_x + dx * u;
         let head_y = start_y + dy * u;
-        let tail_u = (u - 0.34).max(0.0);
+        let tail_u = (u - 0.36).max(0.0);
         let tail_x = start_x + dx * tail_u;
         let tail_y = start_y + dy * tail_u;
 
-        // 3 段漸粗漸亮流星尾跡
         for seg in 0..3 {
             let f0 = seg as f32 / 3.0;
             let f1 = (seg + 1) as f32 / 3.0;
@@ -357,32 +343,31 @@ unsafe fn draw_bg_clear_night(
                 x: tail_x + (head_x - tail_x) * f1,
                 y: tail_y + (head_y - tail_y) * f1,
             };
-            let seg_a = env * (0.14 + 0.24 * f1) * alpha;
+            let seg_a = env * (0.12 + 0.24 * f1) * alpha;
             brush.SetColor(&rgba(0.84, 0.93, 1.0, seg_a));
-            dc.DrawLine(p0, p1, brush, 0.65 + f1 * 0.75, stroke);
+            dc.DrawLine(p0, p1, brush, 0.55 + f1 * 0.65, stroke);
         }
 
-        // 流星頭部星核高光
-        brush.SetColor(&rgba(1.0, 0.99, 0.96, env * 0.88 * alpha));
+        brush.SetColor(&rgba(1.0, 0.99, 0.97, env * 0.86 * alpha));
         dc.FillEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F {
                     x: head_x,
                     y: head_y,
                 },
-                radiusX: 1.5,
-                radiusY: 1.5,
+                radiusX: 1.35,
+                radiusY: 1.35,
             },
             brush,
         );
     }
 }
 
-/// 多雲 / 陰天：遠中雙層柔焦雲體輪廓 ＋（多雲時）暖陽微透光與雲隙斜光絲
+/// 多雲 / 陰天：汰換卡通橢圓雲團，改以大氣柔光底襯與 HLSL 3D 體積雲海無縫銜接
 unsafe fn draw_bg_clouds(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
-    stroke: Option<&ID2D1StrokeStyle>,
+    _stroke: Option<&ID2D1StrokeStyle>,
     pill: Rect,
     is_dark: bool,
     alpha: f32,
@@ -390,162 +375,104 @@ unsafe fn draw_bg_clouds(
     overcast: bool,
 ) {
     if !overcast {
-        // 多雲右上隱藏在雲後的暖陽微暈
-        let sx = pill.x + pill.w - 52.0;
-        let sy = pill.y + 26.0;
-        let pulse = 1.0 + 0.06 * (t * 1.1).sin();
-        brush.SetColor(&rgba(1.0, 0.84, 0.42, (if is_dark { 0.14 } else { 0.20 }) * alpha));
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: sx, y: sy },
-                radiusX: 30.0 * pulse,
-                radiusY: 30.0 * pulse,
-            },
-            brush,
-        );
-        brush.SetColor(&rgba(1.0, 0.90, 0.56, (if is_dark { 0.26 } else { 0.34 }) * alpha));
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: sx, y: sy },
-                radiusX: 12.5 * pulse,
-                radiusY: 12.5 * pulse,
-            },
-            brush,
-        );
-    }
-
-    // 雙層視差浮雲團（搭配 HLSL 的 FBM 體積雲營造厚實感）
-    let clouds: [(f32, f32, f32, f32, f32); 3] = if overcast {
-        [
-            (0.28, 22.0, 1.18, 4.5, 0.11),
-            (0.68, 28.0, 1.32, 7.2, 0.14),
-            (0.86, 44.0, 0.96, 5.4, 0.09),
-        ]
-    } else {
-        [
-            (0.54, 24.0, 0.95, 6.2, 0.10),
-            (0.76, 35.0, 1.12, 9.0, 0.13),
-            (0.32, 34.0, 0.82, 4.8, 0.07),
-        ]
-    };
-
-    let base_rgb = match (overcast, is_dark) {
-        (false, true) => [0.90_f32, 0.95, 1.0],
-        (false, false) => [0.32_f32, 0.42, 0.56],
-        (true, true) => [0.64_f32, 0.72, 0.82],
-        (true, false) => [0.28_f32, 0.35, 0.46],
-    };
-
-    for (idx, &(fx, fy, sc, speed, op)) in clouds.iter().enumerate() {
-        let drift = ((t * speed + idx as f32 * 53.0) % (pill.w + 90.0)) - 45.0;
-        let cx = pill.x + ((pill.w * fx + drift).rem_euclid(pill.w + 70.0)) - 35.0;
-        let cy = pill.y + fy + (t * 0.4 + idx as f32).sin() * 2.2;
-        brush.SetColor(&rgba(base_rgb[0], base_rgb[1], base_rgb[2], op * alpha));
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F {
-                    x: cx - 14.0 * sc,
-                    y: cy + 3.5 * sc,
+        // 多雲：與 weather_vfx.hlsl 中 sun_uv = (0.84, 0.16) 完全同心的藏雲柔白日光暈
+        let sx = pill.x + pill.w * 0.84;
+        let sy = pill.y + pill.h * 0.16;
+        let pulse = 1.0 + 0.05 * (t * 0.95).sin();
+        let halos: [(f32, f32, [f32; 3]); 3] = [
+            (48.0 * pulse, if is_dark { 0.08 } else { 0.12 }, [0.88, 0.94, 1.0]),
+            (25.0 * pulse, if is_dark { 0.15 } else { 0.20 }, [1.0, 0.97, 0.90]),
+            (11.0 * pulse, if is_dark { 0.28 } else { 0.34 }, [1.0, 0.99, 0.95]),
+        ];
+        for (r, a, rgb) in halos {
+            brush.SetColor(&rgba(rgb[0], rgb[1], rgb[2], a * alpha));
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: sx, y: sy },
+                    radiusX: r,
+                    radiusY: r,
                 },
-                radiusX: 17.0 * sc,
-                radiusY: 10.5 * sc,
-            },
-            brush,
-        );
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F {
-                    x: cx + 2.0 * sc,
-                    y: cy - 3.0 * sc,
-                },
-                radiusX: 21.0 * sc,
-                radiusY: 14.0 * sc,
-            },
-            brush,
-        );
-        dc.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F {
-                    x: cx + 19.0 * sc,
-                    y: cy + 4.0 * sc,
-                },
-                radiusX: 15.0 * sc,
-                radiusY: 9.5 * sc,
-            },
-            brush,
-        );
-    }
-
-    // 陰天：緩慢橫向流動的微氣流細絲
-    if overcast {
-        let w_a = (if is_dark { 0.11 } else { 0.09 }) * alpha;
-        brush.SetColor(&rgba(base_rgb[0], base_rgb[1], base_rgb[2], w_a));
-        for i in 0..4 {
-            let prog = (t * (0.09 + i as f32 * 0.025) + i as f32 * 0.27).fract();
-            let lx = pill.x + pill.w - prog * (pill.w + 60.0);
-            let ly = pill.y + 22.0 + i as f32 * 24.0 + (t * 0.8 + i as f32).sin() * 2.5;
-            dc.DrawLine(
-                D2D_POINT_2F { x: lx, y: ly },
-                D2D_POINT_2F { x: lx + 42.0, y: ly },
                 brush,
-                1.2,
-                stroke,
+            );
+        }
+    } else {
+        // 陰天：極柔低飽和壓頂大氣底襯（立體層積雲紋理全交由 HLSL 3D 體積雲呈現）
+        let ov_rgb = if is_dark {
+            [0.48_f32, 0.56, 0.66]
+        } else {
+            [0.34_f32, 0.42, 0.52]
+        };
+        for i in 0..2 {
+            let fi = i as f32;
+            let shift = (t * (0.18 + fi * 0.06) + fi * 2.4).sin() * 24.0;
+            let cx = pill.x + pill.w * (0.34 + fi * 0.36) + shift;
+            let cy = pill.y + pill.h * (0.18 + fi * 0.12);
+            brush.SetColor(&rgba(
+                ov_rgb[0],
+                ov_rgb[1],
+                ov_rgb[2],
+                (if is_dark { 0.06 } else { 0.05 }) * alpha,
+            ));
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: pill.w * 0.34,
+                    radiusY: pill.h * 0.28,
+                },
+                brush,
             );
         }
     }
 }
 
-/// 霧 / 霾：多層緩慢橫移漸濃霧帶 ＋ 懸浮微霧塵
+/// 霧 / 霾：極柔和超寬漂移霧雲底襯 ＋ 輕盈氣溶膠微光點（搭配 HLSL 毛玻璃與絲綢濃霧）
 unsafe fn draw_bg_fog(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
-    stroke: Option<&ID2D1StrokeStyle>,
+    _stroke: Option<&ID2D1StrokeStyle>,
     pill: Rect,
     is_dark: bool,
     alpha: f32,
     t: f32,
 ) {
     let fog_rgb = if is_dark {
-        [0.80_f32, 0.86, 0.93]
+        [0.78_f32, 0.84, 0.91]
     } else {
-        [0.34_f32, 0.42, 0.52]
+        [0.38_f32, 0.46, 0.56]
     };
 
-    // 5 層交錯反向緩移柔霧帶
-    for i in 0..5 {
+    // 4 層超寬無硬邊橫移柔霧雲團
+    for i in 0..4 {
         let fi = i as f32;
         let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
-        let shift = (t * (0.35 + fi * 0.08) * dir + fi * 1.3).sin() * 22.0;
-        let fy = pill.y + 18.0 + fi * ((pill.h - 32.0) / 4.2);
-        let w_span = pill.w * (0.46 + 0.10 * ((fi * 1.7).sin().abs()));
-        let x0 = pill.x + (pill.w - w_span) * 0.5 + shift;
-        let band_a = (if is_dark { 0.09 } else { 0.08 }) * (0.65 + 0.35 * (fi / 4.0)) * alpha;
-        brush.SetColor(&rgba(fog_rgb[0], fog_rgb[1], fog_rgb[2], band_a));
-        dc.DrawLine(
-            D2D_POINT_2F { x: x0, y: fy },
-            D2D_POINT_2F {
-                x: x0 + w_span,
-                y: fy,
+        let shift = (t * (0.26 + fi * 0.06) * dir + fi * 1.5).sin() * 26.0;
+        let cx = pill.x + pill.w * (0.28 + fi * 0.15) + shift;
+        let cy = pill.y + pill.h * (0.24 + fi * 0.20);
+        let mist_a = (if is_dark { 0.055 } else { 0.048 }) * alpha;
+        brush.SetColor(&rgba(fog_rgb[0], fog_rgb[1], fog_rgb[2], mist_a));
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: pill.w * (0.30 + (fi * 1.3).sin().abs() * 0.08),
+                radiusY: 16.0 + fi * 3.5,
             },
             brush,
-            8.0 + fi * 1.5,
-            stroke,
         );
     }
 
-    // 14 顆極淡懸浮微霧塵
-    for i in 0..14 {
+    // 12 顆極淡懸浮微霧粒子
+    for i in 0..12 {
         let s = i as f32;
         let h1 = hash12_cpu(s * 2.13, 19.7);
         let h2 = hash12_cpu(s * 4.71, 53.3);
-        let px = pill.x + ((h1 * pill.w + t * (5.0 + h2 * 6.0)).rem_euclid(pill.w));
-        let py = pill.y + 10.0 + h2 * (pill.h - 20.0) + (t * 0.6 + s).sin() * 2.5;
-        let r = 1.1 + h1 * 1.6;
+        let px = pill.x + ((h1 * pill.w + t * (4.5 + h2 * 5.0)).rem_euclid(pill.w));
+        let py = pill.y + 10.0 + h2 * (pill.h - 20.0) + (t * 0.55 + s).sin() * 2.5;
+        let r = 1.0 + h1 * 1.4;
         brush.SetColor(&rgba(
             fog_rgb[0],
             fog_rgb[1],
             fog_rgb[2],
-            (if is_dark { 0.14 } else { 0.11 }) * alpha,
+            (if is_dark { 0.12 } else { 0.09 }) * alpha,
         ));
         dc.FillEllipse(
             &D2D1_ELLIPSE {
@@ -633,14 +560,14 @@ unsafe fn draw_bg_rain(
         );
     }
 
-    // 雷雨：與 HLSL 完全同相位的雙重爆閃雲光 ＋ 主幹分叉折線閃電
+    // 雷雨：與 HLSL storm_bolt_x_norm(t) 100% 同位置同相位的雙重爆閃雲光 ＋ 主幹分叉折線閃電
     if is_storm {
         let flash = storm_flash_pulse(t);
         if flash > 0.03 {
             let cyc = (t / 5.4).floor();
-            let shift_x = (hash12_cpu(cyc, 7.1) - 0.5) * 48.0;
-            let bx = (pill.x + pill.w - 64.0 + shift_x).clamp(pill.x + pill.w * 0.50, pill.x + pill.w - 30.0);
-            let by = pill.y + 8.0;
+            let bolt_x_norm = 0.58 + hash12_cpu(cyc, 7.1) * 0.28;
+            let bx = pill.x + pill.w * bolt_x_norm;
+            let by = pill.y + 6.0;
 
             // 雲際外爆閃光暈
             brush.SetColor(&rgba(0.84, 0.91, 1.0, flash * 0.24 * alpha));
@@ -722,38 +649,41 @@ unsafe fn draw_bg_rain(
     }
 }
 
-/// 下雪：三層景深飄雪（遠景細雪塵 ＋ 中景搖曳雪粒 ＋ 近景緩慢旋轉六角冰晶雪花）
+/// 下雪：HyperOS 3 多景深柔焦飄雪（遠景細雪粉 ＋ 中景微風雙層柔暈立體雪片；近景大號失焦雪花由 HLSL 負責）
 unsafe fn draw_bg_snow(
     dc: &ID2D1DeviceContext5,
     brush: &ID2D1SolidColorBrush,
-    stroke: Option<&ID2D1StrokeStyle>,
+    _stroke: Option<&ID2D1StrokeStyle>,
     pill: Rect,
     is_dark: bool,
     alpha: f32,
     t: f32,
 ) {
     let snow_rgb = if is_dark {
-        [0.88_f32, 0.95, 1.0]
+        [0.90_f32, 0.96, 1.0]
     } else {
-        [0.18_f32, 0.50, 0.82]
+        [0.24_f32, 0.52, 0.80]
     };
 
-    // 1. 遠景微細雪塵（20 顆慢飄）
+    // 1. 遠景細密雪粉（24 顆慢飄）
     brush.SetColor(&rgba(
         snow_rgb[0],
         snow_rgb[1],
         snow_rgb[2],
-        (if is_dark { 0.32 } else { 0.28 }) * alpha,
+        (if is_dark { 0.30 } else { 0.24 }) * alpha,
     ));
-    for i in 0..20 {
+    for i in 0..24 {
         let s = i as f32;
         let h1 = hash12_cpu(s * 1.93, 13.7);
         let h2 = hash12_cpu(s * 5.21, 41.3);
-        let prog = (t * (0.14 + h2 * 0.08) + h1).fract();
-        let sway = (t * 1.1 + s * 1.9).sin() * 5.0;
+        let prog = (t * (0.12 + h2 * 0.08) + h1).fract();
+        let sway = (t * 0.95 + s * 1.9).sin() * 5.5 - prog * 6.0;
         let sx = pill.x + 12.0 + h1 * (pill.w - 24.0) + sway;
         let sy = pill.y + 4.0 + prog * (pill.h - 10.0);
-        let r = 0.85 + h2 * 0.55;
+        if sx < pill.x + 4.0 || sx > pill.x + pill.w - 4.0 {
+            continue;
+        }
+        let r = 0.70 + h2 * 0.50;
         dc.FillEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: sx, y: sy },
@@ -764,68 +694,42 @@ unsafe fn draw_bg_snow(
         );
     }
 
-    // 2. 中景風飄雪粒（14 顆帶柔和暈邊）
-    for i in 0..14 {
+    // 2. 中景微風柔邊雪片（18 顆：外層柔暈＋內層亮白核，汰換生硬直線六角星）
+    for i in 0..18 {
         let s = (i + 30) as f32;
         let h1 = hash12_cpu(s * 2.71, 23.1);
         let h2 = hash12_cpu(s * 7.39, 67.7);
-        let prog = (t * (0.24 + h2 * 0.12) + h1).fract();
-        let wind_x = -prog * 14.0 + (t * (1.6 + h2 * 0.9) + s * 2.3).sin() * 7.5;
-        let sx = pill.x + 16.0 + h1 * (pill.w - 24.0) + wind_x;
+        let prog = (t * (0.22 + h2 * 0.11) + h1).fract();
+        let wind_x = -prog * 16.0 + (t * (1.35 + h2 * 0.85) + s * 2.3).sin() * 8.0;
+        let sx = pill.x + 18.0 + h1 * (pill.w - 26.0) + wind_x;
         let sy = pill.y + 4.0 + prog * (pill.h - 10.0);
         if sx < pill.x + 6.0 || sx > pill.x + pill.w - 6.0 {
             continue;
         }
-        let r = 1.45 + h2 * 0.85;
-        brush.SetColor(&rgba(
-            snow_rgb[0],
-            snow_rgb[1],
-            snow_rgb[2],
-            (if is_dark { 0.58 } else { 0.46 }) * alpha,
-        ));
+        let r = 1.35 + h2 * 0.95;
+        let base_a = (if is_dark { 0.56 } else { 0.42 }) * alpha;
+
+        // 外層柔焦羽化暈
+        brush.SetColor(&rgba(snow_rgb[0], snow_rgb[1], snow_rgb[2], base_a * 0.30));
         dc.FillEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: sx, y: sy },
-                radiusX: r,
-                radiusY: r,
+                radiusX: r * 1.95,
+                radiusY: r * 1.95,
             },
             brush,
         );
-    }
 
-    // 3. 近景旋轉六角枝狀冰晶雪花（6 朵慢落旋轉，清晰辨識結晶感）
-    for i in 0..6 {
-        let s = (i + 70) as f32;
-        let h1 = hash12_cpu(s * 3.97, 31.3);
-        let h2 = hash12_cpu(s * 8.11, 79.9);
-        let prog = (t * (0.18 + h2 * 0.08) + h1).fract();
-        let sway = (t * 1.2 + s * 1.4).sin() * 9.0;
-        let cx = pill.x + 28.0 + h1 * (pill.w - 56.0) + sway;
-        let cy = pill.y + 8.0 + prog * (pill.h - 16.0);
-        let arm = 3.2 + h2 * 1.8;
-        let rot = t * (0.45 + h2 * 0.45) * if i % 2 == 0 { 1.0 } else { -1.0 } + s;
-        let crys_a = (if is_dark { 0.56 } else { 0.42 }) * alpha;
-        brush.SetColor(&rgba(snow_rgb[0], snow_rgb[1], snow_rgb[2], crys_a));
-
-        // 3 條互成 60° 的軸線構成六角結晶
-        for k in 0..3 {
-            let a = rot + (k as f32) * (std::f32::consts::PI / 3.0);
-            let dx = a.cos() * arm;
-            let dy = a.sin() * arm;
-            dc.DrawLine(
-                D2D_POINT_2F {
-                    x: cx - dx,
-                    y: cy - dy,
-                },
-                D2D_POINT_2F {
-                    x: cx + dx,
-                    y: cy + dy,
-                },
-                brush,
-                0.85,
-                stroke,
-            );
-        }
+        // 內層晶瑩雪核
+        brush.SetColor(&rgba(snow_rgb[0], snow_rgb[1], snow_rgb[2], base_a));
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: sx, y: sy },
+                radiusX: r * 0.88,
+                radiusY: r * 0.88,
+            },
+            brush,
+        );
     }
 }
 
