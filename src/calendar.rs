@@ -432,8 +432,27 @@ fn matches_ics_recurrence_start(ev: &IndexedEvent, r: &IcsRecurrence, y: i32, m:
             if (mask & (1u8 << target_wd)) == 0 || weeks_diff < 0 || weeks_diff % interval != 0 { return false; }
             let Some(count) = r.count else { return true; };
             let wk_steps = (weeks_diff / interval) as u32;
-            let occ = if wk_steps == 0 { count_wds(wkst, orig_off, tgt_off, mask) } else {
-                count_wds(wkst, orig_off, 6, mask).saturating_add((wk_steps - 1).saturating_mul(mask.count_ones())).saturating_add(count_wds(wkst, 0, tgt_off, mask))
+            let occ = if r.bymonth_mask == 0 {
+                if wk_steps == 0 { count_wds(wkst, orig_off, tgt_off, mask) } else {
+                    count_wds(wkst, orig_off, 6, mask).saturating_add((wk_steps - 1).saturating_mul(mask.count_ones())).saturating_add(count_wds(wkst, 0, tgt_off, mask))
+                }
+            } else {
+                let mut occ = 0u32;
+                let base_wk_days = ev.orig_days - orig_off;
+                for ws in 0..=wk_steps {
+                    let (lo, hi) = (if ws == 0 { orig_off } else { 0 }, if ws == wk_steps { tgt_off } else { 6 });
+                    let wk_delta = (base_wk_days + (ws as i32) * interval * 7) - ev.orig_days;
+                    for o in lo..=hi {
+                        if (mask & (1u8 << (wkst + o).rem_euclid(7))) != 0 {
+                            let (_, cm, _) = add_days(ev.orig_y, ev.orig_m, ev.orig_d, wk_delta + o);
+                            if (r.bymonth_mask & (1u16 << cm)) != 0 {
+                                occ = occ.saturating_add(1);
+                                if occ > count { return false; }
+                            }
+                        }
+                    }
+                }
+                occ
             };
             occ <= count
         }
@@ -727,8 +746,9 @@ impl CalendarService {
 }
 
 fn parse_ics_http_url(url: &str) -> Option<(&str, u16, bool, &str)> {
-    let (secure, rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("webcal://")).or_else(|| url.strip_prefix("webcals://"))
-        .map(|r| (true, r)).or_else(|| url.strip_prefix("http://").map(|r| (false, r)))?;
+    let strip_ci = |p: &str| url.get(..p.len()).filter(|s| s.eq_ignore_ascii_case(p)).map(|_| &url[p.len()..]);
+    let (secure, rest) = strip_ci("https://").or_else(|| strip_ci("webcal://")).or_else(|| strip_ci("webcals://"))
+        .map(|r| (true, r)).or_else(|| strip_ci("http://").map(|r| (false, r)))?;
     let ((auth, path), def_port) = (rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..])), if secure { 443 } else { 80 });
     let (host, port) = if let Some(v6) = auth.strip_prefix('[') {
         let end = v6.find(']')?;
@@ -905,6 +925,7 @@ fn insert_unique_ymd(v: &mut Vec<(i32, u8, u8)>, d: (i32, u8, u8)) { let i = v.p
 
 /// Pure Rust zero-dependency RFC 5545 `.ics` (`VEVENT`) streaming parser.
 pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let (mut out, mut overrides): (Vec<IcsEvent>, Vec<(String, (i32, u8, u8))>) = (Vec::new(), Vec::new());
     let (mut in_event, mut depth, mut cancelled, mut stopped) = (false, 0u32, false, false);
     let (mut uid, mut summary, mut cur) = (String::new(), String::new(), String::with_capacity(256));
@@ -1024,7 +1045,7 @@ fn estimate_ics_max_end_days(ev: &IcsEvent, start_days: i32) -> Option<i32> {
         let unit: i64 = match r.freq {
             IcsFreq::Daily if r.byday == [0; 7] && r.bymonth_mask == 0 => 1, IcsFreq::Daily | IcsFreq::Weekly if r.bymonth_mask == 0 => 7,
             IcsFreq::Monthly if r.byday == [0; 7] && r.bymonth_mask == 0 && r.bymonthday_pos < (1 << 29) && r.bymonthday_neg < (1 << 29) => 31,
-            IcsFreq::Monthly => 125, _ => 366,
+            IcsFreq::Monthly if r.bymonth_mask == 0 => 125, _ => 366,
         };
         (start_days as i64).saturating_add((c as i64).saturating_mul(r.interval.max(1) as i64 * unit) + span as i64 + 7).min(i32::MAX as i64) as i32
     });
@@ -1334,8 +1355,15 @@ mod tests {
         let h0 = h("BEGIN:VEVENT\r\nUID:h\r\nSUMMARY:A\r\nDTSTART:20261201T090000\r\nEXDATE:20261202T090000\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=1;WKST=MO\r\nEND:VEVENT\r\n");
         assert_ne!(h0, h("BEGIN:VEVENT\r\nUID:h\r\nSUMMARY:A\r\nDTSTART:20261201T090000\r\nEXDATE:20261203T090000\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=1;WKST=MO\r\nEND:VEVENT\r\n"));
         assert_ne!(h0, h("BEGIN:VEVENT\r\nUID:h\r\nSUMMARY:A\r\nDTSTART:20261201T090000\r\nEXDATE:20261202T090000\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=2;WKST=SU\r\nEND:VEVENT\r\n"));
-        assert_eq!((parse_ics_http_url("http://cal.local:8080/a.ics"), parse_ics_http_url("http://cal.local/a.ics"), parse_ics_http_url("webcal://ex.com/b.ics"), parse_ics_http_url("https://[::1]:8443/c.ics")),
+        assert_eq!((parse_ics_http_url("http://cal.local:8080/a.ics"), parse_ics_http_url("HTTP://cal.local/a.ics"), parse_ics_http_url("WEBCAL://ex.com/b.ics"), parse_ics_http_url("https://[::1]:8443/c.ics")),
             (Some(("cal.local", 8080, false, "/a.ics")), Some(("cal.local", 80, false, "/a.ics")), Some(("ex.com", 443, true, "/b.ics")), Some(("::1", 8443, true, "/c.ics"))));
+        let edge_ics = "\u{feff}BEGIN:VEVENT\r\nUID:wb\r\nSUMMARY:冬夏周一\r\nDTSTART:20260105T090000\r\nRRULE:FREQ=WEEKLY;BYMONTH=1,7;COUNT=6\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:mb1\r\nSUMMARY:每年一月\r\nDTSTART:20220115T090000\r\nRRULE:FREQ=MONTHLY;BYMONTH=1;COUNT=6\r\nEND:VEVENT\r\n";
+        let edge_kept = prune_ics_events(parse_ics(edge_ics), (2026, 12, 12));
+        assert_eq!(edge_kept.len(), 2);
+        let edge_idx = CalendarIndex::build(&[], &edge_kept);
+        assert!(edge_idx.events_for_date(2026, 7, 6).iter().any(|e| e.title == "冬夏周一"));
+        assert!(edge_idx.events_for_date(2026, 7, 13).iter().any(|e| e.title == "冬夏周一"));
+        assert!(!edge_idx.events_for_date(2026, 7, 20).iter().any(|e| e.title == "冬夏周一"));
         let mut hist = String::from("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:n1\r\nSUMMARY:今日\r\nDTSTART:20261212T100000\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:r1\r\nSUMMARY:周会\r\nDTSTART:20200106T100000\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n");
         for i in 0..1500 { hist.push_str(&format!("BEGIN:VEVENT\r\nUID:o{i}\r\nSUMMARY:旧{i}\r\nDTSTART:20200101T090000\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\n")); }
         assert_eq!(prune_ics_events(parse_ics(&hist), (2026, 12, 12)).len(), 2);
