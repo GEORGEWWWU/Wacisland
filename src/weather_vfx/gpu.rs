@@ -1,13 +1,5 @@
 //! 共用 Direct3D 11 全 8 天氣螢幕空間後處理管線。
-//!
-//! 在展開態天氣卡片完成 Direct2D 繪製後，擷取貼合卡片尺寸的 SwapChain 物理像素子區域，
-//! 並透過預編譯 HLSL SM 5.0 著色器繪製對應天氣的光影、材質與即時光學折射。
-//!
-//! 資源與效能保證：
-//! - 複用既有 `GpuContext::d3d_device`，零額外裝置與執行期編譯成本。
-//! - 全部 8 種天氣共用單一張 64px bucket 對齊的 `BGRA8` 拷貝紋理（約 0.35–1.1 MB VRAM），
-//!   收合或切換離開天氣卡片時立即 `release_resources()` 歸零顯存。
-//! - 支援 `release_swap_chain_target()`，不阻擋 `SwapChain::ResizeBuffers`。
+//! 複用 `GpuContext::d3d_device`，8 天氣共用單張 64px 對齊 `BGRA8` 拷貝紋理，收合即釋放顯存歸零。
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -46,6 +38,13 @@ pub(crate) struct WeatherVfxConstants {
     pub extra_params: [f32; 4],
 }
 
+#[inline]
+fn create_out<T>(f: impl FnOnce(&mut Option<T>) -> Result<()>) -> Result<T> {
+    let mut out = None;
+    f(&mut out)?;
+    Ok(out.unwrap())
+}
+
 struct WeatherVfxPipeline {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -56,61 +55,55 @@ struct WeatherVfxPipeline {
 }
 
 impl WeatherVfxPipeline {
-    fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(dev: &ID3D11Device) -> Result<Self> {
         unsafe {
-            let mut vs: Option<ID3D11VertexShader> = None;
-            device.CreateVertexShader(VS_BYTECODE, None, Some(&mut vs))?;
-            let vs = vs.unwrap();
-
-            let mut ps: Option<ID3D11PixelShader> = None;
-            device.CreatePixelShader(PS_BYTECODE, None, Some(&mut ps))?;
-            let ps = ps.unwrap();
-
-            let cb_desc = D3D11_BUFFER_DESC {
-                ByteWidth: size_of::<WeatherVfxConstants>() as u32,
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                ..Default::default()
-            };
-            let mut cbuffer: Option<ID3D11Buffer> = None;
-            device.CreateBuffer(&cb_desc, None, Some(&mut cbuffer))?;
-            let cbuffer = cbuffer.unwrap();
-
-            let samp_desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                ComparisonFunc: D3D11_COMPARISON_NEVER,
-                MaxLOD: f32::MAX,
-                ..Default::default()
-            };
-            let mut sampler: Option<ID3D11SamplerState> = None;
-            device.CreateSamplerState(&samp_desc, Some(&mut sampler))?;
-            let sampler = sampler.unwrap();
-
-            let rast_desc = D3D11_RASTERIZER_DESC {
-                FillMode: D3D11_FILL_SOLID,
-                CullMode: D3D11_CULL_NONE,
-                ScissorEnable: true.into(),
-                DepthClipEnable: false.into(),
-                ..Default::default()
-            };
-            let mut rasterizer: Option<ID3D11RasterizerState> = None;
-            device.CreateRasterizerState(&rast_desc, Some(&mut rasterizer))?;
-            let rasterizer = rasterizer.unwrap();
-
-            // 關閉混合直接覆寫（Shader 內部已嚴格保留 Premultiplied Alpha 與未作用像素原貌）
+            let vs = create_out(|o| dev.CreateVertexShader(VS_BYTECODE, None, Some(o)))?;
+            let ps = create_out(|o| dev.CreatePixelShader(PS_BYTECODE, None, Some(o)))?;
+            let cbuffer = create_out(|o| {
+                dev.CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: size_of::<WeatherVfxConstants>() as u32,
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(o),
+                )
+            })?;
+            let sampler = create_out(|o| {
+                dev.CreateSamplerState(
+                    &D3D11_SAMPLER_DESC {
+                        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                        ComparisonFunc: D3D11_COMPARISON_NEVER,
+                        MaxLOD: f32::MAX,
+                        ..Default::default()
+                    },
+                    Some(o),
+                )
+            })?;
+            let rasterizer = create_out(|o| {
+                dev.CreateRasterizerState(
+                    &D3D11_RASTERIZER_DESC {
+                        FillMode: D3D11_FILL_SOLID,
+                        CullMode: D3D11_CULL_NONE,
+                        ScissorEnable: true.into(),
+                        DepthClipEnable: false.into(),
+                        ..Default::default()
+                    },
+                    Some(o),
+                )
+            })?;
             let mut blend_desc = D3D11_BLEND_DESC::default();
             blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
                 BlendEnable: false.into(),
                 RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
                 ..Default::default()
             };
-            let mut blend: Option<ID3D11BlendState> = None;
-            device.CreateBlendState(&blend_desc, Some(&mut blend))?;
-            let blend = blend.unwrap();
-
+            let blend = create_out(|o| dev.CreateBlendState(&blend_desc, Some(o)))?;
             Ok(Self {
                 vs,
                 ps,
@@ -131,6 +124,7 @@ pub struct WeatherVfxEngine {
     copy_tex: Option<ID3D11Texture2D>,
     copy_srv: Option<ID3D11ShaderResourceView>,
     copy_tex_size: (u32, u32),
+    moon_phase_cache: Option<(f32, f32)>,
 }
 
 impl WeatherVfxEngine {
@@ -142,6 +136,7 @@ impl WeatherVfxEngine {
             copy_tex: None,
             copy_srv: None,
             copy_tex_size: (0, 0),
+            moon_phase_cache: None,
         }
     }
 
@@ -164,80 +159,53 @@ impl WeatherVfxEngine {
         self.d3d_ctx = None;
     }
 
-    fn ensure_context(&mut self, gpu: &GpuContext) -> Option<ID3D11DeviceContext> {
-        if self.d3d_ctx.is_none() {
-            self.d3d_ctx = unsafe { gpu.d3d_device.GetImmediateContext().ok() };
-        }
-        self.d3d_ctx.clone()
-    }
-
-    fn ensure_pipeline(&mut self, gpu: &GpuContext) -> bool {
-        if self.pipeline.is_none() {
-            match WeatherVfxPipeline::new(&gpu.d3d_device) {
-                Ok(p) => self.pipeline = Some(p),
-                Err(err) => {
-                    logger::error("GFX", &format!("Weather VFX shader init failed: {err}"));
-                    return false;
-                }
+    fn cached_moon_phase(&mut self, anim_time: f32) -> f32 {
+        if let Some((last_t, phase)) = self.moon_phase_cache {
+            if (anim_time - last_t).abs() < 60.0 {
+                return phase;
             }
         }
-        true
+        let phase = super::current_moon_phase();
+        self.moon_phase_cache = Some((anim_time, phase));
+        phase
     }
 
     fn ensure_copy_texture(&mut self, gpu: &GpuContext, min_w: u32, min_h: u32) -> bool {
-        let target_w = bucket_align(min_w.max(1), 64);
-        let target_h = bucket_align(min_h.max(1), 64);
-        let (cur_w, cur_h) = self.copy_tex_size;
-        let fits = self.copy_tex.is_some()
-            && cur_w >= min_w
-            && cur_h >= min_h
-            && cur_w <= target_w.saturating_mul(2)
-            && cur_h <= target_h.saturating_mul(2);
-        if fits {
+        let tw = bucket_align(min_w.max(1), 64);
+        let th = bucket_align(min_h.max(1), 64);
+        let (cw, ch) = self.copy_tex_size;
+        if self.copy_tex.is_some()
+            && cw >= min_w
+            && ch >= min_h
+            && cw <= tw.saturating_mul(2)
+            && ch <= th.saturating_mul(2)
+        {
             return true;
         }
-
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: target_w,
-            Height: target_h,
+            Width: tw,
+            Height: th,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
-        unsafe {
-            let mut tex: Option<ID3D11Texture2D> = None;
-            if gpu
-                .d3d_device
-                .CreateTexture2D(&desc, None, Some(&mut tex))
-                .is_err()
-            {
-                return false;
-            }
-            let tex = tex.unwrap();
-            let mut srv: Option<ID3D11ShaderResourceView> = None;
-            if gpu
-                .d3d_device
-                .CreateShaderResourceView(&tex, None, Some(&mut srv))
-                .is_err()
-            {
-                return false;
-            }
-            self.copy_tex = Some(tex);
-            self.copy_srv = srv;
-            self.copy_tex_size = (target_w, target_h);
-            true
-        }
+        let Ok(tex) = (unsafe { create_out(|o| gpu.d3d_device.CreateTexture2D(&desc, None, Some(o))) }) else {
+            return false;
+        };
+        let Ok(srv) = (unsafe { create_out(|o| gpu.d3d_device.CreateShaderResourceView(&tex, None, Some(o))) }) else {
+            return false;
+        };
+        self.copy_tex = Some(tex);
+        self.copy_srv = Some(srv);
+        self.copy_tex_size = (tw, th);
+        true
     }
 
-    /// 對剛完成 Direct2D 繪製的展開天氣卡片套用對應天氣的螢幕空間後處理。
-    /// 呼叫前須先執行 `dc.SetTarget(None)`，呼叫後還原 `dc.SetTarget(&target_bitmap)`。
+    /// 對展開天氣卡片套用螢幕空間後處理（呼叫前需 `dc.SetTarget(None)`，呼叫後還原）。
     #[allow(clippy::too_many_arguments)]
     pub fn apply_to_swap_chain(
         &mut self,
@@ -253,22 +221,15 @@ impl WeatherVfxEngine {
         is_dark: bool,
         icon: WeatherIcon,
     ) -> bool {
-        if canvas_w_px == 0 || canvas_h_px == 0 || intensity <= 0.01 {
-            return false;
-        }
-        if pill_dip.w < 120.0 || pill_dip.h < 60.0 {
+        if canvas_w_px == 0 || canvas_h_px == 0 || intensity <= 0.01 || pill_dip.w < 120.0 || pill_dip.h < 60.0 {
             return false;
         }
 
         let scale = (dpi / 96.0).max(0.5);
-        let pill_x = pill_dip.x * scale;
-        let pill_y = pill_dip.y * scale;
+        let (pill_x, pill_y) = (pill_dip.x * scale, pill_dip.y * scale);
         let pill_w = (pill_dip.w * scale).max(2.0);
         let pill_h = (pill_dip.h * scale).max(2.0);
-        let corner_r = (corner_r_dip * scale)
-            .min(pill_w * 0.5)
-            .min(pill_h * 0.5)
-            .max(0.0);
+        let corner_r = (corner_r_dip * scale).min(pill_w * 0.5).min(pill_h * 0.5).max(0.0);
 
         let sc_left = (pill_x.floor() as i32 - 2).clamp(0, canvas_w_px as i32);
         let sc_top = (pill_y.floor() as i32 - 2).clamp(0, canvas_h_px as i32);
@@ -277,33 +238,43 @@ impl WeatherVfxEngine {
         if sc_right <= sc_left || sc_bottom <= sc_top {
             return false;
         }
+        let (copy_w, copy_h) = ((sc_right - sc_left) as u32, (sc_bottom - sc_top) as u32);
 
-        let copy_w = (sc_right - sc_left) as u32;
-        let copy_h = (sc_bottom - sc_top) as u32;
-
-        if !self.ensure_pipeline(gpu) || !self.ensure_copy_texture(gpu, copy_w, copy_h) {
+        if self.pipeline.is_none() {
+            match WeatherVfxPipeline::new(&gpu.d3d_device) {
+                Ok(p) => self.pipeline = Some(p),
+                Err(err) => {
+                    logger::error("GFX", &format!("Weather VFX shader init failed: {err}"));
+                    return false;
+                }
+            }
+        }
+        if !self.ensure_copy_texture(gpu, copy_w, copy_h) {
             return false;
         }
-        let Some(ctx) = self.ensure_context(gpu) else {
+        if self.d3d_ctx.is_none() {
+            self.d3d_ctx = unsafe { gpu.d3d_device.GetImmediateContext().ok() };
+        }
+        let Some(ctx) = self.d3d_ctx.clone() else {
             return false;
         };
-
-        let backbuffer_tex: ID3D11Texture2D = match unsafe { swap_chain.GetBuffer(0) } {
-            Ok(t) => t,
-            Err(_) => return false,
+        let Ok(backbuffer_tex) = (unsafe { swap_chain.GetBuffer::<ID3D11Texture2D>(0) }) else {
+            return false;
         };
         if self.backbuffer_rtv.is_none() {
-            let mut rtv: Option<ID3D11RenderTargetView> = None;
-            if unsafe {
-                gpu.d3d_device
-                    .CreateRenderTargetView(&backbuffer_tex, None, Some(&mut rtv))
-            }
-            .is_err()
-            {
+            let Ok(rtv) = (unsafe {
+                create_out(|o| gpu.d3d_device.CreateRenderTargetView(&backbuffer_tex, None, Some(o)))
+            }) else {
                 return false;
-            }
-            self.backbuffer_rtv = rtv;
+            };
+            self.backbuffer_rtv = Some(rtv);
         }
+
+        let moon_phase = if icon == WeatherIcon::ClearNight {
+            self.cached_moon_phase(anim_time)
+        } else {
+            0.0
+        };
 
         let (Some(rtv), Some(copy_tex), Some(copy_srv), Some(pipe)) = (
             self.backbuffer_rtv.as_ref(),
@@ -314,25 +285,19 @@ impl WeatherVfxEngine {
             return false;
         };
 
-        let moon_phase = if icon == WeatherIcon::ClearNight {
-            super::current_moon_phase()
-        } else {
-            0.0
-        };
-
         let constants = WeatherVfxConstants {
             viewport: [
                 canvas_w_px as f32,
                 canvas_h_px as f32,
-                1.0 / (canvas_w_px as f32),
-                1.0 / (canvas_h_px as f32),
+                1.0 / canvas_w_px as f32,
+                1.0 / canvas_h_px as f32,
             ],
             pill_rect: [pill_x, pill_y, pill_w, pill_h],
             copy_rect: [
                 sc_left as f32,
                 sc_top as f32,
-                1.0 / (self.copy_tex_size.0.max(1) as f32),
-                1.0 / (self.copy_tex_size.1.max(1) as f32),
+                1.0 / self.copy_tex_size.0.max(1) as f32,
+                1.0 / self.copy_tex_size.1.max(1) as f32,
             ],
             copy_bounds: [copy_w as f32, copy_h as f32, corner_r, scale],
             anim_params: [
@@ -343,7 +308,6 @@ impl WeatherVfxEngine {
             ],
             extra_params: [moon_phase, 0.0, 0.0, 0.0],
         };
-
         let src_box = D3D11_BOX {
             left: sc_left as u32,
             top: sc_top as u32,
@@ -352,7 +316,6 @@ impl WeatherVfxEngine {
             bottom: sc_bottom as u32,
             back: 1,
         };
-
         let vp = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -369,19 +332,7 @@ impl WeatherVfxEngine {
         };
 
         unsafe {
-            // 1. 區塊拷貝展開天氣卡片像素至小尺寸 SRV
-            ctx.CopySubresourceRegion(
-                copy_tex,
-                0,
-                0,
-                0,
-                0,
-                &backbuffer_tex,
-                0,
-                Some(&src_box),
-            );
-
-            // 2. 上傳常數並執行對應天氣的螢幕空間 Pixel Shader
+            ctx.CopySubresourceRegion(copy_tex, 0, 0, 0, 0, &backbuffer_tex, 0, Some(&src_box));
             ctx.UpdateSubresource(
                 &pipe.cbuffer,
                 0,
@@ -390,7 +341,6 @@ impl WeatherVfxEngine {
                 0,
                 0,
             );
-
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.OMSetBlendState(&pipe.blend, None, u32::MAX);
             ctx.RSSetState(&pipe.rasterizer);
@@ -404,8 +354,6 @@ impl WeatherVfxEngine {
             ctx.PSSetShaderResources(0, Some(&[Some(copy_srv.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(pipe.sampler.clone())]));
             ctx.Draw(3, 0);
-
-            // 3. 乾淨解綁 RTV 與 SRV，避免干擾 Direct2D 下一幀繪製
             ctx.PSSetShaderResources(0, Some(&[None]));
             ctx.OMSetRenderTargets(None, None);
         }
@@ -415,10 +363,5 @@ impl WeatherVfxEngine {
 
 #[inline]
 fn bucket_align(value: u32, step: u32) -> u32 {
-    let rem = value % step;
-    if rem == 0 {
-        value
-    } else {
-        value.saturating_add(step - rem)
-    }
+    value.div_ceil(step) * step
 }

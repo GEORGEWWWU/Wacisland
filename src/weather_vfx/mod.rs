@@ -1,7 +1,5 @@
-//! 獨立天氣特效外掛模組（`src/weather_vfx`）。
-//!
-//! 透過高度封裝的設計，讓主程式只需保留極薄掛鉤點即可享用全部 8 種天氣的
-//! 三層擬真動態系統（Direct2D 背景氛圍 ＋ UI 邊緣互動 ＋ D3D11 HLSL 螢幕空間光影／折射）。
+//! 獨立天氣特效模組（`src/weather_vfx`）：
+//! 整合 Direct2D 背景／前景邊緣互動與 D3D11 HLSL 螢幕空間光影與折射後處理。
 
 pub mod d2d;
 pub mod gpu;
@@ -51,8 +49,7 @@ impl WeatherVfxPreview {
     ];
 
     pub fn label_zh(self) -> &'static str {
-        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
-        Self::LABELS_ZH[idx]
+        Self::LABELS_ZH[self as usize]
     }
 
     /// 依設定的預覽模式解析最終生效的天氣特效種類。
@@ -72,7 +69,7 @@ impl WeatherVfxPreview {
     }
 }
 
-/// 容錯反序列化：遇到舊版設定檔或未知字串時安全回退 `Auto`，確保與官方版設定 100% 互通。
+/// 容錯反序列化：遇到舊版設定檔或未知字串時安全回退 `Auto`。
 pub fn deserialize_weather_vfx_preview<'de, D>(
     deserializer: D,
 ) -> std::result::Result<WeatherVfxPreview, D::Error>
@@ -85,7 +82,7 @@ where
         .unwrap_or_default())
 }
 
-/// 將 `WeatherIcon` 映射至 `weather_vfx.hlsl` 中的 `weather_mode`（0.0..=7.0）。
+/// 將 `WeatherIcon` 映射至 `weather_vfx.hlsl` 的 `weather_mode`（0.0..=7.0）。
 #[inline]
 pub fn weather_icon_to_mode(icon: WeatherIcon) -> f32 {
     match icon {
@@ -103,13 +100,10 @@ pub fn weather_icon_to_mode(icon: WeatherIcon) -> f32 {
 /// 與 `weather_vfx.hlsl::storm_flash_pulse` 完全同相位的雷雨雙重爆閃脈衝（`[0.0, 1.0]`）。
 #[inline]
 pub fn storm_flash_pulse(t: f32) -> f32 {
-    let period = 5.4_f32;
-    let ph = (t / period).rem_euclid(1.0);
+    let ph = (t / 5.4).rem_euclid(1.0);
     let p1 = (-((ph - 0.12) / 0.016).powi(2)).exp();
     let p2 = (-((ph - 0.165) / 0.024).powi(2)).exp() * 0.62;
-    let cyc = (t / period).floor();
-    let h = hash12_cpu(cyc, 19.3);
-    let amp = 0.68 + 0.32 * h;
+    let amp = 0.68 + 0.32 * hash12_cpu((t / 5.4).floor(), 19.3);
     ((p1 + p2) * amp).clamp(0.0, 1.0)
 }
 
@@ -117,7 +111,7 @@ pub fn storm_flash_pulse(t: f32) -> f32 {
 pub(crate) fn hash12_cpu(x: f32, y: f32) -> f32 {
     let mut px = (x * 0.1031).rem_euclid(1.0);
     let mut py = (y * 0.1031).rem_euclid(1.0);
-    let mut pz = (x * 0.1031).rem_euclid(1.0);
+    let mut pz = px;
     let d = px * (py + 33.33) + py * (pz + 33.33) + pz * (px + 33.33);
     px += d;
     py += d;
@@ -125,14 +119,12 @@ pub(crate) fn hash12_cpu(x: f32, y: f32) -> f32 {
     ((px + py) * pz).rem_euclid(1.0)
 }
 
-/// 依指定 Unix 秒數計算真實天文月相（0.0 = 新月、0.25 = 上弦、0.5 = 滿月、0.75 = 下弦）。
-/// 以 2000-01-06 18:14:00 UTC 朔月為基準，採平均朔望月週期 29.53058867 天。
+/// 依 Unix 秒數計算真實天文月相（0.0 新月、0.25 上弦、0.5 滿月、0.75 下弦）。
 #[inline]
 pub(crate) fn moon_phase_from_unix_secs(unix_secs: f64) -> f32 {
-    const KNOWN_NEW_MOON_SECS: f64 = 947_182_440.0;
+    const KNOWN_NEW_MOON_SECS: f64 = 947_182_440.0; // 2000-01-06 18:14:00 UTC
     const SYNODIC_MONTH_SECS: f64 = 29.530_588_67 * 86_400.0;
-    let cycles = (unix_secs - KNOWN_NEW_MOON_SECS) / SYNODIC_MONTH_SECS;
-    cycles.rem_euclid(1.0) as f32
+    ((unix_secs - KNOWN_NEW_MOON_SECS) / SYNODIC_MONTH_SECS).rem_euclid(1.0) as f32
 }
 
 /// 取得目前系統時間對應的真實月相（0.0..1.0）。
@@ -155,10 +147,7 @@ mod tests {
     fn weather_vfx_preview_covers_all_eight_icons_and_roundtrips() {
         assert_eq!(WeatherVfxPreview::ALL.len(), 9);
         assert_eq!(WeatherVfxPreview::LABELS_ZH.len(), 9);
-        assert_eq!(
-            WeatherVfxPreview::Auto.resolve(WeatherIcon::Snow),
-            WeatherIcon::Snow
-        );
+        assert_eq!(WeatherVfxPreview::Auto.resolve(WeatherIcon::Snow), WeatherIcon::Snow);
 
         let icons = [
             (WeatherVfxPreview::ClearDay, WeatherIcon::ClearDay, 0.0),
@@ -175,8 +164,7 @@ mod tests {
             assert_eq!(weather_icon_to_mode(expected_icon), expected_mode);
             assert!(!preview.label_zh().is_empty());
             let json = serde_json::to_string(&preview).unwrap();
-            let parsed: WeatherVfxPreview = serde_json::from_str(&json).unwrap();
-            assert_eq!(parsed, preview);
+            assert_eq!(serde_json::from_str::<WeatherVfxPreview>(&json).unwrap(), preview);
         }
     }
 
@@ -185,38 +173,31 @@ mod tests {
         assert_eq!(std::mem::size_of::<gpu::WeatherVfxConstants>(), 96);
         assert_eq!(std::mem::size_of::<gpu::WeatherVfxConstants>() % 16, 0);
 
-        // 驗證真實月相計算：已知朔月、上弦、滿月、下弦
         let synodic = 29.530_588_67 * 86_400.0;
         let base = 947_182_440.0;
         assert!(moon_phase_from_unix_secs(base).abs() < 1e-4);
         assert!((moon_phase_from_unix_secs(base + synodic * 0.25) - 0.25).abs() < 1e-4);
         assert!((moon_phase_from_unix_secs(base + synodic * 0.50) - 0.50).abs() < 1e-4);
         assert!((moon_phase_from_unix_secs(base + synodic * 0.75) - 0.75).abs() < 1e-4);
-        let now_phase = current_moon_phase();
-        assert!((0.0..1.0).contains(&now_phase));
+        assert!((0.0..1.0).contains(&current_moon_phase()));
 
-        let pill = Rect {
-            x: 100.0,
-            y: 12.0,
-            w: 360.0,
-            h: 140.0,
-        };
+        let pill = Rect { x: 100.0, y: 12.0, w: 360.0, h: 140.0 };
         for style in WeatherExpandedStyle::ALL {
             let (ledges, count) = d2d::collect_ui_ledges(style, pill);
             assert_eq!(count, 3);
-            for l in ledges.iter().take(count) {
+            for l in &ledges[..count] {
                 assert!(l.x1 >= pill.x && l.x2 <= pill.x + pill.w && l.x2 > l.x1);
                 assert!(l.y >= pill.y && l.y <= pill.y + pill.h);
             }
         }
 
-        // 驗證雷雨雙重爆閃脈衝有界且具峰值
-        let mut peak = 0.0_f32;
-        for i in 0..540 {
-            let v = storm_flash_pulse(i as f32 * 0.01);
-            assert!((0.0..=1.0).contains(&v));
-            peak = peak.max(v);
-        }
+        let peak = (0..540)
+            .map(|i| {
+                let v = storm_flash_pulse(i as f32 * 0.01);
+                assert!((0.0..=1.0).contains(&v));
+                v
+            })
+            .fold(0.0_f32, f32::max);
         assert!(peak > 0.65);
     }
 }
