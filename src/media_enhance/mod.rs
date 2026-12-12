@@ -26,8 +26,6 @@ struct Live {
 pub struct EnhanceState {
     pub enabled: bool,
     wanted: bool,
-    playing: bool,
-    title: String,
     live: Option<Live>,
 }
 
@@ -48,8 +46,6 @@ pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _
     let Ok(mut state) = shared.lock() else { return };
     let is_netease = base.app_id.to_ascii_lowercase().contains("cloudmusic");
     state.wanted = state.enabled && is_netease && base.has_session;
-    state.playing = base.is_playing;
-    state.title = base.title.clone();
     if !state.wanted {
         return;
     }
@@ -340,7 +336,7 @@ impl Player {
             dur: f64,
         }
         let raw: Raw = serde_json::from_str(&text).ok()?;
-        if raw.title.trim().is_empty() {
+        if raw.title.trim().is_empty() || raw.pos < 0.0 {
             self.reset();
             return None;
         }
@@ -378,28 +374,46 @@ impl Player {
 pub struct MediaEnhanceController {
     shared: Arc<Mutex<EnhanceState>>,
     active: Arc<AtomicBool>,
+    worker: Mutex<Option<Worker>>,
+}
+
+struct Worker {
     stop: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<()>,
-    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    handle: thread::JoinHandle<()>,
 }
 
 impl MediaEnhanceController {
     pub fn start(cfg: &AppConfig) -> Self {
-        let shared = Arc::new(Mutex::new(EnhanceState {
-            enabled: cfg.media_enhance_enabled,
-            wanted: false,
-            playing: false,
-            title: String::new(),
-            live: None,
-        }));
+        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, wanted: false, live: None }));
         let active = Arc::new(AtomicBool::new(cfg.media_enhance_enabled));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        let worker = Mutex::new(spawn_worker(Arc::clone(&shared), cmd_rx, Arc::clone(&stop)));
-        Self { shared, active, stop, cmd_tx, worker }
+        let controller = Self { shared, active, worker: Mutex::new(None) };
+        if cfg.media_enhance_enabled {
+            controller.ensure_worker();
+        }
+        controller
     }
     pub fn shared(&self) -> Arc<Mutex<EnhanceState>> { Arc::clone(&self.shared) }
     pub fn active_flag(&self) -> Arc<AtomicBool> { Arc::clone(&self.active) }
+    fn ensure_worker(&self) {
+        let Ok(mut slot) = self.worker.lock() else { return };
+        if slot.is_some() { return; }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let shared = Arc::clone(&self.shared);
+        let worker_stop = Arc::clone(&stop);
+        if let Ok(handle) = thread::Builder::new().name("wacisland-media-cdp".into()).stack_size(128 * 1024)
+            .spawn(move || worker_loop(shared, cmd_rx, worker_stop)) {
+            *slot = Some(Worker { stop, cmd_tx, handle });
+        }
+    }
+    fn stop_worker(&self, join: bool) {
+        let Ok(mut slot) = self.worker.lock() else { return };
+        let Some(worker) = slot.take() else { return };
+        worker.stop.store(true, Ordering::Relaxed);
+        let _ = worker.cmd_tx.send(());
+        if join { let _ = worker.handle.join(); }
+    }
     pub fn set_config(&self, cfg: &AppConfig) {
         self.active.store(cfg.media_enhance_enabled, Ordering::Relaxed);
         if let Ok(mut state) = self.shared.lock() {
@@ -408,28 +422,14 @@ impl MediaEnhanceController {
                 state.live = None;
             }
         }
-        let _ = self.cmd_tx.send(());
+        if cfg.media_enhance_enabled { self.ensure_worker() } else { self.stop_worker(true) }
     }
 }
 
 impl Drop for MediaEnhanceController {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.cmd_tx.send(());
-        if let Ok(mut worker) = self.worker.lock() {
-            if let Some(handle) = worker.take() {
-                let _ = handle.join();
-            }
-        }
+        self.stop_worker(false);
     }
-}
-
-fn spawn_worker(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, stop: Arc<AtomicBool>) -> Option<thread::JoinHandle<()>> {
-    thread::Builder::new()
-        .name("wacisland-media-cdp".into())
-        .stack_size(128 * 1024)
-        .spawn(move || worker_loop(shared, cmd_rx, stop))
-        .ok()
 }
 
 fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, stop: Arc<AtomicBool>) {
