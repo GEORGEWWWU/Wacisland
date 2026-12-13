@@ -1,5 +1,5 @@
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext5, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
@@ -35,6 +35,7 @@ use crate::gfx::backdrop::{
 use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::gfx::{rgba, windows_version, GpuContext};
 use crate::island::renderer::Rect;
+use crate::logger;
 use crate::settings::components::{draw_text_s, fill_rr, stroke_rr, Theme};
 
 pub const WM_APP_TRAY: u32 = 0x8000 + 201;
@@ -84,6 +85,19 @@ impl TrayIcon {
 
             if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 added = true;
+                logger::info(
+                    "TRAY",
+                    &format!("Tray icon added (hwnd=0x{:X}, id=1)", hwnd.0 as usize),
+                );
+            } else {
+                let err = GetLastError().0;
+                logger::warn(
+                    "TRAY",
+                    &format!(
+                        "Shell_NotifyIconW(NIM_ADD) failed (hwnd=0x{:X}, id=1, err=0x{:08X})",
+                        hwnd.0 as usize, err
+                    ),
+                );
             }
         }
         Self { hwnd, added }
@@ -100,7 +114,21 @@ impl Drop for TrayIcon {
                     uID: 1,
                     ..Default::default()
                 };
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                if Shell_NotifyIconW(NIM_DELETE, &nid).as_bool() {
+                    logger::info(
+                        "TRAY",
+                        &format!("Tray icon removed (hwnd=0x{:X}, id=1)", self.hwnd.0 as usize),
+                    );
+                } else {
+                    let err = GetLastError().0;
+                    logger::warn(
+                        "TRAY",
+                        &format!(
+                            "Shell_NotifyIconW(NIM_DELETE) failed (hwnd=0x{:X}, id=1, err=0x{:08X})",
+                            self.hwnd.0 as usize, err
+                        ),
+                    );
+                }
             }
         }
     }

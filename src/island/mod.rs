@@ -1076,6 +1076,10 @@ impl IslandWindow {
     }
 
     pub fn set_expanded(&mut self, exp: bool) {
+        self.set_expanded_with_reason(exp, "");
+    }
+
+    pub fn set_expanded_with_reason(&mut self, exp: bool, reason: &str) {
         if self.expanded != exp {
             self.expanded = exp;
             if !exp || self.expanded_target == crate::widgets::ExpandedTarget::Base {
@@ -1094,14 +1098,26 @@ impl IslandWindow {
                 }
             }
             self.dirty = true;
-            logger::info(
-                "ISLAND",
-                &format!(
-                    "{} ({:?})",
-                    if exp { "Expanded" } else { "Collapsed" },
-                    self.expanded_target
-                ),
-            );
+            if reason.is_empty() {
+                logger::info(
+                    "ISLAND",
+                    &format!(
+                        "{} ({:?})",
+                        if exp { "Expanded" } else { "Collapsed" },
+                        self.expanded_target
+                    ),
+                );
+            } else {
+                logger::info(
+                    "ISLAND",
+                    &format!(
+                        "{} ({:?}) [reason={}]",
+                        if exp { "Expanded" } else { "Collapsed" },
+                        self.expanded_target,
+                        reason
+                    ),
+                );
+            }
         }
     }
 
@@ -1901,7 +1917,7 @@ impl IslandWindow {
                         } else {
                             let t_leave = *self.hover_leave_at.get_or_insert_with(Instant::now);
                             if t_leave.elapsed().as_millis() >= cfg.collapse_delay_ms as u128 {
-                                self.set_expanded(false);
+                                self.set_expanded_with_reason(false, "leave_delay");
                             }
                         }
                     }
@@ -1911,7 +1927,7 @@ impl IslandWindow {
                                 || ((GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16) & 0x8000) != 0
                         };
                         if btn_down && !self.outside_mouse_down {
-                            self.set_expanded(false);
+                            self.set_expanded_with_reason(false, "click_outside");
                         }
                         self.outside_mouse_down = btn_down;
                     }

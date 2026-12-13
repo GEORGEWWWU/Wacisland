@@ -1077,7 +1077,14 @@ unsafe extern "system" fn island_wndproc(
                     MENU_OPEN_SETTINGS => open_or_focus_settings(app),
                     MENU_TOGGLE_EXPAND => {
                         let next = !app.island.expanded;
-                        app.island.set_expanded(next);
+                        logger::info(
+                            "TRAY",
+                            &format!(
+                                "Menu toggle expand -> {} (collapse_trigger={:?}, collapse_delay={}ms)",
+                                next, app.cfg.collapse_trigger, app.cfg.collapse_delay_ms
+                            ),
+                        );
+                        app.island.set_expanded_with_reason(next, "tray_menu");
                     }
                     MENU_MAT_SOLID => {
                         app.cfg.material = GlassMaterial::Solid;
@@ -1505,6 +1512,7 @@ unsafe extern "system" fn settings_wndproc(
 
     // Run modal window drag OUTSIDE APP RefCell borrow so Wacisland never freezes/drops messages!
     if start_drag {
+        let drag_t0 = Instant::now();
         let _ = ReleaseCapture();
         SendMessageW(
             hwnd,
@@ -1512,6 +1520,22 @@ unsafe extern "system" fn settings_wndproc(
             WPARAM(HTCAPTION as usize),
             LPARAM(0),
         );
+        let drag_ms = drag_t0.elapsed().as_millis();
+        if drag_ms >= 250 {
+            let perf_mode = APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|opt| opt.as_ref().map(|a| a.cfg.performance_mode))
+                    .unwrap_or(false)
+            });
+            logger::info(
+                "SETTINGS",
+                &format!(
+                    "Settings window modal drag ended (duration={}ms, perf_mode={})",
+                    drag_ms, perf_mode
+                ),
+            );
+        }
         return LRESULT(0);
     }
 
