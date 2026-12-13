@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetCursorPos, LoadCursorW, LoadIconW, PostMessageW,
@@ -41,7 +42,6 @@ use crate::settings::components::{draw_text_s, fill_rr, stroke_rr, Theme};
 pub const WM_APP_TRAY: u32 = 0x8000 + 201;
 
 pub const MENU_OPEN_SETTINGS: usize = 1001;
-pub const MENU_TOGGLE_EXPAND: usize = 1002;
 pub const MENU_MAT_SOLID: usize = 1010;
 pub const MENU_MAT_ACRYLIC: usize = 1011;
 pub const MENU_MAT_LIQUID_GLASS: usize = 1012;
@@ -62,8 +62,7 @@ pub struct TrayIcon {
 }
 
 impl TrayIcon {
-    pub fn new(hwnd: HWND) -> Self {
-        let mut added = false;
+    fn build_nid(hwnd: HWND) -> NOTIFYICONDATAW {
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let hicon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
@@ -82,7 +81,14 @@ impl TrayIcon {
             for (slot, ch) in nid.szTip[..max_len].iter_mut().zip(tip.encode_utf16()) {
                 *slot = ch;
             }
+            nid
+        }
+    }
 
+    pub fn new(hwnd: HWND) -> Self {
+        let mut added = false;
+        unsafe {
+            let nid = Self::build_nid(hwnd);
             if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 added = true;
                 logger::info(
@@ -101,6 +107,43 @@ impl TrayIcon {
             }
         }
         Self { hwnd, added }
+    }
+
+    /// Re-registers the tray icon in-place after Explorer `TaskbarCreated`,
+    /// avoiding replacing `Self` (whose `Drop` would immediately `NIM_DELETE` the newly added icon).
+    pub fn restore(&mut self) {
+        unsafe {
+            let nid = Self::build_nid(self.hwnd);
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                self.added = true;
+                logger::info(
+                    "TRAY",
+                    &format!(
+                        "Tray icon restored after TaskbarCreated (hwnd=0x{:X}, id=1)",
+                        self.hwnd.0 as usize
+                    ),
+                );
+            } else if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                self.added = true;
+                logger::info(
+                    "TRAY",
+                    &format!(
+                        "Tray icon already present after TaskbarCreated; refreshed via NIM_MODIFY (hwnd=0x{:X}, id=1)",
+                        self.hwnd.0 as usize
+                    ),
+                );
+            } else {
+                self.added = false;
+                let err = GetLastError().0;
+                logger::warn(
+                    "TRAY",
+                    &format!(
+                        "Tray icon restore failed (hwnd=0x{:X}, id=1, err=0x{:08X})",
+                        self.hwnd.0 as usize, err
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -174,7 +217,6 @@ impl TrayMenuWindow {
         comp_host: &CompositionHost,
         owner_hwnd: HWND,
         cfg: &AppConfig,
-        expanded: bool,
         anchor: Option<(i32, i32)>,
         wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
     ) -> Result<Self> {
@@ -183,17 +225,6 @@ impl TrayMenuWindow {
                 cmd_id: MENU_OPEN_SETTINGS,
                 icon: IconKind::Settings,
                 label: "打开设置",
-                checked: false,
-                danger: false,
-            },
-            MenuEntry::Item {
-                cmd_id: MENU_TOGGLE_EXPAND,
-                icon: if expanded { IconKind::Collapse } else { IconKind::Expand },
-                label: if expanded {
-                    "收起灵动岛"
-                } else {
-                    "展开灵动岛"
-                },
                 checked: false,
                 danger: false,
             },

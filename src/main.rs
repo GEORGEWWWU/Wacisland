@@ -40,18 +40,16 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
-    RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, HTCAPTION,
-    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE,
-    PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS,
-    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_TIMER, WM_WINDOWPOSCHANGING,
+    RegisterWindowMessageW, SendMessageTimeoutW, TranslateMessage, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS, WM_ACTIVATE, WM_CLOSE,
+    WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
 };
 
 use crate::audio::AudioSpectrum;
@@ -70,8 +68,8 @@ use crate::smtc::{SmtcController, WM_APP_SMTC_UPDATED};
 use crate::toast::{ToastController, WM_APP_TOAST_RECEIVED};
 use crate::tray::{
     TrayIcon, TrayMenuWindow, MENU_EXIT, MENU_MAT_ACRYLIC, MENU_MAT_LIQUID_GLASS, MENU_MAT_SOLID,
-    MENU_OPEN_LOG, MENU_OPEN_SETTINGS, MENU_TOGGLE_EXPAND, MENU_TOGGLE_HIDE, MENU_TOGGLE_PASSTHROUGH,
-    MENU_TOGGLE_PERF, WM_APP_TRAY,
+    MENU_OPEN_LOG, MENU_OPEN_SETTINGS, MENU_TOGGLE_HIDE, MENU_TOGGLE_PASSTHROUGH, MENU_TOGGLE_PERF,
+    WM_APP_TRAY,
 };
 
 struct AppState {
@@ -788,7 +786,7 @@ unsafe extern "system" fn island_wndproc(
 
         if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
             logger::info("SHELL", "Explorer TaskbarCreated received -> restoring tray icon & island topmost");
-            app._tray = TrayIcon::new(app.island.hwnd);
+            app._tray.restore();
             let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
             app.island.ensure_topmost_if_needed(own_overlay);
             handled = true;
@@ -1075,17 +1073,6 @@ unsafe extern "system" fn island_wndproc(
                 let mut cfg_dirty = false;
                 match cmd_id {
                     MENU_OPEN_SETTINGS => open_or_focus_settings(app),
-                    MENU_TOGGLE_EXPAND => {
-                        let next = !app.island.expanded;
-                        logger::info(
-                            "TRAY",
-                            &format!(
-                                "Menu toggle expand -> {} (collapse_trigger={:?}, collapse_delay={}ms)",
-                                next, app.cfg.collapse_trigger, app.cfg.collapse_delay_ms
-                            ),
-                        );
-                        app.island.set_expanded_with_reason(next, "tray_menu");
-                    }
                     MENU_MAT_SOLID => {
                         app.cfg.material = GlassMaterial::Solid;
                         logger::info("CONFIG", "Material switched to Solid via menu");
@@ -1168,7 +1155,6 @@ unsafe extern "system" fn island_wndproc(
                         &app.comp_host,
                         app.island.hwnd,
                         &app.cfg,
-                        app.island.expanded,
                         anchor,
                         tray_menu_wndproc,
                     ) {
@@ -1284,7 +1270,6 @@ unsafe extern "system" fn settings_wndproc(
 ) -> LRESULT {
     let mut handled = false;
     let mut should_close = false;
-    let mut start_drag = false;
     let mut update_theme = None;
 
     APP.with(|cell| {
@@ -1344,9 +1329,6 @@ unsafe extern "system" fn settings_wndproc(
                     loword_i32(lparam), hiword_i32(lparam), &mut app.cfg, app.island.hwnd,
                 );
                 match act {
-                    SettingsAction::StartDragTitleBar => {
-                        start_drag = true;
-                    }
                     SettingsAction::CloseRequested => {
                         should_close = true;
                     }
@@ -1508,35 +1490,6 @@ unsafe extern "system" fn settings_wndproc(
 
     if let Some(theme) = update_theme {
         update::check(true, hwnd, theme);
-    }
-
-    // Run modal window drag OUTSIDE APP RefCell borrow so Wacisland never freezes/drops messages!
-    if start_drag {
-        let drag_t0 = Instant::now();
-        let _ = ReleaseCapture();
-        SendMessageW(
-            hwnd,
-            WM_NCLBUTTONDOWN,
-            WPARAM(HTCAPTION as usize),
-            LPARAM(0),
-        );
-        let drag_ms = drag_t0.elapsed().as_millis();
-        if drag_ms >= 250 {
-            let perf_mode = APP.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|opt| opt.as_ref().map(|a| a.cfg.performance_mode))
-                    .unwrap_or(false)
-            });
-            logger::info(
-                "SETTINGS",
-                &format!(
-                    "Settings window modal drag ended (duration={}ms, perf_mode={})",
-                    drag_ms, perf_mode
-                ),
-            );
-        }
-        return LRESULT(0);
     }
 
     if should_close {

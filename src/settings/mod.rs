@@ -12,7 +12,7 @@ use input::{
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext5, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -38,11 +38,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetSystemMetrics, GetWindowRect, IsIconic, KillTimer,
-    LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
-    HCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    WNDCLASSEXW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
-    WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect, IsIconic,
+    KillTimer, LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, HCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
@@ -1241,7 +1241,6 @@ struct HitZone {
 pub enum SettingsAction {
     None,
     ConfigChanged,
-    StartDragTitleBar,
     CloseRequested,
     CheckUpdates,
 }
@@ -1325,6 +1324,7 @@ pub struct SettingsWindow {
     zones: Vec<HitZone>,
     hovered: Option<ControlId>,
     dragging_slider: Option<ControlId>,
+    dragging_window: Option<(i32, i32, i32, i32, Instant)>,
     sidebar: sidebar::Sidebar,
     sidebar_tick: Instant,
     sidebar_animating: bool,
@@ -1490,6 +1490,7 @@ impl SettingsWindow {
                 zones: Vec::with_capacity(64),
                 hovered: None,
                 dragging_slider: None,
+                dragging_window: None,
                 sidebar: sidebar::Sidebar::new(&cfg.sidebar_order),
                 sidebar_tick: Instant::now(),
                 sidebar_animating: false,
@@ -1801,6 +1802,27 @@ impl SettingsWindow {
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
+
+        if let Some((cx0, cy0, wx0, wy0, _)) = self.dragging_window {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                let nx = wx0 + (pt.x - cx0);
+                let ny = wy0 + (pt.y - cy0);
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        nx,
+                        ny,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            self.last_activity_at = Instant::now();
+            return (SettingsAction::None, false);
+        }
 
         if self.sidebar.dragging {
             self.last_activity_at = Instant::now();
@@ -2115,7 +2137,17 @@ impl SettingsWindow {
                 unsafe { SetCapture(self.hwnd); }
                 SettingsAction::None
             }
-            ControlId::TitleBar => SettingsAction::StartDragTitleBar,
+            ControlId::TitleBar => {
+                let mut pt = POINT::default();
+                let mut rc = RECT::default();
+                unsafe {
+                    if GetCursorPos(&mut pt).is_ok() && GetWindowRect(self.hwnd, &mut rc).is_ok() {
+                        self.dragging_window = Some((pt.x, pt.y, rc.left, rc.top, Instant::now()));
+                        SetCapture(self.hwnd);
+                    }
+                }
+                SettingsAction::None
+            }
             ControlId::BtnMinimize => {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
@@ -2736,6 +2768,20 @@ impl SettingsWindow {
     }
 
     pub fn on_lbutton_up(&mut self, cfg: &mut AppConfig) -> bool {
+        if let Some((_, _, _, _, t0)) = self.dragging_window.take() {
+            self.last_activity_at = Instant::now();
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let drag_ms = t0.elapsed().as_millis();
+            if drag_ms >= 250 {
+                logger::info(
+                    "SETTINGS",
+                    &format!("Settings window drag ended (duration={}ms, non_modal=true)", drag_ms),
+                );
+            }
+            return false;
+        }
         if self.sidebar.dragging {
             self.sidebar.finish();
             if cfg.sidebar_order != self.sidebar.order {
@@ -2764,6 +2810,11 @@ impl SettingsWindow {
     }
 
     pub fn cancel_sidebar_drag(&mut self, cfg: &AppConfig) -> bool {
+        if self.dragging_window.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         if !self.sidebar.dragging { return false; }
         self.sidebar.cancel(&cfg.sidebar_order);
         unsafe { let _ = ReleaseCapture(); }
