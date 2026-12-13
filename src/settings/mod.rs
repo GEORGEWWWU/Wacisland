@@ -69,7 +69,7 @@ use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
     draw_dropdown_popup, draw_feature_tag, draw_material_card, draw_reset_icon_btn,
     draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle,
-    draw_toggle_disabled, fill_rr, stroke_rr, Theme,
+    draw_toggle_disabled, fill_rr, Theme,
 };
 use crate::smtc::MediaSnapshot;
 use crate::weather::{
@@ -2849,21 +2849,15 @@ impl SettingsWindow {
         if age >= 1.6 { self.search_highlight = None; return; }
         let alpha = search::highlight_alpha(age);
         unsafe { self.dc.PushAxisAlignedClip(&Rect { x: cx - 7.0, y: 48.0, w: cw + 14.0, h: SETTINGS_H_DIP - 58.0 }.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
-        for pad in (1..=5).rev() {
-            let p = pad as f32;
-            stroke_rr(&self.dc, Rect { x: row.x-p, y: row.y-p+1.0, w: row.w+2.0*p, h: row.h+2.0*p },
-                6.0+p, 2.0, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: 0.018*alpha, ..theme.accent });
-        }
-        stroke_rr(&self.dc, row, 6.0, 2.5,
-            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: alpha, ..theme.text_primary });
+        fill_rr(&self.dc, row, 8.0,
+            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: 0.22 * alpha, ..theme.accent });
         unsafe { self.dc.PopAxisAlignedClip(); }
     }
 
     fn render_search_box(&mut self, theme: Theme) {
         let r = Rect { x: 8.0, y: 54.0, w: 156.0, h: 28.0 };
-        fill_rr(&self.dc, r, 6.0, theme.hover_bg);
-        stroke_rr(&self.dc, r, 6.0, 1.0, if self.search_focused { theme.accent } else { theme.card_border });
-        self.svg.draw(&self.dc, IconKind::Search, 22.0, 68.0, 13.0, theme.icon_muted, 1.0);
+        fill_rr(&self.dc, r, 6.0, if self.search_focused { theme.active_bg } else { theme.card_bg });
+        self.svg.draw(&self.dc, IconKind::Search, 22.0, 68.0, 13.0, if self.search_focused { theme.accent_hex } else { theme.icon_muted }, 1.0);
         let text = if self.search_text.is_empty() { if self.search_focused { "|" } else { "搜索设置" } } else { &self.search_text };
         draw_text_s(&self.dc, text, &self.fmt_nav, Rect { x: 34.0, y: 54.0, w: 103.0, h: 28.0 }, theme.text_secondary);
         self.zones.push(HitZone { id: ControlId::SearchInput, rect: r });
@@ -2940,31 +2934,13 @@ impl SettingsWindow {
             let active = self.active_tab == tab;
             let hovered = self.hovered == Some(ControlId::Nav(tab))
                 || self.hovered == Some(ControlId::SidebarGrip(kind));
-            if lift > 0.0 {
-                // Small layered falloff avoids a blur bitmap/effect allocation.
-                for pad in (1..=5).rev() {
-                    let p = pad as f32;
-                    fill_rr(&self.dc, Rect { x: nr.x - p, y: nr.y - p + 2.0,
-                        w: nr.w + 2.0*p, h: nr.h + 2.0*p }, 6.0 + p,
-                        windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
-                            a: 0.008 * lift, ..theme.accent });
-                }
-                fill_rr(&self.dc, nr, 6.0, if theme.dark { rgba(0.12,0.12,0.135,1.0) }
-                    else { rgba(0.99,0.99,0.995,1.0) });
-            }
-            if active { fill_rr(&self.dc, nr, 5.0, theme.active_bg); }
-            else if hovered { fill_rr(&self.dc, nr, 5.0, theme.hover_bg); }
-            if active {
-                fill_rr(&self.dc, Rect { x: nr.x + 1.5, y: nr.y + 7.5, w: 2.5, h: 15.0 },
-                    1.25, theme.accent);
-            }
-            if lift > 0.0 {
-                stroke_rr(&self.dc, nr, 6.0, 2.5,
-                    windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
-                        a: lift, ..theme.text_primary });
+            if lift > 0.0 || active {
+                fill_rr(&self.dc, nr, 6.0, theme.active_bg);
+            } else if hovered {
+                fill_rr(&self.dc, nr, 6.0, theme.hover_bg);
             }
             self.svg.draw(&self.dc, icon, nr.x + 18.0, nr.y + 15.0, 14.0,
-                if active { theme.icon_primary } else { theme.icon_muted }, 1.0);
+                if active { theme.accent_hex } else { theme.icon_muted }, 1.0);
             draw_text_s(&self.dc, kind.label_zh(), &self.fmt_nav,
                 Rect { x: nr.x + 34.0, y: nr.y, w: nr.w - 62.0, h: nr.h },
                 if active { theme.text_primary } else { theme.text_secondary });
@@ -3100,18 +3076,6 @@ impl SettingsWindow {
                 0.0,
                 theme.rail_bg,
             );
-            // Vertical hairline separator
-            fill_rr(
-                &self.dc,
-                Rect {
-                    x: rail_w,
-                    y: 0.0,
-                    w: 1.0,
-                    h: SETTINGS_H_DIP,
-                },
-                0.0,
-                theme.divider,
-            );
 
             // Draggable top titlebar hit zone
             self.zones.push(HitZone {
@@ -3198,20 +3162,9 @@ impl SettingsWindow {
                 let active = self.active_tab == *tab;
                 let hovered = self.hovered == Some(ControlId::Nav(*tab));
                 if active {
-                    fill_rr(&self.dc, nr, 5.0, theme.active_bg);
-                    fill_rr(
-                        &self.dc,
-                        Rect {
-                            x: nr.x + 1.5,
-                            y: nr.y + 7.5,
-                            w: 2.5,
-                            h: 15.0,
-                        },
-                        1.25,
-                        theme.accent,
-                    );
+                    fill_rr(&self.dc, nr, 6.0, theme.active_bg);
                 } else if hovered {
-                    fill_rr(&self.dc, nr, 5.0, theme.hover_bg);
+                    fill_rr(&self.dc, nr, 6.0, theme.hover_bg);
                 }
                 self.svg.draw(
                     &self.dc,
@@ -3220,7 +3173,7 @@ impl SettingsWindow {
                     nr.y + nr.h * 0.5,
                     14.0,
                     if active {
-                        theme.icon_primary
+                        theme.accent_hex
                     } else {
                         theme.icon_muted
                     },
@@ -3244,26 +3197,8 @@ impl SettingsWindow {
                 );
             }
 
-            // Ultra-subtle hairline divider separating Wacisland core settings from Feature Zone
-            let divider_y = nav_top + (nav_items.len() as f32) * nav_step + 7.0;
-            let subtle_divider = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
-                a: theme.divider.a * 0.65,
-                ..theme.divider
-            };
-            fill_rr(
-                &self.dc,
-                Rect {
-                    x: 14.0,
-                    y: divider_y,
-                    w: rail_w - 28.0,
-                    h: 0.75,
-                },
-                0.0,
-                subtle_divider,
-            );
-
-            // Section Header: "功能区"
-            let feat_header_y = divider_y + 9.0;
+            // Section Header: "功能区" (whitespace separation, zero hairline divider)
+            let feat_header_y = nav_top + (nav_items.len() as f32) * nav_step + 16.0;
             draw_text_s(
                 &self.dc,
                 "功能区",
@@ -3748,9 +3683,6 @@ impl SettingsWindow {
         ];
         for (i, (icon, title, description, control, reset, enabled)) in rows.into_iter().enumerate() {
             let row = Rect { y: card.y + row_h * i as f32, h: row_h, ..card };
-            if i > 0 {
-                self.draw_divider(card.x + 12.0, row.y, card.w - 24.0, theme);
-            }
             draw_setting_row_header(
                 &self.dc, &mut self.svg, row, icon, title, description,
                 theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
@@ -3764,7 +3696,6 @@ impl SettingsWindow {
         // One shared font keeps the island and settings typography consistent.
         // Size scaling stays inside the fixed capsule height envelope.
         let font_row = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
-        self.draw_divider(card.x + 12.0, font_row.y, card.w - 24.0, theme);
         draw_setting_row_header(
             &self.dc, &mut self.svg, font_row, IconKind::Lyrics,
             "界面字体", "字形自动适配固定行高，即时生效",
@@ -3870,7 +3801,6 @@ impl SettingsWindow {
 
         if cfg.toast_enabled {
             let mut next_row = 1.0f32;
-            self.draw_divider(card2.x + 12.0, card2.y + row_h * next_row, card2.w - 24.0, theme);
 
             let tr1 = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
             draw_setting_row_header(
@@ -3892,7 +3822,6 @@ impl SettingsWindow {
             next_row += 1.0;
 
             if cfg.toast_sound != ToastSound::Mute {
-                self.draw_divider(card2.x + 12.0, card2.y + row_h * next_row, card2.w - 24.0, theme);
 
                 let tr2 = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
                 draw_setting_row_header(
@@ -3914,7 +3843,6 @@ impl SettingsWindow {
                 next_row += 1.0;
             }
 
-            self.draw_divider(card2.x + 12.0, card2.y + row_h * next_row, card2.w - 24.0, theme);
             let tr_comet = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
             let comet_sub = if cfg.performance_mode {
                 "性能模式下已自动关闭，关闭性能模式后可开启"
@@ -4067,7 +3995,6 @@ impl SettingsWindow {
             self.push_reset_btn(r1, ResetField::BlurStrength, cfg, theme);
             idx += 1.0;
 
-            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let r2 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r2, IconKind::Droplet,
@@ -4089,7 +4016,6 @@ impl SettingsWindow {
             self.push_reset_btn(r2, ResetField::GlassOpacity, cfg, theme);
             idx += 1.0;
 
-            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let border_row = Rect {
                 x: card.x,
                 y: card.y + row_h * idx,
@@ -4199,12 +4125,9 @@ impl SettingsWindow {
                     ResetField::LiquidGlassMagnify,
                 ),
             ];
-            for (i, (icon, title, sub, enabled, ratio, badge, slider_id, toggle_id, reset_field)) in
-                lg_rows.into_iter().enumerate()
+            for (icon, title, sub, enabled, ratio, badge, slider_id, toggle_id, reset_field) in
+                lg_rows
             {
-                if i > 0 {
-                    self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
-                }
                 let row = Rect {
                     x: card.x,
                     y: card.y + row_h * idx,
@@ -4287,9 +4210,6 @@ impl SettingsWindow {
             idx += 1.0;
         }
 
-        if idx > 0.0 {
-            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
-        }
         let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r3, IconKind::Blur,
@@ -4303,7 +4223,6 @@ impl SettingsWindow {
         self.push_reset_btn(r3, ResetField::TransitionBlur, cfg, theme);
         idx += 1.0;
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r4, IconKind::Palette,
@@ -4317,7 +4236,6 @@ impl SettingsWindow {
         self.push_reset_btn(r4, ResetField::CoverAccent, cfg, theme);
         idx += 1.0;
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r5, IconKind::Theme,
@@ -4337,7 +4255,6 @@ impl SettingsWindow {
         self.push_reset_btn(r5, ResetField::ThemeMode, cfg, theme);
         idx += 1.0;
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r6 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r6, IconKind::AutoScale,
@@ -4352,7 +4269,6 @@ impl SettingsWindow {
         idx += 1.0;
 
         if !cfg.auto_scale {
-            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let r7 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, r7, IconKind::Scale,
@@ -4488,7 +4404,6 @@ impl SettingsWindow {
 
         if cfg.lyrics_enabled {
             // 1b) Word-by-word Karaoke scan highlight switch (default ON)
-            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lrw = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, lrw, IconKind::Karaoke,
@@ -4506,7 +4421,6 @@ impl SettingsWindow {
             lidx += 1.0;
 
             // 1c) Dual-line lyrics (translation or next-line preview; default ON)
-            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lrd = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, lrd, IconKind::DualLine,
@@ -4524,7 +4438,6 @@ impl SettingsWindow {
             lidx += 1.0;
 
             // 2) Lyrics delay offset: [ - ]  0.0s  [ + ]  [ Reset ]
-            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lr1 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, lr1, IconKind::Delay,
@@ -4566,7 +4479,6 @@ impl SettingsWindow {
             lidx += 1.0;
 
             // 3) Lyric source mode (Auto / Manual)
-            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lr2 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             let src_sub = if cfg.lyrics_source_mode == LyricSourceMode::Auto {
                 "自动并发检索三源并择优打分，默认优先 QQ 音乐"
@@ -4593,7 +4505,6 @@ impl SettingsWindow {
 
             // Conditional sub-row: Manual lyric source list (only shown in Manual mode)
             if cfg.lyrics_source_mode == LyricSourceMode::Manual {
-                self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
                 let lr2b = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
                 draw_setting_row_header(
                     &self.dc, &mut self.svg, lr2b, IconKind::Music,
@@ -4615,7 +4526,6 @@ impl SettingsWindow {
             }
 
             // 4) Lyric transition effect (locked to Slide-only in Performance Mode)
-            self.draw_divider(lyric_card.x + 12.0, lyric_card.y + row_h * lidx, lyric_card.w - 24.0, theme);
             let lr3 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             let trans_sub = if cfg.performance_mode {
                 "性能模式已自动锁定为向上位移滑入滑出，关闭性能模式后可选"
@@ -4679,7 +4589,6 @@ impl SettingsWindow {
         idx += 1.0;
 
         if !cfg.smtc_auto_select {
-            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
             let rm = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, rm, IconKind::Source,
@@ -4722,7 +4631,6 @@ impl SettingsWindow {
             idx += 1.0;
         }
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r1 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r1, IconKind::Lyrics,
@@ -4736,7 +4644,6 @@ impl SettingsWindow {
         self.push_reset_btn_clipped(r1, ResetField::CompactTitle, cfg, theme, view_top);
         idx += 1.0;
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r2 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r2, IconKind::Waveform,
@@ -4750,7 +4657,6 @@ impl SettingsWindow {
         self.push_reset_btn_clipped(r2, ResetField::Visualizer, cfg, theme, view_top);
         idx += 1.0;
 
-        self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
         let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r3, IconKind::Eye,
@@ -4776,7 +4682,6 @@ impl SettingsWindow {
         idx += 1.0;
 
         if cfg.auto_hide_action.keeps_idle() {
-            self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
 
             let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             let side = cfg.island_position.is_side();
@@ -4818,7 +4723,6 @@ impl SettingsWindow {
             idx += 1.0;
 
             if show_datetime_row {
-                self.draw_divider(card.x + 12.0, card.y + row_h * idx, card.w - 24.0, theme);
                 let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
                 draw_setting_row_header(
                     &self.dc, &mut self.svg, r5, IconKind::Calendar,
@@ -4867,7 +4771,7 @@ impl SettingsWindow {
                     h: thumb_h,
                 },
                 1.75,
-                theme.card_border,
+                theme.hover_bg,
             );
         }
     }
@@ -4990,7 +4894,6 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r0, ResetField::MousePassthrough, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h, card1.w - 24.0, theme);
 
         let r_we = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
         draw_setting_row_header(
@@ -5015,7 +4918,6 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r_we, ResetField::WidgetExpandEnabled, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 2.0, card1.w - 24.0, theme);
 
         let r1 = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
         draw_setting_row_header(
@@ -5044,7 +4946,6 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r1, ResetField::ExpandTrigger, cfg, theme, view_top);
 
-        self.draw_divider(card1.x + 12.0, card1.y + row_h * 3.0, card1.w - 24.0, theme);
 
         let r2 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
         draw_setting_row_header(
@@ -5100,7 +5001,6 @@ impl SettingsWindow {
         self.push_reset_btn_clipped(g0, ResetField::IslandPosition, cfg, theme, view_top);
 
         if !side {
-            self.draw_divider(card2.x + 12.0, card2.y + row_h, card2.w - 24.0, theme);
 
             let is_bottom = cfg.island_position == IslandPosition::Bottom;
             let offset_val = if is_bottom {
@@ -5164,12 +5064,6 @@ impl SettingsWindow {
             );
         }
 
-        self.draw_divider(
-            card2.x + 12.0,
-            card2.y + row_h * width_row,
-            card2.w - 24.0,
-            theme,
-        );
 
         let g3 = Rect {
             x: card2.x,
@@ -5194,12 +5088,6 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(g3, ResetField::ExpandedWidth, cfg, theme, view_top);
 
-        self.draw_divider(
-            card2.x + 12.0,
-            card2.y + row_h * (width_row + 1.0),
-            card2.w - 24.0,
-            theme,
-        );
 
         let g4 = Rect {
             x: card2.x,
@@ -5224,12 +5112,6 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(g4, ResetField::SpringStiffness, cfg, theme, view_top);
 
-        self.draw_divider(
-            card2.x + 12.0,
-            card2.y + row_h * (width_row + 2.0),
-            card2.w - 24.0,
-            theme,
-        );
 
         let g5 = Rect {
             x: card2.x,
@@ -5272,7 +5154,7 @@ impl SettingsWindow {
                     h: thumb_h,
                 },
                 1.75,
-                theme.card_border,
+                theme.hover_bg,
             );
         }
     }
@@ -5426,9 +5308,6 @@ impl SettingsWindow {
                         radiusY: avatar_r,
                     };
                     self.dc.FillEllipse(&ellipse, &brush);
-                    if let Ok(ring) = self.dc.CreateSolidColorBrush(&theme.card_border, None) {
-                        self.dc.DrawEllipse(&ellipse, &ring, 1.0, None);
-                    }
                 }
             }
         } else {
@@ -5613,9 +5492,6 @@ impl SettingsWindow {
                 h: row_h,
                 ..card1
             };
-            if i > 0 {
-                self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
-            }
             let show_expand_dd = i == 0 && cfg.resource_widget_enabled && cfg.widget_expand_enabled;
             draw_setting_row_header(
                 &self.dc,
@@ -5691,7 +5567,6 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
-        self.draw_divider(card1.x + 12.0, gpu_row.y, card1.w - 24.0, theme);
         let gpu_match = if cfg.resource_gpu_id.is_empty() {
             Some(crate::widgets::GPU_AUTO_LABEL)
         } else {
@@ -5755,7 +5630,6 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
-        self.draw_divider(card1.x + 12.0, ram_row.y, card1.w - 24.0, theme);
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -5840,24 +5714,13 @@ impl SettingsWindow {
             fill_rr(
                 &self.dc,
                 tr,
-                5.0,
+                6.0,
                 if selected {
                     theme.active_bg
                 } else if hovered {
                     theme.hover_bg
                 } else {
                     theme.pill_bg
-                },
-            );
-            stroke_rr(
-                &self.dc,
-                tr,
-                5.0,
-                if selected { 1.4 } else { 1.0 },
-                if selected {
-                    theme.accent
-                } else {
-                    theme.card_border
                 },
             );
             draw_text_s(
@@ -5976,7 +5839,7 @@ impl SettingsWindow {
                     h: thumb_h,
                 },
                 1.75,
-                theme.card_border,
+                theme.hover_bg,
             );
         }
     }
@@ -6042,9 +5905,6 @@ impl SettingsWindow {
                 h: row_h,
                 ..card1
             };
-            if i > 0 {
-                self.draw_divider(card1.x + 12.0, row.y, card1.w - 24.0, theme);
-            }
             let show_expand_dd = i == 0 && cfg.network_widget_enabled && cfg.widget_expand_enabled;
             draw_setting_row_header(
                 &self.dc,
@@ -6154,24 +6014,13 @@ impl SettingsWindow {
             fill_rr(
                 &self.dc,
                 tr,
-                5.0,
+                6.0,
                 if selected {
                     theme.active_bg
                 } else if hovered {
                     theme.hover_bg
                 } else {
                     theme.pill_bg
-                },
-            );
-            stroke_rr(
-                &self.dc,
-                tr,
-                5.0,
-                if selected { 1.4 } else { 1.0 },
-                if selected {
-                    theme.accent
-                } else {
-                    theme.card_border
                 },
             );
             draw_text_s(
@@ -6801,6 +6650,7 @@ impl SettingsWindow {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn draw_editable_input_box(
         &mut self,
         box_r: Rect,
@@ -6811,7 +6661,6 @@ impl SettingsWindow {
         clip_top: f32,
         theme: &Theme,
         unfocused_bg: D2D1_COLOR_F,
-        unfocused_border: bool,
     ) {
         let id = ControlId::InputWeather(field);
         if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
@@ -6822,7 +6671,7 @@ impl SettingsWindow {
         fill_rr(
             &self.dc,
             box_r,
-            5.0,
+            6.0,
             if focused {
                 theme.active_bg
             } else if hovered {
@@ -6831,11 +6680,6 @@ impl SettingsWindow {
                 unfocused_bg
             },
         );
-        if focused {
-            stroke_rr(&self.dc, box_r, 5.0, 1.3, theme.accent);
-        } else if unfocused_border {
-            stroke_rr(&self.dc, box_r, 5.0, 1.0, theme.card_border);
-        }
 
         let inner_r = Rect {
             x: box_r.x + 8.0,
@@ -7061,7 +6905,6 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
-        self.draw_divider(card1.x + 12.0, r1.y, card1.w - 24.0, theme);
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -7227,7 +7070,6 @@ impl SettingsWindow {
 
         let mut inner_y = card2.y + row_h;
         if show_manual {
-            self.draw_divider(card2.x + 12.0, inner_y, card2.w - 24.0, theme);
             let input_r = Rect {
                 x: card2.x + 14.0,
                 y: inner_y + 8.0,
@@ -7250,7 +7092,6 @@ impl SettingsWindow {
                 clip_top,
                 theme,
                 theme.pill_bg,
-                true,
             );
             if btn_r.y + btn_r.h > clip_top && btn_r.y < SETTINGS_H_DIP {
                 self.zones.push(HitZone {
@@ -7301,8 +7142,7 @@ impl SettingsWindow {
                     self.zones.push(HitZone { id, rect: cr });
                 }
                 let hov = self.hovered == Some(id);
-                fill_rr(&self.dc, cr, 5.0, if hov { theme.hover_bg } else { theme.pill_bg });
-                stroke_rr(&self.dc, cr, 5.0, 1.0, theme.card_border);
+                fill_rr(&self.dc, cr, 6.0, if hov { theme.hover_bg } else { theme.pill_bg });
                 let label = format!("{}  ·  {}", cand.name, cand.subtitle);
                 draw_text_s(
                     &self.dc,
@@ -7373,7 +7213,6 @@ impl SettingsWindow {
             h: row_h,
             ..card3
         };
-        self.draw_divider(card3.x + 12.0, e_row.y, card3.w - 24.0, theme);
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -7416,7 +7255,6 @@ impl SettingsWindow {
             h: row_h,
             ..card3
         };
-        self.draw_divider(card3.x + 12.0, wexp_row.y, card3.w - 24.0, theme);
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -7569,7 +7407,6 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
-        self.draw_divider(card1.x + 12.0, r1.y, card1.w - 24.0, theme);
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -7655,24 +7492,13 @@ impl SettingsWindow {
             fill_rr(
                 &self.dc,
                 tr,
-                5.0,
+                6.0,
                 if selected {
                     theme.active_bg
                 } else if hovered {
                     theme.hover_bg
                 } else {
                     theme.pill_bg
-                },
-            );
-            stroke_rr(
-                &self.dc,
-                tr,
-                5.0,
-                if selected { 1.4 } else { 1.0 },
-                if selected {
-                    theme.accent
-                } else {
-                    theme.card_border
                 },
             );
             draw_text_s(
@@ -7893,7 +7719,7 @@ impl SettingsWindow {
             fill_rr(
                 &self.dc,
                 tr,
-                5.0,
+                6.0,
                 if selected {
                     theme.active_bg
                 } else if hovered {
@@ -7901,13 +7727,6 @@ impl SettingsWindow {
                 } else {
                     theme.pill_bg
                 },
-            );
-            stroke_rr(
-                &self.dc,
-                tr,
-                5.0,
-                if selected { 1.4 } else { 1.0 },
-                if selected { theme.accent } else { theme.card_border },
             );
             draw_text_s(
                 &self.dc,
@@ -8210,24 +8029,27 @@ impl SettingsWindow {
         fill_rr(
             &self.dc,
             toggle_add_r,
-            5.0,
+            6.0,
             if self.cal_composer_open {
-                theme.card_bg
+                theme.pill_bg
             } else if tog_hov {
-                theme.hover_bg
-            } else {
                 theme.active_bg
+            } else {
+                theme.accent
             },
         );
-        if !self.cal_composer_open {
-            stroke_rr(&self.dc, toggle_add_r, 5.0, 1.0, theme.accent);
-        }
         draw_text_s(
             &self.dc,
             if self.cal_composer_open { "收起" } else { "+ 新建日程" },
             &self.fmt_btn,
             Rect { x: toggle_add_r.x, y: toggle_add_r.y + 3.0, w: toggle_add_r.w, h: 18.0 },
-            if self.cal_composer_open { theme.text_secondary } else { theme.text_primary },
+            if self.cal_composer_open {
+                theme.text_secondary
+            } else if tog_hov {
+                theme.text_primary
+            } else {
+                theme.accent_fg
+            },
         );
         y += 30.0;
 
@@ -8268,7 +8090,6 @@ impl SettingsWindow {
                     clip_top,
                     theme,
                     theme.card_bg,
-                    false,
                 );
             }
             draw_text_s(
@@ -8283,14 +8104,13 @@ impl SettingsWindow {
                 self.zones.push(HitZone { id: ControlId::BtnCalendarAddSchedule, rect: save_r });
             }
             let save_hov = self.hovered == Some(ControlId::BtnCalendarAddSchedule);
-            fill_rr(&self.dc, save_r, 5.0, if save_hov { theme.hover_bg } else { theme.active_bg });
-            stroke_rr(&self.dc, save_r, 5.0, 1.0, theme.accent);
+            fill_rr(&self.dc, save_r, 6.0, if save_hov { theme.active_bg } else { theme.accent });
             draw_text_s(
                 &self.dc,
                 if self.cal_editing_id.is_some() { "保存修改" } else { "保存" },
                 &self.fmt_btn,
                 Rect { x: save_r.x, y: save_r.y + 5.0, w: save_r.w, h: 18.0 },
-                theme.text_primary,
+                if save_hov { theme.text_primary } else { theme.accent_fg },
             );
 
             if cancel_r.y + cancel_r.h > clip_top && cancel_r.y < SETTINGS_H_DIP {
@@ -8403,7 +8223,7 @@ impl SettingsWindow {
                 fill_rr(
                     &self.dc,
                     ir,
-                    5.0,
+                    6.0,
                     if is_editing {
                         theme.active_bg
                     } else if ehov {
@@ -8412,9 +8232,6 @@ impl SettingsWindow {
                         theme.card_bg
                     },
                 );
-                if is_editing {
-                    stroke_rr(&self.dc, ir, 5.0, 1.0, theme.accent);
-                }
 
                 let date_part = if is_today { "今天" } else { item.date.as_str() };
                 let time_part = if item.time.is_empty() {
@@ -8521,7 +8338,6 @@ impl SettingsWindow {
         clip_top: f32,
         theme: &Theme,
     ) {
-        self.draw_divider(row.x + 12.0, row.y, row.w - 24.0, theme);
         draw_setting_row_header(
             &self.dc,
             &mut self.svg,
@@ -8549,7 +8365,6 @@ impl SettingsWindow {
             clip_top,
             theme,
             theme.pill_bg,
-            true,
         );
     }
 
@@ -8630,14 +8445,13 @@ impl SettingsWindow {
             fill_rr(
                 &self.dc,
                 rect,
-                5.0,
+                6.0,
                 if hovered {
                     theme.hover_bg
                 } else {
                     theme.pill_bg
                 },
             );
-            stroke_rr(&self.dc, rect, 5.0, 1.0, theme.card_border);
             self.svg.draw(
                 &self.dc,
                 icon,
@@ -8693,15 +8507,6 @@ impl SettingsWindow {
             field.is_modified(cfg),
             self.hovered == Some(id),
             theme,
-        );
-    }
-
-    fn draw_divider(&self, x: f32, y: f32, w: f32, theme: &Theme) {
-        fill_rr(
-            &self.dc,
-            Rect { x, y, w, h: 1.0 },
-            0.0,
-            theme.divider,
         );
     }
 }

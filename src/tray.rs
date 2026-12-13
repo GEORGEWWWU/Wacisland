@@ -645,7 +645,7 @@ impl TrayMenuWindow {
                                 h: 1.0,
                             },
                             0.0,
-                            theme.divider,
+                            border,
                         );
                         y += SEP_H_DIP;
                     }

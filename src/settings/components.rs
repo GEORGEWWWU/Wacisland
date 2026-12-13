@@ -76,15 +76,14 @@ fn trace_search_row(title: &str, rect: Rect) {
     });
 }
 
-/// Modern neutral graphite / alabaster theme (zero AI cyan-purple gradients).
+/// Modern flat tonal cool-slate theme (borderless luminance hierarchy).
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
     pub window_tint: D2D1_COLOR_F,
     pub rail_bg: D2D1_COLOR_F,
     pub card_bg: D2D1_COLOR_F,
-    pub card_border: D2D1_COLOR_F,
-    pub divider: D2D1_COLOR_F,
+    pub popup_bg: D2D1_COLOR_F,
     pub hover_bg: D2D1_COLOR_F,
     pub active_bg: D2D1_COLOR_F,
     pub text_primary: D2D1_COLOR_F,
@@ -104,46 +103,56 @@ impl Theme {
         if dark {
             Self {
                 dark: true,
-                window_tint: rgba(0.082, 0.082, 0.090, 0.86),
-                rail_bg: rgba(0.055, 0.055, 0.062, 0.72),
-                card_bg: rgba(1.0, 1.0, 1.0, 0.036),
-                card_border: rgba(1.0, 1.0, 1.0, 0.085),
-                divider: rgba(1.0, 1.0, 1.0, 0.065),
-                hover_bg: rgba(1.0, 1.0, 1.0, 0.065),
-                active_bg: rgba(1.0, 1.0, 1.0, 0.095),
-                text_primary: rgba(0.955, 0.955, 0.965, 0.98),
-                text_secondary: rgba(0.68, 0.68, 0.71, 0.92),
-                text_muted: rgba(0.50, 0.50, 0.54, 0.88),
-                icon_primary: 0xF4F4F5,
-                icon_muted: 0x8E8E98,
-                accent: rgba(0.955, 0.955, 0.965, 1.0),
-                accent_fg: rgba(0.082, 0.082, 0.090, 1.0),
-                accent_hex: 0xF4F4F5,
-                accent_fg_hex: 0x141417,
-                pill_bg: rgba(1.0, 1.0, 1.0, 0.075),
+                window_tint: rgba(0.090, 0.102, 0.129, 0.95),
+                rail_bg: rgba(0.067, 0.075, 0.094, 0.94),
+                card_bg: rgba(0.125, 0.141, 0.180, 0.98),
+                popup_bg: rgba(0.157, 0.180, 0.231, 0.99),
+                hover_bg: rgba(0.204, 0.231, 0.302, 1.0),
+                active_bg: rgba(0.243, 0.282, 0.376, 1.0),
+                text_primary: rgba(0.945, 0.953, 0.976, 0.98),
+                text_secondary: rgba(0.690, 0.718, 0.784, 0.95),
+                text_muted: rgba(0.506, 0.537, 0.612, 0.92),
+                icon_primary: 0xF1F3F9,
+                icon_muted: 0x868FA6,
+                accent: rgba(0.431, 0.545, 1.0, 1.0),
+                accent_fg: rgba(0.055, 0.067, 0.094, 1.0),
+                accent_hex: 0x6E8BFF,
+                accent_fg_hex: 0x0E1118,
+                pill_bg: rgba(0.165, 0.188, 0.243, 1.0),
             }
         } else {
             Self {
                 dark: false,
-                window_tint: rgba(0.965, 0.965, 0.970, 0.90),
-                rail_bg: rgba(0.935, 0.935, 0.942, 0.78),
-                card_bg: rgba(1.0, 1.0, 1.0, 0.88),
-                card_border: rgba(0.0, 0.0, 0.0, 0.085),
-                divider: rgba(0.0, 0.0, 0.0, 0.065),
-                hover_bg: rgba(0.0, 0.0, 0.0, 0.045),
-                active_bg: rgba(0.0, 0.0, 0.0, 0.075),
-                text_primary: rgba(0.095, 0.095, 0.105, 0.98),
-                text_secondary: rgba(0.36, 0.36, 0.40, 0.92),
-                text_muted: rgba(0.48, 0.48, 0.52, 0.88),
-                icon_primary: 0x18181B,
-                icon_muted: 0x71717A,
-                accent: rgba(0.095, 0.095, 0.105, 1.0),
-                accent_fg: rgba(1.0, 1.0, 1.0, 0.98),
-                accent_hex: 0x18181B,
+                window_tint: rgba(0.933, 0.949, 0.969, 0.96),
+                rail_bg: rgba(0.902, 0.922, 0.953, 0.94),
+                card_bg: rgba(0.980, 0.984, 0.992, 0.99),
+                popup_bg: rgba(0.910, 0.933, 0.969, 0.99),
+                hover_bg: rgba(0.863, 0.894, 0.949, 1.0),
+                active_bg: rgba(0.812, 0.867, 0.961, 1.0),
+                text_primary: rgba(0.086, 0.102, 0.145, 0.98),
+                text_secondary: rgba(0.325, 0.357, 0.435, 0.95),
+                text_muted: rgba(0.475, 0.506, 0.584, 0.92),
+                icon_primary: 0x161A25,
+                icon_muted: 0x6B7489,
+                accent: rgba(0.231, 0.357, 0.859, 1.0),
+                accent_fg: rgba(1.0, 1.0, 1.0, 0.99),
+                accent_hex: 0x3B5BDB,
                 accent_fg_hex: 0xFFFFFF,
-                pill_bg: rgba(0.0, 0.0, 0.0, 0.055),
+                pill_bg: rgba(0.902, 0.925, 0.961, 1.0),
             }
         }
+    }
+}
+
+fn fill_circle(dc: &ID2D1DeviceContext5, cx: f32, cy: f32, r: f32, color: D2D1_COLOR_F) {
+    let bounds = Rect { x: cx - r, y: cy - r, w: r * 2.0, h: r * 2.0 };
+    unsafe {
+        with_brush(dc, color, bounds, 1.0, |br| {
+            dc.FillEllipse(
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r },
+                br,
+            );
+        });
     }
 }
 
@@ -204,10 +213,9 @@ pub fn draw_text_s(
     });
 }
 
-/// Crisp, tight desktop card (6dp radius, hairline 1px border).
+/// Borderless flat tonal card (8dp radius).
 pub fn draw_card(dc: &ID2D1DeviceContext5, rect: Rect, theme: &Theme) {
-    fill_rr(dc, rect, 6.0, theme.card_bg);
-    stroke_rr(dc, rect, 6.0, 1.0, theme.card_border);
+    fill_rr(dc, rect, 8.0, theme.card_bg);
 }
 
 /// Clean row header: understated 15dp monochrome icon (no heavy background box) + tight title/subtitle.
@@ -272,22 +280,13 @@ pub fn draw_feature_tag(
     theme: &Theme,
     fmt: &IDWriteTextFormat,
 ) {
-    let (bg, border, fg) = if theme.dark {
-        (
-            rgba(0.56, 0.78, 1.0, 0.16),
-            rgba(0.62, 0.82, 1.0, 0.36),
-            rgba(0.84, 0.93, 1.0, 0.98),
-        )
+    let (bg, fg) = if theme.dark {
+        (rgba(0.431, 0.545, 1.0, 0.18), rgba(0.82, 0.88, 1.0, 0.98))
     } else {
-        (
-            rgba(0.16, 0.48, 0.86, 0.11),
-            rgba(0.16, 0.48, 0.86, 0.28),
-            rgba(0.10, 0.36, 0.72, 0.96),
-        )
+        (rgba(0.231, 0.357, 0.859, 0.12), rgba(0.18, 0.30, 0.78, 0.98))
     };
     let radius = (rect.h * 0.5).min(8.5);
     fill_rr(dc, rect, radius, bg);
-    stroke_rr(dc, rect, radius, 1.0, border);
     draw_text_s(
         dc,
         label,
@@ -321,18 +320,7 @@ pub fn draw_dropdown(
     } else {
         theme.pill_bg
     };
-    fill_rr(dc, rect, 5.0, bg);
-    stroke_rr(
-        dc,
-        rect,
-        5.0,
-        1.0,
-        if open {
-            theme.text_secondary
-        } else {
-            theme.card_border
-        },
-    );
+    fill_rr(dc, rect, 6.0, bg);
     draw_text_s(
         dc,
         selected_label,
@@ -370,8 +358,7 @@ pub fn draw_dropdown_disabled(
     theme: &Theme,
     fmt: &IDWriteTextFormat,
 ) {
-    fill_rr(dc, rect, 5.0, theme.pill_bg);
-    stroke_rr(dc, rect, 5.0, 1.0, theme.divider);
+    fill_rr(dc, rect, 6.0, theme.pill_bg);
     draw_text_s(
         dc,
         selected_label,
@@ -404,23 +391,7 @@ pub fn draw_stepper_button(
     theme: &Theme,
     fmt: &IDWriteTextFormat,
 ) {
-    fill_rr(
-        dc,
-        rect,
-        5.0,
-        if hovered { theme.hover_bg } else { theme.pill_bg },
-    );
-    stroke_rr(
-        dc,
-        rect,
-        5.0,
-        1.0,
-        if hovered {
-            theme.text_secondary
-        } else {
-            theme.card_border
-        },
-    );
+    fill_rr(dc, rect, 6.0, if hovered { theme.hover_bg } else { theme.pill_bg });
     draw_text_s(dc, symbol, fmt, rect, theme.text_primary);
 }
 
@@ -438,13 +409,7 @@ pub fn draw_dropdown_popup(
     fmt: &IDWriteTextFormat,
     selected_indices: &[usize],
 ) {
-    let bg = if theme.dark {
-        rgba(0.11, 0.11, 0.12, 0.98)
-    } else {
-        rgba(0.99, 0.99, 0.995, 0.99)
-    };
-    fill_rr(dc, popup_rect, 6.0, bg);
-    stroke_rr(dc, popup_rect, 6.0, 1.0, theme.card_border);
+    fill_rr(dc, popup_rect, 8.0, theme.popup_bg);
 
     let pad = 3.0;
     // Reserve right gutter for ↑/↓ reorder buttons only when 2+ items are selected.
@@ -498,7 +463,7 @@ pub fn draw_dropdown_popup(
     }
 }
 
-/// Slim, crisp flat toggle switch (38x20dp, solid monochrome accent).
+/// Slim flat tonal toggle switch (38x20dp, borderless).
 pub fn draw_toggle(
     dc: &ID2D1DeviceContext5,
     rect: Rect,
@@ -507,75 +472,33 @@ pub fn draw_toggle(
     theme: &Theme,
 ) {
     let r = rect.h * 0.5;
-    unsafe {
+    fill_rr(
+        dc,
+        rect,
+        r,
         if checked {
-            fill_rr(dc, rect, r, theme.accent);
+            theme.accent
+        } else if hovered {
+            theme.hover_bg
         } else {
-            let bg = if hovered {
-                theme.hover_bg
-            } else {
-                theme.pill_bg
-            };
-            fill_rr(dc, rect, r, bg);
-            stroke_rr(dc, rect, r, 1.0, theme.card_border);
-        }
-
-        let pad = 2.5;
-        let knob_r = (rect.h - pad * 2.0) * 0.5;
-        let kx = if checked {
-            rect.x + rect.w - pad - knob_r
-        } else {
-            rect.x + pad + knob_r
-        };
-        let ky = rect.y + rect.h * 0.5;
-
-        let knob_color = if checked {
-            theme.accent_fg
-        } else if theme.dark {
-            rgba(0.85, 0.85, 0.88, 0.92)
-        } else {
-            rgba(0.36, 0.36, 0.40, 0.90)
-        };
-        if let Ok(kb) = dc.CreateSolidColorBrush(&knob_color, None) {
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: kx, y: ky },
-                    radiusX: knob_r,
-                    radiusY: knob_r,
-                },
-                &kb,
-            );
-        }
-    }
+            theme.pill_bg
+        },
+    );
+    let pad = 2.5;
+    let knob_r = (rect.h - pad * 2.0) * 0.5;
+    let kx = if checked { rect.x + rect.w - pad - knob_r } else { rect.x + pad + knob_r };
+    let knob_color = if checked { theme.accent_fg } else { theme.text_secondary };
+    fill_circle(dc, kx, rect.y + r, knob_r, knob_color);
 }
 
 /// Greyed-out, non-interactive OFF toggle switch (used when locked by Performance Mode).
 pub fn draw_toggle_disabled(dc: &ID2D1DeviceContext5, rect: Rect, theme: &Theme) {
     let r = rect.h * 0.5;
-    unsafe {
-        fill_rr(dc, rect, r, theme.pill_bg);
-        stroke_rr(dc, rect, r, 1.0, theme.divider);
-
-        let pad = 2.5;
-        let knob_r = (rect.h - pad * 2.0) * 0.5;
-        let kx = rect.x + pad + knob_r;
-        let ky = rect.y + rect.h * 0.5;
-        let knob_color = if theme.dark {
-            rgba(0.62, 0.62, 0.66, 0.38)
-        } else {
-            rgba(0.45, 0.45, 0.50, 0.36)
-        };
-        if let Ok(kb) = dc.CreateSolidColorBrush(&knob_color, None) {
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: kx, y: ky },
-                    radiusX: knob_r,
-                    radiusY: knob_r,
-                },
-                &kb,
-            );
-        }
-    }
+    fill_rr(dc, rect, r, theme.pill_bg);
+    let pad = 2.5;
+    let knob_r = (rect.h - pad * 2.0) * 0.5;
+    let knob_color = D2D1_COLOR_F { a: 0.42, ..theme.text_muted };
+    fill_circle(dc, rect.x + pad + knob_r, rect.y + r, knob_r, knob_color);
 }
 
 /// Crisp flat slider + compact 4dp numeric badge.
@@ -623,28 +546,8 @@ pub fn draw_slider(
     } else {
         5.2
     };
-    unsafe {
-        if let Ok(outer) = dc.CreateSolidColorBrush(&theme.accent, None) {
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: kx, y: cy },
-                    radiusX: thumb_r,
-                    radiusY: thumb_r,
-                },
-                &outer,
-            );
-        }
-        if let Ok(inner) = dc.CreateSolidColorBrush(&theme.accent_fg, None) {
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: kx, y: cy },
-                    radiusX: thumb_r * 0.38,
-                    radiusY: thumb_r * 0.38,
-                },
-                &inner,
-            );
-        }
-    }
+    fill_circle(dc, kx, cy, thumb_r, theme.accent);
+    fill_circle(dc, kx, cy, thumb_r * 0.38, theme.accent_fg);
 
     let badge = Rect {
         x: track_rect.x + track_rect.w + 10.0,
@@ -656,42 +559,7 @@ pub fn draw_slider(
     draw_text_s(dc, value_label, fmt_badge, badge, theme.text_primary);
 }
 
-/// Crisp flat 2-option segmented control (5dp outer radius, 3.5dp active pill).
-#[allow(dead_code, clippy::too_many_arguments)]
-pub fn draw_segmented(
-    dc: &ID2D1DeviceContext5,
-    rect: Rect,
-    labels: [&str; 2],
-    active_idx: usize,
-    hovered_idx: Option<usize>,
-    theme: &Theme,
-    fmt: &IDWriteTextFormat,
-) {
-    fill_rr(dc, rect, 5.0, theme.pill_bg);
-    stroke_rr(dc, rect, 5.0, 1.0, theme.card_border);
-
-    let pad = 2.0;
-    let seg_w = (rect.w - pad * 2.0) * 0.5;
-    for (i, label) in labels.iter().enumerate() {
-        let sr = Rect {
-            x: rect.x + pad + (i as f32) * seg_w,
-            y: rect.y + pad,
-            w: seg_w,
-            h: rect.h - pad * 2.0,
-        };
-        if i == active_idx {
-            fill_rr(dc, sr, 3.5, theme.accent);
-            draw_text_s(dc, label, fmt, sr, theme.accent_fg);
-        } else {
-            if hovered_idx == Some(i) {
-                fill_rr(dc, sr, 3.5, theme.hover_bg);
-            }
-            draw_text_s(dc, label, fmt, sr, theme.text_secondary);
-        }
-    }
-}
-
-/// Compact architectural Material Preview Card (6dp radius, neutral tonal surface, zero neon orbs).
+/// Borderless tonal Material Preview Card (8dp radius).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_material_card(
     dc: &ID2D1DeviceContext5,
@@ -711,18 +579,7 @@ pub fn draw_material_card(
     } else {
         theme.card_bg
     };
-    fill_rr(dc, rect, 6.0, bg);
-    stroke_rr(
-        dc,
-        rect,
-        6.0,
-        if selected { 1.4 } else { 1.0 },
-        if selected {
-            theme.accent
-        } else {
-            theme.card_border
-        },
-    );
+    fill_rr(dc, rect, 8.0, bg);
 
     // Compact neutral desktop preview strip
     let pv = Rect {
@@ -870,18 +727,7 @@ pub fn draw_material_card(
     if selected {
         let cx = rect.x + rect.w - 16.0;
         let cy = rect.y + 16.0;
-        unsafe {
-            if let Ok(br) = dc.CreateSolidColorBrush(&theme.accent, None) {
-                dc.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: cx, y: cy },
-                        radiusX: 7.5,
-                        radiusY: 7.5,
-                    },
-                    &br,
-                );
-            }
-        }
+        fill_circle(dc, cx, cy, 7.5, theme.accent);
         svg.draw(dc, IconKind::Check, cx, cy, 10.0, theme.accent_fg_hex, 1.0);
     }
 
@@ -921,13 +767,9 @@ pub fn draw_reset_icon_btn(
     theme: &Theme,
 ) {
     if hovered {
-        fill_rr(dc, rect, 4.0, theme.hover_bg);
-        stroke_rr(dc, rect, 4.0, 1.0, theme.card_border);
+        fill_rr(dc, rect, 5.0, theme.hover_bg);
     } else if modified {
-        fill_rr(dc, rect, 4.0, theme.pill_bg);
-        stroke_rr(dc, rect, 4.0, 1.0, theme.card_border);
-    } else {
-        stroke_rr(dc, rect, 4.0, 0.8, theme.divider);
+        fill_rr(dc, rect, 5.0, theme.pill_bg);
     }
     svg.draw(
         dc,
@@ -999,17 +841,7 @@ pub fn draw_action_button(
             theme.accent_fg,
         );
     } else {
-        fill_rr(
-            dc,
-            rect,
-            5.0,
-            if hovered {
-                theme.hover_bg
-            } else {
-                theme.card_bg
-            },
-        );
-        stroke_rr(dc, rect, 5.0, 1.0, theme.card_border);
+        fill_rr(dc, rect, 6.0, if hovered { theme.hover_bg } else { theme.pill_bg });
         svg.draw(
             dc,
             icon,
@@ -1046,31 +878,20 @@ pub fn draw_danger_button(
     theme: &Theme,
     fmt: &IDWriteTextFormat,
 ) {
-    let (bg, border, text_col, icon_hex) = if theme.dark {
+    let (bg, text_col, icon_hex) = if theme.dark {
         (
-            if hovered {
-                rgba(0.92, 0.22, 0.22, 0.24)
-            } else {
-                rgba(0.92, 0.22, 0.22, 0.14)
-            },
-            rgba(0.96, 0.30, 0.30, 0.65),
-            rgba(0.98, 0.38, 0.38, 1.0),
-            0xFA6161u32,
+            rgba(0.92, 0.24, 0.28, if hovered { 0.28 } else { 0.16 }),
+            rgba(0.99, 0.48, 0.50, 1.0),
+            0xFC7A80u32,
         )
     } else {
         (
-            if hovered {
-                rgba(0.86, 0.16, 0.16, 0.16)
-            } else {
-                rgba(0.86, 0.16, 0.16, 0.09)
-            },
-            rgba(0.84, 0.16, 0.16, 0.55),
-            rgba(0.80, 0.12, 0.12, 1.0),
-            0xCC1F1Fu32,
+            rgba(0.86, 0.18, 0.22, if hovered { 0.18 } else { 0.10 }),
+            rgba(0.78, 0.14, 0.18, 1.0),
+            0xC7242Eu32,
         )
     };
-    fill_rr(dc, rect, 5.0, bg);
-    stroke_rr(dc, rect, 5.0, 1.0, border);
+    fill_rr(dc, rect, 6.0, bg);
     svg.draw(
         dc,
         icon,
