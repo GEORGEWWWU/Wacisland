@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::ffi::{CStr, CString};
+use std::io::Read;
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -10,7 +11,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use windows::core::{Interface, VARIANT};
+use windows::core::{Interface, GUID, HRESULT, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Media::Audio::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
@@ -43,10 +44,11 @@ use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW, AO_NONE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DestroyIcon, EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, PostMessageW, PrivateExtractIconsW, SetForegroundWindow, ShowWindow,
-    GWL_EXSTYLE, GW_OWNER, HICON, SW_RESTORE, SW_SHOWNORMAL, WM_APP, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, EnumWindows, GetForegroundWindow,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, PrivateExtractIconsW,
+    SetForegroundWindow, ShowWindow, ASFW_ANY, GWL_EXSTYLE, GW_OWNER, HICON, SW_RESTORE,
+    SW_SHOWNORMAL, WM_APP, WS_EX_TOOLWINDOW,
 };
 
 use crate::config::ToastSound;
@@ -992,11 +994,136 @@ fn looks_like_protocol_uri(s: &str) -> bool {
         || lower.starts_with("tel:")
 }
 
+#[repr(C)]
+struct NotificationUserInputData { key: PCWSTR, value: PCWSTR }
+
+/// Windows 官方桌面通知激活 COM 介面（`INotificationActivationCallback`）。
+#[windows::core::interface("53E31837-6600-4A81-9395-75CFFE746F94")]
+unsafe trait INotificationActivationCallback: windows::core::IUnknown {
+    fn activate(&self, aumid: PCWSTR, args: PCWSTR, data: *const NotificationUserInputData, count: u32) -> HRESULT;
+}
+
+/// MS-PROPSTORE `"1SPS"` + `FMTID_AppUserModel` (`{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}`) 20B 魔數。
+const APPUSERMODEL_PROPSTORE_MAGIC: [u8; 20] = [
+    0x31, 0x53, 0x50, 0x53, 0x55, 0x28, 0x4C, 0x9F, 0x79, 0x9F,
+    0x39, 0x4B, 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3,
+];
+
+fn parse_guid_str(raw: &str) -> Option<GUID> {
+    let s = raw.trim().trim_start_matches('{').trim_end_matches('}').trim();
+    let b = s.as_bytes();
+    if b.len() != 36 || !s.is_ascii() || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' { return None; }
+    let mut d4 = [0u8; 8];
+    d4[0..2].copy_from_slice(&u16::from_str_radix(&s[19..23], 16).ok()?.to_be_bytes());
+    d4[2..8].copy_from_slice(&u64::from_str_radix(&s[24..36], 16).ok()?.to_be_bytes()[2..8]);
+    let g = GUID::from_values(u32::from_str_radix(&s[0..8], 16).ok()?, u16::from_str_radix(&s[9..13], 16).ok()?, u16::from_str_radix(&s[14..18], 16).ok()?, d4);
+    (g != GUID::zeroed()).then_some(g)
+}
+
+fn utf16le_eq_aumid(raw: &[u8], target: &str) -> bool {
+    let norm = |c: u16| match c { 92 => 47, 65..=90 => c + 32, _ => c };
+    raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).map(norm)
+        .eq(target.trim().encode_utf16().map(norm))
+}
+
+/// 純二進位解析 `.lnk` 內嵌 MS-PROPSTORE 的 `AppUserModel_ID`(5) 與 `ToastActivatorCLSID`(26)。
+/// 零 COM / 零 `shell32`·`propsys` 載入 / 零堆配置。
+fn parse_lnk_toast_activator(buf: &[u8], target_aumid: &str) -> Option<GUID> {
+    if buf.len() < 76 || buf[0..4] != [0x4C, 0x00, 0x00, 0x00] { return None; }
+    let u32_le = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    let mut from = 4usize;
+    while let Some(rel) = buf[from..].windows(20).position(|w| w == APPUSERMODEL_PROPSTORE_MAGIC) {
+        let pos = from + rel;
+        let end = (pos - 4).saturating_add(u32_le(&buf[pos - 4..pos]) as usize).min(buf.len());
+        let (mut cur, mut matched, mut clsid) = (pos + 20, false, None);
+        while cur + 13 <= end {
+            let sz = u32_le(&buf[cur..cur + 4]) as usize;
+            if sz < 13 || cur + sz > end { break; }
+            let (pid, vt, val) = (u32_le(&buf[cur + 4..cur + 8]), u16::from_le_bytes([buf[cur + 9], buf[cur + 10]]), &buf[cur + 13..cur + sz]);
+            if pid == 5 && vt == 31 && val.len() >= 4 {
+                let n = (u32_le(&val[0..4]) as usize).saturating_mul(2);
+                matched = val.len() >= 4 + n && utf16le_eq_aumid(&val[4..4 + n], target_aumid);
+            } else if pid == 26 && vt == 72 && val.len() >= 16 {
+                let g = GUID::from_values(u32_le(&val[0..4]), u16::from_le_bytes([val[4], val[5]]), u16::from_le_bytes([val[6], val[7]]), val[8..16].try_into().ok()?);
+                if g != GUID::zeroed() { clsid = Some(g); }
+            } else if pid == 26 && vt == 31 && val.len() >= 4 {
+                let (mut ascii, mut len) = ([0u8; 40], 0);
+                for c in val[4..].chunks_exact(2).take(40) {
+                    let u = u16::from_le_bytes([c[0], c[1]]);
+                    if u == 0 || u > 127 { break; }
+                    ascii[len] = u as u8; len += 1;
+                }
+                clsid = std::str::from_utf8(&ascii[..len]).ok().and_then(parse_guid_str);
+            }
+            cur += sz;
+        }
+        if matched && clsid.is_some() { return clsid; }
+        from = pos + 20;
+    }
+    None
+}
+
+fn scan_start_menu_dir(dir: &Path, aumid: &str, buf: &mut [u8; 8192], depth: u8) -> Option<GUID> {
+    if depth == 0 { return None; }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() { continue; }
+        let path = entry.path();
+        if ft.is_dir() {
+            if let Some(g) = scan_start_menu_dir(&path, aumid, buf, depth - 1) { return Some(g); }
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            let Ok(mut f) = std::fs::File::open(&path) else { continue };
+            let mut n = 0;
+            while n < buf.len() { match f.read(&mut buf[n..]) { Ok(0) | Err(_) => break, Ok(k) => n += k } }
+            if let Some(g) = parse_lnk_toast_activator(&buf[..n], aumid) { return Some(g); }
+        }
+    }
+    None
+}
+
+fn resolve_custom_activator_clsid(aumid: &str) -> Option<GUID> {
+    let t = aumid.trim();
+    if t.is_empty() { return None; }
+    let alt = t.contains('\\').then(|| t.replace('\\', "/"));
+    for cand in std::iter::once(t).chain(alt.as_deref()) {
+        let key = format!("Software\\Classes\\AppUserModelId\\{}", cand);
+        let raw = read_registry_string(HKEY_CURRENT_USER, &key, "CustomActivator")
+            .or_else(|| read_registry_string(HKEY_LOCAL_MACHINE, &key, "CustomActivator"));
+        if let Some(g) = raw.as_deref().and_then(parse_guid_str) { return Some(g); }
+    }
+    let mut buf = [0u8; 8192];
+    ["APPDATA", "ProgramData"].into_iter().find_map(|k| {
+        let dir = PathBuf::from(std::env::var(k).ok()?).join("Microsoft\\Windows\\Start Menu\\Programs");
+        dir.is_dir().then(|| scan_start_menu_dir(&dir, t, &mut buf, 4)).flatten()
+    })
+}
+
+#[inline]
+fn should_try_custom_activator(aumid: &str, launch: &str, act_type: &str) -> bool {
+    !aumid.is_empty() && !launch.is_empty() && !act_type.eq_ignore_ascii_case("system")
+}
+
+unsafe fn try_activate_custom_activator(clsid: &GUID, aumid: &str, launch: &str, app_name: &str) -> bool {
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    let Ok(cb) = CoCreateInstance::<_, INotificationActivationCallback>(clsid, None, CLSCTX_LOCAL_SERVER) else { return false };
+    let (aumid_w, args_w) = (windows::core::HSTRING::from(aumid), windows::core::HSTRING::from(launch));
+    let empty = NotificationUserInputData { key: PCWSTR::null(), value: PCWSTR::null() };
+    let hr = cb.activate(PCWSTR(aumid_w.as_ptr()), PCWSTR(args_w.as_ptr()), &empty, 0);
+    if hr.is_ok() {
+        logger::info("TOAST", &format!("Activated CustomActivator {:?} for '{}'", clsid, app_name));
+        true
+    } else {
+        logger::warn("TOAST", &format!("CustomActivator failed for '{}' ({:?}): 0x{:08X}", app_name, clsid, hr.0 as u32));
+        false
+    }
+}
+
 /// Activates the source app / target page when the user clicks a Toast notification on the island.
 /// Priority:
 /// 1. Protocol URI (`activationType="protocol"` or URI scheme in `launch`, e.g. `ntqq-notification://...`)
-/// 2. Official Windows `IApplicationActivationManager::ActivateApplication(aumid, launch_args)`
-/// 3. Shell `shell:AppsFolder\<aumid>` or direct executable fallback
+/// 2. Win32 `CustomActivator` COM callback (`INotificationActivationCallback::Activate`, via registry or Start Menu `.lnk`)
+/// 3. Official Windows `IApplicationActivationManager::ActivateApplication(aumid, launch_args)`
+/// 4. Shell `shell:AppsFolder\<aumid>` or direct executable fallback
 pub fn activate_toast(notif: &ToastNotification) {
     logger::info(
         "TOAST",
@@ -1046,8 +1173,18 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
             }
         }
 
-        // 2. Official Windows Shell AUMID activation with launch arguments
+        // 2. Win32 CustomActivator COM callback (Chrome / Edge / Telegram Desktop / Outlook)
+        // 僅在通知帶有非空 launch 參數時走 CustomActivator：空 launch（如 Discord 等 Electron
+        // 進程內事件通知）呼叫 COM 回呼會靜默回傳 S_OK 不切視窗，應交由 ActivateApplication 喚醒主視窗。
+        if should_try_custom_activator(aumid, launch, act_type) {
+            if let Some(clsid) = resolve_custom_activator_clsid(aumid) {
+                if try_activate_custom_activator(&clsid, aumid, launch, app_name) { return; }
+            }
+        }
+
+        // 3. Official Windows Shell AUMID activation with launch arguments
         if !aumid.is_empty() {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
                 &ApplicationActivationManager,
                 None,
@@ -1072,7 +1209,7 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
                 }
             }
 
-            // 3. Fallback: shell:AppsFolder\<aumid> or direct path
+            // 4. Fallback: shell:AppsFolder\<aumid> or direct path
             let target = if Path::new(aumid).is_file() {
                 aumid.to_string()
             } else {
@@ -1107,6 +1244,9 @@ pub fn activate_aumid(aumid: &str, launch: &str, activation_type: &str, app_name
     let Some(in_flight) = AtomicFlagGuard::try_acquire(&AUMID_ACTIVATE_IN_FLIGHT) else {
         return;
     };
+
+    // 在收到點擊事件的主 UI 執行緒當下放行前景切換權，讓背景執行緒喚醒目標 App 時能穩定置頂
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
 
     let _ = thread::Builder::new()
         .name("wacisland-activate".into())
@@ -2162,6 +2302,36 @@ mod toast_icon_tests {
         ));
         assert!(!should_prefer_iconic_window(Some(65), 200));
         assert!(!should_prefer_iconic_window(Some(AUDIO_ONLY_SCORE), 0));
+    }
 
+    #[test]
+    fn custom_activator_guid_and_lnk_propstore_parsing() {
+        let g = GUID::from_u128(0x53e31837_6600_4a81_9395_75cffe746f94);
+        assert_eq!(parse_guid_str("{53E31837-6600-4A81-9395-75CFFE746F94}"), Some(g));
+        assert_eq!(parse_guid_str(" 53e31837-6600-4a81-9395-75cffe746f94 "), Some(g));
+        assert_eq!(parse_guid_str("{00000000-0000-0000-0000-000000000000}"), None);
+        assert_eq!(parse_guid_str("bad"), None);
+
+        let mut lnk = vec![0u8; 80];
+        lnk[0] = 0x4C;
+        lnk.extend_from_slice(&APPUSERMODEL_PROPSTORE_MAGIC);
+        lnk.extend_from_slice(&[29, 0, 0, 0, 26, 0, 0, 0, 0, 72, 0, 0, 0]);
+        lnk.extend_from_slice(&g.data1.to_le_bytes());
+        lnk.extend_from_slice(&g.data2.to_le_bytes());
+        lnk.extend_from_slice(&g.data3.to_le_bytes());
+        lnk.extend_from_slice(&g.data4);
+        let id: Vec<u16> = "Chrome\\App\0".encode_utf16().collect();
+        lnk.extend_from_slice(&((17 + id.len() * 2) as u32).to_le_bytes());
+        lnk.extend_from_slice(&[5, 0, 0, 0, 0, 31, 0, 0, 0]);
+        lnk.extend_from_slice(&(id.len() as u32).to_le_bytes());
+        for u in id { lnk.extend_from_slice(&u.to_le_bytes()); }
+        lnk.extend_from_slice(&[0u8; 4]);
+        let sz = (lnk.len() - 76) as u32;
+        lnk[76..80].copy_from_slice(&sz.to_le_bytes());
+        assert_eq!(parse_lnk_toast_activator(&lnk, "chrome/app"), Some(g));
+        assert_eq!(parse_lnk_toast_activator(&lnk, "MSEdge"), None);
+        assert!(!should_try_custom_activator("com.squirrel.Discord.Discord", "", ""));
+        assert!(!should_try_custom_activator("Chrome", "arg=1", "system"));
+        assert!(should_try_custom_activator("Chrome", "0|Default|https://example.com", ""));
     }
 }
