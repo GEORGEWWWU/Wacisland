@@ -298,11 +298,6 @@ fn main() {
 
 fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core::Result<()> {
     let cfg = AppConfig::load();
-    if cfg.media_enhance_enabled && cfg.media_enhance_disclaimer_accepted {
-        if let Err(error) = media_enhance::update_player_shortcuts() {
-            logger::warn("MEDIA", &error);
-        }
-    }
     crate::gfx::set_ui_font(&cfg.ui_font_family, cfg.ui_font_size_px);
     let gpu = GpuContext::new()?;
     logger::info(

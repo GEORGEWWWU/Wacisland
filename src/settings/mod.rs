@@ -2351,10 +2351,6 @@ impl SettingsWindow {
                     return SettingsAction::None;
                 } else {
                     cfg.media_enhance_enabled = true;
-                    match crate::media_enhance::update_player_shortcuts() {
-                        Ok(message) => logger::info("MEDIA", &message),
-                        Err(error) => logger::warn("MEDIA", &error),
-                    }
                 }
                 SettingsAction::ConfigChanged
             }
@@ -2365,10 +2361,6 @@ impl SettingsWindow {
             ControlId::MediaDisclaimerAccept => {
                 cfg.media_enhance_disclaimer_accepted = true;
                 cfg.media_enhance_enabled = true;
-                match crate::media_enhance::update_player_shortcuts() {
-                    Ok(message) => logger::info("MEDIA", &message),
-                    Err(error) => logger::warn("MEDIA", &error),
-                }
                 self.media_disclaimer_open = false;
                 SettingsAction::ConfigChanged
             }
@@ -4951,15 +4943,16 @@ impl SettingsWindow {
             Rect { x: card.x + 16.0, y: card.y + 14.0, w: card.w - 32.0, h: 24.0 }, theme.text_primary);
         let lines = [
             "本功能为第三方工具，与网易云音乐 / 哔哩哔哩官方无关，未获其授权。",
-            "注意事项：",
-            "① 会修改网易云音乐 / 哔哩哔哩的开始菜单与桌面快捷方式，追加",
-            "   --remote-debugging-port 参数（网易云 9222、B 站 9333）；",
-            "② 仅在下一次启动客户端时生效，不会强杀或重启正在运行的客户端；",
-            "③ 调试端口只监听本机，但本机其它程序也能连接并读取播放信息；",
-            "④ 快捷方式会备份为 *.lnk.wacisland-backup，可手动恢复；",
-            "⑤ 客户端升级 / 重装后快捷方式可能被覆盖，重新开启本开关即可再次更新。",
+            "使用方法（需你手动修改客户端快捷方式）：",
+            "① 右键客户端快捷方式 → 属性 →「目标」，在末尾追加空格和参数：",
+            "   网易云音乐：--remote-debugging-port=9222",
+            "   哔哩哔哩：--remote-debugging-port=9333",
+            "② 保存后请从该快捷方式重新启动客户端，端口才会打开；",
+            "③ Wacisland 不会修改客户端文件或快捷方式，也不会强杀/重启客户端；",
+            "④ 调试端口仅监听本机，但本机其它程序也能连接并读取播放信息；",
+            "⑤ 删除追加的参数即可恢复；客户端升级/重装后可能需重新修改。",
             "免责声明：本功能按「现状」提供，不保证可用；因使用本功能造成的播放",
-            "信息泄露、快捷方式异常或其它直接、间接损失，均由使用者自行承担；",
+            "信息泄露、播放异常或其它直接、间接损失，均由使用者自行承担；",
             "请仅在自有电脑上使用。",
         ];
         let mut y = card.y + 46.0;
