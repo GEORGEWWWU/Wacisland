@@ -2108,6 +2108,8 @@ pub struct WidgetRenderer {
     round_stroke: Option<ID2D1StrokeStyle>,
     /// Lazy GPU thumbnail cache for clipboard image entries (cleared on card collapse / trim).
     clip_thumbs: std::cell::RefCell<std::collections::HashMap<u64, ID2D1Bitmap1>>,
+    /// 天氣特效切換平滑插值狀態（0.45s smoothstep）。
+    weather_vfx_tr: std::cell::Cell<crate::weather_vfx::WeatherTransition>,
 
     // Per-metric cached GPU arc geometries (CPU / GPU / RAM)
     ring_arcs: [CachedArc; 3],
@@ -2325,6 +2327,7 @@ impl WidgetRenderer {
             fmt_clip_wrap,
             round_stroke,
             clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
+            weather_vfx_tr: std::cell::Cell::new(crate::weather_vfx::WeatherTransition::new()),
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
             txt_res_lbl: Default::default(),
@@ -4968,16 +4971,20 @@ impl WidgetRenderer {
         alpha: f32,
         anim_time: f32,
     ) {
-        let vfx_icon = w.icon;
-        let vfx_is_day = crate::weather_vfx::resolve_weather_is_day(w.is_day, vfx_icon);
-        // 1. Contextual multi-stop sky gradient (iOS Weather / ColorOS Luminous Atmosphere)
-        self.draw_weather_sky_backdrop(dc, vfx_icon, vfx_is_day, pill, is_dark, alpha);
-        // 2. 全 8 天氣 Direct2D 背景氛圍層（太陽、繁星流星、多雲/陰雲、濃霧、雙層斜雨、樹狀閃電、三層飄雪）
+        let vfx_target = crate::weather_vfx::WeatherScene::from_weather(w.icon, w.is_day);
+        let mut vfx_tr = self.weather_vfx_tr.get();
+        let (vfx_from, vfx_to, vfx_blend) = vfx_tr.update(vfx_target, anim_time);
+        self.weather_vfx_tr.set(vfx_tr);
+        // 1. 資料驅動天空漸層（支援天氣切換平滑 Lerp 過渡）
+        self.draw_weather_sky_backdrop(dc, vfx_from, vfx_to, vfx_blend, pill, is_dark, alpha);
+        // 2. 全 9 場景統一 Direct2D 背景粒子層（微塵、霧粒、繁星流星、雙層斜雨、閃電、雙層飄雪）
         crate::weather_vfx::d2d::draw_weather_background_vfx(
             dc,
             brush,
             self.round_stroke.as_ref(),
-            vfx_icon,
+            vfx_from,
+            vfx_to,
+            vfx_blend,
             pill,
             is_dark,
             alpha,
@@ -5441,12 +5448,14 @@ impl WidgetRenderer {
             }
         }
 
-        // 3. 全 8 天氣前景 UI 邊緣物理碰撞與光影互動層（雨滴濺花、積雪枕與雪塵、暖金掃光、月光邊、冷凝微珠）
+        // 3. 全 9 場景前景 UI 邊緣物理碰撞與光影互動層（掃光、月光邊、微風、冷凝珠、雨滴濺花、積雪枕）
         crate::weather_vfx::d2d::draw_weather_foreground_vfx(
             dc,
             brush,
             self.round_stroke.as_ref(),
-            vfx_icon,
+            vfx_from,
+            vfx_to,
+            vfx_blend,
             cfg.weather_expanded_style,
             pill,
             is_dark,
@@ -5455,43 +5464,26 @@ impl WidgetRenderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_weather_sky_backdrop(
         &self,
         dc: &ID2D1DeviceContext5,
-        icon: WeatherIcon,
-        is_day: bool,
+        from: crate::weather_vfx::WeatherScene,
+        to: crate::weather_vfx::WeatherScene,
+        blend: f32,
         pill: Rect,
         is_dark: bool,
         alpha: f32,
     ) {
-        let (top_rgb, bot_rgb, top_a, bot_a) = match (icon, is_day, is_dark) {
-            (WeatherIcon::ClearDay, _, true) => ([0.20, 0.48, 0.90], [0.40, 0.66, 0.96], 0.38, 0.24),
-            (WeatherIcon::ClearDay, _, false) => ([0.26, 0.58, 0.96], [0.54, 0.78, 0.99], 0.28, 0.18),
-            (WeatherIcon::ClearNight, _, true) => ([0.08, 0.14, 0.34], [0.04, 0.07, 0.18], 0.36, 0.18),
-            (WeatherIcon::ClearNight, _, false) => ([0.18, 0.26, 0.52], [0.34, 0.42, 0.68], 0.22, 0.10),
-            (WeatherIcon::PartlyCloudy, true, true) => ([0.20, 0.44, 0.78], [0.34, 0.52, 0.76], 0.30, 0.16),
-            (WeatherIcon::PartlyCloudy, true, false) => ([0.30, 0.56, 0.88], [0.56, 0.72, 0.90], 0.22, 0.12),
-            (WeatherIcon::PartlyCloudy, false, true) => ([0.09, 0.14, 0.28], [0.05, 0.08, 0.17], 0.34, 0.18),
-            (WeatherIcon::PartlyCloudy, false, false) => ([0.20, 0.27, 0.46], [0.34, 0.41, 0.58], 0.22, 0.11),
-            (WeatherIcon::Cloudy, _, true) => ([0.20, 0.27, 0.37], [0.13, 0.18, 0.26], 0.30, 0.16),
-            (WeatherIcon::Cloudy, _, false) => ([0.42, 0.50, 0.60], [0.58, 0.65, 0.74], 0.20, 0.10),
-            (WeatherIcon::Fog, _, true) => ([0.34, 0.41, 0.50], [0.22, 0.27, 0.34], 0.30, 0.18),
-            (WeatherIcon::Fog, _, false) => ([0.56, 0.63, 0.70], [0.72, 0.77, 0.83], 0.22, 0.12),
-            (WeatherIcon::Rain, _, true) => ([0.11, 0.24, 0.42], [0.06, 0.13, 0.24], 0.32, 0.16),
-            (WeatherIcon::Rain, _, false) => ([0.24, 0.40, 0.58], [0.40, 0.52, 0.66], 0.20, 0.10),
-            (WeatherIcon::Storm, _, true) => ([0.10, 0.15, 0.30], [0.05, 0.08, 0.18], 0.38, 0.20),
-            (WeatherIcon::Storm, _, false) => ([0.20, 0.28, 0.46], [0.34, 0.40, 0.56], 0.24, 0.12),
-            (WeatherIcon::Snow, _, true) => ([0.30, 0.50, 0.72], [0.18, 0.30, 0.46], 0.30, 0.16),
-            (WeatherIcon::Snow, _, false) => ([0.50, 0.72, 0.92], [0.74, 0.86, 0.97], 0.22, 0.12),
-        };
+        let sky = crate::weather_vfx::blended_sky_backdrop(from, to, blend, is_dark);
         let stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
-                color: rgba(top_rgb[0], top_rgb[1], top_rgb[2], top_a * alpha),
+                color: rgba(sky.top[0], sky.top[1], sky.top[2], sky.top_a * alpha),
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
-                color: rgba(bot_rgb[0], bot_rgb[1], bot_rgb[2], bot_a * alpha),
+                color: rgba(sky.bot[0], sky.bot[1], sky.bot[2], sky.bot_a * alpha),
             },
         ];
         unsafe {
