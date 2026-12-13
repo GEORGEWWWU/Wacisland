@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,7 @@ pub const NETEASE_PORT: u16 = 9222;
 pub const KUGOU_PORT: u16 = 12233;
 pub const BILIBILI_PORT: u16 = 9333;
 const TICK: Duration = Duration::from_millis(500);
-const IDLE_TICK: Duration = Duration::from_secs(1);
+type Wake = Arc<(Mutex<()>, Condvar)>;
 
 #[derive(Clone)]
 struct Live {
@@ -34,6 +34,7 @@ pub struct EnhanceState {
     live: Option<Live>,
     live_kugou: Option<Live>,
     live_bilibili: Option<Live>,
+    wake: Wake,
 }
 
 #[derive(Default)]
@@ -55,9 +56,13 @@ pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _
     let is_netease = app.contains("cloudmusic");
     let is_kugou = app.contains("kugou") || app.contains("kgmusic");
     let is_bilibili = app.contains("bilibili");
+    let was_wanted = (state.wanted, state.wanted_kugou, state.wanted_bilibili);
     state.wanted = state.enabled && state.providers[0] && is_netease && base.has_session && base.is_playing;
     state.wanted_kugou = state.enabled && state.providers[1] && is_kugou && base.has_session && base.is_playing;
     state.wanted_bilibili = state.enabled && state.providers[2] && is_bilibili && base.has_session && base.is_playing;
+    if (state.wanted && !was_wanted.0) || (state.wanted_kugou && !was_wanted.1) || (state.wanted_bilibili && !was_wanted.2) {
+        state.wake.1.notify_all();
+    }
     let live = if state.wanted { state.live.clone() }
         else if state.wanted_kugou { state.live_kugou.clone() }
         else if state.wanted_bilibili { state.live_bilibili.clone() }
@@ -464,13 +469,29 @@ pub struct MediaEnhanceController {
 
 struct Worker {
     stop: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<()>,
     handle: thread::JoinHandle<()>,
+}
+
+fn wake_wait(wake: &Wake, timeout: Duration) {
+    if let Ok(guard) = wake.0.lock() {
+        let _ = wake.1.wait_timeout(guard, timeout);
+    }
 }
 
 impl MediaEnhanceController {
     pub fn start(cfg: &AppConfig) -> Self {
-        let shared = Arc::new(Mutex::new(EnhanceState { enabled: cfg.media_enhance_enabled, providers: [cfg.media_enhance_netease, cfg.media_enhance_kugou, cfg.media_enhance_bilibili], wanted: false, wanted_kugou: false, wanted_bilibili: false, live: None, live_kugou: None, live_bilibili: None }));
+        let wake: Wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let shared = Arc::new(Mutex::new(EnhanceState {
+            enabled: cfg.media_enhance_enabled,
+            providers: [cfg.media_enhance_netease, cfg.media_enhance_kugou, cfg.media_enhance_bilibili],
+            wanted: false,
+            wanted_kugou: false,
+            wanted_bilibili: false,
+            live: None,
+            live_kugou: None,
+            live_bilibili: None,
+            wake,
+        }));
         let active = Arc::new(AtomicBool::new(cfg.media_enhance_enabled));
         let controller = Self { shared, active, worker: Mutex::new(None) };
         if cfg.media_enhance_enabled {
@@ -480,23 +501,27 @@ impl MediaEnhanceController {
     }
     pub fn shared(&self) -> Arc<Mutex<EnhanceState>> { Arc::clone(&self.shared) }
     pub fn active_flag(&self) -> Arc<AtomicBool> { Arc::clone(&self.active) }
+    fn notify(&self) {
+        if let Ok(state) = self.shared.lock() {
+            state.wake.1.notify_all();
+        }
+    }
     fn ensure_worker(&self) {
         let Ok(mut slot) = self.worker.lock() else { return };
         if slot.is_some() { return; }
         let stop = Arc::new(AtomicBool::new(false));
-        let (cmd_tx, cmd_rx) = mpsc::channel();
         let shared = Arc::clone(&self.shared);
         let worker_stop = Arc::clone(&stop);
         if let Ok(handle) = thread::Builder::new().name("wacisland-media-cdp".into()).stack_size(128 * 1024)
-            .spawn(move || worker_loop(shared, cmd_rx, worker_stop)) {
-            *slot = Some(Worker { stop, cmd_tx, handle });
+            .spawn(move || worker_loop(shared, worker_stop)) {
+            *slot = Some(Worker { stop, handle });
         }
     }
     fn stop_worker(&self, join: bool) {
         let Ok(mut slot) = self.worker.lock() else { return };
         let Some(worker) = slot.take() else { return };
         worker.stop.store(true, Ordering::Relaxed);
-        let _ = worker.cmd_tx.send(());
+        self.notify();
         if join { let _ = worker.handle.join(); }
     }
     pub fn set_config(&self, cfg: &AppConfig) {
@@ -511,6 +536,7 @@ impl MediaEnhanceController {
             }
         }
         if cfg.media_enhance_enabled { self.ensure_worker() } else { self.stop_worker(true) }
+        self.notify();
     }
 }
 
@@ -520,10 +546,11 @@ impl Drop for MediaEnhanceController {
     }
 }
 
-fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, stop: Arc<AtomicBool>) {
+fn worker_loop(shared: Arc<Mutex<EnhanceState>>, stop: Arc<AtomicBool>) {
     let mut player = Player::new();
     let mut kugou = Player::new();
     let mut bilibili = Player::new();
+    let wake = shared.lock().map(|state| Arc::clone(&state.wake)).unwrap_or_else(|_| Arc::new((Mutex::new(()), Condvar::new())));
     while !stop.load(Ordering::Relaxed) {
         let (enabled, wanted, kugou_wanted, bilibili_wanted) = shared.lock()
             .map(|state| (state.enabled, state.wanted, state.wanted_kugou, state.wanted_bilibili))
@@ -537,13 +564,9 @@ fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, sto
                 state.live_kugou = None;
                 state.live_bilibili = None;
             }
-            // Disabled: block until config changes (zero wakeups). Enabled but no Netease
-            // session: only wake once per second, and never touch TCP.
-            let wait = cmd_rx.recv_timeout(if enabled { IDLE_TICK } else { Duration::from_secs(3600) });
-            match wait {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+            // Zero wakeups: sleep until config/gate changes notify the condvar.
+            wake_wait(&wake, Duration::from_secs(30));
+            continue;
         }
         let now = Instant::now();
         let live = if wanted { player.poll(now) } else { player.reset(); None };
@@ -554,11 +577,7 @@ fn worker_loop(shared: Arc<Mutex<EnhanceState>>, cmd_rx: mpsc::Receiver<()>, sto
             state.live_kugou = live_kugou;
             state.live_bilibili = live_bilibili;
         }
-        match cmd_rx.recv_timeout(TICK) {
-            Ok(()) => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
+        wake_wait(&wake, TICK);
     }
     player.reset();
     kugou.reset();
