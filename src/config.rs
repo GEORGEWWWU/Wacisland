@@ -662,6 +662,9 @@ impl AppConfig {
 
     pub fn sanitize(&mut self) {
         // Keep the custom font inside the fixed island height envelope.
+        if self.media_enhance_enabled && !self.media_enhance_disclaimer_accepted {
+            self.media_enhance_enabled = false;
+        }
         self.ui_font_family = self.ui_font_family.trim().to_string();
         self.ui_font_size_px = self
             .ui_font_size_px
