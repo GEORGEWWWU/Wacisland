@@ -55,9 +55,9 @@ pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _
     let is_netease = app.contains("cloudmusic");
     let is_kugou = app.contains("kugou") || app.contains("kgmusic");
     let is_bilibili = app.contains("bilibili");
-    state.wanted = state.enabled && state.providers[0] && is_netease && base.has_session;
-    state.wanted_kugou = state.enabled && state.providers[1] && is_kugou && base.has_session;
-    state.wanted_bilibili = state.enabled && state.providers[2] && is_bilibili && base.has_session;
+    state.wanted = state.enabled && state.providers[0] && is_netease && base.has_session && base.is_playing;
+    state.wanted_kugou = state.enabled && state.providers[1] && is_kugou && base.has_session && base.is_playing;
+    state.wanted_bilibili = state.enabled && state.providers[2] && is_bilibili && base.has_session && base.is_playing;
     let live = if state.wanted { state.live.clone() }
         else if state.wanted_kugou { state.live_kugou.clone() }
         else if state.wanted_bilibili { state.live_bilibili.clone() }

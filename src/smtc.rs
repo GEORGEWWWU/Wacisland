@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,8 +12,13 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Storage::Streams::{Buffer, InputStreamOptions};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadInformation, ThreadMemoryPriority, ThreadPowerThrottling,
@@ -739,6 +744,12 @@ fn poll_smtc(
         art: cover.art.clone(),
         available_sessions,
     };
+    if snapshot.app_id.to_ascii_lowercase().contains("bilibili") {
+        if let Some(logo) = bilibili_logo() {
+            snapshot.art = Some(logo);
+            snapshot.art_revision = snapshot.track_revision.wrapping_mul(2).wrapping_add(1);
+        }
+    }
     if track_changed {
         // Some players change the title before replacing the thumbnail stream.
         // Publish the new title and its placeholder before reading that stream.
@@ -749,6 +760,53 @@ fn poll_smtc(
     snapshot.art = cover.art.clone();
     publish_media(state, notify_hwnd, enhance, enhance_merge, snapshot);
     override_expired
+}
+
+fn bilibili_exe() -> Option<std::path::PathBuf> {
+    let mut pids = [0u32; 2048];
+    let mut needed = 0u32;
+    unsafe {
+        if EnumProcesses(pids.as_mut_ptr(), std::mem::size_of_val(&pids) as u32, &mut needed).is_err() {
+            return None;
+        }
+    }
+    for &pid in &pids[..(needed as usize / 4).min(pids.len())] {
+        if pid == 0 {
+            continue;
+        }
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { continue };
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut length) }.is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        if !ok {
+            continue;
+        }
+        let path = String::from_utf16_lossy(&buffer[..length as usize]);
+        if path.to_ascii_lowercase().contains("bilibili") || path.contains("哔哩哔哩") {
+            return Some(path.into());
+        }
+    }
+    None
+}
+
+fn bilibili_logo() -> Option<Arc<AlbumArt>> {
+    static CACHE: OnceLock<Mutex<Option<Arc<AlbumArt>>>> = OnceLock::new();
+    static LAST_TRY: Mutex<Option<Instant>> = Mutex::new(None);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().ok()?;
+    if let Some(art) = guard.as_ref() {
+        return Some(Arc::clone(art));
+    }
+    if let Ok(mut last) = LAST_TRY.lock() {
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
+            return None;
+        }
+        *last = Some(Instant::now());
+    }
+    let art = crate::toast::extract_exe_icon(bilibili_exe()?.to_str()?)?;
+    *guard = Some(Arc::clone(&art));
+    Some(art)
 }
 
 fn publish_media(
