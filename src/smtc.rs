@@ -29,7 +29,7 @@ use windows::Win32::System::Threading::{
 
 use crate::logger;
 use crate::gfx::album_art::AlbumArt;
-use crate::media_enhance::{EnhanceState, MergeState};
+use crate::media_enhance::EnhanceState;
 
 pub const WM_APP_SMTC_UPDATED: u32 = 0x8000 + 101;
 
@@ -264,7 +264,6 @@ fn smtc_worker_loop(
     let mut cover = CoverState::new();
     let mut track_rev: u64 = 0;
     let mut last_poll = Instant::now() - Duration::from_secs(10);
-    let mut enhance_merge = MergeState;
 
     while !stop.load(Ordering::Relaxed) {
         if manager.is_none() {
@@ -346,7 +345,6 @@ fn smtc_worker_loop(
                     &manual_source_ids,
                     &override_source_id,
                     &enhance,
-                    &mut enhance_merge,
                 );
                 if clear_override {
                     if let Ok(mut guard) = selection.lock() {
@@ -646,7 +644,6 @@ fn poll_smtc(
     manual_source_ids: &[String],
     override_source_id: &str,
     enhance: &Arc<Mutex<EnhanceState>>,
-    enhance_merge: &mut MergeState,
 ) -> bool {
     let (chosen, available_sessions, override_expired) = pick_session_and_list(
         mgr,
@@ -660,7 +657,7 @@ fn poll_smtc(
             available_sessions,
             ..MediaSnapshot::default()
         };
-        publish_media(state, notify_hwnd, enhance, enhance_merge, empty);
+        publish_media(state, notify_hwnd, enhance, empty);
         last_track_key.clear();
         *cover = CoverState::new();
         return override_expired;
@@ -704,7 +701,7 @@ fn poll_smtc(
             available_sessions,
             ..MediaSnapshot::default()
         };
-        publish_media(state, notify_hwnd, enhance, enhance_merge, empty);
+        publish_media(state, notify_hwnd, enhance, empty);
         last_track_key.clear();
         *cover = CoverState::new();
         return override_expired;
@@ -753,12 +750,12 @@ fn poll_smtc(
     if track_changed {
         // Some players change the title before replacing the thumbnail stream.
         // Publish the new title and its placeholder before reading that stream.
-        publish_media(state, notify_hwnd, enhance, enhance_merge, snapshot.clone());
+        publish_media(state, notify_hwnd, enhance, snapshot.clone());
     }
     cover.fetch(thumb_ref, &snapshot.app_id, &snapshot.album);
     snapshot.art_revision = cover.revision;
     snapshot.art = cover.art.clone();
-    publish_media(state, notify_hwnd, enhance, enhance_merge, snapshot);
+    publish_media(state, notify_hwnd, enhance, snapshot);
     override_expired
 }
 
@@ -813,10 +810,9 @@ fn publish_media(
     state: &Mutex<Arc<MediaSnapshot>>,
     notify_hwnd: &Arc<Mutex<isize>>,
     enhance: &Arc<Mutex<EnhanceState>>,
-    enhance_merge: &mut MergeState,
     mut next: MediaSnapshot,
 ) {
-    crate::media_enhance::merge_into(&mut next, enhance, enhance_merge);
+    crate::media_enhance::merge_into(&mut next, enhance);
     let Ok(mut current) = state.lock() else { return };
     let changed = current.has_session != next.has_session
         || current.is_playing != next.is_playing

@@ -4,27 +4,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
 use serde::Deserialize;
 use serde_json::{json, Value};
-
 use crate::config::AppConfig;
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA1_ALG_HANDLE};
 use crate::smtc::MediaSnapshot;
-
 pub const NETEASE_PORT: u16 = 9222;
 pub const KUGOU_PORT: u16 = 12233;
 pub const BILIBILI_PORT: u16 = 9333;
 const TICK: Duration = Duration::from_millis(500);
 type Wake = Arc<(Mutex<()>, Condvar)>;
-
 #[derive(Clone)]
 struct Live {
     pos: f64,
     dur: f64,
     title: String,
 }
-
 pub struct EnhanceState {
     pub enabled: bool,
     providers: [bool; 3],
@@ -36,21 +31,15 @@ pub struct EnhanceState {
     live_bilibili: Option<Live>,
     wake: Wake,
 }
-
-#[derive(Default)]
-pub struct MergeState;
-
 fn normalize(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
-
 fn same_track(cdp: &str, smtc: &str) -> bool {
     let cdp = normalize(cdp);
     let smtc = normalize(smtc);
     !cdp.is_empty() && !smtc.is_empty() && (cdp == smtc || cdp.contains(&smtc) || smtc.contains(&cdp))
 }
-
-pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _merge: &mut MergeState) {
+pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>) {
     let Ok(mut state) = shared.lock() else { return };
     let app = base.app_id.to_ascii_lowercase();
     let is_netease = app.contains("cloudmusic");
@@ -77,7 +66,6 @@ pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>, _
     base.position_secs = position.max(0.0);
     base.captured_at = Instant::now();
 }
-
 #[derive(Deserialize)]
 struct TargetRaw {
     #[serde(rename = "type", default)]
@@ -87,7 +75,6 @@ struct TargetRaw {
     #[serde(rename = "webSocketDebuggerUrl", default)]
     ws: String,
 }
-
 fn http_json(port: u16) -> Option<String> {
     let mut stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(300)).ok()?;
     stream.set_read_timeout(Some(Duration::from_millis(1200))).ok()?;
@@ -117,7 +104,6 @@ fn http_json(port: u16) -> Option<String> {
         String::from_utf8(body).ok()
     }
 }
-
 fn decode_chunked(body: &[u8]) -> Option<String> {
     let mut out = Vec::new();
     let mut rest = body;
@@ -136,7 +122,6 @@ fn decode_chunked(body: &[u8]) -> Option<String> {
     }
     String::from_utf8(out).ok()
 }
-
 fn pick_page_for(port: u16, require: &[&str], exclude: &[&str], include: &[&str]) -> Option<String> {
     let targets: Vec<TargetRaw> = serde_json::from_str(&http_json(port)?).ok()?;
     let pages: Vec<TargetRaw> = targets
@@ -156,7 +141,6 @@ fn pick_page_for(port: u16, require: &[&str], exclude: &[&str], include: &[&str]
     }
     pages.first().map(|target| target.ws.clone())
 }
-
 fn pick_page() -> Option<String> {
     let targets: Vec<TargetRaw> = serde_json::from_str(&http_json(NETEASE_PORT)?).ok()?;
     let pages: Vec<TargetRaw> = targets
@@ -172,10 +156,8 @@ fn pick_page() -> Option<String> {
             return Some(target.ws.clone());
         }
     }
-    // Only ever attach to a Netease page: never fall back to an arbitrary debug target.
     pages.first().map(|target| target.ws.clone())
 }
-
 fn random_bytes(len: usize) -> Vec<u8> {
     let mut seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_nanos() as u64).unwrap_or(0x9E37_79B9_7F4A_7C15);
     (0..len)
@@ -187,7 +169,6 @@ fn random_bytes(len: usize) -> Vec<u8> {
         })
         .collect()
 }
-
 fn base64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -200,7 +181,6 @@ fn base64(data: &[u8]) -> String {
     }
     out
 }
-
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut out = [0u8; 20];
     unsafe {
@@ -208,13 +188,11 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     }
     out
 }
-
 struct Ws {
     stream: TcpStream,
     next_id: u32,
     mask: [u8; 4],
 }
-
 impl Ws {
     fn connect(url: &str) -> Option<Self> {
         let rest = url.strip_prefix("ws://")?;
@@ -250,7 +228,6 @@ impl Ws {
         let mask = random_bytes(4);
         Some(Self { stream, next_id: 1, mask: [mask[0], mask[1], mask[2], mask[3]] })
     }
-
     fn send(&mut self, opcode: u8, payload: &[u8]) -> Option<()> {
         let mask = self.mask;
         let mut frame = vec![0x80 | opcode];
@@ -269,7 +246,6 @@ impl Ws {
         frame.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ mask[index % 4]));
         self.stream.write_all(&frame).ok()
     }
-
     fn frame(&mut self) -> Option<(bool, u8, Vec<u8>)> {
         let mut head = [0u8; 2];
         self.stream.read_exact(&mut head).ok()?;
@@ -304,7 +280,6 @@ impl Ws {
         }
         Some((fin, opcode, payload))
     }
-
     fn message(&mut self) -> Option<(u8, Vec<u8>)> {
         let mut payload = Vec::new();
         for _ in 0..64 {
@@ -326,7 +301,6 @@ impl Ws {
         }
         None
     }
-
     fn eval(&mut self, expression: &str) -> Option<Value> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -345,20 +319,17 @@ impl Ws {
         None
     }
 }
-
 struct Player {
     ws: Option<Ws>,
     sec: f64,
     sec_at: Instant,
 }
-
 impl Player {
     fn new() -> Self { Self { ws: None, sec: -1.0, sec_at: Instant::now() } }
     fn reset(&mut self) {
         self.ws = None;
         self.sec = -1.0;
     }
-
     fn poll(&mut self, now: Instant) -> Option<Live> {
         let text = self.eval_netease()?;
         #[derive(Deserialize, Default)]
@@ -380,14 +351,11 @@ impl Player {
             self.sec_at = now;
         }
         let fraction = now.saturating_duration_since(self.sec_at).as_secs_f64();
-        // The DOM only exposes whole seconds; if it stops advancing while the track is
-        // playing, treat the sample as stale instead of inventing progress.
         if fraction > 2.0 {
             return None;
         }
         Some(Live { pos: raw.pos + fraction.min(0.95), dur: raw.dur.max(0.0), title: raw.title })
     }
-
     fn eval_kugou(&mut self) -> Option<String> {
         if let Some(connection) = self.ws.as_mut() {
             if let Some(value) = connection.eval(KUGOU) {
@@ -404,7 +372,6 @@ impl Player {
         self.ws = Some(connection);
         Some(text)
     }
-
     fn poll_kugou(&mut self) -> Option<Live> {
         let text = self.eval_kugou()?;
         let value: Value = serde_json::from_str(&text).ok()?;
@@ -418,7 +385,6 @@ impl Player {
         let pos_ms = if dur_ms > 0.0 && raw > dur_ms * 2.0 { raw / 10_000.0 } else { raw };
         Some(Live { pos: (pos_ms / 1000.0).max(0.0), dur: dur_ms / 1000.0, title })
     }
-
     fn eval_bilibili(&mut self) -> Option<String> {
         if let Some(connection) = self.ws.as_mut() {
             if let Some(value) = connection.eval(BILIBILI) {
@@ -433,7 +399,6 @@ impl Player {
         self.ws = Some(connection);
         Some(text)
     }
-
     fn poll_bilibili(&mut self) -> Option<Live> {
         let text = self.eval_bilibili()?;
         #[derive(Deserialize, Default)]
@@ -442,7 +407,6 @@ impl Player {
         if !raw.has || !raw.dur.is_finite() || raw.dur <= 0.0 { self.reset(); return None; }
         Some(Live { pos: raw.pos.max(0.0), dur: raw.dur, title: raw.title })
     }
-
     fn eval_netease(&mut self) -> Option<String> {
         if let Some(connection) = self.ws.as_mut() {
             if let Some(value) = connection.eval(NETEASE) {
@@ -460,24 +424,20 @@ impl Player {
         Some(text)
     }
 }
-
 pub struct MediaEnhanceController {
     shared: Arc<Mutex<EnhanceState>>,
     active: Arc<AtomicBool>,
     worker: Mutex<Option<Worker>>,
 }
-
 struct Worker {
     stop: Arc<AtomicBool>,
     handle: thread::JoinHandle<()>,
 }
-
 fn wake_wait(wake: &Wake, timeout: Duration) {
     if let Ok(guard) = wake.0.lock() {
         let _ = wake.1.wait_timeout(guard, timeout);
     }
 }
-
 impl MediaEnhanceController {
     pub fn start(cfg: &AppConfig) -> Self {
         let wake: Wake = Arc::new((Mutex::new(()), Condvar::new()));
@@ -539,13 +499,11 @@ impl MediaEnhanceController {
         self.notify();
     }
 }
-
 impl Drop for MediaEnhanceController {
     fn drop(&mut self) {
         self.stop_worker(false);
     }
 }
-
 fn worker_loop(shared: Arc<Mutex<EnhanceState>>, stop: Arc<AtomicBool>) {
     let mut player = Player::new();
     let mut kugou = Player::new();
@@ -564,7 +522,6 @@ fn worker_loop(shared: Arc<Mutex<EnhanceState>>, stop: Arc<AtomicBool>) {
                 state.live_kugou = None;
                 state.live_bilibili = None;
             }
-            // Zero wakeups: sleep until config/gate changes notify the condvar.
             wake_wait(&wake, Duration::from_secs(30));
             continue;
         }
@@ -583,7 +540,6 @@ fn worker_loop(shared: Arc<Mutex<EnhanceState>>, stop: Arc<AtomicBool>) {
     kugou.reset();
     bilibili.reset();
 }
-
 const NETEASE: &str = r#"(function(){try{
 var bar=document.querySelector('.default-bar-wrapper');var title='';
 if(bar){var box=bar.querySelector('.main-title');if(box){var t=box.querySelector('.title');title=((t||box).textContent||'').trim();}}
@@ -593,35 +549,29 @@ var pos=-1,dur=0;
 if(timeEl){var m=/^\s*([0-9:]+)\s*\/\s*([0-9:]+)\s*$/.exec((timeEl.textContent||'').trim());if(m){pos=sec(m[1]);dur=sec(m[2]);}}
 return JSON.stringify({title:title,pos:pos,dur:dur});
 }catch(e){return null;}})()"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn websocket_accept_matches_rfc6455_example() {
         let key = "dGhlIHNhbXBsZSBub25jZQ==";
         let accept = base64(&sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
         assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     }
-
     #[test]
     fn chunked_body_is_decoded() {
         assert_eq!(decode_chunked(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").as_deref(), Some("Wikipedia"));
     }
-
     #[test]
     fn track_identity_requires_a_match() {
         assert!(same_track("晴天 - 周杰伦", "晴天"));
         assert!(!same_track("七里香", "晴天"));
     }
 }
-
 const KUGOU: &str = r#"new Promise(function(resolve){
 var name='wacislandCdp_'+Date.now()+'_'+Math.floor(Math.random()*1e5);var done=false;
 function cleanup(){try{delete window[name];}catch(e){}}
 window[name]=function(data){if(done)return;done=true;cleanup();resolve(typeof data==='string'?data:JSON.stringify(data));};
 try{window.external.SuperCall(864,JSON.stringify({callback:name}));}catch(e){done=true;cleanup();resolve('');}
 setTimeout(function(){if(done)return;done=true;cleanup();resolve('');},2000);})"#;
-
 const BILIBILI: &str = r#"(function(){try{var vids=document.querySelectorAll('video');var v=null;for(var i=0;i<vids.length;i++){var c=vids[i];if(!isFinite(c.duration)||c.duration<=0)continue;if(v===null||(!c.paused&&v.paused)||(c.paused===v.paused&&c.duration>v.duration))v=c;}if(!v)return '{"has":false}';return JSON.stringify({has:true,pos:v.currentTime,dur:v.duration,title:document.title||''});}catch(e){return '{"has":false}'};})()"#;
