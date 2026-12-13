@@ -103,42 +103,42 @@ impl Theme {
         if dark {
             Self {
                 dark: true,
-                window_tint: rgba(0.090, 0.102, 0.129, 0.95),
-                rail_bg: rgba(0.067, 0.075, 0.094, 0.94),
-                card_bg: rgba(0.125, 0.141, 0.180, 0.98),
-                popup_bg: rgba(0.157, 0.180, 0.231, 0.99),
-                hover_bg: rgba(0.204, 0.231, 0.302, 1.0),
-                active_bg: rgba(0.243, 0.282, 0.376, 1.0),
-                text_primary: rgba(0.945, 0.953, 0.976, 0.98),
-                text_secondary: rgba(0.690, 0.718, 0.784, 0.95),
-                text_muted: rgba(0.506, 0.537, 0.612, 0.92),
-                icon_primary: 0xF1F3F9,
-                icon_muted: 0x868FA6,
-                accent: rgba(0.431, 0.545, 1.0, 1.0),
-                accent_fg: rgba(0.055, 0.067, 0.094, 1.0),
-                accent_hex: 0x6E8BFF,
-                accent_fg_hex: 0x0E1118,
-                pill_bg: rgba(0.165, 0.188, 0.243, 1.0),
+                window_tint: rgba(0.098, 0.106, 0.125, 0.95),
+                rail_bg: rgba(0.075, 0.082, 0.098, 0.94),
+                card_bg: rgba(0.129, 0.141, 0.165, 0.98),
+                popup_bg: rgba(0.153, 0.169, 0.196, 0.99),
+                hover_bg: rgba(1.0, 1.0, 1.0, 0.085),
+                active_bg: rgba(1.0, 1.0, 1.0, 0.125),
+                text_primary: rgba(0.945, 0.955, 0.976, 0.98),
+                text_secondary: rgba(0.690, 0.720, 0.780, 0.95),
+                text_muted: rgba(0.506, 0.537, 0.600, 0.92),
+                icon_primary: 0xF1F4F9,
+                icon_muted: 0x868FA2,
+                accent: rgba(0.102, 0.451, 0.784, 1.0),
+                accent_fg: rgba(0.985, 0.992, 1.0, 1.0),
+                accent_hex: 0x1A73C8,
+                accent_fg_hex: 0xFFFFFF,
+                pill_bg: rgba(1.0, 1.0, 1.0, 0.060),
             }
         } else {
             Self {
                 dark: false,
-                window_tint: rgba(0.933, 0.949, 0.969, 0.96),
-                rail_bg: rgba(0.902, 0.922, 0.953, 0.94),
-                card_bg: rgba(0.980, 0.984, 0.992, 0.99),
-                popup_bg: rgba(0.910, 0.933, 0.969, 0.99),
-                hover_bg: rgba(0.863, 0.894, 0.949, 1.0),
-                active_bg: rgba(0.812, 0.867, 0.961, 1.0),
+                window_tint: rgba(0.945, 0.953, 0.969, 0.96),
+                rail_bg: rgba(0.914, 0.925, 0.945, 0.95),
+                card_bg: rgba(0.984, 0.988, 0.996, 0.99),
+                popup_bg: rgba(0.925, 0.937, 0.957, 0.99),
+                hover_bg: rgba(0.03, 0.12, 0.24, 0.070),
+                active_bg: rgba(0.00, 0.353, 0.620, 0.105),
                 text_primary: rgba(0.086, 0.102, 0.145, 0.98),
                 text_secondary: rgba(0.325, 0.357, 0.435, 0.95),
                 text_muted: rgba(0.475, 0.506, 0.584, 0.92),
                 icon_primary: 0x161A25,
                 icon_muted: 0x6B7489,
-                accent: rgba(0.231, 0.357, 0.859, 1.0),
+                accent: rgba(0.000, 0.353, 0.620, 1.0),
                 accent_fg: rgba(1.0, 1.0, 1.0, 0.99),
-                accent_hex: 0x3B5BDB,
+                accent_hex: 0x005A9E,
                 accent_fg_hex: 0xFFFFFF,
-                pill_bg: rgba(0.902, 0.925, 0.961, 1.0),
+                pill_bg: rgba(0.03, 0.12, 0.24, 0.050),
             }
         }
     }
@@ -281,9 +281,9 @@ pub fn draw_feature_tag(
     fmt: &IDWriteTextFormat,
 ) {
     let (bg, fg) = if theme.dark {
-        (rgba(0.431, 0.545, 1.0, 0.18), rgba(0.82, 0.88, 1.0, 0.98))
+        (rgba(0.102, 0.451, 0.784, 0.22), rgba(0.68, 0.86, 1.0, 0.98))
     } else {
-        (rgba(0.231, 0.357, 0.859, 0.12), rgba(0.18, 0.30, 0.78, 0.98))
+        (rgba(0.000, 0.353, 0.620, 0.12), rgba(0.000, 0.310, 0.560, 0.98))
     };
     let radius = (rect.h * 0.5).min(8.5);
     fill_rr(dc, rect, radius, bg);

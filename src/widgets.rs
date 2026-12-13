@@ -1710,9 +1710,9 @@ pub fn measure_widget_width(
                 return 0.0;
             }
             match cfg.battery_style {
-                BatteryWidgetStyle::RingPercent => 43.0,
-                BatteryWidgetStyle::CapsulePercent => 46.0,
-                BatteryWidgetStyle::DualRings => 90.0,
+                BatteryWidgetStyle::RingPercent => 50.0,
+                BatteryWidgetStyle::CapsulePercent => 51.0,
+                BatteryWidgetStyle::DualRings => 102.0,
             }
         }
         WidgetKind::Calendar => {
@@ -2131,7 +2131,7 @@ impl WidgetRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
         };
-        let font = crate::gfx::windows_version().ui_text_font();
+        let font = "Microsoft YaHei UI";
         let fmt_single_lead = gpu.create_text_format(
             font,
             11.5,
@@ -3199,21 +3199,24 @@ impl WidgetRenderer {
                     None => (0, false, "--".to_string()),
                 };
                 let accent = battery_semantic_color(pct, chg, is_dark, alpha);
-                let cx = slot.x + 7.5;
-                self.draw_battery_ring(dc, brush, cx, cy, 5.8, 1.65, pct, track, accent);
+                let stroke_w = 1.75;
+                let r = (slot.h * 0.275).clamp(7.0, 7.8);
+                let cx = slot.x + r + stroke_w * 0.5;
+                self.draw_battery_ring(dc, brush, cx, cy, r, stroke_w, pct, track, accent);
                 if chg {
-                    self.draw_mini_bolt(dc, brush, cx, cy, 3.0, accent);
+                    self.draw_mini_bolt(dc, brush, cx, cy, 3.6, accent);
                 } else if let Some(d) = dev {
-                    self.draw_battery_device_glyph(dc, brush, d.kind, cx, cy, 3.2, fg);
+                    self.draw_battery_device_glyph(dc, brush, d.kind, cx, cy, 3.8, fg);
                 }
+                let text_x = cx + r + stroke_w * 0.5 + 3.0;
                 self.draw_direct_text(
                     dc,
                     &txt,
                     &self.fmt_single_lead,
                     Rect {
-                        x: slot.x + 16.0,
+                        x: text_x,
                         y: single_line_y(cy),
-                        w: (slot.w - 16.0).max(20.0),
+                        w: (slot.x + slot.w - text_x).max(24.0),
                         h: SINGLE_LINE_H,
                     },
                     brush,
@@ -3227,9 +3230,9 @@ impl WidgetRenderer {
                     None => (0, false, "--".to_string()),
                 };
                 let accent = battery_semantic_color(pct, chg, is_dark, alpha);
-                let bx = slot.x + 1.0;
-                let bw = 15.0;
-                let bh = 9.0;
+                let bx = slot.x;
+                let bw = 14.8;
+                let bh = 9.4;
                 let by = cy - bh * 0.5;
                 unsafe {
                     let body = D2D1_ROUNDED_RECT {
@@ -3248,14 +3251,14 @@ impl WidgetRenderer {
                         rgba(0.0, 0.0, 0.0, 0.38 * alpha)
                     });
                     dc.DrawRoundedRectangle(&body, brush, 1.0, None);
-                    // Right terminal nub
+                    // Right terminal nub (total icon width = 17.0dp, matching 1:1 widget icons)
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
-                                left: bx + bw + 0.8,
-                                top: cy - 2.0,
-                                right: bx + bw + 2.3,
-                                bottom: cy + 2.0,
+                                left: bx + bw + 0.6,
+                                top: cy - 2.1,
+                                right: bx + bw + 2.2,
+                                bottom: cy + 2.1,
                             },
                             radiusX: 0.7,
                             radiusY: 0.7,
@@ -3280,14 +3283,15 @@ impl WidgetRenderer {
                         );
                     }
                 }
+                let text_x = bx + 20.0;
                 self.draw_direct_text(
                     dc,
                     &txt,
                     &self.fmt_single_lead,
                     Rect {
-                        x: bx + bw + 4.5,
+                        x: text_x,
                         y: single_line_y(cy),
-                        w: (slot.w - bw - 5.5).max(20.0),
+                        w: (slot.x + slot.w - text_x).max(24.0),
                         h: SINGLE_LINE_H,
                     },
                     brush,
@@ -3297,6 +3301,8 @@ impl WidgetRenderer {
             BatteryWidgetStyle::DualRings => {
                 let (first, second) = batt.top_two();
                 let half = slot.w * 0.5;
+                let stroke_w = 1.75;
+                let r = (slot.h * 0.275).clamp(7.0, 7.8);
                 for (idx, dev_opt) in [first, second].iter().enumerate() {
                     let sx = slot.x + (idx as f32) * half;
                     let (pct, chg, txt) = match dev_opt {
@@ -3304,21 +3310,22 @@ impl WidgetRenderer {
                         None => (0, false, "--".to_string()),
                     };
                     let accent = battery_semantic_color(pct, chg, is_dark, alpha);
-                    let cx = sx + 7.0;
-                    self.draw_battery_ring(dc, brush, cx, cy, 5.5, 1.55, pct, track, accent);
+                    let cx = sx + r + stroke_w * 0.5;
+                    self.draw_battery_ring(dc, brush, cx, cy, r, stroke_w, pct, track, accent);
                     if chg {
-                        self.draw_mini_bolt(dc, brush, cx, cy, 2.8, accent);
+                        self.draw_mini_bolt(dc, brush, cx, cy, 3.6, accent);
                     } else if let Some(d) = dev_opt {
-                        self.draw_battery_device_glyph(dc, brush, d.kind, cx, cy, 3.0, fg);
+                        self.draw_battery_device_glyph(dc, brush, d.kind, cx, cy, 3.8, fg);
                     }
+                    let text_x = cx + r + stroke_w * 0.5 + 3.0;
                     self.draw_direct_text(
                         dc,
                         &txt,
                         &self.fmt_single_lead,
                         Rect {
-                            x: sx + 14.5,
+                            x: text_x,
                             y: single_line_y(cy),
-                            w: (half - 15.0).max(24.0),
+                            w: (sx + half - text_x).max(24.0),
                             h: SINGLE_LINE_H,
                         },
                         brush,
