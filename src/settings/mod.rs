@@ -4,8 +4,9 @@ mod sidebar;
 mod search;
 
 use input::{
-    read_clipboard_unicode, text_backspace, text_delete_forward, text_insert_str, text_move_caret,
-    text_selected_slice, text_selection_range, write_clipboard_unicode,
+    is_disallowed_single_line_char, read_clipboard_unicode, sanitize_paste_text, text_backspace,
+    text_delete_forward, text_insert_str, text_move_caret, text_selected_slice,
+    text_selection_range, write_clipboard_unicode,
 };
 
 use std::time::{Duration, Instant};
@@ -6269,7 +6270,7 @@ impl SettingsWindow {
         let Some(field) = self.focused_input else {
             return (false, false);
         };
-        if ch.is_control() {
+        if is_disallowed_single_line_char(ch) {
             return (false, false);
         }
         self.last_activity_at = Instant::now();
@@ -6408,11 +6409,14 @@ impl SettingsWindow {
             }
             0x56 if ctrl => {
                 if let Some(clip) = read_clipboard_unicode() {
-                    let clean: String = clip
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(128)
-                        .collect();
+                    let trim_and_collapse_url = matches!(
+                        field,
+                        WeatherInputField::CalendarIcsUrl
+                            | WeatherInputField::QWeatherHost
+                            | WeatherInputField::QWeatherKey
+                            | WeatherInputField::OwmKey
+                    );
+                    let clean = sanitize_paste_text(&clip, trim_and_collapse_url);
                     if !clean.is_empty() {
                         return self.apply_input_insert(field, &clean, cfg);
                     }
@@ -6584,7 +6588,7 @@ impl SettingsWindow {
             WeatherInputField::QWeatherHost => (96, true),
             WeatherInputField::QWeatherKey => (128, true),
             WeatherInputField::OwmKey => (128, true),
-            WeatherInputField::CalendarIcsUrl => (256, true),
+            WeatherInputField::CalendarIcsUrl => (2048, true),
             WeatherInputField::CalendarTitle => (40, false),
             WeatherInputField::CalendarDate => (10, false),
             WeatherInputField::CalendarTime | WeatherInputField::CalendarEndTime => (5, false),
@@ -6592,7 +6596,7 @@ impl SettingsWindow {
     }
 
     fn input_char_allowed(field: WeatherInputField, ch: char) -> bool {
-        if ch.is_control() {
+        if is_disallowed_single_line_char(ch) {
             return false;
         }
         match field {
@@ -6667,6 +6671,9 @@ impl SettingsWindow {
         self.mutate_input_buf(field, cfg, text_delete_forward)
     }
 
+    /// 單行輸入框 DirectWrite 測量／繪製最大邏輯寬度，確保 2048 字元長 URL 不裁切且游標定位精準。
+    const INPUT_LAYOUT_MAX_W: f32 = 32768.0;
+
     fn caret_x_for_index(&self, text: &str, char_idx: usize) -> f32 {
         if text.is_empty() || char_idx == 0 {
             return 0.0;
@@ -6679,7 +6686,7 @@ impl SettingsWindow {
         crate::gfx::with_utf16(text, |wide| unsafe {
             let Ok(layout) = self
                 .dwrite_factory
-                .CreateTextLayout(wide, &self.fmt_input, 4096.0, 26.0)
+                .CreateTextLayout(wide, &self.fmt_input, Self::INPUT_LAYOUT_MAX_W, 26.0)
             else {
                 return 0.0;
             };
@@ -6705,7 +6712,7 @@ impl SettingsWindow {
         crate::gfx::with_utf16(text, |wide| unsafe {
             let Ok(layout) = self
                 .dwrite_factory
-                .CreateTextLayout(wide, &self.fmt_input, 4096.0, 26.0)
+                .CreateTextLayout(wide, &self.fmt_input, Self::INPUT_LAYOUT_MAX_W, 26.0)
             else {
                 return text.chars().count();
             };
@@ -6818,7 +6825,7 @@ impl SettingsWindow {
                 &self.dc,
                 &disp,
                 &self.fmt_input,
-                Rect { w: 4096.0, ..inner_r },
+                Rect { w: Self::INPUT_LAYOUT_MAX_W, ..inner_r },
                 theme.text_primary,
             );
         } else {
@@ -6852,7 +6859,7 @@ impl SettingsWindow {
                 Rect {
                     x: inner_r.x - scroll_x,
                     y: inner_r.y,
-                    w: 4096.0,
+                    w: Self::INPUT_LAYOUT_MAX_W,
                     h: inner_r.h,
                 },
                 theme.text_primary,
