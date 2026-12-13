@@ -26,6 +26,7 @@ pub struct EnhanceState {
     wanted: bool,
     wanted_kugou: bool,
     wanted_bilibili: bool,
+    playing: bool,
     live: Option<Live>,
     live_kugou: Option<Live>,
     live_bilibili: Option<Live>,
@@ -46,9 +47,10 @@ pub fn merge_into(base: &mut MediaSnapshot, shared: &Arc<Mutex<EnhanceState>>) {
     let is_kugou = app.contains("kugou") || app.contains("kgmusic");
     let is_bilibili = app.contains("bilibili");
     let was_wanted = (state.wanted, state.wanted_kugou, state.wanted_bilibili);
-    state.wanted = state.enabled && state.providers[0] && is_netease && base.has_session && base.is_playing;
-    state.wanted_kugou = state.enabled && state.providers[1] && is_kugou && base.has_session && base.is_playing;
-    state.wanted_bilibili = state.enabled && state.providers[2] && is_bilibili && base.has_session && base.is_playing;
+    state.playing = base.is_playing;
+    state.wanted = state.enabled && state.providers[0] && is_netease && base.has_session;
+    state.wanted_kugou = state.enabled && state.providers[1] && is_kugou && base.has_session;
+    state.wanted_bilibili = state.enabled && state.providers[2] && is_bilibili && base.has_session;
     if (state.wanted && !was_wanted.0) || (state.wanted_kugou && !was_wanted.1) || (state.wanted_bilibili && !was_wanted.2) {
         state.wake.1.notify_all();
     }
@@ -148,7 +150,7 @@ fn pick_page() -> Option<String> {
         .filter(|target| target.kind == "page" && !target.ws.is_empty())
         .filter(|target| {
             let url = target.url.to_ascii_lowercase();
-            url.contains("music.163.com") && !url.contains("subapp")
+            (url.contains("music.163.com") || url.contains("orpheus")) && !url.contains("subapp")
         })
         .collect();
     for keyword in ["pub/app.html", "orpheus"] {
@@ -416,8 +418,21 @@ impl Player {
             }
             self.ws = None;
         }
-        let url = pick_page()?;
+        let url = match pick_page() {
+            Some(url) => url,
+            None => {
+                static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+                if let Ok(mut last) = LAST.lock() {
+                    if last.is_none_or(|at| at.elapsed() > Duration::from_secs(15)) {
+                        *last = Some(Instant::now());
+                        crate::logger::warn("MEDIA", "网易云 CDP 连接失败：端口未开或未找到 orpheus 页面");
+                    }
+                }
+                return None;
+            }
+        };
         let mut connection = Ws::connect(&url)?;
+        crate::logger::info("MEDIA", &format!("网易云 CDP 已连接: {url}"));
         let value = connection.eval(NETEASE)?;
         let text = value.as_str()?.to_string();
         self.ws = Some(connection);
@@ -447,6 +462,7 @@ impl MediaEnhanceController {
             wanted: false,
             wanted_kugou: false,
             wanted_bilibili: false,
+            playing: false,
             live: None,
             live_kugou: None,
             live_bilibili: None,
@@ -510,9 +526,9 @@ fn worker_loop(shared: Arc<Mutex<EnhanceState>>, stop: Arc<AtomicBool>) {
     let mut bilibili = Player::new();
     let wake = shared.lock().map(|state| Arc::clone(&state.wake)).unwrap_or_else(|_| Arc::new((Mutex::new(()), Condvar::new())));
     while !stop.load(Ordering::Relaxed) {
-        let (enabled, wanted, kugou_wanted, bilibili_wanted) = shared.lock()
-            .map(|state| (state.enabled, state.wanted, state.wanted_kugou, state.wanted_bilibili))
-            .unwrap_or((false, false, false, false));
+        let (enabled, wanted, kugou_wanted, bilibili_wanted, playing) = shared.lock()
+            .map(|state| (state.enabled, state.wanted, state.wanted_kugou, state.wanted_bilibili, state.playing))
+            .unwrap_or((false, false, false, false, false));
         if !enabled || (!wanted && !kugou_wanted && !bilibili_wanted) {
             player.reset();
             kugou.reset();
@@ -534,7 +550,7 @@ fn worker_loop(shared: Arc<Mutex<EnhanceState>>, stop: Arc<AtomicBool>) {
             state.live_kugou = live_kugou;
             state.live_bilibili = live_bilibili;
         }
-        wake_wait(&wake, TICK);
+        wake_wait(&wake, if playing { TICK } else { Duration::from_secs(2) });
     }
     player.reset();
     kugou.reset();
