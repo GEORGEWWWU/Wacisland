@@ -741,12 +741,6 @@ fn poll_smtc(
         art: cover.art.clone(),
         available_sessions,
     };
-    if snapshot.app_id.to_ascii_lowercase().contains("bilibili") {
-        if let Some(logo) = bilibili_logo() {
-            snapshot.art = Some(logo);
-            snapshot.art_revision = snapshot.track_revision.wrapping_mul(2).wrapping_add(1);
-        }
-    }
     if track_changed {
         // Some players change the title before replacing the thumbnail stream.
         // Publish the new title and its placeholder before reading that stream.
@@ -755,6 +749,12 @@ fn poll_smtc(
     cover.fetch(thumb_ref, &snapshot.app_id, &snapshot.album);
     snapshot.art_revision = cover.revision;
     snapshot.art = cover.art.clone();
+    if snapshot.app_id.to_ascii_lowercase().contains("bilibili") {
+        if let Some(logo) = bilibili_logo() {
+            snapshot.art = Some(logo);
+            snapshot.art_revision = snapshot.track_revision.wrapping_mul(2).wrapping_add(1);
+        }
+    }
     publish_media(state, notify_hwnd, enhance, snapshot);
     override_expired
 }
