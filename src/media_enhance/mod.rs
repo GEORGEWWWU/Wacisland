@@ -8,6 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+mod shortcuts;
+pub use shortcuts::update_player_shortcuts;
+
 use crate::config::AppConfig;
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA1_ALG_HANDLE};
 use crate::smtc::MediaSnapshot;

@@ -871,6 +871,7 @@ impl ResetField {
             Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
             Self::MediaEnhance => cfg.media_enhance_enabled != def.media_enhance_enabled
+                || cfg.media_enhance_disclaimer_accepted != def.media_enhance_disclaimer_accepted
                 || cfg.media_enhance_netease != def.media_enhance_netease
                 || cfg.media_enhance_kugou != def.media_enhance_kugou
                 || cfg.media_enhance_bilibili != def.media_enhance_bilibili,
@@ -1033,6 +1034,7 @@ impl ResetField {
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
             Self::MediaEnhance => {
                 cfg.media_enhance_enabled = def.media_enhance_enabled;
+                cfg.media_enhance_disclaimer_accepted = def.media_enhance_disclaimer_accepted;
                 cfg.media_enhance_netease = def.media_enhance_netease;
                 cfg.media_enhance_kugou = def.media_enhance_kugou;
                 cfg.media_enhance_bilibili = def.media_enhance_bilibili;
@@ -1193,6 +1195,9 @@ pub enum ControlId {
     ToggleMediaEnhanceNetease,
     ToggleMediaEnhanceKugou,
     ToggleMediaEnhanceBilibili,
+    BtnMediaDisclaimer,
+    MediaDisclaimerAccept,
+    MediaDisclaimerCancel,
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
@@ -1355,6 +1360,7 @@ pub struct SettingsWindow {
     dropdown_scroll: usize,
     reset_confirm_pending: bool,
     last_dark_applied: bool,
+    media_disclaimer_open: bool,
     last_activity_at: Instant,
     last_tele_ws_tenth: u32,
     last_tele_priv_tenth: u32,
@@ -1521,6 +1527,7 @@ impl SettingsWindow {
                 dropdown_scroll: 0,
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
+                media_disclaimer_open: false,
                 last_activity_at: Instant::now(),
                 last_tele_ws_tenth: 0,
                 last_tele_priv_tenth: 0,
@@ -1719,6 +1726,9 @@ impl SettingsWindow {
                     | ControlId::ToggleMediaEnhanceNetease
                     | ControlId::ToggleMediaEnhanceKugou
                     | ControlId::ToggleMediaEnhanceBilibili
+                    | ControlId::BtnMediaDisclaimer
+                    | ControlId::MediaDisclaimerAccept
+                    | ControlId::MediaDisclaimerCancel
                     | ControlId::ToggleLyricsEnabled
                     | ControlId::ToggleWordByWordLyrics
                     | ControlId::ToggleDualLineLyrics
@@ -1927,6 +1937,11 @@ impl SettingsWindow {
             return SettingsAction::None;
         };
 
+        if self.media_disclaimer_open
+            && !matches!(hit, ControlId::MediaDisclaimerAccept | ControlId::MediaDisclaimerCancel)
+        {
+            return SettingsAction::None;
+        }
         if !matches!(hit, ControlId::SearchInput | ControlId::SearchClear) {
             self.search_focused = false;
         }
@@ -2329,8 +2344,37 @@ impl SettingsWindow {
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleMediaEnhance => {
-                cfg.media_enhance_enabled = !cfg.media_enhance_enabled;
+                if cfg.media_enhance_enabled {
+                    cfg.media_enhance_enabled = false;
+                } else if !cfg.media_enhance_disclaimer_accepted {
+                    self.media_disclaimer_open = true;
+                    return SettingsAction::None;
+                } else {
+                    cfg.media_enhance_enabled = true;
+                    match crate::media_enhance::update_player_shortcuts() {
+                        Ok(message) => logger::info("MEDIA", &message),
+                        Err(error) => logger::warn("MEDIA", &error),
+                    }
+                }
                 SettingsAction::ConfigChanged
+            }
+            ControlId::BtnMediaDisclaimer => {
+                self.media_disclaimer_open = true;
+                SettingsAction::None
+            }
+            ControlId::MediaDisclaimerAccept => {
+                cfg.media_enhance_disclaimer_accepted = true;
+                cfg.media_enhance_enabled = true;
+                match crate::media_enhance::update_player_shortcuts() {
+                    Ok(message) => logger::info("MEDIA", &message),
+                    Err(error) => logger::warn("MEDIA", &error),
+                }
+                self.media_disclaimer_open = false;
+                SettingsAction::ConfigChanged
+            }
+            ControlId::MediaDisclaimerCancel => {
+                self.media_disclaimer_open = false;
+                SettingsAction::None
             }
             ControlId::ToggleMediaEnhanceNetease => {
                 cfg.media_enhance_netease = !cfg.media_enhance_netease;
@@ -4839,8 +4883,13 @@ impl SettingsWindow {
             &self.dc, &mut self.svg, er, IconKind::Music,
             "媒体增强",
             "仅为三家客户端补充精确播放时间轴，其他逻辑仍走系统媒体会话",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 172.0,
         );
+        let disclaimer_link = Rect { x: er.x + er.w - 168.0, y: er.y + (row_h - 24.0) * 0.5, w: 74.0, h: 24.0 };
+        push_zone_clipped(&mut self.zones, ControlId::BtnMediaDisclaimer, disclaimer_link);
+        fill_rr(&self.dc, disclaimer_link, 5.0, theme.pill_bg);
+        stroke_rr(&self.dc, disclaimer_link, 5.0, 1.0, theme.card_border);
+        draw_text_s(&self.dc, "使用声明", &self.fmt_tag, disclaimer_link, theme.text_secondary);
         let et = Rect { x: er.x + er.w - 78.0, y: er.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
         push_zone_clipped(&mut self.zones, ControlId::ToggleMediaEnhance, et);
         draw_toggle(&self.dc, et, cfg.media_enhance_enabled, self.hovered == Some(ControlId::ToggleMediaEnhance), theme);
@@ -4868,6 +4917,10 @@ impl SettingsWindow {
             self.dc.PopAxisAlignedClip();
         }
 
+        if self.media_disclaimer_open {
+            self.render_media_disclaimer(cx, cw, theme);
+        }
+
         // Subtle scrollbar thumb when scrollable
         if self.max_scroll_y > 0.5 {
             let track_h = view_h - 8.0;
@@ -4886,6 +4939,44 @@ impl SettingsWindow {
                 theme.card_border,
             );
         }
+    }
+
+
+    fn render_media_disclaimer(&mut self, cx: f32, cw: f32, theme: &Theme) {
+        fill_rr(&self.dc, Rect { x: 0.0, y: 0.0, w: SETTINGS_W_DIP, h: SETTINGS_H_DIP }, 0.0, rgba(0.0, 0.0, 0.0, 0.45));
+        let card = Rect { x: cx + 6.0, y: 92.0, w: cw - 12.0, h: 344.0 };
+        fill_rr(&self.dc, card, 8.0, theme.rail_bg);
+        stroke_rr(&self.dc, card, 8.0, 1.0, theme.card_border);
+        draw_text_s(&self.dc, "媒体增强 · 使用声明", &self.fmt_page_title,
+            Rect { x: card.x + 16.0, y: card.y + 14.0, w: card.w - 32.0, h: 24.0 }, theme.text_primary);
+        let lines = [
+            "本功能为第三方工具，与网易云音乐 / 哔哩哔哩官方无关，未获其授权。",
+            "注意事项：",
+            "① 会修改网易云音乐 / 哔哩哔哩的开始菜单与桌面快捷方式，追加",
+            "   --remote-debugging-port 参数（网易云 9222、B 站 9333）；",
+            "② 仅在下一次启动客户端时生效，不会强杀或重启正在运行的客户端；",
+            "③ 调试端口只监听本机，但本机其它程序也能连接并读取播放信息；",
+            "④ 快捷方式会备份为 *.lnk.wacisland-backup，可手动恢复；",
+            "⑤ 客户端升级 / 重装后快捷方式可能被覆盖，重新开启本开关即可再次更新。",
+            "免责声明：本功能按「现状」提供，不保证可用；因使用本功能造成的播放",
+            "信息泄露、快捷方式异常或其它直接、间接损失，均由使用者自行承担；",
+            "请仅在自有电脑上使用。",
+        ];
+        let mut y = card.y + 46.0;
+        for line in lines {
+            draw_text_s(&self.dc, line, &self.fmt_row_sub,
+                Rect { x: card.x + 16.0, y, w: card.w - 32.0, h: 17.0 }, theme.text_secondary);
+            y += 17.0;
+        }
+        let cancel = Rect { x: card.x + 16.0, y: card.y + card.h - 44.0, w: 92.0, h: 28.0 };
+        let accept = Rect { x: card.x + card.w - 190.0, y: cancel.y, w: 174.0, h: 28.0 };
+        self.zones.push(HitZone { id: ControlId::MediaDisclaimerCancel, rect: cancel });
+        self.zones.push(HitZone { id: ControlId::MediaDisclaimerAccept, rect: accept });
+        fill_rr(&self.dc, cancel, 5.0, theme.pill_bg);
+        stroke_rr(&self.dc, cancel, 5.0, 1.0, theme.card_border);
+        draw_text_s(&self.dc, "取消", &self.fmt_btn, cancel, theme.text_primary);
+        fill_rr(&self.dc, accept, 5.0, theme.accent);
+        draw_text_s(&self.dc, "我已知晓并开启", &self.fmt_btn, accept, theme.accent_fg);
     }
 
     fn render_layout_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {

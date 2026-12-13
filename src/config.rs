@@ -329,6 +329,7 @@ pub struct AppConfig {
     )]
     pub smtc_manual_source_ids: Vec<String>,
     pub media_enhance_enabled: bool,
+    pub media_enhance_disclaimer_accepted: bool,
     pub media_enhance_netease: bool,
     pub media_enhance_kugou: bool,
     pub media_enhance_bilibili: bool,
@@ -465,6 +466,7 @@ impl Default for AppConfig {
             smtc_auto_select: true,
             smtc_manual_source_ids: Vec::new(),
             media_enhance_enabled: false,
+            media_enhance_disclaimer_accepted: false,
             media_enhance_netease: true,
             media_enhance_kugou: true,
             media_enhance_bilibili: true,
