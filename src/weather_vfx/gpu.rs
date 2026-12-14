@@ -11,7 +11,6 @@ use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use crate::gfx::GpuContext;
 use crate::island::renderer::Rect;
 use crate::logger;
-use crate::weather::WeatherIcon;
 use super::{blended_gpu_palette, WeatherScene, WeatherTransition};
 
 const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_vs.cso"));
@@ -96,7 +95,7 @@ impl WeatherVfxEngine {
     pub fn apply_to_swap_chain(
         &mut self, gpu: &GpuContext, swap_chain: &IDXGISwapChain1,
         canvas_w: u32, canvas_h: u32, dpi: f32, pill_dip: Rect, corner_r_dip: f32,
-        anim_time: f32, intensity: f32, is_dark: bool, icon: WeatherIcon, is_day: bool,
+        anim_time: f32, intensity: f32, is_dark: bool, scene: WeatherScene,
     ) -> bool {
         if canvas_w == 0 || canvas_h == 0 || intensity <= 0.01 || pill_dip.w < 120.0 || pill_dip.h < 60.0 { return false; }
         let scale = (dpi / 96.0).max(0.5);
@@ -122,10 +121,19 @@ impl WeatherVfxEngine {
             self.backbuffer_rtv = Some(rtv);
         }
 
-        let (from, to, blend) = self.transition.update(WeatherScene::from_weather(icon, is_day), anim_time);
+        let (from, to, blend) = self.transition.update(scene, anim_time);
         let (active, fade_mod) = if from == to { (to, 1.0) } else if blend < 0.5 { (from, 1.0 - blend * 2.0) } else { (to, (blend - 0.5) * 2.0) };
         let pal = blended_gpu_palette(from, to, blend, is_dark);
         let moon = if active.needs_moon() { self.cached_moon_phase(anim_time) } else { 0.0 };
+        let (intensity_flag, sub_mode) = match active {
+            WeatherScene::Storm => (1.0, 1.0),
+            WeatherScene::HeavyRain => (1.0, 0.0),
+            WeatherScene::Hail => (0.65, 2.0),
+            WeatherScene::Haze => (0.0, 1.0),
+            WeatherScene::Sandstorm => (0.0, 2.0),
+            WeatherScene::Blizzard => (1.0, 0.0),
+            _ => (0.0, 0.0),
+        };
         let (Some(rtv), Some(copy_tex), Some(copy_srv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.copy_tex.as_ref(), self.copy_srv.as_ref(), self.pipeline.as_ref()) else { return false; };
 
         let c = WeatherVfxConstants {
@@ -134,7 +142,7 @@ impl WeatherVfxEngine {
             copy_rect: [sc.left as f32, sc.top as f32, 1.0 / self.copy_tex_size.0.max(1) as f32, 1.0 / self.copy_tex_size.1.max(1) as f32],
             copy_bounds: [copy_w as f32, copy_h as f32, (corner_r_dip * scale).min(pw * 0.5).min(ph * 0.5).max(0.0), scale],
             anim_params: [anim_time, intensity.clamp(0.0, 1.0), if is_dark { 1.0 } else { 0.0 }, active as u32 as f32],
-            extra_params: [moon, fade_mod.clamp(0.0, 1.0), if active.is_storm() { 1.0 } else { 0.0 }, 0.0],
+            extra_params: [moon, fade_mod.clamp(0.0, 1.0), intensity_flag, sub_mode],
             sky_top: pal.sky_top, sky_bot: pal.sky_bot, cloud_lo: pal.cloud_lo, cloud_hi: pal.cloud_hi, accent_col: pal.accent, cloud_cfg: pal.cloud_cfg,
         };
         let src_box = D3D11_BOX { left: sc.left as u32, top: sc.top as u32, front: 0, right: sc.right as u32, bottom: sc.bottom as u32, back: 1 };
