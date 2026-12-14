@@ -98,12 +98,12 @@ impl LyricTrack {
         idx.checked_sub(1)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn display_cue_at(&self, effective_secs: f64, allow_wbw: bool) -> LyricDisplayCue<'_> {
         self.display_cue_at_with_options(effective_secs, 0.0, allow_wbw, false)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn display_cue_at_with_offset(
         &self,
         raw_pos_secs: f64,

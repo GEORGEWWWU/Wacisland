@@ -8,15 +8,16 @@
 
 **第三代 Windows 原生灵动岛 · 原生 GPU 渲染 · 单文件便携**
 
-把正在播放的音乐放在屏幕顶部。亚克力磨砂、实时频谱和展开播控，由 Rust 与 Windows 原生图形管线驱动。
+将媒体播控、双行歌词、多维组件、系统与微信通知以及离线小雨助手融于屏幕顶部。液态玻璃、实时亚克力与实体纯色，由纯 Rust 与 Windows 原生图形管线驱动。
 
 <p>
   <a href="https://github.com/GEORGEWWWU/Wacisland/releases/latest"><img src="https://img.shields.io/github/v/release/GEORGEWWWU/Wacisland?style=flat-square&amp;logo=github&amp;color=18181B" alt="最新发行版" /></a>
+  <img src="https://img.shields.io/badge/version-v1.0.0-005A9E?style=flat-square" alt="v1.0.0" />
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4?style=flat-square&amp;logo=windows" alt="Windows 10 / 11 x64" />
   <img src="https://img.shields.io/badge/built%20with-Pure%20Rust-DEA584?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Pure Rust" />
-  <img src="https://img.shields.io/badge/render-D3D11%20%2B%20D2D1.3-10B981?style=flat-square" alt="Direct3D 11 + Direct2D 1.3" />
-  <img src="https://img.shields.io/badge/v0.2.0-707.5%20KiB-6366F1?style=flat-square" alt="v0.2.0 便携版 707.5 KiB" />
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/v0.1.0%20RAM-6.57%20MiB-0EA5E9?style=flat-square" alt="v0.1.0 实测私有工作集中位数 6.57 MiB" /></a>
+  <img src="https://img.shields.io/badge/render-D3D11%20%2B%20D2D1.3%20%2B%20HLSL-10B981?style=flat-square" alt="Direct3D 11 + Direct2D 1.3 + HLSL" />
+  <img src="https://img.shields.io/badge/size-1.58%20MiB-6366F1?style=flat-square" alt="v1.0.0 单文件体积 1.58 MiB" />
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/tests-165%20passed-0EA5E9?style=flat-square" alt="165 项 Release 单元测试通过" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -26,8 +27,8 @@
 
 <p>
   <a href="#features">核心特性</a> •
-  <a href="#architecture">世代对比</a> •
-  <a href="#benchmarks">实机性能</a> •
+  <a href="#architecture">渲染架构</a> •
+  <a href="#benchmarks">工程指标与性能</a> •
   <a href="#quickstart">快速开始</a> •
   <a href="#build-source">源码构建</a> •
   <a href="#credits">开发者</a>
@@ -38,8 +39,6 @@
 <img width="1920" height="1080" alt="Wacisland-0 6 0-功能组件-布局搭配" src="https://github.com/user-attachments/assets/2d2e3dba-427e-4807-a9c4-1b43a2b1f393" />
 
 <img width="1920" height="1080" alt="Wacisland-0 5 0-Liquid-Glass-Poster" src="https://github.com/user-attachments/assets/7b5674df-d3bc-42d3-a758-a2137898eaff" />
-
-
 
 </div>
 
@@ -52,33 +51,45 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🎨 原生双材质</h3>
-      <p>实时桌面亚克力与实体纯色。灵动岛、设置窗口和托盘菜单共用浅色、深色或系统主题。</p>
+      <h3>🎨 原生三材质与平面化设置</h3>
+      <p>支持<b>液态玻璃</b>（DXGI 桌面复制 + HLSL 折射高光）、<b>实时桌面亚克力</b>与<b>实体纯色</b>（均支持独立外边框与透明度调节）。设置窗口采用纯平面明度分层与悬浮侧栏设计，按需创建并在关闭时释放交换链资源。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🎵 媒体与实时频谱</h3>
-      <p>通过 Windows SMTC 读取媒体会话。WASAPI 回环采样与 2048 点 FFT 驱动五段实时频谱。</p>
+      <h3>🎵 媒体播控、频谱与双行歌词</h3>
+      <p>基于 Windows SMTC 实时读取媒体会话与进度，支持手动指定源与浏览器标签精准跳转；WASAPI 回环采样与 2048 点 FFT 驱动五段频谱；多源歌词匹配支持逐字卡拉 OK、双行翻译与时间轴偏移微调。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🖱️ 交互与缩放</h3>
-      <p>分别调节展开和收起方式、延迟与变形回弹。胶囊外点击穿透，支持系统 DPI 与 100%–250% 手动缩放。</p>
+      <h3>🧩 可编排灵动组件</h3>
+      <p>内置<b>系统资源</b>（CPU/GPU/内存）、<b>实时网速</b>、<b>实时天气</b>、<b>日历日程</b>（ICS / RRULE）、<b>外设电量</b>（蓝牙 / 2.4G 无线）与<b>本地剪贴板历史</b>（支持可选点击后自动粘贴直插），可自由启停与调整展示顺序。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🧩 设置与托盘</h3>
-      <p>设置窗口按需创建，关闭时释放窗口和交换链资源。托盘菜单可快速切换材质、性能模式与显示状态。</p>
+      <h3>🔔 系统通知、微信提醒与全局感知</h3>
+      <p>接管系统 Toast 通知并支持桌面应用 <code>CustomActivator</code> COM 回调精准跳转；内置<b>零注入合规微信新消息毫秒级提醒</b>（兼容微信 3.x / 4.0，点击直达窗口）；支持输入法、音量、USB、网络与电源状态胶囊提示。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🌧️ 小雨助手（离线情境伙伴）</h3>
+      <p>纯本地规则驱动，无 AI 模型与额外后台线程。复用灵动岛已获取的天气、资源、网络与时段信息提供自然问候与状态播报，<code>src/xiaoyu/agent.rs</code> 预留扩展决策接口。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🖱️ 交互、多屏与自更新</h3>
+      <p>可分别调节展开/收起触发方式、延迟与弹簧物理参数；胶囊外点击穿透，支持多显示器定位、全屏自动隐藏、100%–250% 缩放以及 GitHub Release 自动检查与静默更新。</p>
     </td>
   </tr>
 </table>
 
-### 媒体形态
+### 形态一览
 
-| 形态 | 显示与操作 |
+| 形态 | 显示与交互 |
 | --- | --- |
-| **媒体常态** | 封面、歌名和五段实时频谱。胶囊随歌名宽度伸缩，受屏幕宽度约束。 |
-| **媒体展开态** | 查看曲目、歌手和媒体来源。支持播放、暂停、切歌和拖动进度，具体操作取决于媒体应用。 |
-| **待机** | 显示日期和时间，或保留空白胶囊。展开后可直达设置。 |
+| **媒体常态 / 歌词态** | 封面、歌名、五段实时频谱或单/双行滚动歌词，胶囊宽度随内容自适应伸缩。 |
+| **媒体展开态** | 完整封面、曲目、歌手、来源与进度条；支持播控、拖动定位与跳转至来源应用/浏览器标签。 |
+| **功能组件翼 / 面板** | 顶栏紧凑展示已开启的天气、资源、网速、日程、外设电量与剪贴板入口，悬停或点击展开交互面板。 |
+| **通知与系统感知** | 系统 Toast（含彗星流光动效）、微信新消息提醒，以及输入法/音量/USB/网络/电源瞬态胶囊。 |
+| **待机与小雨助手** | 支持日期时间、空白胶囊、小雨助手待机或按设置自动隐藏；展开可直达设置或听取状态播报。 |
 
 ---
 
@@ -86,26 +97,35 @@
 
 ## ⚡ 第三代渲染架构
 
-| 维度 | WebView / Electron | .NET / Skia | **Wacisland** |
+| 维度 | WebView / Electron | .NET / Skia | **Wacisland (v1.0.0)** |
 | --- | --- | --- | --- |
-| 界面 | 浏览器引擎 | 桌面运行时与通用绘图库 | **Rust + Direct2D 1.3 + DirectWrite** |
-| 绘制与合成 | 由浏览器引擎管理 | 取决于绘图后端和实现 | **Direct3D 11 + Windows.UI.Composition** |
-| 桌面模糊与过渡 | 取决于宿主窗口和 Web 技术 | 取决于系统合成和绘图库接入 | **原生亚克力 + GPU 高斯模糊过渡** |
+| 界面引擎 | 浏览器引擎 | 托管运行时与通用绘图库 | **Pure Rust + Direct2D 1.3 + DirectWrite** |
+| 图形与合成 | 由浏览器进程管理 | 取决于绘图后端与封装 | **Direct3D 11 + Windows.UI.Composition** |
+| 材质与特效 | 依赖宿主窗口与 Web 滤镜 | 依赖系统合成接口封装 | **DXGI DDA + HLSL 液态玻璃 / 原生亚克力 / GPU 模糊** |
+| 运行时依赖 | 浏览器内核与大量脚本依赖 | .NET Runtime | **单文件便携，仅 4 个核心 Rust Crate** |
 
-硬件模式下，界面绘制、亚克力和形态过渡采用 **100% GPU 硬件加速**。默认跟随桌面刷新率，可开启性能模式降低负载。硬件设备初始化失败时可回退到 Windows WARP。
+硬件模式下，界面绘制、液态玻璃折射、亚克力模糊、Toast 彗星流光与弹簧形态过渡全部采用 **100% GPU 硬件加速**。默认跟随桌面刷新率，可开启性能模式降低负载；硬件设备初始化失败时自动回退至 Windows WARP。
 
 ---
 
 <a name="benchmarks"></a>
 
-## 📊 实机性能
+## 📊 工程指标与性能
 
-**v0.1.0 发布版实测**　亚克力媒体常态、网易云音乐播放中、设置窗口关闭、性能模式关闭。Windows 11 25H2 与 AMD Radeon RX 5700 XT 上，约 12 秒采样的平均 CPU 占用为 **2.90%**，私有工作集中位数为 **6.57 MiB**。
+### v1.0.0 实测工程指标
+
+| 指标 | 数值 | 说明 |
+| --- | --- | --- |
+| **单文件体积** | **1.58 MiB**（1,656,832 B） | `opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = true` |
+| **运行时依赖** | **4 个 Crate** | `windows`、`windows-core`、`serde`、`serde_json`（无 WebView / 无外部 DLL） |
+| **源码规模** | **48 个模块**（约 6.19 万行 Rust） | 含完整渲染管线、组件、歌词匹配、通知接管与单元测试 |
+| **自动化验证** | **165 项通过 / 0 失败** | `cargo test --locked --release -- --test-threads=1`（另含 7 项硬件/联网手动基准） |
 
 <details>
-<summary>展开早期高刷基准</summary>
+<summary>展开历史实机性能基准（v0.1.0 早期采样）</summary>
 
-下表为早期构建的基准记录，测试显示器刷新率为 280 Hz。内存列采用进程私有工作集。
+- **v0.1.0 发布版实测**：亚克力媒体常态、网易云音乐播放中、设置窗口关闭、性能模式关闭。Windows 11 25H2 + AMD Radeon RX 5700 XT，约 12 秒采样平均 CPU **2.90%**，私有工作集中位数 **6.57 MiB**。
+- **早期 280 Hz 高刷记录**（内存列为进程私有工作集）：
 
 | 场景 | 实测帧率 | CPU | 私有工作集 | GPU |
 | --- | ---: | ---: | ---: | ---: |
@@ -122,20 +142,21 @@
 ## 🚀 快速开始
 
 1. 从 [Releases](https://github.com/GEORGEWWWU/Wacisland/releases/latest) 下载 `Wacisland-Windows-amd64.exe`。
-2. 在 Windows 10（1903 或更新版本）或 Windows 11 的 x64 设备上双击运行。程序为单文件便携版。
-3. 播放音乐后，可在屏幕顶部查看媒体胶囊。
+2. 在 Windows 10（1903 或更新版本）或 Windows 11 的 x64 设备上双击运行（单文件便携，无需安装）。
+3. 配置文件 `wacisland.json` 与运行日志 `logs/wacisland.log` 保存在程序同目录；传入 `--settings` 可直接唤起设置窗口。
 
-使用 `--settings` 参数可直接打开设置。配置和日志分别保存在程序同目录的 `wacisland.json` 和 `logs/wacisland.log`。
+### 常用功能说明
 
-在「媒体与待机 → 自动隐藏操作」中，可选择「切换至待机」（默认，无媒体时显示待机内容）、「暂停媒体后隐藏」（暂停、停止或无媒体时隐藏，播放后恢复），或「无媒体时隐藏」（暂停时保留媒体卡片）。旧版待机开关会自动迁移为对应选项。
+- **自动隐藏与待机**：在「媒体与待机 → 自动隐藏操作」中可选择「切换至待机」「暂停媒体后隐藏」或「无媒体时隐藏」。
+- **微信新消息提醒**：开启系统通知接管后自动生效，全程不注入进程、不读取内存与聊天内容，通过系统窗口闪烁与音频会话事件毫秒级触发提醒，点击弹窗即可唤醒微信窗口。
+- **剪贴板点击直插**：在「通用设置」中可按需开启「点击剪贴板条目后自动粘贴」（默认关闭），开启后点击条目会自动写入剪贴板并粘贴到上一个活动窗口。
+- **小雨助手**：在「媒体与待机 → 待机显示内容」中选择「小雨助手」即可启用；开启「实时天气」并定位后可在问候中播报本地天气与提醒。
+- **自动检查更新**：默认随启动检查 GitHub Release，可在「通用设置」中关闭或手动检查；下载遵循 Windows 系统代理，安装失败时自动回滚旧版。
 
-系统感知提示复用充电、电量提示的胶囊、材质与弹簧动画：切换输入法显示系统名称，音量变化显示扬声器与音量条，USB 存储卷插拔显示卷名和盘符，网络连接变化显示网络名称。启动只建立状态基线，不补报已有设备；拔出和断开时保留之前缓存的名称。连续调整音量更新同一提示，多卷设备和网络切换合并显示。手动隐藏与全屏隐藏仍优先。
+<details>
+<summary>🧪 系统感知提示预览命令（PowerShell）</summary>
 
-小雨助手支持轻量离线情境交互。在「媒体与待机 → 待机显示内容」选择「小雨助手」后，它会在自然聊天时结合已有天气和时段关心你；展开小雨时，可轮换听取当前天气，以及已开启组件提供的资源、网络状态。开启「实时天气」并完成定位后，问候可以带上城市，例如“屯昌正在下雨，带上伞再出门呀~”。天气良好时也会邀请你看看窗外。
-
-小雨只读取灵动岛已经取得的数据，不新增天气请求；缺失或超过一小时的天气不用于提醒，预报会明确说“可能”。普通情境提醒至少间隔90秒，同类天气提醒约两小时内不重复，早晨、饭点、下午、傍晚与夜间问候按天去重。它使用本地规则，没有AI模型或额外后台线程；`src/xiaoyu/agent.rs` 中的 `DecisionProvider`、`AgentContext` 和 `Reply` 为后续决策方式预留了接口。
-
-先手动启动新版 Wacisland，随后可在项目目录的 PowerShell 中运行以下命令。预览只发送测试提示，不会更改输入法、音量、磁盘或网络；也不会启动新的常驻实例。
+先启动 Wacisland，再在项目目录中执行以下命令发送预览提示（仅展示效果，不修改系统状态）：
 
 ```powershell
 $app = '.\dist\Wacisland-Windows-amd64.exe'
@@ -149,22 +170,23 @@ $app = '.\dist\Wacisland-Windows-amd64.exe'
 & $app --preview-power charging 82
 & $app --preview-power unplugged 68
 & $app --preview-power low 15
-# 每隔 4 秒依次预览以上所有提示
+# 每隔 4 秒依次预览全部提示
 .\scripts\Test-SystemNotices.ps1 -Kind all
 ```
 
-监听使用 [Core Audio 音量回调](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nn-endpointvolume-iaudioendpointvolumecallback)、[NLM 网络事件](https://learn.microsoft.com/en-us/windows/win32/api/netlistmgr/nn-netlistmgr-inetworkevents)、Win32 卷设备广播及前台线程 TSF/键盘接口，无新增轮询线程。
+系统监听基于 Core Audio 音量回调、NLM 网络事件、Win32 卷设备广播与前台线程 TSF/键盘接口，无额外轮询线程。
 
-启动时默认自动检查更新。在「通用设置」中可以关闭自动检查或手动检查更新。「跳过」仅关闭本次提示，「忽略此版本」会跳过该版本的启动提示，手动检查仍可安装。下载使用 Windows 系统代理。下载期间可以取消，安装后应用会自动重启，启动验证失败时会尝试恢复旧版。便携配置沿用原目录中的 `wacisland.json`。
+</details>
 
 ### 🎮 交互一览
 
 | 操作 | 响应 |
 | --- | --- |
-| 悬停或点击胶囊 | 按设置展开灵动岛。 |
+| 悬停或点击胶囊 | 按设置展开灵动岛或对应组件面板。 |
 | 鼠标离开或点击岛外 | 按设置收起灵动岛。 |
-| 点击或拖动进度条 | 媒体应用支持定位时跳转进度。 |
-| 左键点击托盘图标 | 打开设置。 |
+| 点击或拖动进度条 | 媒体应用支持定位时跳转播放进度。 |
+| 点击通知弹窗 | 跳转至来源应用（桌面应用支持 `CustomActivator` 精准激活，微信支持唤醒窗口）。 |
+| 左键点击托盘图标 | 打开或聚焦设置窗口。 |
 | 右键点击灵动岛或托盘图标 | 打开快捷菜单。 |
 
 ---
@@ -173,7 +195,7 @@ $app = '.\dist\Wacisland-Windows-amd64.exe'
 
 ## 🛠️ 源码构建
 
-使用 Rust MSVC 工具链（`x86_64-pc-windows-msvc`）、Visual Studio Build Tools 和 Windows SDK。
+需要 Rust MSVC 工具链（`x86_64-pc-windows-msvc`）、Visual Studio Build Tools（C++ 工作负载）与 Windows SDK。
 
 ```powershell
 git clone https://github.com/GEORGEWWWU/Wacisland.git
@@ -181,51 +203,46 @@ cd Wacisland
 cargo build --release --locked
 ```
 
-生成文件位于 `target\release\Wacisland.exe`。
+生成文件位于 `target\release\Wacisland.exe`。运行完整 Release 单元测试：
+
+```powershell
+cargo test --locked --release -- --test-threads=1
+```
 
 ### 📦 打包发布
 
-仓库内置 `scripts/package.ps1`，一条命令完成构建、校验与产物整理。前置条件与上面的源码构建相同：Rust MSVC 工具链、Visual Studio Build Tools（C++ 工作负载）和 Windows SDK。
+仓库内置 `scripts/package.ps1`，可执行「预检 → 构建 → PE 与体积校验 → 备份旧产物 → 原子替换 → 校验和与构建清单」完整发布流程：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-脚本按「预检 → 构建 → PE 与体积校验 → 备份旧产物 → 暂存后原子替换 → 生成校验和与构建清单」执行。编译参数沿用 `Cargo.toml` 与 `.cargo/config.toml`，产物与 `cargo build --release --locked` 一致，不改变运行时行为。
-
-| 产物 | 说明 |
-| --- | --- |
-| `dist\Wacisland.exe` | 便携版，双击运行；`wacisland.json` 与 `logs\` 生成在同目录 |
-| `dist\release\Wacisland-Windows-amd64.exe` | 发布用命名 |
-| `dist\release\SHA256SUMS.txt` · `BUILD_INFO.txt` | 校验和与构建清单（版本、提交、工具链、profile） |
-| `dist\.backup\` | 旧产物回滚副本，默认保留 3 份 |
-
 | 参数 | 作用 |
 | --- | --- |
-| `-Clean` | 先清理本 crate 产物，保留依赖缓存 |
+| `-Clean` | 仅清理本 crate 产物，保留依赖缓存 |
 | `-Zip` | 额外生成 `Wacisland-v<版本>-Windows-amd64.zip` |
-| `-SmokeTest` | 启动 5 秒，校验 GPU 初始化日志并采样私有工作集 |
-| `-SkipBuild` | 跳过编译，只校验与整理已有产物 |
-| `-KeepBackups <n>` | 回滚副本保留数量，默认 3；0 表示全部删除 |
-
-缺少 MSVC 链接器或 Windows SDK 时，脚本在预检阶段直接退出并给出安装命令，不会拖到编译末尾才报错。需要安装时执行：
-
-```powershell
-winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-```
+| `-SmokeTest` | 启动 5 秒并校验 GPU 初始化日志与私有工作集 |
+| `-SkipBuild` | 跳过编译，仅校验与整理已有产物 |
+| `-KeepBackups <n>` | 历史回滚副本保留数量，默认 3（0 为全部清理） |
 
 <details>
 <summary>📂 查看源码导航</summary>
 
 | 路径 | 职责 |
 | --- | --- |
-| [src/main.rs](src/main.rs) | 单实例、消息循环和 GPU 设备恢复 |
-| [src/gfx](src/gfx) | D3D11、Direct2D、DirectWrite 和亚克力合成 |
-| [src/island](src/island) | 形态布局、媒体视图、动画与命中裁剪 |
-| [src/smtc.rs](src/smtc.rs) · [src/audio.rs](src/audio.rs) | 媒体会话、播放控制与频谱采集 |
-| [src/settings](src/settings) · [src/tray.rs](src/tray.rs) | 设置窗口与托盘菜单 |
-| [src/config.rs](src/config.rs) · [src/logger.rs](src/logger.rs) | 配置、日志轮转和崩溃记录 |
-| [src/physics.rs](src/physics.rs) · [build.rs](build.rs) | 弹簧运动、应用图标与 Windows 资源 |
+| [src/main.rs](src/main.rs) | 单实例、主消息循环、ShellHook 与 GPU 设备恢复 |
+| [src/gfx](src/gfx) | D3D11、Direct2D 1.3、DirectWrite、液态玻璃 / 彗星流光 HLSL 着色器与 SVG 图标 |
+| [src/island](src/island) | 灵动岛布局、渲染、侧翼组件与命中区域裁剪 |
+| [src/widgets.rs](src/widgets.rs) | 功能组件汇总渲染与资源 / 网速遥测 |
+| [src/smtc.rs](src/smtc.rs) · [src/audio.rs](src/audio.rs) | SMTC 媒体会话、播控与 WASAPI FFT 频谱采集 |
+| [src/lyrics](src/lyrics) | 多源歌词抓取、LRC / 逐字解析、打分匹配与缓存 |
+| [src/toast.rs](src/toast.rs) | 系统 Toast 监听、`CustomActivator` 跳转与微信零注入提醒 |
+| [src/settings](src/settings) · [src/tray.rs](src/tray.rs) | 平面化设置窗口、搜索、输入法光标跟随与托盘菜单 |
+| [src/xiaoyu](src/xiaoyu) | 小雨助手离线情境决策、骨骼动作、表情与渲染 |
+| [src/weather.rs](src/weather.rs) · [src/calendar.rs](src/calendar.rs) · [src/battery.rs](src/battery.rs) · [src/clipboard.rs](src/clipboard.rs) | 天气定位、ICS 日程、蓝牙/2.4G 外设电量与本地剪贴板历史 |
+| [src/system_events.rs](src/system_events.rs) · [src/power.rs](src/power.rs) · [src/desktop.rs](src/desktop.rs) · [src/display.rs](src/display.rs) | 系统感知提示、电源事件、全屏检测与多显示器适配 |
+| [src/update](src/update) | GitHub Release 检查、代理下载、自更新弹窗与安全回滚 |
+| [src/config.rs](src/config.rs) · [src/logger.rs](src/logger.rs) · [src/physics.rs](src/physics.rs) · [build.rs](build.rs) | 配置持久化、日志轮转、弹簧物理与着色器/资源构建 |
 
 </details>
 

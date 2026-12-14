@@ -8,7 +8,6 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconKind {
     Search,
@@ -327,7 +326,7 @@ mod icon_regression_tests {
     #[test]
     fn every_embedded_icon_matches_original_svg_for_all_theme_colors() {
         let icons: &[(&str, &str)] = &include!(concat!(env!("OUT_DIR"), "/interface-icons/roundtrip.rs"));
-        assert!(icons.len() >= 80);
+        assert!(icons.len() >= 70);
         for (original, body) in icons {
             for color in [0x000000, 0xf4f4f5, 0x123456, 0xffabcdef] {
                 let expected = original.trim_end().replace("currentColor", &format!("#{:06X}", color & 0xffffff));

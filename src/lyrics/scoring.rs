@@ -551,7 +551,7 @@ pub fn is_eligible_for_lyrics_with_duration(
     !NON_MUSIC_APP_BLACKLIST.iter().any(|k| app_lower.contains(k))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn is_eligible_for_lyrics(app_id: &str, title: &str, artist: &str) -> bool {
     is_eligible_for_lyrics_with_duration(app_id, title, artist, 0.0)
 }
@@ -738,7 +738,7 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
     false
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn build_track_query(title: &str, artist: &str, album: &str, duration_secs: f64) -> TrackQuery {
     build_track_query_for_app("", title, artist, album, duration_secs)
 }
@@ -2362,7 +2362,7 @@ fn has_extra_version_marker_prepared(want_lower: &str, cand_lower: &str) -> bool
     false
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn has_extra_version_marker(want_title: &str, cand_title: &str) -> bool {
     let cand = strip_collaboration_tags(&to_simplified_chinese(cand_title)).to_lowercase();
     let want = strip_collaboration_tags(&to_simplified_chinese(want_title)).to_lowercase();
