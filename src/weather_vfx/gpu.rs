@@ -14,7 +14,22 @@ use crate::logger;
 use super::{blended_gpu_palette, WeatherScene, WeatherTransition};
 
 const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_vs.cso"));
-const PS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps.cso"));
+const PS_BYTECODES: [&[u8]; 4] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_sky.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_precip.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_snow.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_atmos.cso")),
+];
+
+#[inline]
+fn ps_group(sc: WeatherScene) -> usize {
+    match sc {
+        WeatherScene::Rain | WeatherScene::Storm | WeatherScene::HeavyRain | WeatherScene::Sleet | WeatherScene::Hail => 1,
+        WeatherScene::Snow | WeatherScene::Blizzard => 2,
+        WeatherScene::Fog | WeatherScene::Haze | WeatherScene::Sandstorm => 3,
+        _ => 0,
+    }
+}
 
 /// 192 bytes（12 × float4，16-byte 對齊），含已插值色盤與過渡權重。
 #[repr(C)]
@@ -27,7 +42,7 @@ pub(crate) struct WeatherVfxConstants {
 
 #[inline] fn create_out<T>(f: impl FnOnce(&mut Option<T>) -> Result<()>) -> Result<T> { let mut out = None; f(&mut out)?; Ok(out.unwrap()) }
 struct WeatherVfxPipeline {
-    vs: ID3D11VertexShader, ps: ID3D11PixelShader, cbuffer: ID3D11Buffer,
+    vs: ID3D11VertexShader, ps: [Option<ID3D11PixelShader>; 4], cbuffer: ID3D11Buffer,
     sampler: ID3D11SamplerState, rasterizer: ID3D11RasterizerState, blend: ID3D11BlendState,
 }
 impl WeatherVfxPipeline {
@@ -40,13 +55,19 @@ impl WeatherVfxPipeline {
             bl_d.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC { BlendEnable: false.into(), RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8, ..Default::default() };
             Ok(Self {
                 vs: create_out(|o| dev.CreateVertexShader(VS_BYTECODE, None, Some(o)))?,
-                ps: create_out(|o| dev.CreatePixelShader(PS_BYTECODE, None, Some(o)))?,
+                ps: [None, None, None, None],
                 cbuffer: create_out(|o| dev.CreateBuffer(&cb_d, None, Some(o)))?,
                 sampler: create_out(|o| dev.CreateSamplerState(&sm_d, Some(o)))?,
                 rasterizer: create_out(|o| dev.CreateRasterizerState(&rs_d, Some(o)))?,
                 blend: create_out(|o| dev.CreateBlendState(&bl_d, Some(o)))?,
             })
         }
+    }
+    fn ensure_ps(&mut self, dev: &ID3D11Device, grp: usize) -> Result<()> {
+        if self.ps[grp].is_none() {
+            self.ps[grp] = Some(unsafe { create_out(|o| dev.CreatePixelShader(PS_BYTECODES[grp], None, Some(o)))? });
+        }
+        Ok(())
     }
 }
 
@@ -129,12 +150,16 @@ impl WeatherVfxEngine {
             WeatherScene::Storm => (1.0, 1.0),
             WeatherScene::HeavyRain => (1.0, 0.0),
             WeatherScene::Hail => (0.65, 2.0),
+            WeatherScene::Sleet => (0.0, 3.0),
             WeatherScene::Haze => (0.0, 1.0),
             WeatherScene::Sandstorm => (0.0, 2.0),
             WeatherScene::Blizzard => (1.0, 0.0),
             _ => (0.0, 0.0),
         };
-        let (Some(rtv), Some(copy_tex), Some(copy_srv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.copy_tex.as_ref(), self.copy_srv.as_ref(), self.pipeline.as_ref()) else { return false; };
+        let grp = ps_group(active);
+        let (Some(rtv), Some(copy_tex), Some(copy_srv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.copy_tex.as_ref(), self.copy_srv.as_ref(), self.pipeline.as_mut()) else { return false; };
+        if pipe.ensure_ps(&gpu.d3d_device, grp).is_err() { return false; }
+        let Some(ps) = pipe.ps[grp].as_ref() else { return false; };
 
         let c = WeatherVfxConstants {
             viewport: [canvas_w as f32, canvas_h as f32, 1.0 / canvas_w as f32, 1.0 / canvas_h as f32],
@@ -155,7 +180,7 @@ impl WeatherVfxEngine {
             ctx.OMSetBlendState(&pipe.blend, None, u32::MAX);
             ctx.RSSetState(&pipe.rasterizer); ctx.RSSetViewports(Some(&[vp])); ctx.RSSetScissorRects(Some(&[sc]));
             ctx.IASetInputLayout(None); ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx.VSSetShader(&pipe.vs, None); ctx.PSSetShader(&pipe.ps, None);
+            ctx.VSSetShader(&pipe.vs, None); ctx.PSSetShader(ps, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(pipe.cbuffer.clone())]));
             ctx.PSSetShaderResources(0, Some(&[Some(copy_srv.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(pipe.sampler.clone())]));
