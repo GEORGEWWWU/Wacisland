@@ -84,7 +84,7 @@ use crate::widgets::{
 pub const SETTINGS_W_DIP: f32 = 960.0;
 pub const SETTINGS_H_DIP: f32 = 704.0;
 const RAIL_INSET: f32 = 12.0;
-const RAIL_W: f32 = 200.0;
+const RAIL_W: f32 = 168.0;
 const RAIL_ITEM_X: f32 = RAIL_INSET + 8.0;
 const RAIL_ITEM_W: f32 = RAIL_W - 16.0;
 pub const SETTINGS_TELEMETRY_TIMER_ID: usize = 10;
@@ -1285,7 +1285,7 @@ fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 
         make("Microsoft YaHei UI", 18.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
         make("Microsoft YaHei UI", 12.8, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
         make("Microsoft YaHei UI", 11.2, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
-        make("Microsoft YaHei UI", 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
+        make("Microsoft YaHei UI", 13.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
         make(text, 10.8, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
         make("Microsoft YaHei UI", 10.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
         make(display, 18.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
@@ -2859,11 +2859,11 @@ impl SettingsWindow {
     }
 
     fn render_search_box(&mut self, theme: Theme) {
-        let r = Rect { x: RAIL_INSET + 10.0, y: RAIL_INSET + 54.0, w: RAIL_W - 20.0, h: 30.0 };
+        let r = Rect { x: RAIL_INSET + 10.0, y: RAIL_INSET + 64.0, w: RAIL_W - 20.0, h: 30.0 };
         fill_rr(&self.dc, r, 7.0, if self.search_focused { theme.active_bg } else { theme.pill_bg });
-        self.svg.draw(&self.dc, IconKind::Search, r.x + 14.0, r.y + 15.0, 13.0, if self.search_focused { theme.icon_primary } else { theme.icon_muted }, if self.search_focused { 1.0 } else { 0.85 });
+        self.svg.draw(&self.dc, IconKind::Search, r.x + 14.0, r.y + 15.0, 14.0, if self.search_focused { theme.icon_primary } else { theme.icon_muted }, if self.search_focused { 1.0 } else { 0.85 });
         let text = if self.search_text.is_empty() { if self.search_focused { "|" } else { "搜索设置" } } else { &self.search_text };
-        draw_text_s(&self.dc, text, &self.fmt_nav, Rect { x: r.x + 26.0, y: r.y, w: r.w - 52.0, h: r.h }, theme.text_secondary);
+        draw_text_s(&self.dc, text, &self.fmt_nav, Rect { x: r.x + 28.0, y: r.y, w: r.w - 52.0, h: r.h }, theme.text_secondary);
         self.zones.push(HitZone { id: ControlId::SearchInput, rect: r });
         if !self.search_text.is_empty() {
             self.svg.draw(&self.dc, IconKind::Close, r.x + r.w - 13.0, r.y + 15.0, 11.0, theme.icon_muted, 1.0);
@@ -2936,9 +2936,9 @@ impl SettingsWindow {
         self.svg.draw(
             &self.dc,
             icon,
-            nr.x + 18.0,
+            nr.x + 17.0,
             nr.y + nr.h * 0.5,
-            14.0,
+            15.0,
             if active { theme.icon_primary } else { theme.icon_muted },
             if active { 1.0 } else { 0.85 },
         );
@@ -2946,7 +2946,7 @@ impl SettingsWindow {
             &self.dc,
             label,
             &self.fmt_nav,
-            Rect { x: nr.x + 36.0, y: nr.y, w: nr.w - right_pad, h: nr.h },
+            Rect { x: nr.x + 35.0, y: nr.y, w: nr.w - right_pad, h: nr.h },
             if active { theme.text_primary } else { theme.text_secondary },
         );
         self.zones.push(HitZone { id: ControlId::Nav(tab), rect: nr });
@@ -2970,11 +2970,11 @@ impl SettingsWindow {
                 WidgetKind::Calendar => (SettingsTab::WidgetCalendar, IconKind::Calendar),
             };
             let lifted = self.sidebar.floating == Some(kind) && self.sidebar.lift > 0.0;
-            let nr = Rect { x: RAIL_ITEM_X, y: self.sidebar.y[kind.index()], w: RAIL_ITEM_W, h: 32.0 };
+            let nr = Rect { x: RAIL_ITEM_X, y: self.sidebar.y[kind.index()], w: RAIL_ITEM_W, h: 34.0 };
             let active = self.active_tab == tab;
             let hovered = self.hovered == Some(ControlId::Nav(tab))
                 || self.hovered == Some(ControlId::SidebarGrip(kind));
-            self.draw_nav_row(nr, tab, icon, kind.label_zh(), active || lifted, hovered, 64.0, theme);
+            self.draw_nav_row(nr, tab, icon, kind.label_zh(), active || lifted, hovered, 60.0, theme);
             let raw_alpha = self.sidebar.grip_alpha[kind.index()];
             if raw_alpha > 0.001 {
                 let eased = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
@@ -2983,8 +2983,8 @@ impl SettingsWindow {
                     ..theme.text_muted
                 };
                 for offset in [-2.0, 2.0] {
-                    fill_rr(&self.dc, Rect { x: nr.x + nr.w - 19.0,
-                        y: nr.y + 15.3 + offset, w: 10.0, h: 1.4 }, 0.7, grip_color);
+                    fill_rr(&self.dc, Rect { x: nr.x + nr.w - 18.0,
+                        y: nr.y + 16.3 + offset, w: 10.0, h: 1.4 }, 0.7, grip_color);
                 }
             }
             self.zones.push(HitZone { id: ControlId::SidebarGrip(kind),
@@ -3111,12 +3111,12 @@ impl SettingsWindow {
             });
 
             // Compact Brand Header inside floating rail
-            self.svg.draw(&self.dc, IconKind::Brand, rail.x + 26.0, rail.y + 28.0, 32.0, theme.accent_hex, 1.0);
-            draw_text_s(&self.dc, "Wacisland", &self.fmt_brand, Rect { x: rail.x + 48.0, y: rail.y + 13.0, w: RAIL_W - 58.0, h: 18.0 }, theme.text_primary);
-            draw_text_s(&self.dc, concat!("v", env!("CARGO_PKG_VERSION"), " · Native"), &self.fmt_row_sub, Rect { x: rail.x + 48.0, y: rail.y + 30.0, w: RAIL_W - 58.0, h: 14.0 }, theme.text_muted);
+            self.svg.draw(&self.dc, IconKind::Brand, rail.x + 24.0, rail.y + 29.0, 30.0, theme.accent_hex, 1.0);
+            draw_text_s(&self.dc, "Wacisland", &self.fmt_brand, Rect { x: rail.x + 44.0, y: rail.y + 14.0, w: RAIL_W - 52.0, h: 18.0 }, theme.text_primary);
+            draw_text_s(&self.dc, concat!("v", env!("CARGO_PKG_VERSION"), " · Native"), &self.fmt_row_sub, Rect { x: rail.x + 44.0, y: rail.y + 31.0, w: RAIL_W - 52.0, h: 14.0 }, theme.text_muted);
 
             // Section Header: "Wacisland"
-            draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 108.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
+            draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 126.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 
             let nav_items = [
                 (SettingsTab::General, IconKind::Settings, "通用设置"),
@@ -3126,17 +3126,17 @@ impl SettingsWindow {
                 (SettingsTab::About, IconKind::Gauge, "性能与关于"),
             ];
             self.render_search_box(theme);
-            let nav_top = 128.0;
-            let nav_step = 35.0;
+            let nav_top = 146.0;
+            let nav_step = 36.0;
             for (i, (tab, icon, label)) in nav_items.iter().enumerate() {
-                let nr = Rect { x: RAIL_ITEM_X, y: nav_top + (i as f32) * nav_step, w: RAIL_ITEM_W, h: 32.0 };
+                let nr = Rect { x: RAIL_ITEM_X, y: nav_top + (i as f32) * nav_step, w: RAIL_ITEM_W, h: 34.0 };
                 let active = self.active_tab == *tab;
                 let hovered = self.hovered == Some(ControlId::Nav(*tab));
-                self.draw_nav_row(nr, *tab, *icon, label, active, hovered, 44.0, theme);
+                self.draw_nav_row(nr, *tab, *icon, label, active, hovered, 40.0, theme);
             }
 
             // Section Header: "功能区"
-            draw_text_s(&self.dc, "功能区", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 316.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
+            draw_text_s(&self.dc, "功能区", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 350.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 
             self.render_sidebar_features(theme);
 
