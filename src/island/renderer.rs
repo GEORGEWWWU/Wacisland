@@ -3307,7 +3307,8 @@ impl IslandRenderer {
                 }
             }
 
-            if effective_material(cfg.material, acrylic_available) == GlassMaterial::Acrylic
+            let eff_mat = effective_material(cfg.material, acrylic_available);
+            if matches!(eff_mat, GlassMaterial::Acrylic | GlassMaterial::Solid)
                 && cfg.acrylic_border
                 && cfg.acrylic_border_opacity_percent > 0
             {
@@ -3327,7 +3328,8 @@ impl IslandRenderer {
                     radiusY: radius,
                 };
                 let opacity = cfg.acrylic_border_opacity_percent as f32 / 100.0;
-                self.solid_brush.SetColor(&rgba(1.0, 1.0, 1.0, opacity));
+                let c = if !cfg.is_dark_effective() && eff_mat == GlassMaterial::Solid { 0.0 } else { 1.0 };
+                self.solid_brush.SetColor(&rgba(c, c, c, opacity));
                 if let Some(geometry) = side_geometry {
                     // The silhouette clip keeps only the inner half of this stroke.
                     dc.DrawGeometry(geometry, &self.solid_brush, width * 2.0, None);

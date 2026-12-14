@@ -401,8 +401,11 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
         (SettingsTab::General, "提示音音量") => {
             cfg.toast_enabled && cfg.toast_sound != ToastSound::Mute
         }
-        (SettingsTab::Appearance, "亚克力模糊强度" | "亚克力着墨浓度" | "亚克力边框") => {
+        (SettingsTab::Appearance, "亚克力模糊强度" | "亚克力着墨浓度") => {
             cfg.material == GlassMaterial::Acrylic
+        }
+        (SettingsTab::Appearance, "亚克力边框" | "外边框") => {
+            matches!(cfg.material, GlassMaterial::Acrylic | GlassMaterial::Solid)
         }
         (SettingsTab::Appearance, "背景叠层" | "上下高光" | "内边缘折射" | "放大镜效果") => {
             cfg.material == GlassMaterial::LiquidGlass
@@ -525,7 +528,7 @@ mod visibility_tests {
             cfg.material = material;
             assert_eq!(
                 visible(&cfg, SettingsTab::Appearance, "亚克力边框"),
-                material == GlassMaterial::Acrylic
+                matches!(material, GlassMaterial::Acrylic | GlassMaterial::Solid)
             );
             assert_eq!(
                 visible(&cfg, SettingsTab::Appearance, "背景透明度"),

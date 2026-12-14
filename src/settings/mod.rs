@@ -69,7 +69,7 @@ use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
     draw_dropdown_popup, draw_feature_tag, draw_material_card, draw_reset_icon_btn,
     draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle,
-    draw_toggle_disabled, fill_rr, stroke_rr, Theme,
+    draw_toggle_disabled, fill_rr, stroke_rr, Theme, DROPDOWN_ITEM_GAP,
 };
 use crate::smtc::MediaSnapshot;
 use crate::weather::{
@@ -1354,6 +1354,7 @@ pub struct SettingsWindow {
     input_anchor: usize,
     dragging_input: Option<(WeatherInputField, Rect)>,
     last_input_click: Option<(WeatherInputField, Instant)>,
+    ime_anchor_dip: Option<(f32, f32)>,
     city_query_buf: String,
     city_candidates: Vec<WeatherCityCandidate>,
     city_search_pending: bool,
@@ -1521,6 +1522,7 @@ impl SettingsWindow {
                 input_anchor: 0,
                 dragging_input: None,
                 last_input_click: None,
+                ime_anchor_dip: None,
                 city_query_buf: cfg.weather_city_name.clone(),
                 city_candidates: Vec::new(),
                 city_search_pending: false,
@@ -1572,6 +1574,29 @@ impl SettingsWindow {
                 self.hovered = None;
             }
             self.target_bitmap = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, self.dpi).ok();
+        }
+    }
+
+    pub fn update_ime_position(&self) {
+        let Some((dip_x, dip_y)) = self.ime_anchor_dip else { return; };
+        let scale = self.dpi / 96.0;
+        let pt = POINT {
+            x: (dip_x * scale).round() as i32,
+            y: (dip_y * scale).round() as i32,
+        };
+        unsafe {
+            use windows::Win32::UI::Input::Ime::{
+                ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+                CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM,
+            };
+            let himc = ImmGetContext(self.hwnd);
+            if !himc.0.is_null() {
+                let comp = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: pt, ..Default::default() };
+                let _ = ImmSetCompositionWindow(himc, &comp);
+                let cand = CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_CANDIDATEPOS, ptCurrentPos: pt, ..Default::default() };
+                let _ = ImmSetCandidateWindow(himc, &cand);
+                let _ = ImmReleaseContext(self.hwnd, himc);
+            }
         }
     }
 
@@ -2860,6 +2885,9 @@ impl SettingsWindow {
 
     fn render_search_box(&mut self, theme: Theme) {
         let r = Rect { x: RAIL_INSET + 10.0, y: RAIL_INSET + 64.0, w: RAIL_W - 20.0, h: 30.0 };
+        if self.search_focused {
+            self.ime_anchor_dip = Some((r.x + 28.0, r.y + r.h + 2.0));
+        }
         fill_rr(&self.dc, r, 7.0, if self.search_focused { theme.active_bg } else { theme.pill_bg });
         self.svg.draw(&self.dc, IconKind::Search, r.x + 14.0, r.y + 15.0, 14.0, if self.search_focused { theme.icon_primary } else { theme.icon_muted }, if self.search_focused { 1.0 } else { 0.85 });
         let text = if self.search_text.is_empty() { if self.search_focused { "|" } else { "搜索设置" } } else { &self.search_text };
@@ -3065,6 +3093,7 @@ impl SettingsWindow {
         let _paint = components::PaintScope::begin(&self.dc);
         let theme = Theme::from_dark(is_dark);
         self.zones.clear();
+        self.ime_anchor_dip = None;
 
         let (ws_mb, priv_mb) = get_process_memory_mb();
         self.last_tele_ws_tenth = (ws_mb * 10.0).round().max(0.0) as u32;
@@ -3110,10 +3139,13 @@ impl SettingsWindow {
                 rect: Rect { x: 0.0, y: 0.0, w: SETTINGS_W_DIP - 80.0, h: 44.0 },
             });
 
-            // Compact Brand Header inside floating rail
-            self.svg.draw(&self.dc, IconKind::Brand, rail.x + 24.0, rail.y + 29.0, 30.0, theme.accent_hex, 1.0);
-            draw_text_s(&self.dc, "Wacisland", &self.fmt_brand, Rect { x: rail.x + 44.0, y: rail.y + 14.0, w: RAIL_W - 52.0, h: 18.0 }, theme.text_primary);
-            draw_text_s(&self.dc, concat!("v", env!("CARGO_PKG_VERSION"), " · Native"), &self.fmt_row_sub, Rect { x: rail.x + 44.0, y: rail.y + 31.0, w: RAIL_W - 52.0, h: 14.0 }, theme.text_muted);
+            // Minimal Luxury Brand Header inside floating rail (Icon + Name + Version Pill)
+            let brand_cy = rail.y + 30.0;
+            self.svg.draw(&self.dc, IconKind::Brand, rail.x + 22.0, brand_cy, 22.0, theme.accent_hex, 1.0);
+            draw_text_s(&self.dc, "Wacisland", &self.fmt_brand, Rect { x: rail.x + 38.0, y: brand_cy - 10.0, w: 76.0, h: 20.0 }, theme.text_primary);
+            let ver_r = Rect { x: rail.x + 116.0, y: brand_cy - 9.0, w: 40.0, h: 18.0 };
+            fill_rr(&self.dc, ver_r, 9.0, theme.pill_bg);
+            draw_text_s(&self.dc, env!("CARGO_PKG_VERSION"), &self.fmt_tag, Rect { y: ver_r.y - 0.5, ..ver_r }, theme.text_muted);
 
             // Section Header: "Wacisland"
             draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 126.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
@@ -3422,7 +3454,12 @@ impl SettingsWindow {
                     0
                 };
                 let visible_options = if kind == DropdownKind::UiFont { options } else { &options[scroll..scroll + visible_count] };
-                let popup_h = visible_count as f32 * item_h + 6.0;
+                let step = item_h + DROPDOWN_ITEM_GAP;
+                let popup_h = if visible_count == 0 {
+                    8.0
+                } else {
+                    visible_count as f32 * item_h + (visible_count - 1) as f32 * DROPDOWN_ITEM_GAP + 8.0
+                };
                 let py = if anchor.y + anchor.h + 4.0 + popup_h <= SETTINGS_H_DIP - 8.0 {
                     anchor.y + anchor.h + 4.0
                 } else {
@@ -3487,7 +3524,7 @@ impl SettingsWindow {
                 if show_reorder {
                     let total = multi_selected.len();
                     for (row, &choice_idx) in display_order.iter().take(total).enumerate() {
-                        let row_y = popup_rect.y + 3.0 + (row as f32) * item_h;
+                        let row_y = popup_rect.y + 4.0 + (row as f32) * step;
                         let up = Rect {
                             x: right - btn * 2.0 - gap,
                             y: row_y + 3.0,
@@ -3531,17 +3568,17 @@ impl SettingsWindow {
                     } else {
                         row
                     };
+                    let row_y = popup_rect.y + 4.0 + (row as f32) * step;
                     self.zones.push(HitZone {
                         id: ControlId::DropdownOption(kind, choice_idx),
                         rect: Rect {
-                            x: popup_rect.x + 3.0,
-                            y: popup_rect.y + 3.0 + (row as f32) * item_h,
-                            w: popup_rect.w - 6.0,
+                            x: popup_rect.x + 4.0,
+                            y: row_y,
+                            w: popup_rect.w - 8.0,
                             h: item_h,
                         },
                     });
                     if show_reorder && row < multi_selected.len() {
-                        let row_y = popup_rect.y + 3.0 + (row as f32) * item_h;
                         // Push arrows AFTER the row zone so hit_test (reverse
                         // iteration) resolves arrows before the whole row.
                         self.zones.push(HitZone {
@@ -3571,6 +3608,9 @@ impl SettingsWindow {
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
             // Detach target between event-driven frames so idle GPU trimming can release scratch state
             self.dc.SetTarget(None);
+        }
+        if self.ime_anchor_dip.is_some() {
+            self.update_ime_position();
         }
     }
 
@@ -3854,13 +3894,13 @@ impl SettingsWindow {
         let is_liquid_glass = cfg.material == GlassMaterial::LiquidGlass;
         let is_solid = cfg.material == GlassMaterial::Solid;
         let border_opacity_kind = DropdownKind::AcrylicBorderOpacity;
-        if !is_acrylic && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
+        if !(is_acrylic || is_solid) && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
             self.open_dropdown = None;
         }
         let material_rows = match cfg.material {
             GlassMaterial::Acrylic => 3.0,
             GlassMaterial::LiquidGlass => 4.0,
-            GlassMaterial::Solid => 1.0,
+            GlassMaterial::Solid => 2.0,
         };
         let scale_rows = if cfg.auto_scale { 0.0 } else { 1.0 };
         let row_count = material_rows + 4.0 + scale_rows;
@@ -3914,58 +3954,6 @@ impl SettingsWindow {
                 theme, &self.fmt_badge,
             );
             self.push_reset_btn(r2, ResetField::GlassOpacity, cfg, theme);
-            idx += 1.0;
-
-            let border_row = Rect {
-                x: card.x,
-                y: card.y + row_h * idx,
-                w: card.w,
-                h: row_h,
-            };
-            draw_setting_row_header(
-                &self.dc,
-                &mut self.svg,
-                border_row,
-                IconKind::Border,
-                "亚克力边框",
-                "调节灵动岛白色描边的透明度",
-                theme,
-                &self.fmt_row_title,
-                &self.fmt_row_sub,
-                168.0,
-            );
-            let border_toggle = Rect {
-                x: border_row.x + border_row.w - 78.0,
-                y: border_row.y + (row_h - 20.0) * 0.5,
-                w: 38.0,
-                h: 20.0,
-            };
-            let dd_w = self.dropdown_width(border_opacity_kind, 120.0);
-            let opacity_dropdown = Rect {
-                x: border_toggle.x - 8.0 - dd_w,
-                y: border_row.y + (row_h - 26.0) * 0.5,
-                w: dd_w,
-                h: 26.0,
-            };
-            self.draw_inline_dropdown(
-                opacity_dropdown,
-                border_opacity_kind,
-                border_opacity_kind.options()[border_opacity_kind.selected_index(cfg)],
-                None,
-                theme,
-            );
-            self.zones.push(HitZone {
-                id: ControlId::ToggleAcrylicBorder,
-                rect: border_toggle,
-            });
-            draw_toggle(
-                &self.dc,
-                border_toggle,
-                cfg.acrylic_border,
-                self.hovered == Some(ControlId::ToggleAcrylicBorder),
-                theme,
-            );
-            self.push_reset_btn(border_row, ResetField::AcrylicBorder, cfg, theme);
             idx += 1.0;
         } else if is_liquid_glass {
             let lg_rows = [
@@ -4100,6 +4088,24 @@ impl SettingsWindow {
                 theme, &self.fmt_badge,
             );
             self.push_reset_btn(rs, ResetField::SolidOpacity, cfg, theme);
+            idx += 1.0;
+        }
+
+        if is_acrylic || is_solid {
+            let border_row = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+            let border_toggle = Rect { x: border_row.x + border_row.w - 78.0, y: border_row.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+            let dd_w = self.dropdown_width(border_opacity_kind, 120.0);
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, border_row, IconKind::Border,
+                if is_acrylic { "亚克力边框" } else { "外边框" },
+                "调节灵动岛外轮廓描边的开关与透明度",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, dd_w + 94.0,
+            );
+            let opacity_dropdown = Rect { x: border_toggle.x - 8.0 - dd_w, y: border_row.y + (row_h - 26.0) * 0.5, w: dd_w, h: 26.0 };
+            self.draw_inline_dropdown(opacity_dropdown, border_opacity_kind, border_opacity_kind.options()[border_opacity_kind.selected_index(cfg)], None, theme);
+            self.zones.push(HitZone { id: ControlId::ToggleAcrylicBorder, rect: border_toggle });
+            draw_toggle(&self.dc, border_toggle, cfg.acrylic_border, self.hovered == Some(ControlId::ToggleAcrylicBorder), theme);
+            self.push_reset_btn(border_row, ResetField::AcrylicBorder, cfg, theme);
             idx += 1.0;
         }
 
@@ -6152,6 +6158,7 @@ impl SettingsWindow {
                     h: 15.0,
                 };
                 fill_rr(&self.dc, caret_r, 0.7, theme.text_primary);
+                self.ime_anchor_dip = Some((caret_r.x, box_r.y + box_r.h + 2.0));
             }
         } else if !focused {
             let disp = if mask && val.len() > 6 {
@@ -6210,6 +6217,7 @@ impl SettingsWindow {
                 h: 15.0,
             };
             fill_rr(&self.dc, caret_r, 0.7, theme.text_primary);
+            self.ime_anchor_dip = Some((caret_r.x, box_r.y + box_r.h + 2.0));
         }
 
         unsafe {

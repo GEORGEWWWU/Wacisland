@@ -103,10 +103,10 @@ impl Theme {
         if dark {
             Self {
                 dark: true,
-                window_tint: rgba(0.078, 0.078, 0.078, 0.96),
-                rail_bg: rgba(0.106, 0.106, 0.106, 0.98),
-                card_bg: rgba(0.122, 0.122, 0.122, 0.98),
-                popup_bg: rgba(0.149, 0.149, 0.149, 0.99),
+                window_tint: rgba(0.067, 0.067, 0.067, 1.0),
+                rail_bg: rgba(0.098, 0.098, 0.098, 1.0),
+                card_bg: rgba(0.118, 0.118, 0.118, 1.0),
+                popup_bg: rgba(0.169, 0.169, 0.169, 1.0),
                 hover_bg: rgba(1.0, 1.0, 1.0, 0.085),
                 active_bg: rgba(1.0, 1.0, 1.0, 0.115),
                 text_primary: rgba(0.953, 0.953, 0.953, 0.98),
@@ -395,7 +395,9 @@ pub fn draw_stepper_button(
     draw_text_s(dc, symbol, fmt, rect, theme.text_primary);
 }
 
-/// Floating dropdown popup menu with rounded corners.
+pub const DROPDOWN_ITEM_GAP: f32 = 3.0;
+
+/// Floating dropdown popup menu with rounded corners and tactile option spacing.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dropdown_popup(
     dc: &ID2D1DeviceContext5,
@@ -411,14 +413,15 @@ pub fn draw_dropdown_popup(
 ) {
     fill_rr(dc, popup_rect, 8.0, theme.popup_bg);
 
-    let pad = 3.0;
+    let pad = 4.0;
+    let step = item_h + DROPDOWN_ITEM_GAP;
     // Reserve right gutter for ↑/↓ reorder buttons only when 2+ items are selected.
     let has_reorder = selected_indices.len() > 1;
     let text_right_pad = if has_reorder { 44.0 } else { 26.0 };
     for (i, label) in options.iter().enumerate() {
         let ir = Rect {
             x: popup_rect.x + pad,
-            y: popup_rect.y + pad + (i as f32) * item_h,
+            y: popup_rect.y + pad + (i as f32) * step,
             w: popup_rect.w - pad * 2.0,
             h: item_h,
         };
@@ -429,9 +432,9 @@ pub fn draw_dropdown_popup(
         };
         let is_hov = hovered_idx == Some(i);
         if is_sel {
-            fill_rr(dc, ir, 4.0, theme.active_bg);
+            fill_rr(dc, ir, 5.0, theme.active_bg);
         } else if is_hov {
-            fill_rr(dc, ir, 4.0, theme.hover_bg);
+            fill_rr(dc, ir, 5.0, theme.hover_bg);
         }
         draw_text_s(
             dc,

@@ -64,9 +64,12 @@ struct Colors {
     background: COLORREF,
     text: COLORREF,
     secondary: COLORREF,
+    border: COLORREF,
     track: COLORREF,
     pressed: COLORREF,
+    primary: COLORREF,
     primary_active: COLORREF,
+    primary_ink: COLORREF,
 }
 
 #[derive(Clone, Copy)]
@@ -85,21 +88,27 @@ impl Colors {
     fn new(dark: bool) -> Self {
         if dark {
             Self {
-                background: rgb(0x18181b),
-                text: rgb(0xf4f4f5),
-                secondary: rgb(0xb6b6bd),
-                track: rgb(0x363639),
-                pressed: rgb(0x2b2b2e),
-                primary_active: rgb(0xd2d2d5),
+                background: rgb(0x191919),
+                text: rgb(0xf3f3f3),
+                secondary: rgb(0xa8a8a8),
+                border: rgb(0x323232),
+                track: rgb(0x282828),
+                pressed: rgb(0x333333),
+                primary: rgb(0x1a73c8),
+                primary_active: rgb(0x145ea3),
+                primary_ink: rgb(0xffffff),
             }
         } else {
             Self {
-                background: rgb(0xf8f8f9),
-                text: rgb(0x18181b),
-                secondary: rgb(0x54545c),
-                track: rgb(0xe1e1e4),
-                pressed: rgb(0xeaeaed),
-                primary_active: rgb(0x424248),
+                background: rgb(0xf9f9f9),
+                text: rgb(0x1a1a1a),
+                secondary: rgb(0x5a5a5a),
+                border: rgb(0xdadada),
+                track: rgb(0xebebeb),
+                pressed: rgb(0xe0e0e0),
+                primary: rgb(0x005a9e),
+                primary_active: rgb(0x004982),
+                primary_ink: rgb(0xffffff),
             }
         }
     }
@@ -808,12 +817,26 @@ impl Dialog {
         }
         let _ = GdiFlush();
         let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
-        let radius = self.px(6) as f32;
+        let radius = self.px(10) as f32;
+        let inner = RECT { left: 1, top: 1, right: width - 1, bottom: height - 1 };
+        let bgr = ((self.colors.border.0 & 0xff) << 16)
+            | (self.colors.border.0 & 0xff00)
+            | ((self.colors.border.0 >> 16) & 0xff);
         for (index, pixel) in pixels.iter_mut().enumerate() {
             let x = index as i32 % width;
             let y = index as i32 / width;
             let alpha = coverage(bounds, x, y, radius);
-            let color = *pixel & 0x00ffffff;
+            let mut color = *pixel & 0x00ffffff;
+            if alpha > 0 {
+                let in_a = if x >= 1 && x < width - 1 && y >= 1 && y < height - 1 {
+                    coverage(inner, x, y, (radius - 1.0).max(0.0))
+                } else {
+                    0
+                };
+                if in_a < 255 {
+                    color = mix_rgb(bgr, color, 255 - in_a);
+                }
+            }
             *pixel = (alpha << 24) | mix_rgb(color, 0, alpha);
         }
         let size = SIZE {
@@ -867,20 +890,20 @@ impl Dialog {
             let fill = if pressed || focused {
                 self.colors.primary_active
             } else {
-                self.colors.text
+                self.colors.primary
             };
-            (Some(fill), self.colors.background)
+            (Some(fill), self.colors.primary_ink)
         } else {
             let ink = if focused || pressed {
                 self.colors.text
             } else {
                 self.colors.secondary
             };
-            (pressed.then_some(self.colors.pressed), ink)
+            (Some(if pressed { self.colors.pressed } else { self.colors.track }), ink)
         };
         FillRect(dc, &rect, self.background);
         if let Some(fill) = fill {
-            fill_color(dc, rect, fill, self.colors.background, self.px(5) as f32);
+            fill_color(dc, rect, fill, self.colors.background, self.px(6) as f32);
         }
         let mut text = [0u16; 32];
         let chars = GetWindowTextW(item.hwndItem, &mut text).max(0) as usize;

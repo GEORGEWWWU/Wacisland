@@ -1419,6 +1419,10 @@ unsafe extern "system" fn settings_wndproc(
                     handled = true;
                 }
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_IME_STARTCOMPOSITION
+            | windows::Win32::UI::WindowsAndMessaging::WM_IME_COMPOSITION => {
+                sw.update_ime_position();
+            }
             windows::Win32::UI::WindowsAndMessaging::WM_CHAR => {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
                     let (ui_changed, cfg_changed) = sw.on_char(ch, &mut app.cfg);
