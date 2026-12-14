@@ -125,9 +125,9 @@ const BG_SPECS: [&[PSpec]; WeatherScene::COUNT] = [
     &[ps(PKind::Snow, 24, 9, 0.26, 0.14, 1.00, 0.75, 9.5, 0.0, 38.0, [0.92,0.97,1.0], [0.28,0.56,0.84], 0.34, 0.26),
       ps(PKind::Snow, 22, 47, 0.38, 0.18, 1.55, 1.10, 12.0, 1.90, 54.0, [0.96,0.99,1.0], [0.24,0.52,0.82], 0.58, 0.46),
       ps(PKind::Wind, 8, 61, 92.0, 48.0, 34.0, 28.0, 0.22, 4.0, 1.10, [0.94,0.98,1.0], [0.34,0.58,0.84], 0.15, 0.13)],
-    // 15: 大風／強風／颱風（雙層流線氣流風帶＋高速漂移微屑）
-    &[ps(PKind::Wind, 20, 17, 142.0, 76.0, 42.0, 38.0, 0.08, 6.4, 1.25, [0.88,0.97,1.0], [0.16,0.46,0.64], 0.40, 0.30),
-      ps(PKind::Drift, 18, 53, 86.0, 62.0, 1.05, 0.75, 1.0, 5.5, 0.0, [0.88,0.97,1.0], [0.20,0.50,0.66], 0.36, 0.28)],
+    // 15: 大風／強風／颱風（零白點零彎線：雙層近水平筆直橫吹水霧絲，強颱風橫風感）
+    &[ps(PKind::Wind, 22, 17, 195.0, 95.0, 26.0, 28.0, 0.22, 0.0, 0.85, [0.80,0.92,0.98], [0.16,0.42,0.60], 0.22, 0.18),
+      ps(PKind::Wind, 14, 59, 255.0, 110.0, 36.0, 34.0, 0.24, 0.0, 1.05, [0.90,0.97,1.0], [0.12,0.38,0.58], 0.30, 0.24)],
 ];
 
 #[derive(Clone, Copy)]
@@ -273,15 +273,23 @@ unsafe fn draw_particles(c: &DrawCtx<'_>, sp: &PSpec) {
                 let s = (i + sp.seed) as f32;
                 let (h1, h2, h3) = (hash12_cpu(s * 3.83, 19.7), hash12_cpu(s * 7.27, 43.1), hash12_cpu(s * 5.41, 89.3));
                 let px = p.x + p.w + 45.0 - (h1 * sw + t * (sp.v0 + h3 * sp.dv)).rem_euclid(sw);
-                let py = p.y + 10.0 + h2 * (p.h - 20.0);
+                let py = p.y + 8.0 + h2 * (p.h - 16.0);
                 let len = sp.sz0 + h3 * sp.dsz;
                 let env = (((px - p.x) / p.w.max(1.0)).clamp(0.0, 1.0) * PI).sin().clamp(0.0, 1.0);
                 if env <= 0.05 { continue; }
                 c.rgba(rgb, ba * env);
-                let (x0, x1, x2) = (px, px + len * 0.5, px + len);
-                let (y0, y1, y2) = (py + (t * 2.2 + s).sin() * sp.p2, py - len * 0.5 * sp.p1 + (t * 2.2 + s + 1.1).sin() * sp.p2, py - len * sp.p1 + (t * 2.2 + s + 2.2).sin() * sp.p2);
-                if let Some((ax, ay, bx, by)) = clip_seg_rrect(x0, y0, x1, y1, p, 2.5) { c.seg(ax, ay, bx, by, sp.sw); }
-                if let Some((ax, ay, bx, by)) = clip_seg_rrect(x1, y1, x2, y2, p, 2.5) { c.seg(ax, ay, bx, by, sp.sw * 0.72); }
+                if sp.p2 <= 0.01 {
+                    // 筆直近水平橫吹水霧絲（頭尾漸細兩段，無彎折線頭感）
+                    let (xm, ym, x2, y2) = (px + len * 0.5, py - len * 0.5 * sp.p1, px + len, py - len * sp.p1);
+                    if let Some((ax, ay, bx, by)) = clip_seg_rrect(px, py, xm, ym, p, 2.5) { c.seg(ax, ay, bx, by, sp.sw); }
+                    c.rgba(rgb, ba * env * 0.48);
+                    if let Some((ax, ay, bx, by)) = clip_seg_rrect(xm, ym, x2, y2, p, 2.5) { c.seg(ax, ay, bx, by, sp.sw * 0.65); }
+                } else {
+                    let (x0, x1, x2) = (px, px + len * 0.5, px + len);
+                    let (y0, y1, y2) = (py + (t * 2.2 + s).sin() * sp.p2, py - len * 0.5 * sp.p1 + (t * 2.2 + s + 1.1).sin() * sp.p2, py - len * sp.p1 + (t * 2.2 + s + 2.2).sin() * sp.p2);
+                    if let Some((ax, ay, bx, by)) = clip_seg_rrect(x0, y0, x1, y1, p, 2.5) { c.seg(ax, ay, bx, by, sp.sw); }
+                    if let Some((ax, ay, bx, by)) = clip_seg_rrect(x1, y1, x2, y2, p, 2.5) { c.seg(ax, ay, bx, by, sp.sw * 0.72); }
+                }
             }
         }
     }
