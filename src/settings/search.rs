@@ -23,6 +23,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::General,
+        "剪贴板点击自动粘贴",
+        "点击剪贴板条目后自动向当前焦点窗口发送 Ctrl+V",
+    ),
+    (
+        SettingsTab::General,
         "界面字体",
         "同时应用于灵动岛与设置界面，即时生效",
     ),

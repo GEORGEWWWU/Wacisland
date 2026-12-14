@@ -392,6 +392,7 @@ pub struct AppConfig {
     pub clipboard_expanded_style: ClipboardExpandedStyle,
     pub clipboard_max_items: u32,
     pub clipboard_pinned: Vec<String>,
+    pub clipboard_auto_paste: bool,
     pub battery_widget_enabled: bool,
     #[serde(deserialize_with = "deserialize_widget_expand_mode")]
     pub battery_expand_mode: WidgetExpandMode,
@@ -509,6 +510,7 @@ impl Default for AppConfig {
             clipboard_expanded_style: ClipboardExpandedStyle::FlatList,
             clipboard_max_items: 20,
             clipboard_pinned: Vec::new(),
+            clipboard_auto_paste: false,
             battery_widget_enabled: false,
             battery_expand_mode: WidgetExpandMode::Expandable,
             battery_style: BatteryWidgetStyle::RingPercent,

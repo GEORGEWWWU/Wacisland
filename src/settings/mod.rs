@@ -753,6 +753,7 @@ pub enum ResetField {
     StartAtSignIn,
     HideInFullscreen,
     HideFromCapture,
+    ClipboardAutoPaste,
     AutoCheckUpdates,
     UiFont,
     ToastEnabled,
@@ -833,6 +834,7 @@ impl ResetField {
             Self::StartAtSignIn => crate::desktop::starts_at_sign_in(),
             Self::HideInFullscreen => cfg.hide_in_fullscreen,
             Self::HideFromCapture => cfg.hide_from_capture,
+            Self::ClipboardAutoPaste => cfg.clipboard_auto_paste,
             Self::AutoCheckUpdates => cfg.auto_check_updates != def.auto_check_updates,
             Self::UiFont => {
                 cfg.ui_font_family != def.ui_font_family
@@ -999,6 +1001,7 @@ impl ResetField {
         match self {
             Self::StartAtSignIn | Self::HideFromCapture => return false,
             Self::HideInFullscreen => cfg.hide_in_fullscreen = false,
+            Self::ClipboardAutoPaste => cfg.clipboard_auto_paste = false,
             Self::AutoCheckUpdates => cfg.auto_check_updates = def.auto_check_updates,
             Self::UiFont => {
                 cfg.ui_font_family = def.ui_font_family;
@@ -1179,6 +1182,7 @@ pub enum ControlId {
     ToggleStartAtSignIn,
     ToggleHideInFullscreen,
     ToggleHideFromCapture,
+    ToggleClipboardAutoPaste,
     ToggleAutoCheckUpdates,
     BtnCheckUpdates,
     ToggleToastEnabled,
@@ -1730,6 +1734,7 @@ impl SettingsWindow {
                     | ControlId::ToggleToastCometBorder
                     | ControlId::TogglePerformanceMode
                     | ControlId::ToggleAutoCheckUpdates
+                    | ControlId::ToggleClipboardAutoPaste
                     | ControlId::BtnCheckUpdates
                     | ControlId::ToggleTransitionBlur
                     | ControlId::ToggleAcrylicBorder
@@ -2193,6 +2198,10 @@ impl SettingsWindow {
             ControlId::ToggleAutoCheckUpdates => {
                 cfg.auto_check_updates = !cfg.auto_check_updates;
 
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleClipboardAutoPaste => {
+                cfg.clipboard_auto_paste = !cfg.clipboard_auto_paste;
                 SettingsAction::ConfigChanged
             }
             ControlId::Nav(tab) => {
@@ -3603,7 +3612,7 @@ impl SettingsWindow {
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         let row_h = 46.0;
-        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 5.0 };
+        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 6.0 };
         draw_card(&self.dc, card, theme);
         let rows = [
             (
@@ -3629,6 +3638,11 @@ impl SettingsWindow {
                 },
                 ControlId::ToggleHideFromCapture, ResetField::HideFromCapture, cfg.hide_from_capture,
             ),
+            (
+                IconKind::Log, "剪贴板点击自动粘贴",
+                "点击剪贴板条目后自动向当前焦点窗口发送 Ctrl+V（管理员窗口受系统权限隔离限制）",
+                ControlId::ToggleClipboardAutoPaste, ResetField::ClipboardAutoPaste, cfg.clipboard_auto_paste,
+            ),
         ];
         for (i, (icon, title, description, control, reset, enabled)) in rows.into_iter().enumerate() {
             let row = Rect { y: card.y + row_h * i as f32, h: row_h, ..card };
@@ -3642,7 +3656,7 @@ impl SettingsWindow {
             self.push_reset_btn(row, reset, cfg, theme);
         }
 
-        let font_row = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
+        let font_row = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, font_row, IconKind::Lyrics,
             "界面字体", "字形自动适配固定行高，即时生效",

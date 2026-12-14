@@ -2188,6 +2188,9 @@ impl IslandWindow {
                         if self.clipboard_store.copy_entry_by_id(id) {
                             self.widget_monitor
                                 .set_clipboard_snapshot(self.clipboard_store.snapshot().clone());
+                            if cfg.clipboard_auto_paste {
+                                crate::clipboard::send_ctrl_v();
+                            }
                         }
                         IslandEvent::None
                     }

@@ -995,6 +995,32 @@ fn is_url_link(s: &str) -> bool {
     has_alpha_host && BARE_DOMAIN_TLDS.contains(&tld.as_str())
 }
 
+pub fn send_ctrl_v() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LWIN, VK_RMENU, VK_RWIN, VK_SHIFT,
+        VK_V,
+    };
+    unsafe {
+        for vk in [VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN, VK_SHIFT] {
+            if (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 {
+                return;
+            }
+        }
+        let key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } },
+        };
+        let inputs = [
+            key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+            key(VK_V, KEYBD_EVENT_FLAGS(0)),
+            key(VK_V, KEYEVENTF_KEYUP),
+            key(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 pub fn classify_clipboard_text(raw: &str) -> ClipboardCategory {
     let s = raw.trim();
     if s.is_empty() {
