@@ -356,8 +356,9 @@ float4 eval_fog(VfxCtx c, float mode) {
     float cc = 1.0 - 0.52 * exp(-length((c.uv_n - float2(0.42, 0.46)) * float2(1.4, 1.9)));
     float dh = exp(-length((c.uv_n - float2(0.70, 0.14)) * float2(c.aspect * 0.65, 1.15)) * (is_haze ? 1.45 : 1.10));
     float sand_grain = is_sand ? (hash12(floor(c.dip_pos * 1.2) + float2(floor(c.t * 24.0) * 3.7, 11.1)) - 0.5) * 0.055 * c.fade : 0.0;
+    float sand_wave = is_sand ? (exp(-sq((c.uv_n.y - (c.uv_n.x - 0.5) * 0.14 - 0.36) / 0.095)) + exp(-sq((c.uv_n.y - (c.uv_n.x - 0.5) * 0.14 - 0.68) / 0.10)) * 0.75) * smoothstep(0.28, 0.78, fm) * 0.24 * lerp(0.25, 1.0, c.bg_protect) : 0.0;
     float haze_bot = is_haze ? lerp(1.0, 0.45, smoothstep(0.68, 0.96, c.uv_n.y)) : 1.0;
-    return float4(add_pm(col, max(fc * (((fd * 0.10 + lb * 0.05) * cc * c.fade + bm * sky_bot.a) * haze_bot) + cloud_hi.rgb * (dh * cloud_hi.a * c.bg_protect * c.fade) + accent_col.rgb * ((motes + max(sand_grain, 0.0)) * accent_col.a * c.fade) + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
+    return float4(add_pm(col, max(fc * (((fd * 0.10 + lb * 0.05) * cc * c.fade + bm * sky_bot.a) * haze_bot) + cloud_hi.rgb * ((dh * cloud_hi.a * c.bg_protect + sand_wave) * c.fade) + accent_col.rgb * ((motes + max(sand_grain, 0.0)) * accent_col.a * c.fade) + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
 }
 
 bool init_ctx(float4 pos, out float4 bc, out VfxCtx c) {
