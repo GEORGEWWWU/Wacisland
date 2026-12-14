@@ -96,8 +96,6 @@ pub enum IconKind {
     Sunny, Moon, PartlyCloudy, Cloudy, Rain, Snow, Storm, Fog,
 }
 
-/// GPU-native SVG icon cache backed by Direct2D 1.3 `ID2D1SvgDocument`.
-/// Zero external SVG rasterizer bloat, razor-sharp at every DPI.
 pub struct SvgIconCache {
     docs: HashMap<(IconKind, u32), (ID2D1SvgDocument, ID2D1SvgElement, u8)>,
 }
@@ -114,7 +112,6 @@ impl SvgIconCache {
         self.docs.shrink_to_fit();
     }
 
-    /// Draws a crisp GPU vector SVG icon centered at `(x, y)` with logical size `size` (dp).
     pub fn draw(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -135,7 +132,6 @@ impl SvgIconCache {
         let key = (icon, color);
 
         if let std::collections::hash_map::Entry::Vacant(_) = self.docs.entry(key) {
-            // Bound cached ID2D1SvgDocument COM objects so theme/accent switches never accumulate.
             const MAX_CACHED_SVG_DOCS: usize = 48;
             if self.docs.len() >= MAX_CACHED_SVG_DOCS {
                 self.docs.clear();
@@ -194,7 +190,6 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
     if let Some(svg) = interface_svg(icon) {
         return Cow::Owned(interface_xml(svg, rgb_hex));
     }
-    // Keep the original filled media controls independently of the interface icon set.
     let color = format!("#{:06X}", rgb_hex & 0x00ff_ffff);
     let body = match icon {
         IconKind::Search => format!(r#"<circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="{color}" stroke-width="2"/><path d="m15.5 15.5 5 5" stroke="{color}" stroke-width="2" stroke-linecap="round"/>"#),

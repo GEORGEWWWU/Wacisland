@@ -52,17 +52,13 @@ impl ScheduleRepeat {
 pub struct LocalScheduleItem {
     pub id: u64,
     pub title: String,
-    /// `"YYYY-MM-DD"`
     pub date: String,
-    /// `"HH:MM"` or empty for all-day
     #[serde(default)]
     pub time: String,
-    /// Optional `"HH:MM"` end time; empty means point-in-time reminder (1-minute window).
     #[serde(default)]
     pub end_time: String,
     #[serde(default)]
     pub repeat: ScheduleRepeat,
-    /// Dates (`"YYYY-MM-DD"`) on which this schedule was marked completed.
     #[serde(default)]
     pub done_dates: Vec<String>,
 }
@@ -125,7 +121,6 @@ impl CalendarEvent {
         let st = self.start_min?;
         Some(match self.end_min {
             Some(ed) if ed > st => ed,
-            // Point-in-time reminder without explicit end_time: active strictly for its scheduled minute
             _ => st.saturating_add(1),
         })
     }
@@ -165,8 +160,6 @@ struct IndexedEvent {
     from_ics: bool,
 }
 
-/// Pre-parsed, month-bucketed schedule index so 999+ schedules render in O(month_events)
-/// with ZERO per-frame string parsing at 280/300 Hz.
 #[derive(Debug, Clone, Default)]
 pub struct CalendarIndex {
     by_ym: HashMap<(i32, u8), Vec<IndexedEvent>>,
@@ -492,9 +485,7 @@ fn matches_ics_recurrence_start(ev: &IndexedEvent, r: &IcsRecurrence, y: i32, m:
 #[derive(Debug, Clone)]
 pub struct CalendarSnapshot {
     pub today: (i32, u8, u8),
-    /// Title portion (or `"无日程"` when no upcoming schedule).
     pub compact_label: String,
-    /// Countdown / status suffix (e.g. `"24m后"`, `"1h30m后"`, `"进行中"`, `"全天"`), guaranteed never truncated.
     pub compact_suffix: String,
     pub has_upcoming: bool,
     pub index: Arc<CalendarIndex>,
@@ -516,23 +507,18 @@ impl Default for CalendarSnapshot {
 }
 
 impl CalendarSnapshot {
-    /// Returns all schedules occurring on `(year, month, day)`, sorted by all-day then time.
-    /// O(events_in_month) via pre-parsed `CalendarIndex` — zero string parsing per frame!
     pub fn events_for_date(&self, _cfg: &AppConfig, year: i32, month: u8, day: u8) -> Vec<CalendarEvent> {
         self.index.events_for_date(year, month, day)
     }
 
-    /// 32-bit bitmask where bit `d` (`1..=31`) is set if day `d` has at least one schedule.
     pub fn month_event_mask(&self, _cfg: &AppConfig, year: i32, month: u8) -> u32 {
         self.index.month_event_mask(year, month)
     }
 
-    /// 12-bit bitmask (`bit m` for `m in 1..=12`) indicating which months in `year` have schedules.
     pub fn year_event_months_mask(&self, _cfg: &AppConfig, year: i32) -> u16 {
         self.index.year_event_months_mask(year)
     }
 
-    /// Finds the next upcoming undone event within the next 14 days (for empty-day preview).
     pub fn next_upcoming_summary(&self, _cfg: &AppConfig, from_y: i32, from_m: u8, from_d: u8) -> Option<String> {
         for offset in 1..=14i32 {
             let (y, m, d) = add_days(from_y, from_m, from_d, offset);
@@ -552,7 +538,6 @@ impl CalendarSnapshot {
     }
 }
 
-/// Zero-resident-thread calendar & ICS sync service.
 pub struct CalendarService {
     ics_events: Arc<Mutex<Arc<Vec<IcsEvent>>>>,
     ics_status: Arc<Mutex<String>>,
@@ -598,7 +583,6 @@ impl CalendarService {
         std::mem::take(&mut self.pending_reminders)
     }
 
-    /// Polls clock minute boundary + ICS subscription refresh; rebuilds `CalendarIndex` ONLY when data changes.
     pub fn poll(&mut self, cfg: &AppConfig) -> Option<CalendarSnapshot> {
         self.maybe_fetch_ics(cfg);
 
@@ -616,7 +600,6 @@ impl CalendarService {
             self.last_data_hash = data_hash;
         }
 
-        // Queue due-time Toast reminders for undone timed schedules matching the current minute (deduped per day).
         if (y, m, d) != self.reminded_day {
             self.reminded_day = (y, m, d);
             self.reminded_keys.clear();
@@ -809,8 +792,6 @@ fn hash_calendar_sources(schedules: &[LocalScheduleItem], ics: &[IcsEvent]) -> u
     h
 }
 
-/// Computes the exact compact Dynamic Island text pair:
-/// `("无日程", "", false)` OR `("取快递", "24m后", true)` (title may truncate, countdown suffix is always preserved intact).
 #[cfg(test)]
 pub fn compute_compact_status(
     cfg: &AppConfig,
@@ -833,7 +814,6 @@ fn compute_compact_status_indexed(
 ) -> (String, String, bool) {
     let today_events = index.events_for_date(today_y, today_m, today_d);
 
-    // 1. Prefer nearest upcoming timed undone event today
     let mut best_timed: Option<(i32, &CalendarEvent)> = None;
     let mut first_allday: Option<&CalendarEvent> = None;
     for ev in &today_events {
@@ -866,7 +846,6 @@ fn compute_compact_status_indexed(
         return (short, format!("{}后", format_countdown(diff)), true);
     }
 
-    // 2. Check tomorrow's timed events if within 12 hours (e.g., late evening)
     let (ty, tm, td) = add_days(today_y, today_m, today_d, 1);
     let tomorrow_events = index.events_for_date(ty, tm, td);
     let mut best_tmr: Option<(i32, &CalendarEvent)> = None;
@@ -886,7 +865,6 @@ fn compute_compact_status_indexed(
         return (short, format!("{}后", format_countdown(diff)), true);
     }
 
-    // 3. All-day undone event today
     if let Some(ev) = first_allday {
         let short = short_title(&ev.title, 6);
         return (short, "全天".to_string(), true);
@@ -923,7 +901,6 @@ fn short_title(title: &str, max_chars: usize) -> String {
 
 fn insert_unique_ymd(v: &mut Vec<(i32, u8, u8)>, d: (i32, u8, u8)) { let i = v.partition_point(|x| x < &d); if v.get(i) != Some(&d) { v.insert(i, d); } }
 
-/// Pure Rust zero-dependency RFC 5545 `.ics` (`VEVENT`) streaming parser.
 pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let (mut out, mut overrides): (Vec<IcsEvent>, Vec<(String, (i32, u8, u8))>) = (Vec::new(), Vec::new());
@@ -1076,7 +1053,6 @@ fn parse_ics_dtstart(val: &str) -> Option<(i32, u8, u8, Option<u16>)> {
         if hh < 24 && mm < 60 {
             let mut total_min = (hh * 60 + mm) as i32;
             let (mut ay, mut am, mut ad) = (y, m, d);
-            // If UTC ('Z'), shift by local timezone offset (approximate via Windows local vs UTC)
             if val.ends_with(['Z', 'z']) {
                 total_min += local_tz_offset_minutes();
                 while total_min >= 1440 {
@@ -1104,7 +1080,6 @@ fn local_tz_offset_minutes() -> i32 {
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     let mut tzi = TIME_ZONE_INFORMATION::default();
     let res = unsafe { GetTimeZoneInformation(&mut tzi) };
-    // Bias is UTC = local + Bias, so local = UTC - Bias
     let bias = if res == 2 {
         tzi.Bias + tzi.DaylightBias
     } else {
@@ -1112,10 +1087,6 @@ fn local_tz_offset_minutes() -> i32 {
     };
     -bias
 }
-
-// ============================================================================
-// Pure Rust Gregorian Date Helpers (Zero External Dependencies)
-// ============================================================================
 
 pub fn local_now() -> (i32, u8, u8, u16) {
     let st = unsafe { GetLocalTime() };
@@ -1180,7 +1151,6 @@ pub fn days_in_month(y: i32, m: u8) -> u8 {
     }
 }
 
-/// Returns weekday `0 = Mon, 1 = Tue, ..., 6 = Sun` (Sakamoto's algorithm).
 pub fn weekday_mon0(y: i32, m: u8, d: u8) -> u8 {
     const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
     let mut y = y;
@@ -1244,7 +1214,6 @@ mod tests {
 
     #[test]
     fn gregorian_calendar_math_and_weekday_are_exact() {
-        // 2026-12-11 is Friday (mon0 = 4)
         assert_eq!(weekday_mon0(2026, 12, 11), 4);
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2026, 2), 28);
@@ -1275,7 +1244,6 @@ mod tests {
         assert_eq!(suf2, "42m后");
         assert!(has2);
 
-        // Point-in-time schedule (no end_time): ongoing at 10:42, ended by 10:43 (never stuck for 15m!)
         let (_, suf_on, has_on) = compute_compact_status(&cfg, &[], 2026, 12, 11, 10 * 60 + 42);
         assert_eq!(suf_on, "进行中");
         assert!(has_on);
@@ -1283,7 +1251,6 @@ mod tests {
         assert_eq!(lbl_end, "无日程");
         assert!(!has_end);
 
-        // Explicit end_time: ongoing until 11:00, ended at 11:00
         cfg.calendar_schedules[0].end_time = "11:00".into();
         let (_, suf_mid, _) = compute_compact_status(&cfg, &[], 2026, 12, 11, 10 * 60 + 55);
         assert_eq!(suf_mid, "进行中");

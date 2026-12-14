@@ -9,8 +9,6 @@ use crate::config::AppConfig;
 use crate::logger;
 use crate::lyrics::http::{http_get, url_encode, USER_AGENT};
 
-/// Supported weather data providers.
-/// Default is `OpenMeteo` (free, no API key required, stable in Mainland China).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WeatherProvider {
     OpenMeteo,
@@ -30,22 +28,14 @@ impl WeatherProvider {
     }
 }
 
-/// Primary layout combinations for the weather widget on the Dynamic Island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WeatherPrimaryLayout {
-    /// Default: crisp weather icon + temperature (e.g. ☀ 23°)
     IconTemp,
-    /// City + temperature (e.g. 上海 23°)
     CityTemp,
-    /// Icon + city + temperature (e.g. ☀ 上海 23°)
     IconCityTemp,
-    /// Condition + temperature (e.g. 晴 23°)
     CondTemp,
-    /// Icon + condition + temperature (e.g. ☀ 晴 23°)
     IconCondTemp,
-    /// City + condition (e.g. 上海 晴)
     CityCond,
-    /// City + condition + temperature (e.g. 上海 晴 23°)
     CityCondTemp,
 }
 
@@ -77,7 +67,6 @@ impl WeatherPrimaryLayout {
     }
 }
 
-/// Optional secondary metric appended cleanly after the primary weather text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WeatherExtraMetric {
     None,
@@ -129,14 +118,10 @@ pub struct WeatherCityCandidate {
     pub location_id: String,
 }
 
-/// Expanded-card layout styles for Weather on the Dynamic Island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WeatherExpandedStyle {
-    /// ColorOS / iOS inspired atmospheric card: big temp + live weather VFX + 3 frosted stat pills.
     Atmosphere,
-    /// iOS hourly forecast card (falls back cleanly to real detail metrics when provider omits hourly).
     Hourly,
-    /// High-density 2x2 meteorological dashboard.
     Detailed,
 }
 
@@ -215,7 +200,6 @@ impl Default for WeatherData {
 }
 
 impl WeatherData {
-    /// Formats the compact text shown next to (or without) the weather icon on the island.
     pub fn format_island_text(
         &self,
         primary: WeatherPrimaryLayout,
@@ -280,8 +264,6 @@ struct WeatherShared {
     last_failed_at: Option<Instant>,
 }
 
-/// Zero-resident-thread, on-demand weather service.
-/// Spawns a tiny short-lived fetch thread at most once every 30 minutes (or on config change).
 pub struct WeatherService {
     shared: Arc<Mutex<WeatherShared>>,
     last_config_sig: u64,
@@ -310,8 +292,6 @@ impl WeatherService {
             .unwrap_or_default()
     }
 
-    /// Checks whether a background refresh is needed or new weather data arrived.
-    /// Returns `true` when new data arrived and the island should repaint.
     pub fn poll(&mut self, cfg: &AppConfig) -> bool {
         if !cfg.weather_widget_enabled {
             return false;
@@ -433,7 +413,6 @@ fn weather_config_sig(cfg: &AppConfig) -> u64 {
     h
 }
 
-/// Asynchronous city search state for the Settings page.
 pub struct CitySearchResult {
     pub query: String,
     pub candidates: Vec<WeatherCityCandidate>,
@@ -551,7 +530,6 @@ fn search_cities_blocking(
         _ => {}
     }
 
-    // Primary free geocoder: OpenStreetMap Nominatim (full China province/city/county/town coverage)
     match search_nominatim_cities(query, &cancel, deadline) {
         Ok(list) if !list.is_empty() => Ok(list),
         _ => search_open_meteo_cities(query, &cancel, deadline),
@@ -655,8 +633,6 @@ fn localize_city_name_zh(raw: &str, cancel: &AtomicBool, deadline: Instant) -> O
     list.into_iter().next().map(|c| c.name)
 }
 
-/// Primary free geocoder using OpenStreetMap Nominatim with full Chinese
-/// province / prefecture / county / district / town coverage and admin-rank sorting.
 fn search_nominatim_cities(
     query: &str,
     cancel: &AtomicBool,
@@ -752,7 +728,6 @@ fn parse_nominatim_candidates(body: &[u8]) -> Result<Vec<WeatherCityCandidate>, 
             parts.join(" · ")
         };
 
-        // Deduplicate identical (name, subtitle) entries returned for node + relation
         if ranked
             .iter()
             .any(|(_, c)| c.name == name && c.subtitle == subtitle)
@@ -1017,7 +992,6 @@ fn fetch_open_meteo(
         .and_then(Value::as_f64)
         .map(|x| x as f32);
 
-    // Extract next 5 real hourly forecasts strictly after current time
     let cur_time = cur.get("time").and_then(Value::as_str).unwrap_or("");
     let mut hourly = Vec::with_capacity(5);
     if let Some(h_obj) = v.get("hourly") {
@@ -1058,7 +1032,6 @@ fn fetch_open_meteo(
         }
     }
 
-    // Extract 5 real daily forecasts (今天 / 明天 / 周X) from the same single request
     let mut daily = Vec::with_capacity(5);
     if let Some(d_obj) = v.get("daily") {
         if let (Some(dates), Some(maxs), Some(mins), Some(codes)) = (
@@ -1308,7 +1281,6 @@ fn weekday_label_from_ymd(ymd: &str) -> String {
     ) else {
         return ymd.to_string();
     };
-    // Sakamoto's algorithm (0 = Sunday .. 6 = Saturday)
     const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
     let mut yy = y;
     if m < 3 {

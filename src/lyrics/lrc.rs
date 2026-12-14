@@ -2,7 +2,6 @@
 pub struct LyricWord {
     pub start_secs: f64,
     pub end_secs: f64,
-    /// UTF-16 code-unit range `[utf16_start, utf16_end)` inside `LyricLine::text`.
     pub utf16_start: usize,
     pub utf16_end: usize,
 }
@@ -11,21 +10,12 @@ pub struct LyricWord {
 pub struct LyricLine {
     pub time_secs: f64,
     pub text: String,
-    /// Optional translated lyric text aligned to this line's timestamp (from QQ/NetEase `trans`/`tlyric`).
     pub translation: Option<String>,
-    /// True when the LRC explicitly marked an empty instrumental gap (>=4.5s) before the next line.
     pub explicit_interlude_after: bool,
-    /// Optional word-by-word Karaoke timestamps (empty for standard line-by-line LRC).
     pub words: Vec<LyricWord>,
 }
 
 impl LyricLine {
-    /// Returns the exact UTF-16 scan position `(utf16_start, utf16_end, frac_in_word)` for
-    /// crisp, decisive Karaoke highlighting at `effective_secs`, or `None` if this line has
-    /// no word-by-word timestamps.
-    ///
-    /// - Holds cleanly during inter-word vocal pauses (zero drift/overshoot).
-    /// - Uses a decisive front-weighted ease (`u^0.88`) so the scan hits each word on vocal onset.
     pub fn karaoke_scan_at(&self, effective_secs: f64) -> Option<(usize, usize, f32)> {
         if self.words.is_empty() {
             return None;
@@ -37,7 +27,6 @@ impl LyricLine {
         let mut prev_end_u16 = 0usize;
         for w in &self.words {
             if effective_secs < w.start_secs {
-                // Pause/breath buffer between words: hold strictly at the end of the previous word
                 return Some((prev_end_u16, prev_end_u16, 1.0));
             }
             if effective_secs < w.end_secs {
@@ -52,7 +41,6 @@ impl LyricLine {
     }
 }
 
-/// Unescapes HTML numeric/named entities commonly returned by QQ Music LRC endpoints.
 pub fn unescape_lrc_entities(raw: &str) -> String {
     if !raw.contains('&') {
         return raw.to_string();
@@ -71,9 +59,6 @@ pub fn unescape_lrc_entities(raw: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Parses standard synced LRC text into sorted `(time_secs, text)` lines.
-/// Supports `[mm:ss.ff]`, `[mm:ss.fff]`, `[mm:ss.f]`, `[mm:ss:ff]`, `[mm:ss]`,
-/// multi-timestamp lines (`[00:10.00][01:20.00]Chorus`), and `[offset:±ms]`.
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     if raw.trim().is_empty() {
         return Vec::new();
@@ -88,10 +73,8 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             continue;
         }
 
-        // Check [offset:±ms] metadata tag
         if let Some(rest) = line.strip_prefix("[offset:").and_then(|s| s.strip_suffix(']')) {
             if let Ok(ms) = rest.trim().parse::<i64>() {
-                // Standard LRC offset: positive means lyrics are ahead (subtract from timestamps)
                 global_offset_secs = -(ms as f64) / 1000.0;
             }
             continue;
@@ -154,13 +137,10 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         });
     }
 
-    // Deduplicate identical consecutive timestamps keeping the first non-empty text
     lines.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 0.005 && a.text == b.text);
     lines
 }
 
-/// Evaluates whether parsed LRC represents real synced vocal lyrics (rejects pure instrumental
-/// notices or single-line placeholders). Returns a quality bonus in `0..=10`, or `None` if unusable.
 pub fn evaluate_lyric_quality(lines: &[LyricLine]) -> Option<i32> {
     if lines.is_empty() {
         return None;
@@ -173,7 +153,6 @@ pub fn evaluate_lyric_quality(lines: &[LyricLine]) -> Option<i32> {
     if substantive == 0 {
         return None;
     }
-    // Single-line synced lyrics are almost always metadata/placeholder notices
     if lines.len() == 1 && substantive < 2 {
         return None;
     }
@@ -186,7 +165,6 @@ pub fn evaluate_lyric_quality(lines: &[LyricLine]) -> Option<i32> {
     } else if substantive >= 2 {
         bonus += 2;
     }
-    // Bonus if timestamps span a reasonable song duration (>= 30s)
     if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
         if last.time_secs - first.time_secs >= 30.0 {
             bonus += 2;
@@ -231,7 +209,6 @@ fn clean_lyric_body(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    // Collapse embedded newlines/tabs into single spaces so compact pill stays strictly single-line
     if !trimmed.contains(['\r', '\n', '\t']) {
         return trimmed.to_string();
     }
@@ -272,8 +249,6 @@ pub fn is_credit_line(text: &str) -> bool {
     t.chars().count() <= 32 && t.contains(" - ")
 }
 
-/// Parses QQ Music QRC/YRC word-by-word format:
-/// `[line_start_ms,line_dur_ms]字(word_start_ms,word_dur_ms)字(word_start_ms,word_dur_ms)...`
 pub fn parse_qq_yrc(raw: &str) -> Vec<LyricLine> {
     let mut lines: Vec<LyricLine> = Vec::new();
     for raw_line in raw.lines() {
@@ -317,7 +292,6 @@ pub fn parse_qq_yrc(raw: &str) -> Vec<LyricLine> {
         if clean_text.is_empty() {
             continue;
         }
-        // Adjust word utf16 offsets if leading whitespace was trimmed
         let leading_u16 = text.len() - text.trim_start().len();
         if leading_u16 > 0 {
             let lead_count = text[..leading_u16].encode_utf16().count();
@@ -350,8 +324,6 @@ pub fn parse_qq_yrc(raw: &str) -> Vec<LyricLine> {
     lines
 }
 
-/// Parses NetEase Cloud Music YRC word-by-word format:
-/// `[line_start_ms,line_dur_ms](word_start_ms,word_dur_ms,0)字(word_start_ms,word_dur_ms,0)字...`
 pub fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
     let mut lines: Vec<LyricLine> = Vec::new();
     for raw_line in raw.lines() {
@@ -433,7 +405,6 @@ pub fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
     lines
 }
 
-/// Aligns a translated LRC payload onto existing parsed lyric lines by timestamp proximity (`<= 0.35s`).
 pub fn attach_translations(lines: &mut [LyricLine], raw_trans_lrc: &str) {
     if lines.is_empty() || raw_trans_lrc.trim().is_empty() {
         return;
@@ -471,7 +442,6 @@ pub fn attach_translations(lines: &mut [LyricLine], raw_trans_lrc: &str) {
     }
 }
 
-/// Returns true if the parsed lyric lines contain genuine word-by-word timestamps.
 pub fn has_word_by_word_data(lines: &[LyricLine]) -> bool {
     lines.iter().filter(|l| l.words.len() >= 2).count() >= 3
 }
@@ -488,7 +458,6 @@ fn parse_yrc_line_header(line: &str) -> Option<(u64, u64, &str)> {
     Some((start_ms, dur_ms, &line[close + 1..]))
 }
 
-/// Parses `(start_ms,dur_ms)` (QQ) or `(start_ms,dur_ms,0)` (NetEase) starting at `open_idx`.
 fn parse_word_tuple(s: &str, open_idx: usize, expect_third: bool) -> Option<(u64, u64, usize)> {
     let rest = &s[open_idx + 1..];
     let rel_close = rest.find(')')?;
@@ -551,9 +520,7 @@ mod tests {
         assert!(has_word_by_word_data(&qq_lines));
         assert_eq!(qq_lines[0].text, "故事的小黄花");
         assert_eq!(qq_lines[0].words.len(), 6);
-        // Pause between '事'(end 29.0s) and '的'(start 29.5s) holds strictly at utf16 index 2
         assert_eq!(qq_lines[0].karaoke_scan_at(29.25), Some((2, 2, 1.0)));
-        // Mid-word on '的' (29.5..30.0)
         let (s, e, f) = qq_lines[0].karaoke_scan_at(29.75).unwrap();
         assert_eq!((s, e), (2, 3));
         assert!(f > 0.5 && f < 0.65);

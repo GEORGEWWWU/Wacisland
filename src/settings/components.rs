@@ -12,7 +12,6 @@ use crate::gfx::svg::{IconKind, SvgIconCache};
 use crate::island::renderer::Rect;
 use crate::physics::clamp01;
 
-// Share a brush only for this paint pass; no device resources survive the window/frame.
 struct PaintBrush {
     key: usize,
     brush: ID2D1SolidColorBrush,
@@ -28,7 +27,6 @@ impl PaintScope {
         let size = unsafe { dc.GetSize() };
         let mut transform = windows::Foundation::Numerics::Matrix3x2::default();
         unsafe { dc.GetTransform(&mut transform); }
-        // These window paint passes use client coordinates. Disable culling for transformed targets.
         let bounds = (size.width > 0.0 && size.height > 0.0
             && transform.M11 == 1.0 && transform.M22 == 1.0 && transform.M12 == 0.0
             && transform.M21 == 0.0 && transform.M31 == 0.0 && transform.M32 == 0.0)
@@ -56,7 +54,6 @@ fn with_brush(dc: &ID2D1DeviceContext5, color: D2D1_COLOR_F, rect: Rect, padding
     });
 }
 
-// Only populated while locating a search result; no retained strings or row registry.
 thread_local! {
     static SEARCH_TRACE: std::cell::Cell<Option<(&'static str, Option<Rect>)>> = const { std::cell::Cell::new(None) };
 }
@@ -76,7 +73,6 @@ fn trace_search_row(title: &str, rect: Rect) {
     });
 }
 
-/// Modern flat tonal cool-slate theme (borderless luminance hierarchy).
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
@@ -213,12 +209,10 @@ pub fn draw_text_s(
     });
 }
 
-/// Borderless flat tonal card (8dp radius).
 pub fn draw_card(dc: &ID2D1DeviceContext5, rect: Rect, theme: &Theme) {
     fill_rr(dc, rect, 8.0, theme.card_bg);
 }
 
-/// Clean row header: understated 15dp monochrome icon (no heavy background box) + tight title/subtitle.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_setting_row_header(
     dc: &ID2D1DeviceContext5,
@@ -272,7 +266,6 @@ pub fn draw_setting_row_header(
     );
 }
 
-/// Crisp pill-shaped feature highlight tag rendered beside a setting row title (e.g., "小雨助手").
 pub fn draw_feature_tag(
     dc: &ID2D1DeviceContext5,
     rect: Rect,
@@ -301,7 +294,6 @@ pub fn draw_feature_tag(
     );
 }
 
-/// Minimalist flat dropdown selector button (5dp radius).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dropdown(
     dc: &ID2D1DeviceContext5,
@@ -348,7 +340,6 @@ pub fn draw_dropdown(
     );
 }
 
-/// Disabled/locked dropdown button (e.g., lyric transition locked by Performance Mode).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dropdown_disabled(
     dc: &ID2D1DeviceContext5,
@@ -382,7 +373,6 @@ pub fn draw_dropdown_disabled(
     );
 }
 
-/// Compact flat stepper button (`-` / `+`) used for numeric adjustments like lyric delay offset.
 pub fn draw_stepper_button(
     dc: &ID2D1DeviceContext5,
     rect: Rect,
@@ -397,7 +387,6 @@ pub fn draw_stepper_button(
 
 pub const DROPDOWN_ITEM_GAP: f32 = 3.0;
 
-/// Floating dropdown popup menu with rounded corners and tactile option spacing.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dropdown_popup(
     dc: &ID2D1DeviceContext5,
@@ -415,7 +404,6 @@ pub fn draw_dropdown_popup(
 
     let pad = 4.0;
     let step = item_h + DROPDOWN_ITEM_GAP;
-    // Reserve right gutter for ↑/↓ reorder buttons only when 2+ items are selected.
     let has_reorder = selected_indices.len() > 1;
     let text_right_pad = if has_reorder { 44.0 } else { 26.0 };
     for (i, label) in options.iter().enumerate() {
@@ -466,7 +454,6 @@ pub fn draw_dropdown_popup(
     }
 }
 
-/// Slim flat tonal toggle switch (38x20dp, borderless).
 pub fn draw_toggle(
     dc: &ID2D1DeviceContext5,
     rect: Rect,
@@ -494,7 +481,6 @@ pub fn draw_toggle(
     fill_circle(dc, kx, rect.y + r, knob_r, knob_color);
 }
 
-/// Greyed-out, non-interactive OFF toggle switch (used when locked by Performance Mode).
 pub fn draw_toggle_disabled(dc: &ID2D1DeviceContext5, rect: Rect, theme: &Theme) {
     let r = rect.h * 0.5;
     fill_rr(dc, rect, r, theme.pill_bg);
@@ -504,7 +490,6 @@ pub fn draw_toggle_disabled(dc: &ID2D1DeviceContext5, rect: Rect, theme: &Theme)
     fill_circle(dc, rect.x + pad + knob_r, rect.y + r, knob_r, knob_color);
 }
 
-/// Crisp flat slider + compact 4dp numeric badge.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_slider(
     dc: &ID2D1DeviceContext5,
@@ -562,7 +547,6 @@ pub fn draw_slider(
     draw_text_s(dc, value_label, fmt_badge, badge, theme.text_primary);
 }
 
-/// Borderless tonal Material Preview Card (8dp radius).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_material_card(
     dc: &ID2D1DeviceContext5,
@@ -584,7 +568,6 @@ pub fn draw_material_card(
     };
     fill_rr(dc, rect, 8.0, bg);
 
-    // Compact neutral desktop preview strip
     let pv = Rect {
         x: rect.x + 8.0,
         y: rect.y + 8.0,
@@ -616,7 +599,6 @@ pub fn draw_material_card(
     };
     fill_rr(dc, pv, 4.0, pv_bg);
 
-    // Subtle geometric desktop blocks behind the pill to showcase translucency & edge refraction
     let block_col = if material == GlassMaterial::LiquidGlass {
         if theme.dark {
             rgba(0.76, 0.86, 1.0, 0.28)
@@ -651,7 +633,6 @@ pub fn draw_material_card(
         block_col,
     );
 
-    // Mini Dynamic Island pill (authentic 3.5:1 ratio)
     let mp_w = (pv.w - 28.0).clamp(72.0, 92.0);
     let mp = Rect {
         x: pv.x + (pv.w - mp_w) * 0.5,
@@ -663,14 +644,12 @@ pub fn draw_material_card(
         GlassMaterial::Solid => fill_rr(dc, mp, 11.0, rgba(0.05, 0.05, 0.06, 0.99)),
         GlassMaterial::Acrylic => fill_rr(dc, mp, 11.0, rgba(0.08, 0.09, 0.11, 0.68)),
         GlassMaterial::LiquidGlass => {
-            // Ultra-sheer theme-matched glass body with top-bright / bottom-soft vertical specular
             let body = if theme.dark {
                 rgba(0.05, 0.055, 0.07, 0.26)
             } else {
                 rgba(1.0, 1.0, 1.0, 0.32)
             };
             fill_rr(dc, mp, 11.0, body);
-            // Bright top specular highlight (no left/right border)
             fill_rr(
                 dc,
                 Rect {
@@ -682,7 +661,6 @@ pub fn draw_material_card(
                 0.7,
                 rgba(1.0, 1.0, 1.0, 0.92),
             );
-            // Softer bottom secondary specular highlight
             fill_rr(
                 dc,
                 Rect {
@@ -696,7 +674,6 @@ pub fn draw_material_card(
             );
         }
     }
-    // Minimal monochrome dot + 3 bars inside preview pill
     let fg_pill = if material == GlassMaterial::LiquidGlass && !theme.dark {
         rgba(0.10, 0.12, 0.16, 0.88)
     } else {
@@ -760,7 +737,6 @@ pub fn draw_material_card(
     );
 }
 
-/// Compact square per-parameter reset icon button (22x22dp, 4dp radius).
 pub fn draw_reset_icon_btn(
     dc: &ID2D1DeviceContext5,
     svg: &mut SvgIconCache,
@@ -795,7 +771,6 @@ pub fn draw_reset_icon_btn(
     );
 }
 
-/// Crisp flat action button (5dp radius, solid monochrome primary / bordered secondary).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_action_button(
     dc: &ID2D1DeviceContext5,
@@ -869,7 +844,6 @@ pub fn draw_action_button(
     }
 }
 
-/// Red danger confirmation button (e.g., double-confirm reset defaults).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_danger_button(
     dc: &ID2D1DeviceContext5,
@@ -953,7 +927,6 @@ mod paint_scope_tests {
             let outer = PAINT_BRUSH.with(|slot| slot.borrow().as_ref().unwrap().brush.as_raw());
             {
                 let _inner = PaintScope::begin(&other);
-                // A nested paint on a different context must not reuse its brush for the outer DC.
                 with_brush(&dc, rgba(1.0, 0.0, 0.0, 1.0), Rect::default(), 1.0, |brush| {
                     assert_eq!(unsafe { brush.GetColor() }.r, 1.0);
                 });

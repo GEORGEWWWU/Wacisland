@@ -5,8 +5,6 @@ use windows::Win32::Graphics::Gdi::{ExtCreateRegion, HRGN, RDH_RECTANGLES, RGNDA
 use super::renderer::Rect;
 use super::side::{arc_inset, side_reach, Side};
 
-/// A binary window region can only keep or discard whole pixels. Keep every pixel
-/// touched by the rounded visual so the compositor can supply its fractional alpha.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PillRegion {
     left: i32,
@@ -25,8 +23,6 @@ const _: () = assert!(std::mem::align_of::<RECT>() >= std::mem::align_of::<RGNDA
 
 impl PillRegion {
     pub(super) fn new(pill: Rect, radius: f32, edge_padding: f32) -> Self {
-        // Round the envelope outward, including its corner curvature, so cache hits
-        // remain safe when the visual moves by less than one quantization unit.
         Self {
             left: ((pill.x - edge_padding) * SUBPIXELS).floor() as i32,
             top: ((pill.y - edge_padding) * SUBPIXELS).floor() as i32,
@@ -64,8 +60,6 @@ impl PillRegion {
         data.resize(HEADER_SLOTS, RECT::default());
 
         for y in first_row..last_row {
-            // Use the point in this pixel row closest to the straight part of the
-            // pill. The resulting span covers the entire area the curve can touch.
             let y0 = y as f32 - top;
             let y1 = y0 + 1.0;
             let (x0, x1) = if let Some(side) = self.side {
@@ -112,7 +106,6 @@ impl PillRegion {
                 bottom: last_row,
             },
         };
-        // RGNDATA requires the native header followed immediately by sorted RECTs.
         unsafe {
             data.as_mut_ptr().cast::<RGNDATAHEADER>().write(header);
             ExtCreateRegion(
@@ -219,8 +212,6 @@ mod tests {
                         for (x, y) in corners {
                             for py in y.floor() as i32..(y + radius).ceil() as i32 {
                                 for px in x.floor() as i32..(x + radius).ceil() as i32 {
-                                    // Independent geometric check: the closest point on the
-                                    // pixel square to the center of this corner's circle.
                                     let cx = (f64::from(px) + 0.5)
                                         .clamp(center_x - inner_w, center_x + inner_w);
                                     let cy = (f64::from(py) + 0.5)

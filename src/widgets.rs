@@ -43,17 +43,13 @@ use crate::island::renderer::Rect;
 use crate::physics::{clamp01, Spring};
 use crate::weather::{WeatherData, WeatherExpandedStyle, WeatherIcon, WeatherService};
 
-/// Which region of the Dynamic Island is currently expanded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExpandedTarget {
-    /// Base island content (Media control / Idle clock / Xiaoyu).
     #[default]
     Base,
-    /// A specific functional widget card.
     Widget(WidgetKind),
 }
 
-/// Abstract identifier for every Dynamic Island functional widget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WidgetKind {
     Resource,
@@ -74,7 +70,6 @@ impl WidgetKind {
         Self::Battery,
         Self::Calendar,
     ];
-    /// Default order shown in the Settings sidebar: 日历日程、实时天气、资源监控、网络监控、设备电量、剪切板.
     pub const DEFAULT_SIDEBAR_ORDER: [Self; Self::COUNT] = [
         Self::Calendar,
         Self::Weather,
@@ -172,7 +167,6 @@ impl ClipboardCardLayout {
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> ClipboardHit {
-        // Check action buttons first so Pin / Delete take priority over CopyItem row rect.
         for &(hit, r) in &self.zones {
             if !matches!(hit, ClipboardHit::CopyItem(_)) && r.contains(x, y) {
                 return hit;
@@ -187,7 +181,6 @@ impl ClipboardCardLayout {
     }
 }
 
-/// Visual layout styles for the CPU / GPU / RAM resource widget on the island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourceWidgetStyle {
     Rings,
@@ -231,7 +224,6 @@ impl ResourceWidgetStyle {
     }
 }
 
-/// Visual layout styles for the live network speed widget on the island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkWidgetStyle {
     Stacked,
@@ -262,14 +254,10 @@ impl NetworkWidgetStyle {
     }
 }
 
-/// Expanded-card layout styles for Resource monitoring on the Dynamic Island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourceExpandedStyle {
-    /// Three uniform frosted cards with large C / G / R rings + RAM GB.
     TriRings,
-    /// Top summary strip + per-core LED matrix & live CPU/GPU dual trend chart.
     CoreWave,
-    /// Three precision horizontal progress gauges with hardware subtitle.
     MetricBars,
 }
 
@@ -285,14 +273,10 @@ impl ResourceExpandedStyle {
     }
 }
 
-/// Expanded-card layout styles for Network monitoring on the Dynamic Island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkExpandedStyle {
-    /// Luminous twin Download / Upload Bento cards with area-filled live sparklines.
     LiveGraph,
-    /// Full-width dual-color area-filled throughput waveform canvas.
     DualCards,
-    /// Stacked horizontal luminous fluid meters + peak & cumulative stats.
     CompactStats,
 }
 
@@ -311,7 +295,6 @@ impl NetworkExpandedStyle {
 pub const CORE_MATRIX_MAX_BARS: usize = 10;
 pub const CPU_PULSE_POINTS: usize = 16;
 
-/// Latest sampled telemetry snapshot shared with the island renderer.
 #[derive(Debug, Clone)]
 pub struct WidgetSnapshot {
     pub cpu_percent: f32,
@@ -389,8 +372,6 @@ impl Default for WidgetSnapshot {
     }
 }
 
-/// Zero-thread, zero-heap-allocation, on-demand system monitor for CPU, GPU, RAM,
-/// per-core CPU, Network, and Weather telemetry.
 pub struct WidgetMonitor {
     snapshot: WidgetSnapshot,
     last_sample_at: Option<Instant>,
@@ -452,8 +433,6 @@ impl WidgetMonitor {
         self.battery_service.poll_if_due(true, false);
     }
 
-    /// Polls enabled widgets on a 1-second cadence (with a fast 250ms first-sample warm-up).
-    /// Returns `true` when new data was sampled and the island should repaint.
     pub fn poll(&mut self, cfg: &AppConfig, expanded_widget: Option<WidgetKind>) -> bool {
         let res_expanded = expanded_widget == Some(WidgetKind::Resource);
         let net_expanded = expanded_widget == Some(WidgetKind::Network);
@@ -516,7 +495,6 @@ impl WidgetMonitor {
             return weather_changed || battery_changed || calendar_changed;
         }
 
-        // 首次需要 GPU 或使用者於設定頁切換監控顯卡時，即時同步更新 WDDM LUID、IDXGIAdapter3 與展開態顯卡簡稱。
         if want_gpu && (!self.gpu_probed || !self.active_gpu_id.eq_ignore_ascii_case(&cfg.resource_gpu_id)) {
             if let Some(resolved) = probe_gpu_target(&self.dxgi_factory, &cfg.resource_gpu_id) {
                 self.gpu_luid = Some((resolved.luid, resolved.node_count));
@@ -766,7 +744,6 @@ impl WidgetMonitor {
             if dt_100ns > 500_000.0 && self.prev_gpu_nodes_len == count {
                 let mut max_util = 0.0f64;
                 for i in 0..count {
-                    // WDDM node RunningTime counters may be negative/signed cumulative values; use wrapping_sub to avoid overflow.
                     let delta = cur_nodes[i].wrapping_sub(self.prev_gpu_nodes[i]).max(0) as f64;
                     let util = (delta / dt_100ns) * 100.0;
                     if util > max_util {
@@ -894,7 +871,6 @@ extern "system" {
     fn D3DKMTQueryAdapterInfo(data: *mut D3dkmtQueryAdapterInfo) -> i32;
 }
 
-/// WDDM `KMTQAITYPE_ADAPTERTYPE`（type = 15）核心位元旗標解析結果。
 #[derive(Debug, Clone, Copy, Default)]
 struct WddmAdapterType {
     render_supported: bool,
@@ -919,8 +895,6 @@ impl WddmAdapterType {
         }
     }
 
-    /// 排除軟體卡、Indirect Display 虛擬螢幕分身（如串流／虛擬顯示驅動）與非渲染介面。
-    /// 半虛擬化卡（`paravirtualized`）在實體機存在物理卡時剔除，在 GPU-PV / 雲桌面等純虛擬化環境保留兜底。
     fn is_excluded_virtual_or_non_render(self) -> bool {
         self.software_device
             || self.indirect_display
@@ -962,7 +936,6 @@ fn query_wddm_adapter_type(luid: LUID) -> Option<WddmAdapterType> {
     }
 }
 
-/// 設定頁「监控显卡」預設自動選項文字。
 pub const GPU_AUTO_LABEL: &str = "自动（最高性能显卡）";
 
 #[derive(Debug, Clone)]
@@ -982,7 +955,6 @@ struct RawGpuAdapter {
 
 #[derive(Debug, Clone)]
 struct GpuAdapterInfo {
-    /// 跨重開機穩定的硬體識別碼，格式：`"{vendor:04x}:{device:04x}:{subsys:08x}:{rev:02x}#{ordinal}"`。
     id: String,
     name: String,
     luid: LUID,
@@ -1000,13 +972,6 @@ struct ResolvedGpu {
     short_name: String,
 }
 
-/// 依效能優先順序產生升序排序鍵（越小越優先）：
-/// 1. WDDM 核心標註為獨立顯卡（`hybrid_discrete`）者最優先；
-/// 2. 明確標註為整合核顯（`hybrid_integrated`）者靠後；
-/// 3. 專屬顯存 >= 1 GiB 優先於 < 1 GiB（避免未標記 hybrid 或系統省電偏好誤把核顯排前）；
-/// 4. `IDXGIFactory6` `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` 順位越小越優先；
-/// 5. 專屬顯存越大越優先；
-/// 6. WDDM 引擎節點較多者優先。
 fn gpu_perf_sort_key(gpu: &GpuAdapterInfo) -> (bool, bool, bool, u32, usize, u32) {
     const DISCRETE_VRAM_THRESHOLD: usize = 1024 * 1024 * 1024;
     let below_1gib = gpu.dedicated_video_memory < DISCRETE_VRAM_THRESHOLD;
@@ -1159,7 +1124,6 @@ fn shorten_gpu_name(raw: &str) -> String {
     }
 }
 
-/// 複用既有 `GpuContext::dxgi_factory`（零額外 DXGI Factory 配置），枚舉所有有效 WDDM 硬體顯卡並依效能排序。
 fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec<((i32, u32), IDXGIAdapter3)>) {
     let mut high_perf_ranks: Vec<((i32, u32), u32)> = Vec::new();
     if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
@@ -1249,7 +1213,6 @@ fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec
     (build_sorted_gpu_adapters(filtered), adapter3_map)
 }
 
-/// 依使用者指定 `selected_id` 一次解析目標顯卡的 WDDM LUID、`IDXGIAdapter3` 與展開態顯卡簡稱。
 fn probe_gpu_target(factory: &IDXGIFactory2, selected_id: &str) -> Option<ResolvedGpu> {
     let (gpus, adapter3_map) = enumerate_hardware_gpus(factory);
     let target = resolve_gpu_target(&gpus, selected_id)?;
@@ -1266,14 +1229,12 @@ fn probe_gpu_target(factory: &IDXGIFactory2, selected_id: &str) -> Option<Resolv
     })
 }
 
-/// 回傳設定頁「监控显卡」下拉選項 `(id, label)` 清單；第 0 項固定為自動最高效能顯卡。
 pub fn gpu_dropdown_choices(factory: &IDXGIFactory2) -> Vec<(String, String)> {
     let (gpus, _) = enumerate_hardware_gpus(factory);
     format_gpu_dropdown_choices(&gpus)
 }
 
 fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64]) -> usize {
-    // D3DKMT_QUERYSTATISTICS_NODE = 5 (4 is PROCESS_SEGMENT, which returns STATUS_INVALID_PARAMETER with hProcess = 0).
     const D3DKMT_QUERYSTATISTICS_NODE: u32 = 5;
     let count = node_count.min(64) as usize;
     let mut ok_nodes = 0usize;
@@ -1449,8 +1410,6 @@ pub fn format_bytes_total(bytes: u64) -> String {
     }
 }
 
-/// Computes exact compact-state hit rectangles for each active widget inside `pill`.
-/// Used for independent hover/click expansion per widget.
 pub fn compute_widget_hit_rects(
     anim: WidgetAnimFrame,
     pill: Rect,
@@ -1487,7 +1446,6 @@ pub fn compute_widget_hit_rects(
     out
 }
 
-/// Formats bytes/sec into a crisp, compact 3-5 character string without jitter.
 pub fn format_speed_compact(bps: f64) -> String {
     let bps = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
     const KB: f64 = 1024.0;
@@ -1549,8 +1507,6 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
 const WIDGET_ITEM_GAP: f32 = 4.0;
 pub const WIDGET_STRIP_LEADING_GAP: f32 = 4.0;
 pub const WIDGET_STRIP_RIGHT_PAD: f32 = 9.0;
-/// Matches `LYRIC_TEXT_OPTICAL_Y_OFFSET` (-0.85dp) and lyric 17dp line box 1:1
-/// so every single-line widget text sits on the exact same optical baseline as lyrics!
 const SINGLE_LINE_H: f32 = 17.0;
 const SINGLE_LINE_OPTICAL_Y: f32 = -0.35;
 
@@ -1964,8 +1920,6 @@ impl WidgetAnimator {
     }
 }
 
-/// Cached GPU arc geometry (1 single native D2D `AddArc` instead of 40 `DrawLine` calls!).
-/// Only rebuilt when quantized percentage (0..100) or radius changes (<= 1 Hz).
 #[derive(Default)]
 struct CachedArc {
     key: (u8, u32),
@@ -2028,8 +1982,6 @@ fn build_arc_geometry(factory: &ID2D1Factory, r: f32, frac: f32) -> Option<ID2D1
     }
 }
 
-/// Cached `IDWriteTextLayout` so 280 Hz rendering performs 0 `format!`, 0 `HSTRING`,
-/// and 0 DirectWrite layout allocations per frame.
 #[derive(Default)]
 struct CachedText {
     key: (u64, u32, u32, u8),
@@ -2080,8 +2032,6 @@ impl CachedText {
     }
 }
 
-/// Ultra-low-overhead Direct2D renderer for all functional widgets on the island.
-/// At 280 Hz steady state: 0 heap allocations, 1 GPU `DrawGeometry` per ring, cached `TextLayout`s.
 pub struct WidgetRenderer {
     weather_svg: std::cell::RefCell<crate::gfx::svg::SvgIconCache>,
     d2d_factory: Option<ID2D1Factory>,
@@ -2106,19 +2056,15 @@ pub struct WidgetRenderer {
     fmt_clip_row: IDWriteTextFormat,
     fmt_clip_wrap: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
-    /// Lazy GPU thumbnail cache for clipboard image entries (cleared on card collapse / trim).
     clip_thumbs: std::cell::RefCell<std::collections::HashMap<u64, ID2D1Bitmap1>>,
 
-    // Per-metric cached GPU arc geometries (CPU / GPU / RAM)
     ring_arcs: [CachedArc; 3],
-    // Cached DirectWrite text layouts (zero per-frame alloc at 280 Hz!)
     txt_res_val: [CachedText; 3],
     txt_res_lbl: [CachedText; 3],
     txt_net_dl: CachedText,
     txt_net_ul: CachedText,
     txt_weather: CachedText,
 
-    // 1 Hz offscreen bitmap cache so 60Hz/280Hz main pass renders all widgets in 1 DrawBitmap!
     cache_bmp: Option<ID2D1Bitmap1>,
     cache_px_size: (u32, u32),
     cache_dip_size: (f32, f32),
@@ -2369,9 +2315,6 @@ impl WidgetRenderer {
         self.clip_thumbs.borrow_mut().clear();
     }
 
-    /// Pre-renders the widget strip onto a tiny offscreen bitmap ONLY when telemetry,
-    /// style, theme, or animation state actually changes (~1 Hz in steady state).
-    /// During 60Hz/280Hz playback & lyric animations, this is a zero-cost hash check!
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_cache(
         &mut self,
@@ -2475,8 +2418,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// Draws the unified expanded card for a specific functional widget.
-    /// Size matches media expanded card (`cfg.expanded_width x 142dp`, `r = 28dp`).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_expanded_card(
         &mut self,
@@ -2670,7 +2611,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// Flat monochrome WacDesign clipboard expanded card (pure black & white, zero gradients/glows).
     #[allow(clippy::too_many_arguments)]
     fn draw_expanded_clipboard(
         &self,
@@ -2724,7 +2664,6 @@ impl WidgetRenderer {
         let pad_x = 12.0;
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
 
-        // Top bar (strictly stops before pill.w - 44dp settings gear safe area; gear occupies y = 12..36)
         let hdr_y = pill.y + 14.0;
         self.draw_flat_clipboard_icon(dc, brush, pill.x + pad_x + 6.5, hdr_y + 10.0, 12.0, fg);
         self.draw_direct_text(
@@ -2736,7 +2675,6 @@ impl WidgetRenderer {
             fg,
         );
 
-        // Primary monochrome pills: 全部 / 固定 (11.2dp SemiBold, compact 34x20dp)
         let f_all = Rect { x: pill.x + pad_x + 62.0, y: hdr_y, w: 34.0, h: 20.0 };
         let f_pin = Rect { x: f_all.x + f_all.w + 4.0, y: hdr_y, w: 34.0, h: 20.0 };
         layout.zones.push((ClipboardHit::FilterAll, f_all));
@@ -2765,7 +2703,6 @@ impl WidgetRenderer {
             }
         }
 
-        // Unified segmented category tab container: [ 图片 | 链接 | 密码 ] with smooth spring slider
         let seg_pad = 2.0;
         let seg_slot_w = 34.0;
         let seg_r = Rect {
@@ -2841,7 +2778,6 @@ impl WidgetRenderer {
             );
         }
 
-        // Right header status: "已复制" feedback OR flat "清空" button (safely left of settings gear)
         let right_end = pill.x + pill.w - 44.0;
         if clip.just_copied_active() {
             self.draw_direct_text(
@@ -2873,7 +2809,6 @@ impl WidgetRenderer {
             );
         }
 
-        // Prune stale GPU thumbnails so VRAM stays strictly bounded to active entries
         {
             let mut thumbs = self.clip_thumbs.borrow_mut();
             if thumbs.len() > clip.entries.len() + 4 {
@@ -2881,7 +2816,6 @@ impl WidgetRenderer {
             }
         }
 
-        // Filter entries (content strictly starts at y = pill.y + 42.0, clear of y = 12..36 settings gear!)
         let indices = clip.filtered_indices(filter);
         let content_top = pill.y + 42.0;
         let content_h = (pill.h - 54.0).max(90.0);
@@ -2913,7 +2847,6 @@ impl WidgetRenderer {
 
         match cfg.clipboard_expanded_style {
             ClipboardExpandedStyle::FlatList => {
-                // Refined slim 4-row flat list with crisp 11.5dp text (no chunky padding, zero gear overlap)
                 let visible_slots = 4usize;
                 layout.max_scroll = indices.len().saturating_sub(visible_slots);
                 let start = scroll_offset.min(layout.max_scroll);
@@ -3020,7 +2953,6 @@ impl WidgetRenderer {
                         }
                     }
 
-                    // Crisp flat pushpin & close micro-buttons
                     self.draw_flat_pin_icon(
                         dc,
                         brush,
@@ -3038,7 +2970,6 @@ impl WidgetRenderer {
                     );
                 }
 
-                // Subtle flat monochrome scrollbar thumb when > 4 entries
                 if has_scroll {
                     let track_x = pill.x + pill.w - pad_x - 2.0;
                     let thumb_h = (content_h * (visible_slots as f32 / indices.len() as f32)).clamp(16.0, content_h - 6.0);
@@ -3135,7 +3066,6 @@ impl WidgetRenderer {
                     };
                     match &entry.content {
                         ClipboardContent::Text { preview, .. } => {
-                            // Wrapped multi-line monochrome text preview with ellipsis trimming
                             self.draw_direct_text(
                                 dc,
                                 preview,
@@ -3251,7 +3181,6 @@ impl WidgetRenderer {
                         rgba(0.0, 0.0, 0.0, 0.38 * alpha)
                     });
                     dc.DrawRoundedRectangle(&body, brush, 1.0, None);
-                    // Right terminal nub (total icon width = 17.0dp, matching 1:1 widget icons)
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
@@ -3354,7 +3283,6 @@ impl WidgetRenderer {
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
         let emerald = battery_semantic_color(90, false, is_dark, alpha);
 
-        // Unified WacDesign 2.0 Header (y = 12..36, stops before pill.w - 44dp settings gear)
         let hdr_y = pill.y + 14.0;
         self.draw_direct_text(
             dc,
@@ -3418,7 +3346,6 @@ impl WidgetRenderer {
 
         match cfg.battery_expanded_style {
             BatteryExpandedStyle::QuadRings => {
-                // Open-canvas 4-column semantic rings — zero nested sub-card containers
                 let visible = 4usize;
                 let max_s = batt.devices.len().saturating_sub(visible);
                 let start = scroll_offset.min(max_s);
@@ -3462,7 +3389,6 @@ impl WidgetRenderer {
                 }
             }
             BatteryExpandedStyle::DetailList => {
-                // Open-canvas horizontal rows separated only by 0.75dp hairlines
                 let visible = 3usize;
                 let max_s = batt.devices.len().saturating_sub(visible);
                 let start = scroll_offset.min(max_s);
@@ -3552,7 +3478,6 @@ impl WidgetRenderer {
                 }
             }
             BatteryExpandedStyle::HeroSplit => {
-                // Open-canvas split layout separated only by a single vertical 0.75dp glass hairline
                 let Some(hero) = batt.primary_device() else {
                     return;
                 };
@@ -3608,7 +3533,6 @@ impl WidgetRenderer {
                     muted,
                 );
 
-                // Right column: up to 3 other devices on open canvas
                 let others: Vec<&BatteryDevice> =
                     batt.devices.iter().filter(|d| d.id != hero.id).take(3).collect();
                 if others.is_empty() {
@@ -4002,8 +3926,6 @@ impl WidgetRenderer {
                 if cal.has_upcoming { fg } else { muted },
             );
         } else {
-            // Measure exact DirectWrite glyph widths so title and countdown sit snugly 5dp apart
-            // with zero awkward gap, while countdown is guaranteed 100% unclipped.
             let gap = 5.0;
             let suf_w = self
                 .measure_text_width(&cal.compact_suffix, &self.fmt_single_lead, 72.0)
@@ -4043,8 +3965,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// Extra-Large pure-flat dual-column Calendar + Up-Next Schedule card
-    /// (Fluent 2 Day/Month/Year drill-up + Apple HIG Up Next + Notion flat timeline).
     #[allow(clippy::too_many_arguments)]
     fn draw_expanded_calendar(
         &self,
@@ -4096,7 +4016,6 @@ impl WidgetRenderer {
         let (sy, sm, sd) = selected_ymd;
         let decade_start = (vy / 12) * 12;
 
-        // Top bar (strictly stops before pill.w - 44dp settings gear safe area)
         let hdr_y = pill.y + 13.0;
         let hdr_title = match view_mode {
             CalendarViewMode::Day => format!("{}年{}月", vy, vm),
@@ -4129,7 +4048,6 @@ impl WidgetRenderer {
             fg,
         );
         if has_drill {
-            // Crisp downward linear chevron (v) matching the original downward drill direction
             let ax = pill.x + pad_x + text_w + 5.0;
             let ay = hdr_y + 11.0;
             let chev_col = if hover == CalendarHit::DrillUp { fg } else { muted };
@@ -4221,7 +4139,6 @@ impl WidgetRenderer {
             );
         }
 
-        // Dual-column body (strictly starts at y = pill.y + 44.0, clear of y = 12..36 settings gear!)
         let body_top = pill.y + 44.0;
         let body_h = (pill.h - 58.0).max(120.0);
         let col_gap = 18.0;
@@ -4229,7 +4146,6 @@ impl WidgetRenderer {
         let right_x = pill.x + pad_x + left_w + col_gap;
         let right_w = (pill.x + pill.w - pad_x - right_x).max(160.0);
 
-        // ---- Left column: Fluent 2 3-level calendar (Day / Month / Year) ----
         match view_mode {
             CalendarViewMode::Day => {
                 let week_hdr_h = 18.0;
@@ -4277,8 +4193,6 @@ impl WidgetRenderer {
                     let is_hov = hover == hit;
                     let has_evt = (event_mask & (1u32 << day)) != 0;
 
-                    // Precise geometry: circle centered in upper 40% with radius 9.0dp,
-                    // schedule dot sits cleanly OUTSIDE below the circle with >= 3.0dp clearance!
                     let cx = cell.x + cell.w * 0.5;
                     let pill_r = (cell_h * 0.30).clamp(8.5, 9.5);
                     let cy = cell.y + pill_r + 2.0;
@@ -4356,7 +4270,6 @@ impl WidgetRenderer {
                 }
             }
             CalendarViewMode::Month => {
-                // 4x3 flat month grid (click a month to drill down into Day view)
                 let cols = 4usize;
                 let rows = 3usize;
                 let gap = 8.0;
@@ -4421,7 +4334,6 @@ impl WidgetRenderer {
                 }
             }
             CalendarViewMode::Year => {
-                // 4x3 flat decade/12-year grid (click a year to drill down into Month view)
                 let cols = 4usize;
                 let rows = 3usize;
                 let gap = 8.0;
@@ -4472,7 +4384,6 @@ impl WidgetRenderer {
             }
         }
 
-        // ---- Right column: Apple HIG "Up Next" Hero + Flat Agenda Timeline ----
         if events.is_empty() {
             self.draw_direct_text(
                 dc,
@@ -4506,7 +4417,6 @@ impl WidgetRenderer {
             return;
         }
 
-        // Identify Hero "Up Next" event (prefer ongoing/upcoming undone event on today)
         let (_, _, _, now_min) = crate::calendar::local_now();
         let hero_idx = if is_sel_today {
             events
@@ -4539,7 +4449,6 @@ impl WidgetRenderer {
                     &D2D1_ROUNDED_RECT { rect: hr.d2d(), radiusX: 9.0, radiusY: 9.0 },
                     brush,
                 );
-                // Crisp 3dp monochrome left status bar (Fantastical/Notion Up-Next anchor)
                 brush.SetColor(&fg);
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -4774,7 +4683,6 @@ impl WidgetRenderer {
                 }
                 .expect("clipboard thumb bitmap")
             });
-            // Aspect-fit inside box_r
             let scale = (box_r.w / t.width.max(1) as f32).min(box_r.h / t.height.max(1) as f32);
             let dw = (t.width as f32 * scale).max(4.0);
             let dh = (t.height as f32 * scale).max(4.0);
@@ -4869,7 +4777,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// Unmistakable classic 45°-angled flat pushpin (图钉): flat cap + angled neck + wide flange + needle.
     fn draw_flat_pin_icon(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -4883,7 +4790,6 @@ impl WidgetRenderer {
         let w_cap = if filled { 1.8 } else { 1.25 };
         unsafe {
             brush.SetColor(&color);
-            // Top-right flat cap bar (45° angled)
             dc.DrawLine(
                 D2D_POINT_2F { x: cx + 0.8, y: cy - 4.2 },
                 D2D_POINT_2F { x: cx + 4.2, y: cy - 0.8 },
@@ -4891,7 +4797,6 @@ impl WidgetRenderer {
                 w_cap,
                 stroke,
             );
-            // Wide collar / flange bar (parallel, slightly wider)
             dc.DrawLine(
                 D2D_POINT_2F { x: cx - 2.6, y: cy - 1.4 },
                 D2D_POINT_2F { x: cx + 1.4, y: cy + 2.6 },
@@ -4899,7 +4804,6 @@ impl WidgetRenderer {
                 w_cap,
                 stroke,
             );
-            // Connect cap to flange (two sides of the pin body; filled adds center body stroke)
             dc.DrawLine(
                 D2D_POINT_2F { x: cx + 1.3, y: cy - 3.6 },
                 D2D_POINT_2F { x: cx - 1.5, y: cy - 0.5 },
@@ -4923,7 +4827,6 @@ impl WidgetRenderer {
                     stroke,
                 );
             }
-            // Sharp diagonal needle pointing bottom-left
             dc.DrawLine(
                 D2D_POINT_2F { x: cx - 0.8, y: cy + 0.8 },
                 D2D_POINT_2F { x: cx - 4.0, y: cy + 4.0 },
@@ -4975,14 +4878,11 @@ impl WidgetRenderer {
         alpha: f32,
         anim_time: f32,
     ) {
-        // 1. Contextual multi-stop sky gradient (iOS Weather / ColorOS Luminous Atmosphere)
         self.draw_weather_sky_backdrop(dc, w.icon, pill, is_dark, alpha);
-        // 2. Live lightweight GPU vector weather VFX layer (sunbeams, stars, rain, clouds, snow, fog)
         self.draw_weather_atmosphere_vfx(dc, brush, w.icon, pill, is_dark, alpha, anim_time);
 
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
-        // Unified expanded spatial grid (matches btn_settings at x: pill.w-36..pill.w-12, y: 12..36)
         let pad_x = 14.0;
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
         let hdr_right = pill.x + pill.w - 44.0; // >= 8dp clearance left of 24x24 settings gear
@@ -5040,8 +4940,6 @@ impl WidgetRenderer {
 
         match cfg.weather_expanded_style {
             WeatherExpandedStyle::Atmosphere => {
-                // === Open Atmospheric Hourly Forecast (Zero Secondary Containers) ===
-                // Top-left Row 1 (y = 12..28): location pin + city name, clear of top-right settings gear
                 self.draw_location_pin(dc, brush, pill.x + pad_x + 4.0, pill.y + 20.0, text_pri);
                 let city_w = (hdr_right - (pill.x + pad_x + 12.0)).max(80.0);
                 self.draw_direct_text(
@@ -5052,7 +4950,6 @@ impl WidgetRenderer {
                     brush,
                     text_pri,
                 );
-                // Left Hero temperature (y = 30..66)
                 self.draw_direct_text(
                     dc,
                     &temp_str,
@@ -5062,7 +4959,6 @@ impl WidgetRenderer {
                     text_pri,
                 );
 
-                // Right context strictly BELOW settings gear (y >= 39), flush right to pill.w - pad_x
                 let right_x = pill.x + pad_x + 104.0;
                 let right_w = (pill.x + pill.w - pad_x - right_x).max(80.0);
                 let cond_line = format!("{} · 体感 {:.0}°", w.condition, w.feels_like_c.round());
@@ -5084,7 +4980,6 @@ impl WidgetRenderer {
                     text_sec,
                 );
 
-                // Hairline glass divider
                 let div_y = pill.y + 72.0;
                 unsafe {
                     brush.SetColor(&div_col);
@@ -5097,7 +4992,6 @@ impl WidgetRenderer {
                     );
                 }
 
-                // Bottom zone: 5 equal-width open hourly columns (no nested box)
                 if !w.hourly.is_empty() {
                     let count = w.hourly.len().min(5);
                     let col_w = inner_w / (count as f32);
@@ -5124,7 +5018,6 @@ impl WidgetRenderer {
                         );
                     }
                 } else {
-                    // Graceful 100%-real open 3-column typographic fallback (no secondary boxes)
                     let col_w = inner_w / 3.0;
                     let cols = [
                         ("湿度", format!("{}%", w.humidity), [0.22, 0.74, 0.97]),
@@ -5165,8 +5058,6 @@ impl WidgetRenderer {
                 }
             }
             WeatherExpandedStyle::Hourly => {
-                // === Open Atmospheric 5-Day Dual-Curve Trend (Zero Secondary Containers) ===
-                // Header strictly left-aligned at pill.x + pad_x, clear of top-right settings gear
                 let hdr_w_row1 = (hdr_right - (pill.x + pad_x + 12.0)).max(90.0);
                 let hdr_w_row2 = (hdr_right - (pill.x + pad_x)).max(110.0);
                 self.draw_location_pin(dc, brush, pill.x + pad_x + 4.0, pill.y + 18.5, text_pri);
@@ -5189,7 +5080,6 @@ impl WidgetRenderer {
                     text_sec,
                 );
 
-                // Subtle hairline separator (NO nested secondary container box!)
                 let div_y = pill.y + 44.5;
                 unsafe {
                     brush.SetColor(&div_col);
@@ -5255,7 +5145,6 @@ impl WidgetRenderer {
                         lo_pts[i] = D2D_POINT_2F { x: cx_mid, y: curve_top + (1.0 - lo_norm) * curve_h };
                     }
 
-                    // Dual luminous high (warm amber) & low (sky cyan) curves with glowing white-cored nodes
                     let hi_col = rgba(0.98, 0.75, 0.24, 0.90 * alpha);
                     let lo_col = rgba(0.28, 0.78, 0.98, 0.88 * alpha);
                     let node_core = if is_dark {
@@ -5284,7 +5173,6 @@ impl WidgetRenderer {
                         }
                     }
                 } else {
-                    // Open 3-column typographic fallback when provider has no multi-day array
                     let col_w = inner_w / 3.0;
                     let cols = [
                         ("体感温度", format!("{:.0}°", w.feels_like_c.round()), [0.98, 0.75, 0.14]),
@@ -5325,8 +5213,6 @@ impl WidgetRenderer {
                 }
             }
             WeatherExpandedStyle::Detailed => {
-                // === Open Atmospheric Hero + 2x2 Typographic Detail Grid (Zero Secondary Containers) ===
-                // Top header row (y = 12..36, center y = 24.0 matching settings gear)
                 self.draw_location_pin(dc, brush, pill.x + pad_x + 4.0, pill.y + 24.0, text_pri);
                 let city_w = (hdr_right - (pill.x + pad_x + 12.0)).max(80.0);
                 self.draw_direct_text(
@@ -5338,7 +5224,6 @@ impl WidgetRenderer {
                     text_pri,
                 );
 
-                // Hairline divider cleanly below settings gear (y = 41.0)
                 let div_y = pill.y + 41.0;
                 unsafe {
                     brush.SetColor(&div_col);
@@ -5351,7 +5236,6 @@ impl WidgetRenderer {
                     );
                 }
 
-                // Body zone strictly below header (y = 46..128, bottom margin = 14dp)
                 let left_w = (inner_w * 0.36).clamp(92.0, 128.0);
                 self.draw_direct_text(
                     dc,
@@ -5379,7 +5263,6 @@ impl WidgetRenderer {
                     text_sec,
                 );
 
-                // Vertical hairline separating Hero and 2x2 typographic metrics
                 let vdiv_x = pill.x + pad_x + left_w + 6.0;
                 let grid_x = vdiv_x + 12.0;
                 let grid_w = (pill.x + pill.w - pad_x - grid_x).max(116.0);
@@ -5530,8 +5413,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// Live lightweight GPU vector weather atmosphere effects inside the expanded weather card.
-    /// Zero heap allocations; only runs while the weather card is expanded.
     #[allow(clippy::too_many_arguments)]
     fn draw_weather_atmosphere_vfx(
         &self,
@@ -5547,7 +5428,6 @@ impl WidgetRenderer {
         unsafe {
             match icon {
                 WeatherIcon::ClearDay => {
-                    // Warm sun glow + gently rotating sunbeams in upper-right corner
                     let cx = pill.x + pill.w - 58.0;
                     let cy = pill.y + 36.0;
                     let pulse = 1.0 + 0.08 * (t * 1.6).sin();
@@ -5592,7 +5472,6 @@ impl WidgetRenderer {
                     }
                 }
                 WeatherIcon::ClearNight => {
-                    // Twinkling micro stars + soft moonlight halo
                     let cx = pill.x + pill.w - 58.0;
                     let cy = pill.y + 34.0;
                     brush.SetColor(&rgba(0.45, 0.68, 0.99, 0.14 * alpha));
@@ -5643,7 +5522,6 @@ impl WidgetRenderer {
                     dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 18.0, y: cy + 5.0 }, radiusX: 11.0, radiusY: 9.0 }, brush);
                 }
                 WeatherIcon::Rain | WeatherIcon::Storm => {
-                    // Animated slanted rain streaks falling smoothly across upper-right sky
                     let rain_col = if is_dark {
                         rgba(0.32, 0.78, 0.99, 0.36 * alpha)
                     } else {
@@ -5736,8 +5614,6 @@ impl WidgetRenderer {
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
         let track_col = track_bg_color(is_dark, alpha);
-        // Unified expanded spatial grid: PAD_X = PAD_BOTTOM = 14dp, R_inner = 14dp (28 - 14),
-        // Body starts at y = 42.0 (>= 6dp strictly below top-right 24x24 settings gear at y: 12..36)
         let pad_x = 14.0;
         let pad_bottom = 14.0;
         let inner_w = (pill.w - pad_x * 2.0).max(160.0);
@@ -5766,7 +5642,6 @@ impl WidgetRenderer {
 
         match cfg.resource_expanded_style {
             ResourceExpandedStyle::TriRings => {
-                // === Equal-Width 3-Column Luminous Bento Cards ===
                 let gap = 8.0;
                 let card_w = (inner_w - gap * 2.0) / 3.0;
 
@@ -5802,7 +5677,6 @@ impl WidgetRenderer {
                     self.draw_luminous_bento_card(dc, brush, cr, 14.0, *rgb, is_dark, alpha);
                     let acc = rgba(rgb[0], rgb[1], rgb[2], 0.96 * alpha);
 
-                    // Top row inside card (uniform 8dp side padding)
                     unsafe {
                         brush.SetColor(&acc);
                         dc.FillEllipse(
@@ -5832,7 +5706,6 @@ impl WidgetRenderer {
                         text_sec,
                     );
 
-                    // Right side: vertical liquid gauge (bottom aligned with sparkline at cr.h - 8.0)
                     let bar_w = 10.0;
                     let vbar = Rect {
                         x: cr.x + cr.w - 8.0 - bar_w,
@@ -5842,7 +5715,6 @@ impl WidgetRenderer {
                     };
                     self.draw_luminous_vbar(dc, brush, vbar, (*pct / 100.0).clamp(0.0, 1.0), *rgb, is_dark, alpha);
 
-                    // Left column: Hero number + unit + hardware subtitle + micro sparkline
                     let left_w = (vbar.x - cr.x - 14.0).max(38.0);
                     let num_s = format!("{:.0}", pct.round());
                     self.draw_direct_text(
@@ -5887,7 +5759,6 @@ impl WidgetRenderer {
                 }
             }
             ResourceExpandedStyle::CoreWave => {
-                // === Equal 50/50 Split: Per-Core Equalizer + Dual Area Waveform ===
                 let gap = 8.0;
                 let half_w = (inner_w - gap) * 0.5;
 
@@ -5983,7 +5854,6 @@ impl WidgetRenderer {
                 );
             }
             ResourceExpandedStyle::MetricBars => {
-                // === Equal-Width 3-Column Luminous Tri-Ring Gauges ===
                 let gap = 8.0;
                 let card_w = (inner_w - gap * 2.0) / 3.0;
                 let ram_detail = if snap.ram_total_gb > 0.2 {
@@ -6086,7 +5956,6 @@ impl WidgetRenderer {
 
         match cfg.network_expanded_style {
             NetworkExpandedStyle::LiveGraph => {
-                // === Equal 50/50 Luminous Twin Download / Upload Bento Cards ===
                 let gap = 8.0;
                 let cw = (inner_w - gap) * 0.5;
                 let items: [(&str, &str, &str, &str, &str, [f32; 3], &[f32; CPU_PULSE_POINTS]); 2] = [
@@ -6158,7 +6027,6 @@ impl WidgetRenderer {
                 }
             }
             NetworkExpandedStyle::DualCards => {
-                // === Panoramic Dual-Color Waveform Dashboard (Strictly Below Settings Gear) ===
                 let top_h = 18.0;
                 self.draw_direct_text(
                     dc,
@@ -6232,7 +6100,6 @@ impl WidgetRenderer {
                 );
             }
             NetworkExpandedStyle::CompactStats => {
-                // === Equal 50/50 Stacked Horizontal Luminous Fluid Meters ===
                 let gap = 8.0;
                 let row_h = (card_h - gap) * 0.5;
                 let rows = [
@@ -6301,8 +6168,6 @@ impl WidgetRenderer {
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
         let acc = rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.96 * alpha);
-        // Header row vertically centered at y = pill.y + 24.0 (exact match to 24x24 settings gear at y: 12..36)
-        // Left plumb line = pill.x + 14.0; Right meta stops at pill.x + pill.w - 44.0 (>= 8dp clear of settings gear)
         let pad_x = 14.0;
         let hdr_right = pill.x + pill.w - 44.0;
         let y = pill.y + 15.5;
@@ -6334,7 +6199,6 @@ impl WidgetRenderer {
         );
     }
 
-    /// WacDesign 2.0 Luminous Glass Bento Card (ColorOS Luminous Light-Field × iOS Concentric Glass).
     #[allow(clippy::too_many_arguments)]
     fn draw_luminous_bento_card(
         &self,
@@ -6398,7 +6262,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// WacDesign 2.0 Luminous Vertical Liquid Gauge with glowing bright meniscus cap.
     #[allow(clippy::too_many_arguments)]
     fn draw_luminous_vbar(
         &self,
@@ -6456,7 +6319,6 @@ impl WidgetRenderer {
                     dc.FillRoundedRectangle(&fill_rr, &lg);
                 }
             }
-            // Soft glow halo + crisp bright meniscus cap line
             let halo = rgba(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.24 * alpha);
             brush.SetColor(&halo);
             dc.FillEllipse(
@@ -6484,7 +6346,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// WacDesign 2.0 Luminous Horizontal Fluid Gauge with glowing right tip.
     #[allow(clippy::too_many_arguments)]
     fn draw_luminous_hbar(
         &self,
@@ -6602,7 +6463,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// WacDesign 2.0 Area-Filled Luminous Sparkline with soft vertical gradient & glowing terminal dot.
     #[allow(clippy::too_many_arguments)]
     fn draw_luminous_sparkline(
         &self,
@@ -6630,7 +6490,6 @@ impl WidgetRenderer {
                     };
                 }
 
-                // Soft translucent area fill beneath curve
                 if let Some(factory) = &self.d2d_factory {
                     if let Ok(geo) = factory.CreatePathGeometry() {
                         if let Ok(sink) = geo.Open() {
@@ -6735,8 +6594,6 @@ impl WidgetRenderer {
             });
     }
 
-    /// Blits the pre-rendered 1 Hz widget strip onto the main SwapChain in ONE single
-    /// hardware `DrawBitmap` call (~0.0% GPU overhead at 60Hz/280Hz).
     pub fn draw_cached_strip(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -7059,7 +6916,6 @@ impl WidgetRenderer {
                     self.draw_cached_ring(
                         idx, dc, brush, ring_cx, cy, r, stroke_w, pct_i, track_col, accent,
                     );
-                    // Centered initial shifted up by ~1px for crisp optical centering inside the ring
                     self.txt_res_lbl[idx].draw(
                         gpu,
                         dc,
@@ -7613,8 +7469,6 @@ impl WidgetRenderer {
         }
     }
 
-    /// Single-draw-call GPU progress ring using a cached `ID2D1PathGeometry` arc.
-    /// Replaces 40 `DrawLine` calls/ring -> ~40x less GPU work at 280 Hz!
     #[allow(clippy::too_many_arguments)]
     fn draw_cached_ring(
         &mut self,
@@ -7972,15 +7826,12 @@ mod tests {
         let n = read_per_core_times(&mut cores);
         assert!(n > 0);
 
-        // Verify x64 D3DKMT_QUERYSTATISTICS layout: QueryNode.NodeId starts at offset 800 (24 + 776),
-        // and D3DKMT_QUERYADAPTERINFO is 24 bytes on x64.
         let stats = D3dkmtQueryStatistics::default();
         let base = (&stats as *const D3dkmtQueryStatistics) as usize;
         let param_off = (&stats.query_param as *const [u32; 8]) as usize - base;
         assert_eq!(param_off, 800);
         assert_eq!(std::mem::size_of::<D3dkmtQueryAdapterInfo>(), 24);
 
-        // Verify WDDM GPU node queries succeed on machines with a hardware GPU (skipped on headless CI).
         if let Ok(factory) = unsafe {
             windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory2>()
         } {
@@ -8003,7 +7854,6 @@ mod tests {
 
     #[test]
     fn gpu_selection_prefers_high_performance_and_honors_manual_choice() {
-        // 0. WDDM AdapterType 位元解析：實體獨顯放行、IndirectDisplay 虛擬螢幕分身排除
         let real_dgpu = WddmAdapterType::from_bits(0x0000_231B);
         assert!(real_dgpu.render_supported);
         assert!(real_dgpu.hybrid_discrete);
@@ -8041,7 +7891,6 @@ mod tests {
             }
         };
 
-        // 1. 雙顯卡筆電（Intel 128MB 核顯在 EnumAdapters idx=0、RTX 8GB 獨顯在 idx=1）→ 預設必選獨顯
         let hybrid = build_sorted_gpu_adapters(vec![
             mk(0x8086, 0x46A6, "Intel(R) Iris(R) Xe Graphics", 10, 128, 6, Some(1), false, true),
             mk(0x10DE, 0x28E0, "NVIDIA GeForce RTX 4060 Laptop GPU", 20, 8192, 10, Some(0), true, false),
@@ -8050,27 +7899,23 @@ mod tests {
         assert_eq!(auto_hit.luid.LowPart, 20);
         assert_eq!(auto_hit.name, "NVIDIA GeForce RTX 4060 Laptop GPU");
 
-        // 2. 即使系統省電偏好把核顯排成 rank=0，>=1GiB 獨顯仍優先於 128MB 核顯
         let power_save_pref = build_sorted_gpu_adapters(vec![
             mk(0x8086, 0x46A6, "Intel(R) UHD Graphics", 11, 128, 6, Some(0), false, false),
             mk(0x10DE, 0x2782, "NVIDIA GeForce RTX 4070 Ti", 21, 12288, 12, Some(1), false, false),
         ]);
         assert_eq!(resolve_gpu_target(&power_save_pref, "").unwrap().luid.LowPart, 21);
 
-        // 3. AMD 8GB 大 UMA 核顯（hybrid_integrated=true）+ RTX 8GB 獨顯（hybrid_discrete=true）→ 必選獨顯
         let uma_and_dgpu = build_sorted_gpu_adapters(vec![
             mk(0x1002, 0x15BF, "AMD Radeon 780M Graphics", 12, 8192, 8, Some(0), false, true),
             mk(0x10DE, 0x28E0, "NVIDIA GeForce RTX 4060 Laptop GPU", 22, 8192, 10, Some(1), true, false),
         ]);
         assert_eq!(resolve_gpu_target(&uma_and_dgpu, "").unwrap().luid.LowPart, 22);
 
-        // 4. 純核顯筆電 → 正常選中唯一核顯
         let igpu_only = build_sorted_gpu_adapters(vec![
             mk(0x8086, 0x9A49, "Intel(R) Iris(R) Xe Graphics", 30, 128, 6, Some(0), false, true),
         ]);
         assert_eq!(resolve_gpu_target(&igpu_only, "").unwrap().luid.LowPart, 30);
 
-        // 5. 同型號雙獨顯 → 名稱附 (1)/(2) 且 id 以 #0/#1 區分
         let dual_same = build_sorted_gpu_adapters(vec![
             mk(0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", 40, 24576, 12, Some(0), true, false),
             mk(0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", 41, 24576, 12, Some(1), true, false),
@@ -8079,7 +7924,6 @@ mod tests {
         assert_eq!(dual_same[1].name, "NVIDIA GeForce RTX 4090 (2)");
         assert_ne!(dual_same[0].id, dual_same[1].id);
 
-        // 6. 手動指定核顯 ID → 準確鎖定核顯；指定無效／已拔除 ID → 安全回退最高效能顯卡
         let igpu_id = hybrid[1].id.clone();
         assert_eq!(resolve_gpu_target(&hybrid, &igpu_id).unwrap().luid.LowPart, 10);
         assert_eq!(
@@ -8090,7 +7934,6 @@ mod tests {
             20
         );
 
-        // 7. 下拉清單格式：第 0 項為自動最高效能，其後依效能順序列出硬體顯卡
         let choices = format_gpu_dropdown_choices(&hybrid);
         assert_eq!(choices.len(), 3);
         assert_eq!(choices[0], (String::new(), GPU_AUTO_LABEL.to_string()));
@@ -8116,7 +7959,6 @@ mod tests {
         let pill = Rect { x: 100.0, y: 10.0, w: 500.0, h: 28.0 };
         let hits = compute_widget_hit_rects(frame, pill, false);
 
-        // All 3 active widgets must have non-empty hit rects inside pill bounds
         for (_, r) in hits {
             assert!(r.w > 20.0);
             assert_eq!(r.y, pill.y);
@@ -8124,7 +7966,6 @@ mod tests {
             assert!(r.x >= pill.x);
             assert!(r.x + r.w <= pill.x + pill.w + 1.0);
         }
-        // Adjacent widgets must not overlap
         let r0 = hits[0].1;
         let r1 = hits[1].1;
         let r2 = hits[2].1;

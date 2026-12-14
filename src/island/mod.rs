@@ -118,7 +118,6 @@ pub enum IslandEvent {
     ToggleCalendarDone { id: u64, date_key: String },
 }
 
-/// Unified expanded page order across Media sessions, Idle card, and expandable functional widgets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ExpandedPage {
     MediaSession(String),
@@ -306,7 +305,6 @@ impl SessionPager {
         wait_for_media_swap: bool,
     ) {
         let norm_dir = if dir >= 0 { 1 } else { -1 };
-        // Freeze the currently displayed session & target so updates never flash prematurely.
         if self.outgoing.is_none() {
             self.outgoing = Some(Arc::new(current.clone()));
         }
@@ -369,7 +367,6 @@ impl SessionPager {
                 self.elapsed += dt;
                 if self.elapsed < Self::WINDUP_SECS {
                     let u = (self.elapsed / Self::WINDUP_SECS).clamp(0.0, 1.0);
-                    // Light reverse wind-up: Next (+1) pulls right (+3.2px), Prev (-1) pulls left (-3.2px)
                     self.slide_spring.value = sign * Self::WINDUP_PX * (u * std::f32::consts::FRAC_PI_2).sin();
                     self.opacity = 1.0;
                     self.blur_pulse = 0.0;
@@ -383,7 +380,6 @@ impl SessionPager {
                 self.elapsed += dt;
                 let u = (self.elapsed / Self::EXIT_SECS).clamp(0.0, 1.0);
                 let ease_in = u * u;
-                // Slide smoothly from +3.2*sign out to -42.0*sign while fading to 0.0
                 self.slide_spring.value =
                     sign * (Self::WINDUP_PX + (-Self::EXIT_PX - Self::WINDUP_PX) * ease_in);
                 self.opacity = (1.0 - u).clamp(0.0, 1.0);
@@ -404,7 +400,6 @@ impl SessionPager {
                         .is_none_or(|old| !live.app_id.eq_ignore_ascii_case(&old.app_id));
                 self.elapsed += dt;
                 if swapped || self.elapsed >= Self::MAX_WAIT_SWAP_SECS {
-                    // Invisible handoff: commit new target & drop frozen outgoing snapshot
                     self.committed_target = self.pending_target.take();
                     self.outgoing = None;
                     self.outgoing_target = None;
@@ -476,7 +471,6 @@ pub struct IslandWindow {
     toast_comet: ToastCometRenderer,
     capture_excluded: bool,
 
-    // Spring physics state
     width_spring: Spring,
     width_approaching_from_above: bool,
     height_spring: Spring,
@@ -488,7 +482,6 @@ pub struct IslandWindow {
     last_track_revision: Option<u64>,
     motion_enabled: bool,
 
-    // Interaction state
     pub expanded: bool,
     pub is_visible: bool,
     fullscreen_blocked: bool,
@@ -503,12 +496,7 @@ pub struct IslandWindow {
     pointer_inside_pill: bool,
     hover_enter_at: Option<Instant>,
     hover_leave_at: Option<Instant>,
-    /// Screen-space bounding rect of the compact pill at the instant of expansion.
-    /// When compact width > expanded width (e.g. long synced lyrics), keeps `Leave`-collapse
-    /// from firing while the cursor remains on the compact wing that triggered expansion.
     expand_hover_bridge: Option<RECT>,
-    /// Screen-space cursor position recorded when collapsing, preventing a wider compact pill
-    /// growing back over a stationary cursor from re-triggering hover-expand.
     collapse_cursor_anchor: Option<(i32, i32)>,
     last_cursor_screen: Option<(i32, i32)>,
     outside_mouse_down: bool,
@@ -519,7 +507,6 @@ pub struct IslandWindow {
     region_buffer: Vec<RECT>,
     side_outline: Option<(SideShape, ID2D1Geometry)>,
 
-    // Frame timing & live FPS telemetry
     last_frame_at: Instant,
     trim_after: Option<Instant>,
     frame_timer_ms: u32,
@@ -545,7 +532,6 @@ pub struct IslandWindow {
     banner_fade_from: f32,
     banner_expires_at: Option<Instant>,
 
-    // Real-time synced lyrics timeline & nonlinear spring transition state
     lyric_timeline: LyricTimeline,
     lyric_track_rev: u64,
     lyric_track_key: String,
@@ -696,7 +682,6 @@ impl IslandWindow {
                 }
             }
 
-            // Ultra-light cursor hit-test timer (20ms -> ~0% CPU, hover/leave/outside-click handling)
             SetTimer(hwnd, TIMER_CURSOR_POLL_ID, 20, None);
 
             logger::info(
@@ -924,7 +909,6 @@ impl IslandWindow {
         self.pressed_target = HitTarget::None;
         self.hover_enter_at = None;
         self.hover_leave_at = None;
-        // Live volume updates must not restart the transition on every notch.
         let volume_update = matches!((&self.active_banner, &banner),
             (Some(Banner::System(old)), Banner::System(new)) if old.kind == crate::system_events::NoticeKind::Volume && new.kind == old.kind);
         if volume_update && self.banner_phase != 1 {
@@ -970,9 +954,6 @@ impl IslandWindow {
         if !cfg.clipboard_widget_enabled {
             return false;
         }
-        // Windows Win+V history service (`cbdhsvc`) often commits the newly copied item
-        // 100-350ms AFTER `WM_CLIPBOARDUPDATE` fires. Schedule an automatic one-shot resync
-        // so the compact island count updates immediately without needing to open the card!
         self.clipboard_resync_at = Some(Instant::now() + Duration::from_millis(350));
         if self
             .clipboard_store
@@ -1220,8 +1201,6 @@ impl IslandWindow {
         );
     }
 
-    /// Non-blocking desktop backdrop poll for Liquid Glass: only marks the island dirty when
-    /// pixels behind the active pill actually changed.
     pub fn poll_liquid_glass(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         self.sync_capture_exclusion(cfg);
         if cfg.material != GlassMaterial::LiquidGlass || !self.is_visible {
@@ -1289,8 +1268,6 @@ impl IslandWindow {
             if should_show {
                 self.ensure_topmost_if_needed(None);
             }
-            // Keep display affinity synced to actual visibility so Windows 10 DWM cleanly
-            // rebinds WDA_EXCLUDEFROMCAPTURE after SW_HIDE -> SW_SHOWNOACTIVATE transitions.
             self.sync_capture_exclusion(cfg);
             logger::info(
                 "ISLAND",
@@ -1395,9 +1372,6 @@ impl IslandWindow {
         self.ensure_topmost_if_needed(None);
     }
 
-    /// Lightweight 4 Hz taskbar/Z-order watchdog for silent Explorer `Shell_TrayWnd` raises
-    /// that do not fire `EVENT_SYSTEM_FOREGROUND`. Zero allocations and zero `SetWindowPos`
-    /// calls when the island is already above the foreground window and taskbar.
     pub fn poll_topmost(&mut self, own_overlay: Option<HWND>) {
         if !self.is_visible || self.fullscreen_blocked || own_overlay.is_some() {
             return;
@@ -1413,7 +1387,6 @@ impl IslandWindow {
         self.ensure_topmost_if_needed(own_overlay);
     }
 
-    /// Event-driven, fullscreen-safe topmost check & repair (zero redundant DWM churn).
     pub fn ensure_topmost_if_needed(&self, own_overlay: Option<HWND>) {
         if !self.is_visible {
             return;
@@ -1465,8 +1438,6 @@ impl IslandWindow {
         self.frame_timer_ms = interval_ms;
     }
 
-    // Keep interaction and spring motion at display refresh. The audio bands
-    // and elapsed time can share a lower-frequency timer between interactions.
     pub fn needs_continuous_render(&self) -> bool {
         self.is_visible && !self.needs_gpu_recovery
             && (self.dirty || self.is_morph_active() || self.dragging_seek)
@@ -1476,8 +1447,6 @@ impl IslandWindow {
         self.dirty || (self.frame_timer_ms == 0 && (cfg.performance_mode || !self.needs_continuous_render()))
     }
 
-    /// True only during active morph/transition/drag bursts where trimming could cause micro-stutter.
-    /// Steady-state Xiaoyu idle animation and music playback do NOT block periodic memory trimming.
     pub fn is_busy_for_trim(&self) -> bool {
         self.dragging_seek
             || self.width_spring.is_active(0.05)
@@ -1533,7 +1502,6 @@ impl IslandWindow {
             .unwrap_or_else(|| xiaoyu.current_expression().expanded_title_zh())
     }
 
-    /// Applies system or manual DPI scaling by resizing the HWND, SwapChain, D2D target, and Composition visuals.
     pub fn apply_scale(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         let live_dpi = if self.active_monitor.hmon_raw != 0 {
             self.active_monitor.query_live_dpi().round() as u32
@@ -1553,8 +1521,6 @@ impl IslandWindow {
         }
     }
 
-    /// Dynamically resizes the HWND, SwapChain, D2D target, and Composition visuals
-    /// whenever DPI scale or required canvas width (for long titles/lyrics) changes.
     fn resize_surface(
         &mut self,
         gpu: &GpuContext,
@@ -1587,7 +1553,6 @@ impl IslandWindow {
                 )
                 .is_ok();
 
-            // A failed resize leaves the previous buffers usable. Restore the original target.
             let bound_dpi = if resized { target_dpi } else { self.dpi };
             let Ok(bitmap) = gpu.bind_swap_chain_target(&self.dc, &self.swap_chain, bound_dpi)
             else {
@@ -1625,8 +1590,6 @@ impl IslandWindow {
         }
     }
 
-    /// Returns true only when screen coordinates fall inside the actual island pill
-    /// (excludes outer visual-only halos such as the Toast cosmic comet border).
     pub fn point_inside_pill(&self, x_scr: i32, y_scr: i32) -> bool {
         let mut wr = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut wr).is_err() } {
@@ -1638,7 +1601,6 @@ impl IslandWindow {
         self.renderer.layout.pill.contains(lx, ly)
     }
 
-    /// Keeps input within the pill pixels without clipping fractional visual alpha.
     fn sync_window_rgn(
         &mut self,
         pill: Rect,
@@ -1647,9 +1609,6 @@ impl IslandWindow {
         side: Option<Side>,
         comet_margin_dip: f32,
     ) {
-        // The side scan already rounds its full silhouette outward, including
-        // the two concave fillets. Inflating the body here would admit empty
-        // corner pixels into the HWND during fractional-DPI morphs.
         let scale = self.dpi / 96.0;
         let padding = if side.is_some() {
             0.0
@@ -1665,14 +1624,11 @@ impl IslandWindow {
         }
     }
 
-    /// Polled every 20ms to seamlessly toggle click-through, handle hover/leave delays,
-    /// detect outside clicks for ClickOutside collapse, and refresh the idle clock on minute change.
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
         self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
         if !self.is_visible {
             return;
         }
-        // Keep idle clock accurate on minute/second boundaries without burning CPU
         let show_secs = !cfg.island_position.is_side()
             && cfg.idle_content == IdleContent::Time
             && cfg.idle_time_style.shows_seconds();
@@ -1762,8 +1718,6 @@ impl IslandWindow {
 
         let inside = layout.contains(lx, ly, if self.pointer_inside_pill { 3.0 } else { 0.0 });
 
-        // Once the pointer enters the expanded pill's final span (after any active page swap),
-        // retire the pre-expand / pre-page hover bridge so later leaves collapse normally.
         if self.expanded && inside && self.morph_spring.target > 0.5 && !self.pager.is_active() {
             let pill_center_x = layout.pill.x + layout.pill.w * 0.5;
             let expanded_half_w = self.width_spring.target * 0.5;
@@ -1938,7 +1892,6 @@ impl IslandWindow {
         }
     }
 
-    /// Shows pointer finger (`IDC_HAND`) when the island can be clicked to expand or hovering interactive controls.
     pub fn apply_cursor(&self, cfg: &AppConfig) {
         let pointer = match self.hover_target {
             HitTarget::BtnPrev
@@ -2085,7 +2038,6 @@ impl IslandWindow {
             }
             HitTarget::PrevSession | HitTarget::NextSession => {
                 let dir = if hit == HitTarget::PrevSession { -1 } else { 1 };
-                // If user rapidly clicks mid-transition, advance from the pending destination.
                 if let Some(pending) = self.pager.pending_target.take() {
                     let was_base = self.expanded_target == crate::widgets::ExpandedTarget::Base;
                     let now_base = pending == crate::widgets::ExpandedTarget::Base;
@@ -2112,8 +2064,6 @@ impl IslandWindow {
                 let Some(next_page) = step_expanded_page(&pages, cur_idx, dir) else {
                     return IslandEvent::None;
                 };
-                // Preserve current card footprint as hover bridge so paging from a wider/taller
-                // card to a smaller card never triggers accidental mouse-leave collapse.
                 if let Some(cur_rect) = self.current_pill_screen_rect() {
                     self.expand_hover_bridge = Some(match self.expand_hover_bridge {
                         Some(prev) => RECT {
@@ -2389,9 +2339,6 @@ impl IslandWindow {
         IslandEvent::ShowContextMenu(pt.x, pt.y)
     }
 
-    /// Renders one frame.
-    /// - In Standard Mode (`!cfg.performance_mode`): runs uncapped at monitor-native VSync (`Present(1, 0)`).
-    /// - In Performance Mode (`cfg.performance_mode`): uses gentle 30 FPS timer pacing.
     pub fn tick_and_render(
         &mut self,
         gpu: &GpuContext,
@@ -2402,8 +2349,6 @@ impl IslandWindow {
     ) {
         let font_gen = crate::gfx::ui_font_generation();
         if self.font_gen != font_gen {
-            // DirectWrite formats are immutable once created, so rebuild the whole
-            // renderer (and its widget caches) to apply the new font immediately.
             let rebuilt = IslandRenderer::new(gpu, &self.dc, self.dpi);
             if let Ok(renderer) = rebuilt {
                 self.font_gen = font_gen;
@@ -2542,8 +2487,6 @@ impl IslandWindow {
                 && t.track_revision == media.track_revision
                 && track_key_matches(&t.track_key, media)
         });
-        // Always advance timeline with the real live SMTC snapshot (never frozen pager outgoing)
-        // so active & background sessions stay accurately synchronized across session switches.
         let lyric_pos_secs = self.lyric_timeline.advance(media, live_matched_lyric);
         let matched_lyric_track = live_matched_lyric.filter(|t| {
             displayed_media.has_session
@@ -2663,7 +2606,6 @@ impl IslandWindow {
         }
 
         if self.lyric_transitioning {
-            // Avoid jumping on frame 0 with stale idle timer dt; start smoothly near 0 and switch into VSync.
             let step_dt = if lyric_just_started { dt.min(0.008) } else { dt };
             let spring_active = self.lyric_slide_spring.update(step_dt, 0.0015);
             self.lyric_elapsed += step_dt;
@@ -2678,11 +2620,9 @@ impl IslandWindow {
         let monitor_width = self.monitor_w_px as f32 / (self.dpi / 96.0);
         let mon_w_dip = monitor_width.max(MIN_CANVAS_W_DIP);
         let has_active_lyric_slot = cfg.lyrics_enabled && !self.lyric_current.is_empty();
-        // Always keep title width cached so expanded-state ellipsis stabilization knows if title overflows
         if !side_mode && media.has_session && !media.title.trim().is_empty() {
             let _ = self.renderer.measure_compact_title_width(gpu, &media.title);
         }
-        // Manage Xiaoyu Assistant lifecycle (enter on idle Xiaoyu, playful exit when switching to Time/Blank)
         let was_xiaoyu_visible = self.xiaoyu.is_visible();
         if media.has_session || self.active_toast.is_some() {
             if self.xiaoyu.is_visible() {
@@ -2709,7 +2649,6 @@ impl IslandWindow {
                     widgets:self.widget_monitor.snapshot(),media,
                 });
             }
-            // Always feed COMPACT width (never expanded width!) so Xiaoyu never roams past compact pill edges
             let compact_stage_w = if !side_mode && !self.xiaoyu.is_exiting() {
                 if let Some(greeting) = self.xiaoyu.compact_width_greeting() {
                     let gw = self.renderer.measure_xiaoyu_greeting_width(gpu, greeting);
@@ -2745,7 +2684,6 @@ impl IslandWindow {
                 && cfg.dual_line_lyrics
                 && matches!(self.lyric_current, LyricSlotOwned::Text(_))
                 && self.lyric_secondary.is_some();
-            // Keep 36dp dual-line height during KTV 3-dot countdown so the pill never bounces vertically
             let track_supports_dual = matched_lyric_track.is_some_and(|t| {
                 t.lines.len() >= 2 || t.lines.iter().any(|l| l.translation.is_some())
             });
@@ -2754,7 +2692,6 @@ impl IslandWindow {
                     && cfg.dual_line_lyrics
                     && matches!(self.lyric_current, LyricSlotOwned::Countdown)
                     && track_supports_dual);
-            // Match MediaHeader art_right (6 + 18 = 24dp in single-line, 6 + 26 = 32dp in dual-line)
             let art_right = if dual_height_active { 32.0 } else { 24.0 };
             let width = match (&self.lyric_current, cfg.lyrics_enabled) {
                 (LyricSlotOwned::Text(text), true) => {
@@ -2921,13 +2858,11 @@ impl IslandWindow {
         } else if self.expanded_target
             == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Calendar)
         {
-            // Extra-Large Expanded Tier (1.5x Clipboard = 1.77x expanded_width x 261dp)
             let cw = (cfg.expanded_width * 1.18 * 1.5).clamp(520.0, (mon_w_dip - 32.0).max(520.0));
             (cw, 261.0, 28.0)
         } else if self.expanded_target
             == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
         {
-            // Large Expanded Tier (1.18x expanded_width x 174dp)
             let cw = (cfg.expanded_width * 1.18).clamp(360.0, (mon_w_dip - 32.0).max(360.0));
             (cw, 174.0, 28.0)
         } else if matches!(self.expanded_target, crate::widgets::ExpandedTarget::Widget(_)) {
@@ -2967,7 +2902,6 @@ impl IslandWindow {
             (compact_width, compact_height, compact_radius, 0.0)
         };
         if side_media_expanded && self.dragging_seek {
-            // A changing lyric must not move the endpoints under the captured pointer.
             target_w = self.width_spring.target;
         }
 
@@ -2994,7 +2928,6 @@ impl IslandWindow {
         self.composition.set_root_opacity(passthrough_opacity);
 
         let was_morph_active = self.is_morph_active();
-        // Always animate island size/morph changes with springs so no resize ever snaps.
         let a1 = self.width_spring.update(dt, 0.05);
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
@@ -3027,7 +2960,6 @@ impl IslandWindow {
             && !cfg.performance_mode
         {
             self.toast_started_at.map(|started| {
-                // Finish 50ms before the 5.0s toast closes for harmonious completion
                 let anim_dur = 5.0 - 0.050;
                 (started.elapsed().as_secs_f32() / anim_dur).clamp(0.0, 1.0)
             })
@@ -3069,8 +3001,6 @@ impl IslandWindow {
         }
         self.dirty = false;
 
-        // Grow canvas generously when a super-long lyric exceeds current width, and only shrink
-        // back after 15s of settled smaller width so SwapChain ResizeBuffers NEVER flashes mid-song!
         let max_canvas_w = if side_mode {
             side_canvas_limit.max(SIDE_CANVAS_W)
         } else if has_active_lyric_slot {
@@ -3158,8 +3088,6 @@ impl IslandWindow {
         if self.needs_gpu_recovery {
             return;
         }
-        // Shared geometry for the renderer, input region and desktop backdrop.
-        // Only cushion undershoot when shrinking from a larger width; NEVER teleport when growing!
         let w = if self.width_approaching_from_above {
             soften_undershoot(
                 self.width_spring.value,
@@ -3178,7 +3106,6 @@ impl IslandWindow {
             },
         );
         let h = if side_mode {
-            // Keep the shell at least as tall as the base unit while its height settles.
             self.height_spring.value.max(MINI_SIZE)
         } else if media.has_session {
             soften_undershoot(self.height_spring.value, compact_height, 3.0)
@@ -3322,7 +3249,6 @@ impl IslandWindow {
             None
         };
 
-        // 2. Render Direct2D GPU foreground + real WASAPI spectrum + blur morph transitions
         self.renderer.render(
             gpu,
             &self.dc,
@@ -3384,8 +3310,6 @@ impl IslandWindow {
             liquid_glass_prepass,
         );
 
-        // 3. Render outer Toast comet / meteor streaming border via native D3D11 HLSL shader
-        //    strictly OUTSIDE the pill silhouette (unclipped by Composition when active).
         if !side_mode && passthrough_opacity > 0.001 {
             if let Some(progress) = toast_comet_progress {
                 if progress < 1.0 {
@@ -3408,7 +3332,6 @@ impl IslandWindow {
             }
         }
 
-        // Detect & log any abnormal single-frame screen-space pill jump for flicker diagnosis
         if let Some(wr) = {
             let mut r = RECT::default();
             unsafe { GetWindowRect(self.hwnd, &mut r).ok().map(|_| r) }
@@ -3448,9 +3371,6 @@ impl IslandWindow {
             self.last_screen_pill = Some(cur);
         }
 
-        // Non-blocking Present(0, 0) for CreateSwapChainForComposition:
-        // DWM composites the surface on hardware VSync, and main() paces continuous animation
-        // with DwmFlush(). This guarantees wndproc / mouse / settings NEVER stall on Present!
         let present_hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
         if present_hr.is_err()
             && present_hr != DXGI_ERROR_DEVICE_REMOVED
@@ -3480,8 +3400,6 @@ impl IslandWindow {
             return;
         }
 
-        // Update FPS meter on a responsive 0.25s window; reset cleanly when waking from idle
-        // so prior idle time never dilutes the live interactive refresh rate readout.
         let win_elapsed = self.fps_window_start.elapsed().as_secs_f32();
         if self.fps_frames == 0 && win_elapsed > 0.15 {
             self.fps_window_start = Instant::now();
@@ -3537,7 +3455,6 @@ impl Drop for IslandWindow {
     }
 }
 
-/// Retains a visible rebound while keeping compact content within its available insets.
 pub(super) fn soften_undershoot(value: f32, rest: f32, room: f32) -> f32 {
     let distance = (rest - value).max(0.0);
     if distance == 0.0 {
@@ -3548,7 +3465,6 @@ pub(super) fn soften_undershoot(value: f32, rest: f32, room: f32) -> f32 {
 
 fn region_padding(composition: &IslandCompositionSurface, material: GlassMaterial) -> f32 {
     if material == GlassMaterial::Acrylic && composition.uses_hwnd_acrylic() {
-        // The legacy HWND material paints the entire region, so keep its envelope tight.
         0.0
     } else {
         0.5
@@ -3625,7 +3541,6 @@ fn idle_pill_dimensions(cfg: &AppConfig) -> (f32, f32, f32) {
     if cfg.island_position.is_side() {
         return (MINI_SIZE, MINI_SIZE, MINI_RADIUS);
     }
-    // Apple iOS Dynamic Island resting pill ratio is 126:37 (~3.41:1), scaled sleekly for desktop (26dp height)
     if cfg.idle_content == IdleContent::Xiaoyu {
         return (
             XIAOYU_COMPACT_REST_W,
@@ -3749,8 +3664,6 @@ mod pager_tests {
         pager.start(1, &sess_a);
         assert_eq!(pager.phase, PagePhase::WindUp);
 
-        // Even though SMTC already returned sess_b on frame 1 (16ms),
-        // displayed_media MUST stay frozen on sess_a during WindUp and Exit!
         for _ in 0..3 {
             assert!(pager.update(0.016, &sess_b, true));
             assert_eq!(pager.displayed_media(&sess_b).app_id, "cloudmusic.exe");
@@ -3758,7 +3671,6 @@ mod pager_tests {
             assert_eq!(pager.opacity, 1.0);
         }
 
-        // Advance through Exit: still frozen on sess_a until opacity reaches 0.0
         let mut saw_exit = false;
         let mut saw_zero_handoff = false;
         for _ in 0..20 {
@@ -3782,7 +3694,6 @@ mod pager_tests {
         assert!(saw_exit, "should pass through Exit phase");
         assert!(saw_zero_handoff, "should hand off at opacity == 0.0");
 
-        // Settle Enter spring cleanly to Idle
         for _ in 0..120 {
             if !pager.update(0.016, &sess_b, true) {
                 break;
@@ -3801,7 +3712,6 @@ mod pager_tests {
         let sess_b = mock_media("spotify.exe", "Song B");
 
         pager.start(-1, &sess_a);
-        // Advance through WindUp + Exit while SMTC still reports sess_a
         for _ in 0..20 {
             pager.update(0.010, &sess_a, true);
             if pager.phase == PagePhase::WaitSwap {
@@ -3811,12 +3721,10 @@ mod pager_tests {
         assert_eq!(pager.phase, PagePhase::WaitSwap);
         assert_eq!(pager.opacity, 0.0);
 
-        // Still waiting 30ms later while SMTC hasn't updated yet -> stays invisible
         pager.update(0.030, &sess_a, true);
         assert_eq!(pager.phase, PagePhase::WaitSwap);
         assert_eq!(pager.opacity, 0.0);
 
-        // Now sess_b arrives -> immediately enters from left (-42px)
         pager.update(0.010, &sess_b, true);
         assert_eq!(pager.phase, PagePhase::Enter);
         assert_eq!(pager.displayed_media(&sess_b).app_id, "spotify.exe");
@@ -3862,7 +3770,6 @@ mod pager_tests {
         cfg.set_widget_enabled(WidgetKind::Weather, true);
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         cfg.set_widget_enabled(WidgetKind::Network, true);
-        // Disable interaction on Resource -> excluded from paging; PageOnly on Network -> included!
         cfg.resource_expand_mode = crate::config::WidgetExpandMode::Disabled;
         cfg.network_expand_mode = crate::config::WidgetExpandMode::PageOnly;
         assert!(!cfg.can_direct_expand_widget(WidgetKind::Network));
@@ -3892,15 +3799,12 @@ mod pager_tests {
                 ExpandedPage::Widget(WidgetKind::Network),
             ]
         );
-        // Forward from Session A -> Session B -> Weather -> Network -> wraps to Session A
         assert_eq!(step_expanded_page(&pages, 0, 1), Some(&ExpandedPage::MediaSession("b.exe".into())));
         assert_eq!(step_expanded_page(&pages, 1, 1), Some(&ExpandedPage::Widget(WidgetKind::Weather)));
         assert_eq!(step_expanded_page(&pages, 2, 1), Some(&ExpandedPage::Widget(WidgetKind::Network)));
         assert_eq!(step_expanded_page(&pages, 3, 1), Some(&ExpandedPage::MediaSession("a.exe".into())));
-        // Backward from Weather -> Session B (last media session!)
         assert_eq!(step_expanded_page(&pages, 2, -1), Some(&ExpandedPage::MediaSession("b.exe".into())));
 
-        // Turning off global widget_expand_enabled keeps multi-session media paging but drops widgets
         cfg.widget_expand_enabled = false;
         let media_only = build_expanded_pages(&cfg, &media, false, false, ExpandedTarget::Base);
         assert_eq!(
@@ -3910,7 +3814,6 @@ mod pager_tests {
                 ExpandedPage::MediaSession("b.exe".into()),
             ]
         );
-        // 2-page asymmetric nav: page 0 shows only next; page 1 shows only prev
         assert_eq!(
             expanded_page_nav(&cfg, &media, false, false, ExpandedTarget::Base),
             (false, true)
@@ -3945,7 +3848,6 @@ mod pager_tests {
             (true, false)
         );
 
-        // Verify instant invisible handoff between Idle -> Weather without waiting for SMTC
         let mut pager = SessionPager::new(290.0, 0.34);
         pager.start_transition(
             1,
@@ -3984,9 +3886,7 @@ mod pager_tests {
             right: 1060,
             bottom: 150,
         };
-        // Stationary cursor on right wing stays inside bridge (with 3px pad)
         assert!(point_in_screen_rect(1170, 20, compact_wing, 3));
-        // Diagonal corridor inside left & right triangles stays retained while moving to expanded card
         assert!(point_in_expand_bridge(
             820,
             70,
@@ -4003,7 +3903,6 @@ mod pager_tests {
             false,
             3
         ));
-        // Below the diagonal hypotenuse exits the bridge cleanly
         assert!(!point_in_expand_bridge(
             750,
             120,
@@ -4020,7 +3919,6 @@ mod pager_tests {
             false,
             3
         ));
-        // Bottom island mirrors triangles upward
         let bottom_compact = RECT {
             left: 740,
             top: 1044,
@@ -4049,7 +3947,6 @@ mod pager_tests {
             true,
             3
         ));
-        // Pager outer 10dp keep-alive margin retains slight overshoot outside prev/next buttons
         let mut layout = renderer::IslandLayout::default();
         layout.pill = renderer::Rect {
             x: 100.0,
@@ -4074,7 +3971,6 @@ mod pager_tests {
         assert!(!point_in_pager_keep_margin(&layout, 88.0, 80.0, 10.0));
         assert!(!point_in_pager_keep_margin(&layout, 432.0, 80.0, 10.0));
         assert!(!point_in_pager_keep_margin(&layout, 95.0, 20.0, 10.0));
-        // Micro-jitter <= 3px does not clear collapse anchor, deliberate move >= 4px does
         assert!(!cursor_moved_beyond((1170, 20), (1172, 21), 4));
         assert!(cursor_moved_beyond((1170, 20), (1174, 20), 4));
     }
@@ -4121,8 +4017,6 @@ fn point_in_screen_rect(x: i32, y: i32, r: RECT, pad: i32) -> bool {
     x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad
 }
 
-/// Checks whether `(x, y)` lies inside the pre-expand compact pill footprint or the left/right
-/// diagonal safe triangles connecting the compact wings to the expanded card's outer corners.
 fn point_in_expand_bridge(
     x: i32,
     y: i32,
@@ -4184,7 +4078,6 @@ fn point_in_expand_bridge(
     false
 }
 
-/// Retains expanded state when the cursor overshoots up to `margin` DIPs outside a visible pager button.
 #[inline]
 fn point_in_pager_keep_margin(
     layout: &renderer::IslandLayout,

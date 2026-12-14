@@ -1,19 +1,3 @@
-//! Native Direct3D 11 Liquid Glass renderer + cropped DXGI Desktop Duplication backdrop capture.
-//!
-//! Optical SDF, squircle bevel refraction, chromatic dispersion, and dual-sided specular rim
-//! lighting are ported from `liquid-rust` 0.2.6 (<https://github.com/al1h3n/liquid-rust>),
-//! Copyright (c) 2026 al1h3n, dual-licensed under MIT OR Apache-2.0.
-//!
-//! Memory & performance architecture:
-//! - Reuses `GpuContext::d3d_device` (zero secondary GPU device, zero wgpu/naga overhead).
-//! - Precompiled SM 5.0 shader bytecode embedded via `build.rs` (zero runtime `d3dcompiler_47.dll`).
-//! - Renders directly into the existing composition SwapChain back buffer before Direct2D paints
-//!   foreground content (zero intermediate full-canvas output texture, zero extra blit).
-//! - Cropped 64px-bucketed `B8G8R8A8_UNORM` backdrop texture (~0.6-1.4 MB) fed by non-blocking
-//!   `IDXGIOutputDuplication::AcquireNextFrame(0)` with dirty-rect & move-rect intersection checks
-//!   so desktop activity outside the island triggers zero GPU copies and zero redraws.
-//! - Lazily allocated only when `GlassMaterial::LiquidGlass` is active and immediately released
-//!   when switching materials or hiding the island.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -54,14 +38,10 @@ use crate::logger;
 const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liquid_glass_vs.cso"));
 const PS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liquid_glass_ps.cso"));
 
-/// Minimum retry interval after DXGI Desktop Duplication loses access (UAC, lock screen, fullscreen).
 const DDA_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
-/// Periodic refresh interval for Windows HDR "SDR content brightness" slider changes.
 const SDR_WHITE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Extra margin (in DIP) captured around the active pill so strong edge bevel refraction (up to 100%)
-/// outside the pill silhouette always samples genuine desktop pixels without clamping artifacts.
 const CAPTURE_REACH_DIP: f32 = 48.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -160,8 +140,6 @@ impl GlassPipeline {
             device.CreatePixelShader(PS_BYTECODE, None, Some(&mut ps))?;
             let ps = ps.unwrap();
 
-            // D3D11_USAGE_DEFAULT + UpdateSubresource avoids AMD DX11's 2MB dynamic-rename heap
-            // on a tiny 112-byte constant buffer (inlined directly into the PM4 command stream).
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: size_of::<GlassConstants>() as u32,
                 Usage: D3D11_USAGE_DEFAULT,
@@ -230,7 +208,6 @@ struct OutputDuplicator {
 }
 
 impl OutputDuplicator {
-    /// HDR 模式下懶查詢並定期刷新 Windows「SDR 內容亮度」倍率；有變動時回傳 true。
     fn refresh_sdr_white(&mut self) -> bool {
         let first_check = self.sdr_white_checked_at.is_none();
         if let Some(t) = self.sdr_white_checked_at {
@@ -264,7 +241,6 @@ impl Drop for FrameGuard {
     }
 }
 
-/// Lazily-initialized D3D11 Liquid Glass renderer + cropped DXGI Desktop Duplication capturer.
 pub struct LiquidGlassEngine {
     d3d_ctx: Option<ID3D11DeviceContext>,
     pipeline: Option<GlassPipeline>,
@@ -315,12 +291,10 @@ impl LiquidGlassEngine {
             || self.backbuffer_rtv.is_some()
     }
 
-    /// Releases only the SwapChain back buffer RTV (must be called before `SwapChain::ResizeBuffers`).
     pub fn release_swap_chain_target(&mut self) {
         self.backbuffer_rtv = None;
     }
 
-    /// Releases all Liquid Glass GPU & duplication resources (called when switching away or hiding).
     pub fn release_resources(&mut self) {
         self.backbuffer_rtv = None;
         self.duplicator = None;
@@ -380,18 +354,11 @@ impl LiquidGlassEngine {
         self.backbuffer_rtv.clone()
     }
 
-    /// Invalidates the cached backdrop so the next poll forces a fresh crop copy
-    /// (e.g. right after enabling `WDA_EXCLUDEFROMCAPTURE` or moving the island).
     pub fn invalidate_backdrop(&mut self) {
         self.has_valid_bg = false;
         self.last_capture_rect = None;
     }
 
-    /// Queries the current island HWND screen rectangle and updates the cropped desktop backdrop
-    /// texture tightly around the active pill rect (+ refraction reach) via non-blocking DXGI
-    /// Desktop Duplication.
-    ///
-    /// Returns `BackdropUpdate::Updated` ONLY when desktop pixels behind the pill actually changed.
     pub fn poll_desktop_backdrop(
         &mut self,
         gpu: &GpuContext,
@@ -439,7 +406,6 @@ impl LiquidGlassEngine {
         let Some(ctx) = self.ensure_context(gpu) else {
             return BackdropUpdate::Unavailable;
         };
-        // HDR 模式下定期檢查使用者是否調整了 Windows「SDR 內容亮度」滑桿（SDR 螢幕零開銷）。
         let mut sdr_white_changed = false;
         if self.bg_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
             if let Some(dup) = self.duplicator.as_mut() {
@@ -474,9 +440,6 @@ impl LiquidGlassEngine {
             bottom: cap_rect.bottom - out_rect.top,
         };
 
-        // Right after DuplicateOutput() (e.g. exiting fullscreen), AcquireNextFrame often delivers
-        // an initial pointer-only / unpopulated frame with LastPresentTime == 0 whose desktop
-        // texture is all-black. Never copy that unpopulated surface; release it and retry briefly.
         let max_attempts = if !has_desktop_frame { 3 } else { 1 };
         for attempt in 0..max_attempts {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -501,8 +464,6 @@ impl LiquidGlassEngine {
                     }
                     if !frame_has_valid_desktop_image(has_desktop_frame, frame_info.LastPresentTime)
                     {
-                        // Unpopulated initial frame (LastPresentTime == 0 before any desktop
-                        // present). Drop _guard to release it and check for a real frame.
                         continue;
                     }
                     let rect_changed = self.last_capture_rect != Some(cap_rect);
@@ -604,7 +565,6 @@ impl LiquidGlassEngine {
             if point_in_rect(center_x, center_y, dup.desktop_rect) {
                 return true;
             }
-            // Island moved to a different monitor — rebind duplicator to the new output.
             self.duplicator = None;
             self.has_valid_bg = false;
             self.last_capture_rect = None;
@@ -653,8 +613,6 @@ impl LiquidGlassEngine {
             return false;
         };
 
-        // 優先使用 IDXGIOutput5::DuplicateOutput1 支援 HDR FP16 scRGB，避免 HDR 螢幕被強制降轉過曝；
-        // SDR 螢幕命中原生 B8G8R8A8_UNORM 不轉換，不支援 IDXGIOutput5 時退回舊版 DuplicateOutput。
         const SUPPORTED_FORMATS: [DXGI_FORMAT; 2] = [
             DXGI_FORMAT_R16G16B16A16_FLOAT,
             DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -766,9 +724,6 @@ impl LiquidGlassEngine {
         }
     }
 
-    /// Renders the Liquid Glass capsule directly onto the SwapChain back buffer (clearing the
-    /// back buffer to transparent first). Must be called BEFORE `dc.BeginDraw()` so Direct2D
-    /// composites foreground icons, lyrics, and controls seamlessly over the glass surface.
     #[allow(clippy::too_many_arguments)]
     pub fn render_to_swap_chain(
         &mut self,
@@ -838,8 +793,6 @@ impl LiquidGlassEngine {
         let half_w = pill_w * 0.5;
         let half_h = pill_h * 0.5;
         let corner_r = (corner_r_dip * scale).min(half_w).min(half_h).max(0.0);
-        // liquid-rust: depth clamped to half the shorter side so 28dp compact pills curve smoothly
-        // while expanded 142dp cards keep a calm flat interior with a crisp 26dp refractive bevel.
         let depth_px = (26.0 * scale).min(half_w.min(half_h)).max(1.0);
 
         let has_bg = self.has_valid_bg && self.bg_srv.is_some() && self.bg_tex_size.0 > 0;
@@ -876,14 +829,12 @@ impl LiquidGlassEngine {
             ],
             pill_rect: [pill_x + half_w, pill_y + half_h, half_w, half_h],
             shape_params: [corner_r, depth_px, scale, 2.0],
-            // Default 80% -> 1.16 refraction (noticeably richer than 0.72), 0% when toggle is off.
             optics: [
                 refract_s * 1.45,
                 refract_s * 0.28,
                 if has_bg { 1.0 } else { 0.0 },
                 if style.is_dark { 1.0 } else { 0.0 },
             ],
-            // bg_overlay_alpha, specular_strength, top/bottom inner rim, top/bottom crisp hairline
             lighting: [bg_alpha, spec_s, spec_s * 0.20, spec_s * 0.22],
             light_offset: [magnify, hdr_inv_sdr_white, canvas_to_bg_x, canvas_to_bg_y],
             bg_metrics: [
@@ -950,7 +901,6 @@ impl LiquidGlassEngine {
             ctx.PSSetSamplers(0, Some(&[Some(pipe.sampler.clone())]));
             ctx.Draw(3, 0);
 
-            // Unbind RTV & SRV cleanly so Direct2D can immediately bind the same SwapChain target.
             ctx.PSSetShaderResources(0, Some(&[None]));
             ctx.OMSetRenderTargets(None, None);
         }
@@ -1017,8 +967,6 @@ impl LiquidGlassEngine {
         self.set_test_backdrop_raw(gpu, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, width * 8, rgba_f16.as_ptr().cast(), sdr_white_scale);
     }
 }
-
-// ---------------------------------------------------------------- Win32 DisplayConfig (HDR SDR White Level)
 
 const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
 const DISPLAYCONFIG_GET_SOURCE_NAME: i32 = 1;
@@ -1166,7 +1114,6 @@ fn frame_touches_rect(
     move_buf: &mut Vec<DXGI_OUTDUPL_MOVE_RECT>,
 ) -> bool {
     if frame_info.LastPresentTime == 0 {
-        // Pointer-only update without desktop image presentation.
         return false;
     }
     if frame_info.TotalMetadataBufferSize == 0 {
@@ -1174,7 +1121,6 @@ fn frame_touches_rect(
     }
 
     unsafe {
-        // 1. Check move rects (both destination and source regions).
         let move_cap = (frame_info.TotalMetadataBufferSize as usize)
             / size_of::<DXGI_OUTDUPL_MOVE_RECT>().max(1);
         if move_cap > 0 {
@@ -1206,7 +1152,6 @@ fn frame_touches_rect(
             }
         }
 
-        // 2. Check dirty rects.
         let dirty_cap = (frame_info.TotalMetadataBufferSize as usize) / size_of::<RECT>().max(1);
         if dirty_cap > 0 {
             if dirty_buf.len() < dirty_cap {
@@ -1220,7 +1165,6 @@ fn frame_touches_rect(
             {
                 let count = (required as usize) / size_of::<RECT>();
                 if count == 0 {
-                    // No dirty rects despite LastPresentTime != 0 — conservatively skip only if move rects existed.
                     return false;
                 }
                 for &dirty in &dirty_buf[..count.min(dirty_buf.len())] {
@@ -1279,8 +1223,6 @@ mod tests {
         let gpu = GpuContext::new().expect("gpu");
         let w = 320u32;
         let h = 120u32;
-        // High-contrast vertical stripe backdrop (left half bright cyan, right half deep orange)
-        // plus horizontal grid lines so bevel Snell refraction is measurably verifiable.
         let mut bgra = vec![0u8; (w * h * 4) as usize];
         for y in 0..h {
             for x in 0..w {
@@ -1316,8 +1258,6 @@ mod tests {
         };
         let lum_of = |c: [u8; 4]| -> u32 { (c[0] as u32) + (c[1] as u32) + (c[2] as u32) };
 
-        // 1. Dark mode default: outside transparent, dark overlay darkens center vs bg_overlay=0,
-        //    top rim strictly brighter than bottom rim, and left/right edges get ZERO specular glare.
         let dark_default = readback(&mut engine, LiquidGlassStyle::default_for_theme(true));
         let dark_no_bg = readback(
             &mut engine,
@@ -1332,7 +1272,6 @@ mod tests {
         assert_eq!(px_of(&dark_default, 55, 60), [0, 0, 0, 0]);
         assert_eq!(px_of(&dark_default, 160, 60)[3], 255);
 
-        // Dark mode overlay must darken (NOT whiten!) the interior compared to bg_overlay_alpha=0.
         assert!(
             lum_of(px_of(&dark_default, 160, 60)) < lum_of(px_of(&dark_no_bg, 160, 60)),
             "dark overlay must darken interior: default={:?} vs no_bg={:?}",
@@ -1340,7 +1279,6 @@ mod tests {
             px_of(&dark_no_bg, 160, 60),
         );
 
-        // Top specular contribution must be strictly brighter than bottom specular contribution.
         let top_delta = lum_of(px_of(&dark_default, 160, 20))
             .saturating_sub(lum_of(px_of(&dark_no_spec, 160, 20)));
         let bot_delta = lum_of(px_of(&dark_default, 160, 99))
@@ -1350,7 +1288,6 @@ mod tests {
             "expected top_delta ({top_delta}) > bot_delta ({bot_delta}) > 0",
         );
 
-        // Left & right mid-edges must have ZERO specular glare (identical with specular ON vs OFF).
         assert_eq!(
             px_of(&dark_default, 61, 60),
             px_of(&dark_no_spec, 61, 60),
@@ -1362,7 +1299,6 @@ mod tests {
             "right edge must not receive specular border highlight",
         );
 
-        // Refraction 80% vs 0% must measurably bend the inner bevel across stripe boundaries.
         let no_refract = readback(
             &mut engine,
             LiquidGlassStyle { refraction_strength: 0.0, ..LiquidGlassStyle::default_for_theme(true) },
@@ -1375,8 +1311,6 @@ mod tests {
             "inner bevel refraction must displace background sampling across the bevel",
         );
 
-        // 1.12x magnifier must pull interior sampling inward toward pill center (at x=126, y=60,
-        // where bevel refraction is 0, 1.0x samples odd stripe 7 while 1.12x pulls into even stripe 8).
         let no_magnify = readback(
             &mut engine,
             LiquidGlassStyle { magnify_scale: 1.0, ..LiquidGlassStyle::default_for_theme(true) },
@@ -1511,7 +1445,6 @@ mod tests {
         };
         let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
 
-        // Phase A: Warm up shared D3D11/D2D driver baseline (600 standard pill frames, matching Xiaoyu bench).
         for i in 0..600u32 {
             unsafe {
                 dc.BeginDraw();
@@ -1560,7 +1493,6 @@ mod tests {
                 .unwrap();
             (rt, rtv.unwrap())
         };
-        // Simulate an already-resident DWM desktop texture in VRAM (GPU-to-GPU CopySubresourceRegion).
         let desktop_tex = unsafe {
             let mut dt: Option<ID3D11Texture2D> = None;
             gpu.d3d_device.CreateTexture2D(&rt_desc, None, Some(&mut dt)).unwrap();
@@ -1780,13 +1712,8 @@ mod tests {
 
     #[test]
     fn dda_rejects_unpopulated_initial_zero_present_time_frame() {
-        // Fresh OutputDuplicator before any desktop frame is presented: LastPresentTime == 0
-        // corresponds to an unpopulated all-black surface and must never be copied.
         assert!(!frame_has_valid_desktop_image(false, 0));
-        // Once DWM presents a real desktop frame, it is valid.
         assert!(frame_has_valid_desktop_image(false, 123_456));
-        // After at least one presented frame has populated the duplication surface, pointer-only
-        // updates (LastPresentTime == 0) still have a valid cached desktop surface for crop/resize.
         assert!(frame_has_valid_desktop_image(true, 0));
         assert!(frame_has_valid_desktop_image(true, 999_999));
     }

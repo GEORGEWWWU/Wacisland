@@ -296,7 +296,6 @@ pub struct Startup {
 }
 
 impl Startup {
-    /// Handle installer-only invocations before opening the configuration or taking the app mutex.
     pub fn from_args() -> Option<Self> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let arg = |index: usize| args.get(index).and_then(|arg| arg.to_str());

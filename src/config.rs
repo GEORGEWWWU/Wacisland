@@ -141,7 +141,6 @@ impl AutoHideAction {
     }
 }
 
-/// Upgrade the old idle-capsule switch without changing its saved behavior.
 fn deserialize_auto_hide_action<'de, D>(deserializer: D) -> Result<AutoHideAction, D::Error>
 where
     D: Deserializer<'de>,
@@ -251,7 +250,6 @@ pub enum LyricTransition {
     LineCarousel,
 }
 
-/// Accepts both the new list form and the legacy single-string form of manual SMTC sessions.
 fn deserialize_smtc_manual_source_ids<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -279,15 +277,15 @@ where
 #[serde(default)]
 pub struct AppConfig {
     pub material: GlassMaterial,
-    /// Empty means the Windows default UI font; otherwise an installed family name.
     pub ui_font_family: String,
-    /// Base size in px (9..=14); scales the existing WacDesign type scale uniformly.
     pub ui_font_size_px: u32,
     pub performance_mode: bool,
     pub blur_strength: f32,
     pub glass_opacity: f32,
     pub acrylic_border: bool,
     pub acrylic_border_opacity_percent: u32,
+    pub solid_border: bool,
+    pub solid_border_opacity_percent: u32,
     pub liquid_glass_bg_enabled: bool,
     pub liquid_glass_bg_opacity: f32,
     pub liquid_glass_specular_enabled: bool,
@@ -321,8 +319,6 @@ pub struct AppConfig {
     pub auto_hide_action: AutoHideAction,
     pub show_visualizer: bool,
     pub smtc_auto_select: bool,
-    /// Multiple target SMTC sessions. Legacy `smtc_manual_source_id` (single string) is
-    /// transparently upgraded to a one-element list for backward compatibility.
     #[serde(
         alias = "smtc_manual_source_id",
         deserialize_with = "deserialize_smtc_manual_source_ids"
@@ -346,11 +342,8 @@ pub struct AppConfig {
     pub lyrics_source_mode: LyricSourceMode,
     pub lyrics_manual_source: LyricSource,
     pub lyric_transition: LyricTransition,
-    /// Remembered non-carousel transition restored automatically when dual-line lyrics is turned off.
     pub lyric_transition_fallback: LyricTransition,
-    // Functional widgets on the island (abstract, extensible, FIFO + manual ordering)
     pub widget_order: Vec<WidgetKind>,
-    /// Settings navigation order, including disabled widgets; independent of island layout.
     pub sidebar_order: Vec<WidgetKind>,
     pub resource_widget_enabled: bool,
     #[serde(
@@ -426,6 +419,8 @@ impl Default for AppConfig {
             glass_opacity: ACRYLIC_TINT_OPACITY_MIN,
             acrylic_border: true,
             acrylic_border_opacity_percent: 30,
+            solid_border: false,
+            solid_border_opacity_percent: 10,
             liquid_glass_bg_enabled: true,
             liquid_glass_bg_opacity: LIQUID_GLASS_BG_OPACITY_DEFAULT,
             liquid_glass_specular_enabled: true,
@@ -441,7 +436,6 @@ impl Default for AppConfig {
             target_monitor_id: String::new(),
             top_offset: 10.0,
             bottom_offset: 10.0,
-            // Apple iOS Dynamic Island media proportions scaled for desktop
             expanded_width: 295.0,
             auto_scale: true,
             manual_scale_percent: 100,
@@ -540,12 +534,10 @@ impl AppConfig {
         }
     }
 
-    /// True if hovering/clicking this widget on the compact pill directly opens its expanded card.
     pub fn can_direct_expand_widget(&self, kind: WidgetKind) -> bool {
         self.widget_expand_enabled && self.widget_expand_mode_for(kind) == WidgetExpandMode::Expandable
     }
 
-    /// True if this widget can be reached by paging between expanded cards.
     pub fn can_page_widget(&self, kind: WidgetKind) -> bool {
         self.widget_expand_enabled
             && matches!(
@@ -562,9 +554,6 @@ impl AppConfig {
         }
     }
 
-    /// Effective lyric transition mode: Performance Mode forces Slide-only (no blur);
-    /// Dual-line mode locks to LineCarousel; disabling dual-line lyrics automatically restores
-    /// the previous non-carousel transition.
     pub fn effective_lyric_transition(&self) -> LyricTransition {
         if self.performance_mode {
             LyricTransition::Slide
@@ -581,7 +570,6 @@ impl AppConfig {
         }
     }
 
-    /// Resolves whether Dark theme is currently active (following Windows system theme when Auto).
     pub fn is_dark_effective(&self) -> bool {
         match self.theme_mode {
             ThemeMode::Dark => true,
@@ -589,9 +577,7 @@ impl AppConfig {
             ThemeMode::Auto => crate::gfx::system_uses_dark_theme(),
         }
     }
-    /// Portable config path next to Wacisland.exe (never touches C: when portable).
     pub fn config_path() -> PathBuf {
-        // Pin the portable directory before an updater renames the running executable.
         static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         PATH.get_or_init(|| {
             if let Ok(mut exe) = std::env::current_exe() {
@@ -651,13 +637,11 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
-        // Keep the custom font inside the fixed island height envelope.
         self.ui_font_family = self.ui_font_family.trim().to_string();
         self.ui_font_size_px = self
             .ui_font_size_px
             .clamp(UI_FONT_SIZE_PX_MIN, UI_FONT_SIZE_PX_MAX);
 
-        // Keep manual SMTC targets unique and non-empty (case-insensitive AUMIDs).
         let mut seen_ids = HashSet::new();
         self.smtc_manual_source_ids.retain(|id| {
             let trimmed = id.trim();
@@ -674,6 +658,8 @@ impl AppConfig {
         let step = ACRYLIC_BORDER_OPACITY_STEP;
         self.acrylic_border_opacity_percent =
             (self.acrylic_border_opacity_percent.min(100) + step / 2) / step * step;
+        self.solid_border_opacity_percent =
+            (self.solid_border_opacity_percent.min(100) + step / 2) / step * step;
         self.liquid_glass_bg_opacity = if self.liquid_glass_bg_opacity.is_finite() {
             (self
                 .liquid_glass_bg_opacity
@@ -722,7 +708,6 @@ impl AppConfig {
         self.manual_scale_percent = match self.manual_scale_percent {
             100 | 125 | 150 | 175 | 200 | 225 | 250 => self.manual_scale_percent,
             v => {
-                // Snap to nearest valid Windows DPI scale percentage
                 let steps = [100u32, 125, 150, 175, 200, 225, 250];
                 *steps
                     .iter()
@@ -764,8 +749,6 @@ impl AppConfig {
         }
     }
 
-    /// Toggles a functional widget and maintains FIFO registration order:
-    /// enabling appends to the right end of active widgets; disabling removes it.
     pub fn set_widget_enabled(&mut self, kind: WidgetKind, enabled: bool) {
         match kind {
             WidgetKind::Resource => self.resource_widget_enabled = enabled,
@@ -785,8 +768,6 @@ impl AppConfig {
         self.sync_widget_order();
     }
 
-    /// Reconciles `widget_order` so it contains every enabled widget exactly once
-    /// while preserving user-chosen order.
     pub fn sync_widget_order(&mut self) {
         let mut deduped = Vec::with_capacity(self.widget_order.len());
         for &w in &self.widget_order {
@@ -802,7 +783,6 @@ impl AppConfig {
         self.widget_order = deduped;
     }
 
-    /// Returns `(1-based position, total enabled)` for a widget if it is currently enabled.
     pub fn widget_order_position(&self, kind: WidgetKind) -> Option<(usize, usize)> {
         let total = self.widget_order.len();
         self.widget_order
@@ -811,7 +791,6 @@ impl AppConfig {
             .map(|idx| (idx + 1, total))
     }
 
-    /// Moves an enabled widget left (`delta < 0`) or right (`delta > 0`) in `widget_order`.
     pub fn move_widget_order(&mut self, kind: WidgetKind, delta: i32) -> bool {
         self.sync_widget_order();
         let Some(idx) = self.widget_order.iter().position(|&w| w == kind) else {
@@ -929,7 +908,6 @@ mod tests {
 
     #[test]
     fn auto_hide_action_handles_play_pause_stop_and_absent_sessions() {
-        // No session, a paused/stopped session, a playing session, inconsistent stale play flag.
         let states = [(false, false), (true, false), (true, true), (false, true)];
         for (action, expected) in [
             (AutoHideAction::SwitchToIdle, [true, true, true, true]),
@@ -973,11 +951,9 @@ mod tests {
         assert_eq!(cfg.lyrics_source_mode, LyricSourceMode::Auto);
         assert_eq!(cfg.lyrics_manual_source, LyricSource::QqMusic);
         assert_eq!(cfg.lyric_transition, LyricTransition::SlideBlur);
-        // Dual-line lyrics mode locks effective transition to LineCarousel
         cfg.dual_line_lyrics = true;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::LineCarousel);
 
-        // Disabling dual-line lyrics restores single-line transition selection
         cfg.dual_line_lyrics = false;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::SlideBlur);
 
@@ -1103,17 +1079,14 @@ mod tests {
         assert!(cfg.can_direct_expand_widget(WidgetKind::Network));
         assert!(cfg.can_direct_expand_widget(WidgetKind::Weather));
 
-        // PageOnly: no direct compact expand, but still participates in paging
         cfg.network_expand_mode = WidgetExpandMode::PageOnly;
         assert!(!cfg.can_direct_expand_widget(WidgetKind::Network));
         assert!(cfg.can_page_widget(WidgetKind::Network));
 
-        // Disabled: neither direct expand nor paging
         cfg.weather_expand_mode = WidgetExpandMode::Disabled;
         assert!(!cfg.can_direct_expand_widget(WidgetKind::Weather));
         assert!(!cfg.can_page_widget(WidgetKind::Weather));
 
-        // Global toggle off disables both direct expand and paging for all widgets
         cfg.widget_expand_enabled = false;
         assert!(!cfg.can_direct_expand_widget(WidgetKind::Resource));
         assert!(!cfg.can_page_widget(WidgetKind::Resource));
@@ -1127,7 +1100,6 @@ mod tests {
         assert_eq!(parsed.network_expand_mode, WidgetExpandMode::PageOnly);
         assert_eq!(parsed.weather_expand_mode, WidgetExpandMode::Disabled);
 
-        // Legacy bool alias backward compatibility
         let legacy: AppConfig = serde_json::from_str(
             r#"{"resource_expand_enabled":false,"weather_expand_enabled":true}"#,
         )
@@ -1141,19 +1113,16 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert!(cfg.widget_order.is_empty());
 
-        // Enable Network first, then Resource -> Network appears first
         cfg.set_widget_enabled(WidgetKind::Network, true);
         cfg.set_widget_enabled(WidgetKind::Resource, true);
         assert_eq!(cfg.widget_order, vec![WidgetKind::Network, WidgetKind::Resource]);
         assert_eq!(cfg.widget_order_position(WidgetKind::Network), Some((1, 2)));
         assert_eq!(cfg.widget_order_position(WidgetKind::Resource), Some((2, 2)));
 
-        // Move Resource left (<) -> swaps ahead of Network
         assert!(cfg.move_widget_order(WidgetKind::Resource, -1));
         assert_eq!(cfg.widget_order, vec![WidgetKind::Resource, WidgetKind::Network]);
         assert!(!cfg.move_widget_order(WidgetKind::Resource, -1));
 
-        // Round-trip JSON preserves styles and order
         cfg.resource_style = ResourceWidgetStyle::Bars;
         cfg.network_style = NetworkWidgetStyle::Meter;
         let json = serde_json::to_string(&cfg).expect("serialize widgets");
@@ -1163,7 +1132,6 @@ mod tests {
         assert_eq!(parsed.resource_style, ResourceWidgetStyle::Bars);
         assert_eq!(parsed.network_style, NetworkWidgetStyle::Meter);
 
-        // Disabling removes from order; re-enabling appends at the right end
         parsed.set_widget_enabled(WidgetKind::Resource, false);
         assert_eq!(parsed.widget_order, vec![WidgetKind::Network]);
         parsed.set_widget_enabled(WidgetKind::Resource, true);

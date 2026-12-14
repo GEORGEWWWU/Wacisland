@@ -12,42 +12,24 @@ use crate::config::IslandPosition;
 const MONITORINFOF_PRIMARY: u32 = 1;
 const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
 
-/// Physical/logical monitor descriptor used as the unified anchor for positioning,
-/// DPI scaling, fullscreen detection, refresh pacing, and future drag-positioning.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayInfo {
-    /// Stable monitor identifier across re-indexing/hot-plug (PnP device interface / DeviceID,
-    /// falling back to GDI device name such as `\\.\DISPLAY1`).
     pub id: String,
-    /// GDI device name (`\\.\DISPLAY1`, `\\.\DISPLAY2`, ...).
     pub device_name: String,
-    /// Raw `HMONITOR` handle value (0 for synthetic fallback).
     pub hmon_raw: isize,
-    /// Full monitor bounds in virtual-screen physical pixels.
     pub screen: RECT,
-    /// Monitor work area (excluding taskbar/appbars) in physical pixels.
     pub work: RECT,
-    /// Effective per-monitor DPI (e.g. 96, 120, 144, 192).
     pub dpi: f32,
-    /// Active hardware refresh rate in Hz (clamped to 24..=500, default 60).
     pub refresh_hz: u32,
-    /// Whether this monitor is currently the Windows primary display.
     pub is_primary: bool,
-    /// 1-based deterministic display index (primary = 1, then left-to-right, top-to-bottom).
     pub index: usize,
-    /// Compact human-readable label for the settings dropdown.
     pub label: String,
 }
 
-/// Resolution result for a requested `target_monitor_id`.
 #[derive(Debug, Clone)]
 pub struct ResolvedMonitor {
-    /// The monitor currently hosting the island.
     pub active: DisplayInfo,
-    /// Current primary monitor refresh rate in Hz (used to coordinate DWM vs target pacing).
     pub primary_refresh_hz: u32,
-    /// True when the user configured a specific monitor ID that is currently disconnected,
-    /// so Wacisland temporarily fell back to the primary display while remembering the ID.
     pub fell_back_to_primary: bool,
 }
 
@@ -68,7 +50,6 @@ impl DisplayInfo {
         (self.screen.bottom - self.screen.top).max(1)
     }
 
-    /// Computes the island HWND top-left pixel coordinates anchored to this monitor.
     pub fn anchor(&self, position: IslandPosition, width: i32, height: i32) -> (i32, i32) {
         let centered_x = self.screen.left + (self.width() - width) / 2;
         let middle_y = self.work.top + (self.work.bottom - self.work.top - height) / 2;
@@ -80,7 +61,6 @@ impl DisplayInfo {
         }
     }
 
-    /// Refreshes the monitor's current effective DPI from Windows, falling back to the cached value.
     pub fn query_live_dpi(&self) -> f32 {
         if let Some(hmon) = self.hmonitor() {
             if let Some(dpi) = query_monitor_dpi(hmon) {
@@ -119,8 +99,6 @@ impl DisplayInfo {
     }
 }
 
-/// Enumerates all currently connected monitors in deterministic order:
-/// primary first, then left-to-right, then top-to-bottom.
 pub fn enumerate_monitors() -> Vec<DisplayInfo> {
     let mut monitors: Vec<DisplayInfo> = Vec::with_capacity(4);
     unsafe {
@@ -145,16 +123,11 @@ pub fn enumerate_monitors() -> Vec<DisplayInfo> {
     monitors
 }
 
-/// Resolves `target_monitor_id` against the currently connected monitors.
-/// - Empty `target_monitor_id` -> always selects the primary monitor (`fell_back_to_primary = false`).
-/// - Non-empty `target_monitor_id` -> matches by stable ID (case-insensitive) or GDI device name;
-///   if disconnected, falls back to primary with `fell_back_to_primary = true` without mutating config.
 pub fn resolve_target_monitor(target_monitor_id: &str) -> ResolvedMonitor {
     let monitors = enumerate_monitors();
     resolve_monitor_from_list(&monitors, target_monitor_id)
 }
 
-/// Pure selection logic separated for deterministic unit testing.
 pub fn resolve_monitor_from_list(
     monitors: &[DisplayInfo],
     target_monitor_id: &str,
@@ -194,8 +167,6 @@ pub fn resolve_monitor_from_list(
     }
 }
 
-/// Builds `(id, label)` choices for the settings dropdown.
-/// Entry 0 is always `("", "跟随主显示器")`, followed by every detected monitor.
 pub fn monitor_dropdown_choices() -> Vec<(String, String)> {
     let monitors = enumerate_monitors();
     let mut choices = Vec::with_capacity(monitors.len() + 1);
@@ -337,8 +308,6 @@ fn query_refresh_hz(device_w: &[u16; 32]) -> u32 {
 
 fn query_stable_monitor_id(device_w: &[u16; 32]) -> Option<String> {
     unsafe {
-        // First try EDD_GET_DEVICE_INTERFACE_NAME for a unique PnP interface path
-        // that survives display re-indexing across hot-plugs.
         let mut dd = DISPLAY_DEVICEW {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
@@ -357,7 +326,6 @@ fn query_stable_monitor_id(device_w: &[u16; 32]) -> Option<String> {
             }
         }
 
-        // Fallback to standard DeviceID (e.g. `MONITOR\DELA15B\{...}\0001`).
         let mut dd_plain = DISPLAY_DEVICEW {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
@@ -429,26 +397,22 @@ mod tests {
         assert_eq!(dual[1].index, 2);
         assert_eq!(dual[1].label, "显示器 2 · 副屏 (1920×1080 · 60Hz)");
 
-        // 1) Empty ID -> primary, no fallback
         let r_auto = resolve_monitor_from_list(&dual, "");
         assert_eq!(r_auto.active.id, "PNP-PRI");
         assert!(!r_auto.fell_back_to_primary);
         assert_eq!(r_auto.primary_refresh_hz, 280);
 
-        // 2) Explicitly selected secondary monitor
         let r_sec = resolve_monitor_from_list(&dual, "PNP-SEC");
         assert_eq!(r_sec.active.id, "PNP-SEC");
         assert!(!r_sec.fell_back_to_primary);
         assert_eq!(r_sec.active.dpi, 96.0);
         assert_eq!(r_sec.active.refresh_hz, 60);
 
-        // 3) Secondary unplugged -> automatically falls back to primary while remembering ID
         let single = vec![dual[0].clone()];
         let r_unplugged = resolve_monitor_from_list(&single, "PNP-SEC");
         assert_eq!(r_unplugged.active.id, "PNP-PRI");
         assert!(r_unplugged.fell_back_to_primary);
 
-        // 4) Secondary replugged (even with a different GDI device name) -> automatically restores
         let mut replugged = vec![
             dual[0].clone(),
             mock_display("PNP-SEC", r"\\.\DISPLAY3", -1920, 1920, 1080, 120.0, 144, false),
@@ -459,7 +423,6 @@ mod tests {
         assert!(!r_restored.fell_back_to_primary);
         assert_eq!(r_restored.active.dpi, 120.0);
         assert_eq!(r_restored.active.refresh_hz, 144);
-        // Anchor on negative-X left secondary monitor
         assert_eq!(r_restored.active.anchor(IslandPosition::Top, 680, 220), (-1300, 0));
         assert_eq!(r_restored.active.anchor(IslandPosition::Right, 200, 300), (-200, 370));
     }

@@ -1,6 +1,5 @@
 use super::SettingsTab;
 
-// Settings in page/row order; visible() mirrors the page render conditions.
 pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (
         SettingsTab::General,
@@ -68,6 +67,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         SettingsTab::Appearance,
         "亚克力边框",
         "调节灵动岛白色描边的透明度",
+    ),
+    (
+        SettingsTab::Appearance,
+        "外边框",
+        "调节实体纯色灵动岛外轮廓描边的开关与透明度",
     ),
     (
         SettingsTab::Appearance,
@@ -391,8 +395,6 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::WidgetCalendar, "组件排序", "灵动岛组件显示顺序"),
 ];
 
-/// Visibility means rendered on the page, including rows reached by scrolling.
-/// A disabled control is still visible; do not confuse it with an omitted row.
 pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &str) -> bool {
     use crate::config::{GlassMaterial, IdleContent, IslandPosition, LyricSourceMode, ToastSound};
     use crate::weather::WeatherProvider;
@@ -401,12 +403,10 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
         (SettingsTab::General, "提示音音量") => {
             cfg.toast_enabled && cfg.toast_sound != ToastSound::Mute
         }
-        (SettingsTab::Appearance, "亚克力模糊强度" | "亚克力着墨浓度") => {
+        (SettingsTab::Appearance, "亚克力模糊强度" | "亚克力着墨浓度" | "亚克力边框") => {
             cfg.material == GlassMaterial::Acrylic
         }
-        (SettingsTab::Appearance, "亚克力边框" | "外边框") => {
-            matches!(cfg.material, GlassMaterial::Acrylic | GlassMaterial::Solid)
-        }
+        (SettingsTab::Appearance, "外边框") => cfg.material == GlassMaterial::Solid,
         (SettingsTab::Appearance, "背景叠层" | "上下高光" | "内边缘折射" | "放大镜效果") => {
             cfg.material == GlassMaterial::LiquidGlass
         }
@@ -489,7 +489,6 @@ mod tests {
     }
 }
 
-/// Two soft pulses, followed by a complete fade; never leaves a border behind.
 pub(super) fn highlight_alpha(age: f32) -> f32 {
     if !(0.0..1.6).contains(&age) {
         return 0.0;
@@ -528,7 +527,11 @@ mod visibility_tests {
             cfg.material = material;
             assert_eq!(
                 visible(&cfg, SettingsTab::Appearance, "亚克力边框"),
-                matches!(material, GlassMaterial::Acrylic | GlassMaterial::Solid)
+                material == GlassMaterial::Acrylic
+            );
+            assert_eq!(
+                visible(&cfg, SettingsTab::Appearance, "外边框"),
+                material == GlassMaterial::Solid
             );
             assert_eq!(
                 visible(&cfg, SettingsTab::Appearance, "背景透明度"),

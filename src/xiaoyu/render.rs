@@ -16,11 +16,6 @@ use crate::xiaoyu::rig::{
     Affine2D, EYE_HALF_H, EYE_HALF_W, EYE_REST_X, EYE_REST_Y, HAND_RADIUS_X, HAND_RADIUS_Y,
 };
 
-/// Lazily-initialized, zero-per-frame-allocation Direct2D 1.3 vector path cache.
-/// Uses Direct2D's shared internal vertex buffer instead of 11 separate WDDM-aligned
-/// `GeometryRealization` GPU buffers, and replaces all runtime `DrawLine`/`DrawEllipse`
-/// calls with analytic `FillRoundedRectangle`/`FillEllipse` capsules to avoid extra
-/// driver stroke-widening pools.
 struct CachedXiaoyuGeos {
     body: ID2D1PathGeometry,
     sparkle: ID2D1PathGeometry,
@@ -45,7 +40,6 @@ impl XiaoyuRenderer {
         Self { geos: None }
     }
 
-    /// Releases cached GPU path geometries immediately when Xiaoyu is dormant or hidden.
     pub fn clear(&mut self) {
         self.geos = None;
     }
@@ -57,8 +51,6 @@ impl XiaoyuRenderer {
         self.geos.as_ref()
     }
 
-    /// Renders all 3 skeletal nodes (`LeftHand`, `RightHand`, `Body`), dynamic facial expression,
-    /// and external accent VFX with zero per-frame allocations.
     pub fn draw(
         &mut self,
         dc: &ID2D1DeviceContext5,
@@ -88,7 +80,6 @@ impl XiaoyuRenderer {
             let mut prev = Matrix3x2::default();
             dc.GetTransform(&mut prev);
 
-            // --- Node 1 & Node 2: Floating Left & Right Hands ---
             let hand_ellipse = D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: 0.0, y: 0.0 },
                 radiusX: HAND_RADIUS_X,
@@ -110,7 +101,6 @@ impl XiaoyuRenderer {
                 dc.FillEllipse(&hand_ellipse, brush);
             }
 
-            // --- Node 0: Body Silhouette + Locked Facial Expression ---
             let body_m = to_d2d(frame.rig.body) * prev;
             if !is_dark {
                 let outline_scale = Matrix3x2 {
@@ -144,7 +134,6 @@ impl XiaoyuRenderer {
                 body_fill,
             );
 
-            // Restore base transform for external accent VFX (never distorts Xiaoyu's silhouette)
             dc.SetTransform(&prev);
             draw_accent_vfx(dc, brush, geos, frame, is_dark, alpha, &prev);
             dc.SetTransform(&prev);
@@ -352,7 +341,6 @@ unsafe fn draw_face(
             );
         }
         Expression::Yawn => {
-            // Squeezed sleepy eyes (`︶ ︶`) + big organic opening/closing yawning `O` mouth
             draw_geom_at(dc, brush, &geos.arc_sleepy_eye, &geos.stroke_round, body_m, lx, ey + 0.02, 1.0, 0.095);
             draw_geom_at(dc, brush, &geos.arc_sleepy_eye, &geos.stroke_round, body_m, rx, ey + 0.02, 1.0, 0.095);
             let yawn_wave = (vfx_time * 1.35).sin().abs().powf(0.75);
@@ -366,7 +354,6 @@ unsafe fn draw_face(
                 },
                 brush,
             );
-            // Tiny subtle rosy sleep-blush
             brush.SetColor(&rgba(blush_pink.r, blush_pink.g, blush_pink.b, blush_pink.a * 0.72));
             for bx in [lx - 0.18, rx + 0.18] {
                 dc.FillEllipse(
@@ -412,7 +399,6 @@ unsafe fn draw_face(
     }
 }
 
-/// Draws an exact round-capped line segment using analytic `FillRoundedRectangle`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn draw_capsule_segment(

@@ -215,7 +215,6 @@ fn http_request(
         if previous.is_some_and(|f| f as usize == usize::MAX) {
             return None;
         }
-        // Ownership of CallbackState transfers to HANDLE_CLOSING callback.
         let _ = Box::into_raw(state);
 
         let header_wide: Vec<u16> = headers.encode_utf16().collect();
@@ -284,7 +283,6 @@ fn http_request(
     }
 }
 
-/// RFC 3986 percent-encoding for URL query parameters (zero external crates).
 pub fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for &b in input.as_bytes() {

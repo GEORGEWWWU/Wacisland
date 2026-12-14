@@ -26,13 +26,8 @@ const FFT_SIZE: usize = 2048;
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00AA00389B71}
 const SUBTYPE_IEEE_FLOAT_DATA1: u32 = 0x0000_0003;
 
-/// Real-time WASAPI system audio loopback spectrum analyzer.
-/// - Zero heap allocations in the audio/FFT hot loop
-/// - Lock-free atomic 5-band output (lowest bass on left -> highest treble on right)
-/// - Auto-suspends audio capture when paused/idle or visualizer disabled (0% idle CPU)
 pub struct AudioSpectrum {
     bands: Arc<[AtomicU32; SPECTRUM_BANDS]>,
     active: Arc<AtomicBool>,
@@ -86,7 +81,6 @@ impl AudioSpectrum {
         }
     }
 
-    /// Lock-free read of the 5 normalized real-time frequency bands (0.0..=1.0, low -> high).
     #[inline]
     pub fn levels(&self) -> [f32; SPECTRUM_BANDS] {
         [
@@ -201,7 +195,6 @@ impl CaptureSession {
             let sample_rate = wf.nSamplesPerSec.max(8000);
             let fmt = detect_sample_fmt(fmt_ptr, &wf);
 
-            // 25ms shared loopback buffer (250,000 * 100ns)
             let init_res = client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -256,7 +249,6 @@ unsafe fn detect_sample_fmt(ptr: *const WAVEFORMATEX, wf: &WAVEFORMATEX) -> Samp
         return SampleFmt::I16;
     }
     if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf.cbSize >= 22 {
-        // SubFormat GUID starts at offset 24 bytes into WAVEFORMATEXTENSIBLE (18 + 6)
         let sub_data1 = *((ptr as *const u8).add(24) as *const u32);
         if sub_data1 == SUBTYPE_IEEE_FLOAT_DATA1 {
             return SampleFmt::F32;
@@ -281,8 +273,6 @@ fn wasapi_worker(
         return;
     }
 
-    // Precomputed Hann window + zero-allocation 2048-pt FFT ring/work buffers
-    // (~23.4 Hz/bin at 48 kHz -> accurate sub-bass & bass resolution!)
     let mut hann = vec![0.0f32; FFT_SIZE];
     for (i, w) in hann.iter_mut().enumerate() {
         *w = 0.5 * (1.0 - (2.0 * PI * (i as f32) / (FFT_SIZE as f32 - 1.0)).cos());
@@ -320,7 +310,6 @@ fn wasapi_worker(
             match EndpointNotifications::register(Arc::clone(&output_changed)) {
                 Ok(subscription) => {
                     notifications = Some(subscription);
-                    // The default may have changed while registration was unavailable.
                     output_changed.store(true, Ordering::Release);
                 }
                 Err(err) => {
@@ -330,7 +319,6 @@ fn wasapi_worker(
             }
         }
 
-        // Consume the notification before opening so changes during open stay pending.
         if output_changed.swap(false, Ordering::AcqRel) && session.take().is_some() {
             logger::info("AUDIO", "Default audio output changed; reopening WASAPI loopback");
         }
@@ -433,14 +421,12 @@ fn wasapi_worker(
 
             if !device_lost {
                 if got_audio {
-                    // Remove DC offset before Hann windowing so low-frequency bin 1 stays clean
                     let mut dc_sum = 0.0f32;
                     for &s in ring.iter() {
                         dc_sum += s;
                     }
                     let dc_mean = dc_sum / (FFT_SIZE as f32);
 
-                    // Copy circular ring into windowed FFT input (oldest -> newest)
                     for i in 0..FFT_SIZE {
                         let idx = (ring_pos + i) & (FFT_SIZE - 1);
                         re[i] = (ring[idx] - dc_mean) * hann[i];
@@ -449,9 +435,6 @@ fn wasapi_worker(
                     fft_radix2(&mut re, &mut im, &twiddles);
 
                     let bin_hz = (cap.sample_rate as f32) / (FFT_SIZE as f32);
-                    // 5 true logarithmic bands: leftmost = deepest sub-bass, rightmost = highest treble.
-                    // Pink-noise perceptual gains compensate natural -3dB/octave music roll-off so
-                    // mid-range energy does not peg the bass bar and treble remains lively.
                     let ranges: [(f32, f32, f32); SPECTRUM_BANDS] = [
                         (20.0, 90.0, 0.52),     // 0: Sub-bass & Kick (leftmost)
                         (90.0, 260.0, 0.88),    // 1: Bass & Low-mid
@@ -485,7 +468,6 @@ fn wasapi_worker(
                         }
                     }
 
-                    // Adaptive AGC peak tracker (fast rise, gentle fall)
                     if frame_max > peak_agc {
                         peak_agc = peak_agc * 0.62 + frame_max * 0.38;
                     } else {
@@ -494,7 +476,6 @@ fn wasapi_worker(
 
                     for i in 0..SPECTRUM_BANDS {
                         let norm = (raw_bands[i] / peak_agc).clamp(0.0, 1.0);
-                        // Fast attack, silky decay
                         if norm > smooth[i] {
                             smooth[i] = smooth[i] * 0.36 + norm * 0.64;
                         } else {
@@ -503,7 +484,6 @@ fn wasapi_worker(
                         bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
                     }
                 } else {
-                    // Silence decay
                     for i in 0..SPECTRUM_BANDS {
                         smooth[i] *= 0.80;
                         if smooth[i] < 0.01 {
@@ -523,7 +503,6 @@ fn wasapi_worker(
             }
             thread::park_timeout(Duration::from_millis(250));
         } else {
-            // A new spectrum sample for each ambient frame is sufficient.
             thread::park_timeout(Duration::from_millis(16));
         }
     }
@@ -535,10 +514,8 @@ fn wasapi_worker(
     }
 }
 
-/// Zero-allocation in-place Radix-2 Cooley-Tukey FFT (`re.len()` must be power of 2).
 fn fft_radix2(re: &mut [f32], im: &mut [f32], twiddles: &[(f32, f32)]) {
     let n = re.len();
-    // Bit-reversal permutation
     let mut j = 0usize;
     for i in 1..n {
         let mut bit = n >> 1;
@@ -601,7 +578,6 @@ mod tests {
                 .unwrap();
             assert!(!changed.load(Ordering::Acquire));
 
-            // Windows supplies a null endpoint ID when there is no default device left.
             callback
                 .OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null())
                 .unwrap();

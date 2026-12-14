@@ -1,4 +1,3 @@
-/// Analytic damped spring for Dynamic Island morphing.
 #[derive(Debug, Clone, Copy)]
 pub struct Spring {
     pub value: f32,
@@ -24,7 +23,6 @@ impl Spring {
     }
 
     pub fn set_tuning(&mut self, stiffness: f32, bounce: f32) {
-        // Stiffness controls the natural frequency. Bounce reduces the damping ratio.
         self.frequency = stiffness.sqrt();
         let damping_ratio = 1.0 - bounce;
         self.decay = self.frequency * damping_ratio;
@@ -45,7 +43,6 @@ impl Spring {
             || self.velocity.abs() >= tolerance * self.frequency
     }
 
-    /// Evaluates the exact step from the current position and velocity, including after retargets.
     pub fn update(&mut self, dt: f32, tolerance: f32) -> bool {
         if self.is_active(tolerance) {
             let displacement = self.value - self.target;

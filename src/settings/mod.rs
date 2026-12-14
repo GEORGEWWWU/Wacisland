@@ -263,7 +263,12 @@ impl DropdownKind {
                 ThemeMode::Light => 2,
             },
             Self::AcrylicBorderOpacity => {
-                (cfg.acrylic_border_opacity_percent / ACRYLIC_BORDER_OPACITY_STEP) as usize
+                let pct = if cfg.material == GlassMaterial::Solid {
+                    cfg.solid_border_opacity_percent
+                } else {
+                    cfg.acrylic_border_opacity_percent
+                };
+                (pct / ACRYLIC_BORDER_OPACITY_STEP) as usize
             }
             Self::ManualScale => match cfg.manual_scale_percent {
                 125 => 1,
@@ -325,7 +330,6 @@ impl DropdownKind {
                 .unwrap_or(0),
             Self::TargetMonitor => 0,
             Self::SmtcSession => 0,
-            // Dynamic font list is resolved against SettingsWindow::font_choices.
             Self::UiFont => 0,
             Self::LyricSourceMode => {
                 if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
@@ -421,12 +425,19 @@ impl DropdownKind {
                 }
             }
             Self::AcrylicBorderOpacity => {
-                if cfg.material != GlassMaterial::Acrylic || idx >= self.options().len() {
+                if !matches!(cfg.material, GlassMaterial::Acrylic | GlassMaterial::Solid)
+                    || idx >= self.options().len()
+                {
                     return false;
                 }
                 let percent = idx as u32 * ACRYLIC_BORDER_OPACITY_STEP;
-                if cfg.acrylic_border_opacity_percent != percent {
-                    cfg.acrylic_border_opacity_percent = percent;
+                let target = if cfg.material == GlassMaterial::Solid {
+                    &mut cfg.solid_border_opacity_percent
+                } else {
+                    &mut cfg.acrylic_border_opacity_percent
+                };
+                if *target != percent {
+                    *target = percent;
                     return true;
                 }
             }
@@ -585,7 +596,6 @@ impl DropdownKind {
                     return false;
                 }
                 if cfg.dual_line_lyrics {
-                    // Dual-line lyrics mode only exposes and selects "逐句轮播"
                     if cfg.lyric_transition != LyricTransition::LineCarousel {
                         cfg.lyric_transition = LyricTransition::LineCarousel;
                         return true;
@@ -732,7 +742,6 @@ impl DropdownKind {
                     }
                 }
             }
-            // Handled by SettingsWindow::on_lbutton_down with dynamic/draft state.
             Self::UiFont | Self::CalendarRepeat | Self::CalendarDuration => {}
         }
         false
@@ -839,8 +848,13 @@ impl ResetField {
             Self::BlurStrength => cfg.blur_strength != def.blur_strength,
             Self::GlassOpacity => cfg.glass_opacity != def.glass_opacity,
             Self::AcrylicBorder => {
-                cfg.acrylic_border != def.acrylic_border
-                    || cfg.acrylic_border_opacity_percent != def.acrylic_border_opacity_percent
+                if cfg.material == GlassMaterial::Solid {
+                    cfg.solid_border != def.solid_border
+                        || cfg.solid_border_opacity_percent != def.solid_border_opacity_percent
+                } else {
+                    cfg.acrylic_border != def.acrylic_border
+                        || cfg.acrylic_border_opacity_percent != def.acrylic_border_opacity_percent
+                }
             }
             Self::LiquidGlassBg => {
                 cfg.liquid_glass_bg_enabled != def.liquid_glass_bg_enabled
@@ -1002,8 +1016,13 @@ impl ResetField {
             Self::BlurStrength => cfg.blur_strength = def.blur_strength,
             Self::GlassOpacity => cfg.glass_opacity = def.glass_opacity,
             Self::AcrylicBorder => {
-                cfg.acrylic_border = def.acrylic_border;
-                cfg.acrylic_border_opacity_percent = def.acrylic_border_opacity_percent;
+                if cfg.material == GlassMaterial::Solid {
+                    cfg.solid_border = def.solid_border;
+                    cfg.solid_border_opacity_percent = def.solid_border_opacity_percent;
+                } else {
+                    cfg.acrylic_border = def.acrylic_border;
+                    cfg.acrylic_border_opacity_percent = def.acrylic_border_opacity_percent;
+                }
             }
             Self::LiquidGlassBg => {
                 cfg.liquid_glass_bg_enabled = def.liquid_glass_bg_enabled;
@@ -1220,7 +1239,6 @@ pub enum ControlId {
     BtnUiFontSizePlus,
     Dropdown(DropdownKind),
     DropdownOption(DropdownKind, usize),
-    /// Reorder a selected SMTC session: (row index, -1 = move up, +1 = move down).
     SmtcSessionMove(usize, i32),
     ResetParam(ResetField),
     SliderTopOffset,
@@ -1249,8 +1267,6 @@ pub enum SettingsAction {
     CheckUpdates,
 }
 
-// All click mutations commit here, including early returns from dropdown/reset paths.
-// Sliders retain their existing one-write-on-release behavior.
 fn persist_click_change(action: SettingsAction, dragging_slider: bool, save: impl FnOnce()) {
     if matches!(action, SettingsAction::ConfigChanged) && !dragging_slider { save(); }
 }
@@ -1271,10 +1287,6 @@ mod persistence_tests {
     }
 }
 
-/// On-demand modern Fluent 2 / Glass Settings Window.
-/// Completely destroyed when closed -> 0 bytes resident RAM when idle!
-/// Builds all settings-window text formats from the current shared UI font.
-/// Kept in one place so a runtime font change can rebuild every cached format.
 fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 10]> {
     let display = windows_version().ui_display_font();
     let text = windows_version().ui_text_font();
@@ -1685,7 +1697,6 @@ impl SettingsWindow {
         if fps_i != self.last_tele_fps || priv_tenth.abs_diff(self.last_tele_priv_tenth) >= 3 {
             return true;
         }
-        // Avoid observer-effect redraw loops when idle trimming lowers working set.
         ws_tenth > self.last_tele_ws_tenth + 10
     }
 
@@ -1966,7 +1977,6 @@ impl SettingsWindow {
         if hit != ControlId::BtnResetDefaults {
             self.reset_confirm_pending = false;
         }
-        // Any click outside the dropdown family dismisses the popup.
         if !matches!(
             hit,
             ControlId::Dropdown(_)
@@ -1976,7 +1986,6 @@ impl SettingsWindow {
             self.open_dropdown = None;
         }
 
-        // Reorder a selected SMTC target; the popup stays open for further edits.
         if let ControlId::SmtcSessionMove(idx, delta) = hit {
             if let Some((source_id, _)) = self.smtc_session_choices.get(idx) {
                 if let Some(pos) = cfg
@@ -2003,10 +2012,7 @@ impl SettingsWindow {
             return SettingsAction::None;
         }
 
-        // If a dropdown popup is open, handle option selection or dismiss first
         if let ControlId::DropdownOption(kind, idx) = hit {
-            // Manual SMTC sessions are multi-select: toggling a row keeps the popup
-            // open so several targets can be picked in one pass.
             if kind == DropdownKind::SmtcSession {
                 if let Some((source_id, label)) = self.smtc_session_choices.get(idx) {
                     if let Some(pos) = cfg
@@ -2029,7 +2035,6 @@ impl SettingsWindow {
 
                     return SettingsAction::ConfigChanged;
                 }
-                // Clicking the empty-state placeholder dismisses the popup.
                 self.open_dropdown = None;
                 return SettingsAction::None;
             }
@@ -2300,8 +2305,11 @@ impl SettingsWindow {
                 SettingsAction::None
             }
             ControlId::ToggleAcrylicBorder => {
-                cfg.acrylic_border = !cfg.acrylic_border;
-
+                if cfg.material == GlassMaterial::Solid {
+                    cfg.solid_border = !cfg.solid_border;
+                } else {
+                    cfg.acrylic_border = !cfg.acrylic_border;
+                }
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLiquidGlassBg => {
@@ -2857,7 +2865,6 @@ impl SettingsWindow {
             Some(Rect { x: cx, y: 66.0, w: cw, h: 102.0 })
         } else { None });
         let Some(mut row) = located else {
-            // Conditional controls stay discoverable without silently changing user preferences.
             draw_text_s(&self.dc, "该设置在启用对应功能或选择相应模式后显示", &self.fmt_row_sub,
                 Rect { x: cx, y: 40.0, w: cw, h: 20.0 }, theme.text_secondary);
             if requested.elapsed().as_secs_f32() > 2.0 { self.search_highlight = None; }
@@ -2981,7 +2988,6 @@ impl SettingsWindow {
     }
 
     fn render_sidebar_features(&mut self, theme: Theme) {
-        // Draw the lifted row last, above siblings and their hit zones.
         let mut order = [WidgetKind::Resource; WidgetKind::COUNT];
         let mut n = 0;
         for &kind in &self.sidebar.order {
@@ -3020,7 +3026,6 @@ impl SettingsWindow {
         }
     }
 
-    /// Rebuilds cached DirectWrite formats when the shared UI font changed at runtime.
     fn refresh_text_formats(&mut self, gpu: &GpuContext) {
         let gen = crate::gfx::ui_font_generation();
         if self.font_gen == gen {
@@ -3107,7 +3112,6 @@ impl SettingsWindow {
             self.dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-            // Translucent Acrylic glass overlay tint (crisp 8dp rounded on Win10)
             let win_r = if windows_version().is_win11() { 0.0 } else { 8.0 };
             fill_rr(
                 &self.dc,
@@ -3121,7 +3125,6 @@ impl SettingsWindow {
                 theme.window_tint,
             );
 
-            // --- Floating Inset Sidebar Container (macOS Sequoia / Linear style) ---
             let rail = Rect { x: RAIL_INSET, y: RAIL_INSET, w: RAIL_W, h: SETTINGS_H_DIP - RAIL_INSET * 2.0 };
             let (sh1, sh2, rim) = if theme.dark {
                 (rgba(0.0, 0.0, 0.0, 0.16), rgba(0.0, 0.0, 0.0, 0.22), rgba(1.0, 1.0, 1.0, 0.055))
@@ -3133,13 +3136,11 @@ impl SettingsWindow {
             fill_rr(&self.dc, rail, 12.0, theme.rail_bg);
             stroke_rr(&self.dc, rail, 12.0, 1.0, rim);
 
-            // Draggable top titlebar hit zone
             self.zones.push(HitZone {
                 id: ControlId::TitleBar,
                 rect: Rect { x: 0.0, y: 0.0, w: SETTINGS_W_DIP - 80.0, h: 44.0 },
             });
 
-            // Minimal Luxury Brand Header inside floating rail (Icon + Name + Version Pill)
             let brand_cy = rail.y + 30.0;
             self.svg.draw(&self.dc, IconKind::Brand, rail.x + 22.0, brand_cy, 22.0, theme.accent_hex, 1.0);
             draw_text_s(&self.dc, "Wacisland", &self.fmt_brand, Rect { x: rail.x + 38.0, y: brand_cy - 10.0, w: 76.0, h: 20.0 }, theme.text_primary);
@@ -3147,7 +3148,6 @@ impl SettingsWindow {
             fill_rr(&self.dc, ver_r, 9.0, theme.pill_bg);
             draw_text_s(&self.dc, env!("CARGO_PKG_VERSION"), &self.fmt_tag, Rect { y: ver_r.y - 0.5, ..ver_r }, theme.text_muted);
 
-            // Section Header: "Wacisland"
             draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 126.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 
             let nav_items = [
@@ -3167,12 +3167,10 @@ impl SettingsWindow {
                 self.draw_nav_row(nr, *tab, *icon, label, active, hovered, 40.0, theme);
             }
 
-            // Section Header: "功能区"
             draw_text_s(&self.dc, "功能区", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 350.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 
             self.render_sidebar_features(theme);
 
-            // --- Window Caption Buttons (Top-Right, crisp 5dp) ---
             let min_r = Rect {
                 x: SETTINGS_W_DIP - 74.0,
                 y: 8.0,
@@ -3221,7 +3219,6 @@ impl SettingsWindow {
                 0.92,
             );
 
-            // --- Right Content Area (generous 20dp horizontal inset) ---
             let content_x = RAIL_INSET + RAIL_W + 20.0;
             let content_w = SETTINGS_W_DIP - content_x - 20.0;
 
@@ -3297,11 +3294,7 @@ impl SettingsWindow {
             let located = components::search_trace_rect();
             self.render_search_highlight(content_x, content_w, located, theme);
 
-            // Render active floating dropdown popup LAST so it layers above all cards & intercepts clicks
             if let Some((kind, anchor)) = self.open_dropdown {
-                // Multi-select list: selected sessions are shown first in priority
-                // order, so the physical row order itself conveys the ranking.
-                // Unselected sessions follow in discovery order.
                 let display_order: Vec<usize> = if kind == DropdownKind::SmtcSession {
                     let mut order: Vec<usize> = cfg
                         .smtc_manual_source_ids
@@ -3436,13 +3429,10 @@ impl SettingsWindow {
                     kind.selected_index(cfg)
                 };
                 let item_h = if kind == DropdownKind::AcrylicBorderOpacity {
-                    // Fit all eleven values above the appearance row without covering its trigger.
                     23.0
                 } else {
                     28.0
                 };
-                // Installed fonts can be hundreds of families: cap the popup to
-                // 12 rows and scroll with the wheel (no visual scrollbar).
                 let visible_count = if kind == DropdownKind::UiFont {
                     options.len().min(12)
                 } else {
@@ -3515,7 +3505,6 @@ impl SettingsWindow {
                     &self.fmt_nav,
                     &vis_multi,
                 );
-                // When 2+ SMTC targets are selected, draw centered ↑/↓ reorder buttons.
                 let show_reorder =
                     kind == DropdownKind::SmtcSession && multi_selected.len() > 1;
                 let btn = 15.0;
@@ -3559,8 +3548,6 @@ impl SettingsWindow {
                 }
 
                 for row in 0..visible_count {
-                    // Hit zones keep the original choices index as id so the
-                    // click handlers stay valid after display reordering/scrolling.
                     let choice_idx = if kind == DropdownKind::SmtcSession {
                         display_order.get(row).copied().unwrap_or(row)
                     } else if kind == DropdownKind::UiFont {
@@ -3579,8 +3566,6 @@ impl SettingsWindow {
                         },
                     });
                     if show_reorder && row < multi_selected.len() {
-                        // Push arrows AFTER the row zone so hit_test (reverse
-                        // iteration) resolves arrows before the whole row.
                         self.zones.push(HitZone {
                             id: ControlId::SmtcSessionMove(choice_idx, -1),
                             rect: Rect {
@@ -3604,9 +3589,7 @@ impl SettingsWindow {
             }
 
             let _ = self.dc.EndDraw(None, None);
-            // Non-blocking Present(0, 0): DWM composites on VSync without stalling UI input
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
-            // Detach target between event-driven frames so idle GPU trimming can release scratch state
             self.dc.SetTarget(None);
         }
         if self.ime_anchor_dip.is_some() {
@@ -3659,8 +3642,6 @@ impl SettingsWindow {
             self.push_reset_btn(row, reset, cfg, theme);
         }
 
-        // One shared font keeps the island and settings typography consistent.
-        // Size scaling stays inside the fixed capsule height envelope.
         let font_row = Rect { x: card.x, y: card.y + row_h * 4.0, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, font_row, IconKind::Lyrics,
@@ -3737,7 +3718,6 @@ impl SettingsWindow {
         draw_toggle(&self.dc, toggle, cfg.auto_check_updates, self.hovered == Some(ControlId::ToggleAutoCheckUpdates), theme);
         self.push_reset_btn(update_card, ResetField::AutoCheckUpdates, cfg, theme);
 
-        // Collapse the notification rows when their master toggle is off.
         let toast_rows = if !cfg.toast_enabled {
             1.0
         } else if cfg.toast_sound == ToastSound::Mute {
@@ -3857,7 +3837,6 @@ impl SettingsWindow {
             theme.text_muted,
         );
 
-        // 3 Compact Material Preview Cards: Solid | Acrylic | LiquidGlass
         let gap = 10.0;
         let card_w = (cw - gap * 2.0) / 3.0;
         let mats = [
@@ -3889,7 +3868,6 @@ impl SettingsWindow {
             );
         }
 
-        // Material controls, theme and island scaling.
         let is_acrylic = cfg.material == GlassMaterial::Acrylic;
         let is_liquid_glass = cfg.material == GlassMaterial::LiquidGlass;
         let is_solid = cfg.material == GlassMaterial::Solid;
@@ -4103,8 +4081,9 @@ impl SettingsWindow {
             );
             let opacity_dropdown = Rect { x: border_toggle.x - 8.0 - dd_w, y: border_row.y + (row_h - 26.0) * 0.5, w: dd_w, h: 26.0 };
             self.draw_inline_dropdown(opacity_dropdown, border_opacity_kind, border_opacity_kind.options()[border_opacity_kind.selected_index(cfg)], None, theme);
+            let border_enabled = if is_solid { cfg.solid_border } else { cfg.acrylic_border };
             self.zones.push(HitZone { id: ControlId::ToggleAcrylicBorder, rect: border_toggle });
-            draw_toggle(&self.dc, border_toggle, cfg.acrylic_border, self.hovered == Some(ControlId::ToggleAcrylicBorder), theme);
+            draw_toggle(&self.dc, border_toggle, border_enabled, self.hovered == Some(ControlId::ToggleAcrylicBorder), theme);
             self.push_reset_btn(border_row, ResetField::AcrylicBorder, cfg, theme);
             idx += 1.0;
         }
@@ -4234,14 +4213,12 @@ impl SettingsWindow {
             }
         };
 
-        // Sync live SMTC session dropdown options from snapshot
         self.smtc_session_choices.clear();
         for s in &media.available_sessions {
             let suffix = if s.is_playing { "播放中" } else { "已暂停" };
             self.smtc_session_choices
                 .push((s.source_id.clone(), format!("{} · {}", s.display_name, suffix)));
         }
-        // Append configured offline targets so users can always reorder or uncheck them
         for saved_id in &cfg.smtc_manual_source_ids {
             if !self
                 .smtc_session_choices
@@ -4254,7 +4231,6 @@ impl SettingsWindow {
             }
         }
 
-        // Card 1: Dedicated Lyrics System Container Card (top priority on Media & Idle page)
         let lyric_card = Rect {
             x: cx,
             y: 66.0 - self.scroll_y,
@@ -4264,7 +4240,6 @@ impl SettingsWindow {
         draw_card(&self.dc, lyric_card, theme);
         let mut lidx = 0.0;
 
-        // 1) Lyrics master switch
         let lr0 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, lr0, IconKind::Lyrics,
@@ -4282,7 +4257,6 @@ impl SettingsWindow {
         lidx += 1.0;
 
         if cfg.lyrics_enabled {
-            // 1b) Word-by-word Karaoke scan highlight switch (default ON)
             let lrw = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, lrw, IconKind::Karaoke,
@@ -4299,7 +4273,6 @@ impl SettingsWindow {
             self.push_reset_btn_clipped(lrw, ResetField::WordByWordLyrics, cfg, theme, view_top);
             lidx += 1.0;
 
-            // 1c) Dual-line lyrics (translation or next-line preview; default ON)
             let lrd = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, lrd, IconKind::DualLine,
@@ -4316,7 +4289,6 @@ impl SettingsWindow {
             self.push_reset_btn_clipped(lrd, ResetField::DualLineLyrics, cfg, theme, view_top);
             lidx += 1.0;
 
-            // 2) Lyrics delay offset: [ - ]  0.0s  [ + ]  [ Reset ]
             let lr1 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, lr1, IconKind::Delay,
@@ -4357,7 +4329,6 @@ impl SettingsWindow {
             self.push_reset_btn_clipped(lr1, ResetField::LyricsOffset, cfg, theme, view_top);
             lidx += 1.0;
 
-            // 3) Lyric source mode (Auto / Manual)
             let lr2 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             let src_sub = if cfg.lyrics_source_mode == LyricSourceMode::Auto {
                 "自动并发检索三源并择优打分，默认优先 QQ 音乐"
@@ -4372,7 +4343,6 @@ impl SettingsWindow {
             );
             lidx += 1.0;
 
-            // Conditional sub-row: Manual lyric source list (only shown in Manual mode)
             if cfg.lyrics_source_mode == LyricSourceMode::Manual {
                 let lr2b = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
                 self.draw_dropdown_row(
@@ -4384,7 +4354,6 @@ impl SettingsWindow {
                 lidx += 1.0;
             }
 
-            // 4) Lyric transition effect (locked to Slide-only in Performance Mode)
             let lr3 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             let trans_sub = if cfg.performance_mode {
                 "性能模式已自动锁定为向上位移滑入滑出，关闭性能模式后可选"
@@ -4414,7 +4383,6 @@ impl SettingsWindow {
             }
         }
 
-        // Card 2: Media & Idle Preferences
         let card = Rect {
             x: cx,
             y: lyric_card.y + lyric_card.h + 12.0,
@@ -4596,7 +4564,6 @@ impl SettingsWindow {
             }
         };
 
-        // Standalone top card: Target Monitor selector
         let card_mon = Rect {
             x: cx,
             y: view_top + 4.0 - self.scroll_y,
@@ -4652,7 +4619,6 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(r0, ResetField::MousePassthrough, cfg, theme, view_top);
 
-
         let r_we = Rect { x: card1.x, y: card1.y + row_h, w: card1.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, r_we, IconKind::WidgetExpand,
@@ -4675,7 +4641,6 @@ impl SettingsWindow {
             theme,
         );
         self.push_reset_btn_clipped(r_we, ResetField::WidgetExpandEnabled, cfg, theme, view_top);
-
 
         let r1 = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
         let ew = self.dropdown_width(DropdownKind::ExpandTrigger, 180.0);
@@ -4780,7 +4745,6 @@ impl SettingsWindow {
             );
         }
 
-
         let g3 = Rect {
             x: card2.x,
             y: card2.y + row_h * width_row,
@@ -4804,7 +4768,6 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(g3, ResetField::ExpandedWidth, cfg, theme, view_top);
 
-
         let g4 = Rect {
             x: card2.x,
             y: card2.y + row_h * (width_row + 1.0),
@@ -4827,7 +4790,6 @@ impl SettingsWindow {
             theme, &self.fmt_badge,
         );
         self.push_reset_btn_clipped(g4, ResetField::SpringStiffness, cfg, theme, view_top);
-
 
         let g5 = Rect {
             x: card2.x,
@@ -4906,12 +4868,10 @@ impl SettingsWindow {
             draw_text_s(&self.dc, sub, &self.fmt_row_sub, Rect { x: sr.x + 12.0, y: sr.y + 58.0, w: sr.w - 24.0, h: 15.0 }, theme.text_secondary);
         }
 
-        // Two About Cards side-by-side: Wacisland & Developer Ryenryen
         let card_w = (cw - gap) / 2.0;
         let card_y = 162.0;
         let card_h = 152.0;
 
-        // Card 1: Wacisland + Source Repository button
         let c_app = Rect { x: cx, y: card_y, w: card_w, h: card_h };
         draw_card(&self.dc, c_app, theme);
         self.svg.draw(
@@ -4963,7 +4923,6 @@ impl SettingsWindow {
             &self.fmt_btn,
         );
 
-        // Card 2: Developer Ryenryen + Homepage & Blog buttons
         let c_dev = Rect { x: cx + card_w + gap, y: card_y, w: card_w, h: card_h };
         draw_card(&self.dc, c_dev, theme);
         if self.dev_avatar.is_none() {
@@ -5241,7 +5200,6 @@ impl SettingsWindow {
             return;
         }
 
-        // Row 3: 监控显卡选择（位于「显示 GPU 占用」正下方，默认自动最高性能显卡）
         let gpu_row = Rect {
             y: card1.y + row_h * 3.0,
             h: row_h,
@@ -5274,7 +5232,6 @@ impl SettingsWindow {
             Some(ResetField::ResourceGpu), Some((clip_top, clip_bottom)), cfg, theme,
         );
 
-        // Row 4: 显示内存占用
         let ram_row = Rect {
             y: card1.y + row_h * 4.0,
             h: row_h,
@@ -5313,7 +5270,6 @@ impl SettingsWindow {
         );
         self.push_reset_btn_clipped(ram_row, ResetField::ResourceShowRam, cfg, theme, clip_top);
 
-        // Style selector card (3x2 grid: 4 classic styles + CoreMatrix + CpuPulse)
         let style_card = Rect {
             x: cx,
             y: card1.y + card1.h + 10.0,
@@ -5356,7 +5312,6 @@ impl SettingsWindow {
             self.draw_style_tile(tr, ControlId::SelectResourceStyle(*style), style.label_zh(), style.subtitle_zh(), cfg.resource_style == *style, Some((clip_top, clip_bottom)), theme);
         }
 
-        // Expanded card layout dropdown
         let exp_card = Rect {
             x: cx,
             y: style_card.y + style_card.h + 10.0,
@@ -5370,7 +5325,6 @@ impl SettingsWindow {
             Some(ResetField::ResourceExpandedStyle), Some((clip_top, clip_bottom)), cfg, theme,
         );
 
-        // Order control card (< >)
         let order_y = exp_card.y + exp_card.h + 10.0;
         self.render_widget_order_card(
             cx,
@@ -5495,7 +5449,6 @@ impl SettingsWindow {
             return;
         }
 
-        // Style selector card (2x2 grid)
         let style_card = Rect {
             x: cx,
             y: card1.y + card1.h + 12.0,
@@ -5538,7 +5491,6 @@ impl SettingsWindow {
             self.draw_style_tile(tr, ControlId::SelectNetworkStyle(*style), style.label_zh(), style.subtitle_zh(), cfg.network_style == *style, None, theme);
         }
 
-        // Expanded card layout dropdown
         let exp_card = Rect {
             x: cx,
             y: style_card.y + style_card.h + 12.0,
@@ -5552,7 +5504,6 @@ impl SettingsWindow {
             Some(ResetField::NetworkExpandedStyle), None, cfg, theme,
         );
 
-        // Order control card (< >)
         self.render_widget_order_card(
             cx,
             exp_card.y + exp_card.h + 12.0,
@@ -5577,7 +5528,6 @@ impl SettingsWindow {
         let mut cfg_changed = false;
         if let Some(err) = res.error {
             self.city_candidates.clear();
-            // Auto-fallback to outbound IP location when search fails or yields no match
             cfg.weather_auto_location = true;
             cfg.save();
             cfg_changed = true;
@@ -5654,11 +5604,8 @@ impl SettingsWindow {
             return (false, false);
         };
         self.last_activity_at = Instant::now();
-        // VK_BACK=0x08, VK_RETURN=0x0D, VK_ESCAPE=0x1B, VK_END=0x23, VK_HOME=0x24,
-        // VK_LEFT=0x25, VK_RIGHT=0x27, VK_DELETE=0x2E, A=0x41, C=0x43, V=0x56, X=0x58
         match vk {
             0x25 => {
-                // VK_LEFT
                 let text = self.input_text_clone(field, cfg);
                 let len = text.chars().count();
                 let (sel_s, sel_e) = text_selection_range(self.input_caret, self.input_anchor, len);
@@ -5671,7 +5618,6 @@ impl SettingsWindow {
                 (true, false)
             }
             0x27 => {
-                // VK_RIGHT
                 let text = self.input_text_clone(field, cfg);
                 let len = text.chars().count();
                 let (sel_s, sel_e) = text_selection_range(self.input_caret, self.input_anchor, len);
@@ -5684,26 +5630,22 @@ impl SettingsWindow {
                 (true, false)
             }
             0x24 => {
-                // VK_HOME
                 let len = self.input_text_clone(field, cfg).chars().count();
                 text_move_caret(len, &mut self.input_caret, &mut self.input_anchor, 0, shift);
                 (true, false)
             }
             0x23 => {
-                // VK_END
                 let len = self.input_text_clone(field, cfg).chars().count();
                 text_move_caret(len, &mut self.input_caret, &mut self.input_anchor, len, shift);
                 (true, false)
             }
             0x41 if ctrl => {
-                // Ctrl+A
                 let len = self.input_text_clone(field, cfg).chars().count();
                 self.input_anchor = 0;
                 self.input_caret = len;
                 (true, false)
             }
             0x43 if ctrl => {
-                // Ctrl+C
                 let text = self.input_text_clone(field, cfg);
                 let sel = text_selected_slice(&text, self.input_caret, self.input_anchor);
                 let to_copy = if sel.is_empty() { text.as_str() } else { sel };
@@ -5713,7 +5655,6 @@ impl SettingsWindow {
                 (false, false)
             }
             0x58 if ctrl => {
-                // Ctrl+X
                 let text = self.input_text_clone(field, cfg);
                 let sel = text_selected_slice(&text, self.input_caret, self.input_anchor);
                 if sel.is_empty() {
@@ -5931,7 +5872,6 @@ impl SettingsWindow {
     }
 
     fn input_field_limits(field: WeatherInputField) -> (usize, bool) {
-        // Returns (max_chars, persists_to_cfg_immediately)
         match field {
             WeatherInputField::CityQuery => (32, false),
             WeatherInputField::QWeatherHost => (96, true),
@@ -6020,7 +5960,6 @@ impl SettingsWindow {
         self.mutate_input_buf(field, cfg, text_delete_forward)
     }
 
-    /// 單行輸入框 DirectWrite 測量／繪製最大邏輯寬度，確保 2048 字元長 URL 不裁切且游標定位精準。
     const INPUT_LAYOUT_MAX_W: f32 = 32768.0;
 
     fn caret_x_for_index(&self, text: &str, char_idx: usize) -> f32 {
@@ -6261,7 +6200,6 @@ impl SettingsWindow {
         let mut y = 52.0 - self.scroll_y;
         let row_h = 46.0;
 
-        // Card 1: Master toggle + Weather provider + optional API Host / Key inputs
         let extra_api_rows = match cfg.weather_provider {
             WeatherProvider::OpenMeteo => 0usize,
             WeatherProvider::QWeather => 2usize,
@@ -6280,7 +6218,6 @@ impl SettingsWindow {
         };
         draw_card(&self.dc, card1, theme);
 
-        // Row 1: Master toggle (+ per-widget expand mode dropdown when global widget expand is on)
         let r0 = Rect { h: row_h, ..card1 };
         let show_weather_expand_dd = cfg.weather_widget_enabled && cfg.widget_expand_enabled;
         draw_setting_row_header(
@@ -6330,7 +6267,6 @@ impl SettingsWindow {
             return;
         }
 
-        // Row 2: Weather Provider dropdown
         let r1 = Rect {
             y: card1.y + row_h,
             h: row_h,
@@ -6342,7 +6278,6 @@ impl SettingsWindow {
             Some(ResetField::WeatherProvider), Some((clip_top, SETTINGS_H_DIP)), cfg, theme,
         );
 
-        // Optional API Host / Key rows for QWeather or OpenWeatherMap
         let mut api_row_y = card1.y + row_h * 2.0;
         if cfg.weather_provider == WeatherProvider::QWeather {
             self.draw_weather_input_row(
@@ -6399,7 +6334,6 @@ impl SettingsWindow {
 
         y += card1_h + 10.0;
 
-        // Card 2: City location mode + manual city search + candidate list
         let show_manual = !cfg.weather_auto_location;
         let cand_rows = if show_manual {
             self.city_candidates.len().min(5)
@@ -6528,7 +6462,6 @@ impl SettingsWindow {
 
         y += card2_h + 10.0;
 
-        // Card 3: Combination dropdowns for Island compact & expanded layout styles
         let card3 = Rect {
             x: cx,
             y,
@@ -6560,7 +6493,6 @@ impl SettingsWindow {
 
         y += card3.h + 10.0;
 
-        // Card 4: Island display ordering (< >)
         self.render_widget_order_card(cx, y, cw, WidgetKind::Weather, cfg, theme);
         let total_bottom = y + 48.0 + self.scroll_y;
         self.max_scroll_y = (total_bottom - (SETTINGS_H_DIP - 20.0)).max(0.0);
@@ -6600,7 +6532,6 @@ impl SettingsWindow {
         };
         draw_card(&self.dc, card1, theme);
 
-        // Row 0: Master toggle + per-widget expand mode dropdown
         let r0 = Rect { h: row_h, ..card1 };
         let show_expand_dd = cfg.clipboard_widget_enabled && cfg.widget_expand_enabled;
         draw_setting_row_header(
@@ -6643,7 +6574,6 @@ impl SettingsWindow {
             return;
         }
 
-        // Row 1: Max retained items dropdown
         let r1 = Rect {
             y: card1.y + row_h,
             h: row_h,
@@ -6656,7 +6586,6 @@ impl SettingsWindow {
             Some(ResetField::ClipboardMaxItems), None, cfg, theme,
         );
 
-        // Card 2: Compact island display style (3 monochrome flat tiles)
         let style_card = Rect {
             x: cx,
             y: card1.y + card1.h + 12.0,
@@ -6699,7 +6628,6 @@ impl SettingsWindow {
             self.draw_style_tile(tr, ControlId::SelectClipboardStyle(*style), style.label_zh(), style.subtitle_zh(), cfg.clipboard_style == *style, None, theme);
         }
 
-        // Card 3: Expanded layout dropdown
         let exp_card = Rect {
             x: cx,
             y: style_card.y + style_card.h + 12.0,
@@ -6713,7 +6641,6 @@ impl SettingsWindow {
             Some(ResetField::ClipboardExpandedStyle), None, cfg, theme,
         );
 
-        // Card 4: Island display ordering (< >)
         self.render_widget_order_card(
             cx,
             exp_card.y + exp_card.h + 12.0,
@@ -6784,7 +6711,6 @@ impl SettingsWindow {
             return;
         }
 
-        // Card 2: Compact island display style (3 tiles)
         let style_card = Rect {
             x: cx,
             y: card1.y + card1.h + 12.0,
@@ -6827,7 +6753,6 @@ impl SettingsWindow {
             self.draw_style_tile(tr, ControlId::SelectBatteryStyle(*style), style.label_zh(), style.subtitle_zh(), cfg.battery_style == *style, None, theme);
         }
 
-        // Card 3: Expanded card layout dropdown
         let exp_card = Rect {
             x: cx,
             y: style_card.y + style_card.h + 12.0,
@@ -6841,7 +6766,6 @@ impl SettingsWindow {
             Some(ResetField::BatteryExpandedStyle), None, cfg, theme,
         );
 
-        // Card 4: Island display ordering (< >)
         self.render_widget_order_card(
             cx,
             exp_card.y + exp_card.h + 12.0,
@@ -6943,7 +6867,6 @@ impl SettingsWindow {
         let mut y = 52.0 - self.scroll_y;
         let row_h = 46.0;
 
-        // Section 1: Master toggle + 3-state expand dropdown (single flat card)
         let card1 = Rect { x: cx, y, w: cw, h: row_h };
         draw_card(&self.dc, card1, theme);
         let show_expand_dd = cfg.calendar_widget_enabled && cfg.widget_expand_enabled;
@@ -6992,7 +6915,6 @@ impl SettingsWindow {
         }
         y += card1.h + 10.0;
 
-        // Section 2: ICS Subscription URL / Local .ics path (single flat card)
         let card2 = Rect { x: cx, y, w: cw, h: row_h };
         draw_card(&self.dc, card2, theme);
         self.draw_weather_input_row(
@@ -7008,7 +6930,6 @@ impl SettingsWindow {
         );
         y += card2.h + 16.0;
 
-        // Section 3: Calm Agenda Header — flat filter tabs + single "+ 新建日程" toggle
         let mut tab_x = cx;
         for (filter_idx, label) in [
             (0u8, format!("全部 ({})", all_cnt)),
@@ -7076,14 +6997,12 @@ impl SettingsWindow {
         );
         y += 30.0;
 
-        // Progressive disclosure: inline flat composer only appears when user clicks "+ 新建日程" or clicks a row to edit
         if self.cal_composer_open {
             let save_w = if self.cal_editing_id.is_some() { 68.0 } else { 58.0 };
             let title_r = Rect { x: cx, y, w: cw - save_w - 66.0, h: 28.0 };
             let save_r = Rect { x: title_r.x + title_r.w + 6.0, y, w: save_w, h: 28.0 };
             let cancel_r = Rect { x: save_r.x + save_r.w + 4.0, y, w: 56.0, h: 28.0 };
 
-            // Row 2: Compact structured Notion/Apple-Calendar bar — Date + Start - End + Duration dropdown + Repeat dropdown
             let row_b_y = y + 36.0;
             let date_r = Rect { x: cx, y: row_b_y, w: 94.0, h: 26.0 };
             let start_r = Rect { x: date_r.x + date_r.w + 6.0, y: row_b_y, w: 58.0, h: 26.0 };
@@ -7166,7 +7085,6 @@ impl SettingsWindow {
             y += composer_h;
         }
 
-        // Section 4: O(1) Virtualized Flat Agenda List (scales smoothly to 999+ schedules!)
         let list_start_y = y;
         if filtered.is_empty() {
             let empty_msg = match self.cal_list_filter {
@@ -7305,7 +7223,6 @@ impl SettingsWindow {
         }
         y += 14.0;
 
-        // Section 5: Island display ordering (< >)
         self.render_widget_order_card(cx, y, cw, WidgetKind::Calendar, cfg, theme);
 
         unsafe {
@@ -7732,7 +7649,6 @@ fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        // Dark mode attribute (Win10 2004+ / Win11 uses 20; Win10 1809–1909 used 19)
         let use_dark = BOOL(if dark { 1 } else { 0 });
         if DwmSetWindowAttribute(
             hwnd,
@@ -7761,7 +7677,6 @@ fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {
         }
 
         if os.is_win11_22h2_or_newer() {
-            // Windows 11 22H2+ Desktop Acrylic system backdrop
             let backdrop = DWMSBT_TRANSIENTWINDOW.0;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -7770,7 +7685,6 @@ fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {
                 std::mem::size_of::<i32>() as u32,
             );
         } else if !has_host_backdrop {
-            // Windows 10 (or Win11 21H2) fallback: native SWCA Acrylic blur
             let tint = if dark { 0x6616_1210 } else { 0x66F4_F2F0 };
             set_win10_swca_acrylic(hwnd, true, tint);
         }
@@ -7835,7 +7749,6 @@ mod tests {
         assert_eq!(cfg.blur_strength, defaults.blur_strength);
         assert_eq!(cfg.glass_opacity, defaults.glass_opacity);
 
-        // Saved values close to the minimum still reset to its exact value.
         cfg.blur_strength = 4.05;
         cfg.glass_opacity = 0.353;
         assert!(ResetField::BlurStrength.reset(&mut cfg));
@@ -7884,7 +7797,16 @@ mod tests {
         assert_eq!(cfg.acrylic_border_opacity_percent, 30);
 
         cfg.material = GlassMaterial::Solid;
-        assert!(!kind.apply_index(0, &mut cfg));
+        assert!(!cfg.solid_border);
+        assert_eq!(cfg.solid_border_opacity_percent, 10);
+        assert!(kind.apply_index(4, &mut cfg));
+        assert_eq!(cfg.solid_border_opacity_percent, 40);
+        assert_eq!(cfg.acrylic_border_opacity_percent, 30);
+        cfg.solid_border = true;
+        assert!(ResetField::AcrylicBorder.is_modified(&cfg));
+        assert!(ResetField::AcrylicBorder.reset(&mut cfg));
+        assert!(!cfg.solid_border);
+        assert_eq!(cfg.solid_border_opacity_percent, 10);
 
         cfg.material = GlassMaterial::LiquidGlass;
         assert!(!kind.apply_index(0, &mut cfg));

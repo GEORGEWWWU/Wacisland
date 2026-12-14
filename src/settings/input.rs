@@ -1,4 +1,3 @@
-//! UTF-8 text-input caret/selection primitives and Unicode clipboard helpers for Settings.
 
 pub(super) fn read_clipboard_unicode() -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
@@ -85,7 +84,6 @@ pub(super) fn write_clipboard_unicode(text: &str) {
     }
 }
 
-/// 單行輸入框禁止的控制字元、Unicode 行／段分隔符（DirectWrite 即使 NoWrap 也會硬換行）與零寬字元。
 pub(super) fn is_disallowed_single_line_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
@@ -94,7 +92,6 @@ pub(super) fn is_disallowed_single_line_char(ch: char) -> bool {
         )
 }
 
-/// 清理剪貼簿貼上文字：移除換行、控制與零寬字元；URL 欄位另做去首尾空白並摺疊折行複製帶入的空白。
 pub(super) fn sanitize_paste_text(raw: &str, trim_and_collapse_url: bool) -> String {
     let cleaned: String = raw
         .chars()
@@ -276,7 +273,6 @@ mod tests {
         );
         assert!(clean.len() > 128);
 
-        // 驗證超過 256 / 512 字元的超長訂閱連結可完整寫入（上限 2048）
         let long_url = format!("https://example.com/cal/{}/basic.ics?token={}", "a".repeat(300), "b".repeat(400));
         let mut buf = String::new();
         let (mut caret, mut anchor) = (0usize, 0usize);
@@ -286,7 +282,6 @@ mod tests {
         assert_eq!(buf, long_url);
         assert_eq!((caret, anchor), (long_url.len(), long_url.len()));
 
-        // 本機路徑保留目錄中的合法空白，但移除換行與首尾空白
         let local_path = "  C:\\Users\\My Name\\日程.ics\r\n";
         assert_eq!(sanitize_paste_text(local_path, true), "C:\\Users\\My Name\\日程.ics");
     }

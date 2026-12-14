@@ -62,7 +62,6 @@ unsafe extern "system" fn callback(
         return;
     }
     let state = context as *mut CallbackState;
-    // WinHTTP delivers HANDLE_CLOSING after the last callback for this request.
     if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
         drop(Box::from_raw(state));
         return;
@@ -141,7 +140,6 @@ impl Request<'_> {
         let (port, flags) = self.test_port.map_or((443, WINHTTP_FLAG_SECURE), |port| {
             (port, WINHTTP_OPEN_REQUEST_FLAGS(0))
         });
-        // Keep production requests on HTTPS. WinHTTP's default redirect policy blocks downgrades.
         unsafe {
             let session = InternetHandle::new(WinHttpOpen(
                 &HSTRING::from(concat!("Wacisland/", env!("CARGO_PKG_VERSION"))),
@@ -191,7 +189,6 @@ impl Request<'_> {
             if previous.is_some_and(|f| f as usize == usize::MAX) {
                 return Err(windows::core::Error::from_win32().into());
             }
-            // The request handle owns the context and read buffer from here through HANDLE_CLOSING.
             let _ = Box::into_raw(state);
             let headers = (!self.headers.is_empty()).then_some(self.headers);
             pending(WinHttpSendRequest(request.0, headers, None, 0, 0, context))?;

@@ -31,7 +31,6 @@ pub fn log_path() -> PathBuf {
     PathBuf::from("wacisland.log")
 }
 
-/// Initializes portable file logging + Rust panic hook + Win32 SEH unhandled crash filter.
 pub fn init() {
     let path = log_path();
     let _ = LOG_PATH.set(path.clone());
@@ -59,7 +58,6 @@ pub fn init() {
         let _ = LOG_FILE.set(Mutex::new(file));
     }
 
-    // Install Rust panic hook
     std::panic::set_hook(Box::new(|info| {
         let thread_name = std::thread::current()
             .name()
@@ -83,7 +81,6 @@ pub fn init() {
         );
     }));
 
-    // Install Win32 native SEH crash handler
     unsafe {
         SetUnhandledExceptionFilter(Some(seh_exception_filter));
     }
@@ -158,7 +155,6 @@ fn is_wacisland_log_filename(name: &str) -> bool {
         || (lower.starts_with("wacisland") && lower.contains("log"))
 }
 
-/// Removes rotated and legacy Wacisland log files older than 3 days (never deletes the active file).
 fn cleanup_expired_logs(active_path: &Path) {
     let now = SystemTime::now();
     let max_age = Duration::from_secs(LOG_RETENTION_SECS);
@@ -166,7 +162,6 @@ fn cleanup_expired_logs(active_path: &Path) {
     if let Some(log_dir) = active_path.parent() {
         dirs.push(log_dir.to_path_buf());
         if let Some(exe_dir) = log_dir.parent() {
-            // Also sweep legacy log files that older versions placed directly next to the exe
             dirs.push(exe_dir.to_path_buf());
         }
     }

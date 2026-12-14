@@ -1,4 +1,3 @@
-//! Fixed-size, event-driven navigation drag state. No worker or idle polling.
 use crate::widgets::WidgetKind;
 
 pub(super) const TOP: f32 = 370.0;
@@ -71,7 +70,6 @@ impl Sidebar {
         self.finish();
     }
 
-    /// Exponential easing for drag reordering + 0.2s fade-in/out for hover drag grip bars.
     pub fn advance(&mut self, dt: f32, hovered: Option<WidgetKind>) -> bool {
         let clamped_dt = dt.clamp(0.0, 0.05);
         let t = 1.0 - (-24.0 * clamped_dt).exp();
@@ -153,15 +151,12 @@ mod tests {
         let mut s = Sidebar::new(&WidgetKind::ALL);
         let idx = WidgetKind::Weather.index();
         assert_eq!(s.grip_alpha[idx], 0.0);
-        // Halfway through 0.2s fade-in (2 steps of 0.05s = 0.1s -> 0.5)
         assert!(s.advance(0.05, Some(WidgetKind::Weather)));
         assert!(s.advance(0.05, Some(WidgetKind::Weather)));
         assert!((s.grip_alpha[idx] - 0.5).abs() < 0.01);
-        // Complete 0.2s fade-in
         s.advance(0.05, Some(WidgetKind::Weather));
         assert!(!s.advance(0.05, Some(WidgetKind::Weather)));
         assert_eq!(s.grip_alpha[idx], 1.0);
-        // Fade out over 0.2s when hover leaves
         assert!(s.advance(0.05, None));
         assert!((s.grip_alpha[idx] - 0.75).abs() < 0.01);
         s.advance(0.05, None);

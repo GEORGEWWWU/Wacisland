@@ -35,12 +35,9 @@ const MAX_PINNED_PERSIST: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ClipboardWidgetStyle {
-    /// Ultra-flat monochrome count badge (default, minimal footprint).
     #[default]
     MinimalBadge,
-    /// Flat monochrome clipboard icon + item count.
     IconCount,
-    /// Flat monochrome clipboard icon + short single-line preview of latest item.
     IconPreview,
 }
 
@@ -66,10 +63,8 @@ impl ClipboardWidgetStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ClipboardExpandedStyle {
-    /// Flat monochrome 4-row list with mouse-wheel scroll, click-to-copy, pin & delete.
     #[default]
     FlatList,
-    /// Flat monochrome 3-column card grid with mouse-wheel scroll.
     FlatGrid,
 }
 
@@ -90,7 +85,6 @@ pub struct ClipboardThumb {
     pub height: u32,
     pub orig_width: u32,
     pub orig_height: u32,
-    /// Premultiplied 32bpp PBGRA thumbnail pixels (<= 112x64, <= 28 KB).
     pub pixels: Arc<[u8]>,
 }
 
@@ -99,13 +93,11 @@ pub enum ClipboardContent {
     Text {
         preview: String,
         char_count: usize,
-        /// Populated only in Win32-fallback mode when system clipboard history API is unavailable.
         fallback_text: Option<String>,
     },
     Image {
         thumb: Option<ClipboardThumb>,
         label: String,
-        /// Populated only in Win32-fallback mode when system clipboard history API is unavailable.
         fallback_dib: Option<Arc<[u8]>>,
     },
 }
@@ -130,7 +122,6 @@ pub enum ClipboardFilter {
 }
 
 impl ClipboardFilter {
-    /// Returns the segmented tab index (`0.0` Image, `1.0` Link, `2.0` Password) when a category tab is active.
     pub fn category_tab_index(self) -> Option<f32> {
         match self {
             Self::Image => Some(0.0),
@@ -144,7 +135,6 @@ impl ClipboardFilter {
 #[derive(Debug, Clone)]
 pub struct ClipboardEntry {
     pub id: u64,
-    /// Native Windows `ClipboardHistoryItem::Id()` (empty only in Win32 fallback mode).
     pub system_id: String,
     pub content: ClipboardContent,
     pub category: ClipboardCategory,
@@ -238,9 +228,6 @@ enum LiveClipboardData {
     },
 }
 
-/// Event-driven (`WM_CLIPBOARDUPDATE`) native Windows System Clipboard (`Win+V`) bridge.
-/// Uses Windows' own `Clipboard::GetHistoryItemsAsync` as the single source of truth whenever
-/// available, with seamless live Win32 clipboard (text + image) fallback if Win+V history is off.
 pub struct ClipboardStore {
     snapshot: ClipboardSnapshot,
     pinned_ids: Vec<String>,
@@ -298,8 +285,6 @@ impl ClipboardStore {
         }
     }
 
-    /// Synchronizes directly from Windows System Clipboard History (`Win+V`),
-    /// falling back to the live Win32 system clipboard (text or image) if history is disabled.
     pub fn sync_from_system(&mut self, max_items: usize) -> bool {
         let limit = max_items.clamp(5, 100);
         let existing_by_sys: HashMap<String, ClipboardEntry> = self
@@ -314,8 +299,6 @@ impl ClipboardStore {
 
         match query {
             SystemHistoryQuery::Success(mut sys_entries) => {
-                // Assign stable local IDs and preserve exact Windows system chronological order
-                // (pinned items are NOT hoisted to the top of `All`; they are accessed via `Pinned`).
                 for e in &mut sys_entries {
                     if e.id == 0 {
                         e.id = self.alloc_id();
@@ -336,20 +319,16 @@ impl ClipboardStore {
             SystemHistoryQuery::AccessDenied => {
                 self.snapshot.system_history_enabled = is_system_history_enabled();
                 self.snapshot.using_system_history = false;
-                // Keep existing entries if any and update top with live system clipboard.
                 self.capture_live_win32_into_fallback(limit)
             }
         }
     }
 
-    /// Ultra-cheap 50ns check for whether the OS clipboard sequence counter changed
-    /// since our last sync (catches missed `WM_CLIPBOARDUPDATE` from elevated apps).
     pub fn has_sequence_changed(&self) -> bool {
         let seq = get_clipboard_sequence_number();
         seq != 0 && seq != self.last_seq
     }
 
-    /// Called directly from `WM_CLIPBOARDUPDATE` (0% polling overhead).
     pub fn on_clipboard_update(&mut self, max_items: usize) -> bool {
         let seq = get_clipboard_sequence_number();
         if seq != 0 && seq == self.last_seq {
@@ -374,7 +353,6 @@ impl ClipboardStore {
         }
     }
 
-    /// Restores entry `id` back to the Windows system clipboard (full original text or image).
     pub fn copy_entry_by_id(&mut self, id: u64) -> bool {
         let Some(entry) = self.snapshot.entries.iter().find(|e| e.id == id).cloned() else {
             return false;
@@ -405,7 +383,6 @@ impl ClipboardStore {
         ok
     }
 
-    /// Toggles pinned state of entry `id`. Returns `true` if changed.
     pub fn toggle_pin_by_id(&mut self, id: u64) -> bool {
         let Some(pos) = self.snapshot.entries.iter().position(|e| e.id == id) else {
             return false;
@@ -429,8 +406,6 @@ impl ClipboardStore {
         true
     }
 
-    /// Deletes entry `id` directly from Windows system clipboard history.
-    /// Returns `Some(was_pinned)` if deleted.
     pub fn delete_by_id(&mut self, id: u64) -> Option<bool> {
         let pos = self.snapshot.entries.iter().position(|e| e.id == id)?;
         let removed = self.snapshot.entries.remove(pos);
@@ -446,7 +421,6 @@ impl ClipboardStore {
         Some(removed.pinned)
     }
 
-    /// Clears all unpinned items directly from Windows system clipboard history.
     pub fn clear_unpinned(&mut self) -> bool {
         let before = self.snapshot.entries.len();
         if self.snapshot.using_system_history {
@@ -475,7 +449,6 @@ impl ClipboardStore {
         id
     }
 
-    /// Fallback when Windows Clipboard History (`Win+V`) is disabled: reflect live system clipboard only.
     fn sync_live_win32_single(&mut self) -> bool {
         let Some(live) = read_system_clipboard_live() else {
             if !self.snapshot.entries.is_empty() {
@@ -492,13 +465,11 @@ impl ClipboardStore {
         true
     }
 
-    /// Fallback when WinRT `GetHistoryItemsAsync` returns `AccessDenied` in background.
     fn capture_live_win32_into_fallback(&mut self, max_items: usize) -> bool {
         let Some(live) = read_system_clipboard_live() else {
             return false;
         };
         let entry = self.entry_from_live(live);
-        // Deduplicate by preview/label against fallback entries.
         if let Some(pos) = self.snapshot.entries.iter().position(|e| {
             e.system_id.is_empty() && e.display_text() == entry.display_text() && e.is_image() == entry.is_image()
         }) {
@@ -608,8 +579,6 @@ fn image_label(thumb: Option<&ClipboardThumb>) -> String {
     }
 }
 
-/// Runs a short WinRT Clipboard operation on a slim 256KB MTA thread so STA UI message
-/// loops never deadlock or hit `RPC_E_CANTCALLOUT_ININPUTSYNCCALL`.
 fn run_on_mta<T, F>(f: F) -> T
 where
     T: Send + 'static,
@@ -629,7 +598,6 @@ where
     match handle {
         Ok(h) => h.join().unwrap_or_else(|_| unreachable!()),
         Err(_) => {
-            // Extreme fallback if thread spawn fails
             panic!("failed to spawn clipboard MTA helper");
         }
     }
@@ -681,7 +649,6 @@ fn query_system_clipboard_history(
         if sys_id.is_empty() {
             continue;
         }
-        // Reuse already-decoded entry (and its tiny thumbnail) to avoid redundant WIC decodes!
         if let Some(cached) = existing_by_sys.get(&sys_id) {
             out.push(cached.clone());
             continue;
@@ -911,7 +878,6 @@ fn decode_wic_thumbnail(bytes: &[u8]) -> Option<ClipboardThumb> {
     }
 }
 
-/// Wraps raw Win32 `CF_DIB` payload with a 14-byte `BITMAPFILEHEADER` so WIC decodes all bit depths cleanly.
 fn decode_dib_thumbnail(dib: &[u8]) -> Option<ClipboardThumb> {
     if dib.len() < 40 {
         return None;
@@ -948,8 +914,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Strict web-only TLD allowlist for schemeless bare domains (explicitly excludes file extensions
-/// such as `.md`, `.exe`, `.rs`, `.py`, `.js`, `.ts`, `.go`, `.sh`, `.cc`, `.txt`, `.png`, `.zip`, etc.).
 const BARE_DOMAIN_TLDS: &[&str] = &[
     "com", "cn", "net", "org", "gov", "edu", "io", "ai", "app", "dev", "co", "tv", "gg", "xyz",
     "top", "vip", "info", "biz", "uk", "jp", "kr", "de", "fr", "hk", "tw", "sg", "au", "ca", "us",
@@ -957,7 +921,6 @@ const BARE_DOMAIN_TLDS: &[&str] = &[
     "fun", "club", "wang", "pub", "work", "ltd", "group", "team", "space", "page",
 ];
 
-/// Common file extensions that must never be misclassified as links or passwords.
 const COMMON_FILE_EXTS: &[&str] = &[
     "md", "exe", "dll", "msi", "bat", "cmd", "ps1", "sh", "lnk", "txt", "log", "ini", "cfg",
     "conf", "env", "json", "yaml", "yml", "toml", "xml", "csv", "sql", "db", "bak", "tmp", "lock",
@@ -992,7 +955,6 @@ fn is_url_link(s: &str) -> bool {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    // 1. Explicit URL schemes with non-empty authority/target
     for scheme in ["http://", "https://", "ftp://", "ftps://", "ws://", "wss://"] {
         if let Some(rest) = lower.strip_prefix(scheme) {
             return !rest.is_empty() && !rest.starts_with('/');
@@ -1005,12 +967,10 @@ fn is_url_link(s: &str) -> bool {
         return lower.len() > 12;
     }
 
-    // 2. Reject Windows/Unix file paths, emails, and obvious filenames
     if s.contains('\\') || s.starts_with('/') || s.starts_with('.') || s.contains('@') {
         return false;
     }
 
-    // 3. Extract host[:port] before first '/', '?', '#'
     let host_port = s.split(['/', '?', '#']).next().unwrap_or("");
     let host = match host_port.rsplit_once(':') {
         Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
@@ -1021,24 +981,20 @@ fn is_url_link(s: &str) -> bool {
         return false;
     }
     let tld = labels.last().unwrap().to_ascii_lowercase();
-    // Reject if the whole string has no path/query and matches a file extension
     if !s.contains('/') && !s.contains('?') && COMMON_FILE_EXTS.contains(&tld.as_str()) {
         return false;
     }
 
-    // `www.<domain>.<tld>` with at least 3 labels
     if labels[0].eq_ignore_ascii_case("www") && labels.len() >= 3 {
         return (2..=12).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic());
     }
 
-    // Bare domain without scheme: require curated web TLD allowlist + alphabetic domain body
     let has_alpha_host = labels[..labels.len() - 1]
         .iter()
         .any(|l| l.bytes().any(|b| b.is_ascii_alphabetic()));
     has_alpha_host && BARE_DOMAIN_TLDS.contains(&tld.as_str())
 }
 
-/// Classifies clipboard text into `Link`, `Password` (digits, 4/6/8-digit OTP codes, mixed secrets), or `Text`.
 pub fn classify_clipboard_text(raw: &str) -> ClipboardCategory {
     let s = raw.trim();
     if s.is_empty() {
@@ -1057,7 +1013,6 @@ pub fn classify_clipboard_text(raw: &str) -> ClipboardCategory {
 }
 
 fn is_password_or_otp(s: &str) -> bool {
-    // 1. SMS / message containing explicit verification-code keyword + 4..8-char code token
     let lower = s.to_ascii_lowercase();
     let has_otp_keyword = s.contains("验证码")
         || s.contains("校验码")
@@ -1079,12 +1034,10 @@ fn is_password_or_otp(s: &str) -> bool {
         }
     }
 
-    // 2. Exclude dates, times, IPv4, SemVer / versions, decimals, emails, paths, and filenames
     if is_date_or_time(s) || is_ipv4_or_semver(s) || has_common_file_extension(s) {
         return false;
     }
 
-    // 3. Pure digit string (4..=32 digits, allowing optional '-' or ' ' group separators like "4829", "839201", "123 456")
     let digit_count = s.bytes().filter(|b| b.is_ascii_digit()).count();
     let only_digits_and_sep = s
         .bytes()
@@ -1093,7 +1046,6 @@ fn is_password_or_otp(s: &str) -> bool {
         return true;
     }
 
-    // 4. Single-token mixed secret / alphanumeric password (6..=64 ASCII printable chars, or 4..=8 alphanumeric OTP)
     if !s.chars().any(char::is_whitespace) && (4..=64).contains(&s.len()) {
         if s.contains('\\') || s.starts_with('/') || s.contains(":/") || is_email_address(s) {
             return false;
@@ -1111,14 +1063,10 @@ fn is_password_or_otp(s: &str) -> bool {
                 )
             });
 
-            // Mixed digits + letters:
-            // - length >= 6 (e.g. "Pass2026", "abc123", "aB39xK", "sk-abc12345")
-            // - OR 4..=5 char OTP codes with >= 2 digits or mixed case + digit (excludes e.g. "Win11" if only 1 upper + lower + 2 digits? Wait: "A3K9" has 2 digits & upper)
             if has_digit && has_alpha {
                 if s.len() >= 6 {
                     return true;
                 }
-                // Short 4-5 char alphanumeric code: require at least 2 digits and no normal TitleCase word pattern
                 let title_word = s.as_bytes()[0].is_ascii_uppercase()
                     && s.bytes().skip(1).take_while(|b| b.is_ascii_alphabetic()).all(|b| b.is_ascii_lowercase())
                     && s.bytes().skip(1).take_while(|b| b.is_ascii_alphabetic()).count() >= 2;
@@ -1126,11 +1074,9 @@ fn is_password_or_otp(s: &str) -> bool {
                     return true;
                 }
             }
-            // Digits + symbols (e.g. "1234#5678")
             if has_digit && has_sym && s.len() >= 5 {
                 return true;
             }
-            // Mixed-case letters + password symbols (e.g. "MyPass!@#", length >= 6)
             if has_upper && has_lower && has_sym && s.len() >= 6 {
                 return true;
             }
@@ -1162,7 +1108,6 @@ fn is_email_address(s: &str) -> bool {
 fn is_ipv4_or_semver(s: &str) -> bool {
     let trimmed = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
     let parts: Vec<&str> = trimmed.split('.').collect();
-    // Version numbers like 0.9.0 / v1.2.3 / 10.0.26200.1 or IPv4 like 192.168.1.1
     if (2..=4).contains(&parts.len())
         && parts
             .iter()
@@ -1175,7 +1120,6 @@ fn is_ipv4_or_semver(s: &str) -> bool {
 
 fn is_date_or_time(s: &str) -> bool {
     let b = s.as_bytes();
-    // YYYY-MM-DD or YYYY/MM/DD
     if b.len() == 10
         && (b[4] == b'-' || b[4] == b'/')
         && b[7] == b[4]
@@ -1185,7 +1129,6 @@ fn is_date_or_time(s: &str) -> bool {
     {
         return true;
     }
-    // HH:MM:SS
     if b.len() == 8
         && b[2] == b':'
         && b[5] == b':'
@@ -1519,7 +1462,6 @@ mod tests {
 
     #[test]
     fn auto_classifies_links_passwords_otps_and_excludes_filenames() {
-        // Real links
         assert_eq!(
             classify_clipboard_text("https://github.com/GEORGEWWWU/Wacisland"),
             ClipboardCategory::Link
@@ -1532,7 +1474,6 @@ mod tests {
             classify_clipboard_text("github.com/GEORGEWWWU/Wacisland"),
             ClipboardCategory::Link
         );
-        // Filenames must NEVER be classified as links or passwords!
         assert_eq!(classify_clipboard_text("WacDesign.md"), ClipboardCategory::Text);
         assert_eq!(classify_clipboard_text("Wacisland.exe"), ClipboardCategory::Text);
         assert_eq!(classify_clipboard_text("Wacisland-0.9.0.exe"), ClipboardCategory::Text);
@@ -1540,13 +1481,11 @@ mod tests {
         assert_eq!(classify_clipboard_text("Cargo.toml"), ClipboardCategory::Text);
         assert_eq!(classify_clipboard_text("config_v2.json"), ClipboardCategory::Text);
         assert_eq!(classify_clipboard_text("README.md"), ClipboardCategory::Text);
-        // Dates, versions, IPs, emails are plain text
         assert_eq!(classify_clipboard_text("2026-12-10"), ClipboardCategory::Text);
         assert_eq!(classify_clipboard_text("v0.9.0"), ClipboardCategory::Text);
         assert_eq!(classify_clipboard_text("192.168.1.1"), ClipboardCategory::Text);
         assert_eq!(classify_clipboard_text("Win11"), ClipboardCategory::Text);
         assert_eq!(classify_clipboard_text("user123@example.com"), ClipboardCategory::Text);
-        // Passwords & OTPs
         assert_eq!(classify_clipboard_text("4829"), ClipboardCategory::Password);
         assert_eq!(classify_clipboard_text("839201"), ClipboardCategory::Password);
         assert_eq!(classify_clipboard_text("12345678"), ClipboardCategory::Password);

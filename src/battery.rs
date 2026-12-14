@@ -16,12 +16,9 @@ const HID_IO_TIMEOUT_MS: u32 = 90;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BatteryWidgetStyle {
-    /// Semantic ring + device icon + percentage (default, iOS style).
     #[default]
     RingPercent,
-    /// Horizontal battery capsule + percentage.
     CapsulePercent,
-    /// Dual compact semantic rings for top 2 devices.
     DualRings,
 }
 
@@ -47,12 +44,9 @@ impl BatteryWidgetStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BatteryExpandedStyle {
-    /// 4-column iOS/ColorOS luminous Bento rings (default).
     #[default]
     QuadRings,
-    /// Multi-row detailed device list with transport badge & fluid gauge.
     DetailList,
-    /// Hero primary/lowest device on left + compact list on right.
     HeroSplit,
 }
 
@@ -126,7 +120,6 @@ pub struct BatterySnapshot {
 }
 
 impl BatterySnapshot {
-    /// Primary compact device: lowest non-charging device if <= 25%, else first wireless/system device.
     pub fn primary_device(&self) -> Option<&BatteryDevice> {
         if let Some(low) = self
             .devices
@@ -146,12 +139,6 @@ impl BatterySnapshot {
     }
 }
 
-/// Zero-resident-thread, on-demand native battery service covering:
-/// 1. Laptop/System battery (`GetSystemPowerStatus`)
-/// 2. Classic Bluetooth + BLE battery (`SetupDi` `DEVPKEY_Bluetooth_Battery`)
-/// 3. Universal 2.4G & wired-wireless HID devices (`hid.dll`: Standard HID Battery Usage,
-///    Logitech HID++ 2.0, Razer HyperSpeed, Compx/Nordic/ATK/VXE/VGN, SteelSeries, ASUS ROG,
-///    Corsair, Sony DualSense/DS4).
 pub struct BatteryService {
     latest: Arc<Mutex<BatterySnapshot>>,
     in_flight: Arc<AtomicBool>,
@@ -238,8 +225,6 @@ impl BatteryService {
     }
 }
 
-/// Retains recently-seen 2.4G HID devices across transient probe timeouts / mouse micro-sleep
-/// (up to `HID_TRANSIENT_MISS_LIMIT` consecutive misses) so the island never randomly drops them.
 fn merge_with_24g_grace(
     previous: &[BatteryDevice],
     mut fresh: Vec<BatteryDevice>,
@@ -287,13 +272,11 @@ pub fn collect_all_batteries() -> Vec<BatteryDevice> {
     let mut devices = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
-    // 1. System / Laptop battery
     if let Some(sys) = probe_system_battery() {
         seen_names.insert(normalize_name(&sys.name));
         devices.push(sys);
     }
 
-    // 2. 2.4G / Universal HID devices (checked before Bluetooth so richer HID info wins on dual-mode gear)
     for dev in probe_all_hid_batteries() {
         let key = normalize_name(&dev.name);
         if seen_names.insert(key) {
@@ -301,7 +284,6 @@ pub fn collect_all_batteries() -> Vec<BatteryDevice> {
         }
     }
 
-    // 3. Bluetooth (Classic HFP + BLE) via Windows PnP DEVPKEY_Bluetooth_Battery
     for dev in probe_bluetooth_batteries() {
         let key = normalize_name(&dev.name);
         if seen_names.insert(key) {
@@ -309,7 +291,6 @@ pub fn collect_all_batteries() -> Vec<BatteryDevice> {
         }
     }
 
-    // Stable order: System first, then 2.4G, then Bluetooth; within each group by name
     devices.sort_by(|a, b| {
         let rank = |t: BatteryTransport| match t {
             BatteryTransport::System => 0u8,
@@ -447,10 +428,6 @@ fn clean_device_name(raw: &str, fallback_kind: BatteryDeviceKind) -> String {
     }
 }
 
-// ============================================================================
-// 1. System / Laptop Battery (Win32 GetSystemPowerStatus)
-// ============================================================================
-
 #[repr(C)]
 #[derive(Default)]
 struct SystemPowerStatus {
@@ -471,7 +448,6 @@ fn probe_system_battery() -> Option<BatteryDevice> {
     if unsafe { GetSystemPowerStatus(&mut sps) } == 0 {
         return None;
     }
-    // 128 = No system battery (desktop PC), 255 = Unknown
     if (sps.battery_flag & 128) != 0 || sps.battery_life_percent == 255 {
         return None;
     }
@@ -485,10 +461,6 @@ fn probe_system_battery() -> Option<BatteryDevice> {
         transport: BatteryTransport::System,
     })
 }
-
-// ============================================================================
-// 2. Bluetooth Batteries (Classic + BLE via SetupDi DEVPKEY_Bluetooth_Battery)
-// ============================================================================
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -519,7 +491,6 @@ const DIGCF_ALLCLASSES: u32 = 0x0000_0004;
 const DIGCF_DEVICEINTERFACE: u32 = 0x0000_0010;
 const INVALID_HANDLE_VALUE: isize = -1;
 
-// DEVPKEY_Bluetooth_Battery = {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2
 const DEVPKEY_BLUETOOTH_BATTERY: DevPropKey = DevPropKey {
     fmtid: Guid {
         data1: 0x104E_A319,
@@ -530,7 +501,6 @@ const DEVPKEY_BLUETOOTH_BATTERY: DevPropKey = DevPropKey {
     pid: 2,
 };
 
-// DEVPKEY_Device_FriendlyName = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14
 const DEVPKEY_DEVICE_FRIENDLYNAME: DevPropKey = DevPropKey {
     fmtid: Guid {
         data1: 0xA45C_254E,
@@ -541,7 +511,6 @@ const DEVPKEY_DEVICE_FRIENDLYNAME: DevPropKey = DevPropKey {
     pid: 14,
 };
 
-// DEVPKEY_Device_DeviceDesc = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 2
 const DEVPKEY_DEVICE_DESC: DevPropKey = DevPropKey {
     fmtid: Guid {
         data1: 0xA45C_254E,
@@ -552,7 +521,6 @@ const DEVPKEY_DEVICE_DESC: DevPropKey = DevPropKey {
     pid: 2,
 };
 
-// DEVPKEY_Device_IsConnected = {83DA6326-97A6-4088-9453-A1923F573B29}, 15 (DEVPROP_TYPE_BOOLEAN)
 const DEVPKEY_DEVICE_IS_CONNECTED: DevPropKey = DevPropKey {
     fmtid: Guid {
         data1: 0x83DA_6326,
@@ -563,7 +531,6 @@ const DEVPKEY_DEVICE_IS_CONNECTED: DevPropKey = DevPropKey {
     pid: 15,
 };
 
-// DEVPKEY_Device_ContainerId = {8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C}, 2 (DEVPROP_TYPE_GUID)
 const DEVPKEY_DEVICE_CONTAINER_ID: DevPropKey = DevPropKey {
     fmtid: Guid {
         data1: 0x8C7E_D206,
@@ -685,8 +652,6 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
         return out;
     }
 
-    // Windows 即使在蓝牙设备离线时仍会保留 DIGCF_PRESENT 与上次缓存的 DEVPKEY_Bluetooth_Battery，
-    // 需通过 DEVPKEY_Device_IsConnected（及同 ContainerId 节点状态）过滤掉未连接设备。
     let mut candidates = Vec::new();
     let mut cid_connected: HashMap<[u8; 16], bool> = HashMap::new();
 
@@ -753,10 +718,6 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     out
 }
 
-// ============================================================================
-// 3. Universal 2.4G & HID Battery Engine (hid.dll + kernel32 OVERLAPPED I/O)
-// ============================================================================
-
 #[repr(C)]
 struct SpDeviceInterfaceData {
     cb_size: u32,
@@ -820,7 +781,6 @@ struct HidpValueCaps {
     logical_max: i32,
     physical_min: i32,
     physical_max: i32,
-    // Union: UsageMin/UsageMax (range) or Usage/Reserved1 (not range)
     usage_min: u16,
     usage_max: u16,
     string_min: u16,
@@ -1005,7 +965,6 @@ fn hid_write_read(handle: isize, out_report: &[u8], in_buf: &mut [u8], timeout_m
     }
     let _evt_guard = HidHandle(evt);
 
-    // Write output report (non-blocking overlapped)
     let mut ov_w = Overlapped {
         h_event: evt,
         ..Default::default()
@@ -1038,7 +997,6 @@ fn hid_write_read(handle: isize, out_report: &[u8], in_buf: &mut [u8], timeout_m
         }
     }
 
-    // Read input report with strict timeout
     let evt_r = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
     if evt_r == 0 {
         return None;
@@ -1146,7 +1104,6 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
             continue;
         }
         let mut detail_buf = vec![0u8; req_size as usize];
-        // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize = 8 on 64-bit Windows, 6 on 32-bit
         let cb_size: u32 = if std::mem::size_of::<usize>() == 8 { 8 } else { 6 };
         detail_buf[0..4].copy_from_slice(&cb_size.to_le_bytes());
         if unsafe {
@@ -1171,7 +1128,6 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
             continue;
         }
 
-        // Try R/W first; fall back to metadata-only handle (still supports HidD_GetFeature on some drivers)
         let Some(dev) = open_hid(&path_wide, true).or_else(|| open_hid(&path_wide, false)) else {
             continue;
         };
@@ -1196,7 +1152,6 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
         let pid = attrs.product_id;
 
         if caps_ok {
-            // A. Universal Standard HID Battery Usage (0x0006/0x0020 or 0x0084/0x0085) — works on ANY compliant HID device!
             if let Some((pct, chg)) = probe_standard_hid_battery(dev.0, preparsed, &caps) {
                 let kind = infer_device_kind(&raw_name, caps.usage_page, caps.usage);
                 let name = clean_device_name(&raw_name, kind);
@@ -1212,7 +1167,6 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                     });
                 }
             } else {
-                // B. Vendor-specific & universal 2.4G HID protocols
                 let vendor_results = match vid {
                     0x046D => probe_logitech_hidpp(dev.0, &caps, &raw_name, pid),
                     0x1532 => probe_razer_hyperspeed(dev.0, &caps, &raw_name, pid),
@@ -1234,7 +1188,6 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                     }
                     0x054C => probe_sony_dualsense_hid(dev.0, &caps, &raw_name, pid),
                     _ => {
-                        // Universal fallback for any other 2.4G OEM dongle on vendor usage pages (0xFF00..=0xFFFF)
                         let mut r = probe_mchose_realtek_hid(dev.0, &caps, &raw_name, vid, pid);
                         if r.is_empty() {
                             r = probe_compx_nordic_hid(dev.0, &caps, &raw_name, vid, pid);
@@ -1261,7 +1214,6 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
     out
 }
 
-/// Universal standard HID battery reader (Usage Page 0x06/0x20 Battery Strength, 0x84/0x85 RemainingCapacity).
 fn probe_standard_hid_battery(
     handle: isize,
     preparsed: *mut c_void,
@@ -1318,7 +1270,6 @@ fn probe_standard_hid_battery(
     None
 }
 
-/// Logitech HID++ 2.0 (LIGHTSPEED / Bolt / Unifying receivers & direct USB).
 fn probe_logitech_hidpp(
     handle: isize,
     caps: &HidpCaps,
@@ -1338,11 +1289,8 @@ fn probe_logitech_hidpp(
     let msg_len = if use_long { 20 } else { 7 };
 
     let mut results = Vec::new();
-    // Try direct device (0xFF) first, then receiver slots 1..=6 (Bolt/Unifying/LIGHTSPEED)
     let dev_indices: &[u8] = &[0xFF, 1, 2, 3, 4, 5, 6];
     for &dev_idx in dev_indices {
-        // Discover battery feature index via Root (feature 0x00, func 0x00)
-        // Priority: 0x1004 (Unified Battery) -> 0x1000 (Battery Status) -> 0x1001 (Battery Voltage)
         for &feat_id in &[0x1004u16, 0x1000u16, 0x1001u16] {
             let mut req = vec![0u8; long_len];
             req[0] = report_id;
@@ -1360,7 +1308,6 @@ fn probe_logitech_hidpp(
             }
             let feat_idx = resp[4];
 
-            // Query battery status (func 0x01 for 0x1004, func 0x00 for 0x1000/0x1001)
             let mut breq = vec![0u8; long_len];
             breq[0] = report_id;
             breq[1] = dev_idx;
@@ -1410,7 +1357,6 @@ fn probe_logitech_hidpp(
                 break;
             }
         }
-        // If direct device (0xFF) succeeded, don't probe receiver slots 1..=6 for the same collection
         if dev_idx == 0xFF && !results.is_empty() {
             break;
         }
@@ -1418,7 +1364,6 @@ fn probe_logitech_hidpp(
     results
 }
 
-/// Razer 2.4G HyperSpeed 90-byte HID feature report protocol.
 fn probe_razer_hyperspeed(
     handle: isize,
     caps: &HidpCaps,
@@ -1475,7 +1420,6 @@ fn probe_razer_hyperspeed(
     Vec::new()
 }
 
-/// MCHOSE / Realtek RTL8762G 2.4G wireless protocol (Output/Input Report 0x11 XOR 0xFF, with Feature fallback).
 fn probe_mchose_realtek_hid(
     handle: isize,
     caps: &HidpCaps,
@@ -1495,14 +1439,12 @@ fn probe_mchose_realtek_hid(
         if resp.len() < 15 || resp[0] != 0x11 {
             return None;
         }
-        // Decode payload with XOR 0xFF; command echo is dec[1] == 0x06
         let cmd_echo = resp[1] ^ 0xFF;
         if cmd_echo != 0x06 {
             return None;
         }
         let sig0 = resp[2] ^ 0xFF;
         let sig1 = resp[3] ^ 0xFF;
-        // Realtek 0x11 echoes VID/device signature in bytes [2..4] (all-zero means empty echo)
         if sig0 == 0 && sig1 == 0 {
             return None;
         }
@@ -1539,7 +1481,6 @@ fn probe_mchose_realtek_hid(
         }]
     };
 
-    // 1. Primary path: Output/Input Report 0x11 (verified on MCHOSE A7 Pro VID 0x5253 PID 0x1021)
     let out_len = caps.output_report_byte_length as usize;
     let in_len = caps.input_report_byte_length as usize;
     if (16..=128).contains(&out_len) && (16..=128).contains(&in_len) {
@@ -1554,7 +1495,6 @@ fn probe_mchose_realtek_hid(
         }
     }
 
-    // 2. Fallback path: Feature Report 0x11 -> ReadFile (some Realtek firmwares reply on Input pipe) OR GetFeature
     let feat_len = caps.feature_report_byte_length as usize;
     if (16..=128).contains(&feat_len) {
         let mut req = vec![0xFFu8; feat_len];
@@ -1583,7 +1523,6 @@ fn probe_mchose_realtek_hid(
     Vec::new()
 }
 
-/// Rapoo 2.4G wireless mouse HID protocol (VID 0x24AE).
 fn probe_rapoo_hid(
     handle: isize,
     caps: &HidpCaps,
@@ -1614,7 +1553,6 @@ fn probe_rapoo_hid(
     Vec::new()
 }
 
-/// Compx / Nordic 52840 / ATK / VXE / VGN 2.4G wireless mouse HID protocol.
 fn probe_compx_nordic_hid(
     handle: isize,
     caps: &HidpCaps,
@@ -1649,7 +1587,6 @@ fn probe_compx_nordic_hid(
     Vec::new()
 }
 
-/// SteelSeries 2.4G wireless HID protocol (Aerox / Rival / Arctis).
 fn probe_steelseries_hid(
     handle: isize,
     caps: &HidpCaps,
@@ -1730,7 +1667,6 @@ fn parse_asus_rog_kb_mouse_response(
         return None;
     }
     match cmd {
-        // ROG 键盘 / Omni 键盘通道：resp[6] = %, resp[9] = 充电, resp[12..14] = mV
         0x01 => {
             let pct = resp[6];
             if pct > 100 {
@@ -1743,7 +1679,6 @@ fn parse_asus_rog_kb_mouse_response(
             ((valid_mv || valid_legacy) && (pct > 0 || charging))
                 .then_some((pct, charging, BatteryDeviceKind::Keyboard))
         }
-        // ROG 鼠标 / Omni 鼠标通道：resp[5] = %, resp[8..10] = mV, resp[10] = 充电（旧款无电压回退 resp[4]）
         0x07 => {
             let pct = resp[5];
             if pct > 100 {
@@ -1756,7 +1691,6 @@ fn parse_asus_rog_kb_mouse_response(
             ((valid_mv || valid_legacy) && (pct > 0 || charging))
                 .then_some((pct, charging, BatteryDeviceKind::Mouse))
         }
-        // ROG 无线手柄通道（Raikiri II 等）：resp[5] = %, resp[8..10] = mV, resp[10] = 充电
         0x04 => {
             let pct = resp[5];
             if pct > 100 {
@@ -1771,7 +1705,6 @@ fn parse_asus_rog_kb_mouse_response(
     }
 }
 
-/// ASUS ROG 2.4G wireless mouse / keyboard / Omni Receiver / gamepad HID protocol.
 fn probe_asus_rog_hid(
     handle: isize,
     preparsed: *mut c_void,
@@ -1843,7 +1776,6 @@ fn probe_asus_rog_hid(
     Vec::new()
 }
 
-/// Corsair Slipstream 2.4G wireless HID protocol.
 fn probe_corsair_hid(
     handle: isize,
     caps: &HidpCaps,
@@ -1878,7 +1810,6 @@ fn probe_corsair_hid(
     Vec::new()
 }
 
-/// Sony DualSense / DualShock 4 controller battery via HID input report.
 fn probe_sony_dualsense_hid(
     handle: isize,
     caps: &HidpCaps,
@@ -1933,7 +1864,6 @@ fn probe_sony_dualsense_hid(
     Vec::new()
 }
 
-/// Converts standard single-cell Li-Po battery millivolts (3300..4180 mV) to 0..100%.
 pub fn lipo_mv_to_percent(mv: u16) -> u8 {
     const TABLE: [(u16, u8); 11] = [
         (4180, 100),
@@ -2034,14 +1964,12 @@ mod tests {
         let mut misses = HashMap::new();
         let mut cur = vec![mouse.clone()];
 
-        // Survives transient HID misses (e.g. mouse micro-sleep) up to limit
         for _ in 0..HID_TRANSIENT_MISS_LIMIT {
             cur = merge_with_24g_grace(&cur, Vec::new(), &mut misses);
             assert_eq!(cur.len(), 1);
             assert_eq!(cur[0].percent, 48);
         }
 
-        // Recovers immediately when mouse wakes and reports fresh battery
         let mut woke = mouse.clone();
         woke.percent = 45;
         cur = merge_with_24g_grace(&cur, vec![woke], &mut misses);
@@ -2049,7 +1977,6 @@ mod tests {
         assert_eq!(cur[0].percent, 45);
         assert!(misses.is_empty());
 
-        // Drops cleanly only after prolonged disconnect (> HID_TRANSIENT_MISS_LIMIT)
         for _ in 0..=HID_TRANSIENT_MISS_LIMIT {
             cur = merge_with_24g_grace(&cur, Vec::new(), &mut misses);
         }

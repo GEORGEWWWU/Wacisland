@@ -51,20 +51,15 @@ use crate::config::{
 
 static UI_FONT_FAMILY: RwLock<String> = RwLock::new(String::new());
 static UI_FONT_SIZE_PX: AtomicU32 = AtomicU32::new(UI_FONT_SIZE_PX_DEFAULT);
-/// Bumped whenever the shared font actually changes; windows rebuild cached formats on change.
 static UI_FONT_GENERATION: AtomicU32 = AtomicU32::new(0);
 
-/// Current font generation (monotonic). Cached DirectWrite formats must be rebuilt on change.
 pub fn ui_font_generation() -> u32 {
     UI_FONT_GENERATION.load(Ordering::Relaxed)
 }
 
-/// Sets the shared UI font used by newly created DirectWrite formats (island + settings).
-/// Empty family keeps each caller's native default; size scales the WacDesign type scale.
 pub fn set_ui_font(family: &str, size_px: u32) {
     let size = size_px.clamp(UI_FONT_SIZE_PX_MIN, UI_FONT_SIZE_PX_MAX);
     let trimmed = family.trim();
-    // Cheap no-op path: render entry points call this every frame.
     let unchanged = UI_FONT_SIZE_PX.load(Ordering::Relaxed) == size
         && UI_FONT_FAMILY
             .read()
@@ -86,7 +81,6 @@ pub fn set_ui_font(family: &str, size_px: u32) {
     }
 }
 
-/// Enumerates installed font families (en-US name preferred) for the settings dropdown.
 pub fn installed_font_families() -> Vec<String> {
     let mut names = Vec::new();
     unsafe {
@@ -135,8 +129,6 @@ pub fn installed_font_families() -> Vec<String> {
     names
 }
 
-/// DrawText APIs consume a UTF-16 slice, not an owned Windows string.
-/// The common path stays on the stack; arbitrarily long strings retain full content.
 pub fn with_utf16<R>(text: &str, use_text: impl FnOnce(&[u16]) -> R) -> R {
     let mut inline = [0u16; 128];
     let mut len = 0;
@@ -155,7 +147,6 @@ pub fn with_utf16<R>(text: &str, use_text: impl FnOnce(&[u16]) -> R) -> R {
     if len <= inline.len() { use_text(&inline[..len]) } else { use_text(&long) }
 }
 
-/// Shared hardware-accelerated GPU engine (D3D11 + DXGI + Direct2D 1.3 + DirectWrite).
 pub struct GpuContext {
     pub d3d_device: ID3D11Device,
     pub dxgi_factory: IDXGIFactory2,
@@ -239,8 +230,6 @@ impl GpuContext {
         }
     }
 
-    /// Deeply reclaims GPU transient caches, fragmented heap blocks,
-    /// and cold working-set pages without disturbing active rendering state.
     pub fn trim_process_memory(&self) {
         #[link(name = "kernel32")]
         extern "system" {
@@ -259,7 +248,6 @@ impl GpuContext {
         }
     }
 
-    /// Creates a premultiplied alpha DXGI SwapChain for DirectComposition / Windows.UI.Composition.
     pub fn create_composition_swap_chain(
         &self,
         width: u32,
@@ -294,12 +282,6 @@ impl GpuContext {
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetDpi(dpi, dpi);
             dc.SetUnitMode(D2D1_UNIT_MODE_DIPS);
-            // The swap chain is premultiplied-alpha, so D2D cannot use ClearType here and
-            // every glyph is rasterized with grayscale AA (1x horizontal resolution).
-            // Hinting stems to whole pixels (RENDERING_MODE_NATURAL) plus high enhanced
-            // contrast turns small CJK glyph edges into hard stair-steps under grayscale AA.
-            // RENDERING_MODE_NATURAL_SYMMETRIC antialiases outlines on both axes, and a
-            // lower contrast keeps those soft edges from being sharpened back into jaggies.
             if let Ok(params) = self.dwrite_factory.CreateCustomRenderingParams(
                 1.8,
                 0.45,
@@ -337,7 +319,6 @@ impl GpuContext {
         }
     }
 
-    /// Creates an offscreen GPU render target bitmap for real-time D2D1GaussianBlur transitions.
     pub fn create_offscreen_bitmap(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -372,7 +353,6 @@ impl GpuContext {
         unsafe { dc.CreateEffect(&CLSID_D2D1GaussianBlur) }
     }
 
-    /// Creates a DirectWrite text format using native Windows CJK-ready typography (zero RAM bloat).
     pub fn create_text_format(
         &self,
         family: &str,
@@ -406,7 +386,6 @@ impl GpuContext {
                 size,
                 &HSTRING::from("zh-CN"),
             )?;
-            // Only font changes pay for measuring. Keep the native default exactly as before.
             if !font_override.is_empty() || scale != 1.0 {
                 let height = design_size * 1.35;
                 let sample_text = w!("ÀÉÂÜAgjpqy 0123456789 字体说明测试");
@@ -453,7 +432,6 @@ pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
-/// Samples the album art pixels (BGRA premultiplied) and returns a vivid, luminous accent color.
 fn extract_vibrant_accent(bgra: &[u8], w: u32, h: u32) -> [f32; 3] {
     if w == 0 || h == 0 || bgra.len() < 4 {
         return [0.38, 0.72, 0.98];
@@ -484,7 +462,6 @@ fn extract_vibrant_accent(bgra: &[u8], w: u32, h: u32) -> [f32; 3] {
                         0.0
                     };
                     let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                    // Favor saturated, mid-to-bright colors
                     let weight = (0.15 + sat * 2.4) * (1.0 - (luma - 0.55).abs()).max(0.15);
                     sum_r += r * weight;
                     sum_g += g * weight;
@@ -505,7 +482,6 @@ fn extract_vibrant_accent(bgra: &[u8], w: u32, h: u32) -> [f32; 3] {
     let mut g = sum_g / sum_w;
     let mut b = sum_b / sum_w;
 
-    // Boost brightness & saturation slightly so it pops beautifully on glass/dark surfaces
     let max_c = r.max(g).max(b).max(0.001);
     if max_c < 0.78 {
         let scale = 0.84 / max_c;
@@ -525,7 +501,6 @@ fn utf16_z_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }
 
-/// Accurate Windows OS version (via `ntdll!RtlGetVersion`, unaffected by manifest lies).
 #[derive(Debug, Clone, Copy)]
 pub struct WindowsVersion {
     pub major: u32,
@@ -643,7 +618,6 @@ pub fn refresh_system_theme() -> bool {
     dark
 }
 
-/// Returns (working_set_mb, private_mb) for live performance telemetry in Settings.
 pub fn get_process_memory_mb() -> (f32, f32) {
     unsafe {
         let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
@@ -668,7 +642,6 @@ mod ui_font_tests {
     use super::*;
     use std::sync::Mutex;
 
-    // Font settings are process-global; serialize tests that mutate them.
     static FONT_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -738,7 +711,6 @@ mod ui_font_tests {
         );
         assert_eq!(ui_font_generation(), base + 3);
 
-        // Restore process-global defaults for other tests.
         set_ui_font("", UI_FONT_SIZE_PX_DEFAULT);
     }
 }

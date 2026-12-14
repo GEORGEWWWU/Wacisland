@@ -1,4 +1,3 @@
-//! Event-driven system notices. Callbacks only post messages; UI owns all COM lifetimes.
 use crate::{gfx::svg::IconKind, logger, power::PowerBanner};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -385,8 +384,6 @@ impl SystemMonitor {
         Some(SystemNotice::text(NoticeKind::Input, name))
     }
     pub fn schedule_input_check(&self) {
-        // Shell/IME events can arrive before TSF commits its new profile. Coalesce the
-        // burst into a single query after 50ms; there is no idle polling timer.
         unsafe {
             SetTimer(self.hwnd, TIMER_INPUT_SETTLE, 50, None);
         }
@@ -416,7 +413,6 @@ impl SystemMonitor {
         if self.langbar.is_none() {
             self.langbar = CoCreateInstance(&CLSID_TF_LangBarMgr, None, CLSCTX_INPROC_SERVER).ok();
         }
-        // Query the foreground thread's TSF profiles, not this app's inactive keyboard layout.
         if let Some(bar) = &self.langbar {
             let mut profiles = None;
             let mut actual_tid = 0;
@@ -476,7 +472,6 @@ impl SystemMonitor {
         }
         keyboard_layout_name(hkl.0 as usize)
     }
-    /// WM_DEVICECHANGE's data is valid only for the duration of the window message.
     pub unsafe fn device_changed(&mut self, event: usize, data: LPARAM) -> Vec<SystemNotice> {
         if ![
             DBT_DEVICEARRIVAL as usize,
@@ -558,7 +553,6 @@ unsafe fn usb_volume_name(index: usize) -> Option<String> {
     if drive_type != 2 && drive_type != 3 {
         return None;
     }
-    // Some USB SSDs report DRIVE_FIXED. Check the actual storage bus in both cases.
     let path: Vec<u16> = format!("\\\\.\\{letter}:\0").encode_utf16().collect();
     let handle = CreateFileW(
         PCWSTR(path.as_ptr()),
@@ -671,7 +665,6 @@ impl Drop for SystemMonitor {
     }
 }
 
-/// Explicit previews never alter real device, input, volume or network state.
 pub fn preview_args(args: impl IntoIterator<Item = String>) -> Option<SystemNotice> {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {

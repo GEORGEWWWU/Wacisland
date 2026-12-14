@@ -41,8 +41,6 @@ pub fn fetch_from_source(
     }
 }
 
-/// 產生簡體化搜尋關鍵字清單（中國曲庫專用），複用 `TrackQuery` 預快取簡體欄位，
-/// 融合 `v0.6.0` 括號去噪與主歌手擷取，頻道名不污染關鍵字，同時納入 `alt_pair` 並去重（最多 4 組）。
 fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
     let mut keys: Vec<String> = Vec::with_capacity(4);
     fn push_unique(keys: &mut Vec<String>, kw: String) {
@@ -81,7 +79,6 @@ fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
         }
     }
 
-    // 先納入含歌手的反序／備援配對，再納入純歌名軟備援（最多 4 組）
     for want_artist in [true, false] {
         for (alt_t_raw, alt_a_raw) in query.alt_simplified_pairs() {
             if keys.len() >= 4 { return keys; }
@@ -169,9 +166,6 @@ fn finish_match(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Source 1: QQ Music (vkeys fast metadata search + YRC/LRC with c.y.qq.com fallback)
-// ---------------------------------------------------------------------------
 fn fetch_qq_music(
     query: &TrackQuery,
     want_wbw: bool,
@@ -196,7 +190,6 @@ fn fetch_qq_music(
         let mut picks: Vec<QqPick> = Vec::new();
         let word = url_encode(kw);
 
-        // 1) Primary search: api.vkeys.cn QQ search (~100ms, includes album + interval duration)
         let vkeys_path = format!("/v2/music/tencent/search/song?word={word}");
         if let Some((200, body)) = http_get("api.vkeys.cn", &vkeys_path, "", cancel, deadline) {
             if let Ok(json) = serde_json::from_slice::<Value>(&body) {
@@ -237,7 +230,6 @@ fn fetch_qq_music(
             }
         }
 
-        // 2) Fallback search: official c.y.qq.com smartbox (~150ms)
         if picks.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
             let smart_path =
                 format!("/splcloud/fcgi-bin/smartbox_new.fcg?key={word}&format=json&utf8=1");
@@ -314,8 +306,6 @@ fn fetch_qq_music(
                 return None;
             }
 
-            // 3) When word-by-word is enabled, fetch vkeys QQ lyric API first (~300ms):
-            //    returns BOTH word-by-word `yrc` and standard `lrc` in a single round-trip!
             if want_wbw && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
                 let vkeys_path = if let Some(ref mid) = picked.mid {
                     Some(format!("/v2/music/tencent/lyric?mid={}", url_encode(mid)))
@@ -371,7 +361,6 @@ fn fetch_qq_music(
                 }
             }
 
-            // 4) Official c.y.qq.com LRC (~140ms)
             if let Some(ref mid) = picked.mid {
                 let lrc_path = format!(
                     "/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1",
@@ -406,7 +395,6 @@ fn fetch_qq_music(
                 }
             }
 
-            // 5) Fallback lyric fetch via vkeys QQ lyric API (when want_wbw was false)
             if !want_wbw {
                 if let Some(id) = picked.id {
                     if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
@@ -440,9 +428,6 @@ fn fetch_qq_music(
     None
 }
 
-// ---------------------------------------------------------------------------
-// Source 2: NetEase Cloud Music (official search + official YRC/LRC, with vkeys fallback)
-// ---------------------------------------------------------------------------
 fn fetch_netease(
     query: &TrackQuery,
     want_wbw: bool,
@@ -472,7 +457,6 @@ fn fetch_netease(
         let word = url_encode(kw);
         let form = format!("s={word}&type=1&limit=15&offset=0");
 
-        // 1) Official NetEase web search (~200-250ms, includes duration ms + album)
         if let Some((200, body)) = http_post(
             "music.163.com",
             "/api/search/get/web",
@@ -515,7 +499,6 @@ fn fetch_netease(
             }
         }
 
-        // 2) Fallback search via vkeys NetEase (in case official search returns anti-bot encrypted payload)
         if picks.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
             let path = format!("/v2/music/netease?word={word}");
             if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
@@ -564,7 +547,6 @@ fn fetch_netease(
                 return None;
             }
 
-            // 3) Fetch lyric via official NetEase lyric API (~60ms; yv=1 requests word-by-word YRC inline!)
             let lyric_path = if want_wbw {
                 format!("/api/song/lyric?id={}&lv=-1&kv=-1&tv=-1&yv=1", picked.id)
             } else {
@@ -617,7 +599,6 @@ fn fetch_netease(
                 }
             }
 
-            // 4) Fallback lyric fetch via vkeys NetEase lyric API
             if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
                 let path = format!("/v2/music/netease/lyric?id={}", picked.id);
                 if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
@@ -704,9 +685,6 @@ fn pseudo_cn_ip() -> String {
     format!("114.{b}.{c}.{d}")
 }
 
-// ---------------------------------------------------------------------------
-// Source 3: LRCLIB (single round-trip search with syncedLyrics inline!)
-// ---------------------------------------------------------------------------
 fn build_lrclib_search_paths(query: &TrackQuery) -> Vec<String> {
     let mut paths: Vec<String> = Vec::with_capacity(5);
     fn push_unique(paths: &mut Vec<String>, path: String) {
@@ -722,7 +700,6 @@ fn build_lrclib_search_paths(query: &TrackQuery) -> Vec<String> {
         push_unique(&mut paths, format!("/api/search?q={}", url_encode(&query.clean_title)));
     }
 
-    // 納入 alt_pairs（先含歌手的精準反序配對，再純歌名軟備援）
     for want_artist in [true, false] {
         for (alt_t, alt_a) in &query.alt_pairs {
             if paths.len() >= 5 { return paths; }
@@ -737,7 +714,6 @@ fn build_lrclib_search_paths(query: &TrackQuery) -> Vec<String> {
         }
     }
 
-    // 嚴格欄位查不到時，退回寬鬆關鍵字查詢
     if paths.len() < 5 && use_strict && !query.clean_title.is_empty() {
         push_unique(&mut paths, format!("/api/search?q={}", url_encode(&query.clean_title)));
     }
@@ -748,7 +724,6 @@ fn build_lrclib_search_paths(query: &TrackQuery) -> Vec<String> {
         }
     }
 
-    // 繁體歌名未命中時，再以預快取的簡體歌名補查
     let simp_title = query.simplified_title();
     if paths.len() < 5 && !simp_title.is_empty() && simp_title != query.clean_title {
         push_unique(&mut paths, format!("/api/search?q={}", url_encode(simp_title)));
@@ -833,9 +808,6 @@ fn query_lrclib_path(
     best
 }
 
-// ---------------------------------------------------------------------------
-// Source 4 (Fallback / Manual): KuGou Music (songsearch.kugou.com + lyrics.kugou.com)
-// ---------------------------------------------------------------------------
 fn fetch_kugou(
     query: &TrackQuery,
     cancel: &AtomicBool,
@@ -970,9 +942,6 @@ fn fetch_kugou(
     None
 }
 
-// ---------------------------------------------------------------------------
-// Source 5 (Fallback / Manual): KuWo Music (search.kuwo.cn + m.kuwo.cn)
-// ---------------------------------------------------------------------------
 fn fetch_kuwo(
     query: &TrackQuery,
     cancel: &AtomicBool,
@@ -1086,7 +1055,6 @@ fn fetch_kuwo(
                 ));
                 raw_entries.push((t_secs, text));
             }
-            // 與標準 LRC 共用後處理管線：先排序再計算顯式間奏，並保留同時間雙語首行原文
             let lines = finalize_lyric_lines(raw_entries);
             let Some(quality) = evaluate_lyric_quality(&lines) else {
                 continue;
@@ -1170,7 +1138,6 @@ fn decode_basic_entities(s: &str) -> String {
         .to_string()
 }
 
-/// 酷我歌手欄位先還原 HTML entity（避免先替換 `&` 撕裂 `&amp;` / `&#39;`），再處理多歌手分隔符。
 fn decode_kuwo_artist(raw: &str) -> String {
     let decoded = decode_basic_entities(raw);
     if !decoded.contains('&') {
@@ -1184,8 +1151,6 @@ fn decode_kuwo_artist(raw: &str) -> String {
         .join(" / ")
 }
 
-/// Converts KuWo's single-quoted JS-object response into valid RFC 8259 JSON,
-/// tracking double-quoted strings so apostrophes like `"Don't"` stay intact.
 fn normalize_single_quoted_json(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 64);
     let mut in_single = false;
@@ -1244,7 +1209,6 @@ fn normalize_single_quoted_json(raw: &str) -> String {
     out
 }
 
-/// Minimal zero-dependency Base64 -> UTF-8 decoder (for KuGou LRC payloads).
 fn decode_base64_utf8(input: &str) -> Option<String> {
     let mut buf = Vec::with_capacity(input.len() * 3 / 4);
     let mut acc: u32 = 0;
@@ -1282,7 +1246,6 @@ mod tests {
         assert_eq!(v["abslist"][0]["MUSICRID"], "MUSIC_123");
         assert_eq!(v["abslist"][0]["NAME"], "Rock \"N\" Roll");
 
-        // 雙引號內的單引號（如 Don't）不得被誤判為單引號字串開頭
         let double_quoted = r#"{"abslist":[{"NAME":"Don't Stop","DESC":"Say \"Hi\" 'ok'"}]}"#;
         let v2: Value = serde_json::from_str(&normalize_single_quoted_json(double_quoted)).unwrap();
         assert_eq!(v2["abslist"][0]["NAME"], "Don't Stop");
@@ -1312,7 +1275,6 @@ mod tests {
         let lrclib_paths = build_lrclib_search_paths(&q_pipe);
         assert!(lrclib_paths.iter().any(|p| p.contains("track_name=%E7%A7%9F%E8%B4%AD")));
 
-        // 驗證 【】 與 〖〗 原樣翻唱標題的中國曲庫關鍵字與 LRCLIB 路徑皆納入純歌名「周旋」且不超過上限
         for raw_title in ["周旋（Hi-Res）【折原露露】", "周旋（Hi-Res）〖折原露露〗", "〖折原露露〗周旋"] {
             let q = crate::lyrics::scoring::build_track_query_for_app("chrome.exe", raw_title, "", "", 220.0);
             let keys = search_keywords_cn(&q);
@@ -1324,7 +1286,6 @@ mod tests {
 
     #[test]
     fn kuwo_shared_finalize_sorts_before_marking_interlude() {
-        // 故意亂序傳入：先放 30s、再放 10s 與 12s 空行，驗證排序後正確標記 10s 行間奏
         let lines = finalize_lyric_lines(vec![
             (30.0, clean_lyric_body("副歌\n第一句")),
             (10.0, clean_lyric_body("主歌第一句")),

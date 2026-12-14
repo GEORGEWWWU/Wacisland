@@ -50,7 +50,6 @@ mod perf_bench {
         println!("=== XIAOYU MEMORY BREAKDOWN ({}) ===", gpu.gpu_name);
         log_mem("0. After GpuContext+DC:");
 
-        // Phase A: 600 baseline pill frames (NO Xiaoyu) with Flush every 4 frames
         for i in 0..600 {
             unsafe {
                 dc.BeginDraw();
@@ -83,7 +82,6 @@ mod perf_bench {
         }
         let (base_ws, base_priv) = log_mem("1. After 600 baseline pill:");
 
-        // Phase B: Build Xiaoyu meshes + draw 1 frame
         let mut ctrl = XiaoyuController::new(20261204);
         let mut renderer = XiaoyuRenderer::new();
         ctrl.start_enter_with_style(EnterStyle::JumpScare, XIAOYU_COMPACT_REST_W);
@@ -98,7 +96,6 @@ mod perf_bench {
         }
         log_mem("2. After 1st Xiaoyu frame:");
 
-        // Phase C: 1800 Xiaoyu frames with realistic pacing Flush
         let mut frame_us = Vec::with_capacity(1800);
         for i in 0..1800 {
             if i == 600 {
@@ -126,7 +123,6 @@ mod perf_bench {
                 d3d_ctx.Flush();
             }
             frame_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-            // Let GPU retire completed command buffers like real 60 FPS VSync pacing
             if i % 30 == 29 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }

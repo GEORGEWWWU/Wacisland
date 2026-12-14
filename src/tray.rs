@@ -109,8 +109,6 @@ impl TrayIcon {
         Self { hwnd, added }
     }
 
-    /// Re-registers the tray icon in-place after Explorer `TaskbarCreated`,
-    /// avoiding replacing `Self` (whose `Drop` would immediately `NIM_DELETE` the newly added icon).
     pub fn restore(&mut self) {
         unsafe {
             let nid = Self::build_nid(self.hwnd);
@@ -188,8 +186,6 @@ enum MenuEntry {
     Separator,
 }
 
-/// Custom GPU-rendered, theme-synced (Dark / Light / Acrylic) popup menu replacing the native Win32 menu.
-/// Non-blocking and destroyed immediately upon dismissal (0 resident RAM when closed).
 pub struct TrayMenuWindow {
     pub hwnd: HWND,
     owner_hwnd: HWND,
@@ -358,7 +354,6 @@ impl TrayMenuWindow {
             let w_px = (width_dip * scale).round() as i32;
             let h_px = (height_dip * scale).round() as i32;
 
-            // Clamp menu position cleanly inside the active monitor's work area
             let hmon = MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -373,7 +368,6 @@ impl TrayMenuWindow {
                 }
                 x = x.clamp(work.left + margin, (work.right - w_px - margin).max(work.left));
 
-                // Open upward when clicked near bottom taskbar, downward when clicked near top island
                 let mut y = if py - h_px >= work.top + margin && py > (work.top + work.bottom) / 2 {
                     py - h_px - (4.0 * scale).round() as i32
                 } else {
@@ -407,7 +401,6 @@ impl TrayMenuWindow {
                 dpi,
             )?;
 
-            // Apply rounded corners & dark/light DWM frame on Win11 / SWCA fallback on Win10
             let os = windows_version();
             let dark_val = BOOL(if is_dark { 1 } else { 0 });
             if DwmSetWindowAttribute(

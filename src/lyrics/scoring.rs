@@ -19,19 +19,16 @@ extern "system" {
     ) -> i32;
 }
 
-/// 使用 Windows 內建 `LCMapStringEx` 將繁體中文轉換為簡體中文（失敗時安全回退原字串）。
 pub fn to_simplified_chinese(s: &str) -> String {
     if !s.chars().any(is_cjk_ideograph) {
         return s.to_string();
     }
-    // "zh-CN\0" UTF-16
     const LOCALE_ZH_CN: [u16; 6] = [b'z' as u16, b'h' as u16, b'-' as u16, b'C' as u16, b'N' as u16, 0];
     const STACK_CAP: usize = 128;
     let map = |src: &[u16], dst: &mut [u16]| unsafe {
         let (ptr, cap) = if dst.is_empty() { (std::ptr::null_mut(), 0) } else { (dst.as_mut_ptr(), dst.len() as i32) };
         LCMapStringEx(LOCALE_ZH_CN.as_ptr(), LCMAP_SIMPLIFIED_CHINESE, src.as_ptr(), src.len() as i32, ptr, cap, std::ptr::null(), std::ptr::null(), 0)
     };
-    // 常見短標題（<=128 UTF-16 單元）走堆疊緩衝，省去 2 次 Vec 分配與 1 次測長 FFI。
     if s.len() <= STACK_CAP {
         let (mut src_buf, mut dst_buf, mut n) = ([0u16; STACK_CAP], [0u16; STACK_CAP], 0usize);
         for u in s.encode_utf16() { src_buf[n] = u; n += 1; }
@@ -71,7 +68,6 @@ fn is_cjk_ideograph(c: char) -> bool {
     )
 }
 
-/// 預先快取的簡體化與正規化查詢資訊，避免在候選評分迴圈中重複呼叫 `LCMapStringEx` FFI。
 #[derive(Debug, Clone)]
 pub(crate) struct CachedPairQuery {
     pub simplified_title: String,
@@ -263,7 +259,6 @@ const VERSION_MARKERS: &[&str] = &[
     "acoustic",
 ];
 
-/// 專屬音樂播放器 AUMID / 執行檔關鍵字（必定放行歌詞搜尋）。
 const MUSIC_PLAYER_ALLOWLIST: &[&str] = &[
     "cloudmusic",
     "netease",
@@ -307,7 +302,6 @@ const MUSIC_PLAYER_ALLOWLIST: &[&str] = &[
     "roon",
 ];
 
-/// 主流瀏覽器精確執行檔名稱（去 `.exe` 後比對），避免 `"arc"` / `"zen"` / `"edge"` / `"opera"` 誤放行非瀏覽器程式。
 const BROWSER_EXE_STEMS: &[&str] = &[
     "chrome",
     "chromium",
@@ -330,7 +324,6 @@ const BROWSER_EXE_STEMS: &[&str] = &[
     "qqbrowser",
 ];
 
-/// 允許接通道尾綴（如 `_beta`、`-esr`、`gx`）的明確瀏覽器執行檔前綴。
 const BROWSER_EXE_PREFIXES: &[&str] = &[
     "chrome",
     "chromium",
@@ -341,7 +334,6 @@ const BROWSER_EXE_PREFIXES: &[&str] = &[
     "opera",
 ];
 
-/// 高辨識度瀏覽器 AUMID 子字串（不含過短易誤判詞彙）。
 const BROWSER_AUMID_FRAGMENTS: &[&str] = &[
     "msedge",
     "microsoftedge",
@@ -357,7 +349,6 @@ const BROWSER_AUMID_FRAGMENTS: &[&str] = &[
     "zen-browser",
 ];
 
-/// AUMID 經標點切分後可視為瀏覽器的精確 token（排除易與遊戲／系統 App 撞名的短詞）。
 const BROWSER_AUMID_EXACT_TOKENS: &[&str] = &[
     "chrome",
     "chromium",
@@ -367,7 +358,6 @@ const BROWSER_AUMID_EXACT_TOKENS: &[&str] = &[
     "vivaldi",
 ];
 
-/// 常見影音頻道／唱片公司／綜藝節目詞彙（瀏覽器來源若命中則視為頻道名而非單一歌手）。
 const MEDIA_CHANNEL_KEYWORDS: &[&str] = &[
     "频道",
     "唱片",
@@ -409,7 +399,6 @@ const MEDIA_CHANNEL_KEYWORDS: &[&str] = &[
     "variety",
 ];
 
-/// 瀏覽器標題括號內純影音／畫質／官方標籤（剝離時不影響 Live / Remix / feat.）。
 const BROWSER_NOISE_PAREN_TAGS: &[&str] = &[
     "official music video",
     "official mv",
@@ -433,14 +422,12 @@ const BROWSER_NOISE_PAREN_TAGS: &[&str] = &[
     "歌回切片", "歌曲切片", "clip", "shorts", "visualizer", "audio", "pv",
 ];
 
-/// 非音樂切片／雜談／遊戲關鍵字（用於純歌名軟備援長相護欄，防止誤配無關歌曲）。
 const NON_SONG_SLICE_KEYWORDS: &[&str] = &[
     "杂谈", "聊天", "切片", "破防", "攻略", "开箱", "测评", "评测", "吐槽",
     "回放", "录播", "实况", "日常", "vlog", "吃播", "搞笑", "名场面", "整活",
     "联机", "通关", "速通", "教程", "教学", "科普", "解说",
 ];
 
-/// 瀏覽器標題尾端裸露修飾詞（純 ASCII 小寫，無括號時從右端安全剝離）。
 const BROWSER_TRAILING_NOISE: &[&str] = &[
     "official music video",
     "official lyric video",
@@ -454,7 +441,6 @@ const BROWSER_TRAILING_NOISE: &[&str] = &[
     "clip",
 ];
 
-/// 判斷 `app_id` 是否為主流網頁瀏覽器（且非獨立音樂播放器）。
 pub fn is_browser_app(app_id: &str) -> bool {
     let lower = app_id.trim().to_ascii_lowercase();
     if lower.is_empty() || MUSIC_PLAYER_ALLOWLIST.iter().any(|k| lower.contains(k)) {
@@ -490,7 +476,6 @@ pub fn is_browser_app(app_id: &str) -> bool {
         .any(|tok| !tok.is_empty() && BROWSER_AUMID_EXACT_TOKENS.contains(&tok))
 }
 
-/// 瀏覽器來源的明顯非歌曲時長判斷（短於 40 秒或長於 15 分鐘）。
 pub fn is_browser_non_song_duration(app_id: &str, duration_secs: f64) -> bool {
     is_browser_app(app_id)
         && duration_secs.is_finite()
@@ -498,9 +483,6 @@ pub fn is_browser_non_song_duration(app_id: &str, duration_secs: f64) -> bool {
         && (duration_secs < 40.0 || duration_secs > 900.0)
 }
 
-/// 明確非音樂類的桌面影片播放器、遊戲啟動器與通訊/剪輯軟體黑名單。
-/// 除瀏覽器走專屬過濾外，其餘未命中此黑名單的第三方音樂播放器（如 Folia、SPlayer Next 等）
-/// 一律放行，不再因白名單遺漏而無法取得歌詞。
 const NON_MUSIC_APP_BLACKLIST: &[&str] = &[
     "bilibili",
     "potplayer",
@@ -543,11 +525,6 @@ const NON_MUSIC_APP_BLACKLIST: &[&str] = &[
     "slack",
 ];
 
-/// 判斷媒體是否適合觸發歌詞搜尋：
-/// - 已知音樂播放器直接放行；
-/// - 瀏覽器套用專屬直播/短片/非歌曲過濾；
-/// - 明確非音樂類桌面影片/遊戲/通訊軟體攔截；
-/// - 其餘未知第三方播放器（如 Folia、SPlayer Next 等）預設放行。
 pub fn is_eligible_for_lyrics_with_duration(
     app_id: &str,
     title: &str,
@@ -574,7 +551,6 @@ pub fn is_eligible_for_lyrics_with_duration(
     !NON_MUSIC_APP_BLACKLIST.iter().any(|k| app_lower.contains(k))
 }
 
-/// 相容既有呼叫介面的歌詞資格檢查（未提供曲長時以 0.0 處理）。
 #[allow(dead_code)]
 pub fn is_eligible_for_lyrics(app_id: &str, title: &str, artist: &str) -> bool {
     is_eligible_for_lyrics_with_duration(app_id, title, artist, 0.0)
@@ -585,7 +561,6 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
     let a_simp = to_simplified_chinese(artist).to_lowercase();
     let has_valid_duration = duration_secs.is_finite() && duration_secs > 1.0;
 
-    // 1. 明確直播平台標記
     for marker in ["哔哩哔哩直播", "弹幕直播平台", "twitch.tv"] {
         if t_simp.contains(marker) || a_simp.contains(marker) {
             return true;
@@ -616,9 +591,6 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
     .iter()
     .any(|m| t_simp.contains(m));
 
-    // 2. Twitch 實況主格式："顯示名稱 (twitch_login)"
-    // 僅限無固定曲長（直播串流）、無音樂訊號，且括號內為全小寫 Twitch 帳號格式，
-    // 避免誤殺「周杰倫 (Jay)」「陳奕迅 (Eason)」「YOASOBI (Official)」等正常歌手。
     if !has_music_signal && !has_valid_duration {
         if let Some(open) = artist.rfind(" (") {
             if artist.ends_with(')') {
@@ -655,7 +627,6 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
         }
     }
 
-    // 3. 無括號直播串流攔截（duration == 0 搭配明確直播指示符）
     if !has_valid_duration {
         for stream_marker in [
             "🔴",
@@ -705,7 +676,6 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
         }
     }
 
-    // 4. 直播／短片指令與常見雜訊
     for marker in [
         "!dc",
         "!魔储",
@@ -721,7 +691,6 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
         }
     }
 
-    // 「实况」僅在非音樂演出語境下攔截，避免誤殺演唱會／音樂會實況
     if t_simp.contains("实况") || a_simp.contains("实况") {
         let is_music_performance = [
             "演唱会",
@@ -747,17 +716,14 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
     let has_quote_brackets =
         title.contains('《') || title.contains('〈') || title.contains('「');
 
-    // 5. 短影音／科普常見多 hashtag 堆疊
     if !has_quote_brackets && title.matches('#').count() >= 3 {
         return true;
     }
 
-    // 6. 超長敘事型影片標題（無書名號且無歌手-歌名分隔）
     if title.chars().count() > 85 && !has_quote_brackets && !title.contains(" - ") {
         return true;
     }
 
-    // 7. 無音樂訊號且開頭為明確非音樂分類前導標籤（雜談／搞笑切片／遊戲／攻略等，統一支援 【】、〖〗、[]）
     if !has_music_signal && !has_quote_brackets {
         if let Some((tag_inner, _)) = strip_leading_square_bracket(t_simp.trim()) {
             const NON_MUSIC_LEADING_TAGS: &[&str] = &[
@@ -772,13 +738,11 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
     false
 }
 
-/// Cleans raw SMTC metadata into a normalized search query (Title + Artist + Album + Duration).
 #[allow(dead_code)]
 pub fn build_track_query(title: &str, artist: &str, album: &str, duration_secs: f64) -> TrackQuery {
     build_track_query_for_app("", title, artist, album, duration_secs)
 }
 
-/// 依來源應用程式類型（專屬音樂播放器 vs 瀏覽器）拆解與清洗 SMTC 中繼資料。
 pub fn build_track_query_for_app(
     app_id: &str,
     title: &str,
@@ -826,7 +790,6 @@ pub fn build_track_query_for_app(
         let cover_ann = extract_cover_and_original_annotations(&mut clean_title);
         let has_trusted_smtc = !smtc_artist_norm.is_empty();
         let has_explicit_original = cover_ann.original_artist.is_some();
-        // 純歌名軟備援護欄：有明確原唱時一律禁用；有可信 SMTC 歌手時僅在確有翻唱標記才放行。
         let allow_cover_soft_fallback = !has_explicit_original && cover_ann.is_cover;
         let allow_ambiguous_soft_fallback =
             !has_explicit_original && (cover_ann.is_cover || !has_trusted_smtc);
@@ -938,7 +901,6 @@ pub fn build_track_query_for_app(
             }
         }
 
-        // 整合標題中明確標註的「原唱：XXX」／「翻唱：XXX」資訊
         if let Some(orig) = cover_ann.original_artist {
             if !clean_artist.is_empty() && !artist_is_channel && !clean_artist.eq_ignore_ascii_case(&orig) {
                 let prev_artist = clean_artist.clone();
@@ -1055,8 +1017,6 @@ fn strip_browser_title_noise(title: &str) -> String {
         title.to_string()
     };
 
-    // 剝離尾端 hashtag 區塊（要求 `#` 前為空白、剝離後標題非空、且非曲目編號如 `Song #2`，
-    // 避免誤砍 `#thatPOWER`、`C# minor`、`Song #2`）
     if cleaned.starts_with(char::is_whitespace) {
         cleaned = cleaned.trim().to_string();
     } else {
@@ -1089,7 +1049,6 @@ fn strip_browser_title_noise(title: &str) -> String {
         }
     }
 
-    // 反覆剝離尾端裸露的 MV / clip / Official Audio 等純 ASCII 修飾詞（零分配比對）。
     loop {
         let mut stripped_any = false;
         for marker in BROWSER_TRAILING_NOISE {
@@ -1126,7 +1085,6 @@ fn is_browser_noise_tag_simp(simp_lower: &str) -> bool {
     if BROWSER_NOISE_PAREN_TAGS.iter().any(|t| simp_lower == *t) {
         return true;
     }
-    // 常見複合雜訊標籤（不含 live/remix/feat 等真實版本資訊）
     let has_version_keep = ["live", "remix", "feat", "ft.", "acoustic", "现场", "翻唱"]
         .iter()
         .any(|k| simp_lower.contains(k));
@@ -1173,15 +1131,12 @@ fn extract_artist_before_quote(prefix: &str) -> (Option<String>, bool) {
     if prefix.is_empty() {
         return (None, false);
     }
-    // 支援全形豎線「｜」與漢字豎線「丨」（例如「纯享丨TizzyT《Going Go 2022》」），
-    // 不拆頓號「、」以保留合唱歌手名單。
     let mut tail = prefix
         .rsplit(['！', '!', '，', '|', '｜', '丨', '：', ':', ']', '】', '〗', '。'])
         .next()
         .map(str::trim)
         .unwrap_or("");
 
-    // 剝除常見節目修飾前綴（以空白隔開者）
     for lead in [
         "纯享版", "纯享", "純享版", "純享", "完整版", "现场", "現場", "直拍", "官方", "舞台",
         "原唱", "live", "LIVE",
@@ -1213,7 +1168,6 @@ fn extract_artist_before_quote(prefix: &str) -> (Option<String>, bool) {
     }
 }
 
-/// 判斷書名號前綴是否為 UP 主描述句或版本形容詞（例如「乐哥百万运镜版」「下班路上是时候听听」）。
 fn looks_like_descriptive_prefix(s: &str) -> bool {
     let trimmed = s.trim();
     !trimmed.is_empty()
@@ -1280,7 +1234,6 @@ fn looks_like_descriptive_prefix_simp(raw: &str, simp: &str) -> bool {
     if DESCRIPTIVE_PHRASES.iter().any(|p| simp.contains(p)) {
         return true;
     }
-    // 無合唱分隔符且純漢字超過 8 字，多半是完整敘述句而非單一歌手名
     if !has_collab_separator(raw) {
         let cjk_count = simp.chars().filter(|&c| is_cjk_ideograph(c)).count();
         if cjk_count >= 8 {
@@ -1331,7 +1284,6 @@ fn push_alt_pair(
     alt_pairs.push((t.to_string(), a.to_string()));
 }
 
-/// 判斷片段是否像合理歌名（純歌名軟備援護欄），合格時直接回傳已標準化的 token。
 fn plausible_song_title_norm(s: &str) -> Option<String> {
     let trimmed = s.trim();
     let char_len = trimmed.chars().count();
@@ -1432,7 +1384,6 @@ struct CoverAnnotations {
     is_cover: bool,
 }
 
-/// 擷取瀏覽器標題中明確的「原唱：XXX」／「翻唱：XXX」／「Cover by XXX」標註並剝離對應片段。
 fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotations {
     let mut ann = CoverAnnotations::default();
     let has_any_signal = title.contains("原唱")
@@ -1448,7 +1399,6 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
         return ann;
     }
 
-    // 1. 掃描括號內的原唱／翻唱標註（統一支援 ()、（）、[]、【】、〖〗；僅實際剝除時分配）
     if title.contains(['(', '（', '[', '【', '〖']) {
         let mut out: Option<String> = None;
         let mut i = 0usize;
@@ -1525,7 +1475,6 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
         }
     }
 
-    // 2. 無括號尾綴（原唱／翻唱／Cover by／裸露尾綴）
     fn split_right_tag<'a>(title: &'a str, seps: &[&str], ascii_ci: bool) -> Option<(usize, &'a str)> {
         for sep in seps {
             let pos = if ascii_ci { rfind_ascii_ignore_case(title, sep) } else { title.rfind(sep) };
@@ -1568,7 +1517,6 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
         }
     }
 
-    // 3. 句中翻唱訊號（不改動標題文字，僅記錄確有翻唱標記）
     if !ann.is_cover
         && (title.contains("翻唱")
             || title.contains("弹唱")
@@ -1582,7 +1530,6 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
     ann
 }
 
-/// 依中文或 ASCII 前綴（不分大小寫）安全剝離前綴並回傳剩餘切片（零分配）。
 fn strip_cjk_or_ascii_prefix<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     for p in prefixes {
         if s.len() >= p.len()
@@ -1598,7 +1545,6 @@ fn strip_cjk_or_ascii_prefix<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a st
     None
 }
 
-/// 提取前置方括號標題（例如「【折原露露】周旋」、「〖折原露露〗周旋」、「[折原露露] 周旋」），回傳借用切片 `(bracket_inner, rest)`。
 fn extract_leading_bracket_title(title: &str) -> Option<(&str, &str)> {
     let (inner, raw_rest) = strip_leading_square_bracket(title.trim())?;
     let rest = raw_rest
@@ -1607,7 +1553,6 @@ fn extract_leading_bracket_title(title: &str) -> Option<(&str, &str)> {
     (!inner.is_empty() && !rest.is_empty() && inner.chars().count() <= 35).then_some((inner, rest))
 }
 
-/// 提取後置方括號標題（例如「周旋〖折原露露〗」、「周杰倫 Jay Chou【晴天】」），回傳借用切片 `(bracket_inner, prefix)`。
 fn extract_prefix_bracket_title(title: &str) -> Option<(&str, &str)> {
     for (open, close) in [('【', '】'), ('〖', '〗'), ('[', ']')] {
         let Some(start) = title.find(open) else {
@@ -1621,7 +1566,6 @@ fn extract_prefix_bracket_title(title: &str) -> Option<(&str, &str)> {
         let inner = title[after_open..after_open + rel_end].trim();
         let p_len = prefix.chars().count();
         let i_len = inner.chars().count();
-        // 若前綴本身已是 "Artist - Title" 結構，後方的 [Remix]/[feat. ...] 屬版本或合唱括號，交由分隔符處理
         let prefix_has_dash_sep =
             prefix.contains(" - ") || prefix.contains(" – ") || prefix.contains(" — ");
         if !prefix_has_dash_sep
@@ -1772,7 +1716,6 @@ fn looks_like_event_or_show_segment_simp(simp: &str) -> bool {
     .any(|k| simp.contains(k))
 }
 
-/// 清理豎線分段中尾端裸露的影音／節目修飾詞（例如「租购 官方MV」「租购 完整版」）。
 fn strip_segment_trailing_noise(seg: &str) -> String {
     let mut cur = seg.trim();
     let mut simp_lower = to_simplified_chinese(cur).to_lowercase();
@@ -1817,7 +1760,6 @@ fn strip_segment_trailing_noise(seg: &str) -> String {
     cur.to_string()
 }
 
-/// 嘗試從晚會／節目活動段落（例如「2024湾区升明月晚会 王力宏」）抽出乾淨的歌手名稱。
 fn extract_artist_from_event_segment(seg: &str) -> Option<String> {
     let tokens: Vec<&str> = seg.split_whitespace().collect();
     if tokens.len() < 2 {
@@ -1844,11 +1786,6 @@ fn extract_artist_from_event_segment(seg: &str) -> Option<String> {
     }
 }
 
-/// 針對瀏覽器常見豎線分隔標題拆解（支援全形 `｜`、漢字 `丨` 與半形 `|`）：
-/// - `若月亮没来｜宝石GemX王宇宙X杨宗纬｜...`
-/// - `我们的歌 ｜2024湾区升明月晚会 王力宏...`
-/// - `一生所爱｜李泉X古巨基｜...`
-/// - `薛之谦｜租购 ...`
 fn split_browser_pipe_title(
     clean_title: &mut String,
     clean_artist: &mut String,
@@ -1875,7 +1812,6 @@ fn split_browser_pipe_title(
         return false;
     }
 
-    // 濾除前導純標籤段（例如「纯享｜歌手｜歌名」）
     let mut segs: Vec<String> = raw_segs
         .into_iter()
         .skip_while(|s| is_browser_noise_tag(s) || matches!(*s, "现场" | "現場" | "官方" | "直拍"))
@@ -1894,7 +1830,6 @@ fn split_browser_pipe_title(
     let seg0 = segs[0].clone();
     let seg1 = segs[1].clone();
 
-    // 1) 若已有明確非頻道歌手，直接匹配其中一段，另一段當歌名（保留歌手校驗，不產生純歌名軟備援）
     if !clean_artist.is_empty() && !*artist_is_channel {
         let owned_want_a;
         let want_a = if !smtc_artist_norm.is_empty() {
@@ -1913,7 +1848,6 @@ fn split_browser_pipe_title(
         }
     }
 
-    // 2) 第 2 段為晚會／節目描述（如「我们的歌 ｜2024湾区升明月晚会 王力宏」）
     if looks_like_event_or_show_segment(&seg1) && !looks_like_event_or_show_segment(&seg0) {
         *clean_title = seg0.clone();
         if let Some(extracted_artist) = extract_artist_from_event_segment(&seg1) {
@@ -1931,7 +1865,6 @@ fn split_browser_pipe_title(
         return true;
     }
 
-    // 3) 第 1 段為晚會／節目描述（如「2024跨年晚会｜若月亮没来｜王宇宙」）
     if looks_like_event_or_show_segment(&seg0) && !looks_like_event_or_show_segment(&seg1) {
         *clean_title = seg1.clone();
         if let Some(seg2) = segs.get(2).filter(|s| !looks_like_event_or_show_segment(s) && !is_likely_media_channel(s)) {
@@ -1944,7 +1877,6 @@ fn split_browser_pipe_title(
         return true;
     }
 
-    // 4) 單側含合作歌手分隔（如「若月亮没来｜宝石GemX王宇宙X杨宗纬」或「李泉X古巨基｜一生所爱」）
     let (c0, c1) = (has_collab_separator(&seg0), has_collab_separator(&seg1));
     if c0 != c1 {
         let (title_seg, artist_seg) = if c1 { (&seg0, &seg1) } else { (&seg1, &seg0) };
@@ -1957,7 +1889,6 @@ fn split_browser_pipe_title(
         return true;
     }
 
-    // 5) 一般雙段「歌名｜歌手」或「歌手｜歌名」：主次雙向覆蓋，僅確有翻唱標記時才加純歌名軟備援
     let artist_from_seg0 = clean_artist_or_keep(&seg0);
     *clean_title = seg0.clone();
     *clean_artist = clean_artist_or_keep(&seg1);
@@ -2003,7 +1934,6 @@ fn split_title_with_separators(
     };
     let (l, r) = (l_raw.to_string(), r_raw.to_string());
 
-    // 已有可信非頻道歌手時保留歌手校驗，不產生純歌名軟備援
     if !clean_artist.is_empty() && !*artist_is_channel {
         let owned_want_a;
         let want_a = if !smtc_artist_norm.is_empty() {
@@ -2056,8 +1986,6 @@ pub fn clean_artist(artist: &str) -> String {
     trimmed.to_string()
 }
 
-/// Scores a candidate track against SMTC query metadata (Title + Artist + Duration + Album + Version Purity).
-/// Returns `None` if the candidate is clearly a different song or wrong artist.
 pub fn score_candidate(query: &TrackQuery, cand: &CandidateMeta) -> Option<i32> {
     let cand_title_simp = to_simplified_chinese(&cand.title);
     let cand_title_norm = normalize_simplified_token(&cand_title_simp);
@@ -2085,8 +2013,6 @@ pub fn score_candidate(query: &TrackQuery, cand: &CandidateMeta) -> Option<i32> 
 
     let mut best = score_candidate_pair(&query.primary_cache, query, &cand_prep, false);
     for alt_cache in &query.alt_caches {
-        // 若主查詢有指定歌手、備援為純歌名（空歌手），視為軟備援：
-        // 僅允許精準歌名命中（title_score >= 30）並給予較低歌手分，讓真歌手永遠優先於純歌名備援。
         let is_soft_fallback =
             alt_cache.artist_tokens.is_empty() && !query.primary_cache.artist_tokens.is_empty();
         if let Some(score) = score_candidate_pair(alt_cache, query, &cand_prep, is_soft_fallback) {
@@ -2121,7 +2047,6 @@ fn is_reliable_title_contains(cand: &str, want: &str) -> bool {
     if shorter < min_len {
         return false;
     }
-    // 要求較短歌名至少覆蓋較長歌名的 45%，防止短歌名（如「爱」「love」）誤配長篇無關歌名
     shorter * 100 >= longer * 45
 }
 
@@ -2137,7 +2062,6 @@ fn score_candidate_pair(
         return None;
     }
 
-    // 1. Title score (up to +35)
     let want_stripped = pair.norm_stripped_title.as_str();
     let cand_stripped = cand.norm_stripped_title;
     let want_cjk = pair.cjk_title.as_str();
@@ -2169,7 +2093,6 @@ fn score_candidate_pair(
         }
     }
 
-    // 2. Artist score (up to +28; 頻道名或純歌名軟備援於歌名精準命中時不直接一刀切淘汰)
     let want_artists = &pair.artist_tokens;
     let cand_artists = cand.artist_tokens;
     let artist_score = if is_soft_fallback {
@@ -2186,12 +2109,10 @@ fn score_candidate_pair(
         return None;
     };
 
-    // 3. Duration score (most precise signal when SMTC provides duration! up to +30)
     let duration_score = match (query.duration_secs > 1.0, cand.duration_secs) {
         (true, Some(cd)) if cd > 1.0 => {
             let diff = (cd - query.duration_secs).abs();
             if is_soft_fallback && diff > 35.0 {
-                // 純歌名軟備援（無歌手確認）遇上顯著時長落差時直接淘汰，防止雜談／切片誤配
                 return None;
             }
             if query.is_browser {
@@ -2219,14 +2140,12 @@ fn score_candidate_pair(
             } else if diff <= 20.0 {
                 -28
             } else {
-                // Reject obvious wrong-version / short preview / DJ remix (>20s duration mismatch)
                 return None;
             }
         }
         _ => 0,
     };
 
-    // 4. Album score (up to +14)
     let want_album = query.norm_album.as_str();
     let cand_album = cand.norm_album;
     let album_score = if !want_album.is_empty() && !cand_album.is_empty() {
@@ -2241,7 +2160,6 @@ fn score_candidate_pair(
         0
     };
 
-    // 5. Version purity (blocks Live / Cover / Remix / Instrumental / 原唱 when not requested)
     let version_penalty =
         if has_extra_version_marker_prepared(&pair.version_title_lower, cand.version_title_lower) {
             -45
@@ -2280,8 +2198,6 @@ fn extract_latin_only_token(s: &str) -> String {
         .collect()
 }
 
-/// Source priority bonus used in Auto mode: QQ Music is highest priority by default,
-/// while a clearly higher-scoring match from NetEase or LRCLIB still wins cleanly.
 pub fn auto_source_priority_bonus(source: LyricSource) -> i32 {
     match source {
         LyricSource::QqMusic => 4,
@@ -2327,8 +2243,6 @@ pub fn normalize_token(s: &str) -> String {
     normalize_simplified_token(&simp)
 }
 
-/// 切分合作歌手中的 `X` / `x` 連接符（如「宝石GemX王宇宙X杨宗纬」「李泉X古巨基」「A x B」），
-/// 同時絕不誤切一般英文藝名（如 `EXO`、`Alex`、`Max`）。
 fn split_collab_x_segments(part: &str) -> Vec<&str> {
     let indices: Vec<(usize, char)> = part.char_indices().collect();
     let mut result = Vec::new();
@@ -2579,7 +2493,6 @@ mod tests {
 
     #[test]
     fn allows_music_browsers_and_rejects_livestreams_and_video_players() {
-        // Browsers watching livestreams / shorts / long videos -> MUST reject
         assert!(!is_eligible_for_lyrics("chrome.exe", "黑听民的快乐老家 - 綾音Aya - 哔哩哔哩直播，二次元弹幕直播平台", ""));
         assert!(!is_eligible_for_lyrics("chrome.exe", "[貓宮香草] 12/4 大撒幣 ，!DC !魔儲", "香草貓咪 (vanilla_shironeko)"));
         assert!(!is_eligible_for_lyrics("chrome.exe", "老皮 - Twitch", ""));
@@ -2588,25 +2501,21 @@ mod tests {
         assert!(!is_eligible_for_lyrics_with_duration("chrome.exe", "短片試聽", "歌手", 20.0));
         assert!(!is_eligible_for_lyrics_with_duration("chrome.exe", "兩小時歌單合集", "頻道", 3600.0));
 
-        // Local video players & non-browser apps -> MUST reject
         assert!(!is_eligible_for_lyrics("bilibili.exe", "晴天", "周杰伦"));
         assert!(!is_eligible_for_lyrics("PotPlayerMini64.exe", "Movie.mkv", ""));
         assert!(!is_eligible_for_lyrics("vlc.exe", "Video", ""));
         assert!(!is_eligible_for_lyrics("com.riotgames.RiotGames.RiotClient", "Riot Client", ""));
 
-        // Browsers playing normal songs (YouTube / YouTube Music / Bilibili) -> allowed
         assert!(is_eligible_for_lyrics_with_duration("chrome.exe", "晴天", "周杰倫", 269.0));
         assert!(is_eligible_for_lyrics("msedge.exe", "十年", "陳奕迅"));
         assert!(is_eligible_for_lyrics("firefox.exe", "稻香", "周杰倫"));
 
-        // Dedicated music players -> allowed
         assert!(is_eligible_for_lyrics("cloudmusic.exe", "十年", "陈奕迅"));
         assert!(is_eligible_for_lyrics("QQMusic.exe", "晴天", "周杰伦"));
         assert!(is_eligible_for_lyrics("KuGou.exe", "稻香", "周杰伦"));
         assert!(is_eligible_for_lyrics("Spotify.exe", "Blinding Lights", "The Weeknd"));
         assert!(is_eligible_for_lyrics("SodaMusic.exe", "晴天", "周杰伦"));
         assert!(is_eligible_for_lyrics("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", "晴天", "周杰伦"));
-        // Third-party music players not listed in allowlist -> MUST be allowed
         assert!(is_eligible_for_lyrics("Folia.exe", "晴天", "周杰伦"));
         assert!(is_eligible_for_lyrics("SPlayer.exe", "十年", "陈奕迅"));
         assert!(is_eligible_for_lyrics("SPlayer Next.exe", "稻香", "周杰伦"));
@@ -2634,7 +2543,6 @@ mod tests {
 
     #[test]
     fn parses_youtube_and_bilibili_titles_and_scores_correctly() {
-        // 1. B站書名號＋頻道名＋#tag clip
         let q_bili = build_track_query_for_app(
             "chrome.exe",
             "【4K珍藏】吉他一响燃爆全场！回春丹《鲜花》摇滚开唱，听得人头皮发麻！#青春歌会 clip",
@@ -2652,7 +2560,6 @@ mod tests {
         };
         assert!(score_candidate(&q_bili, &cand_bili).unwrap_or(0) >= 85);
 
-        // 2. YouTube 雙語歌手＋方括號歌名＋Official MV＋唱片公司頻道名
         let q_yt = build_track_query_for_app(
             "chrome.exe",
             "周杰倫 Jay Chou【晴天 Sunny Day】Official MV",
@@ -2670,7 +2577,6 @@ mod tests {
         };
         assert!(score_candidate(&q_yt, &cand_jay).unwrap_or(0) >= 65);
 
-        // 3. B站底線分隔 "歌名_歌手_哔哩哔哩_bilibili"
         let q_und = build_track_query_for_app(
             "chrome.exe",
             "烂泥_草东没有派对_哔哩哔哩_bilibili",
@@ -2681,7 +2587,6 @@ mod tests {
         assert_eq!(q_und.clean_title, "烂泥");
         assert_eq!(q_und.clean_artist, "草东没有派对");
 
-        // 4. YouTube "Artist - Title" 且 artist 欄位已相符
         let q_live = build_track_query_for_app(
             "chrome.exe",
             "Teddy Swims - Lose Control (Live at The Ryman)",
@@ -2692,7 +2597,6 @@ mod tests {
         assert_eq!(q_live.clean_title, "Lose Control (Live at The Ryman)");
         assert_eq!(q_live.clean_artist, "Teddy Swims");
 
-        // 5. 無 artist 時正反序 "歌名 - 歌手" 透過 alt_pair 也能命中
         let q_rev = build_track_query_for_app("chrome.exe", "爛泥 - 草東沒有派對", "", "", 162.0);
         let cand_caodong = CandidateMeta {
             title: "烂泥".into(),
@@ -2702,7 +2606,6 @@ mod tests {
         };
         assert!(score_candidate(&q_rev, &cand_caodong).unwrap_or(0) >= 85);
 
-        // 6. 頻道名保留：歌名精準且時長合理時可通過；非精準模糊片語不應通過
         let q_chan = build_track_query_for_app("chrome.exe", "十年", "滾石唱片 ROCK RECORDS", "", 205.0);
         assert!(q_chan.artist_is_channel);
         let cand_eason = CandidateMeta {
@@ -2759,14 +2662,12 @@ mod tests {
 
     #[test]
     fn fixes_twitch_paren_false_positives_and_blocks_bare_livestreams() {
-        // 正常歌手帶英文名／Official 括號不應被誤殺
         assert!(is_eligible_for_lyrics("chrome.exe", "晴天", "周杰倫 (Jay)"));
         assert!(is_eligible_for_lyrics("chrome.exe", "十年", "陳奕迅 (Eason)"));
         assert!(is_eligible_for_lyrics("chrome.exe", "アイドル", "YOASOBI (Official)"));
         assert!(is_eligible_for_lyrics("chrome.exe", "周杰倫 魔天倫演唱會實況", "周杰倫"));
         assert!(is_eligible_for_lyrics("chrome.exe", "交響音樂會實況", "國家交響樂團"));
 
-        // 無括號直播（duration == 0 搭配 🔴 / 24/7 / LIVE）與遊戲實況必須攔截
         assert!(!is_eligible_for_lyrics_with_duration("chrome.exe", "🔴 聊天雜談", "某主播", 0.0));
         assert!(!is_eligible_for_lyrics_with_duration("chrome.exe", "24/7 Chill Radio", "LoFi Girl", 0.0));
         assert!(!is_eligible_for_lyrics_with_duration("chrome.exe", "【LIVE】今天打APEX", "實況主", 0.0));
@@ -2784,22 +2685,18 @@ mod tests {
         let q3 = build_track_query_for_app("chrome.exe", "Song #2", "Blur", "", 122.0);
         assert_eq!(q3.clean_title, "Song #2");
 
-        // 土耳其大寫 İ (U+0130) 經 to_lowercase() 會變長，驗證剝離尾綴不 panic
         let q_unicode = build_track_query_for_app("chrome.exe", "İstanbul MV", "Artist", "", 200.0);
         assert_eq!(q_unicode.clean_title, "İstanbul");
 
-        // 全標點左段不可誤判匹配歌手而顛倒覆蓋標題
         let q_bang = build_track_query_for_app("chrome.exe", "!!! - Artist", "Artist", "", 200.0);
         assert_eq!(q_bang.clean_title, "!!!");
 
-        // [Remix] / [feat. ...] 與動態年份括號不可誤當主歌名提取
         let q_remix = build_track_query_for_app("chrome.exe", "Alan Walker - Faded [Remix]", "", "", 212.0);
         assert_eq!(q_remix.clean_title, "Faded [Remix]");
         assert_eq!(q_remix.clean_artist, "Alan Walker");
         assert!(looks_like_stream_date_or_tag("2028 錄播"));
         assert!(looks_like_version_or_collab_bracket("feat. Drake"));
 
-        // 單字歌名不可透過 contains 誤配超長無關歌名
         let q_short = build_track_query("爱", "小虎队", "", 220.0);
         let unrelated = CandidateMeta {
             title: "我最亲爱的宝贝之夜".into(),
@@ -2809,13 +2706,11 @@ mod tests {
         };
         assert!(score_candidate(&q_short, &unrelated).is_none());
 
-        // CJK Extension B 字元識別
         assert!(is_cjk_ideograph('\u{20000}'));
     }
 
     #[test]
     fn handles_real_world_iqiyi_up_prefix_and_fullwidth_pipe_titles() {
-        // 1. iQIYI 潮综艺 + 纯享：合唱歌手《歌名》
         let q_iqiyi1 = build_track_query_for_app(
             "chrome.exe",
             "纯享：黄旭/杨和苏KeyNG《冠军相》| 2025新说唱",
@@ -2833,7 +2728,6 @@ mod tests {
         };
         assert!(score_candidate(&q_iqiyi1, &cand_iqiyi1).unwrap_or(0) >= 85);
 
-        // 2. 纯享丨TizzyT《Going Go 2022》
         let q_iqiyi2 = build_track_query_for_app(
             "chrome.exe",
             "纯享丨TizzyT《Going Go 2022》",
@@ -2844,7 +2738,6 @@ mod tests {
         assert_eq!(q_iqiyi2.clean_title, "Going Go 2022");
         assert_eq!(q_iqiyi2.clean_artist, "TizzyT");
 
-        // 3. UP 主描述前綴不鎖死原唱
         let q_up1 = build_track_query_for_app("chrome.exe", "乐哥百万运镜版《周旋》", "乐哥", "", 220.0);
         assert_eq!(q_up1.clean_title, "周旋");
         assert!(q_up1.clean_artist.is_empty());
@@ -2865,7 +2758,6 @@ mod tests {
         };
         assert!(score_candidate(&q_up2, &cand_simple).unwrap_or(0) >= 65);
 
-        // 4. 思诺《画心》：保留純歌名軟備援，不因 UP 主名稱淘汰張靚穎原唱
         let q_up3 = build_track_query_for_app("chrome.exe", "思诺《画心》绝美翻唱片段", "思诺", "", 240.0);
         assert_eq!(q_up3.clean_title, "画心");
         assert_eq!(q_up3.alt_pairs, vec![("画心".into(), String::new())]);
@@ -2877,7 +2769,6 @@ mod tests {
         };
         assert!(score_candidate(&q_up3, &cand_huaxin).unwrap_or(0) >= 60);
 
-        // 5. 全形豎線：若月亮没来｜宝石GemX王宇宙X杨宗纬｜...
         let q_pipe1 = build_track_query_for_app(
             "chrome.exe",
             "若月亮没来｜宝石GemX王宇宙X杨宗纬｜2024中秋晚会",
@@ -2894,7 +2785,6 @@ mod tests {
         };
         assert!(score_candidate(&q_pipe1, &cand_moon).unwrap_or(0) >= 80);
 
-        // 6. 全形豎線：我们的歌 ｜2024湾区升明月晚会 王力宏
         let q_pipe2 = build_track_query_for_app(
             "chrome.exe",
             "我们的歌 ｜2024湾区升明月晚会 王力宏",
@@ -2912,7 +2802,6 @@ mod tests {
         };
         assert!(score_candidate(&q_pipe2, &cand_leehom).unwrap_or(0) >= 85);
 
-        // 7. 全形豎線：一生所爱｜李泉X古巨基｜...
         let q_pipe3 = build_track_query_for_app(
             "chrome.exe",
             "一生所爱｜李泉X古巨基｜声生不息",
@@ -2929,7 +2818,6 @@ mod tests {
         };
         assert!(score_candidate(&q_pipe3, &cand_love).unwrap_or(0) >= 85);
 
-        // 8. 全形豎線反序：薛之谦｜租购 官方MV
         let q_pipe4 = build_track_query_for_app(
             "chrome.exe",
             "薛之谦｜租购 官方MV",
@@ -2955,7 +2843,6 @@ mod tests {
         let orig = cand("周旋", "某原唱", 220.0);
         let cover = cand("周旋", "折原露露", 220.0);
 
-        // 1. 後置／前置括號（統一支援 【】 與 〖〗）：軟備援命中原唱且翻唱音軌高分優先
         for (title, expect_exact) in [
             ("周旋（Hi-Res）【折原露露】", false),
             ("周旋（Hi-Res）〖折原露露〗", false),
@@ -2970,7 +2857,6 @@ mod tests {
             assert!(s_orig >= 60 && s_cov > s_orig, "{title}: orig={s_orig}, cov={s_cov}");
         }
 
-        // 2. 翻唱前導／尾綴／人名翻唱括號／Cover by
         for (title, artist, exp_title, exp_artist, target, dur) in [
             ("【翻唱】周旋 - 折原露露", "", None, None, &orig, 220.0),
             ("〖翻唱〗周旋 - 折原露露", "", None, None, &orig, 220.0),
@@ -2985,14 +2871,12 @@ mod tests {
             assert!(score_candidate(&q, target).unwrap_or(0) >= 60, "{title}");
         }
 
-        // 3. 明確原唱標註
         for (title, artist) in [("周旋（原唱：某原唱）", "折原露露"), ("周旋 / 原唱：某原唱", "")] {
             let q = build_track_query_for_app("chrome.exe", title, artist, "", 220.0);
             assert_eq!((q.clean_title.as_str(), q.clean_artist.as_str()), ("周旋", "某原唱"), "{title}");
             assert!(score_candidate(&q, &orig).unwrap_or(0) >= 85, "{title}");
         }
 
-        // 4. 防誤抓反例：雜談／搞笑切片（【】、〖〗）／時長嚴重不符／單字歌名
         let q_chat = build_track_query_for_app("chrome.exe", "【折原露露】今天和大家聊天杂谈一下！", "折原露露", "", 220.0);
         assert!(q_chat.alt_pairs.is_empty());
         for bad in ["【搞笑切片】大吃一惊！", "〖搞笑切片〗大吃一惊！"] {
@@ -3012,7 +2896,6 @@ mod tests {
         let cov_zx = cand("周旋", "折原露露", 220.0);
         let bad_zx = cand("周旋", "完全无关歌手", 220.0);
 
-        // 1. 已知 SMTC 歌手／無翻唱標記的分隔符、豎線、括號、書名號均須保留歌手校驗
         let q_jay = build_track_query_for_app("chrome.exe", "周杰伦 - 晴天", "周杰伦", "", 269.0);
         assert!(q_jay.alt_pairs.is_empty());
         for (title, smtc) in [
@@ -3028,7 +2911,6 @@ mod tests {
             assert!(score_candidate(&q, &bad_qingtian).is_none(), "{title} 不得放行無關歌手");
         }
 
-        // 2. 明確原唱標註與後置 〖〗 且 SMTC 歌手明確相符時均保留歌手校驗
         for title in ["周旋（原唱：某原唱）", "《周旋》（原唱：某原唱）"] {
             let q = build_track_query_for_app("chrome.exe", title, "折原露露", "", 220.0);
             assert!(!q.alt_pairs.iter().any(|(_, a)| a.is_empty()), "{title}");

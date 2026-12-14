@@ -1,5 +1,3 @@
-//! Bounded, local decision seam. Providers consume borrowed facts and return one
-//! short utterance; they never fetch data or control the renderer.
 use super::expression::Expression;
 use crate::{
     config::AppConfig,
@@ -28,7 +26,6 @@ pub struct Reply {
     pub text: String,
     pub expression: Expression,
 }
-/// Future providers can implement this boundary without changing choreography.
 pub trait DecisionProvider {
     fn decide(&mut self, context: &AgentContext<'_>, trigger: Trigger) -> Option<Reply>;
 }

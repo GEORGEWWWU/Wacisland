@@ -47,9 +47,7 @@ pub struct MediaSnapshot {
     pub duration_secs: f64,
     pub can_seek: bool,
     pub captured_at: Instant,
-    /// Monotonically increasing version when track identity changes (triggers blur transition!)
     pub track_revision: u64,
-    /// Monotonically increasing version when the thumbnail is decoded.
     pub art_revision: u64,
     pub art: Option<Arc<AlbumArt>>,
     pub available_sessions: Vec<SmtcSessionEntry>,
@@ -87,7 +85,6 @@ impl MediaSnapshot {
         self.has_session && self.duration_secs > 0.0
     }
 
-    /// Smoothly interpolated playback position in seconds.
     pub fn live_position_secs(&self) -> f64 {
         if !self.has_timeline() {
             return 0.0;
@@ -169,7 +166,6 @@ impl SmtcController {
         }
     }
 
-    /// Selects a specific live SMTC session by `source_id` (used by unified island paging).
     pub fn select_session(&self, source_id: &str) -> bool {
         if source_id.trim().is_empty() {
             return false;
@@ -328,7 +324,6 @@ fn smtc_worker_loop(
             }
         }
 
-        // Wait for either an explicit user command or next lightweight poll interval
         let poll_interval = {
             let playing = state.lock().map(|s| s.is_playing).unwrap_or(false);
             let has_sess = state.lock().map(|s| s.has_session).unwrap_or(false);
@@ -373,7 +368,6 @@ fn smtc_worker_loop(
                     logger::warn("SMTC", "Dropping disconnected SessionManager after command failure");
                     manager = None;
                 }
-                // Give media player ~90ms to apply state before re-reading
                 thread::sleep(Duration::from_millis(90));
                 force_refresh = true;
             }
@@ -501,7 +495,6 @@ enum CandidateProbe<T> {
     PropsError,
 }
 
-/// 依候選優先順序探測第一個有效會話；若 `override` 命中的會話為空暫停或讀取失敗，自動標記清除並無縫回退後續有效候選。
 fn select_first_valid_candidate<C, T>(
     candidates: &[C],
     is_override: impl Fn(&C) -> bool,
@@ -587,7 +580,6 @@ fn pick_session_and_list(
                     }
                 }
 
-                // 同一進程（如瀏覽器多分頁）若有多個會話命中 override，依播放狀態擇優排序（播放中 > 暫停 > 其他）
                 if !override_source_id.is_empty()
                     && source_id.eq_ignore_ascii_case(override_source_id)
                 {
@@ -600,8 +592,6 @@ fn pick_session_and_list(
                 }
 
                 if !auto_select {
-                    // Priority follows playback state first (playing > paused > other),
-                    // then configured list order (earlier wins) with no score collisions.
                     if let Some(order) = manual_source_ids
                         .iter()
                         .position(|id| id.eq_ignore_ascii_case(&source_id))
@@ -613,8 +603,6 @@ fn pick_session_and_list(
                         });
                     }
                 } else {
-                    // Smart auto-selection priority (outperforms basic OS current-session switching):
-                    // Playing music player > Playing OS current > Any playing > Sticky last-active > OS current > Paused music player > Other
                     let mut score: i32 = 0;
                     if is_playing {
                         score += 1000;
@@ -648,7 +636,6 @@ fn pick_session_and_list(
         }
     }
 
-    // Sort session list: playing first, then alphabetical by display name
     entries.sort_by(|a, b| {
         b.is_playing
             .cmp(&a.is_playing)
@@ -990,8 +977,6 @@ fn poll_smtc(
         available_sessions,
     };
     if track_changed {
-        // Some players change the title before replacing the thumbnail stream.
-        // Publish the new title and its placeholder before reading that stream.
         publish_media(state, notify_hwnd, snapshot.clone());
     }
     cover.fetch(thumb_ref, &snapshot.app_id, &snapshot.album);
@@ -1045,8 +1030,6 @@ mod cover_tests {
         assert!(cover.accepts_thumbnail(7, "another player", "album A"));
         assert!(!cover.accepts_thumbnail(7, "player", "album B"));
 
-        // Players that omit SMTC AlbumTitle (e.g. NetEase playing a full album) still accept
-        // the shared album artwork once the brief stale-thumbnail grace window elapses.
         cover.previous = Some((9, "cloudmusic.exe".into(), String::new()));
         cover.begin_track();
         assert!(!cover.accepts_thumbnail(9, "cloudmusic.exe", ""));
@@ -1071,7 +1054,6 @@ fn read_timeline(
     let duration_secs = end.Duration.saturating_sub(start.Duration) as f64 / 10_000_000.0;
     let mut pos_secs = pos.Duration.saturating_sub(start.Duration) as f64 / 10_000_000.0;
 
-    // Account for time elapsed since player last pushed LastUpdatedTime
     if is_playing {
         if let Ok(last_upd) = tl.LastUpdatedTime() {
             if last_upd.UniversalTime > 0 {
@@ -1117,7 +1099,6 @@ fn with_thumbnail_bytes<R>(
     if len == 0 {
         return None;
     }
-    // Zero-copy direct access to the WinRT IBuffer backing memory (avoids DataReader + Vec<u8> duplicate).
     if let Ok(access) = filled.cast::<IBufferByteAccess>() {
         if let Ok(ptr) = unsafe { access.Buffer() } {
             if !ptr.is_null() {
@@ -1165,7 +1146,6 @@ pub(crate) fn friendly_app_name(aumid: &str) -> String {
     } else if lower.contains("bilibili") {
         "哔哩哔哩".into()
     } else {
-        // Fallback: strip .exe / package hash
         let base = aumid
             .rsplit(['\\', '/', '!'])
             .next()
@@ -1189,11 +1169,8 @@ mod manual_score_tests {
 
     #[test]
     fn playback_state_always_beats_order_and_earlier_wins_ties() {
-        // Playing at rank #20 must still beat paused at rank #0
         assert!(manual_session_score(20, true, false) > manual_session_score(0, false, true));
-        // Paused at rank #20 must still beat stopped at rank #0
         assert!(manual_session_score(20, false, true) > manual_session_score(0, false, false));
-        // Same state: earlier configured target always wins
         assert!(manual_session_score(0, true, false) > manual_session_score(1, true, false));
         assert!(manual_session_score(0, false, true) > manual_session_score(1, false, true));
         assert!(manual_session_score(0, false, false) > manual_session_score(1, false, false));
@@ -1207,7 +1184,6 @@ mod manual_score_tests {
         assert!(!is_empty_paused_session("", true));
         assert!(!is_empty_paused_session("旅行的意义", false));
 
-        // 模擬 #37 現場：override 鎖定到已暫停無標題的 msedge.exe，後方有正在播放的 bilimusic-desktop
         let cands = [
             ("msedge.exe", true, CandidateProbe::EmptyPaused),
             ("bilimusic-desktop.exe", false, CandidateProbe::Valid("旅行的意义")),
@@ -1219,7 +1195,6 @@ mod manual_score_tests {
         assert!(saw_empty);
         assert!(!saw_err);
 
-        // 模擬 override 屬性讀取報錯時，自動清除 override 並回退次選
         let cands_err = [
             ("msedge.exe", true, CandidateProbe::PropsError),
             ("bilimusic-desktop.exe", false, CandidateProbe::Valid("清明雨上")),
@@ -1231,7 +1206,6 @@ mod manual_score_tests {
         assert!(!saw_empty2);
         assert!(saw_err2);
 
-        // 同一進程多會話命中 override（首個為空暫停，第二個播放中）：不應誤清 override
         let same_app = [
             ("msedge.exe", true, CandidateProbe::EmptyPaused),
             ("msedge.exe", true, CandidateProbe::Valid("BiliMusic")),

@@ -33,7 +33,6 @@ const IO_RETRY: Duration = Duration::from_millis(100);
 
 struct Handle(HANDLE);
 
-// Kernel event handles may be used and closed on any thread in this process.
 unsafe impl Send for Handle {}
 
 impl Handle {

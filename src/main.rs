@@ -108,14 +108,12 @@ impl AppState {
     fn maybe_trim_memory(&mut self, is_playing: bool) {
         let expanded = self.island.expanded;
         if self.was_expanded && !expanded {
-            // Reclaim morph blur surface & expanded layout pages right after the 1.5s morph blur cache expires.
             self.schedule_memory_trim(2);
         }
         self.was_expanded = expanded;
 
         let toast_active = self.island.has_active_toast();
         if self.was_toast_active && !toast_active {
-            // Reclaim Toast bitmap & audio pages shortly after the notification finishes.
             self.schedule_memory_trim(2);
         }
         self.was_toast_active = toast_active;
@@ -199,7 +197,6 @@ fn main() {
 
     let activate_msg = unsafe { RegisterWindowMessageW(w!("Wacisland_Activate_Settings_v1")) };
 
-    // Bulletproof single-instance guard (handles both ERROR_ALREADY_EXISTS & ERROR_ACCESS_DENIED across elevation)
     let _mutex = unsafe {
         let mut m = CreateMutexW(None, false, w!("Local\\Wacisland_SingleInstance_v1"));
         let last_err = GetLastError();
@@ -234,7 +231,6 @@ fn main() {
                     CoUninitialize();
                     return;
                 }
-                // Only take over if we can genuinely terminate the hung zombie process
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(existing_hwnd, Some(&mut pid));
                 if pid != 0 {
@@ -311,7 +307,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     let audio = AudioSpectrum::start();
     let island = IslandWindow::create(&gpu, &comp_host, &cfg, island_wndproc)?;
     unsafe {
-        // Allow non-elevated secondary instances to wake an elevated primary instance across UIPI
         let _ = ChangeWindowMessageFilterEx(island.hwnd, activate_msg, MSGFLT_ALLOW, None);
         let _ = ChangeWindowMessageFilterEx(island.hwnd, WM_APP_POWER_PREVIEW, MSGFLT_ALLOW, None);
         let _ = ChangeWindowMessageFilterEx(island.hwnd, windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA, MSGFLT_ALLOW, None);
@@ -378,8 +373,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         update::check(false, anchor, theme);
     }
 
-    // Present at display refresh during interaction and wait for timer
-    // messages when the remaining changes are only spectrum or playback time.
     unsafe {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{
@@ -438,7 +431,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     break;
                 }
 
-                // Render & pace cleanly to the target monitor's refresh rate (60/120/144/165/240/300/360+ Hz!)
                 let frame_t0 = std::time::Instant::now();
                 let mut pacing = (true, 60u32, 60u32);
                 APP.with(|cell| {
@@ -461,9 +453,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                 let (target_is_primary, target_hz, primary_hz) = pacing;
                 let target_frame_us = (1_000_000u128 / u128::from(target_hz.clamp(24, 540))).max(1000);
                 if target_is_primary || target_hz <= primary_hz {
-                    // Sync to DWM hardware VSync; only treat DwmFlush as occluded/locked if it
-                    // returns instantaneously (<250us) for 4 consecutive frames so 300Hz+ monitors
-                    // (3.33ms/frame) NEVER falsely trigger a 16ms stall!
                     let flush_t0 = std::time::Instant::now();
                     let flush_ok = DwmFlush().is_ok();
                     let flush_us = flush_t0.elapsed().as_micros();
@@ -502,8 +491,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     } else if flush_us < 250 {
                         fast_flush_streak = fast_flush_streak.saturating_add(1);
                         if fast_flush_streak >= 4 {
-                            // Never drop to 60Hz (16ms) on VRR/high-refresh displays!
-                            // Pace strictly to the monitor's native refresh interval (`target_frame_us`).
                             let rem_us = target_frame_us.saturating_sub(elapsed_us) as i64;
                             if rem_us > 250 {
                                 if let Some(timer) = high_res_timer {
@@ -531,8 +518,6 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                         fast_flush_streak = 0;
                     }
                 } else {
-                    // Target secondary monitor runs at a higher refresh rate than primary:
-                    // pace directly to target_hz with a sub-millisecond high-resolution timer.
                     fast_flush_streak = 0;
                     let elapsed_us = frame_t0.elapsed().as_micros();
                     if elapsed_us + 200 < target_frame_us {
@@ -719,7 +704,6 @@ fn handle_island_event(
 fn present_system_notices(app: &mut AppState, mut notices: Vec<system_events::SystemNotice>) {
     if notices.is_empty() { return; }
     let mut notice = notices.remove(0);
-    // A multi-volume USB or network handoff is one event; retain every changed name.
     for next in notices { notice.text.push_str(" · "); notice.text.push_str(&next.text); notice.kind = next.kind; }
     present_system_notice(app, notice);
 }
@@ -920,7 +904,6 @@ unsafe extern "system" fn island_wndproc(
                 let notices = app.system_events.device_changed(wparam.0, lparam);
                 present_system_notices(app, notices);
                 app.island.on_battery_device_change(&app.cfg);
-                // Let DefWindowProc return TRUE for device broadcasts.
             }
             windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA => {
                 if let Some(notice) = system_events::receive_preview(lparam) { present_system_notice(app, notice); }
@@ -967,8 +950,6 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_NCHITTEST => {
-                // Keep any outer visual-only effects (e.g. Toast cosmic comet border)
-                // strictly outside the interactive hit region of the island.
                 let inside = app
                     .island
                     .point_inside_pill(loword_i32(lparam), hiword_i32(lparam));
@@ -1144,7 +1125,6 @@ unsafe extern "system" fn island_wndproc(
         }
     });
 
-    // Open custom GPU-drawn themed tray popup menu OUTSIDE the first APP borrow
     if let Some(anchor) = pending_menu {
         APP.with(|cell| {
             if let Ok(mut opt) = cell.try_borrow_mut() {
@@ -1313,7 +1293,6 @@ unsafe extern "system" fn settings_wndproc(
                 handled = true;
             }
             0x02A3 => {
-                // WM_MOUSELEAVE: clear hover so sidebar grip bar smoothly fades out
                 if sw.on_mouse_leave() {
                     let snap = app.smtc.snapshot();
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);

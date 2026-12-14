@@ -1,8 +1,3 @@
-//! Native Direct3D 11 SM 5.0 Toast Outer Comet / Meteor Streaming Border renderer.
-//!
-//! Renders strictly OUTSIDE the Toast / Dynamic Island pill silhouette using an exact
-//! rounded-rectangle SDF + exact 1D clockwise perimeter arc-length shader, directly onto
-//! the existing composition SwapChain back buffer with premultiplied alpha blending.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -26,7 +21,6 @@ use crate::island::renderer::Rect;
 const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/toast_comet_vs.cso"));
 const PS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/toast_comet_ps.cso"));
 
-/// Outer visual margin (DIP) beyond the pill edge covered by the comet orbit and halo.
 pub const COMET_OUTER_MARGIN_DIP: f32 = 22.0;
 
 #[repr(C)]
@@ -129,7 +123,6 @@ impl ToastCometRenderer {
                 self.pipeline_failed = true;
                 return false;
             }
-            // Premultiplied alpha SOURCE_OVER blending on top of existing SwapChain pixels.
             let mut blend_desc = D3D11_BLEND_DESC::default();
             blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
                 BlendEnable: true.into(),
@@ -179,8 +172,6 @@ impl ToastCometRenderer {
         }
     }
 
-    /// Blends the outer Toast comet border directly onto the SwapChain back buffer
-    /// AFTER Direct2D finishes `EndDraw()`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_to_swap_chain(
         &mut self,
@@ -255,7 +246,6 @@ impl ToastCometRenderer {
         let half_h = pill_h * 0.5;
         let corner_r = (corner_r_dip * scale).min(half_w).min(half_h).max(0.0);
 
-        // Orbit strictly OUTSIDE the pill boundary with a clean 1.9dp gap
         let gap_px = 1.9 * scale;
         let (head_u, speed_norm) = cubic_bezier_single_hump(t);
         let tail_frac = 0.34 * smoothstep(0.0, 0.14, t) * (1.0 + 0.18 * speed_norm);
@@ -333,9 +323,6 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Evaluates a single-hump speed cubic-bezier `cubic-bezier(0.65, 0.0, 0.35, 1.0)`:
-/// returns `(position_0_to_1, normalized_speed_0_to_1)` where speed eases in from 0,
-/// reaches a single peak at `t = 0.5`, and eases out smoothly back to 0.
 pub fn cubic_bezier_single_hump(t: f32) -> (f32, f32) {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.0 {
@@ -369,7 +356,6 @@ pub fn cubic_bezier_single_hump(t: f32) -> (f32, f32) {
     (y.clamp(0.0, 1.0), speed_norm)
 }
 
-/// Samples a center-relative point along a rounded rectangle clockwise starting at top-center `(0, -half_h)`.
 pub fn sample_rrect_rel_cw(half_w: f32, half_h: f32, radius: f32, frac: f32) -> (f32, f32) {
     let r = radius.min(half_w).min(half_h).max(0.0);
     let hx = (half_w - r).max(0.0);
@@ -503,19 +489,16 @@ mod tests {
                 [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]
             };
 
-            // 1. Deep inside the Toast pill MUST be 100% transparent (alpha == 0)
             let center_px = px(200, 67);
             assert_eq!(center_px[3], 0, "interior of Toast pill must remain untouched");
             let near_inner_edge = px(200, 44);
             assert_eq!(near_inner_edge[3], 0, "inner rim of Toast pill must remain untouched");
 
-            // 2. At the comet head strictly outside the pill, alpha & luminance MUST be bright!
             let (head_u, _) = cubic_bezier_single_hump(0.45);
             let (hx, hy) = sample_rrect_rel_cw(140.0 + 1.9, 27.0 + 1.9, 27.0 + 1.9, head_u);
             let head_px = px((200.0 + hx).round() as u32, (67.0 + hy).round() as u32);
             assert!(head_px[3] > 210, "comet head outside pill should be bright, got {:?}", head_px);
 
-            // 3. Behind the head (mid-tail) should be visible but dimmer than head
             let (tx, ty) = sample_rrect_rel_cw(140.0 + 1.9, 27.0 + 1.9, 27.0 + 1.9, head_u - 0.14);
             let tail_px = px((200.0 + tx).round() as u32, (67.0 + ty).round() as u32);
             assert!(tail_px[3] > 30 && tail_px[3] < head_px[3], "tail should glow and taper, got {:?} vs head {:?}", tail_px, head_px);

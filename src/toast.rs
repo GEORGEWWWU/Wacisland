@@ -55,10 +55,6 @@ use crate::logger;
 
 pub const WM_APP_TOAST_RECEIVED: u32 = WM_APP + 21;
 
-// Windows x64 `ShellExecuteW` / `IApplicationActivationManager` / `UIAutomationCore` call
-// chains inside shell32/windows.storage/combase routinely exceed 256 KB of stack and trigger
-// `0xC00000FD` (`STATUS_STACK_OVERFLOW`). Reserve 2 MiB (committed lazily 4 KB at a time on
-// Windows and released immediately when this one-shot thread exits -> zero steady-state RAM).
 const ACTIVATE_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 static AUMID_ACTIVATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -196,7 +192,6 @@ fn post_toast_notify(notify_hwnd: &Arc<Mutex<isize>>) {
     }
 }
 
-// Dynamic loader for Windows' built-in System32\winsqlite3.dll (0 KB binary overhead)
 type Sqlite3OpenV2 = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
 type Sqlite3Close = unsafe extern "C" fn(*mut c_void) -> c_int;
 type Sqlite3PrepareV2 = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
@@ -269,7 +264,6 @@ impl WinSqlite {
 
     unsafe fn apply_low_memory_pragmas(&self, db: *mut c_void) {
         if let Some(exec) = self.exec {
-            // Cap SQLite page cache to 64 KB (instead of 2 MB default) and disable mmap.
             let _ = exec(
                 db,
                 b"PRAGMA cache_size=-64;PRAGMA mmap_size=0;\0".as_ptr().cast(),
@@ -456,7 +450,6 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     None
 }
 
-/// Extracts `<toast launch="..." activationType="...">`, `<text>`, and sender avatar from Toast XML.
 fn parse_toast_xml(xml: &str) -> (String, String, Option<String>, bool, String, String) {
     let mut launch = String::new();
     let mut activation_type = String::new();
@@ -524,7 +517,6 @@ fn normalize_local_image_path(uri: &str) -> Option<PathBuf> {
         .strip_prefix("file:///")
         .or_else(|| trimmed.strip_prefix("file://"))
         .unwrap_or(trimmed);
-    // Basic percent-decoding for spaces (%20) and forward slashes
     let decoded = stripped.replace("%20", " ").replace('/', "\\");
     let path = PathBuf::from(decoded);
     path.is_file().then_some(path)
@@ -567,8 +559,6 @@ fn extract_exe_icon(path: &str) -> Option<Arc<AlbumArt>> {
     }
 }
 
-/// Resolves a UWP/MSIX PackageFamilyName to its install directory using kernel32's
-/// `GetPackagesByPackageFamily` + `GetPackagePathByFullName` (0 extra DLLs loaded).
 fn resolve_package_install_dir(package_family_name: &str) -> Option<PathBuf> {
     type GetPackagesByFamilyFn = unsafe extern "system" fn(
         *const u16,
@@ -647,7 +637,6 @@ fn resolve_package_install_dir(package_family_name: &str) -> Option<PathBuf> {
     }
 }
 
-/// Finds the best matching scaled PNG/ICO asset for an AppxManifest relative logo path.
 fn resolve_scaled_asset(install_dir: &Path, rel_logo: &str) -> Option<PathBuf> {
     let rel_clean = rel_logo.trim().replace('/', "\\");
     let rel_path = Path::new(&rel_clean);
@@ -700,7 +689,6 @@ fn extract_uwp_package_icon(aumid: &str) -> Option<Arc<AlbumArt>> {
     let manifest_path = install_dir.join("AppxManifest.xml");
     let manifest = std::fs::read_to_string(&manifest_path).ok()?;
 
-    // Prefer VisualElements Square44x44Logo inside matching <Application Id="...">
     let mut logo_rel: Option<String> = None;
     let id_needle = format!("Id=\"{}\"", app_id);
     if let Some(pos) = manifest.find(&id_needle) {
@@ -734,12 +722,6 @@ fn extract_uwp_package_icon(aumid: &str) -> Option<Arc<AlbumArt>> {
     AlbumArt::decode_toast_icon(&bytes).ok().map(Arc::new)
 }
 
-/// Resolves an application's real icon by AUMID / IconUri WITHOUT loading Windows Shell
-/// `shell:AppsFolder` (`Windows.UI.Xaml.dll` / `StartTileData.dll` / `StateRepository`):
-/// 1. Direct local image file in `IconUri` (decoded via WIC)
-/// 2. Direct `.exe` / `.ico` path (via lightweight `user32!PrivateExtractIconsW`)
-/// 3. UWP/MSIX `PackageFamilyName!AppId` (via `kernel32!GetPackagesByPackageFamily` + `AppxManifest.xml`)
-/// 4. Win32 `App Paths\<name>.exe` registry fallback (via `PrivateExtractIconsW`)
 pub fn extract_app_icon_by_aumid(aumid: &str, icon_uri: Option<&str>) -> Option<Arc<AlbumArt>> {
     if let Some(uri) = icon_uri {
         if let Some(art) = decode_local_image(uri) {
@@ -870,7 +852,6 @@ fn toast_worker_loop(
     };
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
 
-    // Wait until toast monitoring is enabled before loading winsqlite3.dll (~1.1 MB).
     while !stop.load(Ordering::Relaxed) && !enabled.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(800));
     }
@@ -992,11 +973,6 @@ fn looks_like_protocol_uri(s: &str) -> bool {
         || lower.starts_with("tel:")
 }
 
-/// Activates the source app / target page when the user clicks a Toast notification on the island.
-/// Priority:
-/// 1. Protocol URI (`activationType="protocol"` or URI scheme in `launch`, e.g. `ntqq-notification://...`)
-/// 2. Official Windows `IApplicationActivationManager::ActivateApplication(aumid, launch_args)`
-/// 3. Shell `shell:AppsFolder\<aumid>` or direct executable fallback
 pub fn activate_toast(notif: &ToastNotification) {
     logger::info(
         "TOAST",
@@ -1013,7 +989,6 @@ pub fn activate_toast(notif: &ToastNotification) {
     );
 }
 
-/// 同步執行 AUMID / 協議激活，確保 COM 介面（`mgr`）必在 `ComGuard` 釋放前銷毀。
 fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_name: &str) {
     let aumid = aumid.trim();
     let launch = launch.trim();
@@ -1023,11 +998,9 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
         return;
     }
 
-    // 優先宣告 ComGuard，保證區域內建立的所有 COM 物件（如 mgr）必先釋放再呼叫 CoUninitialize
     let _com = ComGuard::init(COINIT_APARTMENTTHREADED);
 
     unsafe {
-        // 1. Direct protocol URI launch (e.g. QQ chat deep-link, browser URL, ms-settings)
         if !launch.is_empty()
             && (act_type.eq_ignore_ascii_case("protocol") || looks_like_protocol_uri(launch))
         {
@@ -1046,7 +1019,6 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
             }
         }
 
-        // 2. Official Windows Shell AUMID activation with launch arguments
         if !aumid.is_empty() {
             if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
                 &ApplicationActivationManager,
@@ -1072,7 +1044,6 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
                 }
             }
 
-            // 3. Fallback: shell:AppsFolder\<aumid> or direct path
             let target = if Path::new(aumid).is_file() {
                 aumid.to_string()
             } else {
@@ -1124,8 +1095,6 @@ struct BrowserWindow {
     is_iconic: bool,
 }
 
-/// 純音訊徽章（無文字命中）的分數上限，嚴格低於最低文字命中分數（50），
-/// 即使加上頂部分頁列加權（20 + 25 = 45）也不會壓過暫停中的目標文字分頁。
 const AUDIO_ONLY_SCORE: u32 = 20;
 const TOP_TAB_STRIP_BONUS: u32 = 25;
 const TEXT_MATCH_MIN_SCORE: u32 = 50;
@@ -1142,7 +1111,6 @@ const AUDIO_PLAYING_BADGES: &[&str] = &[
     "오디오 재생 중",
 ];
 
-/// 將字串依非 ASCII 字母數字字元切分為詞界 token，避免 `"arc"` / `"zen"` 等短名稱子字串誤判。
 fn has_word_token(text: &str, needle: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|tok| tok.eq_ignore_ascii_case(needle))
@@ -1157,7 +1125,6 @@ fn matches_exe_or_exact_lower(lower: &str, exact_name: &str, exe_name: &str) -> 
     tail == exe_name || tail == exact_name
 }
 
-/// 依 SMTC 的 `app_id` / `source_app` 辨識是否為常見桌面瀏覽器，回傳對應執行檔名稱清單。
 fn resolve_browser_exes(aumid: &str, source_app: &str) -> Option<&'static [&'static str]> {
     struct BrowserRule {
         exes: &'static [&'static str],
@@ -1212,7 +1179,6 @@ fn has_audio_playing_badge(text: &str) -> bool {
     AUDIO_PLAYING_BADGES.iter().any(|b| lower.contains(b))
 }
 
-/// 剝離分頁開頭常見的未讀計數前綴，同時支援半形 `(1)` 與全形 `（1）`。
 fn strip_leading_unread_count(s: &str) -> &str {
     for (open, close) in [('(', ')'), ('（', '）')] {
         if let Some(after_open) = s.strip_prefix(open) {
@@ -1227,7 +1193,6 @@ fn strip_leading_unread_count(s: &str) -> &str {
     s
 }
 
-/// 拆分藝人欄位中的括號別名，同時支援半形 `A (B)` 與全形 `A（B）`。
 fn split_parenthesized_alias(s: &str) -> Option<(&str, &str)> {
     for (open, close) in [('(', ')'), ('（', '）')] {
         if let Some((head, tail)) = s.split_once(open) {
@@ -1268,7 +1233,6 @@ fn normalize_media_match_text(text: &str) -> String {
     out
 }
 
-/// 預先正規化 SMTC 媒體標題與藝人，避免掃描數十個分頁時重複分配與正規化。
 struct MediaMatchQuery {
     title_norm: String,
     title_chars: usize,
@@ -1304,7 +1268,6 @@ impl MediaMatchQuery {
                 && cand_chars.saturating_mul(5) >= self.title_chars.saturating_mul(2)
                 && self.title_norm.contains(&cand_norm)
             {
-                // 反向子字串命中須達到 >= 40% 長度覆蓋比例，防止 4 字短雜訊詞誤中長標題
                 text_score += 150;
             } else {
                 let mut seg_hits = 0u32;
@@ -1343,7 +1306,6 @@ impl MediaMatchQuery {
     }
 }
 
-/// 計算瀏覽器分頁標籤或視窗標題與目前 SMTC 媒體資訊的匹配分數。
 #[cfg(test)]
 fn score_tab_or_title(candidate: &str, title: &str, artist: &str) -> u32 {
     MediaMatchQuery::new(title, artist).score(candidate)
@@ -1492,13 +1454,11 @@ unsafe fn select_tab_element(el: &IUIAutomationElement) -> (&'static str, bool) 
     ("none", false)
 }
 
-/// 依視窗 DPI 計算瀏覽器頂部分頁列高度加權帶寬（96 DPI 時為 140px）。
 fn top_tab_band_px_for_dpi(dpi: u32) -> i32 {
     let effective_dpi = if dpi == 0 { 96 } else { dpi };
     ((140i64 * effective_dpi as i64) / 96).max(140) as i32
 }
 
-/// 判斷 UIA 元素邊界矩形是否有效（排除空矩形）且位於視窗頂部分頁列區域。
 fn is_valid_top_tab_rect(r: RECT, win_top: i32, top_band_px: i32) -> bool {
     r.right > r.left
         && r.bottom > r.top
@@ -1506,7 +1466,6 @@ fn is_valid_top_tab_rect(r: RECT, win_top: i32, top_band_px: i32) -> bool {
         && r.top <= win_top + top_band_px
 }
 
-/// 當可見視窗沒有文字命中（無命中或僅純 audio 低分命中）而最小化視窗標題有文字命中時，優先切向最小化視窗。
 fn should_prefer_iconic_window(visible_best_score: Option<u32>, best_iconic_title_score: u32) -> bool {
     let visible_has_text_match =
         visible_best_score.is_some_and(|s| s >= TEXT_MATCH_MIN_SCORE);
@@ -1541,7 +1500,6 @@ unsafe fn evaluate_tab_element(
     }
 }
 
-/// 優先建立 `CUIAutomation8` / `IUIAutomation6` 並設定交易與連線逾時，失敗時退回 `CUIAutomation`。
 unsafe fn create_uia_client() -> Option<IUIAutomation> {
     if let Ok(uia6) =
         CoCreateInstance::<_, IUIAutomation6>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
@@ -1557,8 +1515,6 @@ unsafe fn create_uia_client() -> Option<IUIAutomation> {
     CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
 }
 
-/// 透過 `ControlViewWalker` 有界走訪瀏覽器外框 UI 並主動剪枝 `UIA_DocumentControlTypeId`，
-/// 避免對頂層視窗使用 `TreeScope_Descendants` 深入龐大網頁 DOM 子樹，再針對真實 `Tab` 容器批次掃描 `TabItem`。
 unsafe fn find_best_tab_in_window(
     uia: &IUIAutomation,
     hwnd: HWND,
@@ -1656,7 +1612,6 @@ unsafe fn restore_and_try_select_tab(
     })
 }
 
-/// 點擊靈動島專輯封面時，優先切回已開啟的既有視窗與目標分頁（避免 Chrome 等瀏覽器重開新視窗）。
 pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist: &str) {
     let Some(exe_names) = resolve_browser_exes(aumid, source_app) else {
         activate_aumid(aumid, "", "", source_app);
@@ -1689,7 +1644,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                 );
             }
 
-            // 先用純 Win32 枚舉瀏覽器視窗；若無既有瀏覽器視窗，直接於同條執行緒執行 AUMID 激活（不二次 spawn）
             let windows = unsafe { enumerate_browser_windows(exe_names) };
             let win_count = windows.len();
             if windows.is_empty() {
@@ -1699,7 +1653,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
 
             let query = MediaMatchQuery::new(&title, &artist);
 
-            // 零 UIA 快路徑：若已有視窗當前分頁標題即精確命中曲目標題（>= 200），直接拉至前景，避免載入 UIAutomationCore.dll
             if let Some((win, title_score)) = windows
                 .iter()
                 .map(|w| (w, query.score(&w.title)))
@@ -1717,7 +1670,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                 return;
             }
 
-            // 優先宣告 ComGuard，保證 uia / tab_el 等所有 COM 物件皆早於 CoUninitialize 釋放
             let _com = ComGuard::init(COINIT_MULTITHREADED);
 
             unsafe {
@@ -1747,7 +1699,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     }
                 }
 
-                // 可見視窗有明確文字命中時直接切換
                 if let Some((hwnd, tab_el, tab_name, score)) = visible_best
                     .as_ref()
                     .filter(|(_, _, _, s)| *s >= TEXT_MATCH_MIN_SCORE)
@@ -1764,7 +1715,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     return;
                 }
 
-                // 可見視窗無命中或僅有純 audio 低分命中時，仍檢查最小化視窗的目標標題匹配
                 if let Some((iconic_win, iconic_score)) = windows
                     .iter()
                     .filter(|w| w.is_iconic)
@@ -1799,7 +1749,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     return;
                 }
 
-                // 沒有更佳的最小化目標視窗時，回退至可見視窗的純 audio 命中分頁
                 if let Some((hwnd, tab_el, tab_name, score)) = visible_best {
                     bring_window_to_foreground(hwnd);
                     let (method, switched) = select_tab_element(&tab_el);
@@ -1813,7 +1762,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     return;
                 }
 
-                // 若無任何分頁命中，選出最佳既有視窗拉至前景（若最小化則還原並補掃一次分頁）
                 if let Some(best_win) = windows
                     .iter()
                     .max_by_key(|w| (query.score(&w.title), u32::from(!w.is_iconic)))
@@ -1853,8 +1801,6 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
 
 const TELEGRAM_IMA: &[u8] = include_bytes!("../assets/telegram_msg_incoming.ima");
 
-/// Plays the selected notification sound (pre-encoded Telegram IMA-ADPCM or built-in PCM)
-/// directly via `waveOutWrite`, avoiding `mciSendStringW` / DirectShow / Media Foundation DLL bloat.
 pub fn play_toast_sound(sound: ToastSound, volume_percent: u32) {
     if sound == ToastSound::Mute || volume_percent == 0 {
         return;
@@ -1994,7 +1940,6 @@ fn play_pcm_mono(samples: &[i16], sample_rate: u32) {
     }
 }
 
-
 #[cfg(test)]
 mod toast_icon_tests {
     use super::*;
@@ -2004,11 +1949,9 @@ mod toast_icon_tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        // Verify Win32 executable icon extraction works via lightweight PrivateExtractIconsW
         let explorer = extract_app_icon_by_aumid(r"C:\Windows\explorer.exe", None);
         assert!(explorer.is_some(), "should extract real icon from explorer.exe");
 
-        // Verify UWP/MSIX package icon extraction works via kernel32 + AppxManifest.xml
         let uwp_candidates = [
             "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
             "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
@@ -2027,12 +1970,10 @@ mod toast_icon_tests {
             "should extract at least one UWP/MSIX package icon via kernel32 + AppxManifest.xml"
         );
 
-        // Verify Telegram IMA-ADPCM chime decodes cleanly without MCI/DirectShow
         let decoded = decode_ima_adpcm(TELEGRAM_IMA, 0.5).expect("should decode TELEGRAM_IMA");
         assert_eq!(decoded.0, 22050);
         assert!(decoded.1.len() > 20_000);
 
-        // Ensure NONE of the heavy Windows Shell / XAML / DirectShow / MF DLLs were pulled in
         for forbidden in [
             windows::core::w!("Windows.UI.Xaml.dll"),
             windows::core::w!("StartTileData.dll"),
@@ -2060,7 +2001,6 @@ mod toast_icon_tests {
         assert_eq!(resolve_browser_exes("Edge", "Edge"), Some(&["msedge.exe"][..]));
         assert_eq!(resolve_browser_exes("cloudmusic.exe", "网易云音乐"), None);
 
-        // 驗證 Arc / Zen 精確比對，避免寬鬆子字串誤判非瀏覽器應用
         assert_eq!(resolve_browser_exes("Arc.exe", "Arc"), Some(&["arc.exe"][..]));
         assert_eq!(
             resolve_browser_exes("TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc", "Arc"),
@@ -2087,7 +2027,6 @@ mod toast_icon_tests {
         assert!(s_audio_only + TOP_TAB_STRIP_BONUS < TEXT_MATCH_MIN_SCORE);
         assert_eq!(s_unrelated, 0);
 
-        // 真實日誌案例：Twitch 主播名＋帳號名與半形／全形未讀計數前綴
         let s_hiyumii = score_tab_or_title("(1) HiYumii - Twitch", "[優米] 小唱歌~~ 12/5", "HiYumii");
         let s_hiyumii_fw =
             score_tab_or_title("（12）HiYumii - Twitch", "[優米] 小唱歌~~ 12/5", "HiYumii");
@@ -2096,7 +2035,6 @@ mod toast_icon_tests {
         assert_eq!(s_hiyumii_fw, s_hiyumii);
         assert_eq!(s_baha, 0);
 
-        // 暫停中的文字命中分頁（無 audio 徽章）必須高於別分頁的純 audio 低分（含頂部加權）
         assert!(s_hiyumii > s_audio_only + TOP_TAB_STRIP_BONUS);
 
         let s_simple = score_tab_or_title(
@@ -2119,7 +2057,6 @@ mod toast_icon_tests {
         assert!(s_jinian_fw >= TEXT_MATCH_MIN_SCORE);
         assert!(s_jinian > s_audio_only + TOP_TAB_STRIP_BONUS);
 
-        // 長度覆蓋比例門檻：4 字短雜訊詞不應在長標題上拿到反向子字串 150 分
         let long_title = "Today Live News Report From Global Studio 2026 Special";
         assert_eq!(score_tab_or_title("news", long_title, ""), 0);
         assert_eq!(
@@ -2130,7 +2067,6 @@ mod toast_icon_tests {
 
     #[test]
     fn top_tab_rect_dpi_scaling_and_iconic_preference() {
-        // DPI 感知頂部分頁帶寬與空矩形過濾
         assert_eq!(top_tab_band_px_for_dpi(96), 140);
         assert_eq!(top_tab_band_px_for_dpi(144), 210);
         assert_eq!(top_tab_band_px_for_dpi(192), 280);
@@ -2155,7 +2091,6 @@ mod toast_icon_tests {
             top_tab_band_px_for_dpi(96)
         ));
 
-        // 可見視窗僅純 audio 低分命中時，應優先最小化視窗的文字命中
         assert!(should_prefer_iconic_window(
             Some(AUDIO_ONLY_SCORE + TOP_TAB_STRIP_BONUS),
             TEXT_MATCH_MIN_SCORE

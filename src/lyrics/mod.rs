@@ -31,31 +31,21 @@ use crate::smtc::MediaSnapshot;
 
 pub const WM_APP_LYRICS_UPDATED: u32 = 0x8000 + 103;
 
-/// Auto-mode fast decision budget (< 1.0s) when >= 1 source already returned synced lyrics.
 const AUTO_FAST_WINDOW: Duration = Duration::from_millis(900);
-/// 階段 1（QQ / 網易雲 / LRCLIB）最高等待時間，超時仍無結果才切入酷狗／酷我補救。
 const AUTO_PRIMARY_TIMEOUT: Duration = Duration::from_millis(2400);
-/// 階段 2（酷狗 / 酷我）快速收斂視窗。
 const AUTO_FALLBACK_FAST_WINDOW: Duration = Duration::from_millis(450);
-/// Strict hard timeout (<= 4.5s) so slow/blocked sources never stall matching.
 const HARD_TIMEOUT: Duration = Duration::from_millis(4500);
-/// Coalesces rapid skip-next clicks without noticeable delay.
 const SKIP_DEBOUNCE: Duration = Duration::from_millis(60);
-/// Bounded in-memory LRU cache capacity (keeps RAM footprint minimal).
 const CACHE_CAPACITY: usize = 8;
-/// 短期負快取容量與 TTL（避免未命中／非歌曲影片切換分頁後反覆重打 5 源）。
 const NEGATIVE_CACHE_CAPACITY: usize = 16;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(45);
-/// 全域同時在飛的歌詞來源查詢執行緒上限，避免快切歌／卡網路堆積孤兒執行緒。
 const MAX_INFLIGHT_SOURCE_THREADS: usize = 6;
 static INFLIGHT_SOURCE_THREADS: AtomicUsize = AtomicUsize::new(0);
 
-/// KTV 3-dot countdown duration before intro/interlude vocal entry (3 beats ~ 3.2s).
 pub const COUNTDOWN_WINDOW_SECS: f64 = 3.2;
 const INTRO_MIN_LEAD_SECS: f64 = 3.5;
 const INTERLUDE_MIN_GAP_SECS: f64 = 10.5;
 
-/// Consecutive word-by-word fetch misses before auto-disabling WBW until next restart.
 const WBW_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,23 +53,16 @@ pub enum LyricDisplayCue<'a> {
     None,
     Line {
         text: &'a str,
-        /// Optional Karaoke scan cursor `(utf16_start, utf16_end, frac_in_word)` when word-by-word data exists.
         karaoke_scan: Option<(usize, usize, f32)>,
-        /// Optional second line (translation if available, else next vocal line when dual-line is enabled).
         secondary: Option<&'a str>,
-        /// True if `secondary` is a translation of `text`, false if it is the upcoming next lyric line.
         secondary_is_translation: bool,
     },
-    /// KTV-style 3-dot countdown before intro or interlude vocal entry.
     Countdown { remaining_secs: f32 },
 }
 
-/// Maximum number of concurrent SMTC sessions tracked for multi-session timeline keep-alive.
 const MAX_TRACKED_SESSIONS: usize = 8;
-/// Grace window before evicting a vanished SMTC session (absorbs transient WinRT hiccups).
 const SESSION_EVICT_GRACE: Duration = Duration::from_secs(3);
 
-/// Canonical per-session track identity key used to prevent cross-track / cross-session residue.
 pub fn make_track_key(app_id: &str, title: &str, artist: &str) -> String {
     format!("{}\0{}\0{}", app_id.to_ascii_lowercase(), title.trim(), artist.trim())
 }
@@ -105,7 +88,6 @@ pub struct LyricTrack {
 }
 
 impl LyricTrack {
-    /// Binary-searches for the active lyric line index at `effective_secs`.
     pub fn line_index_at(&self, effective_secs: f64) -> Option<usize> {
         if self.lines.is_empty() || effective_secs < self.lines[0].time_secs {
             return None;
@@ -116,10 +98,6 @@ impl LyricTrack {
         idx.checked_sub(1)
     }
 
-    /// Resolves what the compact island should show at `effective_secs`:
-    /// - Holds the current sung line until the next line arrives (never clears/switches early).
-    /// - Shows a 3-dot KTV countdown during the final `3.2s` before intro or interlude vocals.
-    /// - Computes crisp per-word Karaoke scan progress when `allow_wbw` is true and word timings exist.
     #[allow(dead_code)]
     pub fn display_cue_at(&self, effective_secs: f64, allow_wbw: bool) -> LyricDisplayCue<'_> {
         self.display_cue_at_with_options(effective_secs, 0.0, allow_wbw, false)
@@ -154,10 +132,6 @@ impl LyricTrack {
         (None, false)
     }
 
-    /// 依真實播放時間 `raw_pos_secs` 與偏移 `offset_secs` 解析靈動島應顯示的歌詞狀態：
-    /// - 歌詞行定位與 KTV 倒數以 `effective_secs = raw_pos_secs + offset_secs` 計算；
-    /// - 片尾殘留清空防護以未加偏移的真實時間 `raw_pos_secs` 判斷；
-    /// - 開啟 `allow_dual` 時，第二行優先顯示譯文，無譯文則回退顯示下一句正歌歌詞；若兩者皆無則回傳 `None`（靈動島平滑退回原高度）。
     pub fn display_cue_at_with_options(
         &self,
         raw_pos_secs: f64,
@@ -183,7 +157,6 @@ impl LyricTrack {
             .unwrap_or(0);
         let cur_idx = self.line_index_at(effective_secs);
 
-        // Intro countdown before the first vocal line
         if cur_idx.is_none_or(|i| i < first_vocal_idx) {
             let vocal_time = self.lines[first_vocal_idx].time_secs;
             let rem = vocal_time - effective_secs;
@@ -211,7 +184,6 @@ impl LyricTrack {
         }
 
         let i = cur_idx.unwrap();
-        // Interlude countdown before the next vocal line after a long instrumental break
         if let Some(next) = self.lines.get(i + 1) {
             let cur = &self.lines[i];
             let gap = next.time_secs - cur.time_secs;
@@ -224,8 +196,6 @@ impl LyricTrack {
             }
         }
 
-        // End-of-song residue guard: 使用未加偏移的真實播放時間 raw_pos_secs 判斷是否到達曲尾，
-        // 避免設定大正 lyrics_offset_secs 時在曲末前提前清空最後一句。
         if i + 1 == self.lines.len() {
             if let Some(dur) = self.duration_secs {
                 if dur > 10.0
@@ -238,7 +208,6 @@ impl LyricTrack {
         }
 
         let (secondary, secondary_is_translation) = self.resolve_secondary(i, allow_dual);
-        // Hold current line cleanly until the next line starts
         LyricDisplayCue::Line {
             text: self.lines[i].text.as_str(),
             karaoke_scan: if allow_wbw {
@@ -406,7 +375,6 @@ impl LyricController {
         self.wbw_circuit_open.load(Ordering::Relaxed)
     }
 
-    /// Resets the runtime word-by-word circuit breaker (e.g. when user manually toggles the switch).
     pub fn reset_wbw_circuit(&self) {
         self.wbw_failures.store(0, Ordering::Relaxed);
         self.wbw_circuit_open.store(false, Ordering::Relaxed);
@@ -422,7 +390,6 @@ impl LyricController {
         self.current.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Cancels in-flight fetches and clears current lyrics (e.g., session ended or lyrics disabled).
     pub fn clear(&self) {
         if let Ok(mut cur) = self.current.lock() {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -440,9 +407,6 @@ impl LyricController {
         let _ = self.cmd_tx.send(WorkerMsg::Clear);
     }
 
-    /// Synchronizes lyric fetching with the latest SMTC snapshot and user config.
-    /// Serves cached tracks synchronously in 0ms (zero flash on multi-session switch-back),
-    /// and atomically clears stale lyrics on cache miss or ineligible tracks.
     pub fn sync_media(&self, media: &MediaSnapshot, cfg: &AppConfig) {
         if !cfg.lyrics_enabled || !media.has_session {
             let had_any = self.last_sig.lock().is_ok_and(|g| g.is_some())
@@ -454,7 +418,6 @@ impl LyricController {
         }
 
         let track_key = make_track_key(&media.app_id, &media.title, &media.artist);
-        // If the user explicitly toggled word-by-word OFF and then back ON, reset the runtime breaker
         if cfg.word_by_word_lyrics
             && self.is_wbw_auto_disabled()
             && self.last_sig.lock().is_ok_and(|g| {
@@ -470,7 +433,6 @@ impl LyricController {
             track_revision: media.track_revision,
             track_key: track_key.clone(),
             mode: cfg.lyrics_source_mode,
-            // Auto 模式下歸一化 manual_source，避免更動未生效的手動來源設定觸發重查
             manual_source: if cfg.lyrics_source_mode == LyricSourceMode::Auto {
                 LyricSource::QqMusic
             } else {
@@ -489,8 +451,6 @@ impl LyricController {
             *last = Some(sig);
         }
 
-        // Cancel any previous in-flight fetch; bump generation under `current` lock so a
-        // finishing background worker can NEVER race past us and write stale lyrics!
         let next_gen = if let Ok(mut cur) = self.current.lock() {
             let g = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
             *cur = None;
@@ -524,8 +484,6 @@ impl LyricController {
             return;
         }
 
-        // 0ms synchronous LRU cache lookup: instant keep-alive when switching back to a
-        // previously fetched session (eliminates 60ms blank flash & unnecessary worker hops).
         let cache_key = CacheKey::from_request(
             cfg.lyrics_source_mode,
             cfg.lyrics_manual_source,
@@ -554,7 +512,6 @@ impl LyricController {
             }
         }
 
-        // 短期負快取命中：45 秒內避免對同一支未命中影片切換分頁時反覆重打 5 源
         if let Ok(mut neg) = self.neg_cache.lock() {
             if negative_cache_contains(&mut neg, &cache_key, Instant::now()) {
                 return;
@@ -634,7 +591,6 @@ fn lyrics_worker_loop(
             WorkerMsg::Fetch(job) => job,
         };
 
-        // Brief debounce to coalesce rapid skip-next clicks
         let coalesce_until = Instant::now() + SKIP_DEBOUNCE;
         loop {
             let wait = coalesce_until.saturating_duration_since(Instant::now());
@@ -669,7 +625,6 @@ fn lyrics_worker_loop(
             &pending_job.query,
         );
 
-        // Cache hit (zero network latency!)
         let cached_hit = if let Ok(mut cache) = shared_cache.lock() {
             if let Some(pos) = cache.iter().position(|(k, _)| k == &cache_key) {
                 cache.remove(pos).map(|(_, cached)| {
@@ -707,7 +662,6 @@ fn lyrics_worker_loop(
             continue;
         }
 
-        // 短期負快取複查，避免 debounce 視窗內重入造成重複查詢
         if let Ok(mut neg) = shared_neg_cache.lock() {
             if negative_cache_contains(&mut neg, &cache_key, Instant::now()) {
                 continue;
@@ -729,8 +683,6 @@ fn lyrics_worker_loop(
                 t0 + HARD_TIMEOUT,
             ),
         };
-        // One-time lightweight retry after 750ms for dedicated music players if transient network/rate-limit rejection occurred.
-        // 瀏覽器來源已走完 4.5s 兩階段 5 源，略過 750ms 二次全重試以避免對非歌曲影片重複發起請求。
         if fetched.is_none()
             && !pending_job.query.is_browser
             && !pending_job.cancel.load(Ordering::Relaxed)
@@ -773,8 +725,6 @@ fn lyrics_worker_loop(
             continue;
         }
 
-        // Update runtime word-by-word stability circuit breaker (only on WBW-capable sources;
-        // 瀏覽器未命中非歌曲影片時不計入熔斷失敗，避免連看影片誤把逐字歌詞熔斷關閉)
         let wbw_capable_mode = pending_job.mode == LyricSourceMode::Auto
             || matches!(
                 pending_job.manual_source,
@@ -848,7 +798,6 @@ fn lyrics_worker_loop(
             );
         }
 
-        // 寫入正快取或短期負快取（被取消的查詢已在上方早退，不會污染負快取）
         if let Some(ref arc) = result_arc {
             if let Ok(mut cache) = shared_cache.lock() {
                 cache.retain(|(k, _)| k != &cache_key);
@@ -864,7 +813,6 @@ fn lyrics_worker_loop(
             negative_cache_insert(&mut neg, cache_key, Instant::now());
         }
 
-        // Check generation INSIDE `current.lock()` so a stale worker can NEVER overwrite a newer track!
         let committed = if let Ok(mut cur) = current.lock() {
             if generation.load(Ordering::SeqCst) == pending_job.generation {
                 *cur = result_arc;
@@ -881,9 +829,6 @@ fn lyrics_worker_loop(
     }
 }
 
-/// 兩階段自動並發搜尋：
-/// 1) 優先並發查詢 QQ 音樂、網易雲、LRCLIB（<=900ms 快速決策，最長等 2.4s）；
-/// 2) 若階段 1 全部未命中，在剩餘時間內自動並發補查酷狗音樂與酷我音樂（總硬超時 <=4.5s）。
 pub fn fetch_auto_concurrent(
     query: &TrackQuery,
     want_wbw: bool,
@@ -1065,23 +1010,16 @@ pub fn pick_best_auto_match(results: Vec<SourceMatch>) -> Option<SourceMatch> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Multi-Session Unified Timeline Engine: Real SMTC Timeline + Virtual Keep-Alive
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 struct SessionTimelineState {
     app_id: String,
     track_key: String,
     using_real_timeline: bool,
-    /// Monotonic smoothed position for real SMTC timelines (prevents backwards jitter).
     mono_pos_secs: f64,
     mono_valid: bool,
-    /// Virtual stopwatch state for players without SMTC timeline (NetEase, KuGou, etc.).
     virtual_pos_secs: f64,
     virtual_duration_secs: f64,
     was_playing: bool,
-    /// Post-seek settle window so stale SMTC polls right after user drag don't snap back.
     seek_settle_until: Option<Instant>,
     last_seen_at: Instant,
 }
@@ -1105,7 +1043,6 @@ impl SessionTimelineState {
     fn apply_virtual_bounds(&mut self, is_playing: bool) {
         if self.virtual_duration_secs > 10.0 {
             if self.virtual_pos_secs >= self.virtual_duration_secs + 1.0 && is_playing {
-                // Single-track repeat wraparound
                 self.virtual_pos_secs = 0.0;
             } else if self.virtual_pos_secs > self.virtual_duration_secs {
                 self.virtual_pos_secs = self.virtual_duration_secs;
@@ -1120,7 +1057,6 @@ impl SessionTimelineState {
 pub struct LyricTimeline {
     active_app_id: String,
     last_tick_at: Instant,
-    /// Per-session timeline states kept alive across multi-session switches (bounded to 8).
     sessions: Vec<SessionTimelineState>,
 }
 
@@ -1139,7 +1075,6 @@ impl LyricTimeline {
         }
     }
 
-    /// Called immediately when the user drags the expanded progress bar in Wacisland.
     pub fn notify_user_seek(&mut self, target_secs: f64) {
         let now = Instant::now();
         let clamped = target_secs.max(0.0);
@@ -1156,8 +1091,6 @@ impl LyricTimeline {
         self.last_tick_at = now;
     }
 
-    /// Advances the active session AND all background sessions in `media.available_sessions`,
-    /// returning the active session's current playback position in seconds.
     pub fn advance(&mut self, media: &MediaSnapshot, track: Option<&LyricTrack>) -> f64 {
         self.advance_at(media, track, Instant::now())
     }
@@ -1169,9 +1102,6 @@ impl LyricTimeline {
             .clamp(0.0, 3600.0);
         self.last_tick_at = now;
 
-        // 1) Multi-session keep-alive: keep background virtual sessions ticking if playing,
-        //    frozen if paused, and invalidate background real-timeline monotonic clamps so
-        //    switching back syncs immediately to fresh SMTC position.
         for entry in &media.available_sessions {
             if media.has_session && entry.source_id.eq_ignore_ascii_case(&media.app_id) {
                 continue;
@@ -1196,7 +1126,6 @@ impl LyricTimeline {
             }
         }
 
-        // 2) Evict closed sessions (zero stale residue when a player is closed & reopened).
         if !media.has_session && media.available_sessions.is_empty() {
             self.sessions.clear();
             self.active_app_id.clear();
@@ -1218,7 +1147,6 @@ impl LyricTimeline {
             return 0.0;
         }
 
-        // 3) Active session lookup / switch detection
         let switched_session = !self.active_app_id.eq_ignore_ascii_case(&media.app_id);
         if switched_session {
             self.active_app_id.clone_from(&media.app_id);
@@ -1265,7 +1193,6 @@ impl LyricTimeline {
             s.virtual_duration_secs = 0.0;
             s.was_playing = media.is_playing;
         } else if switched_session && media.has_timeline() {
-            // Re-entering a real-timeline session: accept fresh SMTC position immediately
             s.mono_valid = false;
             s.seek_settle_until = None;
         }
@@ -1276,7 +1203,6 @@ impl LyricTimeline {
             }
         }
 
-        // Case 1: SMTC provides a real timeline (millisecond-accurate + seek-aware)
         if media.has_timeline() {
             s.using_real_timeline = true;
             if let Some(until) = s.seek_settle_until {
@@ -1300,7 +1226,6 @@ impl LyricTimeline {
             return s.mono_pos_secs;
         }
 
-        // Case 2: SMTC does NOT provide a timeline (NetEase Cloud Music, KuGou, etc.)
         s.using_real_timeline = false;
         if !just_changed_track && media.is_playing && s.was_playing {
             s.virtual_pos_secs += dt;
@@ -1332,7 +1257,6 @@ mod tests {
 
     #[test]
     fn auto_mode_prefers_qq_on_tie_and_higher_score_otherwise() {
-        // Tie -> QQ wins
         let picked = pick_best_auto_match(vec![
             sample_track(LyricSource::LrcLib, 85),
             sample_track(LyricSource::Netease, 85),
@@ -1341,7 +1265,6 @@ mod tests {
         .unwrap();
         assert_eq!(picked.source, LyricSource::QqMusic);
 
-        // Clearly better NetEase match (+10 over QQ) -> NetEase wins
         let picked2 = pick_best_auto_match(vec![
             sample_track(LyricSource::QqMusic, 70),
             sample_track(LyricSource::Netease, 82),
@@ -1367,11 +1290,9 @@ mod tests {
         };
         assert!((tl.advance(&snap, None) - 30.0).abs() < 0.01);
 
-        // Small 0.3s backwards jitter is suppressed
         snap.position_secs = 29.7;
         assert!((tl.advance(&snap, None) - 30.0).abs() < 0.01);
 
-        // Genuine 5s seek-back is accepted immediately
         snap.position_secs = 25.0;
         assert!((tl.advance(&snap, None) - 25.0).abs() < 0.01);
     }
@@ -1397,7 +1318,6 @@ mod tests {
         let p1 = tl.advance(&snap, None);
         assert!(p1 >= 0.49 && p1 <= 0.6);
 
-        // Pause freezes position
         snap.is_playing = false;
         tl.last_tick_at -= Duration::from_millis(500);
         let p2 = tl.advance(&snap, None);
@@ -1439,17 +1359,13 @@ mod tests {
             ],
             duration_secs: Some(269.0),
         };
-        // Early intro shows credit line; final 3.2s triggers KTV countdown
         assert_eq!(track.display_cue_at(10.0, true), LyricDisplayCue::Line { text: "晴天 - 周杰伦", karaoke_scan: None, secondary: None, secondary_is_translation: false });
         assert!(matches!(track.display_cue_at(25.5, true), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.5).abs() < 0.01));
-        // Normal singing gap (5s < 10.5s): holds current line all the way until next line arrives
         assert_eq!(track.display_cue_at(28.0, true), LyricDisplayCue::Line { text: "故事的小黄花", karaoke_scan: None, secondary: None, secondary_is_translation: false });
         assert_eq!(track.display_cue_at(32.9, true), LyricDisplayCue::Line { text: "故事的小黄花", karaoke_scan: None, secondary: None, secondary_is_translation: false });
-        // Interlude gap (17s >= 10.5s): holds last sung line until 3.2s before chorus, then countdown
         assert_eq!(track.display_cue_at(45.0, true), LyricDisplayCue::Line { text: "从出生那年就飘着", karaoke_scan: None, secondary: None, secondary_is_translation: false });
         assert!(matches!(track.display_cue_at(48.0, true), LyricDisplayCue::Countdown { remaining_secs } if (remaining_secs - 2.0).abs() < 0.01));
         assert_eq!(track.display_cue_at(50.0, true), LyricDisplayCue::Line { text: "刮风这天我试过握着你手", karaoke_scan: None, secondary: None, secondary_is_translation: false });
-        // End-of-song outro residue guard: clears final lyric once track reaches end
         assert_eq!(track.display_cue_at(268.8, true), LyricDisplayCue::None);
     }
 
@@ -1467,19 +1383,16 @@ mod tests {
             duration_secs: Some(200.0),
         };
 
-        // 負偏移 -2.0s：真實時間 1.0s 時不應壓底為 0.0 提前露出 [00:00.00]
         assert_eq!(track.display_cue_at_with_offset(1.0, -2.0, true), LyricDisplayCue::None);
         assert_eq!(
             track.display_cue_at_with_offset(2.1, -2.0, true),
             LyricDisplayCue::Line { text: "起唱第一句", karaoke_scan: None, secondary: None, secondary_is_translation: false }
         );
 
-        // 大正偏移 +8.0s：真實時間 194.0s（距曲尾仍有 6 秒）時不可因 effective=202.0 提前清空最後一句
         assert_eq!(
             track.display_cue_at_with_offset(194.0, 8.0, true),
             LyricDisplayCue::Line { text: "最後一句歌詞", karaoke_scan: None, secondary: None, secondary_is_translation: false }
         );
-        // 真實時間達曲尾（>= 199.65s）才清空最後一句
         assert_eq!(track.display_cue_at_with_offset(199.7, 8.0, true), LyricDisplayCue::None);
     }
 
@@ -1497,7 +1410,6 @@ mod tests {
         assert!(negative_cache_contains(&mut neg, &k1, t0 + Duration::from_secs(30)));
         assert!(!negative_cache_contains(&mut neg, &k1, t0 + Duration::from_secs(46)));
 
-        // 容量上限 32 筆，寫入第 33 筆時自動淘汰最舊項目
         for i in 0..(NEGATIVE_CACHE_CAPACITY + 3) {
             let key = CacheKey {
                 mode: LyricSourceMode::Auto,
@@ -1542,7 +1454,6 @@ mod tests {
             is_playing: playing,
         };
 
-        // 1) NetEase (no SMTC timeline) starts playing Song A
         let netease_snap = |playing: bool, rev: u64, title: &str, sessions: Vec<SmtcSessionEntry>| MediaSnapshot {
             has_session: true,
             is_playing: playing,
@@ -1559,11 +1470,9 @@ mod tests {
         let s1 = netease_snap(true, 1, "Song A", vec![netease_entry(true), edge_entry(false)]);
         assert_eq!(tl.advance_at(&s1, None, t0), 0.0);
 
-        // Advance 10s on NetEase -> 10.0s
         let t1 = t0 + Duration::from_secs(10);
         assert!((tl.advance_at(&s1, None, t1) - 10.0).abs() < 0.01);
 
-        // 2) Switch to Edge for 15s while NetEase KEEPS PLAYING in background
         let edge_snap = |netease_playing: bool| MediaSnapshot {
             has_session: true,
             is_playing: true,
@@ -1580,20 +1489,16 @@ mod tests {
         let t2 = t1 + Duration::from_secs(15);
         let _ = tl.advance_at(&edge_snap(true), None, t2);
 
-        // 3) NetEase pauses in background for 60s (far beyond old 30s timeout!)
         let t3 = t2 + Duration::from_secs(60);
         let _ = tl.advance_at(&edge_snap(false), None, t3);
 
-        // 4) Switch BACK to NetEase (same Song A): position MUST be preserved at ~25.0s (10 + 15), NOT 0!
         let s_back = netease_snap(false, 3, "Song A", vec![netease_entry(false), edge_entry(true)]);
         let pos_back = tl.advance_at(&s_back, None, t3);
         assert!((pos_back - 25.0).abs() < 0.05, "expected ~25.0s, got {pos_back}");
 
-        // 5) Track changes on NetEase to Song B -> immediately resets to 0.0 (zero residue!)
         let s_next = netease_snap(true, 4, "Song B", vec![netease_entry(true)]);
         assert_eq!(tl.advance_at(&s_next, None, t3 + Duration::from_millis(50)), 0.0);
 
-        // 6) All sessions close -> internal session table evicted completely
         let empty = MediaSnapshot::default();
         assert_eq!(tl.advance_at(&empty, None, t3 + Duration::from_secs(5)), 0.0);
         assert!(tl.sessions.is_empty());
@@ -1604,7 +1509,6 @@ mod tests {
     fn live_three_sources_and_auto_latency_under_1s() {
         let cancel = Arc::new(AtomicBool::new(false));
 
-        // Track 1: present across all 3 platforms (QQ Music, NetEase, LRCLIB)
         let q_all = build_track_query("十年", "陈奕迅", "黑白灰", 205.0);
         for src in [LyricSource::QqMusic, LyricSource::Netease, LyricSource::LrcLib] {
             let t0 = Instant::now();
@@ -1626,7 +1530,6 @@ mod tests {
             assert!(ms < 3000, "{src:?} exceeded 3s timeout: {ms}ms");
         }
 
-        // Auto concurrent mode on Track 1 (all 3 sources in parallel, fast decision <= 1000ms)
         let t0 = Instant::now();
         let auto = fetch_auto_concurrent(&q_all, true, &cancel).expect("auto concurrent match");
         let auto_ms = t0.elapsed().as_millis();
@@ -1640,7 +1543,6 @@ mod tests {
         assert_eq!(auto.source, LyricSource::QqMusic, "QQ should win by default on equal studio match");
         assert!(auto_ms <= 1050, "Auto concurrent fetch took too long: {auto_ms}ms");
 
-        // Track 2: Jay Chou (NetEase has only covers -> must reject covers; QQ wins fast < 1s)
         let q_jay = build_track_query("晴天", "周杰伦", "叶惠美", 269.0);
         let t1 = Instant::now();
         let auto_jay = fetch_auto_concurrent(&q_jay, true, &cancel).expect("auto jay match");

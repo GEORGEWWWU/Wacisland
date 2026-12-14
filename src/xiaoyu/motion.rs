@@ -4,31 +4,24 @@ use crate::physics::{clamp01, lerp, smoothstep};
 use crate::xiaoyu::expression::{Expression, ExpressionState};
 use crate::xiaoyu::rig::{HandTarget, RigPoseTarget, SolvedRig, XiaoyuRig};
 
-/// Compact resting pill dimensions for Xiaoyu Assistant (sleek 28dp height matching media compact).
 pub const XIAOYU_COMPACT_REST_W: f32 = 124.0;
 pub const XIAOYU_COMPACT_H: f32 = crate::island::COMPACT_PILL_H;
 pub const XIAOYU_EXPANDED_H: f32 = 72.0;
 pub const XIAOYU_COMPACT_UNIT_DIP: f32 = 8.4;
 pub const XIAOYU_EXPANDED_UNIT_DIP: f32 = 13.4;
 
-/// Seconds of no user interaction with the Dynamic Island before Xiaoyu curls up to sleep.
 pub const INACTIVITY_SLEEP_SECS: f32 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnterStyle {
-    /// Explosively leaps up from outside the clipped bottom rim with a startled `!`, then beams!
     JumpScare,
-    /// Slowly peeks dome & eyes over the bottom edge, looks left & right furtively, then hops in!
     SneakCrawl,
-    /// Peeks horizontally from the left or right clipped edge, then scoots happily inside!
     SlidePeek { from_left: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitStyle {
-    /// Quick anticipation crouch followed by a joyful parabolic leap right out of the clipped island!
     LeapOut { to_right: bool },
-    /// Cute goodbye wave, then smoothly sinks below the clipped bottom rim!
     SneakOut,
 }
 
@@ -76,16 +69,11 @@ pub enum XiaoyuLifecycle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XiaoyuChatWave {
     None,
-    /// Per-character spring wave rising in (`elapsed` in seconds from wave start).
     Entering,
-    /// Fully settled crisp reading hold.
     Holding,
-    /// Per-character C1 wave peeling upward out (`elapsed` in seconds from exit start).
     Exiting,
 }
 
-/// Snapshot passed to `IslandRenderer` for zero-allocation GPU drawing.
-/// Represents ONE single continuous Xiaoyu across compact, morphing, and expanded states.
 #[derive(Debug, Clone, Copy)]
 pub struct XiaoyuFrame<'a> {
     pub visible: bool,
@@ -100,7 +88,6 @@ pub struct XiaoyuFrame<'a> {
     pub chat_wave_elapsed: f32,
 }
 
-/// Deterministic zero-dependency xorshift64 PRNG for rich autonomous behaviors.
 struct TinyRng(u64);
 
 impl TinyRng {
@@ -133,11 +120,6 @@ impl TinyRng {
     }
 }
 
-/// Complete autonomous director for Xiaoyu Assistant:
-/// - Manages lifecycle (`Hidden` -> `Entering` -> `Active` -> `Exiting` -> `Hidden`)
-/// - Drives the 3-node skeletal rig (`XiaoyuRig`) + 15-expression system (`ExpressionState`)
-/// - Simulates organic mood inertia, 1-minute inactivity sleep -> wake yawn -> stretch -> chat
-/// - Coordinates time-of-day greetings & continuous periodic companionship chatting
 pub struct XiaoyuController {
     agent: super::agent::OfflineAgent,
     context_text: String,
@@ -150,14 +132,12 @@ pub struct XiaoyuController {
     expr: ExpressionState,
     rng: TinyRng,
 
-    // Current body position in COMPACT pill-local DIPs (`x=0` center, `y=0` vertical center)
     anchor_x: f32,
     body_x: f32,
     body_y: f32,
     phase_elapsed: f32,
     phase_duration: f32,
 
-    // Active behavior choreography + organic mood inertia
     action: ActionKind,
     mood: PetMood,
     mood_timer: f32,
@@ -167,12 +147,10 @@ pub struct XiaoyuController {
     glance_target: f32,
     glance_timer: f32,
 
-    // 1-minute inactivity sleep & wake-up sequence
     no_interaction_secs: f32,
     wake_follow_up: WakeFollowUp,
     woke_from_sleep_chat: bool,
 
-    // Greeting & continuous chat state (synchronized with pill width & per-character wave)
     greeting_text: Option<&'static str>,
     expanded_greeting_text: Option<&'static str>,
     last_expanded_idx: usize,
@@ -255,8 +233,6 @@ impl XiaoyuController {
         self.expanded_greeting_text
     }
 
-    /// Called when the user expands or collapses the Dynamic Island while Xiaoyu is active.
-    /// Picks a fresh personal greeting when expanded ("Hi~ 还忙吗？", "你总算来看我啦~", etc.).
     pub fn on_expanded_changed(&mut self, expanded: bool) {
         self.notify_user_activity();
         self.context_expanded.clear();
@@ -294,8 +270,6 @@ impl XiaoyuController {
         }
     }
 
-    /// Invoked from the existing animation tick, but decisions run only at a chat
-    /// boundary or in response to expansion. No per-frame fact clones/allocations.
     pub fn offer_context(&mut self, context:&super::agent::AgentContext<'_>) {
         use super::agent::{DecisionProvider,Trigger};
         if self.lifecycle!=XiaoyuLifecycle::Active {return;}
@@ -322,8 +296,6 @@ impl XiaoyuController {
         }
     }
 
-    /// Greeting phrase that should currently hold the compact pill widened.
-    /// Releases slightly after wave-out begins so pill contraction and character peel stay in sync.
     pub fn compact_width_greeting(&self) -> Option<&str> {
         if self.pill_wants_chat_width {
             self.active_greeting()
@@ -332,9 +304,6 @@ impl XiaoyuController {
         }
     }
 
-    /// True during snappy enter/exit leaps, brief per-character subtitle wave transitions,
-    /// and left-rim pin glides so high-refresh monitors stay butter-smooth while settled
-    /// states run on low-CPU 60/30 FPS timers.
     pub fn wants_high_refresh(&self, compact_speech_visible: bool) -> bool {
         match self.lifecycle {
             XiaoyuLifecycle::Entering(_) | XiaoyuLifecycle::Exiting(_) => true,
@@ -348,8 +317,6 @@ impl XiaoyuController {
         }
     }
 
-    /// Notifies Xiaoyu that the user interacted with the island (hover, click, expand, collapse).
-    /// Resets the 1-minute sleep timer and gently wakes Xiaoyu up if it was deep sleeping!
     pub fn notify_user_activity(&mut self) {
         self.no_interaction_secs = 0.0;
         if self.lifecycle == XiaoyuLifecycle::Active && self.action == ActionKind::DeepSleep {
@@ -362,7 +329,6 @@ impl XiaoyuController {
         }
     }
 
-    /// Immediately hides Xiaoyu without an exit animation (e.g. when media playback takes over the island).
     pub fn hide_immediately(&mut self) {
         self.lifecycle = XiaoyuLifecycle::Hidden;
         self.greeting_text = None;
@@ -379,7 +345,6 @@ impl XiaoyuController {
         self.no_interaction_secs = 0.0;
     }
 
-    /// Starts a fresh entrance into the Dynamic Island (randomly picking JumpScare, SneakCrawl, or SlidePeek).
     pub fn start_enter(&mut self, compact_pill_w: f32) {
         let style = match self.rng.index(3) {
             0 => EnterStyle::JumpScare,
@@ -464,7 +429,6 @@ impl XiaoyuController {
         self.rig.snap_to(&start_pose);
     }
 
-    /// Starts an exit animation (when user switches idle display mode away from Xiaoyu).
     pub fn start_exit(&mut self) {
         if !self.is_visible() || self.is_exiting() {
             return;
@@ -507,9 +471,6 @@ impl XiaoyuController {
         }
     }
 
-    /// Advances choreography, rig springs, expressions, sleep cycle, and chatting by `dt` seconds.
-    /// `compact_pill_w` MUST always be the COMPACT pill width (never expanded width!) so Xiaoyu
-    /// never wanders outside the compact capsule on repeated expand/collapse.
     pub fn tick(
         &mut self,
         dt: f32,
@@ -526,7 +487,6 @@ impl XiaoyuController {
         self.idle_clock += dt;
         self.phase_elapsed += dt;
 
-        // Track inactivity while island is un-expanded and Xiaoyu is awake
         if expanded {
             self.no_interaction_secs = 0.0;
         } else if self.lifecycle == XiaoyuLifecycle::Active
@@ -556,9 +516,6 @@ impl XiaoyuController {
         let _ = self.rig.step_and_solve(dt, &pose, 0.0, 0.0, XIAOYU_COMPACT_UNIT_DIP);
     }
 
-    /// Produces ONE unified, zero-allocation `XiaoyuFrame` smoothly interpolated across compact (`morph_t=0`)
-    /// and expanded (`morph_t=1`) stages, strictly clamped inside the live pill during `Active` so repeated
-    /// expand/collapse can never cause center flashing or edge clipping.
     #[allow(clippy::too_many_arguments)]
     pub fn frame_for_unified_morph(
         &self,
@@ -577,8 +534,6 @@ impl XiaoyuController {
         };
         let y_scale = unit_dip / XIAOYU_COMPACT_UNIT_DIP;
 
-        // Compact X strictly clamped to the live pill width during `Active` (Entering/Exiting
-        // intentionally cross the clipped outer edge!).
         let compact_x = if self.lifecycle == XiaoyuLifecycle::Active {
             let live_limit = roam_half_limit(if side_stage.is_some() {
                 XIAOYU_COMPACT_REST_W
@@ -593,8 +548,6 @@ impl XiaoyuController {
         let (compact_center, compact_x) = if let Some((size, right)) = side_stage {
             let half = size.min(pill_w) * 0.5;
             let center = pill_x + if right { pill_w - half } else { half };
-            // Map the compact stage into the square, preserving the distance
-            // traveled offstage so entrances and exits still clear the clip.
             let rest_half = XIAOYU_COMPACT_REST_W * 0.5;
             let distance = compact_x.abs();
             let x = compact_x.signum()
@@ -604,8 +557,6 @@ impl XiaoyuController {
             (pill_x + pill_w * 0.5, compact_x)
         };
         let cx_roam = compact_center + compact_x;
-        // During chat, smoothly pin Xiaoyu to the live left rim (`pill_x + 22.5`) so it rides
-        // the pill width spring with zero jitter or edge-clamp fighting on entry and exit!
         let cx_left_pin = pill_x + 22.5;
         let chat_pin = if side_stage.is_some() {
             0.0
@@ -615,7 +566,6 @@ impl XiaoyuController {
         let cx_compact = lerp(cx_roam, cx_left_pin, chat_pin);
         let cy_compact = pill_y + pill_h * 0.5 + 0.5;
 
-        // Expanded showcase stage on left of expanded idle card (40dp from left edge, generous room for hands+VFX)
         let stage_center = if side_stage.is_some() { 23.0 } else { 40.0 };
         let cx_expanded =
             pill_x + stage_center + compact_x * 0.08 * (1.0 - clamp01(self.chat_left_pin));
@@ -624,7 +574,6 @@ impl XiaoyuController {
         let origin_x = lerp(cx_compact, cx_expanded, p);
         let origin_y = lerp(cy_compact, cy_expanded, p);
 
-        // Gently soften vertical offset slightly in expanded stage so tall leaps/stretches stay unclipped
         let body_y_scaled = if self.lifecycle == XiaoyuLifecycle::Active {
             (self.body_y * y_scale).clamp(-pill_h * 0.22, pill_h * 0.22)
         } else {
@@ -646,7 +595,6 @@ impl XiaoyuController {
         }
     }
 
-    /// Stage-positioned frame helper used by unit tests and hardware GPU benchmark.
     #[cfg(test)]
     pub fn frame_for_stage(
         &self,
@@ -909,7 +857,6 @@ impl XiaoyuController {
         local_minute: u16,
         expanded: bool,
     ) -> RigPoseTarget {
-        // Slowly drift mood over 22..48s for believable human-like emotional continuity
         self.mood_timer -= dt;
         if self.mood_timer <= 0.0 {
             self.mood_timer = self.rng.range(24.0, 48.0);
@@ -922,12 +869,10 @@ impl XiaoyuController {
             };
         }
 
-        // Countdown chat cooldown while awake (pauses while sleeping)
         if !matches!(self.action, ActionKind::DeepSleep) {
             self.chat_cooldown = (self.chat_cooldown - dt).max(0.0);
         }
 
-        // Subtle organic gaze wander during calm breathing
         self.glance_timer -= dt;
         if self.glance_timer <= 0.0 {
             self.glance_timer = self.rng.range(1.6, 4.2);
@@ -941,7 +886,6 @@ impl XiaoyuController {
             };
         }
 
-        // Trigger 1-minute inactivity sleep gracefully once current action settles
         if self.no_interaction_secs >= INACTIVITY_SLEEP_SECS
             && !expanded
             && self.action == ActionKind::IdleBreathe
@@ -1019,13 +963,6 @@ impl XiaoyuController {
                 };
             }
             ActionKind::WaveGreet { from_x } => {
-                // Choreographed timeline (total ~4.65s):
-                // 0.00..0.28s: pill springs open & Xiaoyu glides onto left rim (`chat_left_pin: 0 -> 1`)
-                // 0.08..0.82s: per-character spring wave rises in left-to-right (`XiaoyuChatWave::Entering`)
-                // 0.82..3.75s: crisp reading hold (`XiaoyuChatWave::Holding`) while Xiaoyu waves
-                // 3.75..4.20s: per-character wave peels upward out (`XiaoyuChatWave::Exiting`)
-                // 3.92..4.65s: pill contracts smoothly back to 124dp in sync while `chat_left_pin: 1 -> 0`
-                //              glides Xiaoyu cleanly into its resting `anchor_x` (ZERO jump or stutter!)
                 let e = self.phase_elapsed;
                 let dur = self.phase_duration;
                 let exit_start = (dur - 0.90).max(2.4);
@@ -1036,12 +973,10 @@ impl XiaoyuController {
                 self.chat_left_pin = (pin_in * pin_out).clamp(0.0, 1.0);
                 self.pill_wants_chat_width = e < shrink_start;
 
-                // Keep resting `body_x` gently moving from `from_x` to a cozy centered return spot
                 let return_x = (from_x * 0.45).clamp(-rest_limit * 0.65, rest_limit * 0.65);
                 pose.body_x = lerp(from_x, return_x, smoothstep(0.0, dur, e));
                 self.anchor_x = pose.body_x;
 
-                // Drive per-character wave phase cleanly
                 const WAVE_IN_START: f32 = 0.08;
                 const WAVE_IN_SETTLE: f32 = 0.84;
                 const WAVE_OUT_DUR: f32 = 0.44;
@@ -1085,7 +1020,6 @@ impl XiaoyuController {
                 };
             }
             ActionKind::DeepSleep => {
-                // Cozy deep breathing sleep after 1 minute of inactivity
                 self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let enter_env = smoothstep(0.0, 0.06, t);
                 let slow_breath = (self.phase_elapsed * 1.15).sin();
@@ -1109,7 +1043,6 @@ impl XiaoyuController {
                 };
             }
             ActionKind::WakeYawn => {
-                // Adorable waking yawn: gentle tilt back, tall soft stretch, right hand rises near face!
                 self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let env = smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.82, 1.0, t));
                 let peak = (t * PI).sin();
@@ -1133,7 +1066,6 @@ impl XiaoyuController {
                 };
             }
             ActionKind::Stretch => {
-                // Big satisfying overhead stretch! Both hands reach way up & wide, swaying left then right!
                 self.anchor_x = self.anchor_x.clamp(-rest_limit, rest_limit);
                 let stretch_env = smoothstep(0.0, 0.22, t) * (1.0 - smoothstep(0.76, 0.94, t));
                 let relax_drop = smoothstep(0.76, 0.90, t) * (1.0 - smoothstep(0.90, 1.0, t));
@@ -1300,7 +1232,6 @@ impl XiaoyuController {
         self.phase_elapsed = 0.0;
         let rest_limit = roam_half_limit(XIAOYU_COMPACT_REST_W);
 
-        // 1. Handle multi-stage wake-up routine: DeepSleep -> WakeYawn -> Stretch -> Post-Nap Chat!
         if self.action == ActionKind::DeepSleep {
             self.no_interaction_secs = 0.0;
             self.action = ActionKind::WakeYawn;
@@ -1337,13 +1268,11 @@ impl XiaoyuController {
             WakeFollowUp::None => {}
         }
 
-        // 2. If 1 minute of inactivity has elapsed, curl up to sleep!
         if self.no_interaction_secs >= INACTIVITY_SLEEP_SECS && !expanded {
             self.enter_deep_sleep();
             return;
         }
 
-        // 3. Startup self-introduction + greeting OR periodic companionship chatting (every ~16..28s)!
         if !self.greeted_since_enter {
             self.greeted_since_enter = true;
             self.chat_cooldown = self.rng.range(16.0, 26.0);
@@ -1359,13 +1288,10 @@ impl XiaoyuController {
             return;
         }
 
-        // 4. Organic human-like pacing: after an expressive emote, naturally settle back into calm
-        //    resting or a leisurely stroll rather than whiplash-cycling emotions every 2 seconds!
         let r = self.rng.unit();
         if self.consecutive_active_emotes >= 1 || r < 0.46 {
             self.consecutive_active_emotes = 0;
             if r < 0.24 {
-                // Leisurely stroll across the compact capsule
                 let mut target_x = self.rng.range(-rest_limit, rest_limit);
                 if (target_x - self.anchor_x).abs() < 15.0 {
                     target_x = if self.anchor_x >= 0.0 {
@@ -1387,7 +1313,6 @@ impl XiaoyuController {
                 };
                 self.expr.set(walk_expr);
             } else {
-                // Peaceful natural breathing / looking around (irregular 4.2..8.4s dwell!)
                 self.action = ActionKind::IdleBreathe;
                 self.phase_duration = self.rng.range(4.2, 8.4);
                 let rest_expr = match self.mood {
@@ -1408,7 +1333,6 @@ impl XiaoyuController {
             return;
         }
 
-        // 5. Pick a mood-coherent expressive moment (lasting a natural 3.0..4.8s, never repeating back-to-back)
         self.consecutive_active_emotes += 1;
         let pool: &[u8] = match self.mood {
             PetMood::Calm => &[1, 6, 8, 10, 11],       // Wander, Curious, Shy, Stretch, Yawn
@@ -1584,7 +1508,6 @@ impl XiaoyuController {
     }
 
     fn pick_companionship_chat(&mut self, hour: u16, minute: u16) -> (&'static str, Expression) {
-        // Occasionally weave a time-aware remark into ongoing chat (~25%)
         if self.rng.unit() < 0.25 {
             return self.pick_time_greeting(hour, minute);
         }
@@ -1626,8 +1549,6 @@ impl XiaoyuController {
     }
 }
 
-/// Computes the maximum safe horizontal roam half-width inside a pill of width `pill_w`
-/// so both floating hands remain cleanly visible inside the capsule curve.
 #[inline]
 pub fn roam_half_limit(pill_w: f32) -> f32 {
     (pill_w * 0.5 - 23.0).max(0.0)
@@ -1690,7 +1611,6 @@ mod tests {
 
         let mut distinct_chats = std::collections::HashSet::new();
         for _ in 0..(60 * 55) {
-            // Keep awake with periodic activity
             ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 14, 15, false);
             if let Some(msg) = ctrl.active_greeting() {
                 distinct_chats.insert(msg.to_owned());
@@ -1742,7 +1662,6 @@ mod tests {
         let mut saw_stretch = false;
         let mut saw_post_sleep_chat = false;
 
-        // Simulate 160 seconds with zero user interaction
         for _ in 0..(60 * 160) {
             ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 15, 0, false);
             match ctrl.current_action() {
@@ -1792,7 +1711,6 @@ mod tests {
     fn speech_wave_exits_and_contracts_pill_smoothly_without_position_jump() {
         let mut ctrl = XiaoyuController::new(20261204);
         ctrl.start_enter_with_style(EnterStyle::JumpScare, XIAOYU_COMPACT_REST_W);
-        // Advance until first WaveGreet begins
         let mut started = false;
         for _ in 0..300 {
             ctrl.tick(1.0 / 60.0, XIAOYU_COMPACT_REST_W, 12, 0, false);

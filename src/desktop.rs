@@ -34,7 +34,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_APP_ZORDER_SYNC: u32 = 0x8000 + 206;
 
-/// Windows internal Z-order band IDs (`user32!CreateWindowInBand` / `GetWindowBand`).
 pub const ZBID_DESKTOP: u32 = 1;
 pub const ZBID_UIACCESS: u32 = 2;
 
@@ -140,8 +139,6 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
         if SHQueryUserNotificationState().is_ok_and(|state| {
             state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
         }) {
-            // SHQueryUserNotificationState is system-wide; scope it to the island's monitor so
-            // a fullscreen game on the primary display does not hide an island placed on a secondary.
             if !island_monitor.is_invalid() && !fg_monitor.is_invalid() {
                 return island_monitor == fg_monitor;
             }
@@ -168,8 +165,6 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
         if pid == std::process::id() {
             return false;
         }
-        // Desktop host windows (`Progman` / `WorkerW`) cover the entire monitor when focused
-        // (e.g. clicking the desktop or pressing Win+D) and must NEVER be treated as fullscreen apps.
         let fg_class = ClassNameBuf::from_hwnd(foreground);
         if is_desktop_host_class_buf(&fg_class) {
             return false;
@@ -212,9 +207,6 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
     }
 }
 
-/// Attempts to create the island window in Windows's `ZBID_UIACCESS` band when the process
-/// holds a UIAccess token (signed install in a protected directory), and transparently falls
-/// back to standard `CreateWindowExW` (`ZBID_DESKTOP`) for portable unsigned builds.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn create_island_window_with_band(
     ex_style: WINDOW_EX_STYLE,
@@ -318,19 +310,6 @@ pub enum TopmostCheckResult {
     ResetStuckBit,
 }
 
-/// Event-driven + lightweight watchdog, non-intrusive topmost verifier.
-///
-/// - Never calls `SetWindowPos` when a fullscreen app, exclusive D3D game, NVIDIA overlay,
-///   or fullscreen screenshot/capture tool is active on the island's monitor.
-/// - Yields to transient shell flyouts (Start Menu, Action Center, tray overflow, taskbar
-///   thumbnails), but NEVER yields to the permanent taskbar (`Shell_TrayWnd` /
-///   `Shell_SecondaryTrayWnd`) so a top-docked taskbar cannot bury a top-anchored island.
-/// - Never calls `SetWindowPos` when the island already holds `WS_EX_TOPMOST` and sits
-///   above both the current foreground window and any same-monitor taskbar (zero redundant
-///   DWM composition churn, zero heap allocations).
-/// - Repairs Z-order cleanly with `SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOSENDCHANGING`
-///   when Windows strips `WS_EX_TOPMOST`, demotes the island behind a normal window / desktop,
-///   or Explorer silently re-raises `Shell_TrayWnd` above the island.
 pub fn ensure_window_topmost_if_needed(
     island: HWND,
     own_overlay: Option<HWND>,
@@ -367,7 +346,6 @@ pub fn ensure_window_topmost_if_needed(
         let (covered_by_fg, mut covered_by_taskbar) =
             scan_covering_windows(island, island_monitor, fg_to_check, own_overlay);
 
-        // Guard against futile SetWindowPos thrashing if a taskbar ever lived in a higher band.
         if let Some(tb) = covered_by_taskbar {
             let island_band = query_window_band(island).unwrap_or(ZBID_DESKTOP);
             let tb_band = query_window_band(tb).unwrap_or(ZBID_DESKTOP);
@@ -388,10 +366,6 @@ pub fn ensure_window_topmost_if_needed(
             | SWP_NOCOPYBITS;
         let _ = SetWindowPos(island, HWND_TOPMOST, 0, 0, 0, 0, gentle_flags);
 
-        // Rare Win10/11 quirk (after Win+D / Show Desktop or sibling topmost re-order with
-        // Shell_TrayWnd): Windows keeps the WS_EX_TOPMOST bit set internally and treats
-        // SetWindowPos(HWND_TOPMOST) as a no-op even though a normal window, WorkerW, or
-        // same-band taskbar is still sitting above us.
         let need_fg_reset = covered_by_fg && {
             let fg_is_topmost = ((GetWindowLongW(fg, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0) != 0;
             (!fg_is_topmost || is_desktop_host_class_buf(&fg_class)) && is_window_above(fg, island)
@@ -417,9 +391,6 @@ pub fn ensure_window_topmost_if_needed(
     }
 }
 
-/// Zero-polling, out-of-context WinEvent observer for discrete OS Z-order transitions
-/// (`EVENT_SYSTEM_FOREGROUND`, `EVENT_SYSTEM_MINIMIZEEND`, `EVENT_SYSTEM_DESKTOPSWITCH`,
-/// `EVENT_SYSTEM_SWITCHEND`).
 pub struct TopmostEventGuard {
     hooks: [HWINEVENTHOOK; 4],
 }
@@ -510,9 +481,6 @@ fn is_window_above(candidate: HWND, reference: HWND) -> bool {
     false
 }
 
-/// Single-pass, zero-allocation upward Z-order scan (`GW_HWNDPREV`) from `island`.
-/// Detects both whether `fg` is above `island` and whether any visible same-monitor taskbar
-/// (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) has jumped above `island`.
 fn scan_covering_windows(
     island: HWND,
     island_monitor: windows::Win32::Graphics::Gdi::HMONITOR,
@@ -675,8 +643,6 @@ mod tests {
         assert!(is_desktop_host_class("WorkerW"));
         assert!(!is_desktop_host_class("Chrome_WidgetWin_1"));
 
-        // Permanent taskbars must NOT be classified as transient shell flyouts,
-        // otherwise a top-docked taskbar buries a top-anchored island.
         assert!(is_taskbar_class("Shell_TrayWnd"));
         assert!(is_taskbar_class("Shell_SecondaryTrayWnd"));
         assert!(!is_shell_flyout_class("Shell_TrayWnd"));

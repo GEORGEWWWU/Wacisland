@@ -1,5 +1,3 @@
-//! Native Windows power / battery event monitor (zero polling threads, zero extra crates).
-//! Uses `GetSystemPowerStatus` triggered by `WM_POWERBROADCAST` (`PBT_APMPOWERSTATUSCHANGE`).
 
 pub const WM_POWERBROADCAST: u32 = 0x0218;
 pub const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
@@ -99,7 +97,6 @@ fn read_system_power() -> Option<RawPowerSample> {
 
 pub struct PowerMonitor {
     last_ac_online: Option<bool>,
-    /// 0 = normal, 1 = alerted <=20%, 2 = alerted <=10%
     low_alert_tier: u8,
 }
 
@@ -198,7 +195,6 @@ impl PowerMonitor {
     }
 }
 
-/// Parses `--preview-power <charging|unplugged|low> [percent]` from CLI args.
 pub fn parse_preview_args<I, S>(args: I) -> Option<PowerBanner>
 where
     I: IntoIterator<Item = S>,
@@ -241,7 +237,6 @@ mod tests {
             percent: Some(60),
         });
 
-        // Plug in -> Charging
         assert_eq!(
             mon.process_sample(RawPowerSample {
                 has_battery: true,
@@ -253,7 +248,6 @@ mod tests {
                 percent: 61,
             })
         );
-        // Same state while charging -> no duplicate
         assert_eq!(
             mon.process_sample(RawPowerSample {
                 has_battery: true,
@@ -262,7 +256,6 @@ mod tests {
             }),
             None
         );
-        // Unplug -> Unplugged
         assert_eq!(
             mon.process_sample(RawPowerSample {
                 has_battery: true,
@@ -274,7 +267,6 @@ mod tests {
                 percent: 62,
             })
         );
-        // Drop to 20% -> LowBattery (tier 1)
         assert_eq!(
             mon.process_sample(RawPowerSample {
                 has_battery: true,
@@ -286,7 +278,6 @@ mod tests {
                 percent: 20,
             })
         );
-        // Drop to 18% -> no spam
         assert_eq!(
             mon.process_sample(RawPowerSample {
                 has_battery: true,
@@ -295,7 +286,6 @@ mod tests {
             }),
             None
         );
-        // Drop to 10% -> LowBattery (tier 2)
         assert_eq!(
             mon.process_sample(RawPowerSample {
                 has_battery: true,
@@ -307,7 +297,6 @@ mod tests {
                 percent: 10,
             })
         );
-        // Desktop without battery -> ignored
         assert_eq!(
             mon.process_sample(RawPowerSample {
                 has_battery: false,

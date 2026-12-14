@@ -71,7 +71,6 @@ impl AlbumArt {
             } else {
                 frame.cast()?
             };
-            // Cover is at most 48-50 DIP; 160px covers >300% DPI cleanly while cutting RAM/VRAM by 61%.
             let edge = side.min(max_edge.max(32));
             let source: IWICBitmapSource = if edge < side {
                 let scaler = factory.CreateBitmapScaler()?;
@@ -103,8 +102,6 @@ impl AlbumArt {
         }
     }
 
-    /// Converts a Win32 `HICON` (e.g. from `PrivateExtractIconsW`) into a premultiplied square `AlbumArt`.
-    /// Caller still owns `hicon` and must call `DestroyIcon`.
     pub fn from_hicon(hicon: HICON) -> Option<Self> {
         unsafe {
             let mut info = ICONINFO::default();
@@ -126,8 +123,6 @@ impl AlbumArt {
         }
     }
 
-    /// Converts a Windows `HBITMAP` (32-bit BGRA icon)
-    /// into a premultiplied square `AlbumArt` GPU-ready buffer. Caller still owns `hbitmap`.
     pub fn from_hbitmap(hbitmap: HBITMAP) -> Option<Self> {
         unsafe {
             let mut bm = BITMAP::default();
@@ -175,10 +170,8 @@ impl AlbumArt {
                 return None;
             }
 
-            // Detect whether alpha channel is populated; premultiply for Direct2D
             let has_alpha = raw.chunks_exact(4).any(|px| px[3] != 0);
             if !has_alpha {
-                // Legacy opaque icon without alpha
                 for px in raw.chunks_exact_mut(4) {
                     px[3] = 255;
                 }
@@ -191,7 +184,6 @@ impl AlbumArt {
                 }
             }
 
-            // Reject completely blank/transparent icons
             if !raw.chunks_exact(4).any(|px| px[3] > 8) {
                 return None;
             }

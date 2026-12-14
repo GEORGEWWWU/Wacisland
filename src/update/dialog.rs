@@ -282,7 +282,6 @@ impl Dialog {
             let dpi = GetDpiForWindow(hwnd).max(96);
             let colors = Colors::new(is_dark(theme));
 
-            // Keep the HWND owned by Dialog before creating child controls.
             let mut dialog = Self {
                 hwnd,
                 title: HWND::default(),
@@ -1017,7 +1016,6 @@ mod tests {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // Native statics also ask for colors synchronously while their text or size is changing.
     if msg == WM_CTLCOLORSTATIC {
         if let Some(style) = STATIC_STYLE.get().filter(|style| style.parent == hwnd) {
             let dc = HDC(wparam.0 as _);
