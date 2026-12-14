@@ -169,7 +169,13 @@ impl ToastController {
             return;
         }
         unsafe {
-            if GetForegroundWindow() == hwnd {
+            if wechat_exe_for_hwnd(GetForegroundWindow()).is_some() {
+                return;
+            }
+            if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+                return;
+            }
+            if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0 {
                 return;
             }
         }
@@ -258,9 +264,6 @@ fn poll_wechat_audio_active() -> Option<String> {
         IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
     };
     unsafe {
-        if wechat_exe_for_hwnd(GetForegroundWindow()).is_some() {
-            return None;
-        }
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
@@ -1114,7 +1117,9 @@ fn toast_worker_loop(
         if let Some(exe) = poll_wechat_audio_active() {
             if !wechat_audio_was_active {
                 wechat_audio_was_active = true;
-                emit_wechat_toast(&latest, &notify_hwnd, exe);
+                if wechat_exe_for_hwnd(unsafe { GetForegroundWindow() }).is_none() {
+                    emit_wechat_toast(&latest, &notify_hwnd, exe);
+                }
             }
         } else {
             wechat_audio_was_active = false;

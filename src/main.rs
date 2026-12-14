@@ -774,7 +774,7 @@ unsafe extern "system" fn island_wndproc(
         }
 
         if msg == app.shellhook_msg && app.shellhook_msg != 0 {
-            if wparam.0 == 0x8006 || wparam.0 == 6 {
+            if wparam.0 == 0x8006 {
                 app.toast.on_shell_flash(HWND(lparam.0 as *mut _));
             }
             handled = true;
