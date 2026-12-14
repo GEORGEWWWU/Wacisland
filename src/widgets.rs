@@ -2057,6 +2057,8 @@ pub struct WidgetRenderer {
     fmt_clip_wrap: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
     clip_thumbs: std::cell::RefCell<std::collections::HashMap<u64, ID2D1Bitmap1>>,
+    /// 天氣特效切換平滑插值狀態（0.45s smoothstep）。
+    weather_vfx_tr: std::cell::Cell<crate::weather_vfx::WeatherTransition>,
 
     ring_arcs: [CachedArc; 3],
     txt_res_val: [CachedText; 3],
@@ -2271,6 +2273,7 @@ impl WidgetRenderer {
             fmt_clip_wrap,
             round_stroke,
             clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
+            weather_vfx_tr: std::cell::Cell::new(crate::weather_vfx::WeatherTransition::new()),
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
             txt_res_lbl: Default::default(),
@@ -4878,8 +4881,23 @@ impl WidgetRenderer {
         alpha: f32,
         anim_time: f32,
     ) {
-        self.draw_weather_sky_backdrop(dc, w.icon, pill, is_dark, alpha);
-        self.draw_weather_atmosphere_vfx(dc, brush, w.icon, pill, is_dark, alpha, anim_time);
+        let vfx_target = crate::weather_vfx::WeatherScene::from_weather(w.icon, w.is_day);
+        let mut vfx_tr = self.weather_vfx_tr.get();
+        let (vfx_from, vfx_to, vfx_blend) = vfx_tr.update(vfx_target, anim_time);
+        self.weather_vfx_tr.set(vfx_tr);
+        self.draw_weather_sky_backdrop(dc, vfx_from, vfx_to, vfx_blend, pill, is_dark, alpha);
+        crate::weather_vfx::d2d::draw_weather_background_vfx(
+            dc,
+            brush,
+            self.round_stroke.as_ref(),
+            vfx_from,
+            vfx_to,
+            vfx_blend,
+            pill,
+            is_dark,
+            alpha,
+            anim_time,
+        );
 
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
@@ -5319,36 +5337,43 @@ impl WidgetRenderer {
                 }
             }
         }
+
+        // 3. 全 9 場景前景 UI 邊緣物理碰撞與光影互動層（掃光、月光邊、微風、冷凝珠、雨滴濺花、積雪枕）
+        crate::weather_vfx::d2d::draw_weather_foreground_vfx(
+            dc,
+            brush,
+            self.round_stroke.as_ref(),
+            vfx_from,
+            vfx_to,
+            vfx_blend,
+            cfg.weather_expanded_style,
+            pill,
+            is_dark,
+            alpha,
+            anim_time,
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_weather_sky_backdrop(
         &self,
         dc: &ID2D1DeviceContext5,
-        icon: WeatherIcon,
+        from: crate::weather_vfx::WeatherScene,
+        to: crate::weather_vfx::WeatherScene,
+        blend: f32,
         pill: Rect,
         is_dark: bool,
         alpha: f32,
     ) {
-        let (top_rgb, bot_rgb, top_a, bot_a) = match (icon, is_dark) {
-            (WeatherIcon::ClearDay, true) => ([0.16, 0.48, 0.86], [0.96, 0.66, 0.18], 0.24, 0.10),
-            (WeatherIcon::ClearDay, false) => ([0.20, 0.58, 0.96], [0.98, 0.78, 0.34], 0.20, 0.12),
-            (WeatherIcon::ClearNight, true) => ([0.18, 0.22, 0.58], [0.06, 0.08, 0.22], 0.30, 0.14),
-            (WeatherIcon::ClearNight, false) => ([0.26, 0.32, 0.68], [0.46, 0.52, 0.78], 0.18, 0.08),
-            (WeatherIcon::Rain | WeatherIcon::Storm, true) => ([0.12, 0.32, 0.56], [0.06, 0.14, 0.26], 0.28, 0.12),
-            (WeatherIcon::Rain | WeatherIcon::Storm, false) => ([0.24, 0.44, 0.66], [0.42, 0.56, 0.72], 0.18, 0.08),
-            (WeatherIcon::Snow, true) => ([0.34, 0.54, 0.74], [0.16, 0.26, 0.40], 0.24, 0.10),
-            (WeatherIcon::Snow, false) => ([0.52, 0.74, 0.94], [0.76, 0.88, 0.98], 0.20, 0.10),
-            (_, true) => ([0.24, 0.32, 0.46], [0.10, 0.14, 0.22], 0.22, 0.08),
-            (_, false) => ([0.44, 0.56, 0.70], [0.64, 0.72, 0.82], 0.16, 0.06),
-        };
+        let sky = crate::weather_vfx::blended_sky_backdrop(from, to, blend, is_dark);
         let stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
-                color: rgba(top_rgb[0], top_rgb[1], top_rgb[2], top_a * alpha),
+                color: rgba(sky.top[0], sky.top[1], sky.top[2], sky.top_a * alpha),
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
-                color: rgba(bot_rgb[0], bot_rgb[1], bot_rgb[2], bot_a * alpha),
+                color: rgba(sky.bot[0], sky.bot[1], sky.bot[2], sky.bot_a * alpha),
             },
         ];
         unsafe {
@@ -5413,191 +5438,7 @@ impl WidgetRenderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_weather_atmosphere_vfx(
-        &self,
-        dc: &ID2D1DeviceContext5,
-        brush: &ID2D1SolidColorBrush,
-        icon: WeatherIcon,
-        pill: Rect,
-        is_dark: bool,
-        alpha: f32,
-        t: f32,
-    ) {
-        let stroke = self.round_stroke.as_ref();
-        unsafe {
-            match icon {
-                WeatherIcon::ClearDay => {
-                    let cx = pill.x + pill.w - 58.0;
-                    let cy = pill.y + 36.0;
-                    let pulse = 1.0 + 0.08 * (t * 1.6).sin();
-                    let glow_a = if is_dark { 0.14 } else { 0.18 } * alpha;
-                    brush.SetColor(&rgba(0.99, 0.78, 0.24, glow_a));
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: 28.0 * pulse,
-                            radiusY: 28.0 * pulse,
-                        },
-                        brush,
-                    );
-                    brush.SetColor(&rgba(0.99, 0.80, 0.28, 0.26 * alpha));
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: 15.0 * pulse,
-                            radiusY: 15.0 * pulse,
-                        },
-                        brush,
-                    );
-                    brush.SetColor(&rgba(0.99, 0.82, 0.30, 0.72 * alpha));
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: 7.2,
-                            radiusY: 7.2,
-                        },
-                        brush,
-                    );
-                    let rot = t * 0.25;
-                    for i in 0..8 {
-                        let a = rot + (i as f32) * std::f32::consts::FRAC_PI_4;
-                        dc.DrawLine(
-                            D2D_POINT_2F { x: cx + 10.5 * a.cos(), y: cy + 10.5 * a.sin() },
-                            D2D_POINT_2F { x: cx + 14.5 * a.cos(), y: cy + 14.5 * a.sin() },
-                            brush,
-                            1.4,
-                            stroke,
-                        );
-                    }
-                }
-                WeatherIcon::ClearNight => {
-                    let cx = pill.x + pill.w - 58.0;
-                    let cy = pill.y + 34.0;
-                    brush.SetColor(&rgba(0.45, 0.68, 0.99, 0.14 * alpha));
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
-                            radiusX: 26.0,
-                            radiusY: 26.0,
-                        },
-                        brush,
-                    );
-                    self.draw_weather_icon(dc, brush, WeatherIcon::ClearNight, cx, cy, is_dark, alpha);
-                    let stars = [
-                        (0.55_f32, 0.18_f32, 0.0_f32),
-                        (0.68, 0.32, 1.3),
-                        (0.76, 0.14, 2.4),
-                        (0.88, 0.44, 0.8),
-                        (0.62, 0.46, 3.1),
-                    ];
-                    for (fx, fy, phase) in stars {
-                        let tw = 0.25 + 0.65 * (0.5 + 0.5 * (t * 2.2 + phase).sin());
-                        brush.SetColor(&rgba(0.80, 0.89, 1.0, tw * 0.75 * alpha));
-                        dc.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: D2D_POINT_2F {
-                                    x: pill.x + pill.w * fx,
-                                    y: pill.y + pill.h * fy,
-                                },
-                                radiusX: 1.3,
-                                radiusY: 1.3,
-                            },
-                            brush,
-                        );
-                    }
-                }
-                WeatherIcon::PartlyCloudy | WeatherIcon::Cloudy => {
-                    let drift = (t * 0.45).sin() * 6.0;
-                    let col = if is_dark {
-                        rgba(0.88, 0.93, 1.0, 0.12 * alpha)
-                    } else {
-                        rgba(0.30, 0.36, 0.46, 0.10 * alpha)
-                    };
-                    brush.SetColor(&col);
-                    let cx = pill.x + pill.w - 64.0 + drift;
-                    let cy = pill.y + 38.0;
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 10.0, y: cy + 4.0 }, radiusX: 13.0, radiusY: 10.0 }, brush);
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 4.0, y: cy - 2.0 }, radiusX: 16.0, radiusY: 13.0 }, brush);
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 18.0, y: cy + 5.0 }, radiusX: 11.0, radiusY: 9.0 }, brush);
-                }
-                WeatherIcon::Rain | WeatherIcon::Storm => {
-                    let rain_col = if is_dark {
-                        rgba(0.32, 0.78, 0.99, 0.36 * alpha)
-                    } else {
-                        rgba(0.06, 0.52, 0.82, 0.32 * alpha)
-                    };
-                    brush.SetColor(&rain_col);
-                    for i in 0..11 {
-                        let seed = i as f32;
-                        let prog = (t * (0.95 + (i % 3) as f32 * 0.18) + seed * 0.31).fract();
-                        let rx = pill.x + pill.w * (0.48 + (seed * 0.047) % 0.46) - prog * 14.0;
-                        let ry = pill.y + 6.0 + prog * (pill.h - 24.0);
-                        dc.DrawLine(
-                            D2D_POINT_2F { x: rx, y: ry },
-                            D2D_POINT_2F { x: rx - 3.2, y: ry + 9.5 },
-                            brush,
-                            1.25,
-                            stroke,
-                        );
-                    }
-                    if icon == WeatherIcon::Storm {
-                        let flash = ((t * 1.1).sin().powf(16.0)).clamp(0.0, 1.0);
-                        if flash > 0.05 {
-                            brush.SetColor(&rgba(0.99, 0.92, 0.45, flash * 0.18 * alpha));
-                            dc.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: D2D_POINT_2F { x: pill.x + pill.w - 62.0, y: pill.y + 34.0 },
-                                    radiusX: 36.0,
-                                    radiusY: 22.0,
-                                },
-                                brush,
-                            );
-                        }
-                    }
-                }
-                WeatherIcon::Snow => {
-                    let snow_col = if is_dark {
-                        rgba(0.82, 0.93, 1.0, 0.55 * alpha)
-                    } else {
-                        rgba(0.22, 0.56, 0.84, 0.45 * alpha)
-                    };
-                    brush.SetColor(&snow_col);
-                    for i in 0..12 {
-                        let seed = i as f32;
-                        let prog = (t * (0.28 + (i % 3) as f32 * 0.07) + seed * 0.27).fract();
-                        let sway = (t * 1.8 + seed * 1.7).sin() * 5.0;
-                        let sx = pill.x + pill.w * (0.46 + (seed * 0.045) % 0.48) + sway;
-                        let sy = pill.y + 8.0 + prog * (pill.h - 20.0);
-                        let r = 1.4 + (i % 2) as f32 * 0.6;
-                        dc.FillEllipse(
-                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sy }, radiusX: r, radiusY: r },
-                            brush,
-                        );
-                    }
-                }
-                WeatherIcon::Fog => {
-                    let fog_col = if is_dark {
-                        rgba(0.86, 0.90, 0.96, 0.16 * alpha)
-                    } else {
-                        rgba(0.32, 0.38, 0.46, 0.14 * alpha)
-                    };
-                    brush.SetColor(&fog_col);
-                    for i in 0..3 {
-                        let shift = (t * 0.6 + i as f32 * 1.4).sin() * 10.0;
-                        let fy = pill.y + 24.0 + i as f32 * 14.0;
-                        dc.DrawLine(
-                            D2D_POINT_2F { x: pill.x + pill.w * 0.52 + shift, y: fy },
-                            D2D_POINT_2F { x: pill.x + pill.w - 34.0 + shift, y: fy },
-                            brush,
-                            2.4,
-                            stroke,
-                        );
-                    }
-                }
-            }
-        }
-    }
+
 
     #[allow(clippy::too_many_arguments)]
     fn draw_expanded_resource(

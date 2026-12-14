@@ -38,6 +38,7 @@ use crate::config::{
 use crate::gfx::backdrop::{CompositionHost, IslandCompositionSurface};
 use crate::gfx::liquid_glass::{BackdropUpdate, LiquidGlassEngine, LiquidGlassStyle};
 use crate::gfx::toast_comet::{ToastCometRenderer, COMET_OUTER_MARGIN_DIP};
+use crate::weather_vfx::gpu::WeatherVfxEngine;
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
     current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
@@ -469,6 +470,7 @@ pub struct IslandWindow {
     font_gen: u32,
     liquid_glass: LiquidGlassEngine,
     toast_comet: ToastCometRenderer,
+    weather_vfx: WeatherVfxEngine,
     capture_excluded: bool,
 
     width_spring: Spring,
@@ -739,6 +741,7 @@ impl IslandWindow {
                 font_gen: crate::gfx::ui_font_generation(),
                 liquid_glass: LiquidGlassEngine::new(),
                 toast_comet: ToastCometRenderer::new(),
+                weather_vfx: WeatherVfxEngine::new(),
                 capture_excluded,
                 width_spring: Spring::new(init_w, k, bounce),
                 width_approaching_from_above: false,
@@ -1128,6 +1131,7 @@ impl IslandWindow {
             self.renderer.release_hidden_surfaces();
             self.liquid_glass.release_resources();
             self.toast_comet.release_swap_chain_target();
+            self.weather_vfx.release_resources();
         }
     }
 
@@ -1254,6 +1258,7 @@ impl IslandWindow {
                 self.last_cursor_screen = None;
                 self.renderer.release_hidden_surfaces();
                 self.liquid_glass.release_resources();
+                self.weather_vfx.release_resources();
             }
             unsafe {
                 let _ = ShowWindow(
@@ -1540,6 +1545,7 @@ impl IslandWindow {
             self.renderer.release_transient_blur_surfaces();
             self.liquid_glass.release_swap_chain_target();
             self.toast_comet.release_swap_chain_target();
+            self.weather_vfx.release_swap_chain_target();
             self.dc.SetTarget(None);
             self.target_bitmap = dummy;
             let resized = self
@@ -3335,6 +3341,45 @@ impl IslandWindow {
             }
         }
 
+        let weather_vfx_intensity = if !side_mode
+            && self.motion_enabled
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && passthrough_opacity > 0.01
+            && displayed_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
+            && morph_t > 0.25
+        {
+            let mf = ((morph_t - 0.25) / 0.55).clamp(0.0, 1.0);
+            let smooth_mf = mf * mf * (3.0 - 2.0 * mf);
+            (smooth_mf * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if weather_vfx_intensity > 0.01 {
+            let weather_snap = &self.widget_monitor.snapshot().weather;
+            let vfx_icon = weather_snap.icon;
+            let vfx_is_day = crate::weather_vfx::resolve_weather_is_day(weather_snap.is_day, vfx_icon);
+            let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+            unsafe { self.dc.SetTarget(None) };
+            let _ = self.weather_vfx.apply_to_swap_chain(
+                gpu,
+                &self.swap_chain,
+                target_px.width,
+                target_px.height,
+                self.dpi,
+                pill,
+                corner_r,
+                self.created_at.elapsed().as_secs_f32(),
+                weather_vfx_intensity,
+                cfg.is_dark_effective(),
+                vfx_icon,
+                vfx_is_day,
+            );
+            unsafe { self.dc.SetTarget(&self.target_bitmap) };
+        } else if self.weather_vfx.is_active() {
+            self.weather_vfx.release_resources();
+        }
         if let Some(wr) = {
             let mut r = RECT::default();
             unsafe { GetWindowRect(self.hwnd, &mut r).ok().map(|_| r) }

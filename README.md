@@ -16,8 +16,8 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4?style=flat-square&amp;logo=windows" alt="Windows 10 / 11 x64" />
   <img src="https://img.shields.io/badge/built%20with-Pure%20Rust-DEA584?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Pure Rust" />
   <img src="https://img.shields.io/badge/render-D3D11%20%2B%20D2D1.3%20%2B%20HLSL-10B981?style=flat-square" alt="Direct3D 11 + Direct2D 1.3 + HLSL" />
-  <img src="https://img.shields.io/badge/size-1.58%20MiB-6366F1?style=flat-square" alt="v1.0.0 单文件体积 1.58 MiB" />
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/tests-165%20passed-0EA5E9?style=flat-square" alt="165 项 Release 单元测试通过" /></a>
+  <img src="https://img.shields.io/badge/size-1.79%20MiB-6366F1?style=flat-square" alt="v1.0.0 单文件体积 1.79 MiB" />
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/tests-166%20passed-0EA5E9?style=flat-square" alt="166 项 Release 单元测试通过" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -62,7 +62,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>🧩 可编排灵动组件</h3>
-      <p>内置<b>系统资源</b>（CPU/GPU/内存）、<b>实时网速</b>、<b>实时天气</b>、<b>日历日程</b>（ICS / RRULE）、<b>外设电量</b>（蓝牙 / 2.4G 无线）与<b>本地剪贴板历史</b>（支持可选点击后自动粘贴直插），可自由启停与调整展示顺序。</p>
+      <p>内置<b>系统资源</b>（CPU/GPU/内存）、<b>实时网速</b>、<b>实时天气</b>（全 8 种天气三层立体动效与 HLSL 光影折射）、<b>日历日程</b>（ICS / RRULE）、<b>外设电量</b>（蓝牙 / 2.4G 无线）与<b>本地剪贴板历史</b>（支持可选点击后自动粘贴直插），可自由启停与调整展示顺序。</p>
     </td>
     <td width="50%" valign="top">
       <h3>🔔 系统通知、微信提醒与全局感知</h3>
@@ -116,10 +116,10 @@
 
 | 指标 | 数值 | 说明 |
 | --- | --- | --- |
-| **单文件体积** | **1.58 MiB**（1,656,832 B） | `opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = true` |
+| **单文件体积** | **1.79 MiB**（1,873,920 B） | `opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = true` |
 | **运行时依赖** | **4 个 Crate** | `windows`、`windows-core`、`serde`、`serde_json`（无 WebView / 无外部 DLL） |
-| **源码规模** | **48 个模块**（约 6.19 万行 Rust） | 含完整渲染管线、组件、歌词匹配、通知接管与单元测试 |
-| **自动化验证** | **165 项通过 / 0 失败** | `cargo test --locked --release -- --test-threads=1`（另含 7 项硬件/联网手动基准） |
+| **源码规模** | **51 个模块**（约 6.25 万行 Rust） | 含完整渲染管线、天气 HLSL 引擎、组件、歌词匹配、通知接管与单测 |
+| **自动化验证** | **166 项通过 / 0 失败** | `cargo test --locked --release -- --test-threads=1`（另含 7 项硬件/联网手动基准） |
 
 <details>
 <summary>展开历史实机性能基准（v0.1.0 早期采样）</summary>
@@ -239,7 +239,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 | [src/toast.rs](src/toast.rs) | 系统 Toast 监听、`CustomActivator` 跳转与微信零注入提醒 |
 | [src/settings](src/settings) · [src/tray.rs](src/tray.rs) | 平面化设置窗口、搜索、输入法光标跟随与托盘菜单 |
 | [src/xiaoyu](src/xiaoyu) | 小雨助手离线情境决策、骨骼动作、表情与渲染 |
-| [src/weather.rs](src/weather.rs) · [src/calendar.rs](src/calendar.rs) · [src/battery.rs](src/battery.rs) · [src/clipboard.rs](src/clipboard.rs) | 天气定位、ICS 日程、蓝牙/2.4G 外设电量与本地剪贴板历史 |
+| [src/weather.rs](src/weather.rs) · [src/weather_vfx](src/weather_vfx) · [src/calendar.rs](src/calendar.rs) · [src/battery.rs](src/battery.rs) · [src/clipboard.rs](src/clipboard.rs) | 天气定位、全天气三层 HLSL 光影动效、ICS 日程、蓝牙/2.4G 外设电量与本地剪贴板历史 |
 | [src/system_events.rs](src/system_events.rs) · [src/power.rs](src/power.rs) · [src/desktop.rs](src/desktop.rs) · [src/display.rs](src/display.rs) | 系统感知提示、电源事件、全屏检测与多显示器适配 |
 | [src/update](src/update) | GitHub Release 检查、代理下载、自更新弹窗与安全回滚 |
 | [src/config.rs](src/config.rs) · [src/logger.rs](src/logger.rs) · [src/physics.rs](src/physics.rs) · [build.rs](build.rs) | 配置持久化、日志轮转、弹簧物理与着色器/资源构建 |
