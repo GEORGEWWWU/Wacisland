@@ -5,7 +5,7 @@ use std::io::Read;
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::thread;
@@ -18,8 +18,8 @@ use windows::Win32::Media::Audio::{
     CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
-    COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+    CLSCTX_LOCAL_SERVER, COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
@@ -162,6 +162,157 @@ impl ToastController {
 
     pub fn take_latest(&self) -> Option<ToastNotification> {
         self.latest.lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn on_shell_flash(&self, hwnd: HWND) {
+        if !self.enabled.load(Ordering::Relaxed) || hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            if GetForegroundWindow() == hwnd {
+                return;
+            }
+        }
+        let Some(exe) = wechat_exe_for_hwnd(hwnd) else { return };
+        emit_wechat_toast(&self.latest, &self.notify_hwnd, exe);
+    }
+}
+
+const WECHAT_AUMID: &str = "wacisland:wechat";
+const WECHAT_ICON_PNG: &[u8] = include_bytes!("../assets/wechat_icon.png");
+
+static LAST_WECHAT_TOAST_MS: AtomicU64 = AtomicU64::new(0);
+static WECHAT_TOAST_SEQ: AtomicU64 = AtomicU64::new(0x7000_0000_0000_0001);
+
+fn monotonic_ms() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn is_wechat_exe_path(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("WeChat.exe") || n.eq_ignore_ascii_case("Weixin.exe"))
+}
+
+fn query_pid_exe(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 { return None; }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn wechat_exe_for_hwnd(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+    let exe = query_pid_exe(pid)?;
+    is_wechat_exe_path(&exe).then_some(exe)
+}
+
+fn emit_wechat_toast(
+    latest: &Arc<Mutex<Option<ToastNotification>>>,
+    notify_hwnd: &Arc<Mutex<isize>>,
+    exe_path: String,
+) {
+    let now = monotonic_ms();
+    let prev = LAST_WECHAT_TOAST_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < 2500 {
+        return;
+    }
+    LAST_WECHAT_TOAST_MS.store(now, Ordering::Relaxed);
+    let avatar = AlbumArt::decode_toast_icon(WECHAT_ICON_PNG).ok().map(Arc::new);
+    let notif = ToastNotification {
+        id: WECHAT_TOAST_SEQ.fetch_add(1, Ordering::Relaxed),
+        aumid: WECHAT_AUMID.to_string(),
+        launch: exe_path,
+        activation_type: String::new(),
+        app_name: "微信".to_string(),
+        title: "微信".to_string(),
+        body: "收到新消息".to_string(),
+        time_label: current_hhmm(),
+        avatar,
+        avatar_circle: false,
+        app_icon: None,
+        received_at: Instant::now(),
+    };
+    if let Ok(mut guard) = latest.lock() {
+        *guard = Some(notif);
+    }
+    post_toast_notify(notify_hwnd);
+    logger::info("TOAST", "WeChat new-message alert dispatched");
+}
+
+fn poll_wechat_audio_active() -> Option<String> {
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    unsafe {
+        if wechat_exe_for_hwnd(GetForegroundWindow()).is_some() {
+            return None;
+        }
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+        let sessions = mgr.GetSessionEnumerator().ok()?;
+        let count = sessions.GetCount().ok()?;
+        for i in 0..count {
+            let Ok(ctrl) = sessions.GetSession(i) else { continue };
+            if ctrl.GetState().ok() != Some(AudioSessionStateActive) { continue; }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let Ok(pid) = ctrl2.GetProcessId() else { continue };
+            if let Some(exe) = query_pid_exe(pid) {
+                if is_wechat_exe_path(&exe) {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn activate_wechat_window(exe_path: &str) {
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    let mut found: HWND = HWND::default();
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        if wechat_exe_for_hwnd(hwnd).is_some() {
+            *(lparam.0 as *mut HWND) = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let _ = EnumWindows(Some(enum_cb), LPARAM(&mut found as *mut HWND as isize));
+    if !found.0.is_null() {
+        if IsIconic(found).as_bool() {
+            let _ = ShowWindow(found, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(found, SW_SHOWNORMAL);
+        }
+        let _ = BringWindowToTop(found);
+        let _ = SetForegroundWindow(found);
+        return;
+    }
+    if !exe_path.is_empty() && Path::new(exe_path).is_file() {
+        let wide = windows::core::HSTRING::from(exe_path);
+        let _ = ShellExecuteW(None, windows::core::w!("open"), &wide, None, None, SW_SHOWNORMAL);
     }
 }
 
@@ -871,6 +1022,7 @@ fn toast_worker_loop(
     let mut last_id = sqlite.query_max_id(&db_path).unwrap_or(0);
     let mut last_db_stamp = file_stamp(&db_path);
     let mut last_wal_stamp = file_stamp(&wal_path);
+    let mut wechat_audio_was_active = false;
     logger::info("TOAST", &format!("wpndatabase.db listener active (baseline Id={})", last_id));
 
     while !stop.load(Ordering::Relaxed) {
@@ -934,6 +1086,10 @@ fn toast_worker_loop(
                     ),
                 );
 
+                let lower_id = row.primary_id.to_ascii_lowercase();
+                if lower_id.contains("wechat") || lower_id.contains("weixin") {
+                    LAST_WECHAT_TOAST_MS.store(monotonic_ms(), Ordering::Relaxed);
+                }
                 let notif = ToastNotification {
                     id: row.id as u64,
                     aumid: row.primary_id,
@@ -953,6 +1109,15 @@ fn toast_worker_loop(
                 }
                 post_toast_notify(&notify_hwnd);
             }
+        }
+
+        if let Some(exe) = poll_wechat_audio_active() {
+            if !wechat_audio_was_active {
+                wechat_audio_was_active = true;
+                emit_wechat_toast(&latest, &notify_hwnd, exe);
+            }
+        } else {
+            wechat_audio_was_active = false;
         }
 
         thread::sleep(Duration::from_millis(300));
@@ -1123,6 +1288,11 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
     let _com = ComGuard::init(COINIT_APARTMENTTHREADED);
 
     unsafe {
+        if aumid == WECHAT_AUMID {
+            activate_wechat_window(launch);
+            return;
+        }
+
         if !launch.is_empty()
             && (act_type.eq_ignore_ascii_case("protocol") || looks_like_protocol_uri(launch))
         {
@@ -2259,5 +2429,14 @@ mod toast_icon_tests {
         assert!(!should_try_custom_activator("com.squirrel.Discord.Discord", "", ""));
         assert!(!should_try_custom_activator("Chrome", "arg=1", "system"));
         assert!(should_try_custom_activator("Chrome", "0|Default|https://example.com", ""));
+    }
+
+    #[test]
+    fn wechat_exe_matching_and_icon_decode() {
+        assert!(is_wechat_exe_path(r"C:\Program Files\Tencent\WeChat\WeChat.exe"));
+        assert!(is_wechat_exe_path(r"D:\Apps\Weixin\Weixin.exe"));
+        assert!(!is_wechat_exe_path(r"C:\Program Files\Tencent\WeChat\WeChatAppEx.exe"));
+        assert!(!is_wechat_exe_path(r"C:\Windows\explorer.exe"));
+        assert!(AlbumArt::decode_toast_icon(WECHAT_ICON_PNG).is_ok());
     }
 }

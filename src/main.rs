@@ -44,7 +44,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW,
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
-    RegisterWindowMessageW, SendMessageTimeoutW, TranslateMessage, HTCLIENT, HTTRANSPARENT,
+    RegisterShellHookWindow, RegisterWindowMessageW, SendMessageTimeoutW, TranslateMessage,
+    HTCLIENT, HTTRANSPARENT,
     HWND_TOPMOST, MA_NOACTIVATE, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
     SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOZORDER, SW_SHOW, WINDOWPOS, WM_ACTIVATE, WM_CLOSE,
     WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
@@ -90,6 +91,7 @@ struct AppState {
     _zorder_guard: TopmostEventGuard,
     activate_msg: u32,
     taskbar_created_msg: u32,
+    shellhook_msg: u32,
     release_cold_pages_at: Option<Instant>,
     last_memory_trim_at: Instant,
     was_expanded: bool,
@@ -318,6 +320,8 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     let tray = TrayIcon::new(island.hwnd);
     let zorder_guard = TopmostEventGuard::install(island.hwnd);
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let shellhook_msg = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+    let _ = unsafe { RegisterShellHookWindow(island.hwnd) };
 
     let open_settings_on_start = std::env::args().any(|a| a == "--settings");
 
@@ -339,6 +343,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         _zorder_guard: zorder_guard,
         activate_msg,
         taskbar_created_msg,
+        shellhook_msg,
         release_cold_pages_at: Some(Instant::now() + Duration::from_secs(5)),
         last_memory_trim_at: Instant::now() - Duration::from_secs(30),
         was_expanded: false,
@@ -764,6 +769,14 @@ unsafe extern "system" fn island_wndproc(
                 app.active_lyric.as_deref(),
             );
             open_or_focus_settings(app);
+            handled = true;
+            return;
+        }
+
+        if msg == app.shellhook_msg && app.shellhook_msg != 0 {
+            if wparam.0 == 0x8006 || wparam.0 == 6 {
+                app.toast.on_shell_flash(HWND(lparam.0 as *mut _));
+            }
             handled = true;
             return;
         }
