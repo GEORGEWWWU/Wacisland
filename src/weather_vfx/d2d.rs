@@ -121,8 +121,8 @@ const BG_SPECS: [&[PSpec]; WeatherScene::COUNT] = [
       ps(PKind::Snow, 22, 47, 0.38, 0.18, 1.55, 1.10, 12.0, 1.90, 54.0, [0.96,0.99,1.0], [0.24,0.52,0.82], 0.58, 0.46),
       ps(PKind::Wind, 8, 61, 92.0, 48.0, 34.0, 28.0, 0.22, 4.0, 1.10, [0.94,0.98,1.0], [0.34,0.58,0.84], 0.15, 0.13)],
     // 15: 大風／強風／颱風（雙層流線氣流風帶＋高速漂移微屑）
-    &[ps(PKind::Wind, 18, 17, 142.0, 76.0, 40.0, 36.0, 0.08, 6.2, 1.15, [0.86,0.97,1.0], [0.16,0.46,0.64], 0.34, 0.26),
-      ps(PKind::Drift, 16, 53, 86.0, 62.0, 1.05, 0.75, 1.0, 5.5, 0.0, [0.88,0.97,1.0], [0.20,0.50,0.66], 0.34, 0.26)],
+    &[ps(PKind::Wind, 20, 17, 142.0, 76.0, 42.0, 38.0, 0.08, 6.4, 1.25, [0.88,0.97,1.0], [0.16,0.46,0.64], 0.40, 0.30),
+      ps(PKind::Drift, 18, 53, 86.0, 62.0, 1.05, 0.75, 1.0, 5.5, 0.0, [0.88,0.97,1.0], [0.20,0.50,0.66], 0.36, 0.28)],
 ];
 
 #[derive(Clone, Copy)]
@@ -418,32 +418,33 @@ unsafe fn draw_fg_impacts(c: &DrawCtx<'_>, ledges: &[UiLedge], sc: WeatherScene)
                     if py >= c.pill.y + 1.0 && py <= c.pill.y + c.pill.h - 1.0 { c.oval(hx + (kf * (4.2 + h1 * 3.0) + wind_x) * u, py, r, r); }
                 }
             } else if l.incoming && ph < 0.34 {
+                if li == 2 { continue; }
                 let p = ph / 0.34;
                 let tip_y = l.y - (1.0 - p) * (l.y - c.pill.y).clamp(16.0, 48.0);
                 let (tip_x, tail_y) = (hx + (l.y - tip_y) * slope, (tip_y - (8.5 + h3 * 5.0)).max(c.pill.y + 1.0));
                 if let Some((ax, ay, bx, by)) = clip_seg_rrect(tip_x + (tip_y - tail_y) * slope, tail_y, tip_x, tip_y, c.pill, 2.5) {
-                    let drop_a = if li == 2 && matches!(sc, WeatherScene::HeavyRain | WeatherScene::Sleet) { 0.14 + 0.18 * p } else { 0.20 + 0.28 * p };
-                    c.rgba(rgb, drop_a * c.alpha);
-                    c.seg(ax, ay, bx, by, if is_hail { 1.25 } else { 0.90 });
-                    if is_hail && in_rrect(bx, by, c.pill, 3.0) { c.rgba([1.0; 3], (0.62 + 0.34 * p) * c.alpha); c.oval(bx, by, 1.95, 1.80); }
+                    c.rgba(rgb, (0.18 + 0.24 * p) * c.alpha);
+                    c.seg(ax, ay, bx, by, if is_hail { 1.20 } else { 0.90 });
+                    if is_hail && in_rrect(bx, by, c.pill, 3.0) { c.rgba([1.0; 3], (0.58 + 0.32 * p) * c.alpha); c.oval(bx, by, 1.85, 1.72); }
                 }
             } else if (0.34..0.76).contains(&ph) {
                 let u = (ph - 0.34) / 0.42;
+                let bot_scale = if li == 2 { 0.36 } else { 1.0 };
+                let bot_dim = if li == 2 { 0.52 } else { 1.0 };
                 if is_hail {
-                    if u < 0.38 && in_rrect(hx, l.y - 0.6, c.pill, 2.5) { let cu = u / 0.38; c.rgba([0.92, 0.98, 1.0], (1.0 - cu) * 0.88 * c.alpha); c.oval(hx, l.y - 0.6, 1.5 + cu * 4.2, 0.85 + cu * 0.75); }
+                    if u < 0.38 && in_rrect(hx, l.y - 0.6, c.pill, 2.5) { let cu = u / 0.38; c.rgba([0.92, 0.98, 1.0], (1.0 - cu) * 0.84 * bot_dim * c.alpha); c.oval(hx, l.y - 0.6, 1.4 + cu * 3.6, 0.75 + cu * 0.60); }
                     let dir = if h1 > 0.5 { 1.0 } else { -1.0 };
-                    let (bx, by) = (hx + dir * (11.5 + h2 * 9.5) * u, l.y + if l.top { (8.0 * u + 12.0 * u * u).max(0.5) } else { -(19.0 + h3 * 7.5) * u + 23.0 * u * u });
+                    let (bx, by) = (hx + dir * (10.5 + h2 * 8.5) * u, l.y + if l.top { (8.0 * u + 12.0 * u * u).max(0.5) } else { (-(18.0 + h3 * 6.5) * u + 22.0 * u * u) * bot_scale });
                     if in_rrect(bx, by, c.pill, 3.0) {
-                        let a = (1.0 - u) * 0.92 * c.alpha;
-                        c.rgba([0.84, 0.94, 1.0], a); c.oval(bx, by, 2.05 * (1.0 - u * 0.35), 1.90 * (1.0 - u * 0.35));
-                        c.rgba([1.0; 3], a); c.oval(bx - 0.35, by - 0.35, 0.85, 0.85);
+                        let a = (1.0 - u) * 0.88 * bot_dim * c.alpha;
+                        c.rgba([0.84, 0.94, 1.0], a); c.oval(bx, by, 1.95 * (1.0 - u * 0.35), 1.80 * (1.0 - u * 0.35));
+                        c.rgba([1.0; 3], a); c.oval(bx - 0.35, by - 0.35, 0.80, 0.80);
                     }
                     continue;
                 }
-                let text_dim = if li == 2 && matches!(sc, WeatherScene::HeavyRain | WeatherScene::Sleet) { 0.62 } else { 1.0 };
-                if u < 0.45 && in_rrect(hx, l.y - 0.6, c.pill, 2.5) { let cu = u / 0.45; c.rgba(rgb, (1.0 - cu) * 0.58 * text_dim * c.alpha); c.oval(hx, l.y - 0.6, 1.1 + cu * 2.6, 0.65 + cu * 0.45); }
-                let dy = |vy: f32, su: f32| if l.top { (vy * 0.45 * su + 7.0 * su * su).max(0.4) } else { -vy * su + 14.0 * su * su };
-                let pa = (1.0 - u) * (1.0 - u) * 0.68 * text_dim * c.alpha;
+                if u < 0.45 && in_rrect(hx, l.y - 0.6, c.pill, 2.5) { let cu = u / 0.45; c.rgba(rgb, (1.0 - cu) * 0.55 * bot_dim * c.alpha); c.oval(hx, l.y - 0.6, 1.0 + cu * 2.4, 0.55 + cu * 0.40); }
+                let dy = |vy: f32, su: f32| if l.top { (vy * 0.45 * su + 7.0 * su * su).max(0.4) } else { (-vy * su + 14.0 * su * su) * bot_scale };
+                let pa = (1.0 - u) * (1.0 - u) * 0.64 * bot_dim * c.alpha;
                 c.rgba(rgb, pa);
                 let (mut tr, mut nt) = ([(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 2], 0usize);
                 for &(vx, vy, rad) in [(-6.8 - h2 * 3.8, 10.5 + h3 * 4.5, 1.05_f32), (6.4 + h3 * 3.8, 10.2 + h2 * 4.2, 1.0), (-2.6 - h1 * 2.5, 13.5 + h2 * 4.0, 0.8), (2.8 + h2 * 2.4, 12.0 + h1 * 3.5, 0.78)].iter().take(if h3 > 0.45 { 4 } else { 3 }) {
@@ -453,7 +454,7 @@ unsafe fn draw_fg_impacts(c: &DrawCtx<'_>, ledges: &[UiLedge], sc: WeatherScene)
                     c.oval(px, py, r, r);
                     if u < 0.52 && rad > 0.9 && nt < 2 { let up = (u - 0.10).max(0.0); tr[nt] = (hx + vx * up, l.y + dy(vy, up), px, py); nt += 1; }
                 }
-                if nt > 0 { c.rgba(rgb, pa * 0.52); for &(x0, y0, x1, y1) in &tr[..nt] { if let Some((ax, ay, bx, by)) = clip_seg_rrect(x0, y0, x1, y1, c.pill, 2.5) { c.seg(ax, ay, bx, by, 0.72); } } }
+                if nt > 0 { c.rgba(rgb, pa * 0.50); for &(x0, y0, x1, y1) in &tr[..nt] { if let Some((ax, ay, bx, by)) = clip_seg_rrect(x0, y0, x1, y1, c.pill, 2.5) { c.seg(ax, ay, bx, by, 0.70); } } }
             }
         }
     }
