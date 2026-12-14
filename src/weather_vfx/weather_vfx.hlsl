@@ -188,18 +188,21 @@ float4 eval_rain_storm(VfxCtx c, float st, float sub_mode) {
     if (hc <= 0.004) return float4(add_pm(col, float3(0.78, 0.90, 1.0) * (exp(-c.d_in * 0.55) * smoothstep(0.30, 0.0, c.uv_n.y) * 0.09 * c.fade), c.out_a), c.out_a);
     float2 g = float2(rain_h(c.dip_pos + float2(0.55, 0), c.pill_sz, c.t, st) * hs - hc, rain_h(c.dip_pos + float2(0, 0.55), c.pill_sz, c.t, st) * hs - hc) / 0.55;
     float m = smoothstep(0.01, 0.22, hc) * c.fade;
-    float text_keep = lerp(0.18, 1.0, c.bg_protect);
-    float2 off = -g * ((is_sleet ? 7.2 : (9.2 + st * 2.2)) * c.fade * c.dpi_scale * text_keep);
+    float base_lum = dot(c.rgb / max(c.out_a, 1e-4), float3(0.299, 0.587, 0.114));
+    float cur_safe = anim_params.z > 0.5 ? smoothstep(0.42, 0.22, base_lum) : c.bg_protect;
+    float2 off = -g * ((is_sleet ? 7.2 : (9.2 + st * 2.2)) * c.fade * c.dpi_scale * cur_safe);
     float ol = length(off), mo = 15.0 * c.dpi_scale; if (ol > mo) off *= mo / ol;
     float4 sr = src_tex.SampleLevel(src_samp, clamp_uv(c.base_uv + off * 1.08 * copy_rect.zw), 0);
     float4 sg = src_tex.SampleLevel(src_samp, clamp_uv(c.base_uv + off * copy_rect.zw), 0);
     float4 sb = src_tex.SampleLevel(src_samp, clamp_uv(c.base_uv + off * 0.92 * copy_rect.zw), 0);
-    col = lerp(col, float3(sr.r, sg.g, sb.b), m * text_keep * smoothstep(0.15, 0.65, min(sg.a, c.out_a)));
+    float sg_lum = dot(sg.rgb / max(sg.a, 1e-4), float3(0.299, 0.587, 0.114));
+    float drop_safe = anim_params.z > 0.5 ? min(cur_safe, smoothstep(0.44, 0.22, sg_lum)) : c.bg_protect;
+    col = lerp(col, float3(sr.r, sg.g, sb.b), m * drop_safe * smoothstep(0.15, 0.65, min(sg.a, c.out_a)));
     float3 N = normalize(float3(-g.x * 2.1, -g.y * 2.1, 1.0));
     float ndl = saturate(dot(N, normalize(float3(-0.46, -0.74, 0.49)))), sps = pow(ndl, 26.0), spf = pow(ndl, 6.0) * 0.16;
     float ca = pow(saturate(dot(N, normalize(float3(0.24, 0.78, 0.58)))), 10.0) * 0.22;
-    col *= 1.0 - smoothstep(0.55, 0.06, hc) * saturate(g.y * 0.9 + 0.35) * accent_col.a * m * text_keep;
-    float3 hl = (float3(0.95, 0.98, 1.0) * (cloud_hi.a * (sps + spf) + ca * 0.36) + float3(0.84, 0.93, 1.0) * (fl * (sps * 0.85 + spf * 0.95))) * m * lerp(0.26, 1.0, c.bg_protect) * c.out_a;
+    col *= 1.0 - smoothstep(0.55, 0.06, hc) * saturate(g.y * 0.9 + 0.35) * accent_col.a * m * drop_safe;
+    float3 hl = (float3(0.95, 0.98, 1.0) * (cloud_hi.a * (sps + spf) + ca * 0.36) + float3(0.84, 0.93, 1.0) * (fl * (sps * 0.85 + spf * 0.95))) * m * lerp(0.12, 1.0, drop_safe) * c.out_a;
     return float4(clamp(col + hl, 0.0, c.out_a), c.out_a);
 }
 
@@ -231,8 +234,10 @@ float4 eval_snow(VfxCtx c, float blizz) {
             col = add_pm(col, float3(0.92, 0.98, 1.0) * ((pow(saturate(cv), 3.0) * 0.20 + step(0.86 - blizz * 0.05, sr) * pow(0.5 + 0.5 * sin(c.t * 2.4 + sr * 40.0), 6.0) * 0.44) * fm), c.out_a);
         }
     }
+    float snow_lum = dot(c.rgb / max(c.out_a, 1e-4), float3(0.299, 0.587, 0.114));
+    float snow_safe = anim_params.z > 0.5 ? smoothstep(0.44, 0.22, snow_lum) : c.bg_protect;
     float bk = (bokeh_snow(c.dip_pos, c.t, float2(58, 52), 20.0 + blizz * 16.0, 7.5 + blizz * 28.0, 2.1 + blizz * 0.3, 1.8, 0.52 - blizz * 0.12, 2.0) * 0.62
-        + bokeh_snow(c.dip_pos, c.t, float2(104, 88), 30.0 + blizz * 24.0, 12.0 + blizz * 42.0, 4.2 + blizz * 0.6, 3.2, 0.64 - blizz * 0.10, 9.0) * 0.72) * c.fade * lerp(0.28, 1.0, c.bg_protect);
+        + bokeh_snow(c.dip_pos, c.t, float2(104, 88), 30.0 + blizz * 24.0, 12.0 + blizz * 42.0, 4.2 + blizz * 0.6, 3.2, 0.64 - blizz * 0.10, 9.0) * 0.72) * c.fade * lerp(0.14, 1.0, snow_safe);
     if (bk > 0.003) col = add_pm(col, cloud_hi.rgb * (cloud_hi.a * bk), c.out_a);
     float tf = exp(-max(c.dip_pos.y, 0.0) * 0.32) * smoothstep(18, 52, c.dip_pos.x) * smoothstep(18, 52, c.pill_sz.x - c.dip_pos.x);
     return float4(add_pm(col, accent_col.rgb * (tf * accent_col.a * c.fade * lerp(0.35, 1.0, c.bg_protect)), c.out_a), c.out_a);
