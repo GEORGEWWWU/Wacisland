@@ -574,134 +574,87 @@ pub fn draw_material_card(
         w: rect.w - 16.0,
         h: 48.0,
     };
-    let pv_bg = match material {
-        GlassMaterial::Solid => {
-            if theme.dark {
-                rgba(0.16, 0.16, 0.18, 0.95)
-            } else {
-                rgba(0.86, 0.86, 0.89, 0.95)
-            }
-        }
-        GlassMaterial::Acrylic => {
-            if theme.dark {
-                rgba(0.22, 0.23, 0.25, 0.95)
-            } else {
-                rgba(0.82, 0.84, 0.87, 0.95)
-            }
-        }
-        GlassMaterial::LiquidGlass => {
-            if theme.dark {
-                rgba(0.26, 0.30, 0.36, 0.95)
-            } else {
-                rgba(0.84, 0.88, 0.94, 0.95)
-            }
-        }
-    };
-    fill_rr(dc, pv, 4.0, pv_bg);
-
-    let block_col = if material == GlassMaterial::LiquidGlass {
+    fill_rr(
+        dc,
+        pv,
+        6.0,
         if theme.dark {
-            rgba(0.76, 0.86, 1.0, 0.28)
+            rgba(0.145, 0.15, 0.165, 1.0)
         } else {
-            rgba(0.30, 0.48, 0.78, 0.22)
-        }
-    } else if theme.dark {
-        rgba(1.0, 1.0, 1.0, 0.14)
-    } else {
-        rgba(0.0, 0.0, 0.0, 0.10)
-    };
-    fill_rr(
-        dc,
-        Rect {
-            x: pv.x + pv.w * 0.18,
-            y: pv.y + 8.0,
-            w: 36.0,
-            h: 32.0,
+            rgba(0.89, 0.90, 0.92, 1.0)
         },
-        3.0,
-        block_col,
-    );
-    fill_rr(
-        dc,
-        Rect {
-            x: pv.x + pv.w * 0.56,
-            y: pv.y + 12.0,
-            w: 44.0,
-            h: 26.0,
-        },
-        3.0,
-        block_col,
     );
 
-    let mp_w = (pv.w - 28.0).clamp(72.0, 92.0);
+    let sa = match material {
+        GlassMaterial::Solid => if theme.dark { 0.85 } else { 0.72 },
+        GlassMaterial::Acrylic => if theme.dark { 0.50 } else { 0.44 },
+        GlassMaterial::LiquidGlass => if theme.dark { 0.92 } else { 0.78 },
+    };
+    for &(cx, cy, r, cr, cg, cb) in &[
+        (pv.x + 15.0, pv.y + 14.0, 3.5f32, 0.655f32, 0.545f32, 0.98f32),
+        (pv.x + pv.w * 0.25, pv.y + 24.0, 17.0, 0.976, 0.439, 0.40),
+        (pv.x + pv.w * 0.70, pv.y + 25.0, 17.5, 0.220, 0.741, 0.973),
+    ] {
+        fill_circle(dc, cx, cy, r, rgba(cr, cg, cb, sa));
+    }
+    for &(x, y, w, h, r, cr, cg, cb) in &[
+        (pv.x + 10.0, pv.y + 29.0, 13.0f32, 5.0f32, 2.5f32, 0.204f32, 0.827f32, 0.60f32),
+        (pv.x + pv.w * 0.40, pv.y + 6.0, 42.0, 36.0, 12.0, 0.984, 0.749, 0.141),
+        (pv.x + pv.w - 23.0, pv.y + 32.0, 13.0, 5.0, 2.5, 0.655, 0.545, 0.98),
+    ] {
+        fill_rr(dc, Rect { x, y, w, h }, r, rgba(cr, cg, cb, sa));
+    }
+
+    let mp_w = (pv.w - 44.0).clamp(124.0, 156.0);
     let mp = Rect {
         x: pv.x + (pv.w - mp_w) * 0.5,
-        y: pv.y + 13.0,
+        y: pv.y + (pv.h - 26.0) * 0.5,
         w: mp_w,
-        h: 22.0,
+        h: 26.0,
     };
-    match material {
-        GlassMaterial::Solid => fill_rr(dc, mp, 11.0, rgba(0.05, 0.05, 0.06, 0.99)),
-        GlassMaterial::Acrylic => fill_rr(dc, mp, 11.0, rgba(0.08, 0.09, 0.11, 0.68)),
-        GlassMaterial::LiquidGlass => {
-            let body = if theme.dark {
-                rgba(0.05, 0.055, 0.07, 0.26)
-            } else {
-                rgba(1.0, 1.0, 1.0, 0.32)
-            };
-            fill_rr(dc, mp, 11.0, body);
-            fill_rr(
-                dc,
-                Rect {
-                    x: mp.x + 10.0,
-                    y: mp.y + 0.6,
-                    w: (mp.w - 20.0).max(8.0),
-                    h: 1.4,
-                },
-                0.7,
-                rgba(1.0, 1.0, 1.0, 0.92),
-            );
-            fill_rr(
-                dc,
-                Rect {
-                    x: mp.x + 12.0,
-                    y: mp.y + mp.h - 1.8,
-                    w: (mp.w - 24.0).max(8.0),
-                    h: 1.0,
-                },
-                0.5,
-                rgba(1.0, 1.0, 1.0, 0.38),
-            );
-        }
+    let (body, rim) = match material {
+        GlassMaterial::Solid => (
+            if theme.dark { rgba(0.055, 0.055, 0.065, 1.0) } else { rgba(0.96, 0.96, 0.97, 1.0) },
+            if theme.dark { 0.0f32 } else { 0.08 },
+        ),
+        GlassMaterial::Acrylic => (
+            if theme.dark { rgba(0.065, 0.07, 0.085, 0.64) } else { rgba(0.96, 0.965, 0.98, 0.66) },
+            if theme.dark { 0.20 } else { 0.12 },
+        ),
+        GlassMaterial::LiquidGlass => (
+            if theme.dark { rgba(0.05, 0.055, 0.07, 0.24) } else { rgba(1.0, 1.0, 1.0, 0.34) },
+            if theme.dark { 0.45 } else { 0.88 },
+        ),
+    };
+    fill_rr(dc, mp, 13.0, body);
+    if rim > 0.0 {
+        let rc = if theme.dark || material == GlassMaterial::LiquidGlass { 1.0 } else { 0.0 };
+        stroke_rr(dc, mp, 13.0, 1.0, rgba(rc, rc, rc, rim));
     }
-    let fg_pill = if material == GlassMaterial::LiquidGlass && !theme.dark {
-        rgba(0.10, 0.12, 0.16, 0.88)
-    } else {
-        rgba(0.95, 0.95, 0.96, 0.92)
-    };
-    fill_rr(
-        dc,
-        Rect {
-            x: mp.x + 8.0,
-            y: mp.y + 7.0,
-            w: 8.0,
-            h: 8.0,
-        },
-        4.0,
-        fg_pill,
-    );
-    for (i, h) in [6.0f32, 11.0, 5.0].iter().enumerate() {
-        fill_rr(
-            dc,
-            Rect {
-                x: mp.x + mp.w - 20.0 + (i as f32) * 4.2,
-                y: mp.y + (mp.h - h) * 0.5,
-                w: 2.2,
-                h: *h,
-            },
-            1.1,
-            fg_pill,
-        );
+    if material == GlassMaterial::LiquidGlass {
+        fill_rr(dc, Rect { x: mp.x + 14.0, y: mp.y + 0.8, w: (mp.w - 28.0).max(8.0), h: 1.3 }, 0.65, rgba(1.0, 1.0, 1.0, 0.90));
+        fill_rr(dc, Rect { x: mp.x + 18.0, y: mp.y + mp.h - 2.0, w: (mp.w - 36.0).max(8.0), h: 1.0 }, 0.5, rgba(1.0, 1.0, 1.0, 0.38));
+    }
+
+    let (cx, cy) = (mp.x + 6.0, mp.y + 5.0);
+    fill_rr(dc, Rect { x: cx, y: cy, w: 16.0, h: 16.0 }, 4.5, rgba(0.98, 0.42, 0.36, 1.0));
+    fill_circle(dc, cx + 11.2, cy + 5.2, 2.8, rgba(0.992, 0.878, 0.278, 1.0));
+    fill_rr(dc, Rect { x: cx + 2.0, y: cy + 9.5, w: 12.0, h: 4.5 }, 2.2, rgba(0.310, 0.275, 0.898, 1.0));
+
+    let lc = if theme.dark { 0.97 } else { 0.11 };
+    let (lx, lw) = (mp.x + 29.0, (mp.w - 65.0).max(24.0));
+    for &(off, wf, a) in &[(0.0f32, 0.42f32, 0.94f32), (0.47, 0.27, 0.58), (0.79, 0.18, 0.28)] {
+        fill_rr(dc, Rect { x: lx + lw * off, y: mp.y + 11.1, w: (lw * wf).max(4.0), h: 3.8 }, 1.9, rgba(lc, lc, lc, a));
+    }
+
+    for (i, &(h, cr, cg, cb)) in [
+        (5.0f32, 0.98f32, 0.42f32, 0.42f32),
+        (11.0, 0.984, 0.749, 0.141),
+        (14.5, 0.204, 0.827, 0.60),
+        (9.0, 0.220, 0.741, 0.973),
+        (6.0, 0.655, 0.545, 0.98),
+    ].iter().enumerate() {
+        fill_rr(dc, Rect { x: mp.x + mp.w - 28.0 + (i as f32) * 4.2, y: mp.y + (mp.h - h) * 0.5, w: 2.4, h }, 1.2, rgba(cr, cg, cb, 0.96));
     }
 
     if selected {
