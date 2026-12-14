@@ -46,8 +46,11 @@ fn main() {
         &out_dir.join("weather_vfx_vs.cso"),
     );
     for (entry, out_name) in [
-        ("ps_sky", "weather_vfx_ps_sky.cso"),
-        ("ps_precip", "weather_vfx_ps_precip.cso"),
+        ("ps_clear", "weather_vfx_ps_clear.cso"),
+        ("ps_clouds", "weather_vfx_ps_clouds.cso"),
+        ("ps_windy", "weather_vfx_ps_windy.cso"),
+        ("ps_rain", "weather_vfx_ps_rain.cso"),
+        ("ps_hail", "weather_vfx_ps_hail.cso"),
         ("ps_snow", "weather_vfx_ps_snow.cso"),
         ("ps_atmos", "weather_vfx_ps_atmos.cso"),
     ] {

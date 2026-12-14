@@ -213,7 +213,7 @@ pub fn blended_gpu_palette(from: WeatherScene, to: WeatherScene, blend: f32, is_
     }
 }
 
-#[inline] pub fn resolve_weather_is_day(live_is_day: bool, icon: WeatherIcon) -> bool {
+#[inline] fn resolve_weather_is_day(live_is_day: bool, icon: WeatherIcon) -> bool {
     match icon { WeatherIcon::ClearDay => true, WeatherIcon::ClearNight => false, _ => live_is_day }
 }
 #[inline] pub fn storm_flash_pulse(t: f32) -> f32 {
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(tr.update(WeatherScene::Rain, 1.0).2, 0.0);
         assert!((tr.update(WeatherScene::Rain, 1.0 + WeatherTransition::DURATION * 0.5).2 - 0.5).abs() < 0.05);
         assert_eq!(tr.update(WeatherScene::Rain, 2.0), (WeatherScene::Rain, WeatherScene::Rain, 1.0));
-        assert_eq!(std::mem::size_of::<gpu::WeatherVfxConstants>(), 192);
+        assert_eq!(std::mem::size_of::<gpu::WeatherVfxConstants>(), 176);
         assert!((moon_phase_from_unix_secs(947_182_440.0 + 29.530_588_67 * 43_200.0) - 0.50).abs() < 1e-4);
         assert!((0.0..1.0).contains(&current_moon_phase()));
         let pill = Rect { x: 100.0, y: 12.0, w: 360.0, h: 140.0 };

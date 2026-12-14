@@ -46,8 +46,13 @@ fn clip_seg_rrect(x0: f32, y0: f32, x1: f32, y1: f32, p: Rect, pad: f32) -> Opti
         (-dx, x0 - (p.x + pad)), (dx, (p.x + p.w - pad) - x0),
         (-dy, y0 - (p.y + pad)), (dy, (p.y + p.h - pad) - y0),
     ] {
-        if pv.abs() < 1e-6 { if qv < 0.0 { return None; } }
-        else { let u = qv / pv; if pv < 0.0 { t0 = t0.max(u); } else { t1 = t1.min(u); } if t0 > t1 { return None; } }
+        if pv.abs() < 1e-6 {
+            if qv < 0.0 { return None; }
+        } else {
+            let u = qv / pv;
+            if pv < 0.0 { t0 = t0.max(u); } else { t1 = t1.min(u); }
+            if t0 > t1 { return None; }
+        }
     }
     let (mut ax, mut ay, mut bx, mut by) = (x0 + dx * t0, y0 + dy * t0, x0 + dx * t1, y0 + dy * t1);
     if !in_rrect(ax, ay, p, pad) {

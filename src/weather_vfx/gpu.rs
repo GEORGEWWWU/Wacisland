@@ -14,9 +14,12 @@ use crate::logger;
 use super::{blended_gpu_palette, WeatherScene, WeatherTransition};
 
 const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_vs.cso"));
-const PS_BYTECODES: [&[u8]; 4] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_sky.cso")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_precip.cso")),
+const PS_BYTECODES: [&[u8]; 7] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_clear.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_clouds.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_windy.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_rain.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_hail.cso")),
     include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_snow.cso")),
     include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_atmos.cso")),
 ];
@@ -24,25 +27,28 @@ const PS_BYTECODES: [&[u8]; 4] = [
 #[inline]
 fn ps_group(sc: WeatherScene) -> usize {
     match sc {
-        WeatherScene::Rain | WeatherScene::Storm | WeatherScene::HeavyRain | WeatherScene::Sleet | WeatherScene::Hail => 1,
-        WeatherScene::Snow | WeatherScene::Blizzard => 2,
-        WeatherScene::Fog | WeatherScene::Haze | WeatherScene::Sandstorm => 3,
-        _ => 0,
+        WeatherScene::ClearDay | WeatherScene::ClearNight => 0,
+        WeatherScene::PartlyCloudyDay | WeatherScene::PartlyCloudyNight | WeatherScene::Cloudy => 1,
+        WeatherScene::Windy => 2,
+        WeatherScene::Rain | WeatherScene::Storm | WeatherScene::HeavyRain | WeatherScene::Sleet => 3,
+        WeatherScene::Hail => 4,
+        WeatherScene::Snow | WeatherScene::Blizzard => 5,
+        WeatherScene::Fog | WeatherScene::Haze | WeatherScene::Sandstorm => 6,
     }
 }
 
-/// 192 bytes（12 × float4，16-byte 對齊），含已插值色盤與過渡權重。
+/// 176 bytes（11 × float4，16-byte 對齊），含已插值色盤與過渡權重。
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct WeatherVfxConstants {
-    pub viewport: [f32; 4], pub pill_rect: [f32; 4], pub copy_rect: [f32; 4], pub copy_bounds: [f32; 4],
+    pub pill_rect: [f32; 4], pub copy_rect: [f32; 4], pub copy_bounds: [f32; 4],
     pub anim_params: [f32; 4], pub extra_params: [f32; 4], pub sky_top: [f32; 4], pub sky_bot: [f32; 4],
     pub cloud_lo: [f32; 4], pub cloud_hi: [f32; 4], pub accent_col: [f32; 4], pub cloud_cfg: [f32; 4],
 }
 
 #[inline] fn create_out<T>(f: impl FnOnce(&mut Option<T>) -> Result<()>) -> Result<T> { let mut out = None; f(&mut out)?; Ok(out.unwrap()) }
 struct WeatherVfxPipeline {
-    vs: ID3D11VertexShader, ps: [Option<ID3D11PixelShader>; 4], cbuffer: ID3D11Buffer,
+    vs: ID3D11VertexShader, ps: Option<(usize, ID3D11PixelShader)>, cbuffer: ID3D11Buffer,
     sampler: ID3D11SamplerState, rasterizer: ID3D11RasterizerState, blend: ID3D11BlendState,
 }
 impl WeatherVfxPipeline {
@@ -55,7 +61,7 @@ impl WeatherVfxPipeline {
             bl_d.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC { BlendEnable: false.into(), RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8, ..Default::default() };
             Ok(Self {
                 vs: create_out(|o| dev.CreateVertexShader(VS_BYTECODE, None, Some(o)))?,
-                ps: [None, None, None, None],
+                ps: None,
                 cbuffer: create_out(|o| dev.CreateBuffer(&cb_d, None, Some(o)))?,
                 sampler: create_out(|o| dev.CreateSamplerState(&sm_d, Some(o)))?,
                 rasterizer: create_out(|o| dev.CreateRasterizerState(&rs_d, Some(o)))?,
@@ -63,10 +69,13 @@ impl WeatherVfxPipeline {
             })
         }
     }
-    fn ensure_ps(&mut self, dev: &ID3D11Device, grp: usize) -> Result<()> {
-        if self.ps[grp].is_none() {
-            self.ps[grp] = Some(unsafe { create_out(|o| dev.CreatePixelShader(PS_BYTECODES[grp], None, Some(o)))? });
-        }
+    /// 僅保留當前活躍族群的 1 支微型 Pixel Shader，切換時即刻釋放舊著色器並提示回收驅動暫存頁。
+    fn ensure_ps(&mut self, gpu: &GpuContext, grp: usize) -> Result<()> {
+        if self.ps.as_ref().is_some_and(|(g, _)| *g == grp) { return Ok(()); }
+        self.ps = None;
+        let ps = unsafe { create_out(|o| gpu.d3d_device.CreatePixelShader(PS_BYTECODES[grp], None, Some(o)))? };
+        self.ps = Some((grp, ps));
+        gpu.trim_gpu_memory();
         Ok(())
     }
 }
@@ -149,8 +158,7 @@ impl WeatherVfxEngine {
         let (intensity_flag, sub_mode) = match active {
             WeatherScene::Storm => (1.0, 1.0),
             WeatherScene::HeavyRain => (1.0, 0.0),
-            WeatherScene::Hail => (0.65, 2.0),
-            WeatherScene::Sleet => (0.0, 3.0),
+            WeatherScene::Sleet => (0.0, 2.0),
             WeatherScene::Haze => (0.0, 1.0),
             WeatherScene::Sandstorm => (0.0, 2.0),
             WeatherScene::Blizzard => (1.0, 0.0),
@@ -158,11 +166,10 @@ impl WeatherVfxEngine {
         };
         let grp = ps_group(active);
         let (Some(rtv), Some(copy_tex), Some(copy_srv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.copy_tex.as_ref(), self.copy_srv.as_ref(), self.pipeline.as_mut()) else { return false; };
-        if pipe.ensure_ps(&gpu.d3d_device, grp).is_err() { return false; }
-        let Some(ps) = pipe.ps[grp].as_ref() else { return false; };
+        if pipe.ensure_ps(gpu, grp).is_err() { return false; }
+        let Some((_, ps)) = pipe.ps.as_ref() else { return false; };
 
         let c = WeatherVfxConstants {
-            viewport: [canvas_w as f32, canvas_h as f32, 1.0 / canvas_w as f32, 1.0 / canvas_h as f32],
             pill_rect: [px, py, pw, ph],
             copy_rect: [sc.left as f32, sc.top as f32, 1.0 / self.copy_tex_size.0.max(1) as f32, 1.0 / self.copy_tex_size.1.max(1) as f32],
             copy_bounds: [copy_w as f32, copy_h as f32, (corner_r_dip * scale).min(pw * 0.5).min(ph * 0.5).max(0.0), scale],
