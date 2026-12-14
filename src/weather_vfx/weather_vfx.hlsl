@@ -188,17 +188,18 @@ float4 eval_rain_storm(VfxCtx c, float st, float sub_mode) {
     if (hc <= 0.004) return float4(add_pm(col, float3(0.78, 0.90, 1.0) * (exp(-c.d_in * 0.55) * smoothstep(0.30, 0.0, c.uv_n.y) * 0.09 * c.fade), c.out_a), c.out_a);
     float2 g = float2(rain_h(c.dip_pos + float2(0.55, 0), c.pill_sz, c.t, st) * hs - hc, rain_h(c.dip_pos + float2(0, 0.55), c.pill_sz, c.t, st) * hs - hc) / 0.55;
     float m = smoothstep(0.01, 0.22, hc) * c.fade;
-    float2 off = -g * ((is_sleet ? 7.2 : (9.2 + st * 2.2)) * c.fade * c.dpi_scale);
+    float text_keep = lerp(0.18, 1.0, c.bg_protect);
+    float2 off = -g * ((is_sleet ? 7.2 : (9.2 + st * 2.2)) * c.fade * c.dpi_scale * text_keep);
     float ol = length(off), mo = 15.0 * c.dpi_scale; if (ol > mo) off *= mo / ol;
     float4 sr = src_tex.SampleLevel(src_samp, clamp_uv(c.base_uv + off * 1.08 * copy_rect.zw), 0);
     float4 sg = src_tex.SampleLevel(src_samp, clamp_uv(c.base_uv + off * copy_rect.zw), 0);
     float4 sb = src_tex.SampleLevel(src_samp, clamp_uv(c.base_uv + off * 0.92 * copy_rect.zw), 0);
-    col = lerp(col, float3(sr.r, sg.g, sb.b), m * smoothstep(0.15, 0.65, min(sg.a, c.out_a)));
+    col = lerp(col, float3(sr.r, sg.g, sb.b), m * text_keep * smoothstep(0.15, 0.65, min(sg.a, c.out_a)));
     float3 N = normalize(float3(-g.x * 2.1, -g.y * 2.1, 1.0));
     float ndl = saturate(dot(N, normalize(float3(-0.46, -0.74, 0.49)))), sps = pow(ndl, 26.0), spf = pow(ndl, 6.0) * 0.16;
     float ca = pow(saturate(dot(N, normalize(float3(0.24, 0.78, 0.58)))), 10.0) * 0.22;
-    col *= 1.0 - smoothstep(0.55, 0.06, hc) * saturate(g.y * 0.9 + 0.35) * accent_col.a * m;
-    float3 hl = (float3(0.95, 0.98, 1.0) * (cloud_hi.a * (sps + spf) + ca * 0.36) + float3(0.84, 0.93, 1.0) * (fl * (sps * 0.85 + spf * 0.95))) * m * c.out_a;
+    col *= 1.0 - smoothstep(0.55, 0.06, hc) * saturate(g.y * 0.9 + 0.35) * accent_col.a * m * text_keep;
+    float3 hl = (float3(0.95, 0.98, 1.0) * (cloud_hi.a * (sps + spf) + ca * 0.36) + float3(0.84, 0.93, 1.0) * (fl * (sps * 0.85 + spf * 0.95))) * m * lerp(0.26, 1.0, c.bg_protect) * c.out_a;
     return float4(clamp(col + hl, 0.0, c.out_a), c.out_a);
 }
 
