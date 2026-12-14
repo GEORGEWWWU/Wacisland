@@ -241,7 +241,7 @@ fn emit_wechat_toast(
         body: "收到新消息".to_string(),
         time_label: current_hhmm(),
         avatar,
-        avatar_circle: false,
+        avatar_circle: true,
         app_icon: None,
         received_at: Instant::now(),
     };
