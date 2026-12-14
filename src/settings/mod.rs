@@ -16,10 +16,10 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARA
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext5, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+    IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1281,16 +1281,16 @@ fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 
     let make = |family, size, weight, align, ellipsis| gpu.create_text_format(
         family, size, weight, align, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, ellipsis);
     Ok([
-        make(display, 14.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
-        make("Microsoft YaHei UI", 18.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
-        make("Microsoft YaHei UI", 12.8, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
-        make("Microsoft YaHei UI", 11.2, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+        make(display, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+        make("Microsoft YaHei UI", 18.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
+        make("Microsoft YaHei UI", 13.3, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+        make("Microsoft YaHei UI", 11.7, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
         make("Microsoft YaHei UI", 13.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
-        make(text, 10.8, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
-        make("Microsoft YaHei UI", 10.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
-        make(display, 18.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
-        make("Microsoft YaHei UI", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
-        make("Microsoft YaHei UI", 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
+        make(text, 11.3, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
+        make("Microsoft YaHei UI", 10.7, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
+        make(display, 18.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+        make("Microsoft YaHei UI", 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
+        make("Microsoft YaHei UI", 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
     ])
 }
 
@@ -3075,7 +3075,7 @@ impl SettingsWindow {
             self.dc.SetTarget(target_bitmap);
             self.dc.BeginDraw();
             self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            self.dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+            self.dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
             // Translucent Acrylic glass overlay tint (crisp 8dp rounded on Win10)
@@ -3640,26 +3640,21 @@ impl SettingsWindow {
             h: 24.0,
         };
         let btn_minus = Rect { x: val_rect.x - 26.0, y: btn_plus.y, w: 24.0, h: 24.0 };
+        let dd_w = self.dropdown_width(DropdownKind::UiFont, (btn_minus.x - font_row.x - 210.0).clamp(110.0, 260.0));
         let dd_font = Rect {
-            x: btn_minus.x - 148.0,
+            x: btn_minus.x - 8.0 - dd_w,
             y: font_row.y + (row_h - 26.0) * 0.5,
-            w: 140.0,
+            w: dd_w,
             h: 26.0,
         };
         self.zones.push(HitZone { id: ControlId::BtnUiFontSizeMinus, rect: btn_minus });
         self.zones.push(HitZone { id: ControlId::BtnUiFontSizePlus, rect: btn_plus });
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::UiFont), rect: dd_font });
         let font_label = if cfg.ui_font_family.is_empty() {
             "系统默认"
         } else {
             cfg.ui_font_family.as_str()
         };
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_font, font_label,
-            matches!(self.open_dropdown, Some((DropdownKind::UiFont, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::UiFont)),
-            theme, &self.fmt_nav,
-        );
+        self.draw_inline_dropdown(dd_font, DropdownKind::UiFont, font_label, None, theme);
         draw_stepper_button(
             &self.dc, btn_minus, "-",
             self.hovered == Some(ControlId::BtnUiFontSizeMinus), theme, &self.fmt_btn,
@@ -3729,43 +3724,22 @@ impl SettingsWindow {
             let mut next_row = 1.0f32;
 
             let tr1 = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, tr1, IconKind::BellRing,
-                "通知提示音",
-                "收到系统通知时播放的提示音",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-            );
-            let dd_sound = Rect { x: tr1.x + tr1.w - 172.0, y: tr1.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
-            self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ToastSound), rect: dd_sound });
-            draw_dropdown(
-                &self.dc, &mut self.svg, dd_sound,
+            self.draw_dropdown_row(
+                tr1, IconKind::BellRing, "通知提示音", "收到系统通知时播放的提示音",
+                DropdownKind::ToastSound,
                 DropdownKind::ToastSound.options()[DropdownKind::ToastSound.selected_index(cfg)],
-                matches!(self.open_dropdown, Some((DropdownKind::ToastSound, _))),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::ToastSound)),
-                theme, &self.fmt_nav,
+                Some(ResetField::ToastSound), None, cfg, theme,
             );
-            self.push_reset_btn(tr1, ResetField::ToastSound, cfg, theme);
             next_row += 1.0;
 
             if cfg.toast_sound != ToastSound::Mute {
-
                 let tr2 = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
-                draw_setting_row_header(
-                    &self.dc, &mut self.svg, tr2, IconKind::Volume,
-                    "提示音音量",
-                    "调节系统通知提示音的播放音量",
-                    theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-                );
-                let dd_vol = Rect { x: tr2.x + tr2.w - 172.0, y: tr2.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
-                self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ToastVolume), rect: dd_vol });
-                draw_dropdown(
-                    &self.dc, &mut self.svg, dd_vol,
+                self.draw_dropdown_row(
+                    tr2, IconKind::Volume, "提示音音量", "调节系统通知提示音的播放音量",
+                    DropdownKind::ToastVolume,
                     DropdownKind::ToastVolume.options()[DropdownKind::ToastVolume.selected_index(cfg)],
-                    matches!(self.open_dropdown, Some((DropdownKind::ToastVolume, _))),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::ToastVolume)),
-                    theme, &self.fmt_nav,
+                    Some(ResetField::ToastVolume), None, cfg, theme,
                 );
-                self.push_reset_btn(tr2, ResetField::ToastVolume, cfg, theme);
                 next_row += 1.0;
             }
 
@@ -3966,26 +3940,19 @@ impl SettingsWindow {
                 w: 38.0,
                 h: 20.0,
             };
+            let dd_w = self.dropdown_width(border_opacity_kind, 120.0);
             let opacity_dropdown = Rect {
-                x: border_toggle.x - 8.0 - 72.0,
+                x: border_toggle.x - 8.0 - dd_w,
                 y: border_row.y + (row_h - 26.0) * 0.5,
-                w: 72.0,
+                w: dd_w,
                 h: 26.0,
             };
-            let opacity_control = ControlId::Dropdown(border_opacity_kind);
-            self.zones.push(HitZone {
-                id: opacity_control,
-                rect: opacity_dropdown,
-            });
-            draw_dropdown(
-                &self.dc,
-                &mut self.svg,
+            self.draw_inline_dropdown(
                 opacity_dropdown,
+                border_opacity_kind,
                 border_opacity_kind.options()[border_opacity_kind.selected_index(cfg)],
-                matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind),
-                self.hovered == Some(opacity_control),
+                None,
                 theme,
-                &self.fmt_nav,
             );
             self.zones.push(HitZone {
                 id: ControlId::ToggleAcrylicBorder,
@@ -4163,22 +4130,12 @@ impl SettingsWindow {
         idx += 1.0;
 
         let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r5, IconKind::Theme,
-            "主题外观",
-            "灵动岛与设置窗口同步浅色、深色或跟随系统",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-        );
-        let dd_theme = Rect { x: r5.x + r5.w - 172.0, y: r5.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
-        self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ThemeMode), rect: dd_theme });
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_theme,
+        self.draw_dropdown_row(
+            r5, IconKind::Theme, "主题外观", "灵动岛与设置窗口同步浅色、深色或跟随系统",
+            DropdownKind::ThemeMode,
             DropdownKind::ThemeMode.options()[DropdownKind::ThemeMode.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::ThemeMode, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ThemeMode)),
-            theme, &self.fmt_nav,
+            Some(ResetField::ThemeMode), None, cfg, theme,
         );
-        self.push_reset_btn(r5, ResetField::ThemeMode, cfg, theme);
         idx += 1.0;
 
         let r6 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
@@ -4196,22 +4153,12 @@ impl SettingsWindow {
 
         if !cfg.auto_scale {
             let r7 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, r7, IconKind::Scale,
-                "灵动岛手动缩放",
-                "手动指定 Windows DPI 缩放百分比",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-            );
-            let dd_scale = Rect { x: r7.x + r7.w - 172.0, y: r7.y + (row_h - 26.0) * 0.5, w: 132.0, h: 26.0 };
-            self.zones.push(HitZone { id: ControlId::Dropdown(DropdownKind::ManualScale), rect: dd_scale });
-            draw_dropdown(
-                &self.dc, &mut self.svg, dd_scale,
+            self.draw_dropdown_row(
+                r7, IconKind::Scale, "灵动岛手动缩放", "手动指定 Windows DPI 缩放百分比",
+                DropdownKind::ManualScale,
                 DropdownKind::ManualScale.options()[DropdownKind::ManualScale.selected_index(cfg)],
-                matches!(self.open_dropdown, Some((DropdownKind::ManualScale, _))),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::ManualScale)),
-                theme, &self.fmt_nav,
+                Some(ResetField::ManualScale), None, cfg, theme,
             );
-            self.push_reset_btn(r7, ResetField::ManualScale, cfg, theme);
         }
     }
 
@@ -4411,43 +4358,23 @@ impl SettingsWindow {
             } else {
                 "手动指定下方单一歌词源进行检索与同步"
             };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, lr2, IconKind::Source,
-                "歌词源选择",
-                src_sub,
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
-            );
-            let dd_mode = Rect { x: lr2.x + lr2.w - 164.0, y: lr2.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
-            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::LyricSourceMode), dd_mode);
-            draw_dropdown(
-                &self.dc, &mut self.svg, dd_mode,
+            self.draw_dropdown_row(
+                lr2, IconKind::Source, "歌词源选择", src_sub,
+                DropdownKind::LyricSourceMode,
                 DropdownKind::LyricSourceMode.options()[DropdownKind::LyricSourceMode.selected_index(cfg)],
-                matches!(self.open_dropdown, Some((DropdownKind::LyricSourceMode, _))),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::LyricSourceMode)),
-                theme, &self.fmt_nav,
+                Some(ResetField::LyricSourceMode), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
             );
-            self.push_reset_btn_clipped(lr2, ResetField::LyricSourceMode, cfg, theme, view_top);
             lidx += 1.0;
 
             // Conditional sub-row: Manual lyric source list (only shown in Manual mode)
             if cfg.lyrics_source_mode == LyricSourceMode::Manual {
                 let lr2b = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
-                draw_setting_row_header(
-                    &self.dc, &mut self.svg, lr2b, IconKind::Music,
-                    "手动歌词源",
-                    "选择 QQ 音乐、网易云音乐、LRCLIB、酷狗音乐或酷我音乐",
-                    theme, &self.fmt_row_title, &self.fmt_row_sub, 174.0,
-                );
-                let dd_src = Rect { x: lr2b.x + lr2b.w - 164.0, y: lr2b.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
-                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::LyricManualSource), dd_src);
-                draw_dropdown(
-                    &self.dc, &mut self.svg, dd_src,
+                self.draw_dropdown_row(
+                    lr2b, IconKind::Music, "手动歌词源", "选择 QQ 音乐、网易云音乐、LRCLIB、酷狗音乐或酷我音乐",
+                    DropdownKind::LyricManualSource,
                     DropdownKind::LyricManualSource.options()[DropdownKind::LyricManualSource.selected_index(cfg)],
-                    matches!(self.open_dropdown, Some((DropdownKind::LyricManualSource, _))),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::LyricManualSource)),
-                    theme, &self.fmt_nav,
+                    Some(ResetField::LyricManualSource), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
                 );
-                self.push_reset_btn_clipped(lr2b, ResetField::LyricManualSource, cfg, theme, view_top);
                 lidx += 1.0;
             }
 
@@ -4460,34 +4387,24 @@ impl SettingsWindow {
             } else {
                 "媒体常态逐句切换时的位移与柔和模糊过渡动画"
             };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, lr3, IconKind::Motion,
-                "歌词过渡效果",
-                trans_sub,
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 226.0,
-            );
-            let dd_trans = Rect { x: lr3.x + lr3.w - 216.0, y: lr3.y + (row_h - 26.0) * 0.5, w: 176.0, h: 26.0 };
+            let trans_w = self.dropdown_width(DropdownKind::LyricTransition, (lr3.w * 0.46).min(310.0));
             let trans_label = DropdownKind::LyricTransition.options()
                 [DropdownKind::LyricTransition.selected_index(cfg)];
             if cfg.performance_mode {
+                draw_setting_row_header(
+                    &self.dc, &mut self.svg, lr3, IconKind::Motion,
+                    "歌词过渡效果", trans_sub, theme, &self.fmt_row_title, &self.fmt_row_sub, trans_w + 46.0,
+                );
+                let dd_trans = Rect { x: lr3.x + lr3.w - 38.0 - trans_w, y: lr3.y + (row_h - 26.0) * 0.5, w: trans_w, h: 26.0 };
                 draw_dropdown_disabled(&self.dc, &mut self.svg, dd_trans, trans_label, theme, &self.fmt_nav);
-                let rb = Rect {
-                    x: lr3.x + lr3.w - 30.0,
-                    y: lr3.y + (lr3.h - 22.0) * 0.5,
-                    w: 22.0,
-                    h: 22.0,
-                };
+                let rb = Rect { x: lr3.x + lr3.w - 30.0, y: lr3.y + (lr3.h - 22.0) * 0.5, w: 22.0, h: 22.0 };
                 draw_reset_icon_btn(&self.dc, &mut self.svg, rb, false, false, theme);
             } else {
-                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::LyricTransition), dd_trans);
-                draw_dropdown(
-                    &self.dc, &mut self.svg, dd_trans,
-                    trans_label,
-                    matches!(self.open_dropdown, Some((DropdownKind::LyricTransition, _))),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::LyricTransition)),
-                    theme, &self.fmt_nav,
+                self.draw_dropdown_row(
+                    lr3, IconKind::Motion, "歌词过渡效果", trans_sub,
+                    DropdownKind::LyricTransition, trans_label,
+                    Some(ResetField::LyricTransition), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
                 );
-                self.push_reset_btn_clipped(lr3, ResetField::LyricTransition, cfg, theme, view_top);
             }
         }
 
@@ -4516,13 +4433,6 @@ impl SettingsWindow {
 
         if !cfg.smtc_auto_select {
             let rm = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, rm, IconKind::Source,
-                "手动选择媒体会话",
-                "可勾选多个目标，自动跟随其中正在播放的会话",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 206.0,
-            );
-            let dd_smtc = Rect { x: rm.x + rm.w - 196.0, y: rm.y + (row_h - 26.0) * 0.5, w: 156.0, h: 26.0 };
             let selected_count = cfg.smtc_manual_source_ids.len();
             let first_label = cfg.smtc_manual_source_ids.first().and_then(|sel| {
                 self.smtc_session_choices
@@ -4539,21 +4449,15 @@ impl SettingsWindow {
             } else if selected_count == 1 {
                 first_label.map(str::to_string).unwrap_or_else(|| "目标会话未运行".to_string())
             } else {
-                // Show the top-priority target so the ranking is visible even
-                // while the dropdown is collapsed.
                 first_label
                     .map(|label| format!("{} +{}", label, selected_count - 1))
                     .unwrap_or_else(|| format!("已选 {} 个会话", selected_count))
             };
-            push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::SmtcSession), dd_smtc);
-            draw_dropdown(
-                &self.dc, &mut self.svg, dd_smtc,
-                &current_label,
-                matches!(self.open_dropdown, Some((DropdownKind::SmtcSession, _))),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::SmtcSession)),
-                theme, &self.fmt_nav,
+            self.draw_dropdown_row(
+                rm, IconKind::Source, "手动选择媒体会话", "可勾选多个目标，自动跟随其中正在播放的会话",
+                DropdownKind::SmtcSession, &current_label,
+                Some(ResetField::SmtcManualSession), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
             );
-            self.push_reset_btn_clipped(rm, ResetField::SmtcManualSession, cfg, theme, view_top);
             idx += 1.0;
         }
 
@@ -4584,96 +4488,46 @@ impl SettingsWindow {
         idx += 1.0;
 
         let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r3, IconKind::Eye,
-            "自动隐藏操作",
+        let hide_kind = DropdownKind::AutoHideAction;
+        self.draw_dropdown_row(
+            r3, IconKind::Eye, "自动隐藏操作",
             match cfg.auto_hide_action {
                 AutoHideAction::SwitchToIdle => "无媒体时显示所选待机内容",
                 AutoHideAction::HideWhenPaused => "暂停、停止或无媒体时隐藏，播放后恢复",
                 AutoHideAction::HideWithoutMedia => "无媒体时隐藏，暂停时仍显示媒体卡片",
             },
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 198.0,
+            hide_kind, hide_kind.options()[hide_kind.selected_index(cfg)],
+            Some(ResetField::AutoHideAction), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
         );
-        let t3 = Rect { x: r3.x + r3.w - 188.0, y: r3.y + (row_h - 26.0) * 0.5, w: 148.0, h: 26.0 };
-        let hide_kind = DropdownKind::AutoHideAction;
-        push_zone_clipped(&mut self.zones, ControlId::Dropdown(hide_kind), t3);
-        draw_dropdown(
-            &self.dc, &mut self.svg, t3,
-            hide_kind.options()[hide_kind.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::AutoHideAction, _))),
-            self.hovered == Some(ControlId::Dropdown(hide_kind)),
-            theme, &self.fmt_nav,
-        );
-        self.push_reset_btn_clipped(r3, ResetField::AutoHideAction, cfg, theme, view_top);
         idx += 1.0;
 
         if cfg.auto_hide_action.keeps_idle() {
-
             let r4 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
             let side = cfg.island_position.is_side();
-            let idle_kind = if side {
-                DropdownKind::SideIdleContent
-            } else {
-                DropdownKind::IdleContent
-            };
-            let right_reserve = 174.0;
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, r4, IconKind::Idle,
-                "待机显示内容",
+            let idle_kind = if side { DropdownKind::SideIdleContent } else { DropdownKind::IdleContent };
+            self.draw_dropdown_row(
+                r4, IconKind::Idle, "待机显示内容",
                 if side { "选择侧边待机时显示小雨助手或空白" } else { "选择无媒体时显示日期时间、纯空白胶囊或小雨助手" },
-                theme, &self.fmt_row_title, &self.fmt_row_sub, right_reserve,
+                idle_kind, idle_kind.options()[idle_kind.selected_index(cfg)],
+                Some(ResetField::IdleContent), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
             );
             let title_y = r4.y + (r4.h - 34.0).max(8.0) * 0.5;
-            draw_feature_tag(
-                &self.dc,
-                Rect {
-                    x: r4.x + 38.0 + 82.0,
-                    y: title_y + 0.5,
-                    w: 54.0,
-                    h: 17.0,
-                },
-                "小雨助手",
-                theme,
-                &self.fmt_tag,
-            );
-            let dd_idle = Rect { x: r4.x + r4.w - 164.0, y: r4.y + (row_h - 26.0) * 0.5, w: 124.0, h: 26.0 };
-            push_zone_clipped(&mut self.zones, ControlId::Dropdown(idle_kind), dd_idle);
-            draw_dropdown(
-                &self.dc, &mut self.svg, dd_idle,
-                idle_kind.options()[idle_kind.selected_index(cfg)],
-                matches!(self.open_dropdown, Some((kind, _)) if kind == idle_kind),
-                self.hovered == Some(ControlId::Dropdown(idle_kind)),
-                theme, &self.fmt_nav,
-            );
-            self.push_reset_btn_clipped(r4, ResetField::IdleContent, cfg, theme, view_top);
+            draw_feature_tag(&self.dc, Rect { x: r4.x + 38.0 + 86.0, y: title_y + 0.5, w: 56.0, h: 17.0 }, "小雨助手", theme, &self.fmt_tag);
             idx += 1.0;
 
             if show_datetime_row {
                 let r5 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+                let sw = self.dropdown_width(DropdownKind::IdleTimeStyle, (r5.w * 0.32).min(220.0));
+                let tw = self.dropdown_width(DropdownKind::TimeFormat, 130.0);
                 draw_setting_row_header(
                     &self.dc, &mut self.svg, r5, IconKind::Calendar,
-                    "时间与日期",
-                    "选择待机时间制式与灵动岛日期时间布局样式",
-                    theme, &self.fmt_row_title, &self.fmt_row_sub, 308.0,
+                    "时间与日期", "选择待机时间制式与灵动岛日期时间布局样式",
+                    theme, &self.fmt_row_title, &self.fmt_row_sub, sw + tw + 54.0,
                 );
-                let dd_style = Rect { x: r5.x + r5.w - 196.0, y: r5.y + (row_h - 26.0) * 0.5, w: 156.0, h: 26.0 };
-                let dd_time = Rect { x: dd_style.x - 104.0, y: r5.y + (row_h - 26.0) * 0.5, w: 96.0, h: 26.0 };
-                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::TimeFormat), dd_time);
-                draw_dropdown(
-                    &self.dc, &mut self.svg, dd_time,
-                    DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)],
-                    matches!(self.open_dropdown, Some((DropdownKind::TimeFormat, _))),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::TimeFormat)),
-                    theme, &self.fmt_nav,
-                );
-                push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::IdleTimeStyle), dd_style);
-                draw_dropdown(
-                    &self.dc, &mut self.svg, dd_style,
-                    DropdownKind::IdleTimeStyle.options()[DropdownKind::IdleTimeStyle.selected_index(cfg)],
-                    matches!(self.open_dropdown, Some((DropdownKind::IdleTimeStyle, _))),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::IdleTimeStyle)),
-                    theme, &self.fmt_nav,
-                );
+                let dd_style = Rect { x: r5.x + r5.w - 38.0 - sw, y: r5.y + (row_h - 26.0) * 0.5, w: sw, h: 26.0 };
+                let dd_time = Rect { x: dd_style.x - 8.0 - tw, y: r5.y + (row_h - 26.0) * 0.5, w: tw, h: 26.0 };
+                self.draw_inline_dropdown(dd_time, DropdownKind::TimeFormat, DropdownKind::TimeFormat.options()[DropdownKind::TimeFormat.selected_index(cfg)], Some((view_top, SETTINGS_H_DIP)), theme);
+                self.draw_inline_dropdown(dd_style, DropdownKind::IdleTimeStyle, DropdownKind::IdleTimeStyle.options()[DropdownKind::IdleTimeStyle.selected_index(cfg)], Some((view_top, SETTINGS_H_DIP)), theme);
                 self.push_reset_btn_clipped(r5, ResetField::IdleDateTime, cfg, theme, view_top);
             }
         }
@@ -4754,28 +4608,17 @@ impl SettingsWindow {
                 .map(|(_, label)| label.as_str())
         };
         let mon_disconnected = !cfg.target_monitor_id.is_empty() && mon_match.is_none();
-        let mon_label = mon_match.unwrap_or("原屏已断开 (已回退主屏)");
+        let mon_label = mon_match.unwrap_or("原屏已断开 (已回退主屏)").to_string();
         let mon_sub = if mon_disconnected {
             "原选显示器已断开，已回退主屏（重新接入后自动恢复）"
         } else {
             "自动识别可用显示器，断开后自动回退主屏并记住原屏"
         };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, r_mon, IconKind::Monitor,
-            "目标显示器",
-            mon_sub,
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 274.0,
+        self.draw_dropdown_row(
+            r_mon, IconKind::Monitor, "目标显示器", mon_sub,
+            DropdownKind::TargetMonitor, &mon_label,
+            Some(ResetField::TargetMonitor), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
         );
-        let dd_mon = Rect { x: r_mon.x + r_mon.w - 264.0, y: r_mon.y + 10.0, w: 224.0, h: 28.0 };
-        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::TargetMonitor), dd_mon);
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_mon,
-            mon_label,
-            matches!(self.open_dropdown, Some((DropdownKind::TargetMonitor, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::TargetMonitor)),
-            theme, &self.fmt_nav,
-        );
-        self.push_reset_btn_clipped(r_mon, ResetField::TargetMonitor, cfg, theme, view_top);
 
         let card1 = Rect { x: cx, y: card_mon.y + card_mon.h + 10.0, w: cw, h: card1_h };
         draw_card(&self.dc, card1, theme);
@@ -4829,85 +4672,43 @@ impl SettingsWindow {
 
 
         let r1 = Rect { x: card1.x, y: card1.y + row_h * 2.0, w: card1.w, h: row_h };
+        let ew = self.dropdown_width(DropdownKind::ExpandTrigger, 180.0);
+        let edw = self.dropdown_width(DropdownKind::ExpandDelay, 120.0);
         draw_setting_row_header(
             &self.dc, &mut self.svg, r1, IconKind::Expand,
-            "展开方式",
-            "悬停或点击展开，可调节悬停展开延迟",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 282.0,
+            "展开方式", "悬停或点击展开，可调节悬停展开延迟",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, ew + edw + 54.0,
         );
-        let dd_exp = Rect { x: r1.x + r1.w - 172.0, y: r1.y + 10.0, w: 132.0, h: 28.0 };
-        let dd_exp_delay = Rect { x: dd_exp.x - 100.0, y: r1.y + 10.0, w: 92.0, h: 28.0 };
-        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::ExpandDelay), dd_exp_delay);
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_exp_delay,
-            DropdownKind::ExpandDelay.options()[DropdownKind::ExpandDelay.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::ExpandDelay, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ExpandDelay)),
-            theme, &self.fmt_nav,
-        );
-        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::ExpandTrigger), dd_exp);
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_exp,
-            DropdownKind::ExpandTrigger.options()[DropdownKind::ExpandTrigger.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::ExpandTrigger, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ExpandTrigger)),
-            theme, &self.fmt_nav,
-        );
+        let dd_exp = Rect { x: r1.x + r1.w - 38.0 - ew, y: r1.y + 10.0, w: ew, h: 28.0 };
+        let dd_exp_delay = Rect { x: dd_exp.x - 8.0 - edw, y: r1.y + 10.0, w: edw, h: 28.0 };
+        self.draw_inline_dropdown(dd_exp_delay, DropdownKind::ExpandDelay, DropdownKind::ExpandDelay.options()[DropdownKind::ExpandDelay.selected_index(cfg)], Some((view_top, SETTINGS_H_DIP)), theme);
+        self.draw_inline_dropdown(dd_exp, DropdownKind::ExpandTrigger, DropdownKind::ExpandTrigger.options()[DropdownKind::ExpandTrigger.selected_index(cfg)], Some((view_top, SETTINGS_H_DIP)), theme);
         self.push_reset_btn_clipped(r1, ResetField::ExpandTrigger, cfg, theme, view_top);
 
-
         let r2 = Rect { x: card1.x, y: card1.y + row_h * 3.0, w: card1.w, h: row_h };
+        let cw2 = self.dropdown_width(DropdownKind::CollapseTrigger, 180.0);
+        let cdw = self.dropdown_width(DropdownKind::CollapseDelay, 120.0);
         draw_setting_row_header(
             &self.dc, &mut self.svg, r2, IconKind::Collapse,
-            "收缩方式",
-            "离开或点击岛外收缩，可调节离开收缩延迟",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 282.0,
+            "收缩方式", "离开或点击岛外收缩，可调节离开收缩延迟",
+            theme, &self.fmt_row_title, &self.fmt_row_sub, cw2 + cdw + 54.0,
         );
-        let dd_col = Rect { x: r2.x + r2.w - 172.0, y: r2.y + 10.0, w: 132.0, h: 28.0 };
-        let dd_col_delay = Rect { x: dd_col.x - 100.0, y: r2.y + 10.0, w: 92.0, h: 28.0 };
-        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::CollapseDelay), dd_col_delay);
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_col_delay,
-            DropdownKind::CollapseDelay.options()[DropdownKind::CollapseDelay.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::CollapseDelay, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::CollapseDelay)),
-            theme, &self.fmt_nav,
-        );
-        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::CollapseTrigger), dd_col);
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_col,
-            DropdownKind::CollapseTrigger.options()[DropdownKind::CollapseTrigger.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::CollapseTrigger, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::CollapseTrigger)),
-            theme, &self.fmt_nav,
-        );
+        let dd_col = Rect { x: r2.x + r2.w - 38.0 - cw2, y: r2.y + 10.0, w: cw2, h: 28.0 };
+        let dd_col_delay = Rect { x: dd_col.x - 8.0 - cdw, y: r2.y + 10.0, w: cdw, h: 28.0 };
+        self.draw_inline_dropdown(dd_col_delay, DropdownKind::CollapseDelay, DropdownKind::CollapseDelay.options()[DropdownKind::CollapseDelay.selected_index(cfg)], Some((view_top, SETTINGS_H_DIP)), theme);
+        self.draw_inline_dropdown(dd_col, DropdownKind::CollapseTrigger, DropdownKind::CollapseTrigger.options()[DropdownKind::CollapseTrigger.selected_index(cfg)], Some((view_top, SETTINGS_H_DIP)), theme);
         self.push_reset_btn_clipped(r2, ResetField::CollapseTrigger, cfg, theme, view_top);
 
-        let card2 = Rect {
-            x: cx,
-            y: card1.y + card1.h + 10.0,
-            w: cw,
-            h: card2_h,
-        };
+        let card2 = Rect { x: cx, y: card1.y + card1.h + 10.0, w: cw, h: card2_h };
         draw_card(&self.dc, card2, theme);
 
         let g0 = Rect { x: card2.x, y: card2.y, w: card2.w, h: row_h };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, g0, IconKind::Position,
-            "灵动岛位置",
-            "选择顶部、底部或贴附在屏幕两侧",
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 182.0,
-        );
-        let dd_pos = Rect { x: g0.x + g0.w - 172.0, y: g0.y + 10.0, w: 132.0, h: 28.0 };
-        push_zone_clipped(&mut self.zones, ControlId::Dropdown(DropdownKind::IslandPosition), dd_pos);
-        draw_dropdown(
-            &self.dc, &mut self.svg, dd_pos,
+        self.draw_dropdown_row(
+            g0, IconKind::Position, "灵动岛位置", "选择顶部、底部或贴附在屏幕两侧",
+            DropdownKind::IslandPosition,
             DropdownKind::IslandPosition.options()[DropdownKind::IslandPosition.selected_index(cfg)],
-            matches!(self.open_dropdown, Some((DropdownKind::IslandPosition, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::IslandPosition)),
-            theme, &self.fmt_nav,
+            Some(ResetField::IslandPosition), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
         );
-        self.push_reset_btn_clipped(g0, ResetField::IslandPosition, cfg, theme, view_top);
 
         if !side {
 
@@ -5405,29 +5206,9 @@ impl SettingsWindow {
                 h: 20.0,
             };
             if show_expand_dd {
-                let dd_exp = Rect {
-                    x: toggle.x - 86.0,
-                    y: row.y + (row_h - 24.0) * 0.5,
-                    w: 78.0,
-                    h: 24.0,
-                };
-                if dd_exp.y + dd_exp.h > clip_top && dd_exp.y < clip_bottom {
-                    self.zones.push(HitZone {
-                        id: ControlId::Dropdown(DropdownKind::ResourceExpandMode),
-                        rect: dd_exp,
-                    });
-                }
-                draw_dropdown(
-                    &self.dc,
-                    &mut self.svg,
-                    dd_exp,
-                    cfg.resource_expand_mode.label_zh(),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::ResourceExpandMode)),
-                    self.open_dropdown
-                        .is_some_and(|(k, _)| k == DropdownKind::ResourceExpandMode),
-                    theme,
-                    &self.fmt_btn,
-                );
+                let w = self.dropdown_width(DropdownKind::ResourceExpandMode, 140.0);
+                let dd_exp = Rect { x: toggle.x - 8.0 - w, y: row.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
+                self.draw_inline_dropdown(dd_exp, DropdownKind::ResourceExpandMode, cfg.resource_expand_mode.label_zh(), Some((clip_top, clip_bottom)), theme);
             }
             if toggle.y + toggle.h > clip_top && toggle.y < clip_bottom {
                 self.zones.push(HitZone {
@@ -5469,7 +5250,7 @@ impl SettingsWindow {
                 .map(|(_, label)| label.as_str())
         };
         let gpu_missing = !cfg.resource_gpu_id.is_empty() && gpu_match.is_none();
-        let gpu_label = gpu_match.unwrap_or("原显卡不可用（已回退自动）");
+        let gpu_label = gpu_match.unwrap_or("原显卡不可用（已回退自动）").to_string();
         let gpu_sub = if gpu_missing {
             "原选显卡不可用，已自动回退最高性能显卡".to_string()
         } else if cfg.resource_gpu_id.is_empty() {
@@ -5481,41 +5262,11 @@ impl SettingsWindow {
         } else {
             "已手动指定监控显卡，点右侧重置可恢复自动".to_string()
         };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            gpu_row,
-            IconKind::Gpu,
-            "监控显卡",
-            &gpu_sub,
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            274.0,
+        self.draw_dropdown_row(
+            gpu_row, IconKind::Gpu, "监控显卡", &gpu_sub,
+            DropdownKind::ResourceGpu, &gpu_label,
+            Some(ResetField::ResourceGpu), Some((clip_top, clip_bottom)), cfg, theme,
         );
-        let dd_gpu = Rect {
-            x: gpu_row.x + gpu_row.w - 264.0,
-            y: gpu_row.y + (row_h - 26.0) * 0.5,
-            w: 224.0,
-            h: 26.0,
-        };
-        if dd_gpu.y + dd_gpu.h > clip_top && dd_gpu.y < clip_bottom {
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::ResourceGpu),
-                rect: dd_gpu,
-            });
-        }
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_gpu,
-            gpu_label,
-            matches!(self.open_dropdown, Some((DropdownKind::ResourceGpu, _))),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ResourceGpu)),
-            theme,
-            &self.fmt_nav,
-        );
-        self.push_reset_btn_clipped(gpu_row, ResetField::ResourceGpu, cfg, theme, clip_top);
 
         // Row 4: 显示内存占用
         let ram_row = Rect {
@@ -5607,42 +5358,11 @@ impl SettingsWindow {
             h: 46.0,
         };
         draw_card(&self.dc, exp_card, theme);
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            exp_card,
-            IconKind::Layout,
-            "展开态卡片布局",
-            "悬停或点击资源区域时展开的详细硬件卡片样式",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            216.0,
+        self.draw_dropdown_row(
+            exp_card, IconKind::Layout, "展开态卡片布局", "悬停或点击资源区域时展开的详细硬件卡片样式",
+            DropdownKind::ResourceExpandedStyle, cfg.resource_expanded_style.label_zh(),
+            Some(ResetField::ResourceExpandedStyle), Some((clip_top, clip_bottom)), cfg, theme,
         );
-        let dd_res_exp = Rect {
-            x: exp_card.x + exp_card.w - 208.0,
-            y: exp_card.y + (exp_card.h - 26.0) * 0.5,
-            w: 170.0,
-            h: 26.0,
-        };
-        if dd_res_exp.y + dd_res_exp.h > clip_top && dd_res_exp.y < clip_bottom {
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::ResourceExpandedStyle),
-                rect: dd_res_exp,
-            });
-        }
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_res_exp,
-            cfg.resource_expanded_style.label_zh(),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::ResourceExpandedStyle),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ResourceExpandedStyle)),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn_clipped(exp_card, ResetField::ResourceExpandedStyle, cfg, theme, clip_top);
 
         // Order control card (< >)
         let order_y = exp_card.y + exp_card.h + 10.0;
@@ -5747,27 +5467,9 @@ impl SettingsWindow {
                 h: 20.0,
             };
             if show_expand_dd {
-                let dd_exp = Rect {
-                    x: toggle.x - 86.0,
-                    y: row.y + (row_h - 24.0) * 0.5,
-                    w: 78.0,
-                    h: 24.0,
-                };
-                self.zones.push(HitZone {
-                    id: ControlId::Dropdown(DropdownKind::NetworkExpandMode),
-                    rect: dd_exp,
-                });
-                draw_dropdown(
-                    &self.dc,
-                    &mut self.svg,
-                    dd_exp,
-                    cfg.network_expand_mode.label_zh(),
-                    self.hovered == Some(ControlId::Dropdown(DropdownKind::NetworkExpandMode)),
-                    self.open_dropdown
-                        .is_some_and(|(k, _)| k == DropdownKind::NetworkExpandMode),
-                    theme,
-                    &self.fmt_btn,
-                );
+                let w = self.dropdown_width(DropdownKind::NetworkExpandMode, 140.0);
+                let dd_exp = Rect { x: toggle.x - 8.0 - w, y: row.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
+                self.draw_inline_dropdown(dd_exp, DropdownKind::NetworkExpandMode, cfg.network_expand_mode.label_zh(), None, theme);
             }
             self.zones.push(HitZone {
                 id: control,
@@ -5838,40 +5540,11 @@ impl SettingsWindow {
             h: 46.0,
         };
         draw_card(&self.dc, exp_card, theme);
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            exp_card,
-            IconKind::Layout,
-            "展开态卡片布局",
-            "悬停或点击网络区域时展开的流量与吞吐卡片样式",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            216.0,
+        self.draw_dropdown_row(
+            exp_card, IconKind::Layout, "展开态卡片布局", "悬停或点击网络区域时展开的流量与吞吐卡片样式",
+            DropdownKind::NetworkExpandedStyle, cfg.network_expanded_style.label_zh(),
+            Some(ResetField::NetworkExpandedStyle), None, cfg, theme,
         );
-        let dd_net_exp = Rect {
-            x: exp_card.x + exp_card.w - 208.0,
-            y: exp_card.y + (exp_card.h - 26.0) * 0.5,
-            w: 170.0,
-            h: 26.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::Dropdown(DropdownKind::NetworkExpandedStyle),
-            rect: dd_net_exp,
-        });
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_net_exp,
-            cfg.network_expanded_style.label_zh(),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::NetworkExpandedStyle)),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::NetworkExpandedStyle),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn(exp_card, ResetField::NetworkExpandedStyle, cfg, theme);
 
         // Order control card (< >)
         self.render_widget_order_card(
@@ -6621,29 +6294,9 @@ impl SettingsWindow {
             h: 20.0,
         };
         if show_weather_expand_dd {
-            let dd_exp = Rect {
-                x: toggle.x - 86.0,
-                y: r0.y + (row_h - 24.0) * 0.5,
-                w: 78.0,
-                h: 24.0,
-            };
-            if dd_exp.y + dd_exp.h > clip_top && dd_exp.y < SETTINGS_H_DIP {
-                self.zones.push(HitZone {
-                    id: ControlId::Dropdown(DropdownKind::WeatherExpandMode),
-                    rect: dd_exp,
-                });
-            }
-            draw_dropdown(
-                &self.dc,
-                &mut self.svg,
-                dd_exp,
-                cfg.weather_expand_mode.label_zh(),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherExpandMode)),
-                self.open_dropdown
-                    .is_some_and(|(k, _)| k == DropdownKind::WeatherExpandMode),
-                theme,
-                &self.fmt_btn,
-            );
+            let w = self.dropdown_width(DropdownKind::WeatherExpandMode, 140.0);
+            let dd_exp = Rect { x: toggle.x - 8.0 - w, y: r0.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
+            self.draw_inline_dropdown(dd_exp, DropdownKind::WeatherExpandMode, cfg.weather_expand_mode.label_zh(), Some((clip_top, SETTINGS_H_DIP)), theme);
         }
         if toggle.y + toggle.h > clip_top && toggle.y < SETTINGS_H_DIP {
             self.zones.push(HitZone {
@@ -6675,41 +6328,11 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r1,
-            IconKind::Globe,
-            "天气数据来源",
-            "默认 Open-Meteo 免费直连；如需和风/付费源请切换并填 Key",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            234.0,
+        self.draw_dropdown_row(
+            r1, IconKind::Globe, "天气数据来源", "默认 Open-Meteo 免费直连；如需和风/付费源请切换并填 Key",
+            DropdownKind::WeatherProvider, cfg.weather_provider.label_zh(),
+            Some(ResetField::WeatherProvider), Some((clip_top, SETTINGS_H_DIP)), cfg, theme,
         );
-        let dd_prov = Rect {
-            x: r1.x + r1.w - 224.0,
-            y: r1.y + (row_h - 26.0) * 0.5,
-            w: 186.0,
-            h: 26.0,
-        };
-        if dd_prov.y + dd_prov.h > clip_top && dd_prov.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::WeatherProvider),
-                rect: dd_prov,
-            });
-        }
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_prov,
-            cfg.weather_provider.label_zh(),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherProvider)),
-            self.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::WeatherProvider),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn_clipped(r1, ResetField::WeatherProvider, cfg, theme, clip_top);
 
         // Optional API Host / Key rows for QWeather or OpenWeatherMap
         let mut api_row_y = card1.y + row_h * 2.0;
@@ -6797,46 +6420,12 @@ impl SettingsWindow {
             "请在下方输入城市名并点击检索，选择匹配结果".to_string()
         };
         let loc_row = Rect { h: row_h, ..card2 };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            loc_row,
-            IconKind::Locate,
-            "定位城市",
-            &loc_sub,
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            210.0,
+        self.draw_dropdown_row(
+            loc_row, IconKind::Locate, "定位城市", &loc_sub,
+            DropdownKind::WeatherLocationMode,
+            if cfg.weather_auto_location { "自动定位（出口 IP）" } else { "手动指定城市" },
+            Some(ResetField::WeatherLocation), Some((clip_top, SETTINGS_H_DIP)), cfg, theme,
         );
-        let dd_loc = Rect {
-            x: loc_row.x + loc_row.w - 200.0,
-            y: loc_row.y + (row_h - 26.0) * 0.5,
-            w: 162.0,
-            h: 26.0,
-        };
-        if dd_loc.y + dd_loc.h > clip_top && dd_loc.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::WeatherLocationMode),
-                rect: dd_loc,
-            });
-        }
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_loc,
-            if cfg.weather_auto_location {
-                "自动定位（出口 IP）"
-            } else {
-                "手动指定城市"
-            },
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherLocationMode)),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::WeatherLocationMode),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn_clipped(loc_row, ResetField::WeatherLocation, cfg, theme, clip_top);
 
         let mut inner_y = card2.y + row_h;
         if show_manual {
@@ -6941,131 +6530,24 @@ impl SettingsWindow {
         draw_card(&self.dc, card3, theme);
 
         let p_row = Rect { h: row_h, ..card3 };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            p_row,
-            IconKind::Style,
-            "灵动岛主显示组合",
-            "自由选择图标、城市、天气状况与温度的搭配形态",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            210.0,
+        self.draw_dropdown_row(
+            p_row, IconKind::Style, "灵动岛主显示组合", "自由选择图标、城市、天气状况与温度的搭配形态",
+            DropdownKind::WeatherPrimaryLayout, cfg.weather_primary_layout.label_zh(),
+            Some(ResetField::WeatherPrimaryLayout), Some((clip_top, SETTINGS_H_DIP)), cfg, theme,
         );
-        let dd_prim = Rect {
-            x: p_row.x + p_row.w - 200.0,
-            y: p_row.y + (row_h - 26.0) * 0.5,
-            w: 162.0,
-            h: 26.0,
-        };
-        if dd_prim.y + dd_prim.h > clip_top && dd_prim.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::WeatherPrimaryLayout),
-                rect: dd_prim,
-            });
-        }
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_prim,
-            cfg.weather_primary_layout.label_zh(),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherPrimaryLayout)),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::WeatherPrimaryLayout),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn_clipped(p_row, ResetField::WeatherPrimaryLayout, cfg, theme, clip_top);
 
-        let e_row = Rect {
-            y: card3.y + row_h,
-            h: row_h,
-            ..card3
-        };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            e_row,
-            IconKind::Metric,
-            "附加气象数据",
-            "可叠加显示湿度、风速或体感温度",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            210.0,
+        let e_row = Rect { y: card3.y + row_h, h: row_h, ..card3 };
+        self.draw_dropdown_row(
+            e_row, IconKind::Metric, "附加气象数据", "可叠加显示湿度、风速或体感温度",
+            DropdownKind::WeatherExtraMetric, cfg.weather_extra_metric.label_zh(),
+            Some(ResetField::WeatherExtraMetric), Some((clip_top, SETTINGS_H_DIP)), cfg, theme,
         );
-        let dd_extra = Rect {
-            x: e_row.x + e_row.w - 200.0,
-            y: e_row.y + (row_h - 26.0) * 0.5,
-            w: 162.0,
-            h: 26.0,
-        };
-        if dd_extra.y + dd_extra.h > clip_top && dd_extra.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::WeatherExtraMetric),
-                rect: dd_extra,
-            });
-        }
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_extra,
-            cfg.weather_extra_metric.label_zh(),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherExtraMetric)),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::WeatherExtraMetric),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn_clipped(e_row, ResetField::WeatherExtraMetric, cfg, theme, clip_top);
 
-        let wexp_row = Rect {
-            y: card3.y + row_h * 2.0,
-            h: row_h,
-            ..card3
-        };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            wexp_row,
-            IconKind::Layout,
-            "展开态天气卡片布局",
-            "悬停或点击天气区域时展开的动态气象卡片样式",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            210.0,
-        );
-        let dd_wexp = Rect {
-            x: wexp_row.x + wexp_row.w - 200.0,
-            y: wexp_row.y + (row_h - 26.0) * 0.5,
-            w: 162.0,
-            h: 26.0,
-        };
-        if dd_wexp.y + dd_wexp.h > clip_top && dd_wexp.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::WeatherExpandedStyle),
-                rect: dd_wexp,
-            });
-        }
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_wexp,
-            cfg.weather_expanded_style.label_zh(),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::WeatherExpandedStyle)),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::WeatherExpandedStyle),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn_clipped(
-            wexp_row,
-            ResetField::WeatherExpandedStyle,
-            cfg,
-            theme,
-            clip_top,
+        let wexp_row = Rect { y: card3.y + row_h * 2.0, h: row_h, ..card3 };
+        self.draw_dropdown_row(
+            wexp_row, IconKind::Layout, "展开态天气卡片布局", "悬停或点击天气区域时展开的动态气象卡片样式",
+            DropdownKind::WeatherExpandedStyle, cfg.weather_expanded_style.label_zh(),
+            Some(ResetField::WeatherExpandedStyle), Some((clip_top, SETTINGS_H_DIP)), cfg, theme,
         );
 
         y += card3.h + 10.0;
@@ -7132,27 +6614,9 @@ impl SettingsWindow {
             h: 20.0,
         };
         if show_expand_dd {
-            let dd_exp = Rect {
-                x: toggle.x - 86.0,
-                y: r0.y + (row_h - 24.0) * 0.5,
-                w: 78.0,
-                h: 24.0,
-            };
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::ClipboardExpandMode),
-                rect: dd_exp,
-            });
-            draw_dropdown(
-                &self.dc,
-                &mut self.svg,
-                dd_exp,
-                cfg.clipboard_expand_mode.label_zh(),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::ClipboardExpandMode)),
-                self.open_dropdown
-                    .is_some_and(|(k, _)| k == DropdownKind::ClipboardExpandMode),
-                theme,
-                &self.fmt_btn,
-            );
+            let w = self.dropdown_width(DropdownKind::ClipboardExpandMode, 140.0);
+            let dd_exp = Rect { x: toggle.x - 8.0 - w, y: r0.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
+            self.draw_inline_dropdown(dd_exp, DropdownKind::ClipboardExpandMode, cfg.clipboard_expand_mode.label_zh(), None, theme);
         }
         self.zones.push(HitZone {
             id: ControlId::ToggleClipboardWidget,
@@ -7177,41 +6641,12 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r1,
-            IconKind::WidgetExpand,
-            "历史保留条数",
-            "自动淘汰最早的未固定记录，始终保持极低内存占用",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            190.0,
-        );
-        let dd_max = Rect {
-            x: r1.x + r1.w - 180.0,
-            y: r1.y + (row_h - 26.0) * 0.5,
-            w: 142.0,
-            h: 26.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::Dropdown(DropdownKind::ClipboardMaxItems),
-            rect: dd_max,
-        });
         let max_label = format!("{} 条", cfg.clipboard_max_items);
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_max,
-            &max_label,
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ClipboardMaxItems)),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::ClipboardMaxItems),
-            theme,
-            &self.fmt_btn,
+        self.draw_dropdown_row(
+            r1, IconKind::WidgetExpand, "历史保留条数", "自动淘汰最早的未固定记录，始终保持极低内存占用",
+            DropdownKind::ClipboardMaxItems, &max_label,
+            Some(ResetField::ClipboardMaxItems), None, cfg, theme,
         );
-        self.push_reset_btn(r1, ResetField::ClipboardMaxItems, cfg, theme);
 
         // Card 2: Compact island display style (3 monochrome flat tiles)
         let style_card = Rect {
@@ -7264,40 +6699,11 @@ impl SettingsWindow {
             h: 46.0,
         };
         draw_card(&self.dc, exp_card, theme);
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            exp_card,
-            IconKind::WidgetExpand,
-            "展开态卡片布局",
-            "悬停、点击或翻页至剪贴板时的平面黑白卡片布局",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            216.0,
+        self.draw_dropdown_row(
+            exp_card, IconKind::WidgetExpand, "展开态卡片布局", "悬停、点击或翻页至剪贴板时的平面黑白卡片布局",
+            DropdownKind::ClipboardExpandedStyle, cfg.clipboard_expanded_style.label_zh(),
+            Some(ResetField::ClipboardExpandedStyle), None, cfg, theme,
         );
-        let dd_exp = Rect {
-            x: exp_card.x + exp_card.w - 208.0,
-            y: exp_card.y + (exp_card.h - 26.0) * 0.5,
-            w: 170.0,
-            h: 26.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::Dropdown(DropdownKind::ClipboardExpandedStyle),
-            rect: dd_exp,
-        });
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_exp,
-            cfg.clipboard_expanded_style.label_zh(),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::ClipboardExpandedStyle)),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::ClipboardExpandedStyle),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn(exp_card, ResetField::ClipboardExpandedStyle, cfg, theme);
 
         // Card 4: Island display ordering (< >)
         self.render_widget_order_card(
@@ -7349,27 +6755,9 @@ impl SettingsWindow {
             h: 20.0,
         };
         if show_expand_dd {
-            let dd_exp = Rect {
-                x: toggle.x - 86.0,
-                y: card1.y + (row_h - 24.0) * 0.5,
-                w: 78.0,
-                h: 24.0,
-            };
-            self.zones.push(HitZone {
-                id: ControlId::Dropdown(DropdownKind::BatteryExpandMode),
-                rect: dd_exp,
-            });
-            draw_dropdown(
-                &self.dc,
-                &mut self.svg,
-                dd_exp,
-                cfg.battery_expand_mode.label_zh(),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::BatteryExpandMode)),
-                self.open_dropdown
-                    .is_some_and(|(k, _)| k == DropdownKind::BatteryExpandMode),
-                theme,
-                &self.fmt_btn,
-            );
+            let w = self.dropdown_width(DropdownKind::BatteryExpandMode, 140.0);
+            let dd_exp = Rect { x: toggle.x - 8.0 - w, y: card1.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
+            self.draw_inline_dropdown(dd_exp, DropdownKind::BatteryExpandMode, cfg.battery_expand_mode.label_zh(), None, theme);
         }
         self.zones.push(HitZone {
             id: ControlId::ToggleBatteryWidget,
@@ -7439,40 +6827,11 @@ impl SettingsWindow {
             h: 46.0,
         };
         draw_card(&self.dc, exp_card, theme);
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            exp_card,
-            IconKind::WidgetExpand,
-            "展开态卡片布局",
-            "悬停、点击或翻页至设备电量时的有光 Bento 卡片样式",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            216.0,
+        self.draw_dropdown_row(
+            exp_card, IconKind::WidgetExpand, "展开态卡片布局", "悬停、点击或翻页至设备电量时的有光 Bento 卡片样式",
+            DropdownKind::BatteryExpandedStyle, cfg.battery_expanded_style.label_zh(),
+            Some(ResetField::BatteryExpandedStyle), None, cfg, theme,
         );
-        let dd_exp = Rect {
-            x: exp_card.x + exp_card.w - 208.0,
-            y: exp_card.y + (exp_card.h - 26.0) * 0.5,
-            w: 170.0,
-            h: 26.0,
-        };
-        self.zones.push(HitZone {
-            id: ControlId::Dropdown(DropdownKind::BatteryExpandedStyle),
-            rect: dd_exp,
-        });
-        draw_dropdown(
-            &self.dc,
-            &mut self.svg,
-            dd_exp,
-            cfg.battery_expanded_style.label_zh(),
-            self.hovered == Some(ControlId::Dropdown(DropdownKind::BatteryExpandedStyle)),
-            self.open_dropdown
-                .is_some_and(|(k, _)| k == DropdownKind::BatteryExpandedStyle),
-            theme,
-            &self.fmt_btn,
-        );
-        self.push_reset_btn(exp_card, ResetField::BatteryExpandedStyle, cfg, theme);
 
         // Card 4: Island display ordering (< >)
         self.render_widget_order_card(
@@ -7599,29 +6958,9 @@ impl SettingsWindow {
             h: 20.0,
         };
         if show_expand_dd {
-            let dd_exp = Rect {
-                x: toggle.x - 86.0,
-                y: card1.y + (row_h - 24.0) * 0.5,
-                w: 78.0,
-                h: 24.0,
-            };
-            if dd_exp.y + dd_exp.h > clip_top && dd_exp.y < SETTINGS_H_DIP {
-                self.zones.push(HitZone {
-                    id: ControlId::Dropdown(DropdownKind::CalendarExpandMode),
-                    rect: dd_exp,
-                });
-            }
-            draw_dropdown(
-                &self.dc,
-                &mut self.svg,
-                dd_exp,
-                cfg.calendar_expand_mode.label_zh(),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::CalendarExpandMode)),
-                self.open_dropdown
-                    .is_some_and(|(k, _)| k == DropdownKind::CalendarExpandMode),
-                theme,
-                &self.fmt_btn,
-            );
+            let w = self.dropdown_width(DropdownKind::CalendarExpandMode, 140.0);
+            let dd_exp = Rect { x: toggle.x - 8.0 - w, y: card1.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
+            self.draw_inline_dropdown(dd_exp, DropdownKind::CalendarExpandMode, cfg.calendar_expand_mode.label_zh(), Some((clip_top, SETTINGS_H_DIP)), theme);
         }
         if toggle.y + toggle.h > clip_top && toggle.y < SETTINGS_H_DIP {
             self.zones.push(HitZone {
@@ -7742,8 +7081,8 @@ impl SettingsWindow {
             let start_r = Rect { x: date_r.x + date_r.w + 6.0, y: row_b_y, w: 58.0, h: 26.0 };
             let dash_x = start_r.x + start_r.w + 2.0;
             let end_r = Rect { x: dash_x + 12.0, y: row_b_y, w: 58.0, h: 26.0 };
-            let rep_w = 78.0;
-            let dur_w = (cx + cw - (end_r.x + end_r.w + 8.0) - rep_w - 6.0).clamp(78.0, 108.0);
+            let rep_w = self.dropdown_width(DropdownKind::CalendarRepeat, 120.0);
+            let dur_w = self.dropdown_width(DropdownKind::CalendarDuration, (cx + cw - (end_r.x + end_r.w + 8.0) - rep_w - 6.0).max(78.0));
             let dur_r = Rect { x: cx + cw - rep_w - 6.0 - dur_w, y: row_b_y, w: dur_w, h: 26.0 };
             let rep_r = Rect { x: cx + cw - rep_w, y: row_b_y, w: rep_w, h: 26.0 };
 
@@ -7802,44 +7141,9 @@ impl SettingsWindow {
                 theme.text_secondary,
             );
 
-            // Duration preset dropdown (单点提醒 / 15分钟 / 30分钟 / 1小时 / 2小时 / 全天)
-            if dur_r.y + dur_r.h > clip_top && dur_r.y < SETTINGS_H_DIP {
-                self.zones.push(HitZone {
-                    id: ControlId::Dropdown(DropdownKind::CalendarDuration),
-                    rect: dur_r,
-                });
-            }
             let dur_lbl = self.cal_duration_label();
-            draw_dropdown(
-                &self.dc,
-                &mut self.svg,
-                dur_r,
-                dur_lbl,
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::CalendarDuration)),
-                self.open_dropdown
-                    .is_some_and(|(k, _)| k == DropdownKind::CalendarDuration),
-                theme,
-                &self.fmt_btn,
-            );
-
-            // Repeat cycle dropdown (仅一次 / 每天 / 每周 / 每月)
-            if rep_r.y + rep_r.h > clip_top && rep_r.y < SETTINGS_H_DIP {
-                self.zones.push(HitZone {
-                    id: ControlId::Dropdown(DropdownKind::CalendarRepeat),
-                    rect: rep_r,
-                });
-            }
-            draw_dropdown(
-                &self.dc,
-                &mut self.svg,
-                rep_r,
-                self.cal_repeat_draft.label_zh(),
-                self.hovered == Some(ControlId::Dropdown(DropdownKind::CalendarRepeat)),
-                self.open_dropdown
-                    .is_some_and(|(k, _)| k == DropdownKind::CalendarRepeat),
-                theme,
-                &self.fmt_btn,
-            );
+            self.draw_inline_dropdown(dur_r, DropdownKind::CalendarDuration, dur_lbl, Some((clip_top, SETTINGS_H_DIP)), theme);
+            self.draw_inline_dropdown(rep_r, DropdownKind::CalendarRepeat, self.cal_repeat_draft.label_zh(), Some((clip_top, SETTINGS_H_DIP)), theme);
 
             if !self.cal_form_hint.is_empty() {
                 draw_text_s(
@@ -8142,6 +7446,87 @@ impl SettingsWindow {
                 if enabled { 0.95 } else { 0.35 },
             );
         }
+    }
+
+    fn dropdown_width(&self, kind: DropdownKind, max_w: f32) -> f32 {
+        let est = |s: &str| -> f32 {
+            s.chars().map(|c| {
+                if !c.is_ascii() { 13.6 }
+                else if matches!(c, ' ' | '.' | ':' | '-' | 'i' | 'l' | 'I' | '1' | '/') { 4.8 }
+                else if matches!(c, 'M' | 'W' | 'm' | 'w' | '%') { 9.6 }
+                else { 7.6 }
+            }).sum::<f32>() + 38.0
+        };
+        let mut best = 0.0f32;
+        match kind {
+            DropdownKind::TargetMonitor => {
+                best = est("跟随主显示器");
+                for (_, lbl) in &self.monitor_choices { best = best.max(est(lbl)); }
+            }
+            DropdownKind::SmtcSession => {
+                best = est("自动选择");
+                for (_, lbl) in &self.smtc_session_choices { best = best.max(est(lbl)); }
+            }
+            DropdownKind::ResourceGpu => {
+                for (_, lbl) in &self.gpu_choices { best = best.max(est(lbl)); }
+                best = best.max(est(crate::widgets::GPU_AUTO_LABEL));
+            }
+            DropdownKind::UiFont => {
+                best = est("系统默认");
+                for lbl in self.font_choices.iter().take(40) { best = best.max(est(lbl)); }
+            }
+            _ => {
+                for &lbl in kind.options() { best = best.max(est(lbl)); }
+            }
+        }
+        best.ceil().clamp(68.0, max_w.max(68.0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dropdown_row(
+        &mut self,
+        row: Rect,
+        icon: IconKind,
+        title: &str,
+        sub: &str,
+        kind: DropdownKind,
+        label: &str,
+        reset: Option<ResetField>,
+        clip: Option<(f32, f32)>,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        let right_pad = if reset.is_some() { 38.0 } else { 14.0 };
+        let dd_w = self.dropdown_width(kind, (row.w * 0.46).min(310.0));
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, row, icon, title, sub, theme,
+            &self.fmt_row_title, &self.fmt_row_sub, dd_w + right_pad + 8.0,
+        );
+        let dd = Rect { x: row.x + row.w - right_pad - dd_w, y: row.y + (row.h - 26.0) * 0.5, w: dd_w, h: 26.0 };
+        if clip.is_none_or(|(t, b)| dd.y + dd.h > t && dd.y < b) {
+            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect: dd });
+        }
+        draw_dropdown(
+            &self.dc, &mut self.svg, dd, label,
+            self.open_dropdown.is_some_and(|(k, _)| k == kind),
+            self.hovered == Some(ControlId::Dropdown(kind)),
+            theme, &self.fmt_nav,
+        );
+        if let Some(field) = reset {
+            self.push_reset_btn_clipped(row, field, cfg, theme, clip.map_or(0.0, |(t, _)| t));
+        }
+    }
+
+    fn draw_inline_dropdown(&mut self, rect: Rect, kind: DropdownKind, label: &str, clip: Option<(f32, f32)>, theme: &Theme) {
+        if clip.is_none_or(|(t, b)| rect.y + rect.h > t && rect.y < b) {
+            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect });
+        }
+        draw_dropdown(
+            &self.dc, &mut self.svg, rect, label,
+            self.open_dropdown.is_some_and(|(k, _)| k == kind),
+            self.hovered == Some(ControlId::Dropdown(kind)),
+            theme, &self.fmt_nav,
+        );
     }
 
     fn draw_scrollbar_thumb(&self, view_top: f32, view_h: f32, content_h: f32, theme: &Theme) {
