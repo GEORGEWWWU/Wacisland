@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device5, ID2D1DeviceContext5,
     ID2D1Effect, ID2D1Factory6, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_UNIT_MODE_DIPS,
+    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_UNIT_MODE_DIPS,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
@@ -204,7 +204,7 @@ impl GpuContext {
 
             let options = D2D1_FACTORY_OPTIONS::default();
             let d2d_factory: ID2D1Factory6 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&options))?;
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, Some(&options))?;
             let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
 
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;

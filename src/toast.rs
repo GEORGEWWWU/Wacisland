@@ -14,8 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::core::{Interface, GUID, HRESULT, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Media::Audio::{
-    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
-    CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
+    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
+    waveOutWrite, CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_DONE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
@@ -2237,8 +2237,19 @@ fn play_pcm_mono(samples: &[i16], sample_rate: u32) {
         };
         if waveOutPrepareHeader(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
             if waveOutWrite(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
-                let ms = (samples.len() as u64 * 1000 / sample_rate as u64) + 40;
-                thread::sleep(Duration::from_millis(ms));
+                let dur_ms = samples.len() as u64 * 1000 / sample_rate as u64;
+                thread::sleep(Duration::from_millis(dur_ms + 20));
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                let is_done = |h: &WAVEHDR| {
+                    std::sync::atomic::compiler_fence(Ordering::Acquire);
+                    (std::ptr::addr_of!(h.dwFlags).read_unaligned() & WHDR_DONE) != 0
+                };
+                while !is_done(&hdr) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                if !is_done(&hdr) {
+                    let _ = waveOutReset(hwo);
+                }
             }
             let _ = waveOutUnprepareHeader(hwo, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32);
         }

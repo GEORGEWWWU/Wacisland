@@ -5,8 +5,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::Diagnostics::Debug::{
     SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -97,12 +103,31 @@ unsafe extern "system" fn seh_exception_filter(info: *const EXCEPTION_POINTERS) 
         if !rec.is_null() {
             let code = (*rec).ExceptionCode.0 as u32;
             let addr = (*rec).ExceptionAddress as usize;
+            let mut hmod = HMODULE::default();
+            let mod_info = if GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(addr as *const u16),
+                &mut hmod,
+            )
+            .is_ok()
+                && !hmod.0.is_null()
+            {
+                let mut buf = [0u16; 260];
+                let n = GetModuleFileNameW(hmod, &mut buf) as usize;
+                let path = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+                let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+                let rva = addr.saturating_sub(hmod.0 as usize);
+                format!(" module='{}'+0x{:X}", name, rva)
+            } else {
+                String::new()
+            };
             write_line(
                 "FATAL",
                 "SEH_CRASH",
                 &format!(
-                    "Unhandled Windows exception code=0x{:08X} addr=0x{:016X}",
-                    code, addr
+                    "Unhandled Windows exception code=0x{:08X} addr=0x{:016X}{}",
+                    code, addr, mod_info
                 ),
             );
         } else {

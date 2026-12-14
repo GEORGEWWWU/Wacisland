@@ -7,7 +7,7 @@ use windows::Graphics::Effects::{
 };
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
 use windows::System::DispatcherQueueController;
-use windows::Win32::Foundation::{BOOL, E_NOTIMPL, HWND};
+use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, ID2D1Factory, ID2D1Geometry,
@@ -40,17 +40,20 @@ use windows::UI::Composition::{
 };
 
 #[implement(IGeometrySource2D, IGeometrySource2DInterop)]
-struct GeometrySource(ID2D1Geometry);
+struct GeometrySource(crate::island::side::SideShape, ID2D1Geometry);
 
 impl IGeometrySource2D_Impl for GeometrySource_Impl {}
 
 impl IGeometrySource2DInterop_Impl for GeometrySource_Impl {
     fn GetGeometry(&self) -> Result<ID2D1Geometry> {
-        Ok(self.0.clone())
+        Ok(self.1.clone())
     }
 
-    fn TryGetGeometryUsingFactory(&self, _: Option<&ID2D1Factory>) -> Result<ID2D1Geometry> {
-        Err(E_NOTIMPL.into())
+    fn TryGetGeometryUsingFactory(&self, factory: Option<&ID2D1Factory>) -> Result<ID2D1Geometry> {
+        match factory {
+            Some(f) => self.0.geometry(f),
+            None => Ok(self.1.clone()),
+        }
     }
 }
 
@@ -529,7 +532,12 @@ impl IslandCompositionSurface {
         }
     }
 
-    pub fn set_side_outline(&mut self, outline: &ID2D1Geometry, scale: f32) {
+    pub fn set_side_outline(
+        &mut self,
+        shape: crate::island::side::SideShape,
+        outline: &ID2D1Geometry,
+        scale: f32,
+    ) {
         if self.outer_overflow {
             self.set_outer_overflow(false);
         }
@@ -537,7 +545,7 @@ impl IslandCompositionSurface {
             return;
         }
         let mut update = || -> Result<()> {
-            let source: IGeometrySource2D = GeometrySource(outline.clone()).into();
+            let source: IGeometrySource2D = GeometrySource(shape, outline.clone()).into();
             let path = CompositionPath::Create(&source)?;
             let transform = Matrix3x2 {
                 M11: scale,

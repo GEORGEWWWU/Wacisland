@@ -1,6 +1,6 @@
 mod region;
 pub mod renderer;
-mod side;
+pub(crate) mod side;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1455,11 +1455,13 @@ impl IslandWindow {
 
     pub fn is_busy_for_trim(&self) -> bool {
         self.dragging_seek
+            || self.active_toast.is_some()
             || self.width_spring.is_active(0.05)
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
             || self.pager.is_active()
+            || self.widget_anim.is_active()
             || self.cover_transition > 0.0
             || self.banner_phase != 0
             || self.track_blur_pulse > 0.0
@@ -3159,7 +3161,7 @@ impl IslandWindow {
                     .and_then(|factory| shape.geometry(&factory))
                     .ok()
                     .map(|geometry| {
-                        self.composition.set_side_outline(&geometry, scale);
+                        self.composition.set_side_outline(shape, &geometry, scale);
                         (shape, geometry)
                     });
             }

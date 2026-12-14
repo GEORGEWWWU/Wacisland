@@ -28,7 +28,7 @@ pub(super) fn compact_height(show_spectrum: bool) -> f32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Side {
+pub(crate) enum Side {
     Left,
     Right,
 }
@@ -44,7 +44,7 @@ impl Side {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct SideShape {
+pub(crate) struct SideShape {
     pub rect: Rect,
     pub radius: f32,
     pub side: Side,
@@ -59,7 +59,7 @@ impl SideShape {
         }
     }
 
-    pub(super) fn geometry(self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
+    pub(crate) fn geometry(self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
         let Rect { x, y, w, h } = self.rect;
         let point = |u: f32, v: f32| D2D_POINT_2F {
             x: x + if self.side == Side::Left { u } else { w - u },
