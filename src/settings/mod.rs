@@ -69,7 +69,7 @@ use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
     draw_dropdown_popup, draw_feature_tag, draw_material_card, draw_reset_icon_btn,
     draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle,
-    draw_toggle_disabled, fill_rr, Theme,
+    draw_toggle_disabled, fill_rr, stroke_rr, Theme,
 };
 use crate::smtc::MediaSnapshot;
 use crate::weather::{
@@ -81,8 +81,12 @@ use crate::widgets::{
     WidgetKind,
 };
 
-pub const SETTINGS_W_DIP: f32 = 760.0;
-pub const SETTINGS_H_DIP: f32 = 564.0;
+pub const SETTINGS_W_DIP: f32 = 960.0;
+pub const SETTINGS_H_DIP: f32 = 704.0;
+const RAIL_INSET: f32 = 12.0;
+const RAIL_W: f32 = 200.0;
+const RAIL_ITEM_X: f32 = RAIL_INSET + 8.0;
+const RAIL_ITEM_W: f32 = RAIL_W - 16.0;
 pub const SETTINGS_TELEMETRY_TIMER_ID: usize = 10;
 pub const SETTINGS_SIDEBAR_TIMER_ID: usize = 11;
 
@@ -2855,15 +2859,15 @@ impl SettingsWindow {
     }
 
     fn render_search_box(&mut self, theme: Theme) {
-        let r = Rect { x: 8.0, y: 54.0, w: 156.0, h: 28.0 };
-        fill_rr(&self.dc, r, 6.0, if self.search_focused { theme.active_bg } else { theme.card_bg });
-        self.svg.draw(&self.dc, IconKind::Search, 22.0, 68.0, 13.0, if self.search_focused { theme.accent_hex } else { theme.icon_muted }, 1.0);
+        let r = Rect { x: RAIL_INSET + 10.0, y: RAIL_INSET + 54.0, w: RAIL_W - 20.0, h: 30.0 };
+        fill_rr(&self.dc, r, 7.0, if self.search_focused { theme.active_bg } else { theme.pill_bg });
+        self.svg.draw(&self.dc, IconKind::Search, r.x + 14.0, r.y + 15.0, 13.0, if self.search_focused { theme.icon_primary } else { theme.icon_muted }, if self.search_focused { 1.0 } else { 0.85 });
         let text = if self.search_text.is_empty() { if self.search_focused { "|" } else { "搜索设置" } } else { &self.search_text };
-        draw_text_s(&self.dc, text, &self.fmt_nav, Rect { x: 34.0, y: 54.0, w: 103.0, h: 28.0 }, theme.text_secondary);
+        draw_text_s(&self.dc, text, &self.fmt_nav, Rect { x: r.x + 26.0, y: r.y, w: r.w - 52.0, h: r.h }, theme.text_secondary);
         self.zones.push(HitZone { id: ControlId::SearchInput, rect: r });
         if !self.search_text.is_empty() {
-            self.svg.draw(&self.dc, IconKind::Close, 150.0, 68.0, 11.0, theme.icon_muted, 1.0);
-            self.zones.push(HitZone { id: ControlId::SearchClear, rect: Rect { x: 138.0, y: 54.0, w: 26.0, h: 28.0 } });
+            self.svg.draw(&self.dc, IconKind::Close, r.x + r.w - 13.0, r.y + 15.0, 11.0, theme.icon_muted, 1.0);
+            self.zones.push(HitZone { id: ControlId::SearchClear, rect: Rect { x: r.x + r.w - 26.0, y: r.y, w: 26.0, h: r.h } });
         }
     }
 
@@ -2912,6 +2916,42 @@ impl SettingsWindow {
         unsafe { self.dc.PopAxisAlignedClip(); }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_nav_row(
+        &mut self,
+        nr: Rect,
+        tab: SettingsTab,
+        icon: IconKind,
+        label: &str,
+        active: bool,
+        hovered: bool,
+        right_pad: f32,
+        theme: Theme,
+    ) {
+        if active {
+            fill_rr(&self.dc, nr, 7.0, theme.active_bg);
+        } else if hovered {
+            fill_rr(&self.dc, nr, 7.0, theme.hover_bg);
+        }
+        self.svg.draw(
+            &self.dc,
+            icon,
+            nr.x + 18.0,
+            nr.y + nr.h * 0.5,
+            14.0,
+            if active { theme.icon_primary } else { theme.icon_muted },
+            if active { 1.0 } else { 0.85 },
+        );
+        draw_text_s(
+            &self.dc,
+            label,
+            &self.fmt_nav,
+            Rect { x: nr.x + 36.0, y: nr.y, w: nr.w - right_pad, h: nr.h },
+            if active { theme.text_primary } else { theme.text_secondary },
+        );
+        self.zones.push(HitZone { id: ControlId::Nav(tab), rect: nr });
+    }
+
     fn render_sidebar_features(&mut self, theme: Theme) {
         // Draw the lifted row last, above siblings and their hit zones.
         let mut order = [WidgetKind::Resource; WidgetKind::COUNT];
@@ -2929,22 +2969,12 @@ impl SettingsWindow {
                 WidgetKind::Battery => (SettingsTab::WidgetBattery, IconKind::Power),
                 WidgetKind::Calendar => (SettingsTab::WidgetCalendar, IconKind::Calendar),
             };
-            let lift = if self.sidebar.floating == Some(kind) { self.sidebar.lift } else { 0.0 };
-            let nr = Rect { x: 8.0, y: self.sidebar.y[kind.index()], w: 156.0, h: 30.0 };
+            let lifted = self.sidebar.floating == Some(kind) && self.sidebar.lift > 0.0;
+            let nr = Rect { x: RAIL_ITEM_X, y: self.sidebar.y[kind.index()], w: RAIL_ITEM_W, h: 32.0 };
             let active = self.active_tab == tab;
             let hovered = self.hovered == Some(ControlId::Nav(tab))
                 || self.hovered == Some(ControlId::SidebarGrip(kind));
-            if lift > 0.0 || active {
-                fill_rr(&self.dc, nr, 6.0, theme.active_bg);
-            } else if hovered {
-                fill_rr(&self.dc, nr, 6.0, theme.hover_bg);
-            }
-            self.svg.draw(&self.dc, icon, nr.x + 18.0, nr.y + 15.0, 14.0,
-                if active { theme.accent_hex } else { theme.icon_muted }, 1.0);
-            draw_text_s(&self.dc, kind.label_zh(), &self.fmt_nav,
-                Rect { x: nr.x + 34.0, y: nr.y, w: nr.w - 62.0, h: nr.h },
-                if active { theme.text_primary } else { theme.text_secondary });
-            // Two rounded bars with a generous 26 DIP grab target; fade in/out over 0.2s on hover.
+            self.draw_nav_row(nr, tab, icon, kind.label_zh(), active || lifted, hovered, 64.0, theme);
             let raw_alpha = self.sidebar.grip_alpha[kind.index()];
             if raw_alpha > 0.001 {
                 let eased = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
@@ -2954,10 +2984,9 @@ impl SettingsWindow {
                 };
                 for offset in [-2.0, 2.0] {
                     fill_rr(&self.dc, Rect { x: nr.x + nr.w - 19.0,
-                        y: nr.y + 14.3 + offset, w: 10.0, h: 1.4 }, 0.7, grip_color);
+                        y: nr.y + 15.3 + offset, w: 10.0, h: 1.4 }, 0.7, grip_color);
                 }
             }
-            self.zones.push(HitZone { id: ControlId::Nav(tab), rect: nr });
             self.zones.push(HitZone { id: ControlId::SidebarGrip(kind),
                 rect: Rect { x: nr.x + nr.w - 26.0, y: nr.y, w: 26.0, h: nr.h } });
         }
@@ -3063,81 +3092,32 @@ impl SettingsWindow {
                 theme.window_tint,
             );
 
-            // --- Compact Left Navigation Rail (172 dp) ---
-            let rail_w = 172.0;
-            fill_rr(
-                &self.dc,
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: rail_w,
-                    h: SETTINGS_H_DIP,
-                },
-                0.0,
-                theme.rail_bg,
-            );
+            // --- Floating Inset Sidebar Container (macOS Sequoia / Linear style) ---
+            let rail = Rect { x: RAIL_INSET, y: RAIL_INSET, w: RAIL_W, h: SETTINGS_H_DIP - RAIL_INSET * 2.0 };
+            let (sh1, sh2, rim) = if theme.dark {
+                (rgba(0.0, 0.0, 0.0, 0.16), rgba(0.0, 0.0, 0.0, 0.22), rgba(1.0, 1.0, 1.0, 0.055))
+            } else {
+                (rgba(0.0, 0.0, 0.0, 0.035), rgba(0.0, 0.0, 0.0, 0.055), rgba(0.0, 0.0, 0.0, 0.055))
+            };
+            fill_rr(&self.dc, Rect { x: rail.x - 2.0, y: rail.y + 3.0, w: rail.w + 4.0, h: rail.h + 3.0 }, 14.0, sh1);
+            fill_rr(&self.dc, Rect { x: rail.x - 0.5, y: rail.y + 1.5, w: rail.w + 1.0, h: rail.h + 1.0 }, 12.5, sh2);
+            fill_rr(&self.dc, rail, 12.0, theme.rail_bg);
+            stroke_rr(&self.dc, rail, 12.0, 1.0, rim);
 
             // Draggable top titlebar hit zone
             self.zones.push(HitZone {
                 id: ControlId::TitleBar,
-                rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: SETTINGS_W_DIP - 80.0,
-                    h: 40.0,
-                },
+                rect: Rect { x: 0.0, y: 0.0, w: SETTINGS_W_DIP - 80.0, h: 44.0 },
             });
 
-            // Compact Brand Header inside rail
-            self.svg.draw(
-                &self.dc,
-                IconKind::Brand,
-                28.0,
-                30.0,
-                32.0,
-                theme.accent_hex,
-                1.0,
-            );
-            draw_text_s(
-                &self.dc,
-                "Wacisland",
-                &self.fmt_brand,
-                Rect {
-                    x: 50.0,
-                    y: 14.0,
-                    w: 112.0,
-                    h: 18.0,
-                },
-                theme.text_primary,
-            );
-            draw_text_s(
-                &self.dc,
-                concat!("v", env!("CARGO_PKG_VERSION"), " · Native"),
-                &self.fmt_row_sub,
-                Rect {
-                    x: 50.0,
-                    y: 31.0,
-                    w: 112.0,
-                    h: 14.0,
-                },
-                theme.text_muted,
-            );
+            // Compact Brand Header inside floating rail
+            self.svg.draw(&self.dc, IconKind::Brand, rail.x + 26.0, rail.y + 28.0, 32.0, theme.accent_hex, 1.0);
+            draw_text_s(&self.dc, "Wacisland", &self.fmt_brand, Rect { x: rail.x + 48.0, y: rail.y + 13.0, w: RAIL_W - 58.0, h: 18.0 }, theme.text_primary);
+            draw_text_s(&self.dc, concat!("v", env!("CARGO_PKG_VERSION"), " · Native"), &self.fmt_row_sub, Rect { x: rail.x + 48.0, y: rail.y + 30.0, w: RAIL_W - 58.0, h: 14.0 }, theme.text_muted);
 
             // Section Header: "Wacisland"
-            draw_text_s(
-                &self.dc,
-                "Wacisland",
-                &self.fmt_row_sub,
-                Rect {
-                    x: 14.0,
-                    y: 90.0,
-                    w: rail_w - 28.0,
-                    h: 14.0,
-                },
-                theme.text_muted,
-            );
+            draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 108.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 
-            // Nav items (tight 30dp rows, 5dp radius)
             let nav_items = [
                 (SettingsTab::General, IconKind::Settings, "通用设置"),
                 (SettingsTab::Appearance, IconKind::Palette, "外观与材质"),
@@ -3146,71 +3126,17 @@ impl SettingsWindow {
                 (SettingsTab::About, IconKind::Gauge, "性能与关于"),
             ];
             self.render_search_box(theme);
-            let nav_top = 110.0;
-            let nav_step = 33.0;
+            let nav_top = 128.0;
+            let nav_step = 35.0;
             for (i, (tab, icon, label)) in nav_items.iter().enumerate() {
-                let nr = Rect {
-                    x: 8.0,
-                    y: nav_top + (i as f32) * nav_step,
-                    w: rail_w - 16.0,
-                    h: 30.0,
-                };
-                self.zones.push(HitZone {
-                    id: ControlId::Nav(*tab),
-                    rect: nr,
-                });
+                let nr = Rect { x: RAIL_ITEM_X, y: nav_top + (i as f32) * nav_step, w: RAIL_ITEM_W, h: 32.0 };
                 let active = self.active_tab == *tab;
                 let hovered = self.hovered == Some(ControlId::Nav(*tab));
-                if active {
-                    fill_rr(&self.dc, nr, 6.0, theme.active_bg);
-                } else if hovered {
-                    fill_rr(&self.dc, nr, 6.0, theme.hover_bg);
-                }
-                self.svg.draw(
-                    &self.dc,
-                    *icon,
-                    nr.x + 18.0,
-                    nr.y + nr.h * 0.5,
-                    14.0,
-                    if active {
-                        theme.accent_hex
-                    } else {
-                        theme.icon_muted
-                    },
-                    if active { 1.0 } else { 0.85 },
-                );
-                draw_text_s(
-                    &self.dc,
-                    label,
-                    &self.fmt_nav,
-                    Rect {
-                        x: nr.x + 34.0,
-                        y: nr.y,
-                        w: nr.w - 40.0,
-                        h: nr.h,
-                    },
-                    if active {
-                        theme.text_primary
-                    } else {
-                        theme.text_secondary
-                    },
-                );
+                self.draw_nav_row(nr, *tab, *icon, label, active, hovered, 44.0, theme);
             }
 
-            // Section Header: "功能区" (whitespace separation, zero hairline divider)
-            let feat_header_y = nav_top + (nav_items.len() as f32) * nav_step + 16.0;
-            draw_text_s(
-                &self.dc,
-                "功能区",
-                &self.fmt_row_sub,
-                Rect {
-                    x: 14.0,
-                    y: feat_header_y,
-                    w: rail_w - 28.0,
-                    h: 14.0,
-                },
-                theme.text_muted,
-            );
+            // Section Header: "功能区"
+            draw_text_s(&self.dc, "功能区", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 316.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 
             self.render_sidebar_features(theme);
 
@@ -3263,9 +3189,9 @@ impl SettingsWindow {
                 0.92,
             );
 
-            // --- Right Content Area (tight 18dp horizontal inset) ---
-            let content_x = rail_w + 18.0;
-            let content_w = SETTINGS_W_DIP - content_x - 18.0;
+            // --- Right Content Area (generous 20dp horizontal inset) ---
+            let content_x = RAIL_INSET + RAIL_W + 20.0;
+            let content_w = SETTINGS_W_DIP - content_x - 20.0;
 
             let target_title = self.search_highlight.map(|(index, _, _)| match search::ITEMS[index].1 {
                 "展开延迟" => "展开方式", "收缩延迟" => "收缩方式",
@@ -4756,24 +4682,7 @@ impl SettingsWindow {
             self.dc.PopAxisAlignedClip();
         }
 
-        // Subtle scrollbar thumb when scrollable
-        if self.max_scroll_y > 0.5 {
-            let track_h = view_h - 8.0;
-            let thumb_h = (track_h * (view_h / content_total_h)).clamp(28.0, track_h);
-            let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
-            let thumb_y = view_top + 4.0 + (track_h - thumb_h) * frac;
-            fill_rr(
-                &self.dc,
-                Rect {
-                    x: SETTINGS_W_DIP - 7.0,
-                    y: thumb_y,
-                    w: 3.5,
-                    h: thumb_h,
-                },
-                1.75,
-                theme.hover_bg,
-            );
-        }
+        self.draw_scrollbar_thumb(view_top, view_h, content_total_h, theme);
     }
 
     fn render_layout_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
@@ -5140,23 +5049,7 @@ impl SettingsWindow {
             self.dc.PopAxisAlignedClip();
         }
 
-        if self.max_scroll_y > 0.5 {
-            let track_h = view_h - 8.0;
-            let thumb_h = (track_h * (view_h / content_total_h)).clamp(28.0, track_h);
-            let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
-            let thumb_y = view_top + 4.0 + (track_h - thumb_h) * frac;
-            fill_rr(
-                &self.dc,
-                Rect {
-                    x: SETTINGS_W_DIP - 7.0,
-                    y: thumb_y,
-                    w: 3.5,
-                    h: thumb_h,
-                },
-                1.75,
-                theme.hover_bg,
-            );
-        }
+        self.draw_scrollbar_thumb(view_top, view_h, content_total_h, theme);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5697,67 +5590,13 @@ impl SettingsWindow {
         let tile_h = 40.0;
         let grid_y = style_card.y + 42.0;
         for (idx, style) in ResourceWidgetStyle::ALL.iter().enumerate() {
-            let col = (idx % 2) as f32;
-            let row = (idx / 2) as f32;
             let tr = Rect {
-                x: style_card.x + pad_x + col * (tile_w + gap),
-                y: grid_y + row * (tile_h + gap),
+                x: style_card.x + pad_x + ((idx % 2) as f32) * (tile_w + gap),
+                y: grid_y + ((idx / 2) as f32) * (tile_h + gap),
                 w: tile_w,
                 h: tile_h,
             };
-            let id = ControlId::SelectResourceStyle(*style);
-            if tr.y + tr.h > clip_top && tr.y < clip_bottom {
-                self.zones.push(HitZone { id, rect: tr });
-            }
-            let selected = cfg.resource_style == *style;
-            let hovered = self.hovered == Some(id);
-            fill_rr(
-                &self.dc,
-                tr,
-                6.0,
-                if selected {
-                    theme.active_bg
-                } else if hovered {
-                    theme.hover_bg
-                } else {
-                    theme.pill_bg
-                },
-            );
-            draw_text_s(
-                &self.dc,
-                style.label_zh(),
-                &self.fmt_row_title,
-                Rect {
-                    x: tr.x + 12.0,
-                    y: tr.y + 5.0,
-                    w: tr.w - 32.0,
-                    h: 16.0,
-                },
-                theme.text_primary,
-            );
-            draw_text_s(
-                &self.dc,
-                style.subtitle_zh(),
-                &self.fmt_row_sub,
-                Rect {
-                    x: tr.x + 12.0,
-                    y: tr.y + 22.0,
-                    w: tr.w - 24.0,
-                    h: 14.0,
-                },
-                theme.text_secondary,
-            );
-            if selected {
-                self.svg.draw(
-                    &self.dc,
-                    IconKind::Check,
-                    tr.x + tr.w - 16.0,
-                    tr.y + 14.0,
-                    12.5,
-                    theme.icon_primary,
-                    0.95,
-                );
-            }
+            self.draw_style_tile(tr, ControlId::SelectResourceStyle(*style), style.label_zh(), style.subtitle_zh(), cfg.resource_style == *style, Some((clip_top, clip_bottom)), theme);
         }
 
         // Expanded card layout dropdown
@@ -5823,25 +5662,8 @@ impl SettingsWindow {
             self.dc.PopAxisAlignedClip();
         }
 
-        if self.max_scroll_y > 0.5 {
-            let view_h = clip_bottom - clip_top;
-            let content_h = (total_bottom - clip_top).max(view_h);
-            let track_h = view_h - 8.0;
-            let thumb_h = (track_h * (view_h / content_h)).clamp(28.0, track_h);
-            let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
-            let thumb_y = clip_top + 4.0 + (track_h - thumb_h) * frac;
-            fill_rr(
-                &self.dc,
-                Rect {
-                    x: SETTINGS_W_DIP - 7.0,
-                    y: thumb_y,
-                    w: 3.5,
-                    h: thumb_h,
-                },
-                1.75,
-                theme.hover_bg,
-            );
-        }
+        let view_h = clip_bottom - clip_top;
+        self.draw_scrollbar_thumb(clip_top, view_h, (total_bottom - clip_top).max(view_h), theme);
     }
 
     fn render_network_widget_tab(
@@ -5999,65 +5821,13 @@ impl SettingsWindow {
         let tile_h = 42.0;
         let grid_y = style_card.y + 46.0;
         for (idx, style) in NetworkWidgetStyle::ALL.iter().enumerate() {
-            let col = (idx % 2) as f32;
-            let row = (idx / 2) as f32;
             let tr = Rect {
-                x: style_card.x + pad_x + col * (tile_w + gap),
-                y: grid_y + row * (tile_h + gap),
+                x: style_card.x + pad_x + ((idx % 2) as f32) * (tile_w + gap),
+                y: grid_y + ((idx / 2) as f32) * (tile_h + gap),
                 w: tile_w,
                 h: tile_h,
             };
-            let id = ControlId::SelectNetworkStyle(*style);
-            self.zones.push(HitZone { id, rect: tr });
-            let selected = cfg.network_style == *style;
-            let hovered = self.hovered == Some(id);
-            fill_rr(
-                &self.dc,
-                tr,
-                6.0,
-                if selected {
-                    theme.active_bg
-                } else if hovered {
-                    theme.hover_bg
-                } else {
-                    theme.pill_bg
-                },
-            );
-            draw_text_s(
-                &self.dc,
-                style.label_zh(),
-                &self.fmt_row_title,
-                Rect {
-                    x: tr.x + 12.0,
-                    y: tr.y + 5.0,
-                    w: tr.w - 32.0,
-                    h: 16.0,
-                },
-                theme.text_primary,
-            );
-            draw_text_s(
-                &self.dc,
-                style.subtitle_zh(),
-                &self.fmt_row_sub,
-                Rect {
-                    x: tr.x + 12.0,
-                    y: tr.y + 22.0,
-                    w: tr.w - 24.0,
-                    h: 14.0,
-                },
-                theme.text_secondary,
-            );
-            if selected {
-                self.svg.draw(
-                    &self.dc,
-                    IconKind::Check,
-                    tr.x + tr.w - 16.0,
-                    tr.y + 14.0,
-                    12.5,
-                    theme.icon_primary,
-                    0.95,
-                );
-            }
+            self.draw_style_tile(tr, ControlId::SelectNetworkStyle(*style), style.label_zh(), style.subtitle_zh(), cfg.network_style == *style, None, theme);
         }
 
         // Expanded card layout dropdown
@@ -7477,65 +7247,13 @@ impl SettingsWindow {
         let tile_h = 40.0;
         let grid_y = style_card.y + 44.0;
         for (idx, style) in ClipboardWidgetStyle::ALL.iter().enumerate() {
-            let col = (idx % 2) as f32;
-            let row = (idx / 2) as f32;
             let tr = Rect {
-                x: style_card.x + pad_x + col * (tile_w + gap),
-                y: grid_y + row * (tile_h + gap),
+                x: style_card.x + pad_x + ((idx % 2) as f32) * (tile_w + gap),
+                y: grid_y + ((idx / 2) as f32) * (tile_h + gap),
                 w: tile_w,
                 h: tile_h,
             };
-            let id = ControlId::SelectClipboardStyle(*style);
-            self.zones.push(HitZone { id, rect: tr });
-            let selected = cfg.clipboard_style == *style;
-            let hovered = self.hovered == Some(id);
-            fill_rr(
-                &self.dc,
-                tr,
-                6.0,
-                if selected {
-                    theme.active_bg
-                } else if hovered {
-                    theme.hover_bg
-                } else {
-                    theme.pill_bg
-                },
-            );
-            draw_text_s(
-                &self.dc,
-                style.label_zh(),
-                &self.fmt_row_title,
-                Rect {
-                    x: tr.x + 12.0,
-                    y: tr.y + 5.0,
-                    w: tr.w - 32.0,
-                    h: 16.0,
-                },
-                theme.text_primary,
-            );
-            draw_text_s(
-                &self.dc,
-                style.subtitle_zh(),
-                &self.fmt_row_sub,
-                Rect {
-                    x: tr.x + 12.0,
-                    y: tr.y + 22.0,
-                    w: tr.w - 24.0,
-                    h: 14.0,
-                },
-                theme.text_secondary,
-            );
-            if selected {
-                self.svg.draw(
-                    &self.dc,
-                    IconKind::Check,
-                    tr.x + tr.w - 16.0,
-                    tr.y + 14.0,
-                    12.5,
-                    theme.icon_primary,
-                    0.95,
-                );
-            }
+            self.draw_style_tile(tr, ControlId::SelectClipboardStyle(*style), style.label_zh(), style.subtitle_zh(), cfg.clipboard_style == *style, None, theme);
         }
 
         // Card 3: Expanded layout dropdown
@@ -7704,55 +7422,13 @@ impl SettingsWindow {
         let tile_h = 40.0;
         let grid_y = style_card.y + 44.0;
         for (idx, style) in BatteryWidgetStyle::ALL.iter().enumerate() {
-            let col = (idx % 2) as f32;
-            let row = (idx / 2) as f32;
             let tr = Rect {
-                x: style_card.x + pad_x + col * (tile_w + gap),
-                y: grid_y + row * (tile_h + gap),
+                x: style_card.x + pad_x + ((idx % 2) as f32) * (tile_w + gap),
+                y: grid_y + ((idx / 2) as f32) * (tile_h + gap),
                 w: tile_w,
                 h: tile_h,
             };
-            let id = ControlId::SelectBatteryStyle(*style);
-            self.zones.push(HitZone { id, rect: tr });
-            let selected = cfg.battery_style == *style;
-            let hovered = self.hovered == Some(id);
-            fill_rr(
-                &self.dc,
-                tr,
-                6.0,
-                if selected {
-                    theme.active_bg
-                } else if hovered {
-                    theme.hover_bg
-                } else {
-                    theme.pill_bg
-                },
-            );
-            draw_text_s(
-                &self.dc,
-                style.label_zh(),
-                &self.fmt_row_title,
-                Rect { x: tr.x + 12.0, y: tr.y + 5.0, w: tr.w - 32.0, h: 16.0 },
-                theme.text_primary,
-            );
-            draw_text_s(
-                &self.dc,
-                style.subtitle_zh(),
-                &self.fmt_row_sub,
-                Rect { x: tr.x + 12.0, y: tr.y + 22.0, w: tr.w - 24.0, h: 14.0 },
-                theme.text_secondary,
-            );
-            if selected {
-                self.svg.draw(
-                    &self.dc,
-                    IconKind::Check,
-                    tr.x + tr.w - 16.0,
-                    tr.y + 14.0,
-                    12.5,
-                    theme.icon_primary,
-                    0.95,
-                );
-            }
+            self.draw_style_tile(tr, ControlId::SelectBatteryStyle(*style), style.label_zh(), style.subtitle_zh(), cfg.battery_style == *style, None, theme);
         }
 
         // Card 3: Expanded card layout dropdown
@@ -8465,6 +8141,28 @@ impl SettingsWindow {
                 },
                 if enabled { 0.95 } else { 0.35 },
             );
+        }
+    }
+
+    fn draw_scrollbar_thumb(&self, view_top: f32, view_h: f32, content_h: f32, theme: &Theme) {
+        if self.max_scroll_y <= 0.5 { return; }
+        let track_h = view_h - 8.0;
+        let thumb_h = (track_h * (view_h / content_h)).clamp(28.0, track_h);
+        let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
+        fill_rr(&self.dc, Rect { x: SETTINGS_W_DIP - 7.0, y: view_top + 4.0 + (track_h - thumb_h) * frac, w: 3.5, h: thumb_h }, 1.75, theme.hover_bg);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_style_tile(&mut self, tr: Rect, id: ControlId, title: &str, sub: &str, selected: bool, clip: Option<(f32, f32)>, theme: &Theme) {
+        if clip.is_none_or(|(t, b)| tr.y + tr.h > t && tr.y < b) {
+            self.zones.push(HitZone { id, rect: tr });
+        }
+        let bg = if selected { theme.active_bg } else if self.hovered == Some(id) { theme.hover_bg } else { theme.pill_bg };
+        fill_rr(&self.dc, tr, 6.0, bg);
+        draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: tr.x + 12.0, y: tr.y + 5.0, w: tr.w - 32.0, h: 16.0 }, theme.text_primary);
+        draw_text_s(&self.dc, sub, &self.fmt_row_sub, Rect { x: tr.x + 12.0, y: tr.y + 22.0, w: tr.w - 24.0, h: 14.0 }, theme.text_secondary);
+        if selected {
+            self.svg.draw(&self.dc, IconKind::Check, tr.x + tr.w - 16.0, tr.y + 14.0, 12.5, theme.icon_primary, 0.95);
         }
     }
 
