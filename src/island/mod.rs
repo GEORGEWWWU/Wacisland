@@ -1258,6 +1258,7 @@ impl IslandWindow {
                 self.last_cursor_screen = None;
                 self.renderer.release_hidden_surfaces();
                 self.liquid_glass.release_resources();
+                self.toast_comet.release_swap_chain_target();
                 self.weather_vfx.release_resources();
             }
             unsafe {

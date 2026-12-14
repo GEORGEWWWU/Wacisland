@@ -45,10 +45,6 @@ pub(crate) fn collect_ui_ledges(style: WeatherExpandedStyle, p: Rect) -> [UiLedg
     [top, mk(p.x + pad, p.x + p.w - pad, my, ms, true, false), bot]
 }
 
-// ============================================================================
-// 資料驅動粒子與前景規格表
-// ============================================================================
-
 #[derive(Clone, Copy)] enum PKind { Drift, Star, Rain, Snow }
 #[derive(Clone, Copy)]
 struct PSpec {
@@ -97,7 +93,6 @@ fn run_blended(from: WeatherScene, to: WeatherScene, blend: f32, alpha: f32, mut
     else { f(from, alpha * (1.0 - blend)); f(to, alpha * blend); }
 }
 
-// 第一層：統一背景粒子管線 ＋ 流星 ／ 雷雨分叉閃電
 #[allow(clippy::too_many_arguments)]
 pub fn draw_weather_background_vfx(
     dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush, stroke: Option<&ID2D1StrokeStyle>,
@@ -206,7 +201,6 @@ unsafe fn draw_storm_bolt(c: &DrawCtx<'_>) {
     }
 }
 
-// 第二層：統一前景 UI 邊緣互動管線（掃光／附著珠枕／撞擊水花雪塵）
 #[allow(clippy::too_many_arguments)]
 pub fn draw_weather_foreground_vfx(
     dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush, stroke: Option<&ID2D1StrokeStyle>,

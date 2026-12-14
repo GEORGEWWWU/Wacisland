@@ -5338,7 +5338,6 @@ impl WidgetRenderer {
             }
         }
 
-        // 3. 全 9 場景前景 UI 邊緣物理碰撞與光影互動層（掃光、月光邊、微風、冷凝珠、雨滴濺花、積雪枕）
         crate::weather_vfx::d2d::draw_weather_foreground_vfx(
             dc,
             brush,

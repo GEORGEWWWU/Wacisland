@@ -117,8 +117,6 @@ impl CachedPairQuery {
 pub struct TrackQuery {
     pub clean_title: String,
     pub clean_artist: String,
-    #[allow(dead_code)]
-    pub clean_album: String,
     pub duration_secs: f64,
     pub is_browser: bool,
     pub artist_is_channel: bool,
@@ -930,7 +928,6 @@ pub fn build_track_query_for_app(
         );
     }
 
-    let clean_album = album.trim().to_string();
     let dur = if duration_secs.is_finite() && duration_secs > 1.0 {
         duration_secs
     } else {
@@ -942,12 +939,11 @@ pub fn build_track_query_for_app(
     for (t, a) in &alt_pairs {
         alt_caches.push(CachedPairQuery::build(t, a));
     }
-    let norm_album = normalize_token(&clean_album);
+    let norm_album = normalize_token(album.trim());
 
     TrackQuery {
         clean_title,
         clean_artist,
-        clean_album,
         duration_secs: dur,
         is_browser,
         artist_is_channel,

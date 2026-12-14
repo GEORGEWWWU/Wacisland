@@ -139,12 +139,18 @@ impl ToastCometRenderer {
                 self.pipeline_failed = true;
                 return false;
             }
+            let (Some(vs), Some(ps), Some(cbuffer), Some(rasterizer), Some(blend)) =
+                (vs, ps, cbuffer, rasterizer, blend)
+            else {
+                self.pipeline_failed = true;
+                return false;
+            };
             self.pipeline = Some(CometPipeline {
-                vs: vs.unwrap(),
-                ps: ps.unwrap(),
-                cbuffer: cbuffer.unwrap(),
-                rasterizer: rasterizer.unwrap(),
-                blend: blend.unwrap(),
+                vs,
+                ps,
+                cbuffer,
+                rasterizer,
+                blend,
                 last_cb: None,
             });
             true
@@ -221,8 +227,8 @@ impl ToastCometRenderer {
         elapsed_s: f32,
     ) -> bool {
         let t = progress.clamp(0.0, 1.0);
-        let fade_in = smoothstep(0.0, 0.07, t);
-        let fade_out = 1.0 - smoothstep(0.88, 1.0, t);
+        let fade_in = crate::physics::smoothstep(0.0, 0.07, t);
+        let fade_out = 1.0 - crate::physics::smoothstep(0.88, 1.0, t);
         let env = fade_in * fade_out;
         if env <= 0.002 || pill_dip.w < 24.0 || pill_dip.h < 16.0 {
             return false;
@@ -248,7 +254,7 @@ impl ToastCometRenderer {
 
         let gap_px = 1.9 * scale;
         let (head_u, speed_norm) = cubic_bezier_single_hump(t);
-        let tail_frac = 0.34 * smoothstep(0.0, 0.14, t) * (1.0 + 0.18 * speed_norm);
+        let tail_frac = 0.34 * crate::physics::smoothstep(0.0, 0.14, t) * (1.0 + 0.18 * speed_norm);
         let (hx_rel, hy_rel) = sample_rrect_rel_cw(half_w + gap_px, half_h + gap_px, corner_r + gap_px, head_u);
 
         let constants = CometConstants {
@@ -316,11 +322,6 @@ impl ToastCometRenderer {
             true
         }
     }
-}
-
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 pub fn cubic_bezier_single_hump(t: f32) -> (f32, f32) {
