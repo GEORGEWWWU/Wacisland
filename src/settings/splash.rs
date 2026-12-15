@@ -25,13 +25,13 @@ use crate::xiaoyu::motion::{XiaoyuChatWave, XiaoyuFrame};
 use crate::xiaoyu::render::XiaoyuRenderer;
 use crate::xiaoyu::rig::{HandTarget, RigPoseTarget, XiaoyuRig};
 
-pub const SPLASH_MAIN_SECS: f32 = 1.20;
+pub const SPLASH_MAIN_SECS: f32 = 2.00;
 pub const SPLASH_FADE_SECS: f32 = 0.20;
 pub const SPLASH_TOTAL_SECS: f32 = SPLASH_MAIN_SECS + SPLASH_FADE_SECS;
 
-const LAND_AT_SECS: f32 = SPLASH_MAIN_SECS * 0.40; // 0.48s
-const TITLE_IN_END_SECS: f32 = 0.74;
-const SHEEN_END_SECS: f32 = 1.16;
+const LAND_AT_SECS: f32 = SPLASH_MAIN_SECS * 0.40; // 0.80s
+const TITLE_IN_END_SECS: f32 = 1.16;
+const SHEEN_END_SECS: f32 = 1.88;
 
 const XIAOYU_UNIT_DIP: f32 = 34.0;
 const LAND_X: f32 = SETTINGS_W_DIP * 0.5;
@@ -84,14 +84,14 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
     let mut shadow_alpha = 0.0_f32;
     let mut shadow_scale = 0.5_f32;
 
-    if t < 0.20 {
+    if t < 0.34 {
         // Beat 1A: Peek from top-left corner, hands gripping left/top window edges, rapid eye darts.
-        let pop = ease_out_back(t / 0.068);
+        let pop = ease_out_back(t / 0.11);
         pose.body_x = lerp(-28.0, 58.0, pop);
         pose.body_y = lerp(-26.0, 52.0, pop);
-        pose.body_rot = lerp(0.54, 0.42, clamp01(t / 0.068));
-        pose.body_sx = lerp(0.92, 1.02, clamp01(t / 0.068));
-        pose.body_sy = lerp(1.08, 0.98, clamp01(t / 0.068));
+        pose.body_rot = lerp(0.54, 0.42, clamp01(t / 0.11));
+        pose.body_sx = lerp(0.92, 1.02, clamp01(t / 0.11));
+        pose.body_sy = lerp(1.08, 0.98, clamp01(t / 0.11));
 
         // Left hand clings to left window edge; right hand clings to top window edge.
         pose.left_hand = HandTarget {
@@ -110,14 +110,14 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
         };
 
         // Rapid curious eye-darts scanning the window before leaping.
-        if t < 0.070 {
+        if t < 0.115 {
             pose.gaze_x = 0.45;
             pose.gaze_y = 0.45;
-        } else if t < 0.115 {
+        } else if t < 0.190 {
             pose.gaze_x = 0.95;
             pose.gaze_y = 0.38;
             pose.body_rot = 0.45;
-        } else if t < 0.160 {
+        } else if t < 0.265 {
             pose.gaze_x = -0.62;
             pose.gaze_y = 0.56;
             pose.body_rot = 0.37;
@@ -126,9 +126,9 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
             pose.gaze_y = 0.74;
             pose.body_rot = 0.44;
         }
-    } else if t < 0.24 {
+    } else if t < 0.41 {
         // Beat 1B-1: Quick Disney anticipation crouch pushing off the top-left corner.
-        let u = ease_out_quad((t - 0.20) / 0.04);
+        let u = ease_out_quad((t - 0.34) / 0.07);
         pose.body_x = lerp(58.0, 44.0, u);
         pose.body_y = lerp(52.0, 42.0, u);
         pose.body_rot = lerp(0.44, 0.52, u);
@@ -139,9 +139,9 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
         pose.left_hand = HandTarget { dx: -0.14, dy: 0.36, rot: 0.36, sx: 0.92, sy: 1.10 };
         pose.right_hand = HandTarget { dx: -0.34, dy: -1.16, rot: -0.18, sx: 1.10, sy: 0.92 };
         expr = Expression::Happy;
-    } else if t < 0.37 {
+    } else if t < 0.62 {
         // Beat 1B-2: Joyful parabolic leap from corner to center landing spot above title.
-        let u = clamp01((t - 0.24) / 0.13);
+        let u = clamp01((t - 0.41) / 0.21);
         let arc = (u * PI).sin();
         pose.body_x = lerp(44.0, LAND_X, ease_out_quad(u));
         pose.body_y = lerp(42.0, LAND_Y, u * u) - 122.0 * arc;
@@ -169,8 +169,8 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
         // Beat 1C: Juicy Q-bounce landing squash -> elastic rebound -> planted settle at 40%.
         pose.body_x = LAND_X;
         expr = Expression::Happy;
-        if t < 0.405 {
-            let u = ease_out_quad((t - 0.37) / 0.035);
+        if t < 0.68 {
+            let u = ease_out_quad((t - 0.62) / 0.06);
             pose.body_sx = lerp(1.0, 1.32, u);
             pose.body_sy = lerp(1.0, 0.72, u);
             pose.body_y = LAND_Y + (1.0 - pose.body_sy) * XIAOYU_UNIT_DIP * 0.92;
@@ -179,8 +179,8 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
             pose.right_hand = HandTarget { dx: 0.24 * u, dy: 0.30 * u, rot: -0.28 * u, ..Default::default() };
             shadow_alpha = lerp(0.55, 1.0, u);
             shadow_scale = lerp(0.88, 1.24, u);
-        } else if t < 0.448 {
-            let u = clamp01((t - 0.405) / 0.043);
+        } else if t < 0.75 {
+            let u = clamp01((t - 0.68) / 0.07);
             let hop = (u * PI).sin();
             pose.body_sx = lerp(1.32, 0.88, ease_out_quad(u));
             pose.body_sy = lerp(0.72, 1.15, ease_out_quad(u));
@@ -190,7 +190,7 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
             shadow_alpha = 1.0 - 0.28 * hop;
             shadow_scale = lerp(1.24, 0.84, hop);
         } else {
-            let u = ease_out_cubic((t - 0.448) / (LAND_AT_SECS - 0.448));
+            let u = ease_out_cubic((t - 0.75) / (LAND_AT_SECS - 0.75));
             let cushion = (u * PI).sin() * 0.05;
             pose.body_sx = lerp(0.88, 1.0, u) + cushion;
             pose.body_sy = lerp(1.15, 1.0, u) - cushion;
@@ -204,8 +204,8 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
         shadow_alpha = 0.92;
         shadow_scale = 1.0;
 
-        if t < 0.58 {
-            let r = ease_out_back((t - LAND_AT_SECS) / 0.10);
+        if t < 0.96 {
+            let r = ease_out_back((t - LAND_AT_SECS) / 0.16);
             let rc = clamp01(r);
             expr = Expression::BigSmile;
             pose.body_y = LAND_Y - 2.6 * rc;
@@ -226,9 +226,9 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
                 rot: -0.52 * r,
                 ..Default::default()
             };
-        } else if t < 1.02 {
+        } else if t < 1.72 {
             // Exactly two crisp, lively waves with organic right-side torso stretch & subtle head sway.
-            let w = clamp01((t - 0.58) / 0.44);
+            let w = clamp01((t - 0.96) / 0.76);
             let wave = (w * 2.0 * TAU).sin();
             let bob = (w * 2.0 * TAU).cos().abs();
             expr = Expression::BigSmile;
@@ -253,9 +253,9 @@ fn sample_recorded_greeting(t: f32) -> RecordedSample {
             };
         } else {
             // Smoothly lower hand and relax torso stretch back into poised standing stance.
-            let ret = ease_in_out_cubic((t - 1.02) / (SPLASH_MAIN_SECS - 1.02));
+            let ret = ease_in_out_cubic((t - 1.72) / (SPLASH_MAIN_SECS - 1.72));
             let inv = 1.0 - ret;
-            expr = if t < 1.08 { Expression::BigSmile } else { Expression::Happy };
+            expr = if t < 1.82 { Expression::BigSmile } else { Expression::Happy };
             pose.body_y = LAND_Y - 2.6 * inv;
             pose.body_rot = -0.095 * inv;
             pose.body_shear_y = -0.135 * inv;
@@ -444,7 +444,7 @@ impl SettingsSplash {
             visible: true,
             rig: solved,
             expression: self.expr.current,
-            eye_openness: if t_main < 0.48 { 1.0 } else { self.expr.eye_openness },
+            eye_openness: if t_main < LAND_AT_SECS { 1.0 } else { self.expr.eye_openness },
             vfx_time: self.expr.vfx_time,
             vfx_pop: self.expr.vfx_pop(),
             greeting: None,
@@ -455,7 +455,7 @@ impl SettingsSplash {
         self.renderer.draw(dc, &brush, &frame, is_dark, alpha);
 
         // 3. Extra cheerful Disney sparkle stars popping around Xiaoyu while waving.
-        if t_main >= LAND_AT_SECS && t_main <= 1.14 {
+        if t_main >= LAND_AT_SECS && t_main <= 1.90 {
             self.draw_greeting_sparkles(dc, &brush, t_main, solved.body_center, is_dark, alpha);
         }
 
@@ -479,9 +479,9 @@ impl SettingsSplash {
         };
         let specs: [(f32, f32, f32, f32, f32, bool); 3] = [
             // (start_t, dur, dx, dy, max_r, is_gold)
-            (0.50, 0.54, -56.0, -44.0, 9.5, true),
-            (0.60, 0.48, 66.0, -64.0, 8.0, false),
-            (0.72, 0.40, -40.0, -68.0, 6.2, true),
+            (0.84, 0.88, -56.0, -44.0, 9.5, true),
+            (1.00, 0.78, 66.0, -64.0, 8.0, false),
+            (1.20, 0.66, -40.0, -68.0, 6.2, true),
         ];
         unsafe {
             let mut prev = Matrix3x2::default();
@@ -547,9 +547,9 @@ impl SettingsSplash {
         };
 
         let base_col = if is_dark {
-            rgba(0.84, 0.87, 0.93, 0.94 * title_alpha)
+            rgba(0.66, 0.70, 0.78, 0.96 * title_alpha)
         } else {
-            rgba(0.11, 0.12, 0.15, 0.96 * title_alpha)
+            rgba(0.10, 0.11, 0.14, 0.97 * title_alpha)
         };
         let _ = &self.title_fmt;
         unsafe {
@@ -562,7 +562,7 @@ impl SettingsSplash {
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
 
-            // Single 45-degree mirror sheen sweep across the stabilized text glyphs.
+            // Single high-intensity 45-degree mirror sheen sweep (wide luminous glow + razor-bright core).
             if t_main >= TITLE_IN_END_SECS && t_main <= SHEEN_END_SECS {
                 let s = clamp01((t_main - TITLE_IN_END_SECS) / (SHEEN_END_SECS - TITLE_IN_END_SECS));
                 let sweep = ease_in_out_cubic(s);
@@ -571,39 +571,53 @@ impl SettingsSplash {
                 if sa > 0.01 {
                     let text_left = (SETTINGS_W_DIP - self.title_text_w) * 0.5;
                     let text_cy = origin.y + TITLE_H * 0.5;
-                    let band_half = 36.0_f32;
-                    let pad = band_half + TITLE_H * 0.65;
+                    let pad = 56.0 + TITLE_H * 0.70;
                     let cx = lerp(text_left - pad, text_left + self.title_text_w + pad, sweep);
-                    let dx = band_half * FRAC_1_SQRT_2;
-                    let dy = band_half * FRAC_1_SQRT_2;
-                    let peak = if is_dark { 1.0 } else { 0.94 };
-                    let stops = [
-                        D2D1_GRADIENT_STOP { position: 0.00, color: rgba(1.0, 1.0, 1.0, 0.0) },
-                        D2D1_GRADIENT_STOP { position: 0.28, color: rgba(1.0, 1.0, 1.0, 0.14 * sa) },
-                        D2D1_GRADIENT_STOP { position: 0.45, color: rgba(1.0, 1.0, 1.0, 0.86 * peak * sa) },
-                        D2D1_GRADIENT_STOP { position: 0.50, color: rgba(1.0, 1.0, 1.0, peak * sa) },
-                        D2D1_GRADIENT_STOP { position: 0.55, color: rgba(1.0, 1.0, 1.0, 0.86 * peak * sa) },
-                        D2D1_GRADIENT_STOP { position: 0.72, color: rgba(1.0, 1.0, 1.0, 0.14 * sa) },
-                        D2D1_GRADIENT_STOP { position: 1.00, color: rgba(1.0, 1.0, 1.0, 0.0) },
+
+                    let passes: [(f32, [D2D1_GRADIENT_STOP; 5]); 2] = [
+                        (
+                            56.0,
+                            [
+                                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(1.0, 1.0, 1.0, 0.0) },
+                                D2D1_GRADIENT_STOP { position: 0.28, color: rgba(0.92, 0.97, 1.0, 0.34 * sa) },
+                                D2D1_GRADIENT_STOP { position: 0.50, color: rgba(1.0, 1.0, 1.0, 0.88 * sa) },
+                                D2D1_GRADIENT_STOP { position: 0.72, color: rgba(0.92, 0.97, 1.0, 0.34 * sa) },
+                                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(1.0, 1.0, 1.0, 0.0) },
+                            ],
+                        ),
+                        (
+                            22.0,
+                            [
+                                D2D1_GRADIENT_STOP { position: 0.00, color: rgba(1.0, 1.0, 1.0, 0.0) },
+                                D2D1_GRADIENT_STOP { position: 0.32, color: rgba(1.0, 1.0, 1.0, 0.92 * sa) },
+                                D2D1_GRADIENT_STOP { position: 0.50, color: rgba(1.0, 1.0, 1.0, 1.00 * sa) },
+                                D2D1_GRADIENT_STOP { position: 0.68, color: rgba(1.0, 1.0, 1.0, 0.92 * sa) },
+                                D2D1_GRADIENT_STOP { position: 1.00, color: rgba(1.0, 1.0, 1.0, 0.0) },
+                            ],
+                        ),
                     ];
-                    if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                        dc,
-                        &stops,
-                        D2D1_GAMMA_2_2,
-                        D2D1_EXTEND_MODE_CLAMP,
-                    ) {
-                        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: D2D_POINT_2F { x: cx - dx, y: text_cy - dy },
-                            endPoint: D2D_POINT_2F { x: cx + dx, y: text_cy + dy },
-                        };
-                        if let Ok(sheen_brush) = dc.CreateLinearGradientBrush(&props, None, &sc) {
-                            ID2D1RenderTarget::DrawTextLayout(
-                                dc,
-                                origin,
-                                &self.title_layout,
-                                &sheen_brush,
-                                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                            );
+                    for (band_half, stops) in passes {
+                        let dx = band_half * FRAC_1_SQRT_2;
+                        let dy = band_half * FRAC_1_SQRT_2;
+                        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                            dc,
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        ) {
+                            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: D2D_POINT_2F { x: cx - dx, y: text_cy - dy },
+                                endPoint: D2D_POINT_2F { x: cx + dx, y: text_cy + dy },
+                            };
+                            if let Ok(sheen_brush) = dc.CreateLinearGradientBrush(&props, None, &sc) {
+                                ID2D1RenderTarget::DrawTextLayout(
+                                    dc,
+                                    origin,
+                                    &self.title_layout,
+                                    &sheen_brush,
+                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                );
+                            }
                         }
                     }
                 }
@@ -650,18 +664,18 @@ mod tests {
 
     #[test]
     fn splash_timeline_hits_landing_wave_and_fade_milestones() {
-        let peek = sample_recorded_greeting(0.10);
+        let peek = sample_recorded_greeting(0.18);
         assert!(peek.pose.body_x < 100.0 && peek.pose.body_y < 100.0);
         assert_eq!(peek.expr, Expression::Curious);
 
-        let squash = sample_recorded_greeting(0.40);
+        let squash = sample_recorded_greeting(0.67);
         assert!(squash.pose.body_sx > 1.20 && squash.pose.body_sy < 0.80);
 
         let landed = sample_recorded_greeting(LAND_AT_SECS);
         assert!((landed.pose.body_x - LAND_X).abs() < 0.1);
         assert!((landed.pose.body_y - LAND_Y).abs() < 0.5);
 
-        let wave = sample_recorded_greeting(0.70);
+        let wave = sample_recorded_greeting(1.15);
         assert_eq!(wave.expr, Expression::BigSmile);
         assert!(wave.pose.body_shear_y < -0.08, "expected right-side torso stretch while waving");
         assert!(wave.pose.right_hand.dy < -1.0, "expected raised right hand while waving");
