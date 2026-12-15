@@ -57,9 +57,9 @@ impl GlassMaterial {
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Solid => "纯色填充，零合成开销",
-            Self::Acrylic => "Win10/11 实时磨砂模糊",
-            Self::LiquidGlass => "真实边缘折射与高光",
+            Self::Solid => "简洁纯色，极致省电",
+            Self::Acrylic => "细腻磨砂，透出桌面背景",
+            Self::LiquidGlass => "玻璃折射，灵动高光",
         }
     }
 }

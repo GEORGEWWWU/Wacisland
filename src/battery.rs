@@ -27,16 +27,16 @@ impl BatteryWidgetStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::RingPercent => "电量环 + 数值（默认）",
+            Self::RingPercent => "电量环 + 数值",
             Self::CapsulePercent => "电池胶囊 + 数值",
-            Self::DualRings => "双设备微环",
+            Self::DualRings => "双设备电量环",
         }
     }
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::RingPercent => "语义色微环配清晰百分比，最省宽度",
-            Self::CapsulePercent => "经典横向电池填充与充电闪电",
+            Self::RingPercent => "彩色电量环配百分比，最省宽度",
+            Self::CapsulePercent => "横向电池图标搭配充电闪电",
             Self::DualRings => "同时展示两台主力或低电设备",
         }
     }
@@ -55,7 +55,7 @@ impl BatteryExpandedStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::QuadRings => "四联电量环（默认）",
+            Self::QuadRings => "四联电量环",
             Self::DetailList => "设备详情列表",
             Self::HeroSplit => "主从聚焦卡",
         }

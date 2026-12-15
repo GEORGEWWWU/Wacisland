@@ -21,9 +21,9 @@ impl WeatherProvider {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::OpenMeteo => "Open-Meteo（免费免密钥）",
-            Self::QWeather => "和风天气（需填写 Key）",
-            Self::OpenWeatherMap => "OpenWeatherMap（付费/需 Key）",
+            Self::OpenMeteo => "Open-Meteo 免费",
+            Self::QWeather => "和风天气",
+            Self::OpenWeatherMap => "OpenWeatherMap",
         }
     }
 }
@@ -52,7 +52,7 @@ impl WeatherPrimaryLayout {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::IconTemp => "图标 + 温度（默认）",
+            Self::IconTemp => "图标 + 温度",
             Self::CityTemp => "城市 + 温度",
             Self::IconCityTemp => "图标 + 城市 + 温度",
             Self::CondTemp => "天气 + 温度",
@@ -88,8 +88,8 @@ impl WeatherExtraMetric {
     pub fn label_zh(self) -> &'static str {
         match self {
             Self::None => "无附加数据",
-            Self::Humidity => "附加湿度（%）",
-            Self::WindSpeed => "附加风速（km/h）",
+            Self::Humidity => "附加湿度",
+            Self::WindSpeed => "附加风速",
             Self::FeelsLike => "附加体感温度",
             Self::HumidityAndWind => "湿度 + 风速",
         }
@@ -130,9 +130,9 @@ impl WeatherExpandedStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Atmosphere => "逐时气象卡",
-            Self::Hourly => "多日温差趋势卡（默认）",
-            Self::Detailed => "沉浸气象宫格",
+            Self::Atmosphere => "逐时天气卡",
+            Self::Hourly => "多日趋势卡",
+            Self::Detailed => "实况宫格卡",
         }
     }
 }

@@ -214,12 +214,12 @@ impl ResourceWidgetStyle {
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Rings => "三联环首字母指示与百分比",
-            Self::Stacked => "上下双行标签与自适应数字",
-            Self::Bars => "水平微进度条与清晰数值",
-            Self::Compact => "极窄首字母徽标与单行数值",
-            Self::CoreMatrix => "每个逻辑处理器一列灯",
-            Self::CpuPulse => "占用率与实时负载曲线",
+            Self::Rings => "圆环进度搭配占用百分比",
+            Self::Stacked => "上下双行展示标签与数值",
+            Self::Bars => "横向进度条搭配清晰数值",
+            Self::Compact => "窄徽标配单行数字，最省宽度",
+            Self::CoreMatrix => "每个处理器核心显示一列柱状灯",
+            Self::CpuPulse => "占用率搭配实时跳动曲线",
         }
     }
 }
@@ -266,9 +266,9 @@ impl ResourceExpandedStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::TriRings => "光影三联卡（默认）",
+            Self::TriRings => "三联卡片",
             Self::CoreWave => "核心矩阵 + 实时曲线",
-            Self::MetricBars => "三环光影仪表",
+            Self::MetricBars => "三环仪表",
         }
     }
 }
@@ -285,9 +285,9 @@ impl NetworkExpandedStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::LiveGraph => "双擎流光卡（默认）",
-            Self::DualCards => "全景波形仪表",
-            Self::CompactStats => "极简速率 + 吞吐条",
+            Self::LiveGraph => "双卡波形",
+            Self::DualCards => "全景波形",
+            Self::CompactStats => "极简速率 + 进度条",
         }
     }
 }

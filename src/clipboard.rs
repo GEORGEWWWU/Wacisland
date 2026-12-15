@@ -46,7 +46,7 @@ impl ClipboardWidgetStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::MinimalBadge => "极简计数胶囊（默认）",
+            Self::MinimalBadge => "极简计数",
             Self::IconCount => "图标 + 计数",
             Self::IconPreview => "图标 + 短摘要",
         }
@@ -54,9 +54,9 @@ impl ClipboardWidgetStyle {
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::MinimalBadge => "纯平面计数微胶囊，最省宽度",
-            Self::IconCount => "黑白极简图标与历史条数",
-            Self::IconPreview => "图标与最新一条极短预览",
+            Self::MinimalBadge => "只显示条数，最省宽度",
+            Self::IconCount => "图标搭配历史记录条数",
+            Self::IconPreview => "图标搭配最新一条简短预览",
         }
     }
 }
@@ -73,8 +73,8 @@ impl ClipboardExpandedStyle {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::FlatList => "极简列表（默认）",
-            Self::FlatGrid => "三列平面卡",
+            Self::FlatList => "极简列表",
+            Self::FlatGrid => "三列卡片",
         }
     }
 }
