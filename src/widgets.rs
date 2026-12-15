@@ -1559,32 +1559,40 @@ pub fn measure_widget_width(
     calendar: &CalendarSnapshot,
 ) -> f32 {
     match kind {
-        WidgetKind::Resource => match cfg.resource_style {
-            ResourceWidgetStyle::CoreMatrix => 92.0,
-            ResourceWidgetStyle::CpuPulse => 82.0,
-            _ => {
-                let count = (cfg.resource_show_cpu as usize)
-                    + (cfg.resource_show_gpu as usize)
-                    + (cfg.resource_show_ram as usize);
-                if count == 0 {
-                    return 0.0;
-                }
-                let per_item = match cfg.resource_style {
-                    ResourceWidgetStyle::Rings => 47.0,
-                    ResourceWidgetStyle::Stacked => 32.0,
-                    ResourceWidgetStyle::Bars => 53.0,
-                    ResourceWidgetStyle::Compact => 40.5,
-                    ResourceWidgetStyle::CoreMatrix | ResourceWidgetStyle::CpuPulse => 0.0,
-                };
-                let gap = if count > 1 {
-                    3.5 * ((count - 1) as f32)
-                } else {
-                    0.0
-                };
-                per_item * (count as f32) + gap
+        WidgetKind::Resource => {
+            if !cfg.resource_widget_enabled {
+                return 0.0;
             }
-        },
+            match cfg.resource_style {
+                ResourceWidgetStyle::CoreMatrix => 92.0,
+                ResourceWidgetStyle::CpuPulse => 82.0,
+                _ => {
+                    let count = (cfg.resource_show_cpu as usize)
+                        + (cfg.resource_show_gpu as usize)
+                        + (cfg.resource_show_ram as usize);
+                    if count == 0 {
+                        return 0.0;
+                    }
+                    let per_item = match cfg.resource_style {
+                        ResourceWidgetStyle::Rings => 47.0,
+                        ResourceWidgetStyle::Stacked => 32.0,
+                        ResourceWidgetStyle::Bars => 53.0,
+                        ResourceWidgetStyle::Compact => 40.5,
+                        ResourceWidgetStyle::CoreMatrix | ResourceWidgetStyle::CpuPulse => 0.0,
+                    };
+                    let gap = if count > 1 {
+                        3.5 * ((count - 1) as f32)
+                    } else {
+                        0.0
+                    };
+                    per_item * (count as f32) + gap
+                }
+            }
+        }
         WidgetKind::Network => {
+            if !cfg.network_widget_enabled {
+                return 0.0;
+            }
             let has_dl = cfg.network_show_download;
             let has_ul = cfg.network_show_upload;
             if !has_dl && !has_ul {
@@ -1625,11 +1633,11 @@ pub fn measure_widget_width(
                 cfg.weather_extra_metric,
             );
             let icon_w = if cfg.weather_primary_layout.shows_icon() {
-                16.5
+                18.5
             } else {
                 0.0
             };
-            (icon_w + estimate_weather_text_width(&text) + 2.0).clamp(28.0, 210.0)
+            (icon_w + estimate_weather_text_width(&text) + 3.0).max(28.0)
         }
         WidgetKind::Clipboard => {
             if !cfg.clipboard_widget_enabled {
@@ -1657,7 +1665,7 @@ pub fn measure_widget_width(
                 ClipboardWidgetStyle::IconPreview => {
                     let prev = clipboard.latest_compact_preview();
                     let label = if prev.is_empty() { "空" } else { prev };
-                    (15.0 + estimate_weather_text_width(label) + 2.0).clamp(28.0, 68.0)
+                    (16.5 + estimate_weather_text_width(label) + 3.0).clamp(28.0, 180.0)
                 }
             }
         }
@@ -1680,14 +1688,57 @@ pub fn measure_widget_width(
             } else {
                 calendar.compact_label.as_str()
             };
-            let title_w = estimate_calendar_text_width(lbl).min(72.0);
+            let title_w = estimate_calendar_text_width(lbl);
             if calendar.compact_suffix.is_empty() {
-                (title_w + 6.0).clamp(38.0, 90.0)
+                (title_w + 6.0).clamp(38.0, 220.0)
             } else {
                 let suf_w = estimate_calendar_text_width(&calendar.compact_suffix);
-                (title_w + 5.0 + suf_w + 6.0).clamp(52.0, 134.0)
+                (title_w + 5.0 + suf_w + 6.0).clamp(52.0, 220.0)
             }
         }
+    }
+}
+
+pub fn measure_widgets_content_width_from(
+    cfg: &AppConfig,
+    widths: &[f32; WidgetKind::COUNT],
+) -> f32 {
+    let mut total = 0.0f32;
+    let mut count = 0usize;
+    for kind in visible_widgets(cfg).into_iter().flatten() {
+        let w = widths[kind.index()];
+        if w > 0.0 {
+            if count > 0 {
+                total += WIDGET_ITEM_GAP;
+            }
+            total += w;
+            count += 1;
+        }
+    }
+    total
+}
+
+pub fn measure_widgets_extension_width_from(
+    cfg: &AppConfig,
+    widths: &[f32; WidgetKind::COUNT],
+) -> f32 {
+    let content = measure_widgets_content_width_from(cfg, widths);
+    if content <= 0.0 {
+        0.0
+    } else {
+        WIDGET_STRIP_LEADING_GAP + content + WIDGET_STRIP_RIGHT_PAD
+    }
+}
+
+pub fn measure_widgets_standalone_width_from(
+    cfg: &AppConfig,
+    widths: &[f32; WidgetKind::COUNT],
+) -> f32 {
+    let content = measure_widgets_content_width_from(cfg, widths);
+    if content <= 0.0 {
+        0.0
+    } else {
+        (content + WIDGET_STRIP_RIGHT_PAD * 2.0).max(80.0)
     }
 }
 
@@ -1723,20 +1774,6 @@ pub fn measure_widgets_extension_width(
         0.0
     } else {
         WIDGET_STRIP_LEADING_GAP + content + WIDGET_STRIP_RIGHT_PAD
-    }
-}
-
-pub fn measure_widgets_standalone_width(
-    cfg: &AppConfig,
-    weather: &WeatherData,
-    clipboard: &ClipboardSnapshot,
-    calendar: &CalendarSnapshot,
-) -> f32 {
-    let content = measure_widgets_content_width(cfg, weather, clipboard, calendar);
-    if content <= 0.0 {
-        0.0
-    } else {
-        (content + WIDGET_STRIP_RIGHT_PAD * 2.0).max(80.0)
     }
 }
 
@@ -1830,12 +1867,28 @@ impl WidgetAnimator {
             || self.opacity_springs.iter().any(|s| s.is_active(0.005))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn update(
         &mut self,
         cfg: &AppConfig,
         weather: &WeatherData,
         clipboard: &ClipboardSnapshot,
         calendar: &CalendarSnapshot,
+        side_mode: bool,
+        standalone_mode: bool,
+        dt: f32,
+        motion_enabled: bool,
+    ) -> (WidgetAnimFrame, bool) {
+        let widths = std::array::from_fn(|i| {
+            measure_widget_width(cfg, WidgetKind::ALL[i], weather, clipboard, calendar)
+        });
+        self.update_with_widths(cfg, &widths, side_mode, standalone_mode, dt, motion_enabled)
+    }
+
+    pub fn update_with_widths(
+        &mut self,
+        cfg: &AppConfig,
+        widths: &[f32; WidgetKind::COUNT],
         side_mode: bool,
         standalone_mode: bool,
         dt: f32,
@@ -1849,12 +1902,12 @@ impl WidgetAnimator {
         let mut count = 0usize;
         if !side_mode {
             for kind in visible_widgets(cfg).into_iter().flatten() {
-                let w = measure_widget_width(cfg, kind, weather, clipboard, calendar);
+                let i = kind.index();
+                let w = widths[i];
                 if w > 0.0 {
                     if count > 0 {
                         cursor += WIDGET_ITEM_GAP;
                     }
-                    let i = kind.index();
                     target_visible[i] = true;
                     target_x[i] = cursor;
                     target_w[i] = w;
@@ -2071,6 +2124,7 @@ pub struct WidgetRenderer {
     cache_px_size: (u32, u32),
     cache_dip_size: (f32, f32),
     cache_key: u64,
+    compact_w_cache: [(u64, f32); WidgetKind::COUNT],
 }
 
 impl WidgetRenderer {
@@ -2284,7 +2338,211 @@ impl WidgetRenderer {
             cache_px_size: (0, 0),
             cache_dip_size: (0.0, 0.0),
             cache_key: 0,
+            compact_w_cache: [(0, 0.0); WidgetKind::COUNT],
         })
+    }
+
+    pub fn measure_compact_widths(
+        &mut self,
+        cfg: &AppConfig,
+        snap: &WidgetSnapshot,
+    ) -> [f32; WidgetKind::COUNT] {
+        let font_gen = crate::gfx::ui_font_generation() as u64;
+        let mut out = [0.0f32; WidgetKind::COUNT];
+
+        if is_widget_visible(cfg, WidgetKind::Resource) {
+            out[WidgetKind::Resource.index()] = measure_widget_width(
+                cfg,
+                WidgetKind::Resource,
+                &snap.weather,
+                &snap.clipboard,
+                &snap.calendar,
+            );
+        }
+
+        if is_widget_visible(cfg, WidgetKind::Network) {
+            let has_dl = cfg.network_show_download;
+            let has_ul = cfg.network_show_upload;
+            let single_rate = has_dl ^ has_ul;
+            let rx_key = speed_cache_key(snap.rx_bps);
+            let tx_key = speed_cache_key(snap.tx_bps);
+            let mut key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            key ^= ((cfg.network_style as u64) << 4) | ((has_dl as u64) << 1) | (has_ul as u64);
+            key = key.wrapping_mul(0x100000001B3) ^ rx_key;
+            key = key.wrapping_mul(0x100000001B3) ^ tx_key;
+            let idx = WidgetKind::Network.index();
+            if self.compact_w_cache[idx].0 == key {
+                out[idx] = self.compact_w_cache[idx].1;
+            } else {
+                let single_fmt = &self.fmt_single_trail;
+                let dual_fmt = &self.fmt_dual_trail;
+                let w = match cfg.network_style {
+                    NetworkWidgetStyle::Stacked => {
+                        if single_rate {
+                            let s = format_speed_compact(if has_dl { snap.rx_bps } else { snap.tx_bps });
+                            (9.5 + self.measure_text_width(&s, single_fmt, 200.0).ceil() + 2.0).max(48.0)
+                        } else {
+                            let s1 = format_speed_compact(snap.tx_bps);
+                            let s2 = format_speed_compact(snap.rx_bps);
+                            let tw = self.measure_text_width(&s1, dual_fmt, 200.0)
+                                .max(self.measure_text_width(&s2, dual_fmt, 200.0))
+                                .ceil();
+                            (8.5 + tw + 2.0).max(43.0)
+                        }
+                    }
+                    NetworkWidgetStyle::Inline => {
+                        if single_rate {
+                            let s = format_speed_compact(if has_dl { snap.rx_bps } else { snap.tx_bps });
+                            (9.5 + self.measure_text_width(&s, single_fmt, 200.0).ceil() + 2.0).max(48.0)
+                        } else {
+                            let s1 = format_speed_compact(snap.rx_bps);
+                            let s2 = format_speed_compact(snap.tx_bps);
+                            let half = self.measure_text_width(&s1, single_fmt, 200.0)
+                                .max(self.measure_text_width(&s2, single_fmt, 200.0))
+                                .ceil();
+                            let side_w = (9.5 + half + 2.0).max(48.0);
+                            side_w * 2.0 + 6.0
+                        }
+                    }
+                    NetworkWidgetStyle::Meter => {
+                        let base = if single_rate {
+                            let s = format_speed_compact(if has_dl { snap.rx_bps } else { snap.tx_bps });
+                            (9.5 + self.measure_text_width(&s, single_fmt, 200.0).ceil() + 2.0).max(47.5)
+                        } else {
+                            let s1 = format_speed_compact(snap.tx_bps);
+                            let s2 = format_speed_compact(snap.rx_bps);
+                            let tw = self.measure_text_width(&s1, dual_fmt, 200.0)
+                                .max(self.measure_text_width(&s2, dual_fmt, 200.0))
+                                .ceil();
+                            (8.5 + tw + 2.0).max(42.5)
+                        };
+                        base + 11.5
+                    }
+                    NetworkWidgetStyle::Minimal => {
+                        let show_up = has_ul && (!has_dl || snap.tx_bps > snap.rx_bps * 1.15);
+                        let s = format_speed_compact(if show_up { snap.tx_bps } else { snap.rx_bps });
+                        (9.5 + self.measure_text_width(&s, single_fmt, 200.0).ceil() + 2.0).max(48.0)
+                    }
+                };
+                self.compact_w_cache[idx] = (key, w);
+                out[idx] = w;
+            }
+        }
+
+        if is_widget_visible(cfg, WidgetKind::Weather) {
+            let text = snap
+                .weather
+                .format_island_text(cfg.weather_primary_layout, cfg.weather_extra_metric);
+            let shows_icon = cfg.weather_primary_layout.shows_icon();
+            let mut key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (shows_icon as u64);
+            key = key.wrapping_mul(0x100000001B3) ^ fnv_str(&text);
+            let idx = WidgetKind::Weather.index();
+            if self.compact_w_cache[idx].0 == key {
+                out[idx] = self.compact_w_cache[idx].1;
+            } else {
+                let icon_w = if shows_icon { 18.5 } else { 0.0 };
+                let tw = self.measure_text_width(&text, &self.fmt_single_lead, 800.0).ceil();
+                let w = (icon_w + tw + 3.0).max(28.0);
+                self.compact_w_cache[idx] = (key, w);
+                out[idx] = w;
+            }
+        }
+
+        if is_widget_visible(cfg, WidgetKind::Clipboard) {
+            let count = snap.clipboard.total_count();
+            let prev = snap.clipboard.latest_compact_preview();
+            let mut key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (cfg.clipboard_style as u64);
+            key = key.wrapping_mul(0x100000001B3) ^ (count as u64);
+            key = key.wrapping_mul(0x100000001B3) ^ fnv_str(prev);
+            let idx = WidgetKind::Clipboard.index();
+            if self.compact_w_cache[idx].0 == key {
+                out[idx] = self.compact_w_cache[idx].1;
+            } else {
+                let w = match cfg.clipboard_style {
+                    ClipboardWidgetStyle::MinimalBadge => {
+                        let txt = if count > 0 { format!("{count}") } else { "—".to_string() };
+                        let tw = self.measure_text_width(&txt, &self.fmt_single_center, 120.0).ceil();
+                        (tw + 12.0).max(22.0)
+                    }
+                    ClipboardWidgetStyle::IconCount => {
+                        let txt = format!("{count}");
+                        let tw = self.measure_text_width(&txt, &self.fmt_single_lead, 120.0).ceil();
+                        (16.5 + tw + 2.5).max(25.0)
+                    }
+                    ClipboardWidgetStyle::IconPreview => {
+                        let label = if prev.is_empty() { "空" } else { prev };
+                        let tw = self.measure_text_width(label, &self.fmt_clip_row, 200.0).ceil();
+                        (16.5 + tw + 3.0).clamp(28.0, 180.0)
+                    }
+                };
+                self.compact_w_cache[idx] = (key, w);
+                out[idx] = w;
+            }
+        }
+
+        if is_widget_visible(cfg, WidgetKind::Battery) {
+            let (first, second) = snap.battery.top_two();
+            let dual_active = cfg.battery_style == BatteryWidgetStyle::DualRings && second.is_some();
+            let p1 = first.map(|d| d.percent).unwrap_or(255);
+            let p2 = second.map(|d| d.percent).unwrap_or(255);
+            let mut key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((cfg.battery_style as u64) << 16)
+                ^ ((dual_active as u64) << 15)
+                ^ ((p1 as u64) << 8)
+                ^ (p2 as u64);
+            key = key.wrapping_mul(0x100000001B3);
+            let idx = WidgetKind::Battery.index();
+            if self.compact_w_cache[idx].0 == key {
+                out[idx] = self.compact_w_cache[idx].1;
+            } else {
+                let pct_w = |p: u8| {
+                    let s = if p <= 100 { format!("{p}%") } else { "--".to_string() };
+                    self.measure_text_width(&s, &self.fmt_single_lead, 80.0).ceil()
+                };
+                let w = match cfg.battery_style {
+                    BatteryWidgetStyle::RingPercent => (20.5 + pct_w(p1) + 2.0).max(50.0),
+                    BatteryWidgetStyle::CapsulePercent => (20.0 + pct_w(p1) + 2.0).max(51.0),
+                    BatteryWidgetStyle::DualRings => {
+                        if dual_active {
+                            let one = (20.5 + pct_w(p1).max(pct_w(p2)) + 2.5).max(51.0);
+                            one * 2.0
+                        } else {
+                            (20.5 + pct_w(p1) + 2.0).max(50.0)
+                        }
+                    }
+                };
+                self.compact_w_cache[idx] = (key, w);
+                out[idx] = w;
+            }
+        }
+
+        if is_widget_visible(cfg, WidgetKind::Calendar) {
+            let lbl = if snap.calendar.compact_label.is_empty() {
+                "无日程"
+            } else {
+                snap.calendar.compact_label.as_str()
+            };
+            let suf = snap.calendar.compact_suffix.as_str();
+            let mut key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ fnv_str(lbl);
+            key = key.wrapping_mul(0x100000001B3) ^ fnv_str(suf);
+            let idx = WidgetKind::Calendar.index();
+            if self.compact_w_cache[idx].0 == key {
+                out[idx] = self.compact_w_cache[idx].1;
+            } else {
+                let w = if suf.is_empty() {
+                    let tw = self.measure_text_width(lbl, &self.fmt_single_center, 300.0).ceil();
+                    (tw + 6.0).clamp(38.0, 220.0)
+                } else {
+                    let tw = self.measure_text_width(lbl, &self.fmt_clip_row, 300.0).ceil();
+                    let sw = self.measure_text_width(suf, &self.fmt_single_lead, 120.0).ceil();
+                    (tw + 5.0 + sw + 6.0).clamp(52.0, 220.0)
+                };
+                self.compact_w_cache[idx] = (key, w);
+                out[idx] = w;
+            }
+        }
+
+        out
     }
 
     pub fn release_cache(&mut self) {
@@ -2339,7 +2597,7 @@ impl WidgetRenderer {
         }
 
         let is_dark = cfg.is_dark_effective();
-        let dip_w = (anim.content_width.ceil() + 4.0).clamp(16.0, 512.0);
+        let dip_w = (anim.content_width.ceil() + 4.0).clamp(16.0, 1200.0);
         let dip_h = pill_h.clamp(18.0, 48.0);
         let key = compute_widget_cache_key(cfg, snap, anim, is_dark, dip_w, dip_h, dpi);
         if self.cache_key == key && self.cache_bmp.is_some() {
@@ -2347,7 +2605,7 @@ impl WidgetRenderer {
         }
 
         let scale = dpi / 96.0;
-        let req_px_w = ((dip_w * scale).ceil() as u32).clamp(16, 2048);
+        let req_px_w = ((dip_w * scale).ceil() as u32).clamp(16, 3072);
         let req_px_h = ((dip_h * scale).ceil() as u32).clamp(16, 256);
         let need_realloc = self.cache_bmp.is_none()
             || req_px_w > self.cache_px_size.0
@@ -2355,7 +2613,7 @@ impl WidgetRenderer {
             || self.cache_px_size.0 > req_px_w.saturating_add(128)
             || self.cache_px_size.1 > req_px_h.saturating_add(64);
         if need_realloc {
-            let alloc_w = ((req_px_w + 31) & !31).clamp(32, 2048);
+            let alloc_w = ((req_px_w + 31) & !31).clamp(32, 3072);
             let alloc_h = ((req_px_h + 15) & !15).clamp(32, 256);
             self.cache_bmp = gpu.create_offscreen_bitmap(dc, alloc_w, alloc_h, dpi).ok();
             if self.cache_bmp.is_some() {
@@ -3232,11 +3490,12 @@ impl WidgetRenderer {
             }
             BatteryWidgetStyle::DualRings => {
                 let (first, second) = batt.top_two();
-                let half = slot.w * 0.5;
+                let count = if second.is_some() { 2 } else { 1 };
+                let part_w = slot.w / (count as f32);
                 let stroke_w = 1.75;
                 let r = (slot.h * 0.275).clamp(7.0, 7.8);
-                for (idx, dev_opt) in [first, second].iter().enumerate() {
-                    let sx = slot.x + (idx as f32) * half;
+                for (idx, dev_opt) in [first, second].iter().take(count).enumerate() {
+                    let sx = slot.x + (idx as f32) * part_w;
                     let (pct, chg, txt) = match dev_opt {
                         Some(d) => (d.percent, d.charging, format!("{}%", d.percent)),
                         None => (0, false, "--".to_string()),
@@ -3257,7 +3516,7 @@ impl WidgetRenderer {
                         Rect {
                             x: text_x,
                             y: single_line_y(cy),
-                            w: (sx + half - text_x).max(24.0),
+                            w: (sx + part_w - text_x).max(24.0),
                             h: SINGLE_LINE_H,
                         },
                         brush,
@@ -3931,7 +4190,7 @@ impl WidgetRenderer {
         } else {
             let gap = 5.0;
             let suf_w = self
-                .measure_text_width(&cal.compact_suffix, &self.fmt_single_lead, 72.0)
+                .measure_text_width(&cal.compact_suffix, &self.fmt_single_lead, 120.0)
                 .clamp(22.0, (slot.w - 22.0).max(22.0));
             let max_title_w = (slot.w - suf_w - gap - 4.0).max(16.0);
             let actual_title_w = self
@@ -7633,6 +7892,60 @@ mod tests {
         cfg.set_widget_enabled(WidgetKind::Calendar, true);
         let four_w = measure_widgets_extension_width(&cfg, &w, &c, &cal);
         assert!(four_w > three_w + 15.0);
+    }
+
+    #[test]
+    fn compact_weather_expands_for_extra_metrics_and_dual_battery_avoids_ghost_slot() {
+        let gpu = GpuContext::new().expect("gpu");
+        let dc = gpu.create_device_context(96.0).expect("dc");
+        let mut wr = WidgetRenderer::new(&gpu, &dc).expect("wr");
+
+        let mut cfg = AppConfig::default();
+        cfg.set_widget_enabled(WidgetKind::Weather, true);
+        cfg.weather_primary_layout = crate::weather::WeatherPrimaryLayout::CityCondTemp;
+        cfg.weather_extra_metric = crate::weather::WeatherExtraMetric::None;
+
+        let mut snap = WidgetSnapshot::default();
+        snap.weather.valid = true;
+        snap.weather.city = "上海市浦东新区".to_string();
+        snap.weather.condition = "多云转阵雨".to_string();
+        snap.weather.temp_c = 26.0;
+        snap.weather.humidity = 78;
+        snap.weather.wind_kmh = 24.0;
+        snap.weather.feels_like_c = 28.0;
+
+        let w_base = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Weather.index()];
+        cfg.weather_extra_metric = crate::weather::WeatherExtraMetric::HumidityAndWind;
+        let w_extra = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Weather.index()];
+        let full_text = snap
+            .weather
+            .format_island_text(cfg.weather_primary_layout, cfg.weather_extra_metric);
+        let measured_text = wr.measure_text_width(&full_text, &wr.fmt_single_lead, 800.0);
+        assert!(w_extra > w_base + 40.0, "extra metric must widen weather slot: {w_base} -> {w_extra}");
+        assert!(w_extra >= measured_text + 2.0, "weather slot must fit full text without truncation: {w_extra} < {measured_text}");
+
+        cfg.set_widget_enabled(WidgetKind::Battery, true);
+        cfg.battery_style = BatteryWidgetStyle::DualRings;
+        snap.battery.devices = vec![crate::battery::BatteryDevice {
+            id: "dev1".to_string(),
+            name: "Laptop".to_string(),
+            kind: crate::battery::BatteryDeviceKind::Laptop,
+            percent: 88,
+            charging: false,
+            transport: crate::battery::BatteryTransport::System,
+        }];
+        let one_dev_w = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Battery.index()];
+        snap.battery.devices.push(crate::battery::BatteryDevice {
+            id: "dev2".to_string(),
+            name: "Mouse".to_string(),
+            kind: crate::battery::BatteryDeviceKind::Mouse,
+            percent: 64,
+            charging: false,
+            transport: crate::battery::BatteryTransport::Bluetooth,
+        });
+        let two_dev_w = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Battery.index()];
+        assert!(one_dev_w < 65.0, "single device in DualRings must not reserve ghost second ring: {one_dev_w}");
+        assert!(two_dev_w >= one_dev_w * 1.8, "two devices in DualRings should expand to dual rings: {one_dev_w} -> {two_dev_w}");
     }
 
     #[test]

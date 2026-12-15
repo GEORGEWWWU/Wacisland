@@ -2013,6 +2013,14 @@ impl IslandRenderer {
         w
     }
 
+    pub fn measure_compact_widget_widths(
+        &mut self,
+        cfg: &AppConfig,
+        snap: &crate::widgets::WidgetSnapshot,
+    ) -> [f32; crate::widgets::WidgetKind::COUNT] {
+        self.widget_renderer.measure_compact_widths(cfg, snap)
+    }
+
     pub fn measure_compact_lyric_width(&mut self, gpu: &GpuContext, lyric: &str) -> f32 {
         let trimmed = lyric.trim();
         if trimmed.is_empty() {

@@ -2806,18 +2806,21 @@ impl IslandWindow {
             && !media.has_session
             && !self.xiaoyu.is_visible()
             && cfg.idle_content == IdleContent::Blank;
-        let weather_snap = &self.widget_monitor.snapshot().weather;
-        let clip_snap = &self.widget_monitor.snapshot().clipboard;
-        let cal_snap = &self.widget_monitor.snapshot().calendar;
+        let widget_widths = if widgets_visible {
+            self.renderer
+                .measure_compact_widget_widths(cfg, self.widget_monitor.snapshot())
+        } else {
+            [0.0; crate::widgets::WidgetKind::COUNT]
+        };
         let (compact_width, widget_base_w) = if widgets_visible {
             if standalone_widgets {
                 (
-                    crate::widgets::measure_widgets_standalone_width(cfg, weather_snap, clip_snap, cal_snap),
+                    crate::widgets::measure_widgets_standalone_width_from(cfg, &widget_widths),
                     0.0,
                 )
             } else {
                 let ext =
-                    crate::widgets::measure_widgets_extension_width(cfg, weather_snap, clip_snap, cal_snap);
+                    crate::widgets::measure_widgets_extension_width_from(cfg, &widget_widths);
                 let base = base_compact_width - if media.has_session { 0.0 } else { renderer::IDLE_WIDGET_RIGHT_TRIM };
                 (
                     (base + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0),
@@ -2944,11 +2947,9 @@ impl IslandWindow {
         let a4 = self.morph_spring.update(dt, 0.001);
         let a_clip_pos = self.clipboard_cat_pos.update(dt, 0.002);
         let a_clip_alpha = self.clipboard_cat_alpha.update(dt, 0.002);
-        let (widget_anim_frame, widget_anim_active) = self.widget_anim.update(
+        let (widget_anim_frame, widget_anim_active) = self.widget_anim.update_with_widths(
             cfg,
-            &self.widget_monitor.snapshot().weather,
-            &self.widget_monitor.snapshot().clipboard,
-            &self.widget_monitor.snapshot().calendar,
+            &widget_widths,
             side_mode,
             standalone_widgets,
             dt,
