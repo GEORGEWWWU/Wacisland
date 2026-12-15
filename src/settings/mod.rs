@@ -1810,109 +1810,35 @@ impl SettingsWindow {
         }
     }
 
-    pub fn apply_cursor(&self) {
-        if self.sidebar.dragging || matches!(self.hovered, Some(ControlId::SidebarGrip(_))) {
-            unsafe { SetCursor(self.cursor_drag); }
-            return;
+    fn cursor_for_control(id: Option<ControlId>, dragging_sidebar: bool, dragging_input: bool) -> u8 {
+        // 0 = arrow, 1 = hand, 2 = drag, 3 = ibeam
+        if dragging_sidebar {
+            return 2;
         }
-        let pointer = matches!(
+        if dragging_input {
+            return 3;
+        }
+        match id {
+            None | Some(ControlId::TitleBar) => 0,
+            Some(ControlId::SidebarGrip(_)) => 2,
+            Some(ControlId::SearchInput | ControlId::InputWeather(_)) => 3,
+            Some(_) => 1,
+        }
+    }
+
+    pub fn apply_cursor(&self) {
+        let cursor = match Self::cursor_for_control(
             self.hovered,
-            Some(
-                ControlId::Nav(_)
-                    | ControlId::SearchInput
-                    | ControlId::SearchClear
-                    | ControlId::SearchResult(_)
-                    | ControlId::SidebarGrip(_)
-                    | ControlId::MaterialCard(_)
-                    | ControlId::ToggleToastEnabled
-                    | ControlId::ToggleToastCometBorder
-                    | ControlId::TogglePerformanceMode
-                    | ControlId::ToggleAutoCheckUpdates
-                    | ControlId::ToggleClipboardAutoPaste
-                    | ControlId::BtnCheckUpdates
-                    | ControlId::ToggleTransitionBlur
-                    | ControlId::ToggleAcrylicBorder
-                    | ControlId::ToggleLiquidGlassBg
-                    | ControlId::ToggleLiquidGlassSpecular
-                    | ControlId::ToggleLiquidGlassRefraction
-                    | ControlId::ToggleLiquidGlassMagnify
-                    | ControlId::ToggleCoverAccent
-                    | ControlId::ToggleAutoScale
-                    | ControlId::ToggleCompactTitle
-                    | ControlId::ToggleSmtcAutoSelect
-                    | ControlId::ToggleVisualizer
-                    | ControlId::ToggleLyricsEnabled
-                    | ControlId::ToggleWordByWordLyrics
-                    | ControlId::ToggleDualLineLyrics
-                    | ControlId::ToggleMousePassthrough
-                    | ControlId::ToggleWidgetExpand
-                    | ControlId::ToggleResourceWidget
-                    | ControlId::ToggleResourceCpu
-                    | ControlId::ToggleResourceGpu
-                    | ControlId::ToggleResourceRam
-                    | ControlId::SelectResourceStyle(_)
-                    | ControlId::ToggleNetworkWidget
-                    | ControlId::ToggleNetworkDownload
-                    | ControlId::ToggleNetworkUpload
-                    | ControlId::SelectNetworkStyle(_)
-                    | ControlId::ToggleWeatherWidget
-                    | ControlId::ToggleClipboardWidget
-                    | ControlId::SelectClipboardStyle(_)
-                    | ControlId::ToggleBatteryWidget
-                    | ControlId::SelectBatteryStyle(_)
-                    | ControlId::ToggleCalendarWidget
-                    | ControlId::BtnCalendarToggleComposer
-                    | ControlId::BtnCalendarCancelComposer
-                    | ControlId::BtnCalendarFilter(_)
-                    | ControlId::BtnCalendarAddSchedule
-                    | ControlId::BtnCalendarEditSchedule(_)
-                    | ControlId::BtnCalendarDeleteSchedule(_)
-                    | ControlId::BtnWeatherSearchCity
-                    | ControlId::SelectWeatherCity(_)
-                    | ControlId::BtnWidgetOrderPrev(_)
-                    | ControlId::BtnWidgetOrderNext(_)
-                    | ControlId::BtnLyricOffsetMinus
-                    | ControlId::BtnLyricOffsetPlus
-                    | ControlId::BtnUiFontSizeMinus
-                    | ControlId::BtnUiFontSizePlus
-                    | ControlId::Dropdown(_)
-                    | ControlId::DropdownOption(_, _)
-                    | ControlId::SmtcSessionMove(_, _)
-                    | ControlId::ResetParam(_)
-                    | ControlId::SliderBlur
-                    | ControlId::SliderOpacity
-                    | ControlId::SliderSolidOpacity
-                    | ControlId::SliderLiquidGlassBgOpacity
-                    | ControlId::SliderLiquidGlassSpecular
-                    | ControlId::SliderLiquidGlassRefraction
-                    | ControlId::SliderLiquidGlassMagnify
-                    | ControlId::SliderTopOffset
-                    | ControlId::SliderExpandedWidth
-                    | ControlId::SliderStiffness
-                    | ControlId::SliderBounce
-                    | ControlId::BtnOpenRepo
-                    | ControlId::BtnOpenHomepage
-                    | ControlId::BtnOpenBlog
-                    | ControlId::BtnOpenConfigDir
-                    | ControlId::BtnOpenLogFile
-                    | ControlId::BtnResetDefaults
-                    | ControlId::BtnMinimize
-                    | ControlId::BtnClose
-            )
-        );
-        let ibeam = self.dragging_input.is_some()
-            || matches!(
-                self.hovered,
-                Some(ControlId::InputWeather(_) | ControlId::SearchInput)
-            );
+            self.sidebar.dragging,
+            self.dragging_input.is_some(),
+        ) {
+            1 => self.cursor_hand,
+            2 => self.cursor_drag,
+            3 => self.cursor_ibeam,
+            _ => self.cursor_arrow,
+        };
         unsafe {
-            SetCursor(if ibeam {
-                self.cursor_ibeam
-            } else if pointer {
-                self.cursor_hand
-            } else {
-                self.cursor_arrow
-            });
+            SetCursor(cursor);
         }
     }
 
@@ -8184,5 +8110,28 @@ mod tests {
         assert!(ResetField::IdleDateTime.reset(&mut cfg));
         assert_eq!(cfg.idle_time_style, IdleTimeStyle::MonthDayCn);
         assert!(cfg.use_24h_time);
+    }
+
+    #[test]
+    fn all_interactive_controls_use_hand_cursor() {
+        for id in [
+            ControlId::ToggleClockWidget,
+            ControlId::ToggleClockAlarmSound,
+            ControlId::ToggleClockPomoAutoNext,
+            ControlId::ToggleStartAtSignIn,
+            ControlId::ToggleHideInFullscreen,
+            ControlId::ToggleHideFromCapture,
+            ControlId::ToggleCalendarWidget,
+            ControlId::Dropdown(DropdownKind::ClockStyle),
+            ControlId::SliderExpandedWidth,
+            ControlId::BtnResetDefaults,
+        ] {
+            assert_eq!(SettingsWindow::cursor_for_control(Some(id), false, false), 1, "{:?} must use hand cursor", id);
+        }
+        assert_eq!(SettingsWindow::cursor_for_control(None, false, false), 0);
+        assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::TitleBar), false, false), 0);
+        assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::SidebarGrip(WidgetKind::Clock)), false, false), 2);
+        assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::SearchInput), false, false), 3);
+        assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::InputWeather(WeatherInputField::CityQuery)), false, false), 3);
     }
 }
