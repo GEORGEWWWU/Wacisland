@@ -1,4 +1,4 @@
-//! 資料驅動 Direct2D 雙層天氣動態引擎（零堆配置、批次 SetColor、平滑交叉淡化）。
+//! 資料驅動 Direct2D 雙層天氣動態引擎（零堆配置、批次 SetColor、平滑交叉淡化，支援全 16 場景）。
 
 use std::f32::consts::PI;
 
@@ -27,6 +27,47 @@ impl<'a> DrawCtx<'a> {
     #[inline] fn a(&self, d: f32, l: f32) -> f32 { (if self.is_dark { d } else { l }) * self.alpha }
 }
 
+/// 精確圓角膠囊內部判定（零顯存、零配置，杜絕斜雨絲／冰雹／風線超出 R=28 圓角外框）。
+#[inline]
+fn in_rrect(x: f32, y: f32, p: Rect, pad: f32) -> bool {
+    let r = (28.0_f32).min(p.w * 0.5).min(p.h * 0.5);
+    let (hx, hy) = (p.w * 0.5, p.h * 0.5);
+    let (qx, qy) = ((x - (p.x + hx)).abs() - (hx - r), (y - (p.y + hy)).abs() - (hy - r));
+    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+    d <= -pad
+}
+
+/// 將線段 (x0,y0)-(x1,y1) 精確收斂至圓角膠囊內（若整條在外部回傳 None）。
+#[inline]
+fn clip_seg_rrect(x0: f32, y0: f32, x1: f32, y1: f32, p: Rect, pad: f32) -> Option<(f32, f32, f32, f32)> {
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    for &(pv, qv) in &[
+        (-dx, x0 - (p.x + pad)), (dx, (p.x + p.w - pad) - x0),
+        (-dy, y0 - (p.y + pad)), (dy, (p.y + p.h - pad) - y0),
+    ] {
+        if pv.abs() < 1e-6 {
+            if qv < 0.0 { return None; }
+        } else {
+            let u = qv / pv;
+            if pv < 0.0 { t0 = t0.max(u); } else { t1 = t1.min(u); }
+            if t0 > t1 { return None; }
+        }
+    }
+    let (mut ax, mut ay, mut bx, mut by) = (x0 + dx * t0, y0 + dy * t0, x0 + dx * t1, y0 + dy * t1);
+    if !in_rrect(ax, ay, p, pad) {
+        let (mx, my) = ((ax + bx) * 0.5, (ay + by) * 0.5);
+        if !in_rrect(mx, my, p, pad) { return None; }
+        ax = mx; ay = my;
+    }
+    if !in_rrect(bx, by, p, pad) {
+        let (mx, my) = ((ax + bx) * 0.5, (ay + by) * 0.5);
+        if !in_rrect(mx, my, p, pad) { return None; }
+        bx = mx; by = my;
+    }
+    if (bx - ax).hypot(by - ay) < 1.2 { None } else { Some((ax, ay, bx, by)) }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UiLedge { pub x1: f32, pub x2: f32, pub y: f32, pub rain_slots: usize, pub incoming: bool, pub top: bool }
 
@@ -45,7 +86,7 @@ pub(crate) fn collect_ui_ledges(style: WeatherExpandedStyle, p: Rect) -> [UiLedg
     [top, mk(p.x + pad, p.x + p.w - pad, my, ms, true, false), bot]
 }
 
-#[derive(Clone, Copy)] enum PKind { Drift, Star, Rain, Snow }
+#[derive(Clone, Copy)] enum PKind { Drift, Star, Rain, Snow, Hail, Wind }
 #[derive(Clone, Copy)]
 struct PSpec {
     k: PKind, n: usize, seed: usize, v0: f32, dv: f32, sz0: f32, dsz: f32,
@@ -66,6 +107,27 @@ const BG_SPECS: [&[PSpec]; WeatherScene::COUNT] = [
       ps(PKind::Rain, 16, 37, 2.10, 0.65, 13.5, 8.5, 0.21, 12.0, 1.05, [0.84,0.92,1.0], [0.14,0.40,0.64], 0.28, 0.24)],
     &[ps(PKind::Snow, 24, 0, 0.12, 0.08, 0.70, 0.50, 5.5, 0.0, 6.0, [0.90,0.96,1.0], [0.24,0.52,0.80], 0.30, 0.24),
       ps(PKind::Snow, 18, 30, 0.22, 0.11, 1.35, 0.95, 8.0, 1.95, 16.0, [0.90,0.96,1.0], [0.24,0.52,0.80], 0.56, 0.42)],
+    // 9: 霧霾（暖黃灰緩降懸浮顆粒，立體塵感）
+    &[ps(PKind::Drift, 22, 7, 2.2, 3.2, 0.80, 0.85, 1.0, 3.2, 0.0, [0.95,0.84,0.56], [0.58,0.44,0.22], 0.26, 0.20)],
+    // 10: 沙塵暴（高速橫向沙流條紋＋高密細沙粒）
+    &[ps(PKind::Wind, 18, 11, 130.0, 74.0, 24.0, 24.0, 0.16, 3.4, 1.05, [0.98,0.78,0.46], [0.64,0.38,0.14], 0.30, 0.24),
+      ps(PKind::Drift, 24, 41, 72.0, 56.0, 0.80, 0.75, 0.0, 3.6, 0.0, [1.00,0.84,0.54], [0.60,0.36,0.14], 0.36, 0.28)],
+    // 11: 大雨／暴雨（雙層高密度強傾斜暴雨幕，圓角精確裁切）
+    &[ps(PKind::Rain, 28, 0, 1.75, 0.60, 12.5, 8.5, 0.26, 6.0, 0.90, [0.74,0.86,0.98], [0.16,0.34,0.54], 0.20, 0.18),
+      ps(PKind::Rain, 18, 43, 2.25, 0.70, 16.0, 9.5, 0.26, 10.0, 1.20, [0.86,0.94,1.0], [0.12,0.38,0.64], 0.30, 0.26)],
+    // 12: 凍雨／雨夾雪（冷斜凍雨絲＋斜飄碎冰雪粒混落）
+    &[ps(PKind::Rain, 18, 5, 1.48, 0.55, 10.5, 6.5, 0.20, 8.0, 0.90, [0.78,0.90,1.0], [0.18,0.42,0.66], 0.22, 0.20),
+      ps(PKind::Snow, 18, 29, 0.28, 0.14, 1.05, 0.85, 6.5, 1.65, 22.0, [0.92,0.98,1.0], [0.30,0.58,0.84], 0.50, 0.38)],
+    // 13: 冰雹（強化雙層高速硬質亮白冰粒＋冷青高能短尾跡）
+    &[ps(PKind::Hail, 20, 3, 1.85, 0.65, 1.55, 0.90, 0.24, 9.5, 1.05, [0.88,0.95,1.0], [0.24,0.42,0.66], 0.56, 0.46),
+      ps(PKind::Hail, 14, 31, 2.30, 0.75, 2.35, 1.15, 0.24, 13.5, 1.40, [0.97,0.99,1.0], [0.18,0.40,0.68], 0.86, 0.72)],
+    // 14: 暴雪／大雪（強斜風大雪片＋橫掃雪霧流線，收斂不遮字）
+    &[ps(PKind::Snow, 24, 9, 0.26, 0.14, 1.00, 0.75, 9.5, 0.0, 38.0, [0.92,0.97,1.0], [0.28,0.56,0.84], 0.34, 0.26),
+      ps(PKind::Snow, 22, 47, 0.38, 0.18, 1.55, 1.10, 12.0, 1.90, 54.0, [0.96,0.99,1.0], [0.24,0.52,0.82], 0.58, 0.46),
+      ps(PKind::Wind, 8, 61, 92.0, 48.0, 34.0, 28.0, 0.22, 4.0, 1.10, [0.94,0.98,1.0], [0.34,0.58,0.84], 0.15, 0.13)],
+    // 15: 大風／強風／颱風（雙層流線氣流風帶＋高速漂移微屑）
+    &[ps(PKind::Wind, 20, 17, 142.0, 76.0, 42.0, 38.0, 0.08, 6.4, 1.25, [0.88,0.97,1.0], [0.16,0.46,0.64], 0.40, 0.30),
+      ps(PKind::Drift, 18, 53, 86.0, 62.0, 1.05, 0.75, 1.0, 5.5, 0.0, [0.88,0.97,1.0], [0.20,0.50,0.66], 0.36, 0.28)],
 ];
 
 #[derive(Clone, Copy)]
@@ -84,6 +146,20 @@ const FG_SPECS: [FgKind; WeatherScene::COUNT] = [
     FgKind::Beads { max_l: 2, step: 26.0, min_n: 4, max_n: 12, cut: 0.35, rx0: 0.88, drx: 0.72, ay: 0.65, spd: 0.65, snow: false, rd: [0.82,0.88,0.94], rl: [0.32,0.40,0.50], ad: 0.22, al: 0.16 },
     BEADS_RAIN, BEADS_RAIN,
     FgKind::Beads { max_l: 3, step: 22.0, min_n: 4, max_n: 14, cut: 0.24, rx0: 4.5, drx: 6.5, ay: 0.22, spd: 0.45, snow: true, rd: [0.95,0.98,1.0], rl: [0.96,0.99,1.0], ad: 0.64, al: 0.72 },
+    // 9: 霧霾（暖灰慢掃光線）
+    FgKind::Sweep { dir: 1.0, spd: 0.09, hw: 32.0, glint: false, rd: [0.94,0.82,0.56], rl: [0.54,0.42,0.22], ad: 0.22, al: 0.16 },
+    // 10: 沙塵暴（暖金高速捲沙掃線）
+    FgKind::Sweep { dir: -1.0, spd: 0.52, hw: 38.0, glint: true, rd: [1.00,0.80,0.44], rl: [0.68,0.40,0.14], ad: 0.36, al: 0.28 },
+    // 11: 大雨／暴雨（密集水珠＋克制文字區水花）
+    FgKind::Beads { max_l: 3, step: 16.0, min_n: 6, max_n: 18, cut: 0.22, rx0: 1.00, drx: 0.85, ay: 0.68, spd: 1.55, snow: false, rd: [0.92,0.97,1.0], rl: [0.12,0.40,0.68], ad: 0.46, al: 0.46 },
+    // 12: 凍雨／雨夾雪（冷青薄冰珠＋克制衝擊保字）
+    FgKind::Beads { max_l: 3, step: 20.0, min_n: 5, max_n: 14, cut: 0.28, rx0: 1.00, drx: 0.85, ay: 0.60, spd: 1.05, snow: false, rd: [0.88,0.96,1.0], rl: [0.20,0.48,0.74], ad: 0.42, al: 0.40 },
+    // 13: 冰雹（冷白冰粒點綴＋高彈跳冰雹撞擊）
+    FgKind::Beads { max_l: 3, step: 24.0, min_n: 4, max_n: 12, cut: 0.36, rx0: 1.25, drx: 0.95, ay: 0.78, spd: 1.40, snow: false, rd: [0.94,0.98,1.0], rl: [0.22,0.44,0.72], ad: 0.56, al: 0.48 },
+    // 14: 暴雪／大雪（細緻柔和積雪丘，避免分隔線突兀白條與蓋字）
+    FgKind::Beads { max_l: 3, step: 22.0, min_n: 5, max_n: 12, cut: 0.28, rx0: 3.4, drx: 4.4, ay: 0.22, spd: 0.60, snow: true, rd: [0.95,0.98,1.0], rl: [0.96,0.99,1.0], ad: 0.44, al: 0.52 },
+    // 15: 大風／強風／颱風（高速青白氣流掠光）
+    FgKind::Sweep { dir: -1.0, spd: 0.68, hw: 44.0, glint: true, rd: [0.86,0.97,1.0], rl: [0.18,0.48,0.68], ad: 0.36, al: 0.28 },
 ];
 
 #[inline]
@@ -115,13 +191,13 @@ unsafe fn draw_particles(c: &DrawCtx<'_>, sp: &PSpec) {
             let sw = (p.w - if sp.p1 > 0.0 { 36.0 } else { 0.0 }).max(1.0);
             if sp.p1 <= 0.0 { c.rgba(rgb, ba); }
             for i in 0..sp.n {
-                let s = i as f32;
+                let s = (i + sp.seed) as f32;
                 let (h1, h2, h3) = (hash12_cpu(s * 5.17, 13.7), hash12_cpu(s * 8.43, 41.9), hash12_cpu(s * 3.91, 79.3));
                 let px = p.x + if sp.p1 > 0.0 { 18.0 } else { 0.0 } + (h1 * sw + t * (sp.v0 + h3 * sp.dv)).rem_euclid(sw);
                 let py = p.y + 10.0 + h2 * (p.h * 0.78) + (t * (0.45 + h3 * 0.4) + s * 1.9).sin() * sp.p2;
                 if sp.p1 > 0.0 { c.rgba(rgb, ba * (0.35 + 0.65 * (0.5 + 0.5 * (t * (0.85 + h3 * 1.1) + h1 * 14.0).sin()))); }
                 let r = sp.sz0 + h3 * sp.dsz;
-                c.oval(px, py, r, r);
+                if in_rrect(px, py, p, r + 2.0) { c.oval(px, py, r, r); }
             }
         }
         PKind::Star => {
@@ -149,7 +225,9 @@ unsafe fn draw_particles(c: &DrawCtx<'_>, sp: &PSpec) {
                 let (h1, h2) = (hash12_cpu(s * 3.71, 17.3), hash12_cpu(s * 7.13, 53.9));
                 let prog = (t * (sp.v0 + h2 * sp.dv) + h1).fract();
                 let (ry, rx, len) = (p.y - 13.0 + prog * ty, p.x + sp.p2 + h1 * sx_span - prog * ty * sp.p1, sp.sz0 + h2 * sp.dsz);
-                c.seg(rx, ry, rx - len * sp.p1, ry + len, sp.sw);
+                if let Some((ax, ay, bx, by)) = clip_seg_rrect(rx, ry, rx - len * sp.p1, ry + len, p, 2.5) {
+                    c.seg(ax, ay, bx, by, sp.sw);
+                }
             }
         }
         PKind::Snow => {
@@ -159,12 +237,52 @@ unsafe fn draw_particles(c: &DrawCtx<'_>, sp: &PSpec) {
                 let (h1, h2) = (hash12_cpu(s * 2.31, 17.7), hash12_cpu(s * 6.29, 53.3));
                 let prog = (t * (sp.v0 + h2 * sp.dv) + h1).fract();
                 let sx = p.x + 12.0 + h1 * (p.w - 24.0) - prog * sp.sw + (t * (fq + h2 * 0.85) + s * 2.1).sin() * sp.p1;
-                if sx >= p.x + pad && sx <= p.x + p.w - pad { buf[n] = (sx, p.y + 4.0 + prog * (p.h - 10.0), sp.sz0 + h2 * sp.dsz); n += 1; }
+                let sy = p.y + 4.0 + prog * (p.h - 10.0);
+                let r = sp.sz0 + h2 * sp.dsz;
+                if in_rrect(sx, sy, p, pad + r) { buf[n] = (sx, sy, r); n += 1; }
             }
             if sp.p2 > 0.0 { c.rgba(rgb, ba * 0.30); for &(x, y, r) in &buf[..n] { c.oval(x, y, r * sp.p2, r * sp.p2); } }
             c.rgba(rgb, ba);
             let k = if sp.p2 > 0.0 { 0.88 } else { 1.0 };
             for &(x, y, r) in &buf[..n] { c.oval(x, y, r * k, r * k); }
+        }
+        PKind::Hail => {
+            let (ty, sx_span) = (p.h + 24.0, (p.w - 16.0).max(1.0));
+            let (mut buf, mut n) = ([(0.0_f32, 0.0_f32, 0.0_f32); 24], 0usize);
+            c.rgba(c.rgb([0.74, 0.90, 1.0], [0.20, 0.44, 0.72]), ba * 0.48);
+            for i in 0..sp.n.min(24) {
+                let s = (i + sp.seed) as f32;
+                let (h1, h2) = (hash12_cpu(s * 4.19, 23.1), hash12_cpu(s * 8.11, 61.7));
+                let prog = (t * (sp.v0 + h2 * sp.dv) + h1).fract();
+                let (hy, hx, r) = (p.y - 10.0 + prog * ty, p.x + 8.0 + h1 * sx_span - prog * ty * sp.p1, sp.sz0 + h2 * sp.dsz);
+                if in_rrect(hx, hy, p, r + 3.0) {
+                    if let Some((ax, ay, bx, by)) = clip_seg_rrect(hx + sp.p2 * sp.p1, hy - sp.p2, hx, hy, p, 2.5) {
+                        c.seg(ax, ay, bx, by, sp.sw);
+                    }
+                    buf[n] = (hx, hy, r); n += 1;
+                }
+            }
+            c.rgba(rgb, ba);
+            for &(x, y, r) in &buf[..n] { c.oval(x, y, r, r * 0.86); }
+            c.rgba([1.0; 3], (ba * 0.92).min(0.98));
+            for &(x, y, r) in &buf[..n] { c.oval(x - r * 0.25, y - r * 0.25, r * 0.45, r * 0.45); }
+        }
+        PKind::Wind => {
+            let sw = p.w + 90.0;
+            for i in 0..sp.n {
+                let s = (i + sp.seed) as f32;
+                let (h1, h2, h3) = (hash12_cpu(s * 3.83, 19.7), hash12_cpu(s * 7.27, 43.1), hash12_cpu(s * 5.41, 89.3));
+                let px = p.x + p.w + 45.0 - (h1 * sw + t * (sp.v0 + h3 * sp.dv)).rem_euclid(sw);
+                let py = p.y + 10.0 + h2 * (p.h - 20.0);
+                let len = sp.sz0 + h3 * sp.dsz;
+                let env = (((px - p.x) / p.w.max(1.0)).clamp(0.0, 1.0) * PI).sin().clamp(0.0, 1.0);
+                if env <= 0.05 { continue; }
+                c.rgba(rgb, ba * env);
+                let (x0, x1, x2) = (px, px + len * 0.5, px + len);
+                let (y0, y1, y2) = (py + (t * 2.2 + s).sin() * sp.p2, py - len * 0.5 * sp.p1 + (t * 2.2 + s + 1.1).sin() * sp.p2, py - len * sp.p1 + (t * 2.2 + s + 2.2).sin() * sp.p2);
+                if let Some((ax, ay, bx, by)) = clip_seg_rrect(x0, y0, x1, y1, p, 2.5) { c.seg(ax, ay, bx, by, sp.sw); }
+                if let Some((ax, ay, bx, by)) = clip_seg_rrect(x1, y1, x2, y2, p, 2.5) { c.seg(ax, ay, bx, by, sp.sw * 0.72); }
+            }
         }
     }
 }
@@ -260,7 +378,11 @@ pub fn draw_weather_foreground_vfx(
                             }
                         }
                     }
-                    if matches!(sc, WeatherScene::Rain | WeatherScene::Storm | WeatherScene::Snow) { draw_fg_impacts(&c, &ledges, sc); }
+                    if matches!(sc, WeatherScene::Rain | WeatherScene::Storm | WeatherScene::Snow
+                        | WeatherScene::HeavyRain | WeatherScene::Sleet | WeatherScene::Hail | WeatherScene::Blizzard)
+                    {
+                        draw_fg_impacts(&c, &ledges, sc);
+                    }
                 }
             }
         }
@@ -268,50 +390,76 @@ pub fn draw_weather_foreground_vfx(
 }
 
 unsafe fn draw_fg_impacts(c: &DrawCtx<'_>, ledges: &[UiLedge], sc: WeatherScene) {
-    let is_snow = sc == WeatherScene::Snow;
-    let is_storm = sc.is_storm();
-    let rgb = if is_snow { c.rgb([0.95, 0.98, 1.0], [0.96, 0.99, 1.0]) } else { c.rgb([0.92, 0.96, 1.0], [0.14, 0.42, 0.68]) };
-    let (boost, slope) = if is_storm { (1.24, 0.21) } else { (1.0, 0.16) };
+    let is_snow = matches!(sc, WeatherScene::Snow | WeatherScene::Blizzard);
+    let is_blizzard = sc == WeatherScene::Blizzard;
+    let is_hail = sc == WeatherScene::Hail;
+    let is_heavy = matches!(sc, WeatherScene::Storm | WeatherScene::HeavyRain);
+    let rgb = if is_snow || is_hail { c.rgb([0.96, 0.99, 1.0], [0.96, 0.99, 1.0]) } else { c.rgb([0.92, 0.96, 1.0], [0.14, 0.42, 0.68]) };
+    let (boost, slope) = match sc {
+        WeatherScene::HeavyRain => (1.42, 0.26),
+        WeatherScene::Storm => (1.24, 0.21),
+        WeatherScene::Hail => (1.35, 0.24),
+        WeatherScene::Sleet => (1.08, 0.20),
+        _ => (1.0, 0.16),
+    };
     for (li, l) in ledges.iter().enumerate() {
         let span = (l.x2 - l.x1).max(20.0);
-        let slots = if is_snow { 5 } else { l.rain_slots + if is_storm { 3 } else { 0 } };
+        let slots = if is_blizzard { 8 } else if is_snow { 5 } else if is_hail { l.rain_slots } else { l.rain_slots + if is_heavy { 4 } else { 0 } };
         for si in 0..slots {
             let s = (li * 101 + si * 29 + 3) as f32;
             let (h1, h2, h3) = (hash12_cpu(s, 19.19), hash12_cpu(s + 4.1, 47.37), hash12_cpu(s + 8.3, 83.71));
-            let dur = if is_snow { 1.65 + h2 * 1.1 } else { (0.62 + h2 * 0.46) / boost };
+            let dur = if is_snow { (1.65 + h2 * 1.1) / if is_blizzard { 1.45 } else { 1.0 } } else { (0.62 + h2 * 0.46) / boost };
             let cyc_t = (c.t / dur) + h1 * 10.0;
             let ph = cyc_t.fract();
             let hx = l.x1 + 8.0 + hash12_cpu(cyc_t.floor() + if is_snow { s } else { 0.0 }, s * 1.7 + 31.1) * (span - 16.0).max(4.0);
-            if is_snow {
+            if is_snow || (sc == WeatherScene::Sleet && si % 3 == 0) {
                 if ph > 0.38 { continue; }
-                let (u, dir_y) = (ph / 0.38, if l.top { 1.0 } else { -1.0 });
+                let (u, dir_y, wind_x) = (ph / 0.38, if l.top { 1.0 } else { -1.0 }, if is_blizzard { -9.0 } else { 0.0 });
                 let r = (1.05 - u * 0.55).max(0.45);
-                c.rgba(rgb, (1.0 - u) * (1.0 - u) * 0.55 * c.alpha);
+                c.rgba(rgb, (1.0 - u) * (1.0 - u) * if is_blizzard { 0.70 } else { 0.55 } * c.alpha);
                 for k in -1..=1 {
                     let kf = k as f32;
                     let py = l.y + dir_y * (2.5 + (1.0 - kf.abs() * 0.35) * 4.0) * u;
-                    if py >= c.pill.y + 1.0 && py <= c.pill.y + c.pill.h - 1.0 { c.oval(hx + kf * (4.2 + h1 * 3.0) * u, py, r, r); }
+                    if py >= c.pill.y + 1.0 && py <= c.pill.y + c.pill.h - 1.0 { c.oval(hx + (kf * (4.2 + h1 * 3.0) + wind_x) * u, py, r, r); }
                 }
             } else if l.incoming && ph < 0.34 {
+                if li == 2 { continue; }
                 let p = ph / 0.34;
                 let tip_y = l.y - (1.0 - p) * (l.y - c.pill.y).clamp(16.0, 48.0);
                 let (tip_x, tail_y) = (hx + (l.y - tip_y) * slope, (tip_y - (8.5 + h3 * 5.0)).max(c.pill.y + 1.0));
-                if tip_y > tail_y + 1.0 { c.rgba(rgb, (0.18 + 0.24 * p) * c.alpha); c.seg(tip_x + (tip_y - tail_y) * slope, tail_y, tip_x, tip_y, 0.95); }
+                if let Some((ax, ay, bx, by)) = clip_seg_rrect(tip_x + (tip_y - tail_y) * slope, tail_y, tip_x, tip_y, c.pill, 2.5) {
+                    c.rgba(rgb, (0.18 + 0.24 * p) * c.alpha);
+                    c.seg(ax, ay, bx, by, if is_hail { 1.20 } else { 0.90 });
+                    if is_hail && in_rrect(bx, by, c.pill, 3.0) { c.rgba([1.0; 3], (0.58 + 0.32 * p) * c.alpha); c.oval(bx, by, 1.85, 1.72); }
+                }
             } else if (0.34..0.76).contains(&ph) {
                 let u = (ph - 0.34) / 0.42;
-                if u < 0.45 { let cu = u / 0.45; c.rgba(rgb, (1.0 - cu) * 0.62 * c.alpha); c.oval(hx, l.y - 0.6, 1.1 + cu * 2.8, 0.65 + cu * 0.5); }
-                let dy = |vy: f32, su: f32| if l.top { (vy * 0.45 * su + 7.0 * su * su).max(0.4) } else { -vy * su + 14.0 * su * su };
-                let pa = (1.0 - u) * (1.0 - u) * 0.72 * c.alpha;
+                let bot_scale = if li == 2 { 0.36 } else { 1.0 };
+                let bot_dim = if li == 2 { 0.52 } else { 1.0 };
+                if is_hail {
+                    if u < 0.38 && in_rrect(hx, l.y - 0.6, c.pill, 2.5) { let cu = u / 0.38; c.rgba([0.92, 0.98, 1.0], (1.0 - cu) * 0.84 * bot_dim * c.alpha); c.oval(hx, l.y - 0.6, 1.4 + cu * 3.6, 0.75 + cu * 0.60); }
+                    let dir = if h1 > 0.5 { 1.0 } else { -1.0 };
+                    let (bx, by) = (hx + dir * (10.5 + h2 * 8.5) * u, l.y + if l.top { (8.0 * u + 12.0 * u * u).max(0.5) } else { (-(18.0 + h3 * 6.5) * u + 22.0 * u * u) * bot_scale });
+                    if in_rrect(bx, by, c.pill, 3.0) {
+                        let a = (1.0 - u) * 0.88 * bot_dim * c.alpha;
+                        c.rgba([0.84, 0.94, 1.0], a); c.oval(bx, by, 1.95 * (1.0 - u * 0.35), 1.80 * (1.0 - u * 0.35));
+                        c.rgba([1.0; 3], a); c.oval(bx - 0.35, by - 0.35, 0.80, 0.80);
+                    }
+                    continue;
+                }
+                if u < 0.45 && in_rrect(hx, l.y - 0.6, c.pill, 2.5) { let cu = u / 0.45; c.rgba(rgb, (1.0 - cu) * 0.55 * bot_dim * c.alpha); c.oval(hx, l.y - 0.6, 1.0 + cu * 2.4, 0.55 + cu * 0.40); }
+                let dy = |vy: f32, su: f32| if l.top { (vy * 0.45 * su + 7.0 * su * su).max(0.4) } else { (-vy * su + 14.0 * su * su) * bot_scale };
+                let pa = (1.0 - u) * (1.0 - u) * 0.64 * bot_dim * c.alpha;
                 c.rgba(rgb, pa);
                 let (mut tr, mut nt) = ([(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 2], 0usize);
                 for &(vx, vy, rad) in [(-6.8 - h2 * 3.8, 10.5 + h3 * 4.5, 1.05_f32), (6.4 + h3 * 3.8, 10.2 + h2 * 4.2, 1.0), (-2.6 - h1 * 2.5, 13.5 + h2 * 4.0, 0.8), (2.8 + h2 * 2.4, 12.0 + h1 * 3.5, 0.78)].iter().take(if h3 > 0.45 { 4 } else { 3 }) {
                     let (px, py) = (hx + vx * u, l.y + dy(vy, u));
-                    if py < c.pill.y + 0.8 || py > c.pill.y + c.pill.h - 1.0 { continue; }
+                    if !in_rrect(px, py, c.pill, 2.5) { continue; }
                     let r = (rad * (0.55 + 0.45 * (1.0 - u))).max(0.45);
                     c.oval(px, py, r, r);
                     if u < 0.52 && rad > 0.9 && nt < 2 { let up = (u - 0.10).max(0.0); tr[nt] = (hx + vx * up, l.y + dy(vy, up), px, py); nt += 1; }
                 }
-                if nt > 0 { c.rgba(rgb, pa * 0.55); for &(x0, y0, x1, y1) in &tr[..nt] { c.seg(x0, y0, x1, y1, 0.75); } }
+                if nt > 0 { c.rgba(rgb, pa * 0.50); for &(x0, y0, x1, y1) in &tr[..nt] { if let Some((ax, ay, bx, by)) = clip_seg_rrect(x0, y0, x1, y1, c.pill, 2.5) { c.seg(ax, ay, bx, by, 0.70); } } }
             }
         }
     }

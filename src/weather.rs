@@ -1349,7 +1349,8 @@ pub fn wmo_code_to_zh_and_icon(code: u32, is_day: bool) -> (&'static str, Weathe
         71 | 77 | 85 => ("小雪", WeatherIcon::Snow),
         73 => ("中雪", WeatherIcon::Snow),
         75 | 86 => ("大雪", WeatherIcon::Snow),
-        95 | 96 | 99 => ("雷阵雨", WeatherIcon::Storm),
+        95 => ("雷阵雨", WeatherIcon::Storm),
+        96 | 99 => ("雷阵雨夹冰雹", WeatherIcon::Storm),
         _ => ("多云", WeatherIcon::PartlyCloudy),
     }
 }
@@ -1366,9 +1367,9 @@ fn zh_condition_to_icon(text: &str, is_day: bool) -> WeatherIcon {
         WeatherIcon::Snow
     } else if text.contains('雨') {
         WeatherIcon::Rain
-    } else if text.contains('雾') || text.contains('霾') || text.contains('沙') {
+    } else if text.contains('雾') || text.contains('霾') || text.contains('沙') || text.contains('尘') {
         WeatherIcon::Fog
-    } else if text.contains('阴') {
+    } else if text.contains('阴') || text.contains('风') {
         WeatherIcon::Cloudy
     } else if text.contains('云') {
         WeatherIcon::PartlyCloudy
@@ -1420,6 +1421,9 @@ mod tests {
         assert_eq!(wmo_code_to_zh_and_icon(0, false), ("晴", WeatherIcon::ClearNight));
         assert_eq!(wmo_code_to_zh_and_icon(63, true), ("中雨", WeatherIcon::Rain));
         assert_eq!(wmo_code_to_zh_and_icon(95, true), ("雷阵雨", WeatherIcon::Storm));
+        assert_eq!(wmo_code_to_zh_and_icon(96, true), ("雷阵雨夹冰雹", WeatherIcon::Storm));
+        assert_eq!(zh_condition_to_icon("浮尘", true), WeatherIcon::Fog);
+        assert_eq!(zh_condition_to_icon("大风", true), WeatherIcon::Cloudy);
     }
 
     #[test]

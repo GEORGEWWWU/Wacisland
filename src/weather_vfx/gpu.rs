@@ -11,24 +11,44 @@ use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use crate::gfx::GpuContext;
 use crate::island::renderer::Rect;
 use crate::logger;
-use crate::weather::WeatherIcon;
 use super::{blended_gpu_palette, WeatherScene, WeatherTransition};
 
 const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_vs.cso"));
-const PS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps.cso"));
+const PS_BYTECODES: [&[u8]; 7] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_clear.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_clouds.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_windy.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_rain.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_hail.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_snow.cso")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_ps_atmos.cso")),
+];
 
-/// 192 bytes（12 × float4，16-byte 對齊），含已插值色盤與過渡權重。
+#[inline]
+fn ps_group(sc: WeatherScene) -> usize {
+    match sc {
+        WeatherScene::ClearDay | WeatherScene::ClearNight => 0,
+        WeatherScene::PartlyCloudyDay | WeatherScene::PartlyCloudyNight | WeatherScene::Cloudy => 1,
+        WeatherScene::Windy => 2,
+        WeatherScene::Rain | WeatherScene::Storm | WeatherScene::HeavyRain | WeatherScene::Sleet => 3,
+        WeatherScene::Hail => 4,
+        WeatherScene::Snow | WeatherScene::Blizzard => 5,
+        WeatherScene::Fog | WeatherScene::Haze | WeatherScene::Sandstorm => 6,
+    }
+}
+
+/// 176 bytes（11 × float4，16-byte 對齊），含已插值色盤與過渡權重。
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct WeatherVfxConstants {
-    pub viewport: [f32; 4], pub pill_rect: [f32; 4], pub copy_rect: [f32; 4], pub copy_bounds: [f32; 4],
+    pub pill_rect: [f32; 4], pub copy_rect: [f32; 4], pub copy_bounds: [f32; 4],
     pub anim_params: [f32; 4], pub extra_params: [f32; 4], pub sky_top: [f32; 4], pub sky_bot: [f32; 4],
     pub cloud_lo: [f32; 4], pub cloud_hi: [f32; 4], pub accent_col: [f32; 4], pub cloud_cfg: [f32; 4],
 }
 
 #[inline] fn create_out<T>(f: impl FnOnce(&mut Option<T>) -> Result<()>) -> Result<T> { let mut out = None; f(&mut out)?; Ok(out.unwrap()) }
 struct WeatherVfxPipeline {
-    vs: ID3D11VertexShader, ps: ID3D11PixelShader, cbuffer: ID3D11Buffer,
+    vs: ID3D11VertexShader, ps: Option<(usize, ID3D11PixelShader)>, cbuffer: ID3D11Buffer,
     sampler: ID3D11SamplerState, rasterizer: ID3D11RasterizerState, blend: ID3D11BlendState,
 }
 impl WeatherVfxPipeline {
@@ -41,13 +61,22 @@ impl WeatherVfxPipeline {
             bl_d.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC { BlendEnable: false.into(), RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8, ..Default::default() };
             Ok(Self {
                 vs: create_out(|o| dev.CreateVertexShader(VS_BYTECODE, None, Some(o)))?,
-                ps: create_out(|o| dev.CreatePixelShader(PS_BYTECODE, None, Some(o)))?,
+                ps: None,
                 cbuffer: create_out(|o| dev.CreateBuffer(&cb_d, None, Some(o)))?,
                 sampler: create_out(|o| dev.CreateSamplerState(&sm_d, Some(o)))?,
                 rasterizer: create_out(|o| dev.CreateRasterizerState(&rs_d, Some(o)))?,
                 blend: create_out(|o| dev.CreateBlendState(&bl_d, Some(o)))?,
             })
         }
+    }
+    /// 僅保留當前活躍族群的 1 支微型 Pixel Shader，切換時即刻釋放舊著色器並提示回收驅動暫存頁。
+    fn ensure_ps(&mut self, gpu: &GpuContext, grp: usize) -> Result<()> {
+        if self.ps.as_ref().is_some_and(|(g, _)| *g == grp) { return Ok(()); }
+        self.ps = None;
+        let ps = unsafe { create_out(|o| gpu.d3d_device.CreatePixelShader(PS_BYTECODES[grp], None, Some(o)))? };
+        self.ps = Some((grp, ps));
+        gpu.trim_gpu_memory();
+        Ok(())
     }
 }
 
@@ -96,7 +125,7 @@ impl WeatherVfxEngine {
     pub fn apply_to_swap_chain(
         &mut self, gpu: &GpuContext, swap_chain: &IDXGISwapChain1,
         canvas_w: u32, canvas_h: u32, dpi: f32, pill_dip: Rect, corner_r_dip: f32,
-        anim_time: f32, intensity: f32, is_dark: bool, icon: WeatherIcon, is_day: bool,
+        anim_time: f32, intensity: f32, is_dark: bool, scene: WeatherScene,
     ) -> bool {
         if canvas_w == 0 || canvas_h == 0 || intensity <= 0.01 || pill_dip.w < 120.0 || pill_dip.h < 60.0 { return false; }
         let scale = (dpi / 96.0).max(0.5);
@@ -122,19 +151,30 @@ impl WeatherVfxEngine {
             self.backbuffer_rtv = Some(rtv);
         }
 
-        let (from, to, blend) = self.transition.update(WeatherScene::from_weather(icon, is_day), anim_time);
+        let (from, to, blend) = self.transition.update(scene, anim_time);
         let (active, fade_mod) = if from == to { (to, 1.0) } else if blend < 0.5 { (from, 1.0 - blend * 2.0) } else { (to, (blend - 0.5) * 2.0) };
         let pal = blended_gpu_palette(from, to, blend, is_dark);
         let moon = if active.needs_moon() { self.cached_moon_phase(anim_time) } else { 0.0 };
-        let (Some(rtv), Some(copy_tex), Some(copy_srv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.copy_tex.as_ref(), self.copy_srv.as_ref(), self.pipeline.as_ref()) else { return false; };
+        let (intensity_flag, sub_mode) = match active {
+            WeatherScene::Storm => (1.0, 1.0),
+            WeatherScene::HeavyRain => (1.0, 0.0),
+            WeatherScene::Sleet => (0.0, 2.0),
+            WeatherScene::Haze => (0.0, 1.0),
+            WeatherScene::Sandstorm => (0.0, 2.0),
+            WeatherScene::Blizzard => (1.0, 0.0),
+            _ => (0.0, 0.0),
+        };
+        let grp = ps_group(active);
+        let (Some(rtv), Some(copy_tex), Some(copy_srv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.copy_tex.as_ref(), self.copy_srv.as_ref(), self.pipeline.as_mut()) else { return false; };
+        if pipe.ensure_ps(gpu, grp).is_err() { return false; }
+        let Some((_, ps)) = pipe.ps.as_ref() else { return false; };
 
         let c = WeatherVfxConstants {
-            viewport: [canvas_w as f32, canvas_h as f32, 1.0 / canvas_w as f32, 1.0 / canvas_h as f32],
             pill_rect: [px, py, pw, ph],
             copy_rect: [sc.left as f32, sc.top as f32, 1.0 / self.copy_tex_size.0.max(1) as f32, 1.0 / self.copy_tex_size.1.max(1) as f32],
             copy_bounds: [copy_w as f32, copy_h as f32, (corner_r_dip * scale).min(pw * 0.5).min(ph * 0.5).max(0.0), scale],
             anim_params: [anim_time, intensity.clamp(0.0, 1.0), if is_dark { 1.0 } else { 0.0 }, active as u32 as f32],
-            extra_params: [moon, fade_mod.clamp(0.0, 1.0), if active.is_storm() { 1.0 } else { 0.0 }, 0.0],
+            extra_params: [moon, fade_mod.clamp(0.0, 1.0), intensity_flag, sub_mode],
             sky_top: pal.sky_top, sky_bot: pal.sky_bot, cloud_lo: pal.cloud_lo, cloud_hi: pal.cloud_hi, accent_col: pal.accent, cloud_cfg: pal.cloud_cfg,
         };
         let src_box = D3D11_BOX { left: sc.left as u32, top: sc.top as u32, front: 0, right: sc.right as u32, bottom: sc.bottom as u32, back: 1 };
@@ -147,7 +187,7 @@ impl WeatherVfxEngine {
             ctx.OMSetBlendState(&pipe.blend, None, u32::MAX);
             ctx.RSSetState(&pipe.rasterizer); ctx.RSSetViewports(Some(&[vp])); ctx.RSSetScissorRects(Some(&[sc]));
             ctx.IASetInputLayout(None); ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx.VSSetShader(&pipe.vs, None); ctx.PSSetShader(&pipe.ps, None);
+            ctx.VSSetShader(&pipe.vs, None); ctx.PSSetShader(ps, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(pipe.cbuffer.clone())]));
             ctx.PSSetShaderResources(0, Some(&[Some(copy_srv.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(pipe.sampler.clone())]));

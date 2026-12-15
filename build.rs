@@ -45,12 +45,22 @@ fn main() {
         "vs_5_0",
         &out_dir.join("weather_vfx_vs.cso"),
     );
-    compile_hlsl_shader(
-        Path::new("src/weather_vfx/weather_vfx.hlsl"),
-        "ps_weather",
-        "ps_5_0",
-        &out_dir.join("weather_vfx_ps.cso"),
-    );
+    for (entry, out_name) in [
+        ("ps_clear", "weather_vfx_ps_clear.cso"),
+        ("ps_clouds", "weather_vfx_ps_clouds.cso"),
+        ("ps_windy", "weather_vfx_ps_windy.cso"),
+        ("ps_rain", "weather_vfx_ps_rain.cso"),
+        ("ps_hail", "weather_vfx_ps_hail.cso"),
+        ("ps_snow", "weather_vfx_ps_snow.cso"),
+        ("ps_atmos", "weather_vfx_ps_atmos.cso"),
+    ] {
+        compile_hlsl_shader(
+            Path::new("src/weather_vfx/weather_vfx.hlsl"),
+            entry,
+            "ps_5_0",
+            &out_dir.join(out_name),
+        );
+    }
     let [major, minor, patch] = [
         env!("CARGO_PKG_VERSION_MAJOR"),
         env!("CARGO_PKG_VERSION_MINOR"),

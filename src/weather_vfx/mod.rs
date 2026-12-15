@@ -1,18 +1,22 @@
-//! 獨立天氣特效模組（`src/weather_vfx`）：9 場景資料驅動設定表＋統一平滑插值（`WeatherTransition`）。
+//! 獨立天氣特效模組（`src/weather_vfx`）：16 場景資料驅動設定表＋統一平滑插值（`WeatherTransition`）。
 
 pub mod d2d;
 pub mod gpu;
 use crate::weather::WeatherIcon;
 
-/// 全 9 種天氣視覺場景（8 種圖示，多雲區分日／夜）。
+/// 全 16 種天氣視覺場景（原 9 場景＋霧霾／沙塵／暴雨／凍雨／冰雹／暴雪／大風 7 種細分場景）。
 #[repr(usize)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WeatherScene {
     ClearDay = 0, ClearNight = 1, PartlyCloudyDay = 2, PartlyCloudyNight = 3,
     Cloudy = 4, Fog = 5, Rain = 6, Storm = 7, Snow = 8,
+    Haze = 9, Sandstorm = 10, HeavyRain = 11, Sleet = 12,
+    Hail = 13, Blizzard = 14, Windy = 15,
 }
+
 impl WeatherScene {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 16;
+
     #[inline]
     pub fn from_weather(icon: WeatherIcon, live_is_day: bool) -> Self {
         match (icon, resolve_weather_is_day(live_is_day, icon)) {
@@ -27,9 +31,61 @@ impl WeatherScene {
             (WeatherIcon::Snow, _) => Self::Snow,
         }
     }
+
+    /// 結合圖示、完整氣象描述文字與風速分流全部 16 種天氣場景。
+    pub fn from_weather_data(icon: WeatherIcon, condition: &str, live_is_day: bool, wind_kmh: f32) -> Self {
+        let c = condition;
+        if c.contains('雹') || has_ascii_ci(c, "hail") {
+            return Self::Hail;
+        }
+        if c.contains("冻雨") || c.contains("凍雨") || c.contains("雨夹雪") || c.contains("雨夾雪")
+            || c.contains("冰粒") || has_ascii_ci(c, "sleet") || has_ascii_ci(c, "freezing rain")
+        {
+            return Self::Sleet;
+        }
+        if c.contains('沙') || c.contains('尘') || c.contains('塵')
+            || has_ascii_ci(c, "sand") || has_ascii_ci(c, "dust")
+        {
+            return Self::Sandstorm;
+        }
+        if c.contains('霾') || has_ascii_ci(c, "haze") || has_ascii_ci(c, "smog") {
+            return Self::Haze;
+        }
+        if c.contains("大雪") || c.contains("暴雪") || c.contains("风雪") || c.contains("風雪")
+            || c.contains("吹雪") || has_ascii_ci(c, "blizzard") || has_ascii_ci(c, "heavy snow")
+        {
+            return Self::Blizzard;
+        }
+        if c.contains("大雨") || c.contains("暴雨") || c.contains("强阵雨") || c.contains("強陣雨")
+            || c.contains("倾盆") || has_ascii_ci(c, "heavy rain") || has_ascii_ci(c, "downpour")
+        {
+            return Self::HeavyRain;
+        }
+        if is_windy_condition(c)
+            || (matches!(icon, WeatherIcon::ClearDay | WeatherIcon::ClearNight | WeatherIcon::PartlyCloudy | WeatherIcon::Cloudy)
+                && wind_kmh >= 38.0)
+        {
+            return Self::Windy;
+        }
+        Self::from_weather(icon, live_is_day)
+    }
+
     #[inline] pub const fn needs_moon(self) -> bool { matches!(self, Self::ClearNight | Self::PartlyCloudyNight) }
-    #[inline] pub const fn is_storm(self) -> bool { matches!(self, Self::Storm) }
 }
+
+fn has_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() { return false; }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn is_windy_condition(c: &str) -> bool {
+    ["台风", "颱風", "飓风", "颶風", "龙卷", "龍捲", "大风", "大風", "强风", "強風",
+     "烈风", "烈風", "狂风", "狂風", "暴风", "暴風", "风暴", "風暴", "疾风", "疾風", "劲风", "勁風"]
+        .iter().any(|k| c.contains(k))
+        || ["typhoon", "hurricane", "gale", "windy", "squall"].iter().any(|k| has_ascii_ci(c, k))
+}
+
 #[derive(Clone, Copy)] pub struct SkyStop { pub top: [f32; 3], pub bot: [f32; 3], pub top_a: f32, pub bot_a: f32 }
 #[derive(Clone, Copy)]
 pub struct GpuPalette {
@@ -41,7 +97,7 @@ const fn gp(sky_top: [f32; 4], sky_bot: [f32; 4], cloud_lo: [f32; 4], cloud_hi: 
     GpuPalette { sky_top, sky_bot, cloud_lo, cloud_hi, accent, cloud_cfg }
 }
 
-/// 9 場景背景天空漸層：`[0] = 淺色`, `[1] = 深色`（`widgets.rs` 直接查表）。
+/// 16 場景背景天空漸層：`[0] = 淺色`, `[1] = 深色`（`widgets.rs` 直接查表）。
 const SKY_BACKDROPS: [[SkyStop; 2]; WeatherScene::COUNT] = [
     [sk([0.26, 0.58, 0.96], [0.54, 0.78, 0.99], 0.28, 0.18), sk([0.20, 0.48, 0.90], [0.40, 0.66, 0.96], 0.38, 0.24)],
     [sk([0.18, 0.26, 0.52], [0.34, 0.42, 0.68], 0.22, 0.10), sk([0.08, 0.14, 0.34], [0.04, 0.07, 0.18], 0.36, 0.18)],
@@ -52,9 +108,23 @@ const SKY_BACKDROPS: [[SkyStop; 2]; WeatherScene::COUNT] = [
     [sk([0.24, 0.40, 0.58], [0.40, 0.52, 0.66], 0.20, 0.10), sk([0.11, 0.24, 0.42], [0.06, 0.13, 0.24], 0.32, 0.16)],
     [sk([0.20, 0.28, 0.46], [0.34, 0.40, 0.56], 0.24, 0.12), sk([0.10, 0.15, 0.30], [0.05, 0.08, 0.18], 0.38, 0.20)],
     [sk([0.50, 0.72, 0.92], [0.74, 0.86, 0.97], 0.22, 0.12), sk([0.30, 0.50, 0.72], [0.18, 0.30, 0.46], 0.30, 0.16)],
+    // 9: 霧霾（暖灰黃沉降）
+    [sk([0.62, 0.56, 0.44], [0.74, 0.66, 0.50], 0.26, 0.16), sk([0.42, 0.36, 0.26], [0.30, 0.25, 0.18], 0.36, 0.24)],
+    // 10: 沙塵／沙塵暴（暖琥珀赭黃）
+    [sk([0.78, 0.54, 0.28], [0.64, 0.40, 0.18], 0.30, 0.18), sk([0.58, 0.35, 0.15], [0.38, 0.22, 0.09], 0.42, 0.28)],
+    // 11: 大雨／暴雨（深鉛藍壓迫）
+    [sk([0.16, 0.30, 0.48], [0.28, 0.40, 0.54], 0.26, 0.14), sk([0.07, 0.16, 0.32], [0.03, 0.08, 0.18], 0.40, 0.22)],
+    // 12: 凍雨／雨夾雪（冷靛青銀灰）
+    [sk([0.34, 0.50, 0.66], [0.54, 0.66, 0.78], 0.24, 0.14), sk([0.16, 0.30, 0.46], [0.11, 0.20, 0.33], 0.36, 0.22)],
+    // 13: 冰雹（冷鋼紫灰強對流）
+    [sk([0.24, 0.32, 0.48], [0.40, 0.46, 0.60], 0.26, 0.14), sk([0.12, 0.18, 0.32], [0.07, 0.11, 0.22], 0.40, 0.22)],
+    // 14: 暴雪／大雪（深冰藍強對比雪幕）
+    [sk([0.44, 0.66, 0.88], [0.68, 0.82, 0.95], 0.28, 0.16), sk([0.24, 0.44, 0.68], [0.14, 0.26, 0.44], 0.38, 0.24)],
+    // 15: 大風／強風／颱風（清冷青灰疾風）
+    [sk([0.30, 0.52, 0.66], [0.50, 0.66, 0.76], 0.24, 0.14), sk([0.14, 0.32, 0.46], [0.08, 0.20, 0.31], 0.36, 0.20)],
 ];
 
-/// 9 場景 GPU 著色參數：`[0] = 淺色`, `[1] = 深色`。
+/// 16 場景 GPU 著色參數：`[0] = 淺色`, `[1] = 深色`。
 const GPU_PALETTES: [[GpuPalette; 2]; WeatherScene::COUNT] = [
     [gp([0.22,0.50,0.92,0.13],[0.46,0.72,0.99,0.66],[0.0;4],[0.0;4],[0.78,0.89,1.00,0.20],[0.0;4]),
      gp([0.22,0.50,0.92,0.19],[0.46,0.72,0.99,0.82],[0.0;4],[0.0;4],[0.78,0.89,1.00,0.26],[0.0;4])],
@@ -74,6 +144,27 @@ const GPU_PALETTES: [[GpuPalette; 2]; WeatherScene::COUNT] = [
      gp([0.0;4],[0.0;4],[0.08,0.11,0.19,0.34],[0.26,0.31,0.46,0.56],[0.76,0.87,1.00,0.24],[0.0,0.095,0.0,0.28])],
     [gp([0.68,0.82,0.96,0.12],[0.0;4],[0.90,0.96,1.00,0.22],[0.97,0.99,1.00,0.18],[0.86,0.95,1.00,0.10],[0.036,0.0,0.34,0.0]),
      gp([0.36,0.54,0.74,0.12],[0.0;4],[0.80,0.92,1.00,0.28],[0.90,0.96,1.00,0.24],[0.86,0.95,1.00,0.14],[0.036,0.0,0.34,0.0])],
+    // 9: 霧霾（暖灰黃沉降霾幕，克制底部亮度保字）
+    [gp([0.0;4],[0.0,0.0,0.0,0.07],[0.74,0.67,0.50,0.28],[0.94,0.79,0.52,0.14],[0.96,0.85,0.60,0.13],[0.0;4]),
+     gp([0.0;4],[0.0,0.0,0.0,0.09],[0.52,0.45,0.31,0.38],[0.86,0.68,0.40,0.18],[0.94,0.82,0.54,0.16],[0.0;4])],
+    // 10: 沙塵／沙塵暴（暖橘琥珀風沙＋橫向高速細沙）
+    [gp([0.0;4],[0.0,0.0,0.0,0.11],[0.82,0.55,0.26,0.40],[0.96,0.72,0.38,0.22],[1.00,0.82,0.50,0.18],[0.0;4]),
+     gp([0.0;4],[0.0,0.0,0.0,0.13],[0.64,0.38,0.16,0.48],[0.90,0.60,0.26,0.26],[0.98,0.76,0.42,0.22],[0.0;4])],
+    // 11: 大雨／暴雨（深濃積雨雲＋強高密水滴）
+    [gp([0.0;4],[0.0;4],[0.18,0.27,0.40,0.36],[0.40,0.52,0.66,0.54],[0.86,0.94,1.00,0.22],[0.0,0.098,0.0,0.22]),
+     gp([0.0;4],[0.0;4],[0.07,0.13,0.22,0.38],[0.24,0.36,0.52,0.62],[0.74,0.86,1.00,0.28],[0.0,0.098,0.0,0.22])],
+    // 12: 凍雨／雨夾雪（冷雨雲＋克制邊緣薄霜＋半凝水滴）
+    [gp([0.52,0.70,0.86,0.12],[0.0;4],[0.76,0.87,0.96,0.20],[0.88,0.95,1.00,0.44],[0.84,0.94,1.00,0.16],[0.048,0.078,0.30,0.26]),
+     gp([0.24,0.40,0.58,0.14],[0.0;4],[0.64,0.78,0.92,0.24],[0.76,0.88,1.00,0.50],[0.76,0.90,1.00,0.20],[0.048,0.078,0.30,0.26])],
+    // 13: 冰雹（冷鋼強對流雲＋硬質冰面冷白高光）
+    [gp([0.0;4],[0.0;4],[0.26,0.34,0.48,0.34],[0.66,0.78,0.94,0.56],[0.92,0.97,1.00,0.24],[0.0,0.105,0.0,0.24]),
+     gp([0.0;4],[0.0;4],[0.11,0.16,0.28,0.38],[0.48,0.62,0.82,0.64],[0.88,0.95,1.00,0.28],[0.0,0.105,0.0,0.24])],
+    // 14: 暴雪／大雪（收斂厚冰霜保字＋斜風雪花 Bokeh）
+    [gp([0.58,0.76,0.94,0.14],[0.0;4],[0.90,0.96,1.00,0.24],[0.98,1.00,1.00,0.18],[0.88,0.96,1.00,0.12],[0.078,0.0,0.26,0.0]),
+     gp([0.28,0.48,0.72,0.15],[0.0;4],[0.78,0.90,1.00,0.26],[0.90,0.96,1.00,0.21],[0.86,0.95,1.00,0.14],[0.078,0.0,0.26,0.0])],
+    // 15: 大風／強風／颱風（疾走拉伸碎雲＋流動氣流風帶）
+    [gp([0.24,0.46,0.62,0.14],[0.44,0.64,0.76,0.80],[0.46,0.60,0.70,0.26],[0.84,0.93,0.98,0.30],[0.84,0.96,1.00,0.28],[0.15,0.26,0.34,0.36]),
+     gp([0.10,0.26,0.40,0.18],[0.18,0.36,0.50,0.96],[0.18,0.32,0.44,0.30],[0.64,0.80,0.90,0.38],[0.74,0.92,1.00,0.34],[0.15,0.26,0.34,0.36])],
 ];
 
 /// 統一平滑過渡器（0.45 秒 smoothstep 插值，取代冗餘狀態機）。
@@ -122,7 +213,7 @@ pub fn blended_gpu_palette(from: WeatherScene, to: WeatherScene, blend: f32, is_
     }
 }
 
-#[inline] pub fn resolve_weather_is_day(live_is_day: bool, icon: WeatherIcon) -> bool {
+#[inline] fn resolve_weather_is_day(live_is_day: bool, icon: WeatherIcon) -> bool {
     match icon { WeatherIcon::ClearDay => true, WeatherIcon::ClearNight => false, _ => live_is_day }
 }
 #[inline] pub fn storm_flash_pulse(t: f32) -> f32 {
@@ -157,12 +248,20 @@ mod tests {
         assert_eq!(WeatherScene::from_weather(WeatherIcon::PartlyCloudy, false), WeatherScene::PartlyCloudyNight);
         assert_eq!(WeatherScene::from_weather(WeatherIcon::ClearDay, false), WeatherScene::ClearDay);
         assert_eq!(WeatherScene::from_weather(WeatherIcon::ClearNight, true), WeatherScene::ClearNight);
+        assert_eq!(WeatherScene::from_weather_data(WeatherIcon::Fog, "中度霾", true, 8.0), WeatherScene::Haze);
+        assert_eq!(WeatherScene::from_weather_data(WeatherIcon::Fog, "沙尘暴", true, 30.0), WeatherScene::Sandstorm);
+        assert_eq!(WeatherScene::from_weather_data(WeatherIcon::Rain, "暴雨", true, 22.0), WeatherScene::HeavyRain);
+        assert_eq!(WeatherScene::from_weather_data(WeatherIcon::Rain, "冻雨", false, 12.0), WeatherScene::Sleet);
+        assert_eq!(WeatherScene::from_weather_data(WeatherIcon::Storm, "雷阵雨夹冰雹", true, 28.0), WeatherScene::Hail);
+        assert_eq!(WeatherScene::from_weather_data(WeatherIcon::Snow, "暴雪", true, 34.0), WeatherScene::Blizzard);
+        assert_eq!(WeatherScene::from_weather_data(WeatherIcon::Cloudy, "台风", true, 68.0), WeatherScene::Windy);
+        assert_eq!(WeatherScene::from_weather_data(WeatherIcon::ClearDay, "晴", true, 42.0), WeatherScene::Windy);
         let mut tr = WeatherTransition::new();
         assert_eq!(tr.update(WeatherScene::ClearDay, 1.0), (WeatherScene::ClearDay, WeatherScene::ClearDay, 1.0));
         assert_eq!(tr.update(WeatherScene::Rain, 1.0).2, 0.0);
         assert!((tr.update(WeatherScene::Rain, 1.0 + WeatherTransition::DURATION * 0.5).2 - 0.5).abs() < 0.05);
         assert_eq!(tr.update(WeatherScene::Rain, 2.0), (WeatherScene::Rain, WeatherScene::Rain, 1.0));
-        assert_eq!(std::mem::size_of::<gpu::WeatherVfxConstants>(), 192);
+        assert_eq!(std::mem::size_of::<gpu::WeatherVfxConstants>(), 176);
         assert!((moon_phase_from_unix_secs(947_182_440.0 + 29.530_588_67 * 43_200.0) - 0.50).abs() < 1e-4);
         assert!((0.0..1.0).contains(&current_moon_phase()));
         let pill = Rect { x: 100.0, y: 12.0, w: 360.0, h: 140.0 };

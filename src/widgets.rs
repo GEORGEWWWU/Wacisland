@@ -4881,7 +4881,12 @@ impl WidgetRenderer {
         alpha: f32,
         anim_time: f32,
     ) {
-        let vfx_target = crate::weather_vfx::WeatherScene::from_weather(w.icon, w.is_day);
+        let vfx_target = crate::weather_vfx::WeatherScene::from_weather_data(
+            w.icon,
+            &w.condition,
+            w.is_day,
+            w.wind_kmh,
+        );
         let mut vfx_tr = self.weather_vfx_tr.get();
         let (vfx_from, vfx_to, vfx_blend) = vfx_tr.update(vfx_target, anim_time);
         self.weather_vfx_tr.set(vfx_tr);
