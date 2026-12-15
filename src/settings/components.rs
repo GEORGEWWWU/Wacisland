@@ -96,13 +96,17 @@ pub struct Theme {
 
 impl Theme {
     pub fn from_dark(dark: bool) -> Self {
+        Self::for_settings(dark, false)
+    }
+
+    pub fn for_settings(dark: bool, acrylic: bool) -> Self {
         if dark {
             Self {
                 dark: true,
-                window_tint: rgba(0.067, 0.067, 0.067, 1.0),
-                rail_bg: rgba(0.098, 0.098, 0.098, 1.0),
-                card_bg: rgba(0.118, 0.118, 0.118, 1.0),
-                popup_bg: rgba(0.169, 0.169, 0.169, 1.0),
+                window_tint: if acrylic { rgba(0.085, 0.085, 0.090, 0.78) } else { rgba(0.067, 0.067, 0.067, 1.0) },
+                rail_bg: if acrylic { rgba(0.115, 0.115, 0.120, 0.72) } else { rgba(0.098, 0.098, 0.098, 1.0) },
+                card_bg: if acrylic { rgba(0.140, 0.140, 0.145, 0.76) } else { rgba(0.118, 0.118, 0.118, 1.0) },
+                popup_bg: if acrylic { rgba(0.165, 0.165, 0.170, 0.96) } else { rgba(0.169, 0.169, 0.169, 1.0) },
                 hover_bg: rgba(1.0, 1.0, 1.0, 0.085),
                 active_bg: rgba(1.0, 1.0, 1.0, 0.115),
                 text_primary: rgba(0.953, 0.953, 0.953, 0.98),
@@ -119,10 +123,10 @@ impl Theme {
         } else {
             Self {
                 dark: false,
-                window_tint: rgba(0.945, 0.945, 0.945, 0.96),
-                rail_bg: rgba(0.976, 0.976, 0.976, 0.99),
-                card_bg: rgba(0.988, 0.988, 0.988, 0.99),
-                popup_bg: rgba(0.941, 0.941, 0.941, 0.99),
+                window_tint: if acrylic { rgba(0.955, 0.955, 0.960, 0.76) } else { rgba(0.945, 0.945, 0.945, 0.96) },
+                rail_bg: if acrylic { rgba(0.980, 0.980, 0.985, 0.74) } else { rgba(0.976, 0.976, 0.976, 0.99) },
+                card_bg: if acrylic { rgba(0.990, 0.990, 0.995, 0.80) } else { rgba(0.988, 0.988, 0.988, 0.99) },
+                popup_bg: if acrylic { rgba(0.960, 0.960, 0.965, 0.97) } else { rgba(0.941, 0.941, 0.941, 0.99) },
                 hover_bg: rgba(0.0, 0.0, 0.0, 0.072),
                 active_bg: rgba(0.0, 0.0, 0.0, 0.098),
                 text_primary: rgba(0.102, 0.102, 0.102, 0.98),

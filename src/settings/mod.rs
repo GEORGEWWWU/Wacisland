@@ -1361,6 +1361,7 @@ pub struct SettingsWindow {
     dropdown_scroll: usize,
     reset_confirm_pending: bool,
     last_dark_applied: bool,
+    acrylic_active: bool,
     last_activity_at: Instant,
     last_tele_ws_tenth: u32,
     last_tele_priv_tenth: u32,
@@ -1462,7 +1463,7 @@ impl SettingsWindow {
                 dpi,
             )?;
             let is_dark = cfg.is_dark_effective();
-            apply_window_glass_frame(hwnd, is_dark, comp.has_host_backdrop);
+            let acrylic_active = apply_window_glass_frame(hwnd, is_dark, comp.has_host_backdrop);
 
             let [
                 fmt_brand,
@@ -1529,6 +1530,7 @@ impl SettingsWindow {
                 dropdown_scroll: 0,
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
+                acrylic_active,
                 last_activity_at: Instant::now(),
                 last_tele_ws_tenth: 0,
                 last_tele_priv_tenth: 0,
@@ -3100,12 +3102,12 @@ impl SettingsWindow {
         let Some(target_bitmap) = &self.target_bitmap else { return };
         let is_dark = cfg.is_dark_effective();
         if is_dark != self.last_dark_applied {
-            apply_window_glass_frame(self.hwnd, is_dark, self._comp.has_host_backdrop);
+            self.acrylic_active = apply_window_glass_frame(self.hwnd, is_dark, self._comp.has_host_backdrop);
             self.last_dark_applied = is_dark;
         }
 
         let _paint = components::PaintScope::begin(&self.dc);
-        let theme = Theme::from_dark(is_dark);
+        let theme = Theme::for_settings(is_dark, self.acrylic_active);
         self.zones.clear();
         self.ime_anchor_dip = None;
 
@@ -7620,8 +7622,28 @@ fn open_url(url: &str) {
     }
 }
 
-fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {
+fn system_transparency_enabled() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut val = 1u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut len),
+        )
+        .is_ok()
+    };
+    !ok || val != 0
+}
+
+fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) -> bool {
     let os = windows_version();
+    let want_acrylic = system_transparency_enabled();
     unsafe {
         let margins = MARGINS {
             cxLeftWidth: -1,
@@ -7658,17 +7680,28 @@ fn apply_window_glass_frame(hwnd: HWND, dark: bool, has_host_backdrop: bool) {
             );
         }
 
+        if !want_acrylic {
+            if !os.is_win11_22h2_or_newer() && !has_host_backdrop {
+                set_win10_swca_acrylic(hwnd, false, 0);
+            }
+            return false;
+        }
+
         if os.is_win11_22h2_or_newer() {
             let backdrop = DWMSBT_TRANSIENTWINDOW.0;
-            let _ = DwmSetWindowAttribute(
+            let dwm_ok = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
                 &backdrop as *const _ as *const _,
                 std::mem::size_of::<i32>() as u32,
-            );
-        } else if !has_host_backdrop {
-            let tint = if dark { 0x6616_1210 } else { 0x66F4_F2F0 };
-            set_win10_swca_acrylic(hwnd, true, tint);
+            )
+            .is_ok();
+            dwm_ok || has_host_backdrop
+        } else if has_host_backdrop {
+            true
+        } else {
+            let tint = if dark { 0x5518_1818 } else { 0x55F2_F2F2 };
+            set_win10_swca_acrylic(hwnd, true, tint)
         }
     }
 }
