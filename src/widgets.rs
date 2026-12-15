@@ -2254,6 +2254,8 @@ pub struct WidgetRenderer {
     fmt_clock_hero_center: IDWriteTextFormat,
     fmt_clock_ring_center: IDWriteTextFormat,
     fmt_clock_time_right: IDWriteTextFormat,
+    fmt_clock_btn: IDWriteTextFormat,
+    fmt_clock_chip: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
     clip_thumbs: std::cell::RefCell<std::collections::HashMap<u64, ID2D1Bitmap1>>,
     /// 天氣特效切換平滑插值狀態（0.45s smoothstep）。
@@ -2494,6 +2496,22 @@ impl WidgetRenderer {
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
+            )?,
+            fmt_clock_btn: gpu.create_text_format(
+                font,
+                12.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                true,
+            )?,
+            fmt_clock_chip: gpu.create_text_format(
+                font,
+                10.7,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                true,
             )?,
             round_stroke,
             clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -5513,7 +5531,7 @@ impl WidgetRenderer {
             } else if hover == hit {
                 fill_pill(r, 8.0, row_bg);
             }
-            self.draw_direct_text(dc, tab.label_zh(), &self.fmt_exp_btn, r, brush, if is_sel { fg } else { sec });
+            self.draw_direct_text(dc, tab.label_zh(), &self.fmt_clock_btn, r, brush, if is_sel { fg } else { sec });
             let dot_col = match tab {
                 ClockTab::Stopwatch if ck.stopwatch_running => Some(sky),
                 ClockTab::Timer if ck.timer_running => Some(match ck.timer_mode {
@@ -5574,17 +5592,17 @@ impl WidgetRenderer {
                 let r_snz = Rect { x: bx, y: btn_y, w: bw, h: btn_h };
                 let r_stp = Rect { x: bx + bw + gap, y: btn_y, w: bw, h: btn_h };
                 fill_pill(r_snz, 10.0, if hover == ClockHit::SnoozeRinging { row_hover } else { row_bg });
-                self.draw_direct_text(dc, "稍后提醒 5分", &self.fmt_exp_btn, r_snz, brush, amber);
+                self.draw_direct_text(dc, "稍后提醒 5分", &self.fmt_clock_btn, r_snz, brush, amber);
                 let stop_bg = Self::clock_accent_color(ClockCompactAccent::Ringing, is_dark, if hover == ClockHit::StopRinging { 0.30 * alpha } else { 0.22 * alpha });
                 fill_pill(r_stp, 10.0, stop_bg);
-                self.draw_direct_text(dc, "停止闹钟", &self.fmt_exp_btn, r_stp, brush, coral);
+                self.draw_direct_text(dc, "停止闹钟", &self.fmt_clock_btn, r_stp, brush, coral);
                 layout.zones.push((ClockHit::SnoozeRinging, r_snz));
                 layout.zones.push((ClockHit::StopRinging, r_stp));
             } else {
                 let r_stp = Rect { x: cx - 72.0, y: btn_y, w: 144.0, h: btn_h };
                 let stop_bg = Self::clock_accent_color(ClockCompactAccent::Ringing, is_dark, if hover == ClockHit::StopRinging { 0.30 * alpha } else { 0.22 * alpha });
                 fill_pill(r_stp, 10.0, stop_bg);
-                self.draw_direct_text(dc, "知道了", &self.fmt_exp_btn, r_stp, brush, coral);
+                self.draw_direct_text(dc, "知道了", &self.fmt_clock_btn, r_stp, brush, coral);
                 layout.zones.push((ClockHit::StopRinging, r_stp));
             }
             return;
@@ -5613,7 +5631,7 @@ impl WidgetRenderer {
                 self.draw_direct_text(
                     dc,
                     if city_picker_open { "返回" } else { "+ 城市" },
-                    &self.fmt_exp_tiny_center,
+                    &self.fmt_clock_chip,
                     add_r,
                     brush,
                     if city_picker_open { amber } else { sec },
@@ -5653,7 +5671,7 @@ impl WidgetRenderer {
                             };
                             fill_pill(cr, 8.0, bg);
                             let label = if added { format!("✓ {}", city.name_zh) } else { city.name_zh.to_string() };
-                            self.draw_direct_text(dc, &label, &self.fmt_exp_btn, cr, brush, if added { amber } else { fg });
+                            self.draw_direct_text(dc, &label, &self.fmt_clock_btn, cr, brush, if added { amber } else { fg });
                             layout.zones.push((hit, cr));
                         }
                     }
@@ -5684,7 +5702,7 @@ impl WidgetRenderer {
                         self.draw_direct_text(
                             dc,
                             entry.name_zh,
-                            &self.fmt_exp_sub,
+                            &self.fmt_clip_row,
                             Rect { x: rr.x + 23.0, y: rr.y, w: 68.0, h: rr.h },
                             brush,
                             fg,
@@ -5773,14 +5791,14 @@ impl WidgetRenderer {
                             row_bg
                         };
                         fill_pill(r, 7.0, bg);
-                        self.draw_direct_text(dc, name, &self.fmt_exp_tiny_center, r, brush, if active { amber } else { sec });
+                        self.draw_direct_text(dc, name, &self.fmt_clock_chip, r, brush, if active { amber } else { sec });
                         layout.zones.push((hit, r));
                     }
 
                     let lbl_r = Rect { x: rx, y: body_y + 38.0, w: rw, h: 26.0 };
                     fill_pill(lbl_r, 8.0, if hover == ClockHit::AlarmEdNextLabel { row_hover } else { row_bg });
                     let lbl_txt = format!("标签：{}   点击切换", if ed.label.is_empty() { "闹钟" } else { ed.label.as_str() });
-                    self.draw_direct_text(dc, &lbl_txt, &self.fmt_exp_btn, lbl_r, brush, fg);
+                    self.draw_direct_text(dc, &lbl_txt, &self.fmt_clock_btn, lbl_r, brush, fg);
                     layout.zones.push((ClockHit::AlarmEdNextLabel, lbl_r));
 
                     let act_y = body_y + body_h - 32.0;
@@ -5791,9 +5809,9 @@ impl WidgetRenderer {
                     let r_cancel = Rect { x: r_save.x - 6.0 - cancel_w, y: act_y, w: cancel_w, h: act_h };
                     let save_bg = Self::clock_accent_color(ClockCompactAccent::Countdown, is_dark, if hover == ClockHit::AlarmEdSave { 0.30 * alpha } else { 0.22 * alpha });
                     fill_pill(r_save, 8.0, save_bg);
-                    self.draw_direct_text(dc, "保存", &self.fmt_exp_btn, r_save, brush, amber);
+                    self.draw_direct_text(dc, "保存", &self.fmt_clock_btn, r_save, brush, amber);
                     fill_pill(r_cancel, 8.0, if hover == ClockHit::AlarmEdCancel { row_hover } else { row_bg });
-                    self.draw_direct_text(dc, "取消", &self.fmt_exp_btn, r_cancel, brush, sec);
+                    self.draw_direct_text(dc, "取消", &self.fmt_clock_btn, r_cancel, brush, sec);
                     layout.zones.push((ClockHit::AlarmEdSave, r_save));
                     layout.zones.push((ClockHit::AlarmEdCancel, r_cancel));
                     if ed.editing_id.is_some() {
@@ -5801,7 +5819,7 @@ impl WidgetRenderer {
                         let r_del = Rect { x: rx, y: act_y, w: del_w, h: act_h };
                         let del_bg = Self::clock_accent_color(ClockCompactAccent::Focus, is_dark, if hover == ClockHit::AlarmEdDelete { 0.26 * alpha } else { 0.16 * alpha });
                         fill_pill(r_del, 8.0, del_bg);
-                        self.draw_direct_text(dc, "删除", &self.fmt_exp_btn, r_del, brush, coral);
+                        self.draw_direct_text(dc, "删除", &self.fmt_clock_btn, r_del, brush, coral);
                         layout.zones.push((ClockHit::AlarmEdDelete, r_del));
                     }
                 } else {
@@ -5821,7 +5839,7 @@ impl WidgetRenderer {
                     );
                     let new_r = Rect { x: body_x + body_w - 58.0, y: body_y, w: 58.0, h: 18.0 };
                     fill_pill(new_r, 6.0, if hover == ClockHit::AlarmNew { row_hover } else { row_bg });
-                    self.draw_direct_text(dc, "+ 新建", &self.fmt_exp_tiny_center, new_r, brush, fg);
+                    self.draw_direct_text(dc, "+ 新建", &self.fmt_clock_chip, new_r, brush, fg);
                     layout.zones.push((ClockHit::AlarmNew, new_r));
 
                     let list_y = body_y + 22.0;
@@ -5837,7 +5855,7 @@ impl WidgetRenderer {
                         let cta_r = Rect { x: body_x + (body_w - 110.0) * 0.5, y: list_y + 42.0, w: 110.0, h: 30.0 };
                         let cta_bg = Self::clock_accent_color(ClockCompactAccent::Countdown, is_dark, if hover == ClockHit::AlarmNew { 0.28 * alpha } else { 0.18 * alpha });
                         fill_pill(cta_r, 10.0, cta_bg);
-                        self.draw_direct_text(dc, "+ 新建闹钟", &self.fmt_exp_btn, cta_r, brush, amber);
+                        self.draw_direct_text(dc, "+ 新建闹钟", &self.fmt_clock_btn, cta_r, brush, amber);
                         layout.zones.push((ClockHit::AlarmNew, cta_r));
                     } else {
                         let visible = 3usize;
@@ -5930,7 +5948,7 @@ impl WidgetRenderer {
                 let lap_enabled = ck.stopwatch_running || ck.stopwatch_elapsed_ms > 0;
                 fill_pill(r_lap, 10.0, if lap_enabled && hover == ClockHit::StopwatchLapReset { row_hover } else { row_bg });
                 let lap_lbl = if ck.stopwatch_running { "计次" } else if ck.stopwatch_elapsed_ms > 0 { "复位" } else { "计次" };
-                self.draw_direct_text(dc, lap_lbl, &self.fmt_exp_btn, r_lap, brush, if lap_enabled { fg } else { muted });
+                self.draw_direct_text(dc, lap_lbl, &self.fmt_clock_btn, r_lap, brush, if lap_enabled { fg } else { muted });
                 if lap_enabled {
                     layout.zones.push((ClockHit::StopwatchLapReset, r_lap));
                 }
@@ -5939,7 +5957,7 @@ impl WidgetRenderer {
                 let tog_bg = Self::clock_accent_color(tog_accent, is_dark, if hover == ClockHit::StopwatchToggle { 0.30 * alpha } else { 0.20 * alpha });
                 fill_pill(r_tog, 10.0, tog_bg);
                 let tog_lbl = if ck.stopwatch_running { "暂停" } else if ck.stopwatch_elapsed_ms > 0 { "继续" } else { "开始" };
-                self.draw_direct_text(dc, tog_lbl, &self.fmt_exp_btn, r_tog, brush, if ck.stopwatch_running { coral } else { mint });
+                self.draw_direct_text(dc, tog_lbl, &self.fmt_clock_btn, r_tog, brush, if ck.stopwatch_running { coral } else { mint });
                 layout.zones.push((ClockHit::StopwatchToggle, r_tog));
 
                 // Right column: Lap list
@@ -6053,8 +6071,8 @@ impl WidgetRenderer {
                 let r_pm = Rect { x: rx + 58.0, y: body_y + 2.0, w: 54.0, h: 22.0 };
                 fill_pill(r_cd, 7.0, if !is_pomo { tab_active_bg } else if hover == ClockHit::TimerSelectMode(TimerMode::Countdown) { row_bg } else { rgba(0.0, 0.0, 0.0, 0.0) });
                 fill_pill(r_pm, 7.0, if is_pomo { tab_active_bg } else if hover == ClockHit::TimerSelectMode(TimerMode::Pomodoro) { row_bg } else { rgba(0.0, 0.0, 0.0, 0.0) });
-                self.draw_direct_text(dc, "倒计时", &self.fmt_exp_tiny_center, r_cd, brush, if !is_pomo { amber } else { sec });
-                self.draw_direct_text(dc, "番茄钟", &self.fmt_exp_tiny_center, r_pm, brush, if is_pomo { coral } else { sec });
+                self.draw_direct_text(dc, "倒计时", &self.fmt_clock_chip, r_cd, brush, if !is_pomo { amber } else { sec });
+                self.draw_direct_text(dc, "番茄钟", &self.fmt_clock_chip, r_pm, brush, if is_pomo { coral } else { sec });
                 layout.zones.push((ClockHit::TimerSelectMode(TimerMode::Countdown), r_cd));
                 layout.zones.push((ClockHit::TimerSelectMode(TimerMode::Pomodoro), r_pm));
 
@@ -6070,14 +6088,14 @@ impl WidgetRenderer {
                         }
                     }
                     let today_s = format!("今日 {}", ck.pomo_completed_today);
-                    self.draw_direct_text(dc, &today_s, &self.fmt_exp_tiny_center, Rect { x: rx + rw - 48.0, y: body_y + 2.0, w: 48.0, h: 22.0 }, brush, muted);
+                    self.draw_direct_text(dc, &today_s, &self.fmt_clock_chip, Rect { x: rx + rw - 48.0, y: body_y + 2.0, w: 48.0, h: 22.0 }, brush, muted);
                 } else {
                     let r_m1 = Rect { x: rx + rw - 78.0, y: body_y + 2.0, w: 36.0, h: 22.0 };
                     let r_p1 = Rect { x: rx + rw - 38.0, y: body_y + 2.0, w: 38.0, h: 22.0 };
                     fill_pill(r_m1, 7.0, if hover == ClockHit::TimerAdjustSecs(-60) { row_hover } else { row_bg });
                     fill_pill(r_p1, 7.0, if hover == ClockHit::TimerAdjustSecs(60) { row_hover } else { row_bg });
-                    self.draw_direct_text(dc, "-1分", &self.fmt_exp_tiny_center, r_m1, brush, sec);
-                    self.draw_direct_text(dc, "+1分", &self.fmt_exp_tiny_center, r_p1, brush, sec);
+                    self.draw_direct_text(dc, "-1分", &self.fmt_clock_chip, r_m1, brush, sec);
+                    self.draw_direct_text(dc, "+1分", &self.fmt_clock_chip, r_p1, brush, sec);
                     layout.zones.push((ClockHit::TimerAdjustSecs(-60), r_m1));
                     layout.zones.push((ClockHit::TimerAdjustSecs(60), r_p1));
                 }
@@ -6104,7 +6122,7 @@ impl WidgetRenderer {
                             row_bg
                         };
                         fill_pill(pr, 8.0, bg);
-                        self.draw_direct_text(dc, &lbl, &self.fmt_exp_tiny_center, pr, brush, if sel { col } else { sec });
+                        self.draw_direct_text(dc, &lbl, &self.fmt_clock_chip, pr, brush, if sel { col } else { sec });
                         layout.zones.push((hit, pr));
                     }
                 } else {
@@ -6123,7 +6141,7 @@ impl WidgetRenderer {
                             row_bg
                         };
                         fill_pill(pr, 8.0, bg);
-                        self.draw_direct_text(dc, lbl, &self.fmt_exp_tiny_center, pr, brush, if sel { amber } else { sec });
+                        self.draw_direct_text(dc, lbl, &self.fmt_clock_chip, pr, brush, if sel { amber } else { sec });
                         layout.zones.push((hit, pr));
                     }
                 }
@@ -6149,22 +6167,22 @@ impl WidgetRenderer {
                 } else {
                     "开始"
                 };
-                self.draw_direct_text(dc, main_lbl, &self.fmt_exp_btn, r_main, brush, ring_col);
+                self.draw_direct_text(dc, main_lbl, &self.fmt_clock_btn, r_main, brush, ring_col);
                 layout.zones.push((ClockHit::TimerToggle, r_main));
 
                 fill_pill(r_rst, 10.0, if hover == ClockHit::TimerReset { row_hover } else { row_bg });
-                self.draw_direct_text(dc, "复位", &self.fmt_exp_btn, r_rst, brush, sec);
+                self.draw_direct_text(dc, "复位", &self.fmt_clock_btn, r_rst, brush, sec);
                 layout.zones.push((ClockHit::TimerReset, r_rst));
 
                 if is_pomo {
                     fill_pill(r_ext, 10.0, if hover == ClockHit::PomoSkipPhase { row_hover } else { row_bg });
-                    self.draw_direct_text(dc, "跳过", &self.fmt_exp_btn, r_ext, brush, sec);
+                    self.draw_direct_text(dc, "跳过", &self.fmt_clock_btn, r_ext, brush, sec);
                     layout.zones.push((ClockHit::PomoSkipPhase, r_ext));
                 } else {
                     let ext_hit = if ck.timer_running { ClockHit::TimerAdjustSecs(60) } else { ClockHit::TimerAdjustSecs(30) };
                     let ext_lbl = if ck.timer_running { "+1分" } else { "+30秒" };
                     fill_pill(r_ext, 10.0, if hover == ext_hit { row_hover } else { row_bg });
-                    self.draw_direct_text(dc, ext_lbl, &self.fmt_exp_tiny_center, r_ext, brush, sec);
+                    self.draw_direct_text(dc, ext_lbl, &self.fmt_clock_chip, r_ext, brush, sec);
                     layout.zones.push((ext_hit, r_ext));
                 }
             }
