@@ -24,10 +24,15 @@ pub struct Affine2D {
 impl Affine2D {
     #[inline]
     pub fn srt(sx: f32, sy: f32, rot: f32, tx: f32, ty: f32) -> Self {
+        Self::srt_skew_y(sx, sy, rot, 0.0, tx, ty)
+    }
+
+    #[inline]
+    pub fn srt_skew_y(sx: f32, sy: f32, rot: f32, shear_y: f32, tx: f32, ty: f32) -> Self {
         let (s, c) = rot.sin_cos();
         Self {
-            m11: sx * c,
-            m12: sx * s,
+            m11: sx * c - sy * shear_y * s,
+            m12: sx * s + sy * shear_y * c,
             m21: -sy * s,
             m22: sy * c,
             dx: tx,
@@ -72,6 +77,7 @@ pub struct RigPoseTarget {
     pub body_rot: f32,
     pub body_sx: f32,
     pub body_sy: f32,
+    pub body_shear_y: f32,
     pub gaze_x: f32,
     pub gaze_y: f32,
     pub left_hand: HandTarget,
@@ -86,6 +92,7 @@ impl Default for RigPoseTarget {
             body_rot: 0.0,
             body_sx: 1.0,
             body_sy: 1.0,
+            body_shear_y: 0.0,
             gaze_x: 0.0,
             gaze_y: 0.0,
             left_hand: HandTarget::default(),
@@ -109,6 +116,7 @@ pub struct XiaoyuRig {
     body_rot: Spring,
     body_sx: Spring,
     body_sy: Spring,
+    body_shear_y: Spring,
     gaze_x: Spring,
     gaze_y: Spring,
 
@@ -138,6 +146,7 @@ impl XiaoyuRig {
             body_rot: Spring::new(0.0, 210.0, 0.20),
             body_sx: Spring::new(1.0, 260.0, 0.24),
             body_sy: Spring::new(1.0, 260.0, 0.24),
+            body_shear_y: Spring::new(0.0, 220.0, 0.20),
             gaze_x: Spring::new(0.0, 160.0, 0.12),
             gaze_y: Spring::new(0.0, 160.0, 0.12),
             prev_body_x: 0.0,
@@ -165,6 +174,8 @@ impl XiaoyuRig {
         self.body_sx.snap_to_target();
         self.body_sy.set_target(target.body_sy);
         self.body_sy.snap_to_target();
+        self.body_shear_y.set_target(target.body_shear_y);
+        self.body_shear_y.snap_to_target();
         self.gaze_x.set_target(target.gaze_x);
         self.gaze_x.snap_to_target();
         self.gaze_y.set_target(target.gaze_y);
@@ -227,12 +238,14 @@ impl XiaoyuRig {
         self.body_rot.set_target(target.body_rot);
         self.body_sx.set_target(target.body_sx.clamp(0.68, 1.38));
         self.body_sy.set_target(target.body_sy.clamp(0.68, 1.38));
+        self.body_shear_y.set_target(target.body_shear_y.clamp(-0.28, 0.28));
         self.gaze_x.set_target(target.gaze_x.clamp(-1.0, 1.0));
         self.gaze_y.set_target(target.gaze_y.clamp(-1.0, 1.0));
 
         self.body_rot.update(dt, 0.0008);
         self.body_sx.update(dt, 0.0008);
         self.body_sy.update(dt, 0.0008);
+        self.body_shear_y.update(dt, 0.0008);
         self.gaze_x.update(dt, 0.001);
         self.gaze_y.update(dt, 0.001);
 
@@ -269,10 +282,11 @@ impl XiaoyuRig {
         let cx = stage_origin_x + body_x;
         let cy = stage_origin_y + body_y;
 
-        let body = Affine2D::srt(
+        let body = Affine2D::srt_skew_y(
             u * self.body_sx.value,
             u * self.body_sy.value,
             self.body_rot.value,
+            self.body_shear_y.value,
             cx,
             cy,
         );

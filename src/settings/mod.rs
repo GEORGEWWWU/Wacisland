@@ -2,6 +2,7 @@ pub mod components;
 mod input;
 mod sidebar;
 mod search;
+mod splash;
 
 use input::{
     is_disallowed_single_line_char, read_clipboard_unicode, sanitize_paste_text, text_backspace,
@@ -16,7 +17,7 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARA
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext5, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT_MEDIUM,
@@ -1604,6 +1605,7 @@ pub struct SettingsWindow {
     cal_editing_id: Option<u64>,
     cal_list_filter: u8,
     cal_delete_confirm: Option<(u64, std::time::Instant)>,
+    splash: Option<splash::SettingsSplash>,
 }
 
 impl SettingsWindow {
@@ -1612,6 +1614,7 @@ impl SettingsWindow {
         comp_host: &CompositionHost,
         cfg: &AppConfig,
         wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        play_splash: bool,
     ) -> Result<Self> {
         unsafe {
             let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
@@ -1776,6 +1779,7 @@ impl SettingsWindow {
                 cal_editing_id: None,
                 cal_list_filter: 0,
                 cal_delete_confirm: None,
+                splash: if play_splash { splash::SettingsSplash::new(gpu).ok() } else { None },
             })
         }
     }
@@ -1867,17 +1871,25 @@ impl SettingsWindow {
         }
     }
 
+    pub fn needs_continuous_render(&self) -> bool {
+        self.splash.is_some()
+    }
+
     pub fn is_idle_for_trim(&self) -> bool {
         if unsafe { IsIconic(self.hwnd).as_bool() } {
             return true;
         }
-        !self.sidebar.dragging && self.sidebar.floating.is_none()
+        self.splash.is_none()
+            && !self.sidebar.dragging && self.sidebar.floating.is_none()
             && self.dragging_slider.is_none()
             && self.open_dropdown.is_none()
             && self.last_activity_at.elapsed() >= Duration::from_secs(3)
     }
 
     pub fn on_mouse_wheel(&mut self, delta: i16) -> bool {
+        if self.splash.is_some() {
+            return false;
+        }
         if matches!(self.open_dropdown, Some((DropdownKind::UiFont, _))) {
             let max_scroll = self.font_choices.len().saturating_sub(12);
             if max_scroll > 0 {
@@ -1989,6 +2001,9 @@ impl SettingsWindow {
         y_px: i32,
         cfg: &mut AppConfig,
     ) -> (SettingsAction, bool) {
+        if self.splash.is_some() {
+            return (SettingsAction::None, false);
+        }
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
@@ -2104,6 +2119,9 @@ impl SettingsWindow {
     pub fn on_lbutton_down(
         &mut self, x_px: i32, y_px: i32, cfg: &mut AppConfig, island: HWND,
     ) -> SettingsAction {
+        if self.splash.is_some() {
+            return SettingsAction::None;
+        }
         let action = self.apply_lbutton_down(x_px, y_px, cfg, island);
         persist_click_change(action, self.dragging_slider.is_some(), || cfg.save());
         action
@@ -3291,9 +3309,18 @@ impl SettingsWindow {
         let moving = self.sidebar.advance(dt, hovered_widget);
         self.sidebar_animating = moving;
         self.sidebar_tick = now;
+        let content_alpha = if let Some(ref mut sp) = self.splash {
+            sp.advance(now);
+            sp.content_alpha()
+        } else {
+            1.0
+        };
         unsafe {
-            if moving || self.search_highlight.is_some() { SetTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID, 16, None); }
-            else { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
+            if moving || self.search_highlight.is_some() || (cfg.performance_mode && self.splash.is_some()) {
+                SetTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID, 16, None);
+            } else {
+                let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID);
+            }
         }
         self.resize_for_dpi(gpu, unsafe { GetDpiForWindow(self.hwnd) }, None);
         let Some(target_bitmap) = &self.target_bitmap else { return };
@@ -3333,6 +3360,26 @@ impl SettingsWindow {
                 theme.window_tint,
             );
 
+            let draw_content = content_alpha > 0.005;
+            let pushed_content_layer = draw_content && content_alpha < 0.999;
+            if pushed_content_layer {
+                let params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: SETTINGS_W_DIP,
+                        bottom: SETTINGS_H_DIP,
+                    },
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                    opacity: content_alpha,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                self.dc.PushLayer(&params, None);
+            }
+            if draw_content {
             let rail = Rect { x: RAIL_INSET, y: RAIL_INSET, w: RAIL_W, h: SETTINGS_H_DIP - RAIL_INSET * 2.0 };
             let (sh1, sh2, rim) = if theme.dark {
                 (rgba(0.0, 0.0, 0.0, 0.16), rgba(0.0, 0.0, 0.0, 0.22), rgba(1.0, 1.0, 1.0, 0.055))
@@ -3805,10 +3852,23 @@ impl SettingsWindow {
                     }
                 }
             }
+            }
+            if pushed_content_layer {
+                self.dc.PopLayer();
+            }
+            if let Some(ref mut sp) = self.splash {
+                sp.draw(&self.dc, theme.dark);
+            }
 
             let _ = self.dc.EndDraw(None, None);
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
             self.dc.SetTarget(None);
+        }
+        if self.splash.as_ref().is_some_and(|sp| sp.is_finished()) {
+            self.splash = None;
+            if cfg.performance_mode {
+                unsafe { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
+            }
         }
         if self.ime_anchor_dip.is_some() {
             self.update_ime_position();

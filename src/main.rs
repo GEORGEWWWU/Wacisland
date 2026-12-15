@@ -92,6 +92,7 @@ struct AppState {
     audio: AudioSpectrum,
     island: IslandWindow,
     settings: Option<SettingsWindow>,
+    settings_splash_shown: bool,
     tray_menu: Option<TrayMenuWindow>,
     _tray: TrayIcon,
     _zorder_guard: TopmostEventGuard,
@@ -344,6 +345,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         audio,
         island,
         settings: None,
+        settings_splash_shown: false,
         tray_menu: None,
         _tray: tray,
         _zorder_guard: zorder_guard,
@@ -400,17 +402,23 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
         let mut fast_flush_streak: u8 = 0;
         let mut msg = MSG::default();
         loop {
-            let (continuous_uncapped, needs_recovery) = APP.with(|cell| {
+            let (continuous_uncapped, island_cont, settings_cont, needs_recovery) = APP.with(|cell| {
                 if let Ok(opt) = cell.try_borrow() {
                     if let Some(app) = opt.as_ref() {
                         let rec = app.island.needs_gpu_recovery;
-                        let cont = !rec
+                        let ic = !rec
                             && !app.cfg.performance_mode
                             && app.island.needs_continuous_render();
-                        return (cont, rec);
+                        let sc = !rec
+                            && !app.cfg.performance_mode
+                            && app
+                                .settings
+                                .as_ref()
+                                .is_some_and(|sw| sw.needs_continuous_render());
+                        return (ic || sc, ic, sc, rec);
                     }
                 }
-                (false, false)
+                (false, false, false, false)
             });
 
             if needs_recovery {
@@ -448,14 +456,21 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
                     if let Ok(mut opt) = cell.try_borrow_mut() {
                         if let Some(app) = opt.as_mut() {
                             let snap = app.smtc.snapshot();
-                            render_island(
-                                &mut app.island,
-                                &app.gpu,
-                                &app.cfg,
-                                &snap,
-                                &app.audio,
-                                app.active_lyric.as_deref(),
-                            );
+                            if island_cont {
+                                render_island(
+                                    &mut app.island,
+                                    &app.gpu,
+                                    &app.cfg,
+                                    &snap,
+                                    &app.audio,
+                                    app.active_lyric.as_deref(),
+                                );
+                            }
+                            if settings_cont {
+                                if let Some(ref mut sw) = app.settings {
+                                    sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
+                                }
+                            }
                             pacing = app.island.refresh_pacing_info();
                         }
                     }
@@ -633,8 +648,10 @@ fn open_or_focus_settings(app: &mut AppState) {
         app.schedule_memory_trim(4);
         return;
     }
-    match SettingsWindow::create(&app.gpu, &app.comp_host, &app.cfg, settings_wndproc) {
+    let play_splash = !app.settings_splash_shown;
+    match SettingsWindow::create(&app.gpu, &app.comp_host, &app.cfg, settings_wndproc, play_splash) {
         Ok(mut sw) => {
+            app.settings_splash_shown = true;
             logger::info("SETTINGS", "Settings window opened");
             let snap = app.smtc.snapshot();
             sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
