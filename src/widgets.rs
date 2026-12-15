@@ -2419,6 +2419,7 @@ pub struct WidgetRenderer {
     fmt_clock_chip: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
     clip_thumbs: std::cell::RefCell<std::collections::HashMap<u64, ID2D1Bitmap1>>,
+    file_relay_icons: std::cell::RefCell<std::collections::HashMap<String, Option<ID2D1Bitmap1>>>,
     /// 天氣特效切換平滑插值狀態（0.45s smoothstep）。
     weather_vfx_tr: std::cell::Cell<crate::weather_vfx::WeatherTransition>,
 
@@ -2676,6 +2677,7 @@ impl WidgetRenderer {
             )?,
             round_stroke,
             clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
+            file_relay_icons: std::cell::RefCell::new(std::collections::HashMap::new()),
             weather_vfx_tr: std::cell::Cell::new(crate::weather_vfx::WeatherTransition::new()),
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
@@ -2977,9 +2979,11 @@ impl WidgetRenderer {
 
         if is_widget_visible(cfg, WidgetKind::FileRelay) {
             let count = snap.file_relay.items.len();
-            let key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            let key = (font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ ((cfg.file_relay_style as u64) << 16)
-                ^ (count as u64);
+                ^ (count as u64)
+                ^ 0x517C_C1B7_2722_0A95)
+                .max(1);
             let idx = WidgetKind::FileRelay.index();
             if self.compact_w_cache[idx].0 == key {
                 out[idx] = self.compact_w_cache[idx].1;
@@ -3033,6 +3037,10 @@ impl WidgetRenderer {
 
     pub fn release_clipboard_thumbs(&self) {
         self.clip_thumbs.borrow_mut().clear();
+    }
+
+    pub fn release_file_relay_icons(&self) {
+        self.file_relay_icons.borrow_mut().clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3555,61 +3563,19 @@ impl WidgetRenderer {
             );
         }
 
-        let body_top = pill.y + 44.0;
+        let body_top = pill.y + 42.0;
         let body_bottom = pill.y + pill.h - 14.0;
         let body_h = (body_bottom - body_top).max(40.0);
 
         if relay.items.is_empty() {
-            let zone_r = Rect {
-                x: left,
-                y: body_top + 2.0,
-                w: body_w,
-                h: body_h - 4.0,
-            };
-            let border_col = if relay.drag_hovering {
-                accent
-            } else if is_dark {
-                rgba(1.0, 1.0, 1.0, 0.14 * alpha)
-            } else {
-                rgba(0.0, 0.0, 0.0, 0.12 * alpha)
-            };
-            unsafe {
-                if relay.drag_hovering {
-                    let fill_col = if is_dark {
-                        rgba(0.22, 0.74, 0.97, 0.08 * alpha)
-                    } else {
-                        rgba(0.01, 0.52, 0.78, 0.07 * alpha)
-                    };
-                    brush.SetColor(&fill_col);
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: zone_r.d2d(),
-                            radiusX: 14.0,
-                            radiusY: 14.0,
-                        },
-                        brush,
-                    );
-                }
-                brush.SetColor(&border_col);
-                dc.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: zone_r.d2d(),
-                        radiusX: 14.0,
-                        radiusY: 14.0,
-                    },
-                    brush,
-                    if relay.drag_hovering { 1.4 } else { 1.0 },
-                    None,
-                );
-            }
-            let cx = zone_r.x + zone_r.w * 0.5;
-            let cy = zone_r.y + zone_r.h * 0.5;
+            let cx = left + body_w * 0.5;
+            let cy = body_top + body_h * 0.5;
             self.weather_svg.borrow_mut().draw(
                 dc,
                 crate::gfx::svg::IconKind::Folder,
                 cx,
                 cy - 22.0,
-                22.0,
+                24.0,
                 if relay.drag_hovering {
                     svg_accent_rgb
                 } else {
@@ -3627,9 +3593,9 @@ impl WidgetRenderer {
                 main_hint,
                 &self.fmt_exp_center,
                 Rect {
-                    x: zone_r.x + 12.0,
+                    x: left + 12.0,
                     y: cy - 2.0,
-                    w: zone_r.w - 24.0,
+                    w: body_w - 24.0,
                     h: 18.0,
                 },
                 brush,
@@ -3640,9 +3606,9 @@ impl WidgetRenderer {
                 "仅记录源路径 · 拖出时移动至新位置",
                 &self.fmt_exp_tiny_center,
                 Rect {
-                    x: zone_r.x + 12.0,
+                    x: left + 12.0,
                     y: cy + 18.0,
-                    w: zone_r.w - 24.0,
+                    w: body_w - 24.0,
                     h: 16.0,
                 },
                 brush,
@@ -3651,160 +3617,148 @@ impl WidgetRenderer {
             return;
         }
 
-        let visible_rows = 3usize;
-        let max_scroll = relay.items.len().saturating_sub(visible_rows);
+        // Pure-flat 8-grid (4 columns x 2 rows) Windows Desktop icon layout — zero nested containers.
+        const COLS: usize = 4;
+        const ROWS: usize = 2;
+        const PER_PAGE: usize = COLS * ROWS;
+        let total_rows = (relay.items.len() + COLS - 1) / COLS;
+        let max_scroll = total_rows.saturating_sub(ROWS);
         layout.max_scroll = max_scroll;
-        let start = scroll.min(max_scroll);
-        let row_h = 34.0f32;
-        let row_gap = 4.0f32;
+        let start_row = scroll.min(max_scroll);
+        let start_idx = start_row * COLS;
 
-        for (slot_i, item) in relay.items.iter().enumerate().skip(start).take(visible_rows) {
-            let idx = slot_i;
-            let y = body_top + (slot_i - start) as f32 * (row_h + row_gap);
-            let row_r = Rect {
-                x: left,
-                y,
-                w: body_w,
-                h: row_h,
+        let col_gap = 6.0f32;
+        let row_gap = 4.0f32;
+        let cell_w = ((body_w - col_gap * (COLS as f32 - 1.0)) / COLS as f32).max(52.0);
+        let cell_h = ((body_h - row_gap * (ROWS as f32 - 1.0)) / ROWS as f32).max(48.0);
+
+        {
+            let mut cache = self.file_relay_icons.borrow_mut();
+            if cache.len() > 16 {
+                cache.retain(|k, _| relay.items.iter().any(|it| it.icon_key == *k));
+            }
+        }
+
+        for (slot_i, item) in relay.items.iter().enumerate().skip(start_idx).take(PER_PAGE) {
+            let local = slot_i - start_idx;
+            let col = local % COLS;
+            let row = local / COLS;
+            let cell_r = Rect {
+                x: left + col as f32 * (cell_w + col_gap),
+                y: body_top + row as f32 * (cell_h + row_gap),
+                w: cell_w,
+                h: cell_h,
             };
             let rm_r = Rect {
-                x: row_r.x + row_r.w - 24.0,
-                y: row_r.y + (row_h - 20.0) * 0.5,
-                w: 20.0,
-                h: 20.0,
+                x: cell_r.x + cell_r.w - 18.0,
+                y: cell_r.y + 2.0,
+                w: 16.0,
+                h: 16.0,
             };
-            let is_row_hov =
-                hover == FileRelayHit::DragItem(idx) || hover == FileRelayHit::RemoveItem(item.id);
+            let is_cell_hov = hover == FileRelayHit::DragItem(slot_i)
+                || hover == FileRelayHit::RemoveItem(item.id);
             let is_rm_hov = hover == FileRelayHit::RemoveItem(item.id);
 
-            if is_row_hov {
+            if is_cell_hov {
                 unsafe {
                     brush.SetColor(&row_hover_bg);
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: row_r.d2d(),
-                            radiusX: 9.0,
-                            radiusY: 9.0,
+                            rect: cell_r.d2d(),
+                            radiusX: 8.0,
+                            radiusY: 8.0,
                         },
                         brush,
                     );
                 }
             }
 
-            let (br, bg, bb) = item.kind.badge_rgb(is_dark);
-            let badge_r = Rect {
-                x: row_r.x + 6.0,
-                y: row_r.y + (row_h - 20.0) * 0.5,
-                w: 36.0,
-                h: 20.0,
+            let icon_sz = 30.0f32;
+            let icon_x = cell_r.x + (cell_r.w - icon_sz) * 0.5;
+            let icon_y = cell_r.y + 4.0;
+            let icon_dst = D2D_RECT_F {
+                left: icon_x,
+                top: icon_y,
+                right: icon_x + icon_sz,
+                bottom: icon_y + icon_sz,
             };
-            unsafe {
-                brush.SetColor(&rgba(br, bg, bb, (if is_dark { 0.16 } else { 0.13 }) * alpha));
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: badge_r.d2d(),
-                        radiusX: 6.0,
-                        radiusY: 6.0,
-                    },
-                    brush,
+
+            let mut drew_native = false;
+            {
+                let mut cache = self.file_relay_icons.borrow_mut();
+                let entry = cache.entry(item.icon_key.clone()).or_insert_with(|| {
+                    let art = crate::file_relay::extract_file_icon(&item.path, item.is_dir)?;
+                    art.upload(dc).ok()
+                });
+                if let Some(bmp) = entry.as_ref() {
+                    unsafe {
+                        ID2D1RenderTarget::DrawBitmap(
+                            dc,
+                            bmp,
+                            Some(&icon_dst),
+                            alpha,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    drew_native = true;
+                }
+            }
+            if !drew_native {
+                self.weather_svg.borrow_mut().draw(
+                    dc,
+                    crate::gfx::svg::IconKind::Folder,
+                    icon_x + icon_sz * 0.5,
+                    icon_y + icon_sz * 0.5,
+                    24.0,
+                    svg_sub_rgb,
+                    0.88 * alpha,
                 );
             }
-            self.draw_direct_text(
-                dc,
-                &item.ext,
-                &self.fmt_exp_tiny_center,
-                Rect {
-                    x: badge_r.x,
-                    y: badge_r.y + 3.0,
-                    w: badge_r.w,
-                    h: 14.0,
-                },
-                brush,
-                rgba(br, bg, bb, 0.96 * alpha),
-            );
 
-            let size_w = 54.0f32;
-            let size_x = rm_r.x - size_w - 6.0;
-            self.draw_direct_text(
-                dc,
-                &item.size_label,
-                &self.fmt_exp_right_sub,
-                Rect {
-                    x: size_x,
-                    y: row_r.y + 10.0,
-                    w: size_w,
-                    h: 16.0,
-                },
-                brush,
-                fg_muted,
-            );
-
-            let name_x = badge_r.x + badge_r.w + 8.0;
-            let name_w = (size_x - name_x - 6.0).max(40.0);
             self.draw_direct_text(
                 dc,
                 &item.name,
-                &self.fmt_exp_sub,
+                &self.fmt_exp_tiny_center,
                 Rect {
-                    x: name_x,
-                    y: row_r.y + 9.0,
-                    w: name_w,
-                    h: 17.0,
+                    x: cell_r.x + 3.0,
+                    y: icon_y + icon_sz + 3.0,
+                    w: (cell_r.w - 6.0).max(24.0),
+                    h: 16.0,
                 },
                 brush,
                 fg,
             );
 
-            if is_rm_hov {
-                unsafe {
-                    brush.SetColor(&icon_btn_bg);
-                    dc.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F {
-                                x: rm_r.x + 10.0,
-                                y: rm_r.y + 10.0,
+            if is_cell_hov {
+                if is_rm_hov {
+                    unsafe {
+                        brush.SetColor(&icon_btn_bg);
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: rm_r.x + 8.0,
+                                    y: rm_r.y + 8.0,
+                                },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
                             },
-                            radiusX: 10.0,
-                            radiusY: 10.0,
-                        },
-                        brush,
-                    );
+                            brush,
+                        );
+                    }
                 }
-            }
-            self.weather_svg.borrow_mut().draw(
-                dc,
-                crate::gfx::svg::IconKind::Close,
-                rm_r.x + 10.0,
-                rm_r.y + 10.0,
-                11.0,
-                if is_rm_hov { svg_primary_rgb } else { svg_sub_rgb },
-                (if is_rm_hov { 0.95 } else if is_row_hov { 0.72 } else { 0.42 }) * alpha,
-            );
-
-            layout.push(FileRelayHit::RemoveItem(item.id), rm_r);
-            layout.push(FileRelayHit::DragItem(idx), row_r);
-        }
-
-        if relay.drag_hovering {
-            let hi_r = Rect {
-                x: left - 2.0,
-                y: body_top - 2.0,
-                w: body_w + 4.0,
-                h: body_h + 2.0,
-            };
-            unsafe {
-                brush.SetColor(&accent);
-                dc.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: hi_r.d2d(),
-                        radiusX: 12.0,
-                        radiusY: 12.0,
-                    },
-                    brush,
-                    1.2,
-                    None,
+                self.weather_svg.borrow_mut().draw(
+                    dc,
+                    crate::gfx::svg::IconKind::Close,
+                    rm_r.x + 8.0,
+                    rm_r.y + 8.0,
+                    9.5,
+                    if is_rm_hov { svg_primary_rgb } else { svg_sub_rgb },
+                    (if is_rm_hov { 0.95 } else { 0.72 }) * alpha,
                 );
+                layout.push(FileRelayHit::RemoveItem(item.id), rm_r);
             }
+            layout.push(FileRelayHit::DragItem(slot_i), cell_r);
         }
     }
 

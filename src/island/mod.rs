@@ -583,6 +583,7 @@ pub struct IslandWindow {
     file_relay_store: crate::file_relay::FileRelayStore,
     file_relay_scroll: usize,
     file_relay_drag_press: Option<(i32, i32, Vec<std::path::PathBuf>)>,
+    file_relay_was_expanded: bool,
 }
 
 impl IslandWindow {
@@ -877,6 +878,7 @@ impl IslandWindow {
                 file_relay_store: crate::file_relay::FileRelayStore::default(),
                 file_relay_scroll: 0,
                 file_relay_drag_press: None,
+                file_relay_was_expanded: false,
             })
         }
     }
@@ -1133,8 +1135,12 @@ impl IslandWindow {
             changed = true;
         }
         if changed {
-            let max_scroll = self.file_relay_store.len().saturating_sub(3);
+            let rows = (self.file_relay_store.len() + 3) / 4;
+            let max_scroll = rows.saturating_sub(2);
             self.file_relay_scroll = self.file_relay_scroll.min(max_scroll);
+            if self.file_relay_store.is_empty() {
+                self.renderer.release_file_relay_icons();
+            }
             self.widget_monitor
                 .set_file_relay_snapshot(self.file_relay_store.snapshot());
             self.dirty = true;
@@ -2907,6 +2913,7 @@ impl IslandWindow {
                     FileRelayHit::ClearAll => {
                         if self.file_relay_store.clear() {
                             self.file_relay_scroll = 0;
+                            self.renderer.release_file_relay_icons();
                             self.widget_monitor
                                 .set_file_relay_snapshot(self.file_relay_store.snapshot());
                             self.dirty = true;
@@ -2915,8 +2922,12 @@ impl IslandWindow {
                     }
                     FileRelayHit::RemoveItem(id) => {
                         if self.file_relay_store.remove_id(id) {
-                            let max_s = self.file_relay_store.len().saturating_sub(3);
+                            let rows = (self.file_relay_store.len() + 3) / 4;
+                            let max_s = rows.saturating_sub(2);
                             self.file_relay_scroll = self.file_relay_scroll.min(max_s);
+                            if self.file_relay_store.is_empty() {
+                                self.renderer.release_file_relay_icons();
+                            }
                             self.widget_monitor
                                 .set_file_relay_snapshot(self.file_relay_store.snapshot());
                             self.dirty = true;
@@ -3393,6 +3404,13 @@ impl IslandWindow {
         }
         self.clipboard_was_expanded = clip_expanded_now;
         self.clipboard_was_enabled = cfg.clipboard_widget_enabled;
+        let relay_expanded_now = self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
+        if !relay_expanded_now && self.file_relay_was_expanded {
+            self.renderer.release_file_relay_icons();
+        }
+        self.file_relay_was_expanded = relay_expanded_now;
         let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
         if !self.expanded && self.morph_spring.value <= 0.01 {
             self.expanded_target = crate::widgets::ExpandedTarget::Base;

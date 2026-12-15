@@ -1,6 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use windows::core::PCWSTR;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
+    KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW, HICON};
+
+use crate::gfx::album_art::AlbumArt;
 
 pub const MAX_STAGED_FILES: usize = 32;
 
@@ -20,76 +28,14 @@ impl FileRelayCompactStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileKind {
-    Folder,
-    Image,
-    Video,
-    Audio,
-    Archive,
-    Code,
-    Document,
-    Other,
-}
-
-impl FileKind {
-    pub fn from_path(path: &Path, is_dir: bool) -> Self {
-        if is_dir {
-            return Self::Folder;
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" | "heic" | "avif" => {
-                Self::Image
-            }
-            "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "flv" => Self::Video,
-            "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" => Self::Audio,
-            "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" => Self::Archive,
-            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" | "h" | "hpp"
-            | "java" | "cs" | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "sh"
-            | "ps1" => Self::Code,
-            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" => {
-                Self::Document
-            }
-            _ => Self::Other,
-        }
-    }
-
-    pub fn badge_rgb(self, dark: bool) -> (f32, f32, f32) {
-        match (self, dark) {
-            (Self::Folder, true) => (0.98, 0.75, 0.14),
-            (Self::Folder, false) => (0.85, 0.47, 0.02),
-            (Self::Image, true) => (0.22, 0.74, 0.97),
-            (Self::Image, false) => (0.01, 0.52, 0.78),
-            (Self::Video, true) => (0.65, 0.55, 0.98),
-            (Self::Video, false) => (0.49, 0.23, 0.93),
-            (Self::Audio, true) => (0.98, 0.44, 0.52),
-            (Self::Audio, false) => (0.88, 0.11, 0.28),
-            (Self::Archive, true) => (0.98, 0.57, 0.24),
-            (Self::Archive, false) => (0.92, 0.35, 0.05),
-            (Self::Code, true) => (0.20, 0.83, 0.60),
-            (Self::Code, false) => (0.02, 0.59, 0.41),
-            (Self::Document, true) => (0.38, 0.65, 0.98),
-            (Self::Document, false) => (0.15, 0.39, 0.92),
-            (Self::Other, true) => (0.65, 0.70, 0.78),
-            (Self::Other, false) => (0.38, 0.43, 0.50),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct StagedFile {
     pub id: u64,
     pub path: PathBuf,
     pub name: String,
-    pub ext: String,
     pub size_bytes: u64,
-    pub size_label: String,
-    pub kind: FileKind,
+    pub is_dir: bool,
+    pub icon_key: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,21 +99,7 @@ impl FileRelayStore {
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            let ext = if is_dir {
-                "DIR".to_string()
-            } else {
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.chars().take(4).collect::<String>().to_ascii_uppercase())
-                    .filter(|e| !e.is_empty())
-                    .unwrap_or_else(|| "FILE".to_string())
-            };
-            let kind = FileKind::from_path(path, is_dir);
-            let size_label = if is_dir {
-                "文件夹".to_string()
-            } else {
-                format_file_size(size_bytes)
-            };
+            let icon_key = compute_icon_key(path, is_dir);
             self.next_id = self.next_id.wrapping_add(1).max(1);
             self.items.insert(
                 0,
@@ -175,10 +107,9 @@ impl FileRelayStore {
                     id: self.next_id,
                     path: path.clone(),
                     name,
-                    ext,
                     size_bytes,
-                    size_label,
-                    kind,
+                    is_dir,
+                    icon_key,
                 },
             );
             added += 1;
@@ -285,6 +216,211 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
+fn compute_icon_key(path: &Path, is_dir: bool) -> String {
+    if is_dir {
+        return "@dir".to_string();
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "exe" | "ico" | "cur" | "scr" | "msi" | "lnk" => {
+            path.to_string_lossy().to_ascii_lowercase()
+        }
+        "" => "@file".to_string(),
+        _ => format!(".{ext}"),
+    }
+}
+
+/// Zero-Shell native icon extractor: resolves the file's real Windows icon via
+/// `RegOpenKeyExW` + `PrivateExtractIconsW` (never loads heavy Shell/XAML/ThumbCache DLLs).
+/// Caller caches bitmaps only while the FileRelay card is open and releases on collapse.
+pub fn extract_file_icon(path: &Path, is_dir: bool) -> Option<AlbumArt> {
+    if is_dir {
+        return extract_icon_at("%SystemRoot%\\System32\\imageres.dll", -3)
+            .or_else(|| extract_icon_at("%SystemRoot%\\System32\\shell32.dll", -4));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if matches!(ext.as_str(), "exe" | "ico" | "cur" | "scr") {
+        if let Some(s) = path.to_str() {
+            if let Some(art) = extract_icon_at(s, 0) {
+                return Some(art);
+            }
+        }
+    }
+
+    if !ext.is_empty() {
+        let dot_ext = format!(".{ext}");
+        let prog_id = read_reg_string(
+            HKEY_CURRENT_USER,
+            &format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\{dot_ext}\\UserChoice"),
+            Some("ProgId"),
+        )
+        .or_else(|| read_reg_string(HKEY_CLASSES_ROOT, &dot_ext, None));
+
+        if let Some(pid) = prog_id.filter(|s| !s.is_empty()) {
+            if let Some(spec) = read_reg_string(HKEY_CLASSES_ROOT, &format!("{pid}\\DefaultIcon"), None) {
+                if let Some((file, idx)) = parse_icon_location(&spec) {
+                    if file != "%1" {
+                        if let Some(art) = extract_icon_at(&file, idx) {
+                            return Some(art);
+                        }
+                    }
+                }
+            }
+            if let Some(cmd) = read_reg_string(
+                HKEY_CLASSES_ROOT,
+                &format!("{pid}\\shell\\open\\command"),
+                None,
+            ) {
+                if let Some(exe) = parse_command_exe(&cmd) {
+                    if let Some(art) = extract_icon_at(&exe, 0) {
+                        return Some(art);
+                    }
+                }
+            }
+        }
+    }
+
+    extract_icon_at("%SystemRoot%\\System32\\imageres.dll", -2)
+        .or_else(|| extract_icon_at("%SystemRoot%\\System32\\shell32.dll", 0))
+}
+
+fn expand_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var = &after[..end];
+            if !var.is_empty() {
+                if let Ok(val) = std::env::var(var) {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(var);
+                    out.push('%');
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_icon_location(raw: &str) -> Option<(String, i32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (path_part, idx_part) = match trimmed.rfind(',') {
+        Some(comma) => (&trimmed[..comma], Some(trimmed[comma + 1..].trim())),
+        None => (trimmed, None),
+    };
+    let clean_path = path_part.trim().trim_matches('"').trim();
+    if clean_path.is_empty() {
+        return None;
+    }
+    let index = idx_part.and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+    Some((clean_path.to_string(), index))
+}
+
+fn parse_command_exe(cmd: &str) -> Option<String> {
+    let s = cmd.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        (!exe.is_empty()).then(|| exe.to_string())
+    } else {
+        let exe = s.split_whitespace().next()?;
+        (!exe.is_empty()).then(|| exe.to_string())
+    }
+}
+
+fn read_reg_string(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let sub_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let val_w: Option<Vec<u16>> = value_name.map(|v| v.encode_utf16().chain(Some(0)).collect());
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut kind = REG_VALUE_TYPE(0);
+        let mut bytes = [0u8; 1024];
+        let mut len = bytes.len() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            val_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            None,
+            Some(&mut kind),
+            Some(bytes.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok || len < 2 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+            return None;
+        }
+        let u16_len = (len as usize) / 2;
+        let mut wbuf = Vec::with_capacity(u16_len);
+        for chunk in bytes[..u16_len * 2].chunks_exact(2) {
+            let ch = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if ch == 0 {
+                break;
+            }
+            wbuf.push(ch);
+        }
+        let s = String::from_utf16_lossy(&wbuf);
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn extract_icon_at(path: &str, index: i32) -> Option<AlbumArt> {
+    let expanded = expand_env_vars(path);
+    let utf16: Vec<u16> = expanded.encode_utf16().collect();
+    if utf16.is_empty() || utf16.len() >= 260 {
+        return None;
+    }
+    let mut path_buf = [0u16; 260];
+    path_buf[..utf16.len()].copy_from_slice(&utf16);
+    unsafe {
+        let mut hicons = [HICON::default()];
+        let mut icon_id = 0u32;
+        let count = PrivateExtractIconsW(
+            &path_buf,
+            index,
+            48,
+            48,
+            Some(&mut hicons),
+            Some(&mut icon_id),
+            0,
+        );
+        if count == 0 || count == u32::MAX || hicons[0].is_invalid() {
+            return None;
+        }
+        let art = AlbumArt::from_hicon(hicons[0]);
+        let _ = DestroyIcon(hicons[0]);
+        art
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,18 +431,27 @@ mod tests {
         let p1 = PathBuf::from("I:\\Demo\\report.pdf");
         let p2 = PathBuf::from("I:\\Demo\\photo.PNG");
         assert_eq!(store.add_paths(&[p1.clone(), p2.clone()]), 2);
-        // Case-insensitive dedup on Windows
         assert_eq!(store.add_paths(&[PathBuf::from("i:\\demo\\report.pdf")]), 0);
         assert_eq!(store.len(), 2);
-        assert_eq!(store.snapshot().items[0].ext, "PNG");
-        assert_eq!(store.snapshot().items[0].kind, FileKind::Image);
-        assert_eq!(store.snapshot().items[1].ext, "PDF");
-        assert_eq!(store.snapshot().items[1].kind, FileKind::Document);
+        assert_eq!(store.snapshot().items[0].icon_key, ".png");
+        assert_eq!(store.snapshot().items[1].icon_key, ".pdf");
 
         assert_eq!(store.remove_paths(&[p1]), 1);
         assert_eq!(store.len(), 1);
         assert!(store.clear());
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn parse_icon_location_handles_quotes_and_negative_indices() {
+        assert_eq!(
+            parse_icon_location("\"%SystemRoot%\\System32\\imageres.dll\",-3"),
+            Some(("%SystemRoot%\\System32\\imageres.dll".to_string(), -3))
+        );
+        assert_eq!(
+            parse_icon_location("C:\\App\\tool.exe,0"),
+            Some(("C:\\App\\tool.exe".to_string(), 0))
+        );
     }
 
     #[test]

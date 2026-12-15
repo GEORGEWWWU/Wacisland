@@ -805,12 +805,20 @@ impl AppConfig {
         if !self.sidebar_order.is_empty() && !self.sidebar_order.contains(&WidgetKind::Clock) {
             order.push(WidgetKind::Clock);
         }
+        let insert_file_relay_before_clipboard =
+            !self.sidebar_order.is_empty() && !self.sidebar_order.contains(&WidgetKind::FileRelay);
         for kind in self
             .sidebar_order
             .iter()
             .copied()
             .chain(WidgetKind::DEFAULT_SIDEBAR_ORDER)
         {
+            if insert_file_relay_before_clipboard
+                && kind == WidgetKind::Clipboard
+                && !order.contains(&WidgetKind::FileRelay)
+            {
+                order.push(WidgetKind::FileRelay);
+            }
             if !order.contains(&kind) { order.push(kind); }
         }
         self.sidebar_order = order;
