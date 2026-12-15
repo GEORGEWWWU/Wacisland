@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +16,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 
+use crate::logger;
 use crate::lyrics::http::{http_get, http_post_local};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -672,6 +674,20 @@ fn discover_all_platforms(
         list.push(cur);
     }
 
+    if !list.is_empty() {
+        let summary: Vec<String> = list
+            .iter()
+            .map(|p| {
+                let pct = p
+                    .headline_bucket(0)
+                    .map(|b| format!("{}%", b.remaining_pct(now_epoch, p.is_cached())))
+                    .unwrap_or_else(|| "-".to_string());
+                format!("{}({:?}:{})", p.kind.short_tag(), p.status, pct)
+            })
+            .collect();
+        logger::info("AI", &format!("Detected: {}", summary.join(", ")));
+    }
+
     (list, next_claude_backoff, next_claude_cache)
 }
 
@@ -1016,50 +1032,104 @@ fn probe_antigravity(
 
 // ---------------- 2. Codex (OpenAI) ----------------
 
-fn find_codex_auth_file() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
+fn find_codex_homes() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.is_dir() && !dirs.iter().any(|existing: &PathBuf| existing == &p) {
+            dirs.push(p);
+        }
+    };
+
     if let Some(ch) = std::env::var_os("CODEX_HOME") {
-        candidates.push(PathBuf::from(ch).join("auth.json"));
+        push_unique(PathBuf::from(ch));
     }
     if let Some(home) = user_profile_dir() {
-        candidates.push(home.join(".codex").join("auth.json"));
+        push_unique(home.join(".codex"));
+    }
+    if let Some(app) = appdata_dir() {
+        push_unique(app.join("Codex"));
     }
     if let Some(local) = local_appdata_dir() {
-        candidates.push(local.join("codex").join("auth.json"));
+        push_unique(local.join("codex"));
+        push_unique(local.join("Codex"));
+        // Microsoft Store / MSIX Codex Desktop (e.g. OpenAI.Codex_2p2nqsd0c76g0)
+        let pkgs = local.join("Packages");
+        if let Ok(entries) = fs::read_dir(&pkgs) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy();
+                if name_s.starts_with("OpenAI.Codex_") {
+                    let root = entry.path();
+                    push_unique(root.join("LocalCache").join("Local").join(".codex"));
+                    push_unique(root.join("LocalCache").join("Roaming").join(".codex"));
+                    push_unique(root.join("LocalCache").join("Local").join("Codex"));
+                    push_unique(root.join("LocalState").join(".codex"));
+                    push_unique(root.join("LocalState"));
+                    push_unique(root.join("RoamingState"));
+                }
+            }
+        }
     }
-    candidates.into_iter().find(|p| p.is_file())
+    dirs
+}
+
+fn find_codex_auth_files(homes: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in homes {
+        let p = dir.join("auth.json");
+        if p.is_file() {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn parse_codex_window(win: &Value, default_label: &str, now_epoch: i64) -> Option<AiQuotaBucket> {
+    let used = win
+        .get("used_percent")
+        .or_else(|| win.get("usedPercent"))
+        .and_then(Value::as_f64)?;
+    let remaining = (1.0 - (used / 100.0)).clamp(0.0, 1.0) as f32;
+    let reset_at = win
+        .get("reset_at")
+        .or_else(|| win.get("resets_at"))
+        .or_else(|| win.get("resetsAt"))
+        .or_else(|| win.get("resetAt"))
+        .and_then(parse_json_timestamp_epoch_opt)
+        .or_else(|| {
+            win.get("reset_after_seconds")
+                .or_else(|| win.get("resetAfterSeconds"))
+                .and_then(Value::as_i64)
+                .filter(|&s| s > 0)
+                .map(|s| now_epoch + s)
+        })
+        .unwrap_or(0);
+    Some(AiQuotaBucket {
+        label: default_label.to_string(),
+        remaining_fraction: remaining,
+        reset_at_epoch: reset_at,
+    })
 }
 
 pub fn parse_codex_usage_payload(val: &Value, now_epoch: i64) -> Option<AiPlatformQuota> {
-    let plan = val.get("plan_type").and_then(Value::as_str).unwrap_or("");
-    let rl = val.get("rate_limit")?;
-
-    let parse_win = |win: &Value, default_label: &str| -> Option<AiQuotaBucket> {
-        let used = win.get("used_percent").and_then(Value::as_f64)?;
-        let remaining = (1.0 - (used / 100.0)).clamp(0.0, 1.0) as f32;
-        let reset_at = win
-            .get("reset_at")
-            .and_then(parse_json_timestamp_epoch_opt)
-            .or_else(|| {
-                win.get("reset_after_seconds")
-                    .and_then(Value::as_i64)
-                    .filter(|&s| s > 0)
-                    .map(|s| now_epoch + s)
-            })
-            .unwrap_or(0);
-        Some(AiQuotaBucket {
-            label: default_label.to_string(),
-            remaining_fraction: remaining,
-            reset_at_epoch: reset_at,
-        })
-    };
+    let plan = val
+        .get("plan_type")
+        .or_else(|| val.get("planType"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let rl = val
+        .get("rate_limit")
+        .or_else(|| val.get("rate_limits"))
+        .or_else(|| val.get("rateLimits"))?;
 
     let primary = rl
         .get("primary_window")
-        .and_then(|w| parse_win(w, "5h 窗口"));
+        .or_else(|| rl.get("primary"))
+        .and_then(|w| parse_codex_window(w, "5h 窗口", now_epoch));
     let secondary = rl
         .get("secondary_window")
-        .and_then(|w| parse_win(w, "周额度"));
+        .or_else(|| rl.get("secondary"))
+        .and_then(|w| parse_codex_window(w, "周额度", now_epoch));
     if primary.is_none() && secondary.is_none() {
         return None;
     }
@@ -1080,72 +1150,237 @@ pub fn parse_codex_usage_payload(val: &Value, now_epoch: i64) -> Option<AiPlatfo
     })
 }
 
+/// Parses a single JSONL line from Codex `sessions/**/*.jsonl` for embedded `rate_limits`.
+pub fn parse_codex_session_jsonl_line(
+    line: &str,
+    now_epoch: i64,
+    is_cached: bool,
+) -> Option<AiPlatformQuota> {
+    if !line.contains("rate_limits") && !line.contains("rateLimits") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let rl = v
+        .pointer("/payload/rate_limits")
+        .or_else(|| v.pointer("/payload/rateLimits"))
+        .or_else(|| v.get("rate_limits"))
+        .or_else(|| v.get("rateLimits"))?;
+    let plan = rl
+        .get("plan_type")
+        .or_else(|| rl.get("planType"))
+        .or_else(|| v.pointer("/payload/plan_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let primary = rl
+        .get("primary")
+        .or_else(|| rl.get("primary_window"))
+        .and_then(|w| parse_codex_window(w, "5h 窗口", now_epoch));
+    let secondary = rl
+        .get("secondary")
+        .or_else(|| rl.get("secondary_window"))
+        .and_then(|w| parse_codex_window(w, "周额度", now_epoch));
+    if primary.is_none() && secondary.is_none() {
+        return None;
+    }
+
+    Some(AiPlatformQuota {
+        kind: AiPlatformKind::Codex,
+        status: if is_cached {
+            AiPlatformStatus::Cached
+        } else {
+            AiPlatformStatus::Live
+        },
+        account_label: "OpenAI".to_string(),
+        plan_badge: short_plan_badge(plan),
+        detail_note: if is_cached {
+            "读取自本地 Codex 会话快照".to_string()
+        } else {
+            String::new()
+        },
+        groups: vec![AiModelGroup {
+            id: "codex".to_string(),
+            label: "Codex".to_string(),
+            primary,
+            secondary,
+        }],
+        updated_epoch: now_epoch,
+    })
+}
+
+fn collect_recent_jsonl_files(dir: &Path, depth: usize, out: &mut Vec<(SystemTime, PathBuf)>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        if meta.is_dir() {
+            subdirs.push((mtime, p));
+        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push((mtime, p));
+        }
+    }
+    // Sort newest directories first and cap traversal to recent date folders for O(1) latency
+    subdirs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, sub) in subdirs.into_iter().take(6) {
+        collect_recent_jsonl_files(&sub, depth + 1, out);
+    }
+}
+
+fn read_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    if len > max_bytes {
+        file.seek(SeekFrom::Start(len - max_bytes)).ok()?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn probe_codex_session_logs(homes: &[PathBuf], now_epoch: i64) -> Option<AiPlatformQuota> {
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for home in homes {
+        for sub in ["sessions", "archived_sessions"] {
+            let d = home.join(sub);
+            if d.is_dir() {
+                collect_recent_jsonl_files(&d, 0, &mut files);
+            }
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (mtime, path) in files.into_iter().take(8) {
+        let age_secs = SystemTime::now()
+            .duration_since(mtime)
+            .map(|d| d.as_secs())
+            .unwrap_or(3600);
+        let is_cached = age_secs > 1200;
+        let Some(tail) = read_tail_utf8(&path, 256 * 1024) else {
+            continue;
+        };
+        for line in tail.lines().rev() {
+            if let Some(parsed) = parse_codex_session_jsonl_line(line, now_epoch, is_cached) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
 fn probe_codex(cancel: &AtomicBool, proc_running: bool, now_epoch: i64) -> Option<AiPlatformQuota> {
-    if let Some(auth_path) = find_codex_auth_file() {
-        if let Ok(raw) = fs::read_to_string(&auth_path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                let token = v
-                    .pointer("/tokens/access_token")
-                    .or_else(|| v.get("access_token"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let account_id = v
-                    .pointer("/tokens/account_id")
-                    .or_else(|| v.get("account_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if !token.is_empty() {
-                    let mut headers = format!(
-                        "Authorization: Bearer {token}\r\noriginator: Codex Desktop\r\nOAI-Product-Sku: CODEX\r\nAccept: application/json\r\n"
-                    );
-                    if !account_id.is_empty() {
-                        headers.push_str(&format!("ChatGPT-Account-Id: {account_id}\r\n"));
-                    }
-                    let deadline = Instant::now() + Duration::from_millis(3200);
-                    if let Some((status, body)) = http_get(
-                        "chatgpt.com",
-                        "/backend-api/wham/usage",
-                        &headers,
-                        cancel,
-                        deadline,
-                    ) {
-                        if (200..300).contains(&status) {
-                            if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                                if let Some(parsed) = parse_codex_usage_payload(&json, now_epoch) {
-                                    return Some(parsed);
-                                }
-                            }
-                        } else if status == 401 || status == 403 {
-                            return Some(AiPlatformQuota {
-                                kind: AiPlatformKind::Codex,
-                                status: AiPlatformStatus::AuthRequired,
-                                account_label: "OpenAI".to_string(),
-                                plan_badge: String::new(),
-                                detail_note: "登录凭据已过期，请在 Codex 重新登录".to_string(),
-                                groups: Vec::new(),
-                                updated_epoch: now_epoch,
-                            });
-                        }
+    let homes = find_codex_homes();
+    let auth_files = find_codex_auth_files(&homes);
+    let mut saw_auth_token = false;
+    let mut saw_auth_expired = false;
+
+    for auth_path in &auth_files {
+        let Ok(raw) = fs::read_to_string(auth_path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let token = v
+            .pointer("/tokens/access_token")
+            .or_else(|| v.get("access_token"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let account_id = v
+            .pointer("/tokens/account_id")
+            .or_else(|| v.get("account_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if token.is_empty() {
+            continue;
+        }
+        saw_auth_token = true;
+        let mut headers = format!(
+            "Authorization: Bearer {token}\r\noriginator: Codex Desktop\r\nOAI-Product-Sku: CODEX\r\nAccept: application/json\r\n"
+        );
+        if !account_id.is_empty() {
+            headers.push_str(&format!("ChatGPT-Account-Id: {account_id}\r\n"));
+        }
+        let deadline = Instant::now() + Duration::from_millis(3200);
+        if let Some((status, body)) = http_get(
+            "chatgpt.com",
+            "/backend-api/wham/usage",
+            &headers,
+            cancel,
+            deadline,
+        ) {
+            if (200..300).contains(&status) {
+                if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                    if let Some(parsed) = parse_codex_usage_payload(&json, now_epoch) {
+                        return Some(parsed);
                     }
                 }
+            } else if status == 401 {
+                saw_auth_expired = true;
             }
         }
     }
 
-    let installed = user_profile_dir().is_some_and(|h| h.join(".codex").exists());
+    // Fallback 2 (Zero network dependency): latest real `rate_limits` from Codex Desktop / CLI session JSONL logs
+    if let Some(from_sessions) = probe_codex_session_logs(&homes, now_epoch) {
+        return Some(from_sessions);
+    }
+
+    if saw_auth_expired {
+        return Some(AiPlatformQuota {
+            kind: AiPlatformKind::Codex,
+            status: AiPlatformStatus::AuthRequired,
+            account_label: "OpenAI".to_string(),
+            plan_badge: String::new(),
+            detail_note: "登录凭据已过期，请在 Codex 重新登录".to_string(),
+            groups: Vec::new(),
+            updated_epoch: now_epoch,
+        });
+    }
+
+    if saw_auth_token {
+        return Some(AiPlatformQuota {
+            kind: AiPlatformKind::Codex,
+            status: AiPlatformStatus::RunningNoQuota,
+            account_label: "OpenAI".to_string(),
+            plan_badge: String::new(),
+            detail_note: "已识别登录态，等待网络或新对话同步额度".to_string(),
+            groups: Vec::new(),
+            updated_epoch: now_epoch,
+        });
+    }
+
+    let installed = !homes.is_empty();
     if proc_running || installed {
         return Some(AiPlatformQuota {
             kind: AiPlatformKind::Codex,
             status: if proc_running {
-                AiPlatformStatus::AuthRequired
+                AiPlatformStatus::RunningNoQuota
             } else {
                 AiPlatformStatus::InstalledIdle
             },
             account_label: String::new(),
             plan_badge: String::new(),
-            detail_note: "登录 Codex CLI 后自动同步额度".to_string(),
+            detail_note: if proc_running {
+                "已在运行，完成一次对话或登录 Codex CLI 后自动同步额度".to_string()
+            } else {
+                "启动 Codex 后自动同步额度".to_string()
+            },
             groups: Vec::new(),
             updated_epoch: now_epoch,
         });
@@ -1685,6 +1920,23 @@ mod tests {
         assert_eq!(parsed.plan_badge, "Pro");
         assert_eq!(parsed.groups[0].primary.as_ref().unwrap().remaining_pct(1_797_340_000, false), 85);
         assert_eq!(parsed.groups[0].secondary.as_ref().unwrap().remaining_pct(1_797_340_000, false), 60);
+    }
+
+    #[test]
+    fn codex_session_jsonl_parses_embedded_rate_limits() {
+        let line = r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"plus","primary":{"used_percent":28.0,"window_minutes":300,"resets_at":1797400000},"secondary":{"used_percent":12.0,"window_minutes":10080,"resets_at":1797900000}}}}"#;
+        let parsed = parse_codex_session_jsonl_line(line, 1_797_340_000, false).unwrap();
+        assert_eq!(parsed.kind, AiPlatformKind::Codex);
+        assert_eq!(parsed.status, AiPlatformStatus::Live);
+        assert_eq!(parsed.plan_badge, "Plus");
+        assert_eq!(parsed.groups[0].primary.as_ref().unwrap().remaining_pct(1_797_340_000, false), 72);
+        assert_eq!(parsed.groups[0].secondary.as_ref().unwrap().remaining_pct(1_797_340_000, false), 88);
+
+        let camel_line = r#"{"rateLimits":{"planType":"pro","primary":{"usedPercent":55,"resetsAt":1797400000}}}"#;
+        let parsed2 = parse_codex_session_jsonl_line(camel_line, 1_797_340_000, true).unwrap();
+        assert_eq!(parsed2.status, AiPlatformStatus::Cached);
+        assert_eq!(parsed2.plan_badge, "Pro");
+        assert_eq!(parsed2.groups[0].primary.as_ref().unwrap().remaining_pct(1_797_340_000, true), 45);
     }
 
     #[test]
