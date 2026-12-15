@@ -577,6 +577,9 @@ pub struct IslandWindow {
     clipboard_was_enabled: bool,
     expanded_target: crate::widgets::ExpandedTarget,
     pending_expand_target: crate::widgets::ExpandedTarget,
+    drop_target: Option<crate::drop::DropTargetGuard>,
+    drop_queue: crate::drop::DropQueue,
+    drop_router: crate::drop::DropRouter,
 }
 
 impl IslandWindow {
@@ -693,6 +696,17 @@ impl IslandWindow {
             }
 
             SetTimer(hwnd, TIMER_CURSOR_POLL_ID, 20, None);
+
+            let (drop_target, drop_queue) = match crate::drop::DropTargetGuard::register(hwnd) {
+                Ok((guard, queue)) => {
+                    logger::info("DROP", "Island OLE IDropTarget registered");
+                    (Some(guard), queue)
+                }
+                Err(err) => {
+                    logger::warn("DROP", &format!("Could not register OLE IDropTarget: {err}"));
+                    (None, crate::drop::DropQueue::default())
+                }
+            };
 
             logger::info(
                 "ISLAND",
@@ -854,6 +868,9 @@ impl IslandWindow {
                 clipboard_was_enabled: cfg.clipboard_widget_enabled,
                 expanded_target: crate::widgets::ExpandedTarget::Base,
                 pending_expand_target: crate::widgets::ExpandedTarget::Base,
+                drop_target,
+                drop_queue,
+                drop_router: crate::drop::DropRouter::default(),
             })
         }
     }
@@ -1025,6 +1042,35 @@ impl IslandWindow {
         if cfg.battery_widget_enabled {
             self.widget_monitor.trigger_battery_refresh();
             self.dirty = true;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn register_drop_handler(&mut self, handler: Box<dyn crate::drop::DropHandler>) {
+        self.drop_router.register(handler);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_drag_hovering(&self) -> bool {
+        self.drop_router.is_hovering()
+    }
+
+    pub fn on_file_drop_message(&mut self) {
+        let was_hovering = self.drop_router.is_hovering();
+        let unhandled = self.drop_router.dispatch(&self.drop_queue);
+        let now_hovering = self.drop_router.is_hovering();
+        if now_hovering != was_hovering {
+            self.dirty = true;
+        }
+        for payload in unhandled {
+            logger::info(
+                "DROP",
+                &format!(
+                    "Dropped {} path(s) onto island (no handler registered yet): {:?}",
+                    payload.paths.len(),
+                    payload.paths.first()
+                ),
+            );
         }
     }
 
@@ -3931,6 +3977,7 @@ impl IslandWindow {
 
 impl Drop for IslandWindow {
     fn drop(&mut self) {
+        self.drop_target.take();
         self.clipboard_store.detach_listener(self.hwnd);
         unsafe {
             let _ = DestroyWindow(self.hwnd);

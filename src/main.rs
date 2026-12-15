@@ -5,6 +5,7 @@ mod audio;
 mod config;
 mod desktop;
 mod display;
+mod drop;
 mod gfx;
 mod island;
 mod logger;
@@ -35,7 +36,7 @@ use windows::Win32::Foundation::{
     RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, TerminateProcess, WaitForSingleObject,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -59,6 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::audio::AudioSpectrum;
 use crate::config::{AppConfig, GlassMaterial};
 use crate::desktop::{TopmostEventGuard, WM_APP_ZORDER_SYNC};
+use crate::drop::WM_APP_FILE_DROP;
 use crate::gfx::backdrop::CompositionHost;
 use crate::gfx::GpuContext;
 use crate::island::{IslandEvent, IslandWindow, TIMER_CURSOR_POLL_ID, TIMER_PERF_FRAME_ID};
@@ -197,7 +199,7 @@ fn main() {
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
     }
 
     let activate_msg = unsafe { RegisterWindowMessageW(w!("Wacisland_Activate_Settings_v1")) };
@@ -209,7 +211,7 @@ fn main() {
             m.is_err() || last_err == ERROR_ALREADY_EXISTS || last_err == ERROR_ACCESS_DENIED;
         if already_running {
             if started_at_sign_in {
-                CoUninitialize();
+                OleUninitialize();
                 return;
             }
             logger::info(
@@ -233,7 +235,7 @@ fn main() {
                 );
                 if ok.0 != 0 {
                     logger::info("BOOT", "Existing instance responded and activated Settings");
-                    CoUninitialize();
+                    OleUninitialize();
                     return;
                 }
                 let mut pid: u32 = 0;
@@ -258,7 +260,7 @@ fn main() {
             }
             if !took_over {
                 logger::info("BOOT", "Exiting secondary instance to guarantee single process");
-                CoUninitialize();
+                OleUninitialize();
                 return;
             }
             if let Ok(h) = m {
@@ -272,7 +274,7 @@ fn main() {
     if let Err(err) = run_app(activate_msg, &update_startup) {
         logger::error("BOOT", &format!("Fatal initialization error: {:?}", err));
         if update_startup.validating() {
-            unsafe { CoUninitialize(); }
+            unsafe { OleUninitialize(); }
             return;
         }
         let msg = format!("Wacisland 初始化失败：\n{:?}", err);
@@ -289,7 +291,7 @@ fn main() {
 
     logger::info("BOOT", "========== Wacisland clean shutdown ==========");
     unsafe {
-        CoUninitialize();
+        OleUninitialize();
     }
 }
 
@@ -822,6 +824,10 @@ unsafe extern "system" fn island_wndproc(
             WM_APP_ZORDER_SYNC => {
                 let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
                 app.island.ensure_topmost_if_needed(own_overlay);
+                handled = true;
+            }
+            WM_APP_FILE_DROP => {
+                app.island.on_file_drop_message();
                 handled = true;
             }
             WM_WINDOWPOSCHANGING => {
