@@ -434,6 +434,27 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "番茄钟每阶段结束后自动开始下一阶段",
     ),
     (SettingsTab::WidgetClock, "组件排序", "灵动岛组件显示顺序"),
+    (
+        SettingsTab::WidgetAiQuota,
+        "开启 Agent 监控",
+        "自动识别本机 Antigravity、Codex、Claude、WorkBuddy 额度与刷新时间",
+    ),
+    (
+        SettingsTab::WidgetAiQuota,
+        "灵动岛显示样式",
+        "选择收起时在灵动岛上展示的额度形态",
+    ),
+    (
+        SettingsTab::WidgetAiQuota,
+        "展开卡片样式",
+        "选择展开后默认查看单平台双窗详情或多平台总览",
+    ),
+    (
+        SettingsTab::WidgetAiQuota,
+        "自动刷新频率",
+        "设置后台自动扫描与拉取各平台额度的间隔时间",
+    ),
+    (SettingsTab::WidgetAiQuota, "组件排序", "灵动岛组件显示顺序"),
 ];
 
 pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &str) -> bool {
@@ -491,6 +512,8 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
         (SettingsTab::WidgetCalendar, _) => cfg.calendar_widget_enabled,
         (SettingsTab::WidgetClock, "开启时钟计时") => true,
         (SettingsTab::WidgetClock, _) => cfg.clock_widget_enabled,
+        (SettingsTab::WidgetAiQuota, "开启 Agent 监控") => true,
+        (SettingsTab::WidgetAiQuota, _) => cfg.ai_quota_widget_enabled,
         _ => true,
     }
 }

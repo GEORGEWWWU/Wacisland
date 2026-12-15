@@ -136,6 +136,19 @@ pub fn http_post(
     http_request("POST", host, 443, true, path, headers, Some(body), cancel, deadline, MAX_RESPONSE_BYTES, 2900)
 }
 
+pub fn http_post_local(
+    host: &str,
+    port: u16,
+    secure: bool,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<(u32, Vec<u8>)> {
+    http_request("POST", host, port, secure, path, headers, Some(body), cancel, deadline, MAX_RESPONSE_BYTES, 3000)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn http_request(
     method: &str,

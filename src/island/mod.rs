@@ -120,6 +120,7 @@ pub enum IslandEvent {
     SaveClockAlarms(Vec<crate::clock::AlarmItem>),
     SaveClockWorldCities(Vec<String>),
     SaveClockDefaultCity(String),
+    SetAiExpandedStyle(crate::ai_monitor::AiExpandedStyle),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1121,6 +1122,14 @@ impl IslandWindow {
                     self.dirty = true;
                 }
             }
+        } else if self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::AiQuota)
+        {
+            let step = if delta < 0 { 1 } else { -1 };
+            let _ = self.widget_monitor.ai_service_mut().scroll_list(step);
+            self.widget_monitor.sync_ai_snapshot_now();
+            self.dirty = true;
         }
     }
 
@@ -2012,7 +2021,8 @@ impl IslandWindow {
             | HitTarget::AlbumArt
             | HitTarget::Clipboard(_)
             | HitTarget::Calendar(_)
-            | HitTarget::Clock(_) => true,
+            | HitTarget::Clock(_)
+            | HitTarget::AiQuota(_) => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
@@ -2681,6 +2691,43 @@ impl IslandWindow {
                     ClockHit::None => IslandEvent::None,
                 }
             }
+            HitTarget::AiQuota(ai_hit) => {
+                use crate::ai_monitor::AiExpandedStyle;
+                use crate::widgets::AiQuotaHit;
+                match ai_hit {
+                    AiQuotaHit::SelectPlatform(idx) => {
+                        let _ = self.widget_monitor.ai_service_mut().select_platform(idx);
+                        self.widget_monitor.sync_ai_snapshot_now();
+                        self.dirty = true;
+                        if cfg.ai_quota_expanded_style == AiExpandedStyle::OverviewList {
+                            IslandEvent::SetAiExpandedStyle(AiExpandedStyle::DetailCards)
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    AiQuotaHit::SelectGroup(idx) => {
+                        let _ = self.widget_monitor.ai_service_mut().select_group(idx);
+                        self.widget_monitor.sync_ai_snapshot_now();
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    AiQuotaHit::ToggleLayout => {
+                        let next = match cfg.ai_quota_expanded_style {
+                            AiExpandedStyle::DetailCards => AiExpandedStyle::OverviewList,
+                            AiExpandedStyle::OverviewList => AiExpandedStyle::DetailCards,
+                        };
+                        self.dirty = true;
+                        IslandEvent::SetAiExpandedStyle(next)
+                    }
+                    AiQuotaHit::Refresh => {
+                        self.widget_monitor
+                            .trigger_ai_refresh(cfg.ai_quota_refresh_secs as u64);
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    AiQuotaHit::None => IslandEvent::None,
+                }
+            }
             HitTarget::PillBody => {
                 if !self.expanded {
                     self.expanded_target = if cfg.island_position.is_side() {
@@ -3158,6 +3205,7 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Battery => cfg.battery_widget_enabled,
                 crate::widgets::WidgetKind::Calendar => cfg.calendar_widget_enabled,
                 crate::widgets::WidgetKind::Clock => cfg.clock_widget_enabled,
+                crate::widgets::WidgetKind::AiQuota => cfg.ai_quota_widget_enabled,
             };
             if side_mode || !enabled || !cfg.can_page_widget(wk) {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
@@ -3243,6 +3291,8 @@ impl IslandWindow {
             == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
             || self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clock)
+            || self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::AiQuota)
         {
             let cw = (cfg.expanded_width * 1.18).clamp(360.0, (mon_w_dip - 32.0).max(360.0));
             (cw, 174.0, 28.0)

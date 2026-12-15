@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::ai_monitor::{AiCompactStyle, AiExpandedStyle};
 use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::calendar::LocalScheduleItem;
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
@@ -421,6 +422,12 @@ pub struct AppConfig {
     pub clock_pomo_short_break_min: u32,
     pub clock_pomo_long_break_min: u32,
     pub clock_pomo_auto_next: bool,
+    pub ai_quota_widget_enabled: bool,
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub ai_quota_expand_mode: WidgetExpandMode,
+    pub ai_quota_style: AiCompactStyle,
+    pub ai_quota_expanded_style: AiExpandedStyle,
+    pub ai_quota_refresh_secs: u32,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -546,6 +553,11 @@ impl Default for AppConfig {
             clock_pomo_short_break_min: 5,
             clock_pomo_long_break_min: 15,
             clock_pomo_auto_next: true,
+            ai_quota_widget_enabled: false,
+            ai_quota_expand_mode: WidgetExpandMode::Expandable,
+            ai_quota_style: AiCompactStyle::CompactRing,
+            ai_quota_expanded_style: AiExpandedStyle::DetailCards,
+            ai_quota_refresh_secs: 60,
             extra: BTreeMap::new(),
         }
     }
@@ -561,6 +573,7 @@ impl AppConfig {
             WidgetKind::Battery => self.battery_expand_mode,
             WidgetKind::Calendar => self.calendar_expand_mode,
             WidgetKind::Clock => self.clock_expand_mode,
+            WidgetKind::AiQuota => self.ai_quota_expand_mode,
         }
     }
 
@@ -758,6 +771,7 @@ impl AppConfig {
         self.clock_pomo_focus_min = self.clock_pomo_focus_min.clamp(5, 90);
         self.clock_pomo_short_break_min = self.clock_pomo_short_break_min.clamp(1, 30);
         self.clock_pomo_long_break_min = self.clock_pomo_long_break_min.clamp(5, 60);
+        self.ai_quota_refresh_secs = self.ai_quota_refresh_secs.clamp(30, 300);
         self.clock_world_cities
             .retain(|id| crate::clock::find_world_city(id).is_some());
         if !self.clock_default_city.is_empty()
@@ -772,7 +786,11 @@ impl AppConfig {
         }
         self.sync_widget_order();
         let mut order = Vec::with_capacity(WidgetKind::COUNT);
-        // If upgrading from a config that predates Clock, pin Clock to slot 0 by default
+        // If upgrading from a config that predates AiQuota, pin AiQuota to slot 0 by default
+        if !self.sidebar_order.is_empty() && !self.sidebar_order.contains(&WidgetKind::AiQuota) {
+            order.push(WidgetKind::AiQuota);
+        }
+        // If upgrading from a config that predates Clock, pin Clock right behind AiQuota
         if !self.sidebar_order.is_empty() && !self.sidebar_order.contains(&WidgetKind::Clock) {
             order.push(WidgetKind::Clock);
         }
@@ -796,6 +814,7 @@ impl AppConfig {
             WidgetKind::Battery => self.battery_widget_enabled,
             WidgetKind::Calendar => self.calendar_widget_enabled,
             WidgetKind::Clock => self.clock_widget_enabled,
+            WidgetKind::AiQuota => self.ai_quota_widget_enabled,
         }
     }
 
@@ -808,6 +827,7 @@ impl AppConfig {
             WidgetKind::Battery => self.battery_widget_enabled = enabled,
             WidgetKind::Calendar => self.calendar_widget_enabled = enabled,
             WidgetKind::Clock => self.clock_widget_enabled = enabled,
+            WidgetKind::AiQuota => self.ai_quota_widget_enabled = enabled,
         }
         if enabled {
             if !self.widget_order.contains(&kind) {
@@ -916,6 +936,7 @@ mod tests {
         assert_eq!(
             cfg.sidebar_order,
             [
+                WidgetKind::AiQuota,
                 WidgetKind::Clock,
                 WidgetKind::Weather,
                 WidgetKind::Calendar,

@@ -28,6 +28,10 @@ use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
+use crate::ai_monitor::{
+    current_unix_secs, AiCompactStyle, AiExpandedStyle, AiMonitorService, AiPlatformQuota,
+    AiQuotaBucket, AiQuotaSnapshot, AiQuotaTone,
+};
 use crate::battery::{
     BatteryDevice, BatteryDeviceKind, BatteryExpandedStyle, BatteryService, BatterySnapshot,
     BatteryWidgetStyle,
@@ -63,10 +67,11 @@ pub enum WidgetKind {
     Battery,
     Calendar,
     Clock,
+    AiQuota,
 }
 
 impl WidgetKind {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Resource,
         Self::Network,
@@ -75,8 +80,10 @@ impl WidgetKind {
         Self::Battery,
         Self::Calendar,
         Self::Clock,
+        Self::AiQuota,
     ];
     pub const DEFAULT_SIDEBAR_ORDER: [Self; Self::COUNT] = [
+        Self::AiQuota,
         Self::Clock,
         Self::Calendar,
         Self::Weather,
@@ -96,6 +103,7 @@ impl WidgetKind {
             Self::Battery => 4,
             Self::Calendar => 5,
             Self::Clock => 6,
+            Self::AiQuota => 7,
         }
     }
 
@@ -108,7 +116,44 @@ impl WidgetKind {
             Self::Battery => "设备电量",
             Self::Calendar => "日历日程",
             Self::Clock => "时钟计时",
+            Self::AiQuota => "Agent 监控",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiQuotaHit {
+    #[default]
+    None,
+    SelectPlatform(usize),
+    SelectGroup(usize),
+    ToggleLayout,
+    Refresh,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiQuotaCardLayout {
+    pub zones: Vec<(AiQuotaHit, Rect)>,
+    pub max_scroll: usize,
+}
+
+impl AiQuotaCardLayout {
+    pub fn clear(&mut self) {
+        self.zones.clear();
+        self.max_scroll = 0;
+    }
+
+    pub fn push(&mut self, hit: AiQuotaHit, rect: Rect) {
+        self.zones.push((hit, rect));
+    }
+
+    pub fn hit_test(&self, x: f32, y: f32) -> AiQuotaHit {
+        for &(hit, r) in self.zones.iter().rev() {
+            if r.contains(x, y) {
+                return hit;
+            }
+        }
+        AiQuotaHit::None
     }
 }
 
@@ -411,6 +456,7 @@ pub struct WidgetSnapshot {
     pub battery: BatterySnapshot,
     pub calendar: CalendarSnapshot,
     pub clock: ClockSnapshot,
+    pub ai_quota: AiQuotaSnapshot,
 }
 
 impl Default for WidgetSnapshot {
@@ -450,6 +496,7 @@ impl Default for WidgetSnapshot {
             battery: BatterySnapshot::default(),
             calendar: CalendarSnapshot::default(),
             clock: ClockSnapshot::default(),
+            ai_quota: AiQuotaSnapshot::default(),
         }
     }
 }
@@ -474,6 +521,7 @@ pub struct WidgetMonitor {
     calendar_service: CalendarService,
     clock_service: ClockService,
     clock_active_tab: ClockTab,
+    ai_service: AiMonitorService,
     primed: bool,
 }
 
@@ -499,12 +547,26 @@ impl WidgetMonitor {
             calendar_service: CalendarService::new(),
             clock_service: ClockService::new(),
             clock_active_tab: ClockTab::WorldClock,
+            ai_service: AiMonitorService::new(),
             primed: false,
         }
     }
 
     pub fn clock_service_mut(&mut self) -> &mut ClockService {
         &mut self.clock_service
+    }
+
+    pub fn ai_service_mut(&mut self) -> &mut AiMonitorService {
+        &mut self.ai_service
+    }
+
+    pub fn sync_ai_snapshot_now(&mut self) {
+        self.snapshot.ai_quota = self.ai_service.current_snapshot();
+    }
+
+    pub fn trigger_ai_refresh(&mut self, interval_secs: u64) {
+        self.ai_service.request_refresh(true, interval_secs);
+        self.snapshot.ai_quota = self.ai_service.current_snapshot();
     }
 
     pub fn set_clock_active_tab(&mut self, tab: ClockTab) {
@@ -618,6 +680,20 @@ impl WidgetMonitor {
             false
         };
 
+        let ai_changed = if cfg.ai_quota_widget_enabled || expanded_widget == Some(WidgetKind::AiQuota) {
+            if let Some(next_ai) = self
+                .ai_service
+                .poll_snapshot(true, cfg.ai_quota_refresh_secs as u64)
+            {
+                self.snapshot.ai_quota = next_ai;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         if !want_cpu && !want_gpu && !want_ram && !want_net {
             self.last_sample_at = None;
             self.prev_cpu = None;
@@ -626,7 +702,7 @@ impl WidgetMonitor {
             self.prev_gpu_at = None;
             self.prev_net = None;
             self.primed = false;
-            return weather_changed || battery_changed || calendar_changed || clock_changed;
+            return weather_changed || battery_changed || calendar_changed || clock_changed || ai_changed;
         }
 
         if want_gpu && (!self.gpu_probed || !self.active_gpu_id.eq_ignore_ascii_case(&cfg.resource_gpu_id)) {
@@ -656,7 +732,7 @@ impl WidgetMonitor {
         let interval_ms = if self.primed { 1000 } else { 250 };
         if let Some(last) = self.last_sample_at {
             if now.duration_since(last).as_millis() < interval_ms {
-                return weather_changed || battery_changed || calendar_changed || clock_changed;
+                return weather_changed || battery_changed || calendar_changed || clock_changed || ai_changed;
             }
         }
 
@@ -1562,6 +1638,7 @@ pub fn compute_widget_hit_rects(
         (WidgetKind::Battery, Rect::default()),
         (WidgetKind::Calendar, Rect::default()),
         (WidgetKind::Clock, Rect::default()),
+        (WidgetKind::AiQuota, Rect::default()),
     ];
     let half_gap = WIDGET_ITEM_GAP * 0.5;
     for kind in WidgetKind::ALL {
@@ -1637,6 +1714,7 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
         WidgetKind::Battery => cfg.battery_widget_enabled,
         WidgetKind::Calendar => cfg.calendar_widget_enabled,
         WidgetKind::Clock => cfg.clock_widget_enabled,
+        WidgetKind::AiQuota => cfg.ai_quota_widget_enabled,
     }
 }
 
@@ -1839,6 +1917,16 @@ pub fn measure_widget_width(
             match cfg.clock_style {
                 ClockWidgetStyle::WorldDual => 118.0,
                 ClockWidgetStyle::Smart | ClockWidgetStyle::Compact => 58.0,
+            }
+        }
+        WidgetKind::AiQuota => {
+            if !cfg.ai_quota_widget_enabled {
+                return 0.0;
+            }
+            match cfg.ai_quota_style {
+                AiCompactStyle::CompactRing => 54.0,
+                AiCompactStyle::NamePercent => 92.0,
+                AiCompactStyle::MinimalDot => 46.0,
             }
         }
     }
@@ -2769,6 +2857,46 @@ impl WidgetRenderer {
             }
         }
 
+        if is_widget_visible(cfg, WidgetKind::AiQuota) {
+            let now_epoch = current_unix_secs();
+            let summary = snap.ai_quota.compact_summary(now_epoch);
+            let (tag, pct_txt, eta_txt) = match &summary {
+                Some((kind, Some(pct), eta, _)) => (kind.short_tag(), format!("{pct}%"), eta.as_str()),
+                Some((kind, None, status, _)) => (kind.short_tag(), status.clone(), ""),
+                None => ("AI", "扫描".to_string(), ""),
+            };
+            let mut key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (cfg.ai_quota_style as u64);
+            key = key.wrapping_mul(0x100000001B3) ^ fnv_str(tag);
+            key = key.wrapping_mul(0x100000001B3) ^ fnv_str(&pct_txt);
+            key = key.wrapping_mul(0x100000001B3) ^ fnv_str(eta_txt);
+            let idx = WidgetKind::AiQuota.index();
+            if self.compact_w_cache[idx].0 == key {
+                out[idx] = self.compact_w_cache[idx].1;
+            } else {
+                let w = match cfg.ai_quota_style {
+                    AiCompactStyle::CompactRing => {
+                        let tw = self.measure_text_width(&pct_txt, &self.fmt_single_lead, 90.0).ceil();
+                        (18.0 + tw + 4.0).clamp(44.0, 118.0)
+                    }
+                    AiCompactStyle::NamePercent => {
+                        let line = if eta_txt.is_empty() {
+                            format!("{tag} {pct_txt}")
+                        } else {
+                            format!("{tag} {pct_txt} {eta_txt}")
+                        };
+                        let tw = self.measure_text_width(&line, &self.fmt_single_lead, 170.0).ceil();
+                        (6.0 + tw + 5.0).clamp(52.0, 178.0)
+                    }
+                    AiCompactStyle::MinimalDot => {
+                        let tw = self.measure_text_width(&pct_txt, &self.fmt_single_lead, 80.0).ceil();
+                        (13.0 + tw + 4.0).clamp(38.0, 108.0)
+                    }
+                };
+                self.compact_w_cache[idx] = (key, w);
+                out[idx] = w;
+            }
+        }
+
         out
     }
 
@@ -2899,6 +3027,9 @@ impl WidgetRenderer {
                 WidgetKind::Clock => {
                     self.draw_clock_widget(dc, brush, &snap.clock, slot, is_dark, item_alpha);
                 }
+                WidgetKind::AiQuota => {
+                    self.draw_ai_quota_widget(dc, brush, cfg, &snap.ai_quota, slot, is_dark, item_alpha);
+                }
             }
         }
 
@@ -2937,9 +3068,11 @@ impl WidgetRenderer {
         clock_city_picker: bool,
         clock_alarm_editor: Option<&ClockAlarmEditor>,
         clock_hover: ClockHit,
+        ai_hover: AiQuotaHit,
         clip_layout: &mut ClipboardCardLayout,
         cal_layout: &mut CalendarCardLayout,
         clock_layout: &mut ClockCardLayout,
+        ai_layout: &mut AiQuotaCardLayout,
     ) {
         if alpha <= 0.01 || pill.w < 160.0 || pill.h < 90.0 {
             return;
@@ -3016,6 +3149,987 @@ impl WidgetRenderer {
                     clock_alarm_editor,
                     clock_hover,
                     clock_layout,
+                );
+            }
+            WidgetKind::AiQuota => {
+                self.draw_expanded_ai_quota(
+                    dc,
+                    brush,
+                    cfg,
+                    &snap.ai_quota,
+                    pill,
+                    is_dark,
+                    alpha,
+                    ai_hover,
+                    ai_layout,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ai_quota_widget(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        ai: &AiQuotaSnapshot,
+        slot: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let now_epoch = current_unix_secs();
+        let fg = primary_text_color(is_dark, alpha);
+        let muted = secondary_text_color(is_dark, alpha);
+        let track = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.14 * alpha)
+        };
+        let cy = slot.y + slot.h * 0.5;
+        let summary = ai.compact_summary(now_epoch);
+
+        let (kind_opt, pct_opt, eta, tone) = match summary {
+            Some((k, p, e, t)) => (Some(k), p, e, t),
+            None => (None, None, String::new(), AiQuotaTone::Muted),
+        };
+        let (ar, ag, ab) = match (pct_opt, kind_opt) {
+            (Some(_), _) if tone != AiQuotaTone::Ok => tone.rgb(is_dark),
+            (_, Some(k)) => k.accent_rgb(is_dark),
+            _ => AiQuotaTone::Muted.rgb(is_dark),
+        };
+        let accent = rgba(ar, ag, ab, alpha);
+        let main_txt = match pct_opt {
+            Some(p) => format!("{p}%"),
+            None => {
+                if !eta.is_empty() {
+                    eta.clone()
+                } else {
+                    "扫描".to_string()
+                }
+            }
+        };
+
+        match cfg.ai_quota_style {
+            AiCompactStyle::CompactRing => {
+                let ring_cx = slot.x + 8.5;
+                let ring_pct = pct_opt.unwrap_or(100);
+                let ring_col = if pct_opt.is_some() {
+                    accent
+                } else {
+                    rgba(ar, ag, ab, 0.55 * alpha)
+                };
+                self.draw_battery_ring(dc, brush, ring_cx, cy, 5.8, 1.9, ring_pct, track, ring_col);
+                let tx = slot.x + 18.0;
+                self.draw_direct_text(
+                    dc,
+                    &main_txt,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: tx,
+                        y: single_line_y(cy),
+                        w: (slot.x + slot.w - tx - 2.0).max(20.0),
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    if pct_opt.is_some() { fg } else { muted },
+                );
+            }
+            AiCompactStyle::NamePercent => {
+                let tag = kind_opt.map(|k| k.short_tag()).unwrap_or("AI");
+                let mut cur_x = slot.x + 4.0;
+                let tag_w = self.measure_text_width(tag, &self.fmt_single_lead, 44.0).ceil();
+                self.draw_direct_text(
+                    dc,
+                    tag,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: cur_x,
+                        y: single_line_y(cy),
+                        w: tag_w + 2.0,
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    accent,
+                );
+                cur_x += tag_w + 4.0;
+                let pct_w = self
+                    .measure_text_width(&main_txt, &self.fmt_single_lead, 60.0)
+                    .ceil();
+                self.draw_direct_text(
+                    dc,
+                    &main_txt,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: cur_x,
+                        y: single_line_y(cy),
+                        w: pct_w + 2.0,
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    fg,
+                );
+                if pct_opt.is_some() && !eta.is_empty() {
+                    cur_x += pct_w + 4.0;
+                    let rem_w = (slot.x + slot.w - cur_x - 2.0).max(0.0);
+                    if rem_w >= 14.0 {
+                        self.draw_direct_text(
+                            dc,
+                            &eta,
+                            &self.fmt_single_lead,
+                            Rect {
+                                x: cur_x,
+                                y: single_line_y(cy),
+                                w: rem_w,
+                                h: SINGLE_LINE_H,
+                            },
+                            brush,
+                            muted,
+                        );
+                    }
+                }
+            }
+            AiCompactStyle::MinimalDot => {
+                let dot_cx = slot.x + 6.0;
+                unsafe {
+                    brush.SetColor(&accent);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: dot_cx, y: cy },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        brush,
+                    );
+                }
+                let tx = slot.x + 13.0;
+                self.draw_direct_text(
+                    dc,
+                    &main_txt,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: tx,
+                        y: single_line_y(cy),
+                        w: (slot.x + slot.w - tx - 2.0).max(20.0),
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    if pct_opt.is_some() { fg } else { muted },
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_ai_quota(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        ai: &AiQuotaSnapshot,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+        hover: AiQuotaHit,
+        layout: &mut AiQuotaCardLayout,
+    ) {
+        layout.clear();
+        let now_epoch = current_unix_secs();
+        let fg = primary_text_color(is_dark, alpha);
+        let fg_sub = secondary_text_color(is_dark, alpha);
+        let fg_muted = if is_dark {
+            rgba(0.60, 0.64, 0.72, 0.68 * alpha)
+        } else {
+            rgba(0.42, 0.45, 0.52, 0.72 * alpha)
+        };
+        let card_bg = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.048 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.042 * alpha)
+        };
+        let card_hover_bg = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.092 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.078 * alpha)
+        };
+        let track_col = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.095 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.085 * alpha)
+        };
+
+        let pad_x = 14.0f32;
+        let left = pill.x + pad_x;
+        let right = pill.x + pill.w - pad_x;
+        let body_w = (right - left).max(160.0);
+
+        // ---- Header Zone: y = 12..36 (strictly stops before settings gear at pill.w - 44.0) ----
+        let hdr_y = pill.y + 13.0;
+        let hdr_h = 22.0f32;
+        let hdr_right_limit = pill.x + pill.w - 44.0;
+
+        // Right-aligned compact action chips in header (Refresh + optional View toggle)
+        let refresh_w = 42.0f32;
+        let refresh_r = Rect {
+            x: hdr_right_limit - refresh_w,
+            y: hdr_y,
+            w: refresh_w,
+            h: hdr_h,
+        };
+        let is_refresh_hov = hover == AiQuotaHit::Refresh;
+        let refresh_bg = if is_refresh_hov { card_hover_bg } else { card_bg };
+        unsafe {
+            brush.SetColor(&refresh_bg);
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: refresh_r.x,
+                        top: refresh_r.y,
+                        right: refresh_r.x + refresh_r.w,
+                        bottom: refresh_r.y + refresh_r.h,
+                    },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                },
+                brush,
+            );
+        }
+        self.draw_direct_text(
+            dc,
+            if ai.refreshing { "刷新中" } else { "刷新" },
+            &self.fmt_clock_chip,
+            refresh_r,
+            brush,
+            if is_refresh_hov { fg } else { fg_sub },
+        );
+        layout.push(AiQuotaHit::Refresh, refresh_r);
+
+        let mut tabs_max_right = refresh_r.x - 6.0;
+        if ai.platforms.len() >= 2 {
+            let toggle_w = 42.0f32;
+            let toggle_r = Rect {
+                x: refresh_r.x - 5.0 - toggle_w,
+                y: hdr_y,
+                w: toggle_w,
+                h: hdr_h,
+            };
+            let is_tog_hov = hover == AiQuotaHit::ToggleLayout;
+            unsafe {
+                brush.SetColor(&if is_tog_hov { card_hover_bg } else { card_bg });
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: toggle_r.x,
+                            top: toggle_r.y,
+                            right: toggle_r.x + toggle_r.w,
+                            bottom: toggle_r.y + toggle_r.h,
+                        },
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    },
+                    brush,
+                );
+            }
+            let lbl = match cfg.ai_quota_expanded_style {
+                AiExpandedStyle::DetailCards => "总览",
+                AiExpandedStyle::OverviewList => "详情",
+            };
+            self.draw_direct_text(
+                dc,
+                lbl,
+                &self.fmt_clock_chip,
+                toggle_r,
+                brush,
+                if is_tog_hov { fg } else { fg_sub },
+            );
+            layout.push(AiQuotaHit::ToggleLayout, toggle_r);
+            tabs_max_right = toggle_r.x - 6.0;
+        }
+
+        // Left side of header: Platform switcher pills (or module title when empty / Overview)
+        if ai.platforms.is_empty() || cfg.ai_quota_expanded_style == AiExpandedStyle::OverviewList {
+            let title = if ai.platforms.is_empty() {
+                "Agent 监控"
+            } else {
+                "Agent 平台总览"
+            };
+            self.draw_direct_text(
+                dc,
+                title,
+                &self.fmt_exp_hdr_bold,
+                Rect {
+                    x: left,
+                    y: pill.y + 12.0,
+                    w: (tabs_max_right - left).max(60.0),
+                    h: 24.0,
+                },
+                brush,
+                fg,
+            );
+        } else {
+            let mut tx = left;
+            for (i, plat) in ai.platforms.iter().enumerate().take(4) {
+                let label = plat.kind.display_name();
+                let label_w = self
+                    .measure_text_width(label, &self.fmt_clock_chip, 96.0)
+                    .ceil();
+                let pill_w = (label_w + 16.0).clamp(44.0, 96.0);
+                if tx + pill_w > tabs_max_right {
+                    break;
+                }
+                let r = Rect {
+                    x: tx,
+                    y: hdr_y,
+                    w: pill_w,
+                    h: hdr_h,
+                };
+                let selected = i == ai.selected_platform;
+                let hovered = hover == AiQuotaHit::SelectPlatform(i);
+                let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
+                let bg = if selected {
+                    rgba(ar, ag, ab, if is_dark { 0.22 * alpha } else { 0.16 * alpha })
+                } else if hovered {
+                    card_hover_bg
+                } else {
+                    card_bg
+                };
+                let tc = if selected {
+                    rgba(ar, ag, ab, alpha)
+                } else if hovered {
+                    fg
+                } else {
+                    fg_sub
+                };
+                unsafe {
+                    brush.SetColor(&bg);
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: r.x,
+                                top: r.y,
+                                right: r.x + r.w,
+                                bottom: r.y + r.h,
+                            },
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        },
+                        brush,
+                    );
+                }
+                self.draw_direct_text(dc, label, &self.fmt_clock_chip, r, brush, tc);
+                layout.push(AiQuotaHit::SelectPlatform(i), r);
+                tx += pill_w + 5.0;
+            }
+        }
+
+        // ---- Body Zone: y = 42..pill.h - 14 ----
+        let body_top = pill.y + 42.0;
+        let body_bottom = pill.y + pill.h - 14.0;
+        let body_h = (body_bottom - body_top).max(60.0);
+
+        if ai.platforms.is_empty() {
+            unsafe {
+                brush.SetColor(&card_bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left,
+                            top: body_top + 4.0,
+                            right,
+                            bottom: body_bottom,
+                        },
+                        radiusX: 12.0,
+                        radiusY: 12.0,
+                    },
+                    brush,
+                );
+            }
+            let title = if ai.refreshing {
+                "正在自动扫描本机 Agent 平台…"
+            } else {
+                "未检测到运行中或已安装的 Agent 平台"
+            };
+            self.draw_direct_text(
+                dc,
+                title,
+                &self.fmt_exp_sub,
+                Rect {
+                    x: left + 14.0,
+                    y: body_top + 32.0,
+                    w: body_w - 28.0,
+                    h: 22.0,
+                },
+                brush,
+                fg,
+            );
+            self.draw_direct_text(
+                dc,
+                "支持自动识别 Antigravity、Codex、Claude、WorkBuddy、Cursor，无需手动绑定",
+                &self.fmt_exp_tiny_left,
+                Rect {
+                    x: left + 14.0,
+                    y: body_top + 58.0,
+                    w: body_w - 28.0,
+                    h: 20.0,
+                },
+                brush,
+                fg_muted,
+            );
+            return;
+        }
+
+        if cfg.ai_quota_expanded_style == AiExpandedStyle::OverviewList {
+            let max_visible = 3usize;
+            layout.max_scroll = ai.platforms.len().saturating_sub(max_visible);
+            let start = ai.list_scroll.min(layout.max_scroll);
+            let row_gap = 5.0f32;
+            let row_h = ((body_h - row_gap * 2.0) / max_visible as f32).clamp(32.0, 38.0);
+            for (vis_idx, (idx, plat)) in ai
+                .platforms
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(max_visible)
+                .enumerate()
+            {
+                let ry = body_top + vis_idx as f32 * (row_h + row_gap);
+                let row_r = Rect {
+                    x: left,
+                    y: ry,
+                    w: body_w,
+                    h: row_h,
+                };
+                let hovered = hover == AiQuotaHit::SelectPlatform(idx);
+                unsafe {
+                    brush.SetColor(&if hovered { card_hover_bg } else { card_bg });
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: row_r.x,
+                                top: row_r.y,
+                                right: row_r.x + row_r.w,
+                                bottom: row_r.y + row_r.h,
+                            },
+                            radiusX: 10.0,
+                            radiusY: 10.0,
+                        },
+                        brush,
+                    );
+                }
+                let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
+                let cy = ry + row_h * 0.5;
+                unsafe {
+                    brush.SetColor(&rgba(ar, ag, ab, alpha));
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: left + 12.0, y: cy },
+                            radiusX: 3.2,
+                            radiusY: 3.2,
+                        },
+                        brush,
+                    );
+                }
+
+                let name_x = left + 22.0;
+                let name_lbl = if plat.plan_badge.is_empty() {
+                    plat.kind.display_name().to_string()
+                } else {
+                    format!("{} · {}", plat.kind.display_name(), plat.plan_badge)
+                };
+                self.draw_direct_text(
+                    dc,
+                    &name_lbl,
+                    &self.fmt_exp_sub,
+                    Rect {
+                        x: name_x,
+                        y: ry + 4.0,
+                        w: 118.0,
+                        h: row_h - 8.0,
+                    },
+                    brush,
+                    fg,
+                );
+
+                if let Some(bucket) = plat.headline_bucket(0) {
+                    let pct = bucket.remaining_pct(now_epoch, plat.is_cached());
+                    let frac = bucket.effective_fraction(now_epoch, plat.is_cached());
+                    let tone = bucket.tone(now_epoch, plat.is_cached());
+                    let (tr, tg, tb) = tone.rgb(is_dark);
+                    let bar_x = left + 144.0;
+                    let bar_w = (body_w - 246.0).max(56.0);
+                    let bar_y = cy - 2.5;
+                    self.draw_quota_progress_bar(
+                        dc,
+                        brush,
+                        Rect { x: bar_x, y: bar_y, w: bar_w, h: 5.0 },
+                        frac,
+                        track_col,
+                        rgba(tr, tg, tb, alpha),
+                    );
+                    let eta = bucket.eta_text(now_epoch, plat.is_cached());
+                    let val_txt = if eta.is_empty() {
+                        format!("{pct}%")
+                    } else {
+                        format!("{pct}%  {eta}")
+                    };
+                    self.draw_direct_text(
+                        dc,
+                        &val_txt,
+                        &self.fmt_exp_right_sub,
+                        Rect {
+                            x: bar_x + bar_w + 6.0,
+                            y: ry + 4.0,
+                            w: (right - 10.0 - (bar_x + bar_w + 6.0)).max(54.0),
+                            h: row_h - 8.0,
+                        },
+                        brush,
+                        rgba(tr, tg, tb, alpha),
+                    );
+                } else {
+                    let note = if plat.detail_note.is_empty() {
+                        plat.status.label_zh()
+                    } else {
+                        plat.detail_note.as_str()
+                    };
+                    self.draw_direct_text(
+                        dc,
+                        note,
+                        &self.fmt_exp_right_sub,
+                        Rect {
+                            x: left + 144.0,
+                            y: ry + 4.0,
+                            w: (body_w - 154.0).max(80.0),
+                            h: row_h - 8.0,
+                        },
+                        brush,
+                        fg_muted,
+                    );
+                }
+                layout.push(AiQuotaHit::SelectPlatform(idx), row_r);
+            }
+            return;
+        }
+
+        // ---- DetailCards Layout (Default) ----
+        let Some(plat) = ai.active_platform() else {
+            return;
+        };
+        let g_idx = ai.selected_group;
+        let (pace_lbl, pace_tone) = plat.pace_label(g_idx, now_epoch);
+        let (pr, pg, pb) = pace_tone.rgb(is_dark);
+
+        // Sub-header row: y = 44..64 (Account / Plan badge + optional Model Group switcher + Pace status)
+        let sub_y = body_top + 1.0;
+        let sub_h = 20.0f32;
+        let mut info_x = left;
+        if !plat.plan_badge.is_empty() {
+            let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
+            let bw = (self
+                .measure_text_width(&plat.plan_badge, &self.fmt_clock_chip, 64.0)
+                .ceil()
+                + 12.0)
+                .clamp(32.0, 68.0);
+            let br = Rect {
+                x: info_x,
+                y: sub_y + 1.0,
+                w: bw,
+                h: 18.0,
+            };
+            unsafe {
+                brush.SetColor(&rgba(ar, ag, ab, if is_dark { 0.18 * alpha } else { 0.14 * alpha }));
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: br.x,
+                            top: br.y,
+                            right: br.x + br.w,
+                            bottom: br.y + br.h,
+                        },
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    brush,
+                );
+            }
+            self.draw_direct_text(dc, &plat.plan_badge, &self.fmt_clock_chip, br, brush, rgba(ar, ag, ab, alpha));
+            info_x += bw + 6.0;
+        }
+
+        if plat.groups.len() >= 2 {
+            for (gi, grp) in plat.groups.iter().enumerate() {
+                let gw = (self
+                    .measure_text_width(&grp.label, &self.fmt_clock_chip, 70.0)
+                    .ceil()
+                    + 14.0)
+                    .clamp(44.0, 74.0);
+                let gr = Rect {
+                    x: info_x,
+                    y: sub_y + 1.0,
+                    w: gw,
+                    h: 18.0,
+                };
+                let sel = gi == g_idx;
+                let hov = hover == AiQuotaHit::SelectGroup(gi);
+                unsafe {
+                    brush.SetColor(&if sel {
+                        if is_dark {
+                            rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+                        } else {
+                            rgba(0.0, 0.0, 0.0, 0.12 * alpha)
+                        }
+                    } else if hov {
+                        card_hover_bg
+                    } else {
+                        card_bg
+                    });
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: gr.x,
+                                top: gr.y,
+                                right: gr.x + gr.w,
+                                bottom: gr.y + gr.h,
+                            },
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        brush,
+                    );
+                }
+                self.draw_direct_text(
+                    dc,
+                    &grp.label,
+                    &self.fmt_clock_chip,
+                    gr,
+                    brush,
+                    if sel { fg } else { fg_sub },
+                );
+                layout.push(AiQuotaHit::SelectGroup(gi), gr);
+                info_x += gw + 5.0;
+            }
+        } else if !plat.account_label.is_empty() {
+            self.draw_direct_text(
+                dc,
+                &plat.account_label,
+                &self.fmt_exp_tiny_left,
+                Rect {
+                    x: info_x,
+                    y: sub_y,
+                    w: 140.0,
+                    h: sub_h,
+                },
+                brush,
+                fg_muted,
+            );
+        }
+
+        // Right-aligned pace badge text
+        let status_txt = if plat.is_cached() {
+            format!("{pace_lbl} · 缓存")
+        } else {
+            pace_lbl.to_string()
+        };
+        self.draw_direct_text(
+            dc,
+            &status_txt,
+            &self.fmt_exp_right_sub,
+            Rect {
+                x: right - 120.0,
+                y: sub_y,
+                w: 120.0,
+                h: sub_h,
+            },
+            brush,
+            rgba(pr, pg, pb, alpha),
+        );
+
+        // Quota bucket cards area: y = 66..body_bottom
+        let cards_top = body_top + 25.0;
+        let cards_h = (body_bottom - cards_top).max(66.0);
+        let active_group = plat.active_group(g_idx);
+        let mut buckets: Vec<&AiQuotaBucket> = Vec::with_capacity(2);
+        if let Some(g) = active_group {
+            if let Some(ref b) = g.primary {
+                buckets.push(b);
+            }
+            if let Some(ref b) = g.secondary {
+                buckets.push(b);
+            }
+        }
+
+        if buckets.is_empty() {
+            self.draw_ai_platform_status_block(
+                dc,
+                brush,
+                plat,
+                Rect {
+                    x: left,
+                    y: cards_top,
+                    w: body_w,
+                    h: cards_h,
+                },
+                card_bg,
+                fg,
+                fg_muted,
+                is_dark,
+                alpha,
+            );
+            return;
+        }
+
+        let gap = 8.0f32;
+        let cols = buckets.len();
+        let col_w = (body_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32;
+        for (idx, bucket) in buckets.iter().enumerate() {
+            let cx = left + idx as f32 * (col_w + gap);
+            let card_r = Rect {
+                x: cx,
+                y: cards_top,
+                w: col_w,
+                h: cards_h,
+            };
+            unsafe {
+                brush.SetColor(&card_bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: card_r.x,
+                            top: card_r.y,
+                            right: card_r.x + card_r.w,
+                            bottom: card_r.y + card_r.h,
+                        },
+                        radiusX: 12.0,
+                        radiusY: 12.0,
+                    },
+                    brush,
+                );
+            }
+            let pct = bucket.remaining_pct(now_epoch, plat.is_cached());
+            let frac = bucket.effective_fraction(now_epoch, plat.is_cached());
+            let tone = bucket.tone(now_epoch, plat.is_cached());
+            let (tr, tg, tb) = tone.rgb(is_dark);
+            let tone_col = rgba(tr, tg, tb, alpha);
+            let eta = bucket.eta_text(now_epoch, plat.is_cached());
+            let reset_clock = bucket.reset_clock_text(now_epoch);
+
+            // Row 1: Bucket label (left) + ETA countdown (right)
+            self.draw_direct_text(
+                dc,
+                &bucket.label,
+                &self.fmt_exp_tiny_left,
+                Rect {
+                    x: cx + 11.0,
+                    y: cards_top + 7.0,
+                    w: col_w * 0.55,
+                    h: 16.0,
+                },
+                brush,
+                fg_sub,
+            );
+            if !eta.is_empty() {
+                self.draw_direct_text(
+                    dc,
+                    &eta,
+                    &self.fmt_exp_right_sub,
+                    Rect {
+                        x: cx + col_w * 0.42,
+                        y: cards_top + 6.0,
+                        w: col_w * 0.58 - 11.0,
+                        h: 18.0,
+                    },
+                    brush,
+                    tone_col,
+                );
+            }
+
+            // Row 2: Hero percentage number + "%" unit
+            let num_str = format!("{pct}");
+            let num_w = self
+                .measure_text_width(&num_str, &self.fmt_exp_card_num, 72.0)
+                .ceil();
+            self.draw_direct_text(
+                dc,
+                &num_str,
+                &self.fmt_exp_card_num,
+                Rect {
+                    x: cx + 11.0,
+                    y: cards_top + 23.0,
+                    w: num_w + 4.0,
+                    h: 30.0,
+                },
+                brush,
+                fg,
+            );
+            self.draw_direct_text(
+                dc,
+                "%",
+                &self.fmt_exp_unit,
+                Rect {
+                    x: cx + 11.0 + num_w + 2.0,
+                    y: cards_top + 34.0,
+                    w: 18.0,
+                    h: 16.0,
+                },
+                brush,
+                fg_sub,
+            );
+
+            // Row 3: Slim rounded progress bar
+            let bar_y = cards_top + cards_h - 28.0;
+            self.draw_quota_progress_bar(
+                dc,
+                brush,
+                Rect {
+                    x: cx + 11.0,
+                    y: bar_y,
+                    w: (col_w - 22.0).max(24.0),
+                    h: 5.5,
+                },
+                frac,
+                track_col,
+                tone_col,
+            );
+
+            // Row 4: Exact local reset clock
+            let foot = if !reset_clock.is_empty() {
+                format!("{reset_clock} 刷新")
+            } else {
+                "刷新时间待同步".to_string()
+            };
+            self.draw_direct_text(
+                dc,
+                &foot,
+                &self.fmt_exp_tiny_left,
+                Rect {
+                    x: cx + 11.0,
+                    y: cards_top + cards_h - 19.0,
+                    w: (col_w - 22.0).max(40.0),
+                    h: 15.0,
+                },
+                brush,
+                fg_muted,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ai_platform_status_block(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        plat: &AiPlatformQuota,
+        rect: Rect,
+        card_bg: D2D1_COLOR_F,
+        fg: D2D1_COLOR_F,
+        fg_muted: D2D1_COLOR_F,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        unsafe {
+            brush.SetColor(&card_bg);
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.x,
+                        top: rect.y,
+                        right: rect.x + rect.w,
+                        bottom: rect.y + rect.h,
+                    },
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                },
+                brush,
+            );
+        }
+        let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
+        let headline = format!("{} · {}", plat.kind.display_name(), plat.status.label_zh());
+        self.draw_direct_text(
+            dc,
+            &headline,
+            &self.fmt_exp_hdr_bold,
+            Rect {
+                x: rect.x + 14.0,
+                y: rect.y + 18.0,
+                w: rect.w - 28.0,
+                h: 22.0,
+            },
+            brush,
+            rgba(ar, ag, ab, alpha),
+        );
+        let note = if plat.detail_note.is_empty() {
+            "已自动识别本机环境"
+        } else {
+            plat.detail_note.as_str()
+        };
+        self.draw_direct_text(
+            dc,
+            note,
+            &self.fmt_exp_sub,
+            Rect {
+                x: rect.x + 14.0,
+                y: rect.y + 44.0,
+                w: rect.w - 28.0,
+                h: 20.0,
+            },
+            brush,
+            fg,
+        );
+        self.draw_direct_text(
+            dc,
+            "真实数据零造假 · 检测到可用额度接口后自动展示余量与刷新时间",
+            &self.fmt_exp_tiny_left,
+            Rect {
+                x: rect.x + 14.0,
+                y: rect.y + rect.h - 22.0,
+                w: rect.w - 28.0,
+                h: 16.0,
+            },
+            brush,
+            fg_muted,
+        );
+    }
+
+    fn draw_quota_progress_bar(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        rect: Rect,
+        fraction: f32,
+        track_col: D2D1_COLOR_F,
+        fill_col: D2D1_COLOR_F,
+    ) {
+        let radius = rect.h * 0.5;
+        unsafe {
+            brush.SetColor(&track_col);
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.x,
+                        top: rect.y,
+                        right: rect.x + rect.w,
+                        bottom: rect.y + rect.h,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                brush,
+            );
+            let f = fraction.clamp(0.0, 1.0);
+            if f > 0.005 {
+                let fw = (rect.w * f).max(rect.h);
+                brush.SetColor(&fill_col);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: rect.x,
+                            top: rect.y,
+                            right: rect.x + fw.min(rect.w),
+                            bottom: rect.y + rect.h,
+                        },
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    brush,
                 );
             }
         }
@@ -8900,6 +10014,14 @@ fn compute_widget_cache_key(
         mix(&mut h, ck.compact_progress.map_or(0, |p| (p * 100.0).round() as u64 + 1));
         mix(&mut h, (ck.ringing_pulse * 20.0).round() as u64);
     }
+    if cfg.ai_quota_widget_enabled {
+        let now_min = current_unix_secs() / 60;
+        mix(&mut h, cfg.ai_quota_style as u64);
+        mix(&mut h, snap.ai_quota.generation);
+        mix(&mut h, snap.ai_quota.selected_platform as u64);
+        mix(&mut h, snap.ai_quota.selected_group as u64);
+        mix(&mut h, now_min as u64);
+    }
     for i in 0..WidgetKind::COUNT {
         mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);
         mix(&mut h, (anim.slot_w[i] * 4.0).round() as i64 as u64);
@@ -9257,10 +10379,11 @@ mod tests {
         cfg.set_widget_enabled(WidgetKind::Battery, true);
         cfg.set_widget_enabled(WidgetKind::Calendar, true);
         cfg.set_widget_enabled(WidgetKind::Clock, true);
+        cfg.set_widget_enabled(WidgetKind::AiQuota, true);
 
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
         let (frame, _) = anim.update(&cfg, &w, &c, &cal, false, false, 0.016, false);
-        let pill = Rect { x: 100.0, y: 10.0, w: 640.0, h: 28.0 };
+        let pill = Rect { x: 100.0, y: 10.0, w: 720.0, h: 28.0 };
         let hits = compute_widget_hit_rects(frame, pill, false);
 
         for (_, r) in hits {

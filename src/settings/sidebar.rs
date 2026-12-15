@@ -133,10 +133,11 @@ mod tests {
                 WidgetKind::Battery,
                 WidgetKind::Calendar,
                 WidgetKind::Clock,
+                WidgetKind::AiQuota,
                 WidgetKind::Resource
             ]
         );
-        assert_eq!(s.y[0], TOP + 6.0 * STEP);
+        assert_eq!(s.y[0], TOP + 7.0 * STEP);
         s.advance(1.0 / 60.0, None);
         assert!(s.y[1] > TOP && s.y[1] < TOP + STEP);
         s.finish();
@@ -172,6 +173,7 @@ mod tests {
             s.order,
             [
                 WidgetKind::Weather,
+                WidgetKind::AiQuota,
                 WidgetKind::Clock,
                 WidgetKind::Calendar,
                 WidgetKind::Resource,

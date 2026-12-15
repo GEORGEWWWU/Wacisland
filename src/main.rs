@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod ai_monitor;
 mod audio;
 mod config;
 mod desktop;
@@ -722,6 +723,11 @@ fn handle_island_event(
         }
         IslandEvent::SaveClockDefaultCity(city) => {
             app.cfg.clock_default_city = city;
+            app.cfg.save();
+            app.island.mark_dirty();
+        }
+        IslandEvent::SetAiExpandedStyle(style) => {
+            app.cfg.ai_quota_expanded_style = style;
             app.cfg.save();
             app.island.mark_dirty();
         }

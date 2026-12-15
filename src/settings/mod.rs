@@ -104,6 +104,7 @@ pub enum SettingsTab {
     WidgetBattery = 9,
     WidgetCalendar = 10,
     WidgetClock = 11,
+    WidgetAiQuota = 12,
 }
 
 const EXPAND_DELAY_PRESETS_MS: [u32; 8] = [0, 50, 100, 150, 200, 300, 500, 800];
@@ -161,6 +162,10 @@ pub enum DropdownKind {
     ClockPomoFocus,
     ClockPomoShortBreak,
     ClockPomoLongBreak,
+    AiQuotaExpandMode,
+    AiQuotaStyle,
+    AiQuotaExpandedStyle,
+    AiQuotaRefreshInterval,
     CalendarRepeat,
     CalendarDuration,
     ResourceGpu,
@@ -254,7 +259,11 @@ impl DropdownKind {
             | Self::ClipboardExpandMode
             | Self::BatteryExpandMode
             | Self::CalendarExpandMode
-            | Self::ClockExpandMode => &["可展开", "仅翻页", "不交互"],
+            | Self::ClockExpandMode
+            | Self::AiQuotaExpandMode => &["可展开", "仅翻页", "不交互"],
+            Self::AiQuotaStyle => &["迷你环与余量", "简称与倒计时", "极简百分比"],
+            Self::AiQuotaExpandedStyle => &["双窗详情", "多平台总览"],
+            Self::AiQuotaRefreshInterval => &["每 30 秒", "每 1 分钟", "每 2 分钟", "每 5 分钟"],
             Self::ClockStyle => &["智能动态", "极简时间", "双时区"],
             Self::ClockPomoFocus => &["15 分钟", "20 分钟", "25 分钟", "30 分钟", "45 分钟", "60 分钟"],
             Self::ClockPomoShortBreak => &["3 分钟", "5 分钟", "10 分钟", "15 分钟"],
@@ -426,6 +435,19 @@ impl DropdownKind {
             Self::ClockPomoFocus => nearest_preset_index(&[15, 20, 25, 30, 45, 60], cfg.clock_pomo_focus_min),
             Self::ClockPomoShortBreak => nearest_preset_index(&[3, 5, 10, 15], cfg.clock_pomo_short_break_min),
             Self::ClockPomoLongBreak => nearest_preset_index(&[10, 15, 20, 30], cfg.clock_pomo_long_break_min),
+            Self::AiQuotaExpandMode => WidgetExpandMode::ALL
+                .iter()
+                .position(|&m| m == cfg.ai_quota_expand_mode)
+                .unwrap_or(0),
+            Self::AiQuotaStyle => crate::ai_monitor::AiCompactStyle::ALL
+                .iter()
+                .position(|&s| s == cfg.ai_quota_style)
+                .unwrap_or(0),
+            Self::AiQuotaExpandedStyle => crate::ai_monitor::AiExpandedStyle::ALL
+                .iter()
+                .position(|&s| s == cfg.ai_quota_expanded_style)
+                .unwrap_or(0),
+            Self::AiQuotaRefreshInterval => nearest_preset_index(&[30, 60, 120, 300], cfg.ai_quota_refresh_secs),
             Self::CalendarRepeat | Self::CalendarDuration | Self::ResourceGpu => 0,
         }
     }
@@ -803,6 +825,39 @@ impl DropdownKind {
                     }
                 }
             }
+            Self::AiQuotaExpandMode => {
+                if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
+                    if cfg.ai_quota_expand_mode != v {
+                        cfg.ai_quota_expand_mode = v;
+                        return true;
+                    }
+                }
+            }
+            Self::AiQuotaStyle => {
+                if let Some(&v) = crate::ai_monitor::AiCompactStyle::ALL.get(idx) {
+                    if cfg.ai_quota_style != v {
+                        cfg.ai_quota_style = v;
+                        return true;
+                    }
+                }
+            }
+            Self::AiQuotaExpandedStyle => {
+                if let Some(&v) = crate::ai_monitor::AiExpandedStyle::ALL.get(idx) {
+                    if cfg.ai_quota_expanded_style != v {
+                        cfg.ai_quota_expanded_style = v;
+                        return true;
+                    }
+                }
+            }
+            Self::AiQuotaRefreshInterval => {
+                const P: [u32; 4] = [30, 60, 120, 300];
+                if let Some(&v) = P.get(idx) {
+                    if cfg.ai_quota_refresh_secs != v {
+                        cfg.ai_quota_refresh_secs = v;
+                        return true;
+                    }
+                }
+            }
             Self::UiFont | Self::CalendarRepeat | Self::CalendarDuration => {}
         }
         false
@@ -893,6 +948,10 @@ pub enum ResetField {
     ClockPomoShortBreak,
     ClockPomoLongBreak,
     ClockPomoAutoNext,
+    AiQuotaWidgetEnabled,
+    AiQuotaStyle,
+    AiQuotaExpandedStyle,
+    AiQuotaRefreshInterval,
 }
 
 impl ResetField {
@@ -1069,6 +1128,14 @@ impl ResetField {
             Self::ClockPomoShortBreak => cfg.clock_pomo_short_break_min != def.clock_pomo_short_break_min,
             Self::ClockPomoLongBreak => cfg.clock_pomo_long_break_min != def.clock_pomo_long_break_min,
             Self::ClockPomoAutoNext => cfg.clock_pomo_auto_next != def.clock_pomo_auto_next,
+            Self::AiQuotaWidgetEnabled => {
+                cfg.ai_quota_widget_enabled != def.ai_quota_widget_enabled
+                    || (cfg.widget_expand_enabled
+                        && cfg.ai_quota_expand_mode != def.ai_quota_expand_mode)
+            }
+            Self::AiQuotaStyle => cfg.ai_quota_style != def.ai_quota_style,
+            Self::AiQuotaExpandedStyle => cfg.ai_quota_expanded_style != def.ai_quota_expanded_style,
+            Self::AiQuotaRefreshInterval => cfg.ai_quota_refresh_secs != def.ai_quota_refresh_secs,
         }
     }
 
@@ -1239,6 +1306,13 @@ impl ResetField {
             Self::ClockPomoShortBreak => cfg.clock_pomo_short_break_min = def.clock_pomo_short_break_min,
             Self::ClockPomoLongBreak => cfg.clock_pomo_long_break_min = def.clock_pomo_long_break_min,
             Self::ClockPomoAutoNext => cfg.clock_pomo_auto_next = def.clock_pomo_auto_next,
+            Self::AiQuotaWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::AiQuota, def.ai_quota_widget_enabled);
+                cfg.ai_quota_expand_mode = def.ai_quota_expand_mode;
+            }
+            Self::AiQuotaStyle => cfg.ai_quota_style = def.ai_quota_style,
+            Self::AiQuotaExpandedStyle => cfg.ai_quota_expanded_style = def.ai_quota_expanded_style,
+            Self::AiQuotaRefreshInterval => cfg.ai_quota_refresh_secs = def.ai_quota_refresh_secs,
         }
         true
     }
@@ -1318,6 +1392,7 @@ pub enum ControlId {
     ToggleClockWidget,
     ToggleClockAlarmSound,
     ToggleClockPomoAutoNext,
+    ToggleAiQuotaWidget,
     BtnCalendarToggleComposer,
     BtnCalendarCancelComposer,
     BtnCalendarFilter(u8),
@@ -1970,6 +2045,7 @@ impl SettingsWindow {
             Some(ControlId::Nav(SettingsTab::WidgetBattery)) => Some(WidgetKind::Battery),
             Some(ControlId::Nav(SettingsTab::WidgetCalendar)) => Some(WidgetKind::Calendar),
             Some(ControlId::Nav(SettingsTab::WidgetClock)) => Some(WidgetKind::Clock),
+            Some(ControlId::Nav(SettingsTab::WidgetAiQuota)) => Some(WidgetKind::AiQuota),
             _ => None,
         }
     }
@@ -2605,6 +2681,16 @@ impl SettingsWindow {
                 cfg.clock_pomo_auto_next = !cfg.clock_pomo_auto_next;
                 SettingsAction::ConfigChanged
             }
+            ControlId::ToggleAiQuotaWidget => {
+                let next = !cfg.ai_quota_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::AiQuota, next);
+                if !next {
+                    self.open_dropdown = None;
+                    self.scroll_y = 0.0;
+                }
+                logger::info("SETTINGS", &format!("AI Quota widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
             ControlId::BtnCalendarToggleComposer => {
                 self.cal_composer_open = !self.cal_composer_open;
                 self.cal_editing_id = None;
@@ -2968,7 +3054,8 @@ impl SettingsWindow {
                 | SettingsTab::WidgetClipboard
                 | SettingsTab::WidgetBattery
                 | SettingsTab::WidgetCalendar
-                | SettingsTab::WidgetClock => {
+                | SettingsTab::WidgetClock
+                | SettingsTab::WidgetAiQuota => {
                     let kind = match tab {
                         SettingsTab::WidgetResource => WidgetKind::Resource,
                         SettingsTab::WidgetNetwork => WidgetKind::Network,
@@ -2976,7 +3063,8 @@ impl SettingsWindow {
                         SettingsTab::WidgetClipboard => WidgetKind::Clipboard,
                         SettingsTab::WidgetBattery => WidgetKind::Battery,
                         SettingsTab::WidgetCalendar => WidgetKind::Calendar,
-                        _ => WidgetKind::Clock,
+                        SettingsTab::WidgetClock => WidgetKind::Clock,
+                        _ => WidgetKind::AiQuota,
                     };
                     5 + cfg.sidebar_order.iter().position(|k| *k == kind).unwrap_or(kind.index())
                 }
@@ -2994,7 +3082,7 @@ impl SettingsWindow {
             if r.y + r.h <= 48.0 || r.y >= SETTINGS_H_DIP - 10.0 { continue; }
             fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
             draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
-            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetClock => "时钟计时" };
+            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetClock => "时钟计时", SettingsTab::WidgetAiQuota => "Agent 监控" };
             draw_text_s(&self.dc, &format!("{page} · {desc}"), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
             self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
         }
@@ -3053,6 +3141,7 @@ impl SettingsWindow {
                 WidgetKind::Battery => (SettingsTab::WidgetBattery, IconKind::Power),
                 WidgetKind::Calendar => (SettingsTab::WidgetCalendar, IconKind::Calendar),
                 WidgetKind::Clock => (SettingsTab::WidgetClock, IconKind::Delay),
+                WidgetKind::AiQuota => (SettingsTab::WidgetAiQuota, IconKind::Sparkles),
             };
             let lifted = self.sidebar.floating == Some(kind) && self.sidebar.lift > 0.0;
             let nr = Rect { x: RAIL_ITEM_X, y: self.sidebar.y[kind.index()], w: RAIL_ITEM_W, h: 34.0 };
@@ -3340,6 +3429,9 @@ impl SettingsWindow {
                 }
                 SettingsTab::WidgetClock => {
                     self.render_clock_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetAiQuota => {
+                    self.render_ai_quota_widget_tab(content_x, content_w, cfg, &theme);
                 }
             }
 
@@ -6950,6 +7042,128 @@ impl SettingsWindow {
         self.scroll_y = 0.0;
     }
 
+    fn render_ai_quota_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "Agent 监控",
+            &self.fmt_page_title,
+            Rect { x: cx, y: 12.0, w: cw, h: 30.0 },
+            theme.text_primary,
+        );
+
+        let row_h = 56.0;
+        let show_expand_dd = cfg.widget_expand_enabled && cfg.ai_quota_widget_enabled;
+        let card1 = Rect { x: cx, y: 52.0, w: cw, h: row_h };
+        draw_card(&self.dc, card1, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            card1,
+            IconKind::Sparkles,
+            "开启 Agent 监控",
+            "自动识别本机 Antigravity、Codex、Claude、WorkBuddy 额度与刷新时间",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            if show_expand_dd { 174.0 } else { 88.0 },
+        );
+        let toggle = Rect {
+            x: card1.x + card1.w - 78.0,
+            y: card1.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        if show_expand_dd {
+            let w = self.dropdown_width(DropdownKind::AiQuotaExpandMode, 140.0);
+            let dd_exp = Rect { x: toggle.x - 8.0 - w, y: card1.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
+            self.draw_inline_dropdown(
+                dd_exp,
+                DropdownKind::AiQuotaExpandMode,
+                cfg.ai_quota_expand_mode.label_zh(),
+                None,
+                theme,
+            );
+        }
+        self.zones.push(HitZone { id: ControlId::ToggleAiQuotaWidget, rect: toggle });
+        draw_toggle(
+            &self.dc,
+            toggle,
+            cfg.ai_quota_widget_enabled,
+            self.hovered == Some(ControlId::ToggleAiQuotaWidget),
+            theme,
+        );
+        self.push_reset_btn(card1, ResetField::AiQuotaWidgetEnabled, cfg, theme);
+
+        if !cfg.ai_quota_widget_enabled {
+            self.max_scroll_y = 0.0;
+            self.scroll_y = 0.0;
+            return;
+        }
+
+        let mut y = card1.y + card1.h + 12.0;
+        let group_card = Rect { x: cx, y, w: cw, h: row_h * 3.0 };
+        draw_card(&self.dc, group_card, theme);
+
+        let r0 = Rect { x: cx, y, w: cw, h: row_h };
+        self.draw_dropdown_row(
+            r0,
+            IconKind::Style,
+            "灵动岛显示样式",
+            "选择收起时在灵动岛上展示的额度形态",
+            DropdownKind::AiQuotaStyle,
+            cfg.ai_quota_style.label_zh(),
+            Some(ResetField::AiQuotaStyle),
+            None,
+            cfg,
+            theme,
+        );
+
+        let r1 = Rect { x: cx, y: y + row_h, w: cw, h: row_h };
+        self.draw_dropdown_row(
+            r1,
+            IconKind::Layout,
+            "展开卡片样式",
+            "选择展开后默认查看单平台双窗详情或多平台总览",
+            DropdownKind::AiQuotaExpandedStyle,
+            cfg.ai_quota_expanded_style.label_zh(),
+            Some(ResetField::AiQuotaExpandedStyle),
+            None,
+            cfg,
+            theme,
+        );
+
+        let refresh_label = match cfg.ai_quota_refresh_secs {
+            0..=45 => "每 30 秒",
+            46..=90 => "每 1 分钟",
+            91..=180 => "每 2 分钟",
+            _ => "每 5 分钟",
+        };
+        let r2 = Rect { x: cx, y: y + row_h * 2.0, w: cw, h: row_h };
+        self.draw_dropdown_row(
+            r2,
+            IconKind::Update,
+            "自动刷新频率",
+            "设置后台自动扫描与拉取各平台额度的间隔时间",
+            DropdownKind::AiQuotaRefreshInterval,
+            refresh_label,
+            Some(ResetField::AiQuotaRefreshInterval),
+            None,
+            cfg,
+            theme,
+        );
+        y += group_card.h + 12.0;
+
+        self.render_widget_order_card(cx, y, cw, WidgetKind::AiQuota, cfg, theme);
+        self.max_scroll_y = 0.0;
+        self.scroll_y = 0.0;
+    }
+
     fn render_calendar_widget_tab(
         &mut self,
         cx: f32,
@@ -8116,6 +8330,7 @@ mod tests {
     fn all_interactive_controls_use_hand_cursor() {
         for id in [
             ControlId::ToggleClockWidget,
+            ControlId::ToggleAiQuotaWidget,
             ControlId::ToggleClockAlarmSound,
             ControlId::ToggleClockPomoAutoNext,
             ControlId::ToggleStartAtSignIn,
@@ -8123,6 +8338,7 @@ mod tests {
             ControlId::ToggleHideFromCapture,
             ControlId::ToggleCalendarWidget,
             ControlId::Dropdown(DropdownKind::ClockStyle),
+            ControlId::Dropdown(DropdownKind::AiQuotaStyle),
             ControlId::SliderExpandedWidth,
             ControlId::BtnResetDefaults,
         ] {

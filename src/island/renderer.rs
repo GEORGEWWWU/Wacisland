@@ -432,6 +432,7 @@ pub enum HitTarget {
     Clipboard(crate::widgets::ClipboardHit),
     Calendar(crate::widgets::CalendarHit),
     Clock(crate::widgets::ClockHit),
+    AiQuota(crate::widgets::AiQuotaHit),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -491,6 +492,7 @@ pub struct IslandLayout {
     pub clipboard_layout: crate::widgets::ClipboardCardLayout,
     pub calendar_layout: crate::widgets::CalendarCardLayout,
     pub clock_layout: crate::widgets::ClockCardLayout,
+    pub ai_layout: crate::widgets::AiQuotaCardLayout,
     panel_opacity: f32,
     side_shape: Option<SideShape>,
 }
@@ -2207,6 +2209,14 @@ impl IslandRenderer {
                     HitTarget::None
                 };
             }
+            let ai_hit = layout.ai_layout.hit_test(x, y);
+            if ai_hit != crate::widgets::AiQuotaHit::None {
+                return if layout.panel_opacity >= 0.65 {
+                    HitTarget::AiQuota(ai_hit)
+                } else {
+                    HitTarget::None
+                };
+            }
         }
         if layout.art_hit.contains(x, y) {
             return HitTarget::AlbumArt;
@@ -2534,6 +2544,7 @@ impl IslandRenderer {
         self.layout.clipboard_layout.clear();
         self.layout.calendar_layout.clear();
         self.layout.clock_layout.clear();
+        self.layout.ai_layout.clear();
         let clip_hover = match hover_target {
             HitTarget::Clipboard(ch) => ch,
             _ => crate::widgets::ClipboardHit::None,
@@ -3047,9 +3058,14 @@ impl IslandRenderer {
                             HitTarget::Clock(ch) => ch,
                             _ => crate::widgets::ClockHit::None,
                         },
+                        match hover_target {
+                            HitTarget::AiQuota(ah) => ah,
+                            _ => crate::widgets::AiQuotaHit::None,
+                        },
                         &mut renderer.layout.clipboard_layout,
                         &mut renderer.layout.calendar_layout,
                         &mut renderer.layout.clock_layout,
+                        &mut renderer.layout.ai_layout,
                     );
                     renderer.draw_widget_card_settings_btn(
                         dc,
