@@ -16,8 +16,8 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4?style=flat-square&amp;logo=windows" alt="Windows 10 / 11 x64" />
   <img src="https://img.shields.io/badge/built%20with-Pure%20Rust-DEA584?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Pure Rust" />
   <img src="https://img.shields.io/badge/render-D3D11%20%2B%20D2D1.3%20%2B%20HLSL-10B981?style=flat-square" alt="Direct3D 11 + Direct2D 1.3 + HLSL" />
-  <img src="https://img.shields.io/badge/size-1.79%20MiB-6366F1?style=flat-square" alt="v1.0.0 单文件体积 1.79 MiB" />
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/tests-166%20passed-0EA5E9?style=flat-square" alt="166 项 Release 单元测试通过" /></a>
+  <img src="https://img.shields.io/badge/size-1.82%20MiB-6366F1?style=flat-square" alt="v1.0.0 单文件体积 1.82 MiB" />
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/tests-193%20passed-0EA5E9?style=flat-square" alt="193 项 Release 单元测试通过" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -51,8 +51,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🎨 原生三材质与平面化设置</h3>
-      <p>支持<b>液态玻璃</b>（DXGI 桌面复制 + HLSL 折射高光）、<b>实时桌面亚克力</b>与<b>实体纯色</b>（均支持独立外边框与透明度调节）。设置窗口采用纯平面明度分层与悬浮侧栏设计，按需创建并在关闭时释放交换链资源。</p>
+      <h3>🎨 原生三材质、亚克力设置与启动动画</h3>
+      <p>支持<b>液态玻璃</b>（DXGI 桌面复制 + HLSL 折射高光）、<b>实时桌面亚克力</b>与<b>实体纯色</b>（均支持独立外边框与透明度调节）。设置窗口全版本支持 Win10/Win11 实时亚克力（自动纯色兜底）、首开呈现迪士尼风小雨骨骼打招呼与 45° 扫光启动动画，关窗即释放交换链资源。</p>
     </td>
     <td width="50%" valign="top">
       <h3>🎵 媒体播控、频谱与双行歌词</h3>
@@ -61,12 +61,12 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🧩 可编排灵动组件</h3>
-      <p>内置<b>系统资源</b>（CPU/GPU/内存）、<b>实时网速</b>、<b>实时天气</b>（全 8 种天气三层立体动效与 HLSL 光影折射）、<b>日历日程</b>（ICS / RRULE）、<b>外设电量</b>（蓝牙 / 2.4G 无线）与<b>本地剪贴板历史</b>（支持可选点击后自动粘贴直插），可自由启停与调整展示顺序。</p>
+      <h3>🧩 九大可编排灵动组件与文件中转站</h3>
+      <p>内置<b>Agent 监控</b>（自动识别 Antigravity / Codex / Claude Code / WorkBuddy / Cursor 额度）、<b>时钟计时</b>（世界时钟 / 闹钟 / 秒表 / 计时与番茄钟）、<b>文件中转站</b>（原生 OLE 文件拖入暂存、8 宫格真实图标、批量拖出）、<b>系统资源</b>（CPU/GPU/内存）、<b>实时网速</b>、<b>实时天气</b>（全天气 7 支微型 HLSL 立体动效）、<b>日历日程</b>（ICS / RRULE）、<b>外设电量</b>（蓝牙 / 2.4G）与<b>剪贴板历史</b>，支持自由启停与拖拽排序。</p>
     </td>
     <td width="50%" valign="top">
       <h3>🔔 系统通知、微信提醒与全局感知</h3>
-      <p>接管系统 Toast 通知并支持桌面应用 <code>CustomActivator</code> COM 回调精准跳转；内置<b>零注入合规微信新消息毫秒级提醒</b>（兼容微信 3.x / 4.0，点击直达窗口）；支持输入法、音量、USB、网络与电源状态胶囊提示。</p>
+      <p>接管系统 Toast 通知并支持桌面应用 <code>CustomActivator</code> COM 回调精准跳转；内置<b>零注入合规微信新消息毫秒级提醒</b>（兼容微信 3.x / 4.0，点击直达窗口）；支持输入法、音量、<b>屏幕亮度</b>、<b>大小写锁定</b>、<b>蓝牙 / 2.4G 外设连接</b>、USB、网络与电源状态胶囊提示。</p>
     </td>
   </tr>
   <tr>
@@ -87,8 +87,8 @@
 | --- | --- |
 | **媒体常态 / 歌词态** | 封面、歌名、五段实时频谱或单/双行滚动歌词，胶囊宽度随内容自适应伸缩。 |
 | **媒体展开态** | 完整封面、曲目、歌手、来源与进度条；支持播控、拖动定位与跳转至来源应用/浏览器标签。 |
-| **功能组件翼 / 面板** | 顶栏紧凑展示已开启的天气、资源、网速、日程、外设电量与剪贴板入口，悬停或点击展开交互面板。 |
-| **通知与系统感知** | 系统 Toast（含彗星流光动效）、微信新消息提醒，以及输入法/音量/USB/网络/电源瞬态胶囊。 |
+| **功能组件翼 / 面板** | 顶栏紧凑展示已开启的 Agent 监控、时钟计时、文件中转站、天气、资源、网速、日程、外设电量与剪贴板入口（全量 DirectWrite 真实测宽），悬停/点击或拖入文件自动展开对应面板。 |
+| **通知与系统感知** | 系统 Toast（含彗星流光动效）、微信新消息提醒，以及输入法/音量/屏幕亮度/大小写锁定/蓝牙与 2.4G 外设连接/USB/网络/电源瞬态胶囊。 |
 | **待机与小雨助手** | 支持日期时间、空白胶囊、小雨助手待机或按设置自动隐藏；展开可直达设置或听取状态播报。 |
 
 ---
@@ -116,10 +116,10 @@
 
 | 指标 | 数值 | 说明 |
 | --- | --- | --- |
-| **单文件体积** | **1.79 MiB**（1,873,920 B） | `opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = true` |
+| **单文件体积** | **1.82 MiB**（1,913,344 B） | `opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = true` + 编译期 HLSL 剥离与无损压缩 |
 | **运行时依赖** | **4 个 Crate** | `windows`、`windows-core`、`serde`、`serde_json`（无 WebView / 无外部 DLL） |
-| **源码规模** | **51 个模块**（约 6.25 万行 Rust） | 含完整渲染管线、天气 HLSL 引擎、组件、歌词匹配、通知接管与单测 |
-| **自动化验证** | **166 项通过 / 0 失败** | `cargo test --locked --release -- --test-threads=1`（另含 7 项硬件/联网手动基准） |
+| **源码规模** | **55 个模块** | 含完整渲染管线、7 支天气 HLSL 引擎、9 大功能组件、OLE 文件拖放、歌词匹配、通知接管与单测 |
+| **自动化验证** | **193 项通过 / 0 失败** | `cargo test --locked --release -- --test-threads=1`（另含 7 项硬件/联网手动基准） |
 
 <details>
 <summary>展开历史实机性能基准（v0.1.0 早期采样）</summary>
@@ -163,6 +163,11 @@ $app = '.\dist\Wacisland-Windows-amd64.exe'
 & $app --preview-system input '微信输入法'
 & $app --preview-system volume 65
 & $app --preview-system mute
+& $app --preview-system brightness 75
+& $app --preview-system caps-on
+& $app --preview-system caps-off
+& $app --preview-system bt-in 'AirPods Pro'
+& $app --preview-system bt-out 'AirPods Pro'
 & $app --preview-system usb-in '我的U盘 (E:)'
 & $app --preview-system usb-out '我的U盘 (E:)'
 & $app --preview-system network-on '家庭 Wi-Fi'
@@ -174,7 +179,7 @@ $app = '.\dist\Wacisland-Windows-amd64.exe'
 .\scripts\Test-SystemNotices.ps1 -Kind all
 ```
 
-系统监听基于 Core Audio 音量回调、NLM 网络事件、Win32 卷设备广播与前台线程 TSF/键盘接口，无额外轮询线程。
+系统监听基于 Core Audio 音量回调、`RegisterPowerSettingNotification` 亮度通知、低级键盘大小写事件、蓝牙/2.4G 外设设备变更回调、NLM 网络事件、Win32 卷设备广播与前台线程 TSF/键盘接口，无常驻轮询线程。
 
 </details>
 
@@ -237,9 +242,10 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 | [src/smtc.rs](src/smtc.rs) · [src/audio.rs](src/audio.rs) | SMTC 媒体会话、播控与 WASAPI FFT 频谱采集 |
 | [src/lyrics](src/lyrics) | 多源歌词抓取、LRC / 逐字解析、打分匹配与缓存 |
 | [src/toast.rs](src/toast.rs) | 系统 Toast 监听、`CustomActivator` 跳转与微信零注入提醒 |
-| [src/settings](src/settings) · [src/tray.rs](src/tray.rs) | 平面化设置窗口、搜索、输入法光标跟随与托盘菜单 |
+| [src/settings](src/settings) · [src/tray.rs](src/tray.rs) | 亚克力设置窗口、迪士尼风启动动画、搜索、输入法光标跟随与托盘菜单 |
 | [src/xiaoyu](src/xiaoyu) | 小雨助手离线情境决策、骨骼动作、表情与渲染 |
-| [src/weather.rs](src/weather.rs) · [src/weather_vfx](src/weather_vfx) · [src/calendar.rs](src/calendar.rs) · [src/battery.rs](src/battery.rs) · [src/clipboard.rs](src/clipboard.rs) | 天气定位、全天气三层 HLSL 光影动效、ICS 日程、蓝牙/2.4G 外设电量与本地剪贴板历史 |
+| [src/drop.rs](src/drop.rs) · [src/file_relay.rs](src/file_relay.rs) · [src/ai_monitor.rs](src/ai_monitor.rs) · [src/clock.rs](src/clock.rs) | 原生 OLE 文件拖入/拖出、文件中转站 8 宫格、多平台 Agent 监控与时钟计时 |
+| [src/weather.rs](src/weather.rs) · [src/weather_vfx](src/weather_vfx) · [src/calendar.rs](src/calendar.rs) · [src/battery.rs](src/battery.rs) · [src/clipboard.rs](src/clipboard.rs) | 天气定位、全天气 7 支微型 HLSL 动效、ICS 日程、蓝牙/2.4G 外设电量与本地剪贴板历史 |
 | [src/system_events.rs](src/system_events.rs) · [src/power.rs](src/power.rs) · [src/desktop.rs](src/desktop.rs) · [src/display.rs](src/display.rs) | 系统感知提示、电源事件、全屏检测与多显示器适配 |
 | [src/update](src/update) | GitHub Release 检查、代理下载、自更新弹窗与安全回滚 |
 | [src/config.rs](src/config.rs) · [src/logger.rs](src/logger.rs) · [src/physics.rs](src/physics.rs) · [build.rs](build.rs) | 配置持久化、日志轮转、弹簧物理与着色器/资源构建 |

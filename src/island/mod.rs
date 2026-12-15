@@ -988,7 +988,7 @@ impl IslandWindow {
         self.hover_enter_at = None;
         self.hover_leave_at = None;
         let volume_update = matches!((&self.active_banner, &banner),
-            (Some(Banner::System(old)), Banner::System(new)) if old.kind == crate::system_events::NoticeKind::Volume && new.kind == old.kind);
+            (Some(Banner::System(old)), Banner::System(new)) if matches!(old.kind, crate::system_events::NoticeKind::Volume | crate::system_events::NoticeKind::Brightness) && new.kind == old.kind);
         if volume_update && self.banner_phase != 1 {
             self.banner_expires_at=Some(Instant::now()+Duration::from_millis(banner.duration_ms()));
             self.banner_min_width=minimum;

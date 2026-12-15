@@ -1382,11 +1382,13 @@ impl IslandRenderer {
 
     pub fn system_notice_min_width(&self, gpu:&GpuContext, notice:&SystemNotice)->f32 {
         let minimum=match notice.kind {
-            NoticeKind::Input=>160.0, NoticeKind::Volume=>228.0,
-            NoticeKind::UsbInserted|NoticeKind::UsbRemoved=>220.0,
+            NoticeKind::Input=>160.0, NoticeKind::CapsLock=>168.0,
+            NoticeKind::Volume|NoticeKind::Brightness=>228.0,
+            NoticeKind::UsbInserted|NoticeKind::UsbRemoved
+            |NoticeKind::PeripheralConnected|NoticeKind::PeripheralDisconnected=>220.0,
             NoticeKind::NetworkConnected|NoticeKind::NetworkDisconnected=>200.0,
         };
-        if notice.kind==NoticeKind::Volume { return minimum; }
+        if matches!(notice.kind, NoticeKind::Volume | NoticeKind::Brightness) { return minimum; }
         (Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text)+48.0).clamp(minimum,440.0)
     }
 
@@ -1394,16 +1396,17 @@ impl IslandRenderer {
         let dark = cfg.is_dark_effective();
         let tone = if dark { 0.96 } else { 0.10 };
         let cy = pill.y + pill.h * 0.5;
+        let is_meter = matches!(notice.kind, NoticeKind::Volume | NoticeKind::Brightness);
         if self.notice_text != notice.text {
             self.notice_text.clone_from(&notice.text);
             self.notice_text_width=Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text);
         }
-        let desired = if notice.kind == NoticeKind::Volume { 220.0 } else { self.notice_text_width + 24.0 };
+        let desired = if is_meter { 220.0 } else { self.notice_text_width + 24.0 };
         let width = desired.min((pill.w-16.0).max(32.0));
         let pill = Rect { x: pill.x+(pill.w-width-16.0)*0.5,w:width+16.0,..pill };
         self.svg.draw(dc, notice.icon(), pill.x + 16.0, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
         unsafe { self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96)); }
-        if notice.kind == NoticeKind::Volume {
+        if is_meter {
             let x = pill.x + 34.0;
             let w = (pill.w - 92.0).max(4.0);
             let rect = |width| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 3.0, right: x + width, bottom: cy + 3.0 }, radiusX: 3.0, radiusY: 3.0 };

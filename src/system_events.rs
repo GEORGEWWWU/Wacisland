@@ -1,6 +1,9 @@
-use crate::{gfx::svg::IconKind, logger, power::PowerBanner};
+use crate::{battery::BatteryTransport, gfx::svg::IconKind, logger, power::PowerBanner};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, AtomicIsize, Ordering},
+    Arc, Mutex,
+};
 use windows::core::{implement, w, Interface, Result, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::{Endpoints::*, *};
@@ -20,18 +23,40 @@ pub const WM_INPUT_NOTICE: u32 = 0x8000 + 230;
 pub const WM_VOLUME_NOTICE: u32 = 0x8000 + 231;
 pub const WM_AUDIO_DEVICE: u32 = 0x8000 + 232;
 pub const WM_NETWORK_NOTICE: u32 = 0x8000 + 233;
+pub const WM_CAPSLOCK_NOTICE: u32 = 0x8000 + 234;
+pub const WM_PERIPHERAL_NOTICE: u32 = 0x8000 + 235;
 pub const TIMER_INPUT_SETTLE: usize = 0x5a01;
+pub const TIMER_PERIPHERAL_SETTLE: usize = 0x5a02;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+const GUID_VIDEO_BRIGHTNESS: GUID = GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
 const COPY_NOTICE: usize = 0x57414353;
 static INPUT_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[repr(C)]
+struct PowerBroadcastSetting {
+    power_setting: GUID,
+    data_length: u32,
+    data: [u8; 4],
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterPowerSettingNotification(hrecipient: isize, powersettingguid: *const GUID, flags: u32) -> isize;
+    fn UnregisterPowerSettingNotification(handle: isize) -> i32;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoticeKind {
     Input,
     Volume,
+    Brightness,
+    CapsLock,
     UsbInserted,
     UsbRemoved,
     NetworkConnected,
     NetworkDisconnected,
+    PeripheralConnected,
+    PeripheralDisconnected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,14 +89,49 @@ impl SystemNotice {
             muted,
         }
     }
+    pub fn brightness(percent: u8) -> Self {
+        Self {
+            kind: NoticeKind::Brightness,
+            text: String::new(),
+            percent: percent.min(100),
+            muted: false,
+        }
+    }
+    pub fn capslock(enabled: bool) -> Self {
+        Self::text(
+            NoticeKind::CapsLock,
+            if enabled { "大写锁定 已开启" } else { "大写锁定 已关闭" },
+        )
+    }
+    pub fn peripheral(connected: bool, name: &str, percent: u8) -> Self {
+        let label = if connected && percent > 0 {
+            format!("已连接 “{name}” {}%", percent.min(100))
+        } else if connected {
+            format!("已连接 “{name}”")
+        } else {
+            format!("已断开 “{name}”")
+        };
+        let mut n = Self::text(
+            if connected {
+                NoticeKind::PeripheralConnected
+            } else {
+                NoticeKind::PeripheralDisconnected
+            },
+            label,
+        );
+        n.percent = percent.min(100);
+        n
+    }
     pub fn icon(&self) -> IconKind {
         match self.kind {
-            NoticeKind::Input => IconKind::Keyboard,
+            NoticeKind::Input | NoticeKind::CapsLock => IconKind::Keyboard,
             NoticeKind::Volume if self.muted => IconKind::VolumeMuted,
             NoticeKind::Volume => IconKind::Volume,
+            NoticeKind::Brightness => IconKind::Sun,
             NoticeKind::UsbInserted | NoticeKind::UsbRemoved => IconKind::Usb,
             NoticeKind::NetworkConnected => IconKind::Network,
             NoticeKind::NetworkDisconnected => IconKind::NetworkOff,
+            NoticeKind::PeripheralConnected | NoticeKind::PeripheralDisconnected => IconKind::Power,
         }
     }
 }
@@ -85,7 +145,8 @@ impl Banner {
         match self {
             Self::Power(p) => p.duration_ms(),
             Self::System(n) => match n.kind {
-                NoticeKind::Volume => 1600,
+                NoticeKind::Volume | NoticeKind::Brightness => 1600,
+                NoticeKind::CapsLock => 1500,
                 NoticeKind::Input => 2000,
                 _ => 2800,
             },
@@ -126,7 +187,9 @@ impl ITfLangBarEventSink_Impl for LanguageEvents_Impl {
 unsafe extern "system" fn keyboard_event(code:i32,wp:WPARAM,lp:LPARAM)->windows::Win32::Foundation::LRESULT {
  if code>=0 && (wp.0==WM_KEYUP as usize || wp.0==WM_SYSKEYUP as usize) {
   let key=(*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode;
-  if matches!(key,0x10|0x11|0x12|0x5b|0x5c|0xa0..=0xa5) || (key==0x20 && windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x5b)<0) {
+  if key==0x14 {
+   let hwnd=INPUT_HWND.load(Ordering::Relaxed); if hwnd!=0 { post(hwnd,WM_CAPSLOCK_NOTICE,0); }
+  } else if matches!(key,0x10|0x11|0x12|0x5b|0x5c|0xa0..=0xa5) || (key==0x20 && windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x5b)<0) {
    let hwnd=INPUT_HWND.load(Ordering::Relaxed); if hwnd!=0 { post(hwnd,WM_INPUT_NOTICE,0); }
   }
  }
@@ -210,6 +273,12 @@ pub struct SystemMonitor {
     network_subscription: Option<(IConnectionPoint, u32)>,
     networks: Vec<(GUID, String)>,
     drives: [Option<String>; 26],
+    last_capslock: bool,
+    brightness_notify: isize,
+    last_brightness: Option<u8>,
+    peripherals: Option<Vec<(String, String, u8)>>,
+    peripheral_slot: Arc<Mutex<Option<Vec<(String, String, u8)>>>>,
+    peripheral_in_flight: Arc<AtomicBool>,
 }
 
 impl SystemMonitor {
@@ -234,6 +303,14 @@ impl SystemMonitor {
             network_subscription: None,
             networks: Vec::new(),
             drives: std::array::from_fn(|_| None),
+            last_capslock: unsafe {
+                (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x14) & 1) != 0
+            },
+            brightness_notify: 0,
+            last_brightness: None,
+            peripherals: None,
+            peripheral_slot: Arc::new(Mutex::new(None)),
+            peripheral_in_flight: Arc::new(AtomicBool::new(false)),
         };
         unsafe {
             INPUT_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -302,8 +379,11 @@ impl SystemMonitor {
                     mon.drives[i] = usb_volume_name(i);
                 }
             }
+            mon.brightness_notify =
+                RegisterPowerSettingNotification(hwnd.0 as isize, &GUID_VIDEO_BRIGHTNESS, 0);
         }
         mon.last_input = mon.read_input_name().unwrap_or_default();
+        mon.poll_peripherals_async();
         mon
     }
 
@@ -515,6 +595,95 @@ impl SystemMonitor {
         }
         notices
     }
+
+    pub fn capslock_changed(&mut self) -> Option<SystemNotice> {
+        let on = unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x14) & 1) != 0 };
+        if on == self.last_capslock {
+            return None;
+        }
+        self.last_capslock = on;
+        Some(SystemNotice::capslock(on))
+    }
+
+    pub unsafe fn brightness_changed(&mut self, wparam: usize, lparam: LPARAM) -> Option<SystemNotice> {
+        if wparam != PBT_POWERSETTINGCHANGE || lparam.0 == 0 {
+            return None;
+        }
+        let setting = &*(lparam.0 as *const PowerBroadcastSetting);
+        if setting.power_setting != GUID_VIDEO_BRIGHTNESS || setting.data_length < 4 {
+            return None;
+        }
+        let pct = u32::from_le_bytes(setting.data).min(100) as u8;
+        apply_brightness_sample(&mut self.last_brightness, pct)
+    }
+
+    pub fn schedule_peripheral_check(&self) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_PERIPHERAL_SETTLE, 900, None);
+        }
+    }
+
+    pub fn poll_peripherals_async(&self) {
+        if self
+            .peripheral_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let slot = Arc::clone(&self.peripheral_slot);
+        let in_flight = Arc::clone(&self.peripheral_in_flight);
+        let hwnd = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("wac-periph".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let list: Vec<(String, String, u8)> = crate::battery::collect_all_batteries()
+                    .into_iter()
+                    .filter(|d| d.transport != BatteryTransport::System)
+                    .map(|d| (d.id, d.name, d.percent))
+                    .collect();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(list);
+                }
+                in_flight.store(false, Ordering::Release);
+                post(hwnd, WM_PERIPHERAL_NOTICE, 0);
+            });
+    }
+
+    pub fn peripheral_changed(&mut self) -> Vec<SystemNotice> {
+        let Some(next) = self.peripheral_slot.lock().ok().and_then(|mut g| g.take()) else {
+            return Vec::new();
+        };
+        let Some(prev) = self.peripherals.replace(next.clone()) else {
+            return Vec::new(); // Seed initial wireless peripherals silently on startup.
+        };
+        peripheral_changes(&prev, &next)
+    }
+}
+
+fn apply_brightness_sample(last: &mut Option<u8>, pct: u8) -> Option<SystemNotice> {
+    let pct = pct.min(100);
+    let prev = last.replace(pct)?;
+    (prev != pct).then(|| SystemNotice::brightness(pct))
+}
+
+fn peripheral_changes(
+    previous: &[(String, String, u8)],
+    next: &[(String, String, u8)],
+) -> Vec<SystemNotice> {
+    let mut out = Vec::new();
+    for (id, name, _) in previous {
+        if !next.iter().any(|(other_id, _, _)| other_id == id) {
+            out.push(SystemNotice::peripheral(false, name, 0));
+        }
+    }
+    for (id, name, pct) in next {
+        if !previous.iter().any(|(other_id, _, _)| other_id == id) {
+            out.push(SystemNotice::peripheral(true, name, *pct));
+        }
+    }
+    out
 }
 
 fn removed_usb_volumes(drives: &mut [Option<String>; 26], mask: u32) -> Vec<SystemNotice> {
@@ -650,6 +819,11 @@ impl Drop for SystemMonitor {
             if let (Some(bar),Some(cookie))=(&self.langbar,self.language_cookie) { let _=bar.UnadviseEventSink(cookie); }
             let _ = DeregisterShellHookWindow(self.hwnd);
             let _ = KillTimer(self.hwnd, TIMER_INPUT_SETTLE);
+            let _ = KillTimer(self.hwnd, TIMER_PERIPHERAL_SETTLE);
+            if self.brightness_notify != 0 {
+                let _ = UnregisterPowerSettingNotification(self.brightness_notify);
+                self.brightness_notify = 0;
+            }
             if let Some((cp, cookie)) = self.network_subscription.take() {
                 let _ = cp.Unadvise(cookie);
             }
@@ -682,6 +856,16 @@ pub fn preview_args(args: impl IntoIterator<Item = String>) -> Option<SystemNoti
                 SystemNotice::volume(value.and_then(|v| v.parse().ok()).unwrap_or(65), false)
             }
             "mute" => SystemNotice::volume(0, true),
+            "brightness" => {
+                SystemNotice::brightness(value.and_then(|v| v.parse().ok()).unwrap_or(75))
+            }
+            "caps-on" => SystemNotice::capslock(true),
+            "caps-off" => SystemNotice::capslock(false),
+            "bt-in" | "bt-out" => {
+                let connected = mode == "bt-in";
+                let name = value.unwrap_or_else(|| "AirPods Pro".into());
+                SystemNotice::peripheral(connected, &name, if connected { 85 } else { 0 })
+            }
             "usb-in" | "usb-out" => {
                 let inserted = mode == "usb-in";
                 SystemNotice::text(
@@ -799,11 +983,39 @@ mod tests {
     }
 
     #[test]
+    fn brightness_seeding_suppresses_initial_and_emits_changes() {
+        let mut last = None;
+        assert!(apply_brightness_sample(&mut last, 60).is_none());
+        assert!(apply_brightness_sample(&mut last, 60).is_none());
+        let n = apply_brightness_sample(&mut last, 85).unwrap();
+        assert_eq!(n.kind, NoticeKind::Brightness);
+        assert_eq!(n.percent, 85);
+        assert_eq!(n.icon(), IconKind::Sun);
+    }
+
+    #[test]
+    fn peripheral_changes_detect_connect_and_disconnect_with_battery() {
+        let before = vec![("bt:1".into(), "AirPods Pro".into(), 82)];
+        let after = vec![("24g:2".into(), "ROG 鼠标".into(), 91)];
+        let notices = peripheral_changes(&before, &after);
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].kind, NoticeKind::PeripheralDisconnected);
+        assert!(notices[0].text.contains("AirPods Pro"));
+        assert_eq!(notices[1].kind, NoticeKind::PeripheralConnected);
+        assert!(notices[1].text.contains("ROG 鼠标") && notices[1].text.contains("91%"));
+    }
+
+    #[test]
     fn explicit_previews_are_bounded_and_volume_handles_mute_and_limits() {
         for mode in [
             "input",
             "volume",
             "mute",
+            "brightness",
+            "caps-on",
+            "caps-off",
+            "bt-in",
+            "bt-out",
             "usb-in",
             "usb-out",
             "network-on",

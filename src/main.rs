@@ -876,6 +876,10 @@ unsafe extern "system" fn island_wndproc(
                     let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, system_events::TIMER_INPUT_SETTLE);
                     if let Some(notice) = app.system_events.input_changed() { present_system_notice(app, notice); }
                     handled = true;
+                } else if wparam.0 == system_events::TIMER_PERIPHERAL_SETTLE {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, system_events::TIMER_PERIPHERAL_SETTLE);
+                    app.system_events.poll_peripherals_async();
+                    handled = true;
                 } else if wparam.0 == TIMER_CURSOR_POLL_ID {
                     app.island.refresh_fullscreen(&app.cfg);
                     let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
@@ -958,6 +962,8 @@ unsafe extern "system" fn island_wndproc(
                             app.active_lyric.as_deref(),
                         );
                     }
+                } else if let Some(notice) = app.system_events.brightness_changed(wparam.0, lparam) {
+                    present_system_notice(app, notice);
                 }
             }
             WM_APP_POWER_PREVIEW => {
@@ -989,9 +995,19 @@ unsafe extern "system" fn island_wndproc(
                 present_system_notices(app, notices);
                 handled = true;
             }
+            system_events::WM_CAPSLOCK_NOTICE => {
+                if let Some(notice) = app.system_events.capslock_changed() { present_system_notice(app, notice); }
+                handled = true;
+            }
+            system_events::WM_PERIPHERAL_NOTICE => {
+                let notices = app.system_events.peripheral_changed();
+                present_system_notices(app, notices);
+                handled = true;
+            }
             windows::Win32::UI::WindowsAndMessaging::WM_DEVICECHANGE => {
                 let notices = app.system_events.device_changed(wparam.0, lparam);
                 present_system_notices(app, notices);
+                app.system_events.schedule_peripheral_check();
                 app.island.on_battery_device_change(&app.cfg);
             }
             windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA => {
