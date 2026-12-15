@@ -433,6 +433,7 @@ pub enum HitTarget {
     Calendar(crate::widgets::CalendarHit),
     Clock(crate::widgets::ClockHit),
     AiQuota(crate::widgets::AiQuotaHit),
+    FileRelay(crate::widgets::FileRelayHit),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -493,6 +494,7 @@ pub struct IslandLayout {
     pub calendar_layout: crate::widgets::CalendarCardLayout,
     pub clock_layout: crate::widgets::ClockCardLayout,
     pub ai_layout: crate::widgets::AiQuotaCardLayout,
+    pub file_relay_layout: crate::widgets::FileRelayCardLayout,
     panel_opacity: f32,
     side_shape: Option<SideShape>,
 }
@@ -2217,6 +2219,14 @@ impl IslandRenderer {
                     HitTarget::None
                 };
             }
+            let relay_hit = layout.file_relay_layout.hit_test(x, y);
+            if relay_hit != crate::widgets::FileRelayHit::None {
+                return if layout.panel_opacity >= 0.65 {
+                    HitTarget::FileRelay(relay_hit)
+                } else {
+                    HitTarget::None
+                };
+            }
         }
         if layout.art_hit.contains(x, y) {
             return HitTarget::AlbumArt;
@@ -2336,6 +2346,7 @@ impl IslandRenderer {
         clock_scroll: usize,
         clock_city_picker: bool,
         clock_alarm_editor: Option<&crate::widgets::ClockAlarmEditor>,
+        file_relay_scroll: usize,
         weather_vfx_time: f32,
         cover_transition: f32,
         track_blur_pulse: f32,
@@ -2545,6 +2556,7 @@ impl IslandRenderer {
         self.layout.calendar_layout.clear();
         self.layout.clock_layout.clear();
         self.layout.ai_layout.clear();
+        self.layout.file_relay_layout.clear();
         let clip_hover = match hover_target {
             HitTarget::Clipboard(ch) => ch,
             _ => crate::widgets::ClipboardHit::None,
@@ -3062,10 +3074,16 @@ impl IslandRenderer {
                             HitTarget::AiQuota(ah) => ah,
                             _ => crate::widgets::AiQuotaHit::None,
                         },
+                        file_relay_scroll,
+                        match hover_target {
+                            HitTarget::FileRelay(fh) => fh,
+                            _ => crate::widgets::FileRelayHit::None,
+                        },
                         &mut renderer.layout.clipboard_layout,
                         &mut renderer.layout.calendar_layout,
                         &mut renderer.layout.clock_layout,
                         &mut renderer.layout.ai_layout,
+                        &mut renderer.layout.file_relay_layout,
                     );
                     renderer.draw_widget_card_settings_btn(
                         dc,

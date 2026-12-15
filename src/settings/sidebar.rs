@@ -1,7 +1,11 @@
 use crate::widgets::WidgetKind;
 
-pub(super) const TOP: f32 = 370.0;
-pub(super) const STEP: f32 = 36.0;
+pub(super) const RELAY_HEADER_Y: f32 = 308.0;
+pub(super) const RELAY_TOP: f32 = 326.0;
+pub(super) const FEATURE_HEADER_Y: f32 = 400.0;
+pub(super) const FEATURE_TOP: f32 = 418.0;
+pub(super) const STEP: f32 = 32.0;
+pub(super) const ROW_H: f32 = 30.0;
 const GRIP_FADE_DURATION: f32 = 0.2;
 
 pub(super) struct Sidebar {
@@ -27,8 +31,16 @@ impl Sidebar {
             }
         }
         let mut y = [0.0; WidgetKind::COUNT];
-        for (i, kind) in normalized.iter().enumerate() {
-            y[kind.index()] = TOP + i as f32 * STEP;
+        let mut relay_i = 0usize;
+        let mut feat_i = 0usize;
+        for &kind in &normalized {
+            if kind.is_relay_section() {
+                y[kind.index()] = RELAY_TOP + relay_i as f32 * STEP;
+                relay_i += 1;
+            } else {
+                y[kind.index()] = FEATURE_TOP + feat_i as f32 * STEP;
+                feat_i += 1;
+            }
         }
         Self {
             order: normalized,
@@ -51,13 +63,35 @@ impl Sidebar {
         let Some(kind) = self.floating.filter(|_| self.dragging) else {
             return;
         };
-        let y = (pointer - self.grab).clamp(TOP, TOP + (WidgetKind::COUNT - 1) as f32 * STEP);
+        let is_relay = kind.is_relay_section();
+        let group_positions: Vec<usize> = self
+            .order
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &k)| (k.is_relay_section() == is_relay).then_some(idx))
+            .collect();
+        if group_positions.is_empty() {
+            return;
+        }
+        let top = if is_relay { RELAY_TOP } else { FEATURE_TOP };
+        let max_slot = group_positions.len() - 1;
+        let y = (pointer - self.grab).clamp(top, top + max_slot as f32 * STEP);
         self.y[kind.index()] = y;
-        let slot = ((y - TOP) / STEP).round() as usize;
-        let old = self.order.iter().position(|&k| k == kind).unwrap();
-        if old != slot {
-            self.order.remove(old);
-            self.order.insert(slot, kind);
+        let target_slot = (((y - top) / STEP).round() as usize).min(max_slot);
+        let old_group_slot = group_positions
+            .iter()
+            .position(|&pos| self.order[pos] == kind)
+            .unwrap();
+        if old_group_slot != target_slot {
+            let mut group_kinds: Vec<WidgetKind> = group_positions
+                .iter()
+                .map(|&pos| self.order[pos])
+                .collect();
+            let moved = group_kinds.remove(old_group_slot);
+            group_kinds.insert(target_slot, moved);
+            for (pos, k) in group_positions.into_iter().zip(group_kinds) {
+                self.order[pos] = k;
+            }
         }
     }
 
@@ -74,11 +108,21 @@ impl Sidebar {
         let clamped_dt = dt.clamp(0.0, 0.05);
         let t = 1.0 - (-24.0 * clamped_dt).exp();
         let mut moving = false;
-        for (slot, kind) in self.order.iter().enumerate() {
-            if self.dragging && self.floating == Some(*kind) {
+        let mut relay_i = 0usize;
+        let mut feat_i = 0usize;
+        for &kind in &self.order {
+            let target = if kind.is_relay_section() {
+                let ty = RELAY_TOP + relay_i as f32 * STEP;
+                relay_i += 1;
+                ty
+            } else {
+                let ty = FEATURE_TOP + feat_i as f32 * STEP;
+                feat_i += 1;
+                ty
+            };
+            if self.dragging && self.floating == Some(kind) {
                 continue;
             }
-            let target = TOP + slot as f32 * STEP;
             let y = &mut self.y[kind.index()];
             *y += (target - *y) * t;
             if (target - *y).abs() < 0.05 {
@@ -122,14 +166,19 @@ mod tests {
     #[test]
     fn drag_crosses_multiple_slots_and_settles_without_overshoot() {
         let mut s = Sidebar::new(&WidgetKind::ALL);
-        s.begin(WidgetKind::Resource, TOP + 12.0);
+        s.begin(WidgetKind::Resource, FEATURE_TOP + 12.0);
         s.move_to(10000.0);
+        let feat_order: Vec<WidgetKind> = s
+            .order
+            .iter()
+            .copied()
+            .filter(|k| !k.is_relay_section())
+            .collect();
         assert_eq!(
-            s.order,
+            feat_order,
             [
                 WidgetKind::Network,
                 WidgetKind::Weather,
-                WidgetKind::Clipboard,
                 WidgetKind::Battery,
                 WidgetKind::Calendar,
                 WidgetKind::Clock,
@@ -137,17 +186,34 @@ mod tests {
                 WidgetKind::Resource
             ]
         );
-        assert_eq!(s.y[0], TOP + 7.0 * STEP);
+        assert_eq!(s.y[WidgetKind::Resource.index()], FEATURE_TOP + 6.0 * STEP);
         s.advance(1.0 / 60.0, None);
-        assert!(s.y[1] > TOP && s.y[1] < TOP + STEP);
+        assert!(s.y[WidgetKind::Network.index()] > FEATURE_TOP);
         s.finish();
         for _ in 0..120 {
             s.advance(1.0 / 60.0, None);
         }
         assert!(!s.advance(1.0 / 60.0, None));
         assert!(s.floating.is_none());
-        assert_eq!(s.y[1], TOP);
+        assert_eq!(s.y[WidgetKind::Network.index()], FEATURE_TOP);
     }
+
+    #[test]
+    fn relay_section_reorders_independently_of_feature_section() {
+        let mut s = Sidebar::new(&WidgetKind::DEFAULT_SIDEBAR_ORDER);
+        assert_eq!(s.y[WidgetKind::FileRelay.index()], RELAY_TOP);
+        assert_eq!(s.y[WidgetKind::Clipboard.index()], RELAY_TOP + STEP);
+        s.begin(WidgetKind::FileRelay, RELAY_TOP + 10.0);
+        s.move_to(RELAY_TOP + STEP + 10.0);
+        let relay_order: Vec<WidgetKind> = s
+            .order
+            .iter()
+            .copied()
+            .filter(|k| k.is_relay_section())
+            .collect();
+        assert_eq!(relay_order, [WidgetKind::Clipboard, WidgetKind::FileRelay]);
+    }
+
     #[test]
     fn hover_grip_bar_fades_in_and_out_over_200ms() {
         let mut s = Sidebar::new(&WidgetKind::ALL);
@@ -166,6 +232,7 @@ mod tests {
         assert!(!s.advance(0.05, None));
         assert_eq!(s.grip_alpha[idx], 0.0);
     }
+
     #[test]
     fn cancel_restores_saved_order_and_normalizes_missing_entries() {
         let mut s = Sidebar::new(&[WidgetKind::Weather, WidgetKind::Weather]);
@@ -179,11 +246,12 @@ mod tests {
                 WidgetKind::Resource,
                 WidgetKind::Network,
                 WidgetKind::Battery,
+                WidgetKind::FileRelay,
                 WidgetKind::Clipboard
             ]
         );
-        s.begin(WidgetKind::Weather, TOP);
-        s.move_to(TOP + 2.0 * STEP);
+        s.begin(WidgetKind::Weather, FEATURE_TOP);
+        s.move_to(FEATURE_TOP + 2.0 * STEP);
         s.cancel(&[WidgetKind::Weather]);
         assert_eq!(s.order[0], WidgetKind::Weather);
         assert!(!s.dragging);

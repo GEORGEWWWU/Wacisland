@@ -455,6 +455,22 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "设置后台自动扫描与拉取各平台额度的间隔时间",
     ),
     (SettingsTab::WidgetAiQuota, "组件排序", "灵动岛组件显示顺序"),
+    (
+        SettingsTab::WidgetFileRelay,
+        "开启文件中转站",
+        "把文件拖入灵动岛即可暂存路径并保持展开，拖出时直接搬运到新位置",
+    ),
+    (
+        SettingsTab::WidgetFileRelay,
+        "灵动岛显示样式",
+        "选择收起时在灵动岛上展示的中转站形态",
+    ),
+    (
+        SettingsTab::WidgetFileRelay,
+        "拖出时优先移动文件",
+        "关闭后拖出文件默认改为复制，保留原位置文件不动",
+    ),
+    (SettingsTab::WidgetFileRelay, "组件排序", "灵动岛组件显示顺序"),
 ];
 
 pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &str) -> bool {
@@ -514,6 +530,8 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
         (SettingsTab::WidgetClock, _) => cfg.clock_widget_enabled,
         (SettingsTab::WidgetAiQuota, "开启 Agent 监控") => true,
         (SettingsTab::WidgetAiQuota, _) => cfg.ai_quota_widget_enabled,
+        (SettingsTab::WidgetFileRelay, "开启文件中转站") => true,
+        (SettingsTab::WidgetFileRelay, _) => cfg.file_relay_widget_enabled,
         _ => true,
     }
 }

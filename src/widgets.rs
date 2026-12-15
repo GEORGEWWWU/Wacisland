@@ -46,6 +46,7 @@ use crate::clock::{
     TimerMode, WORLD_CITY_CATALOG,
 };
 use crate::config::AppConfig;
+use crate::file_relay::{FileRelayCompactStyle, FileRelaySnapshot};
 use crate::gfx::{rgba, GpuContext};
 use crate::island::renderer::Rect;
 use crate::physics::{clamp01, Spring};
@@ -68,10 +69,11 @@ pub enum WidgetKind {
     Calendar,
     Clock,
     AiQuota,
+    FileRelay,
 }
 
 impl WidgetKind {
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Resource,
         Self::Network,
@@ -81,6 +83,7 @@ impl WidgetKind {
         Self::Calendar,
         Self::Clock,
         Self::AiQuota,
+        Self::FileRelay,
     ];
     pub const DEFAULT_SIDEBAR_ORDER: [Self; Self::COUNT] = [
         Self::AiQuota,
@@ -90,8 +93,14 @@ impl WidgetKind {
         Self::Resource,
         Self::Network,
         Self::Battery,
+        Self::FileRelay,
         Self::Clipboard,
     ];
+
+    #[inline]
+    pub const fn is_relay_section(self) -> bool {
+        matches!(self, Self::FileRelay | Self::Clipboard)
+    }
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -104,6 +113,7 @@ impl WidgetKind {
             Self::Calendar => 5,
             Self::Clock => 6,
             Self::AiQuota => 7,
+            Self::FileRelay => 8,
         }
     }
 
@@ -117,7 +127,50 @@ impl WidgetKind {
             Self::Calendar => "日历日程",
             Self::Clock => "时钟计时",
             Self::AiQuota => "Agent 监控",
+            Self::FileRelay => "文件中转站",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileRelayHit {
+    #[default]
+    None,
+    Collapse,
+    ClearAll,
+    DragAll,
+    DragItem(usize),
+    RemoveItem(u64),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FileRelayCardLayout {
+    pub zones: Vec<(FileRelayHit, Rect)>,
+    pub max_scroll: usize,
+}
+
+impl FileRelayCardLayout {
+    pub fn clear(&mut self) {
+        self.zones.clear();
+        self.max_scroll = 0;
+    }
+
+    pub fn push(&mut self, hit: FileRelayHit, rect: Rect) {
+        self.zones.push((hit, rect));
+    }
+
+    pub fn hit_test(&self, x: f32, y: f32) -> FileRelayHit {
+        for &(hit, r) in &self.zones {
+            if !matches!(hit, FileRelayHit::DragItem(_)) && r.contains(x, y) {
+                return hit;
+            }
+        }
+        for &(hit, r) in &self.zones {
+            if matches!(hit, FileRelayHit::DragItem(_)) && r.contains(x, y) {
+                return hit;
+            }
+        }
+        FileRelayHit::None
     }
 }
 
@@ -457,6 +510,7 @@ pub struct WidgetSnapshot {
     pub calendar: CalendarSnapshot,
     pub clock: ClockSnapshot,
     pub ai_quota: AiQuotaSnapshot,
+    pub file_relay: FileRelaySnapshot,
 }
 
 impl Default for WidgetSnapshot {
@@ -497,6 +551,7 @@ impl Default for WidgetSnapshot {
             calendar: CalendarSnapshot::default(),
             clock: ClockSnapshot::default(),
             ai_quota: AiQuotaSnapshot::default(),
+            file_relay: FileRelaySnapshot::default(),
         }
     }
 }
@@ -599,6 +654,10 @@ impl WidgetMonitor {
 
     pub fn set_clipboard_snapshot(&mut self, clip: ClipboardSnapshot) {
         self.snapshot.clipboard = clip;
+    }
+
+    pub fn set_file_relay_snapshot(&mut self, relay: FileRelaySnapshot) {
+        self.snapshot.file_relay = relay;
     }
 
     pub fn trigger_battery_refresh(&mut self) {
@@ -1639,6 +1698,7 @@ pub fn compute_widget_hit_rects(
         (WidgetKind::Calendar, Rect::default()),
         (WidgetKind::Clock, Rect::default()),
         (WidgetKind::AiQuota, Rect::default()),
+        (WidgetKind::FileRelay, Rect::default()),
     ];
     let half_gap = WIDGET_ITEM_GAP * 0.5;
     for kind in WidgetKind::ALL {
@@ -1715,6 +1775,7 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
         WidgetKind::Calendar => cfg.calendar_widget_enabled,
         WidgetKind::Clock => cfg.clock_widget_enabled,
         WidgetKind::AiQuota => cfg.ai_quota_widget_enabled,
+        WidgetKind::FileRelay => cfg.file_relay_widget_enabled,
     }
 }
 
@@ -1928,6 +1989,15 @@ pub fn measure_widget_width(
                 AiCompactStyle::CompactRing => 56.0,
                 AiCompactStyle::NamePercent => 92.0,
                 AiCompactStyle::MinimalDot => 46.0,
+            }
+        }
+        WidgetKind::FileRelay => {
+            if !cfg.file_relay_widget_enabled {
+                return 0.0;
+            }
+            match cfg.file_relay_style {
+                FileRelayCompactStyle::IconCount => 46.0,
+                FileRelayCompactStyle::IconOnly => 24.0,
             }
         }
     }
@@ -2905,6 +2975,32 @@ impl WidgetRenderer {
             }
         }
 
+        if is_widget_visible(cfg, WidgetKind::FileRelay) {
+            let count = snap.file_relay.items.len();
+            let key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((cfg.file_relay_style as u64) << 16)
+                ^ (count as u64);
+            let idx = WidgetKind::FileRelay.index();
+            if self.compact_w_cache[idx].0 == key {
+                out[idx] = self.compact_w_cache[idx].1;
+            } else {
+                let w = match cfg.file_relay_style {
+                    FileRelayCompactStyle::IconCount => {
+                        let txt = if count > 0 {
+                            count.to_string()
+                        } else {
+                            "中转".to_string()
+                        };
+                        let tw = self.measure_text_width(&txt, &self.fmt_single_lead, 48.0).ceil();
+                        (20.0 + tw + 5.0).clamp(36.0, 72.0)
+                    }
+                    FileRelayCompactStyle::IconOnly => 24.0,
+                };
+                self.compact_w_cache[idx] = (key, w);
+                out[idx] = w;
+            }
+        }
+
         out
     }
 
@@ -3038,6 +3134,9 @@ impl WidgetRenderer {
                 WidgetKind::AiQuota => {
                     self.draw_ai_quota_widget(dc, brush, cfg, &snap.ai_quota, slot, is_dark, item_alpha);
                 }
+                WidgetKind::FileRelay => {
+                    self.draw_file_relay_widget(dc, brush, cfg, &snap.file_relay, slot, is_dark, item_alpha);
+                }
             }
         }
 
@@ -3077,10 +3176,13 @@ impl WidgetRenderer {
         clock_alarm_editor: Option<&ClockAlarmEditor>,
         clock_hover: ClockHit,
         ai_hover: AiQuotaHit,
+        file_relay_scroll: usize,
+        file_relay_hover: FileRelayHit,
         clip_layout: &mut ClipboardCardLayout,
         cal_layout: &mut CalendarCardLayout,
         clock_layout: &mut ClockCardLayout,
         ai_layout: &mut AiQuotaCardLayout,
+        file_relay_layout: &mut FileRelayCardLayout,
     ) {
         if alpha <= 0.01 || pill.w < 160.0 || pill.h < 90.0 {
             return;
@@ -3170,6 +3272,537 @@ impl WidgetRenderer {
                     alpha,
                     ai_hover,
                     ai_layout,
+                );
+            }
+            WidgetKind::FileRelay => {
+                self.draw_expanded_file_relay(
+                    dc,
+                    brush,
+                    &snap.file_relay,
+                    pill,
+                    is_dark,
+                    alpha,
+                    file_relay_scroll,
+                    file_relay_hover,
+                    file_relay_layout,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_file_relay_widget(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        relay: &FileRelaySnapshot,
+        slot: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let cy = slot.y + slot.h * 0.5;
+        let accent_rgb: u32 = if is_dark { 0x38BDF8 } else { 0x0284C7 };
+        let icon_rgb: u32 = if !relay.items.is_empty() || relay.drag_hovering {
+            accent_rgb
+        } else if is_dark {
+            0xD4D9E2
+        } else {
+            0x363B45
+        };
+        let fg = primary_text_color(is_dark, alpha);
+        let muted = secondary_text_color(is_dark, alpha);
+
+        match cfg.file_relay_style {
+            FileRelayCompactStyle::IconOnly => {
+                let cx = slot.x + slot.w * 0.5;
+                self.weather_svg.borrow_mut().draw(
+                    dc,
+                    crate::gfx::svg::IconKind::Folder,
+                    cx,
+                    cy,
+                    13.5,
+                    icon_rgb,
+                    0.94 * alpha,
+                );
+                if !relay.items.is_empty() {
+                    let dot = if is_dark {
+                        rgba(0.22, 0.74, 0.97, 0.95 * alpha)
+                    } else {
+                        rgba(0.01, 0.52, 0.78, 0.95 * alpha)
+                    };
+                    unsafe {
+                        brush.SetColor(&dot);
+                        dc.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: cx + 6.5,
+                                    y: cy - 5.0,
+                                },
+                                radiusX: 2.3,
+                                radiusY: 2.3,
+                            },
+                            brush,
+                        );
+                    }
+                }
+            }
+            FileRelayCompactStyle::IconCount => {
+                self.weather_svg.borrow_mut().draw(
+                    dc,
+                    crate::gfx::svg::IconKind::Folder,
+                    slot.x + 10.5,
+                    cy,
+                    13.5,
+                    icon_rgb,
+                    0.94 * alpha,
+                );
+                let label = if relay.items.is_empty() {
+                    "中转".to_string()
+                } else {
+                    relay.items.len().to_string()
+                };
+                self.draw_direct_text(
+                    dc,
+                    &label,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: slot.x + 20.0,
+                        y: single_line_y(cy),
+                        w: (slot.w - 22.0).max(16.0),
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    if relay.items.is_empty() { muted } else { fg },
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_file_relay(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        relay: &FileRelaySnapshot,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+        scroll: usize,
+        hover: FileRelayHit,
+        layout: &mut FileRelayCardLayout,
+    ) {
+        layout.clear();
+        let fg = primary_text_color(is_dark, alpha);
+        let fg_muted = if is_dark {
+            rgba(0.60, 0.64, 0.72, 0.74 * alpha)
+        } else {
+            rgba(0.42, 0.45, 0.52, 0.78 * alpha)
+        };
+        let accent = if is_dark {
+            rgba(0.22, 0.74, 0.97, 0.96 * alpha)
+        } else {
+            rgba(0.01, 0.52, 0.78, 0.96 * alpha)
+        };
+        let row_hover_bg = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.068 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.055 * alpha)
+        };
+        let icon_btn_bg = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.095 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.075 * alpha)
+        };
+        let svg_primary_rgb: u32 = if is_dark { 0xFAFAFC } else { 0x14171C };
+        let svg_sub_rgb: u32 = if is_dark { 0xC7CFD9 } else { 0x4D5466 };
+        let svg_accent_rgb: u32 = if is_dark { 0x38BDF8 } else { 0x0284C7 };
+
+        let pad_x = 16.0f32;
+        let left = pill.x + pad_x;
+        let right = pill.x + pill.w - pad_x;
+        let body_w = (right - left).max(160.0);
+
+        let icon_sz = 24.0f32;
+        let icon_y = pill.y + 12.0;
+        let mut right_cursor = pill.x + pill.w - 42.0;
+
+        let draw_hdr_btn = |x_right: f32,
+                            hit: FileRelayHit,
+                            icon: crate::gfx::svg::IconKind,
+                            accent_tint: bool,
+                            layout: &mut FileRelayCardLayout| {
+            let r = Rect {
+                x: x_right - icon_sz,
+                y: icon_y,
+                w: icon_sz,
+                h: icon_sz,
+            };
+            let is_hov = hover == hit;
+            if is_hov || accent_tint {
+                let bg = if accent_tint && !is_hov {
+                    if is_dark {
+                        rgba(0.22, 0.74, 0.97, 0.14 * alpha)
+                    } else {
+                        rgba(0.01, 0.52, 0.78, 0.12 * alpha)
+                    }
+                } else {
+                    icon_btn_bg
+                };
+                unsafe {
+                    brush.SetColor(&bg);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: r.x + icon_sz * 0.5,
+                                y: r.y + icon_sz * 0.5,
+                            },
+                            radiusX: icon_sz * 0.5,
+                            radiusY: icon_sz * 0.5,
+                        },
+                        brush,
+                    );
+                }
+            }
+            self.weather_svg.borrow_mut().draw(
+                dc,
+                icon,
+                r.x + icon_sz * 0.5,
+                r.y + icon_sz * 0.5,
+                13.0,
+                if accent_tint {
+                    svg_accent_rgb
+                } else if is_hov {
+                    svg_primary_rgb
+                } else {
+                    svg_sub_rgb
+                },
+                0.92 * alpha,
+            );
+            layout.push(hit, r);
+            r.x
+        };
+
+        right_cursor = draw_hdr_btn(
+            right_cursor,
+            FileRelayHit::Collapse,
+            crate::gfx::svg::IconKind::Collapse,
+            false,
+            layout,
+        ) - 4.0;
+
+        if !relay.items.is_empty() {
+            right_cursor = draw_hdr_btn(
+                right_cursor,
+                FileRelayHit::ClearAll,
+                crate::gfx::svg::IconKind::Close,
+                false,
+                layout,
+            ) - 4.0;
+
+            if relay.items.len() >= 2 {
+                right_cursor = draw_hdr_btn(
+                    right_cursor,
+                    FileRelayHit::DragAll,
+                    crate::gfx::svg::IconKind::Upload,
+                    true,
+                    layout,
+                ) - 4.0;
+            }
+        }
+
+        let hdr_max_w = (right_cursor - left - 6.0).max(80.0);
+        let title_w = self.measure_text_width("文件中转站", &self.fmt_exp_hdr_bold, 110.0).ceil();
+        self.draw_direct_text(
+            dc,
+            "文件中转站",
+            &self.fmt_exp_hdr_bold,
+            Rect {
+                x: left,
+                y: pill.y + 15.0,
+                w: title_w.min(hdr_max_w),
+                h: 18.0,
+            },
+            brush,
+            fg,
+        );
+
+        let sub_x = left + title_w + 8.0;
+        let sub_w = (left + hdr_max_w - sub_x).max(0.0);
+        if sub_w >= 28.0 {
+            let (sub_txt, sub_col) = if relay.drag_hovering {
+                ("松开放入".to_string(), accent)
+            } else if relay.items.is_empty() {
+                ("拖入暂存".to_string(), fg_muted)
+            } else {
+                (
+                    format!("{} 项 · {}", relay.items.len(), relay.total_size_label),
+                    fg_muted,
+                )
+            };
+            self.draw_direct_text(
+                dc,
+                &sub_txt,
+                &self.fmt_exp_tiny_left,
+                Rect {
+                    x: sub_x,
+                    y: pill.y + 17.5,
+                    w: sub_w,
+                    h: 15.0,
+                },
+                brush,
+                sub_col,
+            );
+        }
+
+        let body_top = pill.y + 44.0;
+        let body_bottom = pill.y + pill.h - 14.0;
+        let body_h = (body_bottom - body_top).max(40.0);
+
+        if relay.items.is_empty() {
+            let zone_r = Rect {
+                x: left,
+                y: body_top + 2.0,
+                w: body_w,
+                h: body_h - 4.0,
+            };
+            let border_col = if relay.drag_hovering {
+                accent
+            } else if is_dark {
+                rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.12 * alpha)
+            };
+            unsafe {
+                if relay.drag_hovering {
+                    let fill_col = if is_dark {
+                        rgba(0.22, 0.74, 0.97, 0.08 * alpha)
+                    } else {
+                        rgba(0.01, 0.52, 0.78, 0.07 * alpha)
+                    };
+                    brush.SetColor(&fill_col);
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: zone_r.d2d(),
+                            radiusX: 14.0,
+                            radiusY: 14.0,
+                        },
+                        brush,
+                    );
+                }
+                brush.SetColor(&border_col);
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: zone_r.d2d(),
+                        radiusX: 14.0,
+                        radiusY: 14.0,
+                    },
+                    brush,
+                    if relay.drag_hovering { 1.4 } else { 1.0 },
+                    None,
+                );
+            }
+            let cx = zone_r.x + zone_r.w * 0.5;
+            let cy = zone_r.y + zone_r.h * 0.5;
+            self.weather_svg.borrow_mut().draw(
+                dc,
+                crate::gfx::svg::IconKind::Folder,
+                cx,
+                cy - 22.0,
+                22.0,
+                if relay.drag_hovering {
+                    svg_accent_rgb
+                } else {
+                    svg_sub_rgb
+                },
+                0.88 * alpha,
+            );
+            let main_hint = if relay.drag_hovering {
+                "松开即可放入中转站"
+            } else {
+                "将文件拖入灵动岛即可暂存"
+            };
+            self.draw_direct_text(
+                dc,
+                main_hint,
+                &self.fmt_exp_center,
+                Rect {
+                    x: zone_r.x + 12.0,
+                    y: cy - 2.0,
+                    w: zone_r.w - 24.0,
+                    h: 18.0,
+                },
+                brush,
+                if relay.drag_hovering { accent } else { fg },
+            );
+            self.draw_direct_text(
+                dc,
+                "仅记录源路径 · 拖出时移动至新位置",
+                &self.fmt_exp_tiny_center,
+                Rect {
+                    x: zone_r.x + 12.0,
+                    y: cy + 18.0,
+                    w: zone_r.w - 24.0,
+                    h: 16.0,
+                },
+                brush,
+                fg_muted,
+            );
+            return;
+        }
+
+        let visible_rows = 3usize;
+        let max_scroll = relay.items.len().saturating_sub(visible_rows);
+        layout.max_scroll = max_scroll;
+        let start = scroll.min(max_scroll);
+        let row_h = 34.0f32;
+        let row_gap = 4.0f32;
+
+        for (slot_i, item) in relay.items.iter().enumerate().skip(start).take(visible_rows) {
+            let idx = slot_i;
+            let y = body_top + (slot_i - start) as f32 * (row_h + row_gap);
+            let row_r = Rect {
+                x: left,
+                y,
+                w: body_w,
+                h: row_h,
+            };
+            let rm_r = Rect {
+                x: row_r.x + row_r.w - 24.0,
+                y: row_r.y + (row_h - 20.0) * 0.5,
+                w: 20.0,
+                h: 20.0,
+            };
+            let is_row_hov =
+                hover == FileRelayHit::DragItem(idx) || hover == FileRelayHit::RemoveItem(item.id);
+            let is_rm_hov = hover == FileRelayHit::RemoveItem(item.id);
+
+            if is_row_hov {
+                unsafe {
+                    brush.SetColor(&row_hover_bg);
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: row_r.d2d(),
+                            radiusX: 9.0,
+                            radiusY: 9.0,
+                        },
+                        brush,
+                    );
+                }
+            }
+
+            let (br, bg, bb) = item.kind.badge_rgb(is_dark);
+            let badge_r = Rect {
+                x: row_r.x + 6.0,
+                y: row_r.y + (row_h - 20.0) * 0.5,
+                w: 36.0,
+                h: 20.0,
+            };
+            unsafe {
+                brush.SetColor(&rgba(br, bg, bb, (if is_dark { 0.16 } else { 0.13 }) * alpha));
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: badge_r.d2d(),
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    brush,
+                );
+            }
+            self.draw_direct_text(
+                dc,
+                &item.ext,
+                &self.fmt_exp_tiny_center,
+                Rect {
+                    x: badge_r.x,
+                    y: badge_r.y + 3.0,
+                    w: badge_r.w,
+                    h: 14.0,
+                },
+                brush,
+                rgba(br, bg, bb, 0.96 * alpha),
+            );
+
+            let size_w = 54.0f32;
+            let size_x = rm_r.x - size_w - 6.0;
+            self.draw_direct_text(
+                dc,
+                &item.size_label,
+                &self.fmt_exp_right_sub,
+                Rect {
+                    x: size_x,
+                    y: row_r.y + 10.0,
+                    w: size_w,
+                    h: 16.0,
+                },
+                brush,
+                fg_muted,
+            );
+
+            let name_x = badge_r.x + badge_r.w + 8.0;
+            let name_w = (size_x - name_x - 6.0).max(40.0);
+            self.draw_direct_text(
+                dc,
+                &item.name,
+                &self.fmt_exp_sub,
+                Rect {
+                    x: name_x,
+                    y: row_r.y + 9.0,
+                    w: name_w,
+                    h: 17.0,
+                },
+                brush,
+                fg,
+            );
+
+            if is_rm_hov {
+                unsafe {
+                    brush.SetColor(&icon_btn_bg);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: rm_r.x + 10.0,
+                                y: rm_r.y + 10.0,
+                            },
+                            radiusX: 10.0,
+                            radiusY: 10.0,
+                        },
+                        brush,
+                    );
+                }
+            }
+            self.weather_svg.borrow_mut().draw(
+                dc,
+                crate::gfx::svg::IconKind::Close,
+                rm_r.x + 10.0,
+                rm_r.y + 10.0,
+                11.0,
+                if is_rm_hov { svg_primary_rgb } else { svg_sub_rgb },
+                (if is_rm_hov { 0.95 } else if is_row_hov { 0.72 } else { 0.42 }) * alpha,
+            );
+
+            layout.push(FileRelayHit::RemoveItem(item.id), rm_r);
+            layout.push(FileRelayHit::DragItem(idx), row_r);
+        }
+
+        if relay.drag_hovering {
+            let hi_r = Rect {
+                x: left - 2.0,
+                y: body_top - 2.0,
+                w: body_w + 4.0,
+                h: body_h + 2.0,
+            };
+            unsafe {
+                brush.SetColor(&accent);
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: hi_r.d2d(),
+                        radiusX: 12.0,
+                        radiusY: 12.0,
+                    },
+                    brush,
+                    1.2,
+                    None,
                 );
             }
         }
@@ -10052,6 +10685,11 @@ fn compute_widget_cache_key(
         mix(&mut h, snap.ai_quota.selected_group as u64);
         mix(&mut h, now_min as u64);
     }
+    if cfg.file_relay_widget_enabled {
+        mix(&mut h, cfg.file_relay_style as u64);
+        mix(&mut h, snap.file_relay.revision);
+        mix(&mut h, snap.file_relay.items.len() as u64);
+    }
     for i in 0..WidgetKind::COUNT {
         mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);
         mix(&mut h, (anim.slot_w[i] * 4.0).round() as i64 as u64);
@@ -10410,10 +11048,11 @@ mod tests {
         cfg.set_widget_enabled(WidgetKind::Calendar, true);
         cfg.set_widget_enabled(WidgetKind::Clock, true);
         cfg.set_widget_enabled(WidgetKind::AiQuota, true);
+        cfg.set_widget_enabled(WidgetKind::FileRelay, true);
 
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
         let (frame, _) = anim.update(&cfg, &w, &c, &cal, false, false, 0.016, false);
-        let pill = Rect { x: 100.0, y: 10.0, w: 720.0, h: 28.0 };
+        let pill = Rect { x: 100.0, y: 10.0, w: 800.0, h: 28.0 };
         let hits = compute_widget_hit_rects(frame, pill, false);
 
         for (_, r) in hits {

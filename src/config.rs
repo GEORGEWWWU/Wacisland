@@ -9,6 +9,7 @@ use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::calendar::LocalScheduleItem;
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::clock::{default_world_cities, AlarmItem, ClockWidgetStyle};
+use crate::file_relay::FileRelayCompactStyle;
 use crate::logger;
 use crate::weather::{
     WeatherExpandedStyle, WeatherExtraMetric, WeatherPrimaryLayout, WeatherProvider,
@@ -428,6 +429,11 @@ pub struct AppConfig {
     pub ai_quota_style: AiCompactStyle,
     pub ai_quota_expanded_style: AiExpandedStyle,
     pub ai_quota_refresh_secs: u32,
+    pub file_relay_widget_enabled: bool,
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub file_relay_expand_mode: WidgetExpandMode,
+    pub file_relay_style: FileRelayCompactStyle,
+    pub file_relay_move_on_drag: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -558,6 +564,10 @@ impl Default for AppConfig {
             ai_quota_style: AiCompactStyle::TagDualRing,
             ai_quota_expanded_style: AiExpandedStyle::DetailCards,
             ai_quota_refresh_secs: 60,
+            file_relay_widget_enabled: false,
+            file_relay_expand_mode: WidgetExpandMode::Expandable,
+            file_relay_style: FileRelayCompactStyle::IconCount,
+            file_relay_move_on_drag: true,
             extra: BTreeMap::new(),
         }
     }
@@ -574,6 +584,7 @@ impl AppConfig {
             WidgetKind::Calendar => self.calendar_expand_mode,
             WidgetKind::Clock => self.clock_expand_mode,
             WidgetKind::AiQuota => self.ai_quota_expand_mode,
+            WidgetKind::FileRelay => self.file_relay_expand_mode,
         }
     }
 
@@ -815,6 +826,7 @@ impl AppConfig {
             WidgetKind::Calendar => self.calendar_widget_enabled,
             WidgetKind::Clock => self.clock_widget_enabled,
             WidgetKind::AiQuota => self.ai_quota_widget_enabled,
+            WidgetKind::FileRelay => self.file_relay_widget_enabled,
         }
     }
 
@@ -828,6 +840,7 @@ impl AppConfig {
             WidgetKind::Calendar => self.calendar_widget_enabled = enabled,
             WidgetKind::Clock => self.clock_widget_enabled = enabled,
             WidgetKind::AiQuota => self.ai_quota_widget_enabled = enabled,
+            WidgetKind::FileRelay => self.file_relay_widget_enabled = enabled,
         }
         if enabled {
             if !self.widget_order.contains(&kind) {
@@ -943,6 +956,7 @@ mod tests {
                 WidgetKind::Resource,
                 WidgetKind::Network,
                 WidgetKind::Battery,
+                WidgetKind::FileRelay,
                 WidgetKind::Clipboard
             ]
         );

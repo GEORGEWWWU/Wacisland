@@ -580,6 +580,9 @@ pub struct IslandWindow {
     drop_target: Option<crate::drop::DropTargetGuard>,
     drop_queue: crate::drop::DropQueue,
     drop_router: crate::drop::DropRouter,
+    file_relay_store: crate::file_relay::FileRelayStore,
+    file_relay_scroll: usize,
+    file_relay_drag_press: Option<(i32, i32, Vec<std::path::PathBuf>)>,
 }
 
 impl IslandWindow {
@@ -871,6 +874,9 @@ impl IslandWindow {
                 drop_target,
                 drop_queue,
                 drop_router: crate::drop::DropRouter::default(),
+                file_relay_store: crate::file_relay::FileRelayStore::default(),
+                file_relay_scroll: 0,
+                file_relay_drag_press: None,
             })
         }
     }
@@ -1055,26 +1061,112 @@ impl IslandWindow {
         self.drop_router.is_hovering()
     }
 
-    pub fn on_file_drop_message(&mut self) {
+    pub fn on_file_drop_message(&mut self, cfg: &AppConfig) {
         let was_hovering = self.drop_router.is_hovering();
         let unhandled = self.drop_router.dispatch(&self.drop_queue);
         let now_hovering = self.drop_router.is_hovering();
-        if now_hovering != was_hovering {
+        if self.file_relay_store.set_drag_hovering(now_hovering) {
+            self.widget_monitor
+                .set_file_relay_snapshot(self.file_relay_store.snapshot());
             self.dirty = true;
         }
+        if now_hovering && !was_hovering && cfg.file_relay_widget_enabled && !cfg.island_position.is_side() {
+            self.expanded_target =
+                crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
+            self.set_expanded(true);
+            self.dirty = true;
+        }
+        let mut dropped_any = false;
         for payload in unhandled {
-            logger::info(
-                "DROP",
-                &format!(
-                    "Dropped {} path(s) onto island (no handler registered yet): {:?}",
-                    payload.paths.len(),
-                    payload.paths.first()
-                ),
-            );
+            if cfg.file_relay_widget_enabled {
+                let added = self.file_relay_store.add_paths(&payload.paths);
+                if added > 0 || !self.file_relay_store.is_empty() {
+                    dropped_any = true;
+                }
+                logger::info(
+                    "DROP",
+                    &format!(
+                        "FileRelay staged {} new path(s) (total={})",
+                        added,
+                        self.file_relay_store.len()
+                    ),
+                );
+            } else {
+                logger::info(
+                    "DROP",
+                    &format!(
+                        "Dropped {} path(s) onto island (FileRelay disabled)",
+                        payload.paths.len()
+                    ),
+                );
+            }
+        }
+        if dropped_any {
+            self.file_relay_scroll = 0;
+            self.widget_monitor
+                .set_file_relay_snapshot(self.file_relay_store.snapshot());
+            if !cfg.island_position.is_side() {
+                self.expanded_target =
+                    crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
+                self.set_expanded(true);
+            }
+            self.dirty = true;
+        } else if now_hovering != was_hovering {
+            self.dirty = true;
         }
     }
 
+    pub fn on_file_drag_out_finished(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        action: crate::drop::DropAction,
+    ) {
+        self.file_relay_drag_press = None;
+        self.pressed_target = HitTarget::None;
+        let mut changed = false;
+        if action == crate::drop::DropAction::Move {
+            if self.file_relay_store.remove_paths(paths) > 0 {
+                changed = true;
+            }
+        }
+        if self.file_relay_store.prune_missing() {
+            changed = true;
+        }
+        if changed {
+            let max_scroll = self.file_relay_store.len().saturating_sub(3);
+            self.file_relay_scroll = self.file_relay_scroll.min(max_scroll);
+            self.widget_monitor
+                .set_file_relay_snapshot(self.file_relay_store.snapshot());
+            self.dirty = true;
+        }
+    }
+
+    fn is_file_relay_sticky_expanded(&self, cfg: &AppConfig) -> bool {
+        self.expanded
+            && cfg.file_relay_widget_enabled
+            && !cfg.island_position.is_side()
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay)
+            && (!self.file_relay_store.is_empty() || self.drop_router.is_hovering())
+    }
+
     pub fn on_mouse_wheel(&mut self, delta: i16) {
+        if self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay)
+        {
+            let max_s = self.renderer.layout.file_relay_layout.max_scroll;
+            let next = if delta < 0 {
+                (self.file_relay_scroll + 1).min(max_s)
+            } else {
+                self.file_relay_scroll.saturating_sub(1)
+            };
+            if next != self.file_relay_scroll {
+                self.file_relay_scroll = next;
+                self.dirty = true;
+            }
+            return;
+        }
         if self.expanded
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
@@ -2027,9 +2119,10 @@ impl IslandWindow {
                 self.dirty = true;
             }
             if self.expanded {
+                let relay_sticky = self.is_file_relay_sticky_expanded(cfg);
                 match cfg.collapse_trigger {
                     CollapseTrigger::Leave => {
-                        if in_keep_alive {
+                        if in_keep_alive || relay_sticky {
                             self.hover_leave_at = None;
                         } else {
                             let t_leave = *self.hover_leave_at.get_or_insert_with(Instant::now);
@@ -2043,7 +2136,7 @@ impl IslandWindow {
                             ((GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000) != 0
                                 || ((GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16) & 0x8000) != 0
                         };
-                        if btn_down && !self.outside_mouse_down {
+                        if !relay_sticky && btn_down && !self.outside_mouse_down {
                             self.set_expanded_with_reason(false, "click_outside");
                         }
                         self.outside_mouse_down = btn_down;
@@ -2068,7 +2161,8 @@ impl IslandWindow {
             | HitTarget::Clipboard(_)
             | HitTarget::Calendar(_)
             | HitTarget::Clock(_)
-            | HitTarget::AiQuota(_) => true,
+            | HitTarget::AiQuota(_)
+            | HitTarget::FileRelay(_) => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
@@ -2085,10 +2179,19 @@ impl IslandWindow {
         }
     }
 
-    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) {
+    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) -> Option<Vec<std::path::PathBuf>> {
         if self.active_banner.is_some() {
             self.hover_target = HitTarget::None;
-            return;
+            return None;
+        }
+        if let Some((sx, sy, _)) = &self.file_relay_drag_press {
+            let dx = x_px - *sx;
+            let dy = y_px - *sy;
+            if dx * dx + dy * dy >= 25 {
+                let (_, _, paths) = self.file_relay_drag_press.take().unwrap();
+                self.pressed_target = HitTarget::None;
+                return Some(paths);
+            }
         }
         let scale = self.dpi / 96.0;
         let lx = x_px as f32 / scale;
@@ -2100,7 +2203,7 @@ impl IslandWindow {
                 self.seek_preview = Some(clamp01((lx - pb.x) / pb.w));
                 self.dirty = true;
             }
-            return;
+            return None;
         }
 
         let new_hit = self.renderer.hit_test(lx, ly);
@@ -2108,6 +2211,7 @@ impl IslandWindow {
             self.hover_target = new_hit;
             self.dirty = true;
         }
+        None
     }
 
     pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32) {
@@ -2119,6 +2223,17 @@ impl IslandWindow {
         let ly = y_px as f32 / scale;
         let hit = self.renderer.hit_test(lx, ly);
         self.pressed_target = hit;
+        self.file_relay_drag_press = match hit {
+            HitTarget::FileRelay(crate::widgets::FileRelayHit::DragItem(idx)) => self
+                .file_relay_store
+                .path_by_index(idx)
+                .map(|p| (x_px, y_px, vec![p])),
+            HitTarget::FileRelay(crate::widgets::FileRelayHit::DragAll) => {
+                let all = self.file_relay_store.all_paths();
+                (!all.is_empty()).then_some((x_px, y_px, all))
+            }
+            _ => None,
+        };
 
         if hit == HitTarget::ProgressBar {
             self.dragging_seek = true;
@@ -2154,6 +2269,7 @@ impl IslandWindow {
         let ly = y_px as f32 / scale;
         let was_pressed = self.pressed_target;
         self.pressed_target = HitTarget::None;
+        self.file_relay_drag_press = None;
         if let Some(notif) = self.dismiss_toast() {
             crate::toast::activate_toast(&notif);
             return IslandEvent::None;
@@ -2774,6 +2890,44 @@ impl IslandWindow {
                     AiQuotaHit::None => IslandEvent::None,
                 }
             }
+            HitTarget::FileRelay(fh) => {
+                use crate::widgets::FileRelayHit;
+                match fh {
+                    FileRelayHit::Collapse => {
+                        let mut pt = POINT::default();
+                        unsafe {
+                            if GetCursorPos(&mut pt).is_ok() {
+                                self.collapse_cursor_anchor = Some((pt.x, pt.y));
+                            }
+                        }
+                        self.set_expanded_with_reason(false, "file_relay_manual_collapse");
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    FileRelayHit::ClearAll => {
+                        if self.file_relay_store.clear() {
+                            self.file_relay_scroll = 0;
+                            self.widget_monitor
+                                .set_file_relay_snapshot(self.file_relay_store.snapshot());
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    FileRelayHit::RemoveItem(id) => {
+                        if self.file_relay_store.remove_id(id) {
+                            let max_s = self.file_relay_store.len().saturating_sub(3);
+                            self.file_relay_scroll = self.file_relay_scroll.min(max_s);
+                            self.widget_monitor
+                                .set_file_relay_snapshot(self.file_relay_store.snapshot());
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    FileRelayHit::DragItem(_) | FileRelayHit::DragAll | FileRelayHit::None => {
+                        IslandEvent::None
+                    }
+                }
+            }
             HitTarget::PillBody => {
                 if !self.expanded {
                     self.expanded_target = if cfg.island_position.is_side() {
@@ -2789,7 +2943,7 @@ impl IslandWindow {
                             )
                     };
                     self.set_expanded(true);
-                } else {
+                } else if !self.is_file_relay_sticky_expanded(cfg) {
                     self.set_expanded(false);
                 }
                 IslandEvent::None
@@ -3252,6 +3406,7 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Calendar => cfg.calendar_widget_enabled,
                 crate::widgets::WidgetKind::Clock => cfg.clock_widget_enabled,
                 crate::widgets::WidgetKind::AiQuota => cfg.ai_quota_widget_enabled,
+                crate::widgets::WidgetKind::FileRelay => cfg.file_relay_widget_enabled,
             };
             if side_mode || !enabled || !cfg.can_page_widget(wk) {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
@@ -3339,6 +3494,8 @@ impl IslandWindow {
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clock)
             || self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::AiQuota)
+            || self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay)
         {
             let cw = (cfg.expanded_width * 1.18).clamp(360.0, (mon_w_dip - 32.0).max(360.0));
             (cw, 174.0, 28.0)
@@ -3777,6 +3934,7 @@ impl IslandWindow {
             self.clock_scroll,
             self.clock_city_picker,
             self.clock_alarm_editor.as_ref(),
+            self.file_relay_scroll,
             self.created_at.elapsed().as_secs_f32(),
             self.cover_transition,
             self.track_blur_pulse,

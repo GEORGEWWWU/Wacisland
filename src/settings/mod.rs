@@ -105,6 +105,7 @@ pub enum SettingsTab {
     WidgetCalendar = 10,
     WidgetClock = 11,
     WidgetAiQuota = 12,
+    WidgetFileRelay = 13,
 }
 
 const EXPAND_DELAY_PRESETS_MS: [u32; 8] = [0, 50, 100, 150, 200, 300, 500, 800];
@@ -166,6 +167,8 @@ pub enum DropdownKind {
     AiQuotaStyle,
     AiQuotaExpandedStyle,
     AiQuotaRefreshInterval,
+    FileRelayExpandMode,
+    FileRelayStyle,
     CalendarRepeat,
     CalendarDuration,
     ResourceGpu,
@@ -260,7 +263,9 @@ impl DropdownKind {
             | Self::BatteryExpandMode
             | Self::CalendarExpandMode
             | Self::ClockExpandMode
-            | Self::AiQuotaExpandMode => &["可展开", "仅翻页", "不交互"],
+            | Self::AiQuotaExpandMode
+            | Self::FileRelayExpandMode => &["可展开", "仅翻页", "不交互"],
+            Self::FileRelayStyle => &["图标与数量", "极简图标"],
             Self::AiQuotaStyle => &["简称双环与余量", "双环与余量", "简称与倒计时", "极简百分比"],
             Self::AiQuotaExpandedStyle => &["双窗详情", "多平台总览"],
             Self::AiQuotaRefreshInterval => &["每 30 秒", "每 1 分钟", "每 2 分钟", "每 5 分钟"],
@@ -448,6 +453,14 @@ impl DropdownKind {
                 .position(|&s| s == cfg.ai_quota_expanded_style)
                 .unwrap_or(0),
             Self::AiQuotaRefreshInterval => nearest_preset_index(&[30, 60, 120, 300], cfg.ai_quota_refresh_secs),
+            Self::FileRelayExpandMode => WidgetExpandMode::ALL
+                .iter()
+                .position(|&m| m == cfg.file_relay_expand_mode)
+                .unwrap_or(0),
+            Self::FileRelayStyle => match cfg.file_relay_style {
+                crate::file_relay::FileRelayCompactStyle::IconCount => 0,
+                crate::file_relay::FileRelayCompactStyle::IconOnly => 1,
+            },
             Self::CalendarRepeat | Self::CalendarDuration | Self::ResourceGpu => 0,
         }
     }
@@ -858,6 +871,25 @@ impl DropdownKind {
                     }
                 }
             }
+            Self::FileRelayExpandMode => {
+                if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
+                    if cfg.file_relay_expand_mode != v {
+                        cfg.file_relay_expand_mode = v;
+                        return true;
+                    }
+                }
+            }
+            Self::FileRelayStyle => {
+                let v = if idx == 1 {
+                    crate::file_relay::FileRelayCompactStyle::IconOnly
+                } else {
+                    crate::file_relay::FileRelayCompactStyle::IconCount
+                };
+                if cfg.file_relay_style != v {
+                    cfg.file_relay_style = v;
+                    return true;
+                }
+            }
             Self::UiFont | Self::CalendarRepeat | Self::CalendarDuration => {}
         }
         false
@@ -952,6 +984,9 @@ pub enum ResetField {
     AiQuotaStyle,
     AiQuotaExpandedStyle,
     AiQuotaRefreshInterval,
+    FileRelayWidgetEnabled,
+    FileRelayStyle,
+    FileRelayMoveOnDrag,
 }
 
 impl ResetField {
@@ -1136,6 +1171,13 @@ impl ResetField {
             Self::AiQuotaStyle => cfg.ai_quota_style != def.ai_quota_style,
             Self::AiQuotaExpandedStyle => cfg.ai_quota_expanded_style != def.ai_quota_expanded_style,
             Self::AiQuotaRefreshInterval => cfg.ai_quota_refresh_secs != def.ai_quota_refresh_secs,
+            Self::FileRelayWidgetEnabled => {
+                cfg.file_relay_widget_enabled != def.file_relay_widget_enabled
+                    || (cfg.widget_expand_enabled
+                        && cfg.file_relay_expand_mode != def.file_relay_expand_mode)
+            }
+            Self::FileRelayStyle => cfg.file_relay_style != def.file_relay_style,
+            Self::FileRelayMoveOnDrag => cfg.file_relay_move_on_drag != def.file_relay_move_on_drag,
         }
     }
 
@@ -1313,6 +1355,12 @@ impl ResetField {
             Self::AiQuotaStyle => cfg.ai_quota_style = def.ai_quota_style,
             Self::AiQuotaExpandedStyle => cfg.ai_quota_expanded_style = def.ai_quota_expanded_style,
             Self::AiQuotaRefreshInterval => cfg.ai_quota_refresh_secs = def.ai_quota_refresh_secs,
+            Self::FileRelayWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::FileRelay, def.file_relay_widget_enabled);
+                cfg.file_relay_expand_mode = def.file_relay_expand_mode;
+            }
+            Self::FileRelayStyle => cfg.file_relay_style = def.file_relay_style,
+            Self::FileRelayMoveOnDrag => cfg.file_relay_move_on_drag = def.file_relay_move_on_drag,
         }
         true
     }
@@ -1393,6 +1441,8 @@ pub enum ControlId {
     ToggleClockAlarmSound,
     ToggleClockPomoAutoNext,
     ToggleAiQuotaWidget,
+    ToggleFileRelayWidget,
+    ToggleFileRelayMoveOnDrag,
     BtnCalendarToggleComposer,
     BtnCalendarCancelComposer,
     BtnCalendarFilter(u8),
@@ -2046,6 +2096,7 @@ impl SettingsWindow {
             Some(ControlId::Nav(SettingsTab::WidgetCalendar)) => Some(WidgetKind::Calendar),
             Some(ControlId::Nav(SettingsTab::WidgetClock)) => Some(WidgetKind::Clock),
             Some(ControlId::Nav(SettingsTab::WidgetAiQuota)) => Some(WidgetKind::AiQuota),
+            Some(ControlId::Nav(SettingsTab::WidgetFileRelay)) => Some(WidgetKind::FileRelay),
             _ => None,
         }
     }
@@ -2691,6 +2742,20 @@ impl SettingsWindow {
                 logger::info("SETTINGS", &format!("AI Quota widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
+            ControlId::ToggleFileRelayWidget => {
+                let next = !cfg.file_relay_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::FileRelay, next);
+                if !next {
+                    self.open_dropdown = None;
+                    self.scroll_y = 0.0;
+                }
+                logger::info("SETTINGS", &format!("File Relay widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleFileRelayMoveOnDrag => {
+                cfg.file_relay_move_on_drag = !cfg.file_relay_move_on_drag;
+                SettingsAction::ConfigChanged
+            }
             ControlId::BtnCalendarToggleComposer => {
                 self.cal_composer_open = !self.cal_composer_open;
                 self.cal_editing_id = None;
@@ -3055,7 +3120,8 @@ impl SettingsWindow {
                 | SettingsTab::WidgetBattery
                 | SettingsTab::WidgetCalendar
                 | SettingsTab::WidgetClock
-                | SettingsTab::WidgetAiQuota => {
+                | SettingsTab::WidgetAiQuota
+                | SettingsTab::WidgetFileRelay => {
                     let kind = match tab {
                         SettingsTab::WidgetResource => WidgetKind::Resource,
                         SettingsTab::WidgetNetwork => WidgetKind::Network,
@@ -3064,6 +3130,7 @@ impl SettingsWindow {
                         SettingsTab::WidgetBattery => WidgetKind::Battery,
                         SettingsTab::WidgetCalendar => WidgetKind::Calendar,
                         SettingsTab::WidgetClock => WidgetKind::Clock,
+                        SettingsTab::WidgetFileRelay => WidgetKind::FileRelay,
                         _ => WidgetKind::AiQuota,
                     };
                     5 + cfg.sidebar_order.iter().position(|k| *k == kind).unwrap_or(kind.index())
@@ -3082,7 +3149,7 @@ impl SettingsWindow {
             if r.y + r.h <= 48.0 || r.y >= SETTINGS_H_DIP - 10.0 { continue; }
             fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
             draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
-            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetClock => "时钟计时", SettingsTab::WidgetAiQuota => "Agent 监控" };
+            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetClock => "时钟计时", SettingsTab::WidgetAiQuota => "Agent 监控", SettingsTab::WidgetFileRelay => "文件中转站" };
             draw_text_s(&self.dc, &format!("{page} · {desc}"), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
             self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
         }
@@ -3142,9 +3209,10 @@ impl SettingsWindow {
                 WidgetKind::Calendar => (SettingsTab::WidgetCalendar, IconKind::Calendar),
                 WidgetKind::Clock => (SettingsTab::WidgetClock, IconKind::Delay),
                 WidgetKind::AiQuota => (SettingsTab::WidgetAiQuota, IconKind::Sparkles),
+                WidgetKind::FileRelay => (SettingsTab::WidgetFileRelay, IconKind::Folder),
             };
             let lifted = self.sidebar.floating == Some(kind) && self.sidebar.lift > 0.0;
-            let nr = Rect { x: RAIL_ITEM_X, y: self.sidebar.y[kind.index()], w: RAIL_ITEM_W, h: 34.0 };
+            let nr = Rect { x: RAIL_ITEM_X, y: self.sidebar.y[kind.index()], w: RAIL_ITEM_W, h: sidebar::ROW_H };
             let active = self.active_tab == tab;
             let hovered = self.hovered == Some(ControlId::Nav(tab))
                 || self.hovered == Some(ControlId::SidebarGrip(kind));
@@ -3158,7 +3226,7 @@ impl SettingsWindow {
                 };
                 for offset in [-2.0, 2.0] {
                     fill_rr(&self.dc, Rect { x: nr.x + nr.w - 18.0,
-                        y: nr.y + 16.3 + offset, w: 10.0, h: 1.4 }, 0.7, grip_color);
+                        y: nr.y + nr.h * 0.5 - 0.7 + offset, w: 10.0, h: 1.4 }, 0.7, grip_color);
                 }
             }
             self.zones.push(HitZone { id: ControlId::SidebarGrip(kind),
@@ -3288,7 +3356,7 @@ impl SettingsWindow {
             fill_rr(&self.dc, ver_r, 9.0, theme.pill_bg);
             draw_text_s(&self.dc, env!("CARGO_PKG_VERSION"), &self.fmt_tag, Rect { y: ver_r.y - 0.5, ..ver_r }, theme.text_muted);
 
-            draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 126.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
+            draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 120.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 
             let nav_items = [
                 (SettingsTab::General, IconKind::Settings, "通用设置"),
@@ -3298,16 +3366,17 @@ impl SettingsWindow {
                 (SettingsTab::About, IconKind::Gauge, "性能与关于"),
             ];
             self.render_search_box(theme);
-            let nav_top = 146.0;
-            let nav_step = 36.0;
+            let nav_top = 138.0;
+            let nav_step = 32.0;
             for (i, (tab, icon, label)) in nav_items.iter().enumerate() {
-                let nr = Rect { x: RAIL_ITEM_X, y: nav_top + (i as f32) * nav_step, w: RAIL_ITEM_W, h: 34.0 };
+                let nr = Rect { x: RAIL_ITEM_X, y: nav_top + (i as f32) * nav_step, w: RAIL_ITEM_W, h: sidebar::ROW_H };
                 let active = self.active_tab == *tab;
                 let hovered = self.hovered == Some(ControlId::Nav(*tab));
                 self.draw_nav_row(nr, *tab, *icon, label, active, hovered, 40.0, theme);
             }
 
-            draw_text_s(&self.dc, "功能区", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 350.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
+            draw_text_s(&self.dc, "中转站", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: sidebar::RELAY_HEADER_Y, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
+            draw_text_s(&self.dc, "功能区", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: sidebar::FEATURE_HEADER_Y, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 
             self.render_sidebar_features(theme);
 
@@ -3432,6 +3501,9 @@ impl SettingsWindow {
                 }
                 SettingsTab::WidgetAiQuota => {
                     self.render_ai_quota_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetFileRelay => {
+                    self.render_file_relay_widget_tab(content_x, content_w, cfg, &theme);
                 }
             }
 
@@ -7160,6 +7232,123 @@ impl SettingsWindow {
         y += group_card.h + 12.0;
 
         self.render_widget_order_card(cx, y, cw, WidgetKind::AiQuota, cfg, theme);
+        self.max_scroll_y = 0.0;
+        self.scroll_y = 0.0;
+    }
+
+    fn render_file_relay_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "文件中转站",
+            &self.fmt_page_title,
+            Rect { x: cx, y: 12.0, w: cw, h: 28.0 },
+            theme.text_primary,
+        );
+
+        let row_h = 56.0;
+        let card1 = Rect { x: cx, y: 52.0, w: cw, h: row_h };
+        draw_card(&self.dc, card1, theme);
+        let show_expand_dd = cfg.widget_expand_enabled && cfg.file_relay_widget_enabled;
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            card1,
+            IconKind::Folder,
+            "开启文件中转站",
+            "把文件拖入灵动岛即可暂存路径并保持展开，拖出时直接搬运到新位置",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            if show_expand_dd { 174.0 } else { 88.0 },
+        );
+        let toggle = Rect {
+            x: card1.x + card1.w - 78.0,
+            y: card1.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        if show_expand_dd {
+            let w = self.dropdown_width(DropdownKind::FileRelayExpandMode, 140.0);
+            let dd_exp = Rect { x: toggle.x - 8.0 - w, y: card1.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
+            self.draw_inline_dropdown(
+                dd_exp,
+                DropdownKind::FileRelayExpandMode,
+                cfg.file_relay_expand_mode.label_zh(),
+                None,
+                theme,
+            );
+        }
+        self.zones.push(HitZone { id: ControlId::ToggleFileRelayWidget, rect: toggle });
+        draw_toggle(
+            &self.dc,
+            toggle,
+            cfg.file_relay_widget_enabled,
+            self.hovered == Some(ControlId::ToggleFileRelayWidget),
+            theme,
+        );
+        self.push_reset_btn(card1, ResetField::FileRelayWidgetEnabled, cfg, theme);
+
+        if !cfg.file_relay_widget_enabled {
+            self.max_scroll_y = 0.0;
+            self.scroll_y = 0.0;
+            return;
+        }
+
+        let mut y = card1.y + card1.h + 12.0;
+        let group_card = Rect { x: cx, y, w: cw, h: row_h * 2.0 };
+        draw_card(&self.dc, group_card, theme);
+
+        let r0 = Rect { x: cx, y, w: cw, h: row_h };
+        self.draw_dropdown_row(
+            r0,
+            IconKind::Style,
+            "灵动岛显示样式",
+            "选择收起时在灵动岛上展示的中转站形态",
+            DropdownKind::FileRelayStyle,
+            cfg.file_relay_style.label_zh(),
+            Some(ResetField::FileRelayStyle),
+            None,
+            cfg,
+            theme,
+        );
+
+        let r1 = Rect { x: cx, y: y + row_h, w: cw, h: row_h };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r1,
+            IconKind::Upload,
+            "拖出时优先移动文件",
+            "关闭后拖出文件默认改为复制，保留原位置文件不动",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            88.0,
+        );
+        let t_move = Rect {
+            x: r1.x + r1.w - 78.0,
+            y: r1.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        self.zones.push(HitZone { id: ControlId::ToggleFileRelayMoveOnDrag, rect: t_move });
+        draw_toggle(
+            &self.dc,
+            t_move,
+            cfg.file_relay_move_on_drag,
+            self.hovered == Some(ControlId::ToggleFileRelayMoveOnDrag),
+            theme,
+        );
+        self.push_reset_btn(r1, ResetField::FileRelayMoveOnDrag, cfg, theme);
+
+        y += group_card.h + 12.0;
+        self.render_widget_order_card(cx, y, cw, WidgetKind::FileRelay, cfg, theme);
         self.max_scroll_y = 0.0;
         self.scroll_y = 0.0;
     }

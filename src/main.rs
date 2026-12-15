@@ -6,6 +6,7 @@ mod config;
 mod desktop;
 mod display;
 mod drop;
+mod file_relay;
 mod gfx;
 mod island;
 mod logger;
@@ -772,6 +773,7 @@ unsafe extern "system" fn island_wndproc(
     let mut handled = false;
     let mut custom_result: Option<LRESULT> = None;
     let mut pending_menu: Option<Option<(i32, i32)>> = None;
+    let mut pending_drag_out: Option<(Vec<std::path::PathBuf>, bool)> = None;
 
     APP.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
@@ -827,7 +829,16 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_APP_FILE_DROP => {
-                app.island.on_file_drop_message();
+                app.island.on_file_drop_message(&app.cfg);
+                let snap = app.smtc.snapshot();
+                render_island(
+                    &mut app.island,
+                    &app.gpu,
+                    &app.cfg,
+                    &snap,
+                    &app.audio,
+                    app.active_lyric.as_deref(),
+                );
                 handled = true;
             }
             WM_WINDOWPOSCHANGING => {
@@ -1022,7 +1033,9 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_MOUSEMOVE => {
-                app.island.on_mouse_move(loword_i32(lparam), hiword_i32(lparam));
+                if let Some(paths) = app.island.on_mouse_move(loword_i32(lparam), hiword_i32(lparam)) {
+                    pending_drag_out = Some((paths, app.cfg.file_relay_move_on_drag));
+                }
                 app.island.apply_cursor(&app.cfg);
                 handled = true;
             }
@@ -1185,6 +1198,27 @@ unsafe extern "system" fn island_wndproc(
             _ => {}
         }
     });
+
+    if let Some((paths, allow_move)) = pending_drag_out {
+        let action = crate::drop::start_file_drag_out(&paths, allow_move)
+            .unwrap_or(crate::drop::DropAction::None);
+        APP.with(|cell| {
+            if let Ok(mut opt) = cell.try_borrow_mut() {
+                if let Some(app) = opt.as_mut() {
+                    app.island.on_file_drag_out_finished(&paths, action);
+                    let snap = app.smtc.snapshot();
+                    render_island(
+                        &mut app.island,
+                        &app.gpu,
+                        &app.cfg,
+                        &snap,
+                        &app.audio,
+                        app.active_lyric.as_deref(),
+                    );
+                }
+            }
+        });
+    }
 
     if let Some(anchor) = pending_menu {
         APP.with(|cell| {
