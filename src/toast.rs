@@ -100,7 +100,6 @@ impl Drop for AtomicFlagGuard {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct ToastNotification {
     pub id: u64,
     pub aumid: String,
@@ -113,7 +112,6 @@ pub struct ToastNotification {
     pub avatar: Option<Arc<AlbumArt>>,
     pub avatar_circle: bool,
     pub app_icon: Option<Arc<AlbumArt>>,
-    pub received_at: Instant,
 }
 
 pub struct ToastController {
@@ -249,7 +247,6 @@ fn emit_wechat_toast(
         avatar,
         avatar_circle: true,
         app_icon: None,
-        received_at: Instant::now(),
     };
     if let Ok(mut guard) = latest.lock() {
         *guard = Some(notif);
@@ -1105,7 +1102,6 @@ fn toast_worker_loop(
                     avatar,
                     avatar_circle,
                     app_icon,
-                    received_at: Instant::now(),
                 };
                 if let Ok(mut guard) = latest.lock() {
                     *guard = Some(notif);

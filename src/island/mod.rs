@@ -870,7 +870,6 @@ impl IslandWindow {
             if cfg.toast_enabled {
                 crate::toast::play_toast_sound(cfg.toast_sound, cfg.toast_volume_percent);
             }
-            let now = Instant::now();
             let id = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -887,7 +886,6 @@ impl IslandWindow {
                 avatar: None,
                 avatar_circle: false,
                 app_icon: None,
-                received_at: now,
             });
         }
     }

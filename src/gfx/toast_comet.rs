@@ -82,13 +82,20 @@ impl ToastCometRenderer {
         }
         let dev = &gpu.d3d_device;
         unsafe {
+            let (Ok(vs_bc), Ok(ps_bc)) = (
+                crate::gfx::decode_shader_bytecode(VS_BYTECODE),
+                crate::gfx::decode_shader_bytecode(PS_BYTECODE),
+            ) else {
+                self.pipeline_failed = true;
+                return false;
+            };
             let mut vs: Option<ID3D11VertexShader> = None;
             let mut ps: Option<ID3D11PixelShader> = None;
             if dev
-                .CreateVertexShader(VS_BYTECODE, None, Some(&mut vs))
+                .CreateVertexShader(&vs_bc, None, Some(&mut vs))
                 .is_err()
                 || dev
-                    .CreatePixelShader(PS_BYTECODE, None, Some(&mut ps))
+                    .CreatePixelShader(&ps_bc, None, Some(&mut ps))
                     .is_err()
             {
                 self.pipeline_failed = true;

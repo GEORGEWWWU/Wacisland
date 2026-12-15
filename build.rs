@@ -108,6 +108,31 @@ extern "system" {
         pp_code: *mut *mut D3DBlob,
         pp_error_msgs: *mut *mut D3DBlob,
     ) -> i32;
+    fn D3DStripShader(
+        p_shader_bytecode: *const core::ffi::c_void,
+        bytecode_length: usize,
+        u_strip_flags: u32,
+        pp_stripped_blob: *mut *mut D3DBlob,
+    ) -> i32;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlGetCompressionWorkSpaceSize(
+        compression_format_and_engine: u16,
+        compress_buffer_work_space_size: *mut u32,
+        compress_fragment_work_space_size: *mut u32,
+    ) -> i32;
+    fn RtlCompressBuffer(
+        compression_format_and_engine: u16,
+        uncompressed_buffer: *const u8,
+        uncompressed_buffer_size: u32,
+        compressed_buffer: *mut u8,
+        compressed_buffer_size: u32,
+        uncompressed_chunk_size: u32,
+        final_compressed_size: *mut u32,
+        work_space: *mut core::ffi::c_void,
+    ) -> i32;
 }
 
 fn compile_hlsl_shader(src_path: &Path, entry: &str, target: &str, out_path: &Path) {
@@ -159,14 +184,66 @@ fn compile_hlsl_shader(src_path: &Path, entry: &str, target: &str, out_path: &Pa
         }
     }
     assert!(!code.is_null(), "D3DCompile succeeded without bytecode blob");
-    let bytes = unsafe {
+    let raw = unsafe {
         let ptr = ((*(*code).vtbl).get_buffer_pointer)(code).cast::<u8>();
         let len = ((*(*code).vtbl).get_buffer_size)(code);
         let slice = core::slice::from_raw_parts(ptr, len).to_vec();
         ((*(*code).vtbl).release)(code);
         slice
     };
-    fs::write(out_path, bytes).expect("failed to write compiled shader .cso");
+    let stripped = strip_dxbc(&raw);
+    let packed = pack_shader_bytecode(&stripped);
+    fs::write(out_path, packed).expect("failed to write compiled shader .cso");
+}
+
+fn strip_dxbc(raw: &[u8]) -> Vec<u8> {
+    const STRIP_FLAGS: u32 = 0x0F; // REFLECTION | DEBUG_INFO | TEST_BLOBS | PRIVATE_DATA
+    let mut out_blob: *mut D3DBlob = core::ptr::null_mut();
+    let hr = unsafe { D3DStripShader(raw.as_ptr().cast(), raw.len(), STRIP_FLAGS, &mut out_blob) };
+    if hr >= 0 && !out_blob.is_null() {
+        unsafe {
+            let ptr = ((*(*out_blob).vtbl).get_buffer_pointer)(out_blob).cast::<u8>();
+            let len = ((*(*out_blob).vtbl).get_buffer_size)(out_blob);
+            let slice = core::slice::from_raw_parts(ptr, len).to_vec();
+            ((*(*out_blob).vtbl).release)(out_blob);
+            return slice;
+        }
+    }
+    raw.to_vec()
+}
+
+fn pack_shader_bytecode(raw: &[u8]) -> Vec<u8> {
+    const FMT_XPRESS_HUFF_MAX: u16 = 0x0004 | 0x0100;
+    let (mut ws_sz, mut frag_sz) = (0u32, 0u32);
+    let st = unsafe { RtlGetCompressionWorkSpaceSize(FMT_XPRESS_HUFF_MAX, &mut ws_sz, &mut frag_sz) };
+    if st == 0 && ws_sz > 0 {
+        let mut ws = vec![0u8; ws_sz as usize];
+        let mut comp = vec![0u8; raw.len() + 4096];
+        let mut comp_sz = 0u32;
+        let st = unsafe {
+            RtlCompressBuffer(
+                FMT_XPRESS_HUFF_MAX,
+                raw.as_ptr(),
+                raw.len() as u32,
+                comp.as_mut_ptr(),
+                comp.len() as u32,
+                4096,
+                &mut comp_sz,
+                ws.as_mut_ptr().cast(),
+            )
+        };
+        if st == 0 && (comp_sz as usize) + 5 < raw.len() {
+            let mut out = Vec::with_capacity(5 + comp_sz as usize);
+            out.push(1u8);
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(&comp[..comp_sz as usize]);
+            return out;
+        }
+    }
+    let mut out = Vec::with_capacity(1 + raw.len());
+    out.push(0u8);
+    out.extend_from_slice(raw);
+    out
 }
 
 // Keep source SVGs standalone. Embed their identical root just once in the EXE.

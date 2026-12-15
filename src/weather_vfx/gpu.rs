@@ -59,8 +59,9 @@ impl WeatherVfxPipeline {
             let rs_d = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, ScissorEnable: true.into(), DepthClipEnable: false.into(), ..Default::default() };
             let mut bl_d = D3D11_BLEND_DESC::default();
             bl_d.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC { BlendEnable: false.into(), RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8, ..Default::default() };
+            let vs_bc = crate::gfx::decode_shader_bytecode(VS_BYTECODE)?;
             Ok(Self {
-                vs: create_out(|o| dev.CreateVertexShader(VS_BYTECODE, None, Some(o)))?,
+                vs: create_out(|o| dev.CreateVertexShader(&vs_bc, None, Some(o)))?,
                 ps: None,
                 cbuffer: create_out(|o| dev.CreateBuffer(&cb_d, None, Some(o)))?,
                 sampler: create_out(|o| dev.CreateSamplerState(&sm_d, Some(o)))?,
@@ -73,7 +74,8 @@ impl WeatherVfxPipeline {
     fn ensure_ps(&mut self, gpu: &GpuContext, grp: usize) -> Result<()> {
         if self.ps.as_ref().is_some_and(|(g, _)| *g == grp) { return Ok(()); }
         self.ps = None;
-        let ps = unsafe { create_out(|o| gpu.d3d_device.CreatePixelShader(PS_BYTECODES[grp], None, Some(o)))? };
+        let ps_bc = crate::gfx::decode_shader_bytecode(PS_BYTECODES[grp])?;
+        let ps = unsafe { create_out(|o| gpu.d3d_device.CreatePixelShader(&ps_bc, None, Some(o)))? };
         self.ps = Some((grp, ps));
         gpu.trim_gpu_memory();
         Ok(())

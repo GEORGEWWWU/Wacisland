@@ -132,12 +132,14 @@ struct GlassPipeline {
 impl GlassPipeline {
     fn new(device: &ID3D11Device) -> Result<Self> {
         unsafe {
+            let vs_bc = crate::gfx::decode_shader_bytecode(VS_BYTECODE)?;
             let mut vs: Option<ID3D11VertexShader> = None;
-            device.CreateVertexShader(VS_BYTECODE, None, Some(&mut vs))?;
+            device.CreateVertexShader(&vs_bc, None, Some(&mut vs))?;
             let vs = vs.unwrap();
 
+            let ps_bc = crate::gfx::decode_shader_bytecode(PS_BYTECODE)?;
             let mut ps: Option<ID3D11PixelShader> = None;
-            device.CreatePixelShader(PS_BYTECODE, None, Some(&mut ps))?;
+            device.CreatePixelShader(&ps_bc, None, Some(&mut ps))?;
             let ps = ps.unwrap();
 
             let cb_desc = D3D11_BUFFER_DESC {

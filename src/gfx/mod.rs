@@ -637,6 +637,59 @@ pub fn get_process_memory_mb() -> (f32, f32) {
     (0.0, 0.0)
 }
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlGetCompressionWorkSpaceSize(
+        compression_format_and_engine: u16,
+        compress_buffer_work_space_size: *mut u32,
+        compress_fragment_work_space_size: *mut u32,
+    ) -> i32;
+    fn RtlDecompressBufferEx(
+        compression_format: u16,
+        uncompressed_buffer: *mut u8,
+        uncompressed_buffer_size: u32,
+        compressed_buffer: *const u8,
+        compressed_buffer_size: u32,
+        final_uncompressed_size: *mut u32,
+        work_space: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+pub(crate) fn decode_shader_bytecode(blob: &[u8]) -> Result<Vec<u8>> {
+    match blob.first().copied() {
+        Some(0) => Ok(blob[1..].to_vec()),
+        Some(1) if blob.len() > 5 => {
+            const FMT_XPRESS_HUFF: u16 = 0x0004;
+            let orig_len = u32::from_le_bytes([blob[1], blob[2], blob[3], blob[4]]) as usize;
+            let (mut ws_sz, mut frag_sz) = (0u32, 0u32);
+            let st = unsafe { RtlGetCompressionWorkSpaceSize(FMT_XPRESS_HUFF, &mut ws_sz, &mut frag_sz) };
+            if st != 0 || frag_sz == 0 {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
+            let mut ws = vec![0u8; frag_sz as usize];
+            let mut out = vec![0u8; orig_len];
+            let mut final_sz = 0u32;
+            let st = unsafe {
+                RtlDecompressBufferEx(
+                    FMT_XPRESS_HUFF,
+                    out.as_mut_ptr(),
+                    orig_len as u32,
+                    blob[5..].as_ptr(),
+                    (blob.len() - 5) as u32,
+                    &mut final_sz,
+                    ws.as_mut_ptr().cast(),
+                )
+            };
+            if st == 0 && final_sz as usize == orig_len {
+                Ok(out)
+            } else {
+                Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+            }
+        }
+        _ => Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)),
+    }
+}
+
 #[cfg(test)]
 mod ui_font_tests {
     use super::*;

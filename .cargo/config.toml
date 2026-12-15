@@ -1,7 +1,7 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = [
     "-C", "link-arg=/OPT:REF",
-    "-C", "link-arg=/OPT:ICF",
+    "-C", "link-arg=/OPT:ICF=10",
     "-C", "link-arg=/DEBUG:NONE",
     "-C", "link-arg=/NOVCFEATURE",
     "-C", "link-arg=/NOCOFFGRPINFO",
