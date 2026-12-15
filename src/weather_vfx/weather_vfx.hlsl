@@ -246,21 +246,26 @@ float4 eval_snow(VfxCtx c, float blizz) {
     return float4(add_pm(col, accent_col.rgb * (tf * accent_col.a * c.fade * lerp(0.35, 1.0, c.bg_protect)), c.out_a), c.out_a);
 }
 
-// 大風／強風／颱風（15）：疾走橫拉碎雲 ＋ 流動正弦氣流風帶 ＋ 細銳風切亮線
+// 大風／強風／颱風（15）：壓低疾走厚雲 ＋ 長幅平行柔光風壓波 ＋ 橫吹低空水霧層
 float4 eval_windy(VfxCtx c) {
     float3 col = tint_pm(c.rgb, lerp(sky_top.rgb, sky_bot.rgb, c.uv_n.y), sky_top.a * c.bg_protect * c.fade, c.out_a);
-    float2 cp = float2(c.uv_n.x * c.aspect * 0.88, c.uv_n.y * 2.25);
-    float cf = sample_cloud(cp + float2(3.1, 1.2), c.t, cloud_cfg.x, cloud_cfg.z);
-    float2 cn = sample_cloud_lit(cp * float2(1.12, 1.28) + float2(9.4, 3.8), c.t, cloud_cfg.y, cloud_cfg.w, float2(0.14, -0.05));
-    float lit = saturate((cn.x - cn.y) * 2.5 + 0.44);
-    col = tint_pm(col, lerp(cloud_lo.rgb, cloud_hi.rgb, lit), saturate(cf * 0.48 + cn.x * 0.72) * smoothstep(1.05, 0.04, c.uv_n.y) * cloud_hi.a * c.bg_protect * c.fade, c.out_a);
-    float st1 = sin(c.uv_n.x * 5.2 + c.t * 2.4 + fbm2(float2(c.uv_n.x * 2.2 + c.t * 0.55, c.uv_n.y * 3.0)) * 2.0);
-    float band1 = exp(-sq((c.uv_n.y - (0.30 + 0.07 * st1)) / 0.040)) * smoothstep(0.0, 0.35, sin(c.uv_n.x * 3.4 + c.t * 2.8) * 0.5 + 0.5);
-    float st2 = sin(c.uv_n.x * 6.8 + c.t * 3.1 + 2.1);
-    float band2 = exp(-sq((c.uv_n.y - (0.64 + 0.06 * st2)) / 0.034)) * smoothstep(0.1, 0.65, sin(c.uv_n.x * 4.2 + c.t * 3.4 + 1.4) * 0.5 + 0.5);
-    float sharp = exp(-sq((c.uv_n.y - (0.46 + 0.05 * sin(c.uv_n.x * 7.5 + c.t * 3.8 + 0.7))) / 0.014)) * smoothstep(0.25, 0.85, sin(c.uv_n.x * 5.0 + c.t * 4.2) * 0.5 + 0.5);
-    float rim = exp(-c.d_in * 0.42) * (0.14 + 0.14 * smoothstep(0.0, 1.0, sin(c.uv_n.x * 4.0 + c.t * 3.2) * 0.5 + 0.5));
-    return float4(add_pm(col, accent_col.rgb * (((band1 * 0.34 + band2 * 0.24 + sharp * 0.28) * lerp(0.42, 1.0, c.bg_protect) + rim) * accent_col.a * c.fade) + dither8(c.dip_pos, c.t), c.out_a), c.out_a);
+    // 壓低厚雲牆：大幅水平動態拉伸，高速自右向左奔湧
+    float2 cp = float2(c.uv_n.x * c.aspect * 0.52, c.uv_n.y * 2.75);
+    float cf = sample_cloud(cp + float2(2.4, 0.9), c.t, cloud_cfg.x, cloud_cfg.z);
+    float2 cn = sample_cloud_lit(cp * float2(1.08, 1.25) + float2(8.6, 3.2), c.t, cloud_cfg.y, cloud_cfg.w, float2(0.16, -0.06));
+    float lit = saturate((cn.x - cn.y) * 2.4 + 0.36);
+    col = tint_pm(col, lerp(cloud_lo.rgb, cloud_hi.rgb, lit), saturate(cf * 0.56 + cn.x * 0.78) * smoothstep(1.02, 0.02, c.uv_n.y) * cloud_hi.a * c.bg_protect * c.fade, c.out_a);
+    // 長幅平行風壓波（微斜 10° 橫掃大氣霧帶，柔和寬幅，絕非彎曲線條）
+    float sy = c.uv_n.y - (c.uv_n.x - 0.5) * 0.16;
+    float gust = fbm2(float2(c.uv_n.x * c.aspect * 0.85 + c.t * 0.72, sy * 4.2));
+    float w1 = exp(-sq((sy - 0.24) / 0.085)) * smoothstep(0.28, 0.76, gust);
+    float w2 = exp(-sq((sy - 0.54) / 0.095)) * smoothstep(0.24, 0.78, fbm2(float2(c.uv_n.x * c.aspect * 0.95 + c.t * 0.92 + 5.1, sy * 3.6)));
+    float w3 = exp(-sq((sy - 0.82) / 0.090)) * smoothstep(0.32, 0.80, gust) * 0.65;
+    float mist = smoothstep(0.34, 0.84, fbm2(float2(c.uv_n.x * c.aspect * 1.15 + c.t * 1.15, c.uv_n.y * 5.8))) * 0.18;
+    // 迎風面（右側＋頂緣）冷青風壓邊緣光暈
+    float rim = exp(-c.d_in * 0.38) * (0.16 + 0.18 * smoothstep(0.35, 1.0, c.uv_n.x));
+    float wave = (w1 * 0.34 + w2 * 0.30 + w3 * 0.22 + mist) * lerp(0.22, 1.0, c.bg_protect);
+    return float4(add_pm(col, accent_col.rgb * ((wave + rim) * accent_col.a * c.fade) + dither8(c.dip_pos, c.t), c.out_a), c.out_a);
 }
 
 // 晴日（0）/ 晴夜（1）/ 多雲日夜＆陰天（2..4）/ 霧霾（5）
@@ -351,8 +356,9 @@ float4 eval_fog(VfxCtx c, float mode) {
     float cc = 1.0 - 0.52 * exp(-length((c.uv_n - float2(0.42, 0.46)) * float2(1.4, 1.9)));
     float dh = exp(-length((c.uv_n - float2(0.70, 0.14)) * float2(c.aspect * 0.65, 1.15)) * (is_haze ? 1.45 : 1.10));
     float sand_grain = is_sand ? (hash12(floor(c.dip_pos * 1.2) + float2(floor(c.t * 24.0) * 3.7, 11.1)) - 0.5) * 0.055 * c.fade : 0.0;
+    float sand_wave = is_sand ? (exp(-sq((c.uv_n.y - (c.uv_n.x - 0.5) * 0.14 - 0.36) / 0.095)) + exp(-sq((c.uv_n.y - (c.uv_n.x - 0.5) * 0.14 - 0.68) / 0.10)) * 0.75) * smoothstep(0.28, 0.78, fm) * 0.24 * lerp(0.25, 1.0, c.bg_protect) : 0.0;
     float haze_bot = is_haze ? lerp(1.0, 0.45, smoothstep(0.68, 0.96, c.uv_n.y)) : 1.0;
-    return float4(add_pm(col, max(fc * (((fd * 0.10 + lb * 0.05) * cc * c.fade + bm * sky_bot.a) * haze_bot) + cloud_hi.rgb * (dh * cloud_hi.a * c.bg_protect * c.fade) + accent_col.rgb * ((motes + max(sand_grain, 0.0)) * accent_col.a * c.fade) + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
+    return float4(add_pm(col, max(fc * (((fd * 0.10 + lb * 0.05) * cc * c.fade + bm * sky_bot.a) * haze_bot) + cloud_hi.rgb * ((dh * cloud_hi.a * c.bg_protect + sand_wave) * c.fade) + accent_col.rgb * ((motes + max(sand_grain, 0.0)) * accent_col.a * c.fade) + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
 }
 
 bool init_ctx(float4 pos, out float4 bc, out VfxCtx c) {
