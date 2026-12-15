@@ -2455,7 +2455,7 @@ impl WidgetRenderer {
         )?;
         let fmt_exp_right_sub = gpu.create_text_format(
             font,
-            9.6,
+            10.6,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2463,7 +2463,7 @@ impl WidgetRenderer {
         )?;
         let fmt_exp_tiny_center = gpu.create_text_format(
             font,
-            9.2,
+            10.2,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2471,7 +2471,7 @@ impl WidgetRenderer {
         )?;
         let fmt_exp_tiny_left = gpu.create_text_format(
             font,
-            9.4,
+            10.5,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2479,7 +2479,7 @@ impl WidgetRenderer {
         )?;
         let fmt_exp_sub = gpu.create_text_format(
             font,
-            10.0,
+            11.0,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -3420,120 +3420,120 @@ impl WidgetRenderer {
         let fg = primary_text_color(is_dark, alpha);
         let fg_sub = secondary_text_color(is_dark, alpha);
         let fg_muted = if is_dark {
-            rgba(0.60, 0.64, 0.72, 0.68 * alpha)
+            rgba(0.60, 0.64, 0.72, 0.72 * alpha)
         } else {
-            rgba(0.42, 0.45, 0.52, 0.72 * alpha)
+            rgba(0.42, 0.45, 0.52, 0.76 * alpha)
         };
-        let card_bg = if is_dark {
-            rgba(1.0, 1.0, 1.0, 0.048 * alpha)
+        let row_hover_bg = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.068 * alpha)
         } else {
-            rgba(0.0, 0.0, 0.0, 0.042 * alpha)
+            rgba(0.0, 0.0, 0.0, 0.055 * alpha)
         };
-        let card_hover_bg = if is_dark {
-            rgba(1.0, 1.0, 1.0, 0.092 * alpha)
-        } else {
-            rgba(0.0, 0.0, 0.0, 0.078 * alpha)
-        };
-        let track_col = if is_dark {
+        let icon_btn_bg = if is_dark {
             rgba(1.0, 1.0, 1.0, 0.095 * alpha)
         } else {
-            rgba(0.0, 0.0, 0.0, 0.085 * alpha)
+            rgba(0.0, 0.0, 0.0, 0.075 * alpha)
+        };
+        let track_col = if is_dark {
+            rgba(1.0, 1.0, 1.0, 0.105 * alpha)
+        } else {
+            rgba(0.0, 0.0, 0.0, 0.095 * alpha)
         };
 
-        let pad_x = 14.0f32;
+        let pad_x = 16.0f32;
         let left = pill.x + pad_x;
         let right = pill.x + pill.w - pad_x;
         let body_w = (right - left).max(160.0);
 
         // ---- Header Zone: y = 12..36 (strictly stops before settings gear at pill.w - 44.0) ----
-        let hdr_y = pill.y + 13.0;
-        let hdr_h = 22.0f32;
-        let hdr_right_limit = pill.x + pill.w - 44.0;
+        // Right side uses 24x24 circular icon buttons matching the settings gear — zero text buttons.
+        let icon_sz = 24.0f32;
+        let icon_y = pill.y + 12.0;
+        let hdr_right_limit = pill.x + pill.w - 42.0;
 
-        // Right-aligned compact action chips in header (Refresh + optional View toggle)
-        let refresh_w = 42.0f32;
         let refresh_r = Rect {
-            x: hdr_right_limit - refresh_w,
-            y: hdr_y,
-            w: refresh_w,
-            h: hdr_h,
+            x: hdr_right_limit - icon_sz,
+            y: icon_y,
+            w: icon_sz,
+            h: icon_sz,
         };
         let is_refresh_hov = hover == AiQuotaHit::Refresh;
-        let refresh_bg = if is_refresh_hov { card_hover_bg } else { card_bg };
-        unsafe {
-            brush.SetColor(&refresh_bg);
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: refresh_r.x,
-                        top: refresh_r.y,
-                        right: refresh_r.x + refresh_r.w,
-                        bottom: refresh_r.y + refresh_r.h,
-                    },
-                    radiusX: 7.0,
-                    radiusY: 7.0,
-                },
-                brush,
-            );
-        }
-        self.draw_direct_text(
-            dc,
-            if ai.refreshing { "刷新中" } else { "刷新" },
-            &self.fmt_clock_chip,
-            refresh_r,
-            brush,
-            if is_refresh_hov { fg } else { fg_sub },
-        );
-        layout.push(AiQuotaHit::Refresh, refresh_r);
-
-        let mut tabs_max_right = refresh_r.x - 6.0;
-        if ai.platforms.len() >= 2 {
-            let toggle_w = 42.0f32;
-            let toggle_r = Rect {
-                x: refresh_r.x - 5.0 - toggle_w,
-                y: hdr_y,
-                w: toggle_w,
-                h: hdr_h,
-            };
-            let is_tog_hov = hover == AiQuotaHit::ToggleLayout;
+        if is_refresh_hov || ai.refreshing {
             unsafe {
-                brush.SetColor(&if is_tog_hov { card_hover_bg } else { card_bg });
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: toggle_r.x,
-                            top: toggle_r.y,
-                            right: toggle_r.x + toggle_r.w,
-                            bottom: toggle_r.y + toggle_r.h,
+                brush.SetColor(&icon_btn_bg);
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: refresh_r.x + icon_sz * 0.5,
+                            y: refresh_r.y + icon_sz * 0.5,
                         },
-                        radiusX: 7.0,
-                        radiusY: 7.0,
+                        radiusX: icon_sz * 0.5,
+                        radiusY: icon_sz * 0.5,
                     },
                     brush,
                 );
             }
-            let lbl = match cfg.ai_quota_expanded_style {
-                AiExpandedStyle::DetailCards => "总览",
-                AiExpandedStyle::OverviewList => "详情",
+        }
+        let svg_primary_rgb: u32 = if is_dark { 0xFAFAFC } else { 0x14171C };
+        let svg_sub_rgb: u32 = if is_dark { 0xC7CFD9 } else { 0x4D5466 };
+        self.weather_svg.borrow_mut().draw(
+            dc,
+            crate::gfx::svg::IconKind::Update,
+            refresh_r.x + icon_sz * 0.5,
+            refresh_r.y + icon_sz * 0.5,
+            13.0,
+            if is_refresh_hov { svg_primary_rgb } else { svg_sub_rgb },
+            (if ai.refreshing { 0.55 } else { 0.90 }) * alpha,
+        );
+        layout.push(AiQuotaHit::Refresh, refresh_r);
+
+        let mut hdr_left_max = refresh_r.x - 8.0;
+        if ai.platforms.len() >= 2 {
+            let toggle_r = Rect {
+                x: refresh_r.x - 4.0 - icon_sz,
+                y: icon_y,
+                w: icon_sz,
+                h: icon_sz,
             };
-            self.draw_direct_text(
+            let is_tog_hov = hover == AiQuotaHit::ToggleLayout;
+            let is_overview = cfg.ai_quota_expanded_style == AiExpandedStyle::OverviewList;
+            if is_tog_hov || is_overview {
+                unsafe {
+                    brush.SetColor(&icon_btn_bg);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: toggle_r.x + icon_sz * 0.5,
+                                y: toggle_r.y + icon_sz * 0.5,
+                            },
+                            radiusX: icon_sz * 0.5,
+                            radiusY: icon_sz * 0.5,
+                        },
+                        brush,
+                    );
+                }
+            }
+            self.weather_svg.borrow_mut().draw(
                 dc,
-                lbl,
-                &self.fmt_clock_chip,
-                toggle_r,
-                brush,
-                if is_tog_hov { fg } else { fg_sub },
+                crate::gfx::svg::IconKind::Layout,
+                toggle_r.x + icon_sz * 0.5,
+                toggle_r.y + icon_sz * 0.5,
+                13.0,
+                if is_tog_hov || is_overview { svg_primary_rgb } else { svg_sub_rgb },
+                0.90 * alpha,
             );
             layout.push(AiQuotaHit::ToggleLayout, toggle_r);
-            tabs_max_right = toggle_r.x - 6.0;
+            hdr_left_max = toggle_r.x - 8.0;
         }
 
-        // Left side of header: Platform switcher pills (or module title when empty / Overview)
+        // Left side of header:
+        // - Overview / Empty: clean title
+        // - Detail: active platform name + inline plan badge (non-button), followed by buttonless text switches for other platforms
         if ai.platforms.is_empty() || cfg.ai_quota_expanded_style == AiExpandedStyle::OverviewList {
             let title = if ai.platforms.is_empty() {
                 "Agent 监控"
             } else {
-                "Agent 平台总览"
+                "Agent 总览"
             };
             self.draw_direct_text(
                 dc,
@@ -3541,91 +3541,115 @@ impl WidgetRenderer {
                 &self.fmt_exp_hdr_bold,
                 Rect {
                     x: left,
-                    y: pill.y + 12.0,
-                    w: (tabs_max_right - left).max(60.0),
-                    h: 24.0,
+                    y: icon_y,
+                    w: (hdr_left_max - left).max(60.0),
+                    h: icon_sz,
                 },
                 brush,
                 fg,
             );
-        } else {
-            let mut tx = left;
-            for (i, plat) in ai.platforms.iter().enumerate().take(4) {
-                let label = plat.kind.display_name();
-                let label_w = self
-                    .measure_text_width(label, &self.fmt_clock_chip, 96.0)
-                    .ceil();
-                let pill_w = (label_w + 16.0).clamp(44.0, 96.0);
-                if tx + pill_w > tabs_max_right {
-                    break;
-                }
-                let r = Rect {
-                    x: tx,
-                    y: hdr_y,
-                    w: pill_w,
-                    h: hdr_h,
-                };
-                let selected = i == ai.selected_platform;
-                let hovered = hover == AiQuotaHit::SelectPlatform(i);
-                let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
-                let bg = if selected {
-                    rgba(ar, ag, ab, if is_dark { 0.22 * alpha } else { 0.16 * alpha })
-                } else if hovered {
-                    card_hover_bg
-                } else {
-                    card_bg
-                };
-                let tc = if selected {
-                    rgba(ar, ag, ab, alpha)
-                } else if hovered {
-                    fg
-                } else {
-                    fg_sub
+        } else if let Some(plat) = ai.active_platform() {
+            let mut cur_x = left;
+            let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
+            let name = plat.kind.display_name();
+            let name_w = self
+                .measure_text_width(name, &self.fmt_exp_hdr_bold, 130.0)
+                .ceil();
+            self.draw_direct_text(
+                dc,
+                name,
+                &self.fmt_exp_hdr_bold,
+                Rect {
+                    x: cur_x,
+                    y: icon_y,
+                    w: (name_w + 2.0).min((hdr_left_max - cur_x).max(40.0)),
+                    h: icon_sz,
+                },
+                brush,
+                fg,
+            );
+            cur_x += name_w + 6.0;
+
+            // Inline membership tier tag right after platform name (non-button label)
+            if !plat.plan_badge.is_empty() && cur_x + 30.0 < hdr_left_max {
+                let bw = (self
+                    .measure_text_width(&plat.plan_badge, &self.fmt_exp_tiny_center, 58.0)
+                    .ceil()
+                    + 10.0)
+                    .clamp(28.0, 58.0);
+                let br = Rect {
+                    x: cur_x,
+                    y: icon_y + 4.0,
+                    w: bw,
+                    h: 16.0,
                 };
                 unsafe {
-                    brush.SetColor(&bg);
+                    brush.SetColor(&rgba(ar, ag, ab, if is_dark { 0.18 * alpha } else { 0.13 * alpha }));
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
-                                left: r.x,
-                                top: r.y,
-                                right: r.x + r.w,
-                                bottom: r.y + r.h,
+                                left: br.x,
+                                top: br.y,
+                                right: br.x + br.w,
+                                bottom: br.y + br.h,
                             },
-                            radiusX: 7.0,
-                            radiusY: 7.0,
+                            radiusX: 5.0,
+                            radiusY: 5.0,
                         },
                         brush,
                     );
                 }
-                self.draw_direct_text(dc, label, &self.fmt_clock_chip, r, brush, tc);
+                self.draw_direct_text(
+                    dc,
+                    &plat.plan_badge,
+                    &self.fmt_exp_tiny_center,
+                    br,
+                    brush,
+                    rgba(ar, ag, ab, alpha),
+                );
+                cur_x += bw + 10.0;
+            } else {
+                cur_x += 4.0;
+            }
+
+            // Buttonless text-only platform switcher for other detected platforms
+            for (i, other) in ai.platforms.iter().enumerate() {
+                if i == ai.selected_platform {
+                    continue;
+                }
+                let tag = other.kind.short_tag();
+                let tw = self
+                    .measure_text_width(tag, &self.fmt_exp_tiny_left, 56.0)
+                    .ceil();
+                if cur_x + tw + 4.0 > hdr_left_max {
+                    break;
+                }
+                let r = Rect {
+                    x: cur_x,
+                    y: icon_y + 2.0,
+                    w: tw + 4.0,
+                    h: 20.0,
+                };
+                let hovered = hover == AiQuotaHit::SelectPlatform(i);
+                self.draw_direct_text(
+                    dc,
+                    tag,
+                    &self.fmt_exp_tiny_left,
+                    r,
+                    brush,
+                    if hovered { fg } else { fg_muted },
+                );
                 layout.push(AiQuotaHit::SelectPlatform(i), r);
-                tx += pill_w + 5.0;
+                cur_x += tw + 10.0;
             }
         }
 
-        // ---- Body Zone: y = 42..pill.h - 14 ----
+        // ---- Body Zone: y = 42..pill.h - 14 (Zero nested containers — open pure flat layout) ----
         let body_top = pill.y + 42.0;
         let body_bottom = pill.y + pill.h - 14.0;
         let body_h = (body_bottom - body_top).max(60.0);
 
         if ai.platforms.is_empty() {
-            unsafe {
-                brush.SetColor(&card_bg);
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left,
-                            top: body_top + 4.0,
-                            right,
-                            bottom: body_bottom,
-                        },
-                        radiusX: 12.0,
-                        radiusY: 12.0,
-                    },
-                    brush,
-                );
-            }
             let title = if ai.refreshing {
                 "正在自动扫描本机 Agent 平台…"
             } else {
@@ -3636,9 +3660,9 @@ impl WidgetRenderer {
                 title,
                 &self.fmt_exp_sub,
                 Rect {
-                    x: left + 14.0,
-                    y: body_top + 32.0,
-                    w: body_w - 28.0,
+                    x: left,
+                    y: body_top + 28.0,
+                    w: body_w,
                     h: 22.0,
                 },
                 brush,
@@ -3649,9 +3673,9 @@ impl WidgetRenderer {
                 "支持自动识别 Antigravity、Codex、Claude、WorkBuddy、Cursor，无需手动绑定",
                 &self.fmt_exp_tiny_left,
                 Rect {
-                    x: left + 14.0,
-                    y: body_top + 58.0,
-                    w: body_w - 28.0,
+                    x: left,
+                    y: body_top + 56.0,
+                    w: body_w,
                     h: 20.0,
                 },
                 brush,
@@ -3664,8 +3688,8 @@ impl WidgetRenderer {
             let max_visible = 3usize;
             layout.max_scroll = ai.platforms.len().saturating_sub(max_visible);
             let start = ai.list_scroll.min(layout.max_scroll);
-            let row_gap = 5.0f32;
-            let row_h = ((body_h - row_gap * 2.0) / max_visible as f32).clamp(32.0, 38.0);
+            let row_gap = 4.0f32;
+            let row_h = ((body_h - row_gap * 2.0) / max_visible as f32).clamp(34.0, 38.0);
             for (vis_idx, (idx, plat)) in ai
                 .platforms
                 .iter()
@@ -3676,27 +3700,29 @@ impl WidgetRenderer {
             {
                 let ry = body_top + vis_idx as f32 * (row_h + row_gap);
                 let row_r = Rect {
-                    x: left,
+                    x: left - 6.0,
                     y: ry,
-                    w: body_w,
+                    w: body_w + 12.0,
                     h: row_h,
                 };
                 let hovered = hover == AiQuotaHit::SelectPlatform(idx);
-                unsafe {
-                    brush.SetColor(&if hovered { card_hover_bg } else { card_bg });
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: row_r.x,
-                                top: row_r.y,
-                                right: row_r.x + row_r.w,
-                                bottom: row_r.y + row_r.h,
+                if hovered {
+                    unsafe {
+                        brush.SetColor(&row_hover_bg);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: row_r.x,
+                                    top: row_r.y,
+                                    right: row_r.x + row_r.w,
+                                    bottom: row_r.y + row_r.h,
+                                },
+                                radiusX: 9.0,
+                                radiusY: 9.0,
                             },
-                            radiusX: 10.0,
-                            radiusY: 10.0,
-                        },
-                        brush,
-                    );
+                            brush,
+                        );
+                    }
                 }
                 let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
                 let cy = ry + row_h * 0.5;
@@ -3704,7 +3730,7 @@ impl WidgetRenderer {
                     brush.SetColor(&rgba(ar, ag, ab, alpha));
                     dc.FillEllipse(
                         &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: left + 12.0, y: cy },
+                            point: D2D_POINT_2F { x: left + 4.0, y: cy },
                             radiusX: 3.2,
                             radiusY: 3.2,
                         },
@@ -3712,7 +3738,7 @@ impl WidgetRenderer {
                     );
                 }
 
-                let name_x = left + 22.0;
+                let name_x = left + 14.0;
                 let name_lbl = if plat.plan_badge.is_empty() {
                     plat.kind.display_name().to_string()
                 } else {
@@ -3725,7 +3751,7 @@ impl WidgetRenderer {
                     Rect {
                         x: name_x,
                         y: ry + 4.0,
-                        w: 118.0,
+                        w: 122.0,
                         h: row_h - 8.0,
                     },
                     brush,
@@ -3737,13 +3763,12 @@ impl WidgetRenderer {
                     let frac = bucket.effective_fraction(now_epoch, plat.is_cached());
                     let tone = bucket.tone(now_epoch, plat.is_cached());
                     let (tr, tg, tb) = tone.rgb(is_dark);
-                    let bar_x = left + 144.0;
-                    let bar_w = (body_w - 246.0).max(56.0);
-                    let bar_y = cy - 2.5;
+                    let bar_x = left + 140.0;
+                    let bar_w = (body_w - 244.0).max(52.0);
                     self.draw_quota_progress_bar(
                         dc,
                         brush,
-                        Rect { x: bar_x, y: bar_y, w: bar_w, h: 5.0 },
+                        Rect { x: bar_x, y: cy - 2.5, w: bar_w, h: 5.0 },
                         frac,
                         track_col,
                         rgba(tr, tg, tb, alpha),
@@ -3757,11 +3782,11 @@ impl WidgetRenderer {
                     self.draw_direct_text(
                         dc,
                         &val_txt,
-                        &self.fmt_exp_right_sub,
+                        &self.fmt_single_trail,
                         Rect {
                             x: bar_x + bar_w + 6.0,
                             y: ry + 4.0,
-                            w: (right - 10.0 - (bar_x + bar_w + 6.0)).max(54.0),
+                            w: (right - (bar_x + bar_w + 6.0)).max(58.0),
                             h: row_h - 8.0,
                         },
                         brush,
@@ -3778,9 +3803,9 @@ impl WidgetRenderer {
                         note,
                         &self.fmt_exp_right_sub,
                         Rect {
-                            x: left + 144.0,
+                            x: left + 140.0,
                             y: ry + 4.0,
-                            w: (body_w - 154.0).max(80.0),
+                            w: (body_w - 140.0).max(80.0),
                             h: row_h - 8.0,
                         },
                         brush,
@@ -3792,102 +3817,66 @@ impl WidgetRenderer {
             return;
         }
 
-        // ---- DetailCards Layout (Default) ----
+        // ---- DetailCards Layout (Open Flat — Zero Nested Containers, High-Weight Hero %) ----
         let Some(plat) = ai.active_platform() else {
             return;
         };
         let g_idx = ai.selected_group;
         let (pace_lbl, pace_tone) = plat.pace_label(g_idx, now_epoch);
         let (pr, pg, pb) = pace_tone.rgb(is_dark);
+        let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
 
-        // Sub-header row: y = 44..64 (Account / Plan badge + optional Model Group switcher + Pace status)
-        let sub_y = body_top + 1.0;
-        let sub_h = 20.0f32;
-        let mut info_x = left;
-        if !plat.plan_badge.is_empty() {
-            let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
-            let bw = (self
-                .measure_text_width(&plat.plan_badge, &self.fmt_clock_chip, 64.0)
-                .ceil()
-                + 12.0)
-                .clamp(32.0, 68.0);
-            let br = Rect {
-                x: info_x,
-                y: sub_y + 1.0,
-                w: bw,
-                h: 18.0,
-            };
-            unsafe {
-                brush.SetColor(&rgba(ar, ag, ab, if is_dark { 0.18 * alpha } else { 0.14 * alpha }));
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: br.x,
-                            top: br.y,
-                            right: br.x + br.w,
-                            bottom: br.y + br.h,
-                        },
-                        radiusX: 6.0,
-                        radiusY: 6.0,
-                    },
-                    brush,
-                );
-            }
-            self.draw_direct_text(dc, &plat.plan_badge, &self.fmt_clock_chip, br, brush, rgba(ar, ag, ab, alpha));
-            info_x += bw + 6.0;
-        }
-
+        // Minimal context row (y = 42..60): buttonless text model-group tabs (left) + pace status (right)
+        let sub_y = body_top;
+        let sub_h = 18.0f32;
         if plat.groups.len() >= 2 {
+            let mut gx = left;
             for (gi, grp) in plat.groups.iter().enumerate() {
-                let gw = (self
-                    .measure_text_width(&grp.label, &self.fmt_clock_chip, 70.0)
-                    .ceil()
-                    + 14.0)
-                    .clamp(44.0, 74.0);
+                let gw = self
+                    .measure_text_width(&grp.label, &self.fmt_exp_sub, 72.0)
+                    .ceil();
                 let gr = Rect {
-                    x: info_x,
-                    y: sub_y + 1.0,
-                    w: gw,
-                    h: 18.0,
+                    x: gx,
+                    y: sub_y,
+                    w: gw + 4.0,
+                    h: sub_h,
                 };
                 let sel = gi == g_idx;
                 let hov = hover == AiQuotaHit::SelectGroup(gi);
-                unsafe {
-                    brush.SetColor(&if sel {
-                        if is_dark {
-                            rgba(1.0, 1.0, 1.0, 0.16 * alpha)
-                        } else {
-                            rgba(0.0, 0.0, 0.0, 0.12 * alpha)
-                        }
-                    } else if hov {
-                        card_hover_bg
-                    } else {
-                        card_bg
-                    });
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: gr.x,
-                                top: gr.y,
-                                right: gr.x + gr.w,
-                                bottom: gr.y + gr.h,
-                            },
-                            radiusX: 6.0,
-                            radiusY: 6.0,
-                        },
-                        brush,
-                    );
-                }
                 self.draw_direct_text(
                     dc,
                     &grp.label,
-                    &self.fmt_clock_chip,
+                    &self.fmt_exp_sub,
                     gr,
                     brush,
-                    if sel { fg } else { fg_sub },
+                    if sel {
+                        rgba(ar, ag, ab, alpha)
+                    } else if hov {
+                        fg
+                    } else {
+                        fg_muted
+                    },
                 );
+                if sel {
+                    unsafe {
+                        brush.SetColor(&rgba(ar, ag, ab, alpha));
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: gx,
+                                    top: sub_y + sub_h - 1.5,
+                                    right: gx + gw,
+                                    bottom: sub_y + sub_h + 0.5,
+                                },
+                                radiusX: 1.0,
+                                radiusY: 1.0,
+                            },
+                            brush,
+                        );
+                    }
+                }
                 layout.push(AiQuotaHit::SelectGroup(gi), gr);
-                info_x += gw + 5.0;
+                gx += gw + 14.0;
             }
         } else if !plat.account_label.is_empty() {
             self.draw_direct_text(
@@ -3895,9 +3884,9 @@ impl WidgetRenderer {
                 &plat.account_label,
                 &self.fmt_exp_tiny_left,
                 Rect {
-                    x: info_x,
+                    x: left,
                     y: sub_y,
-                    w: 140.0,
+                    w: 160.0,
                     h: sub_h,
                 },
                 brush,
@@ -3905,7 +3894,6 @@ impl WidgetRenderer {
             );
         }
 
-        // Right-aligned pace badge text
         let status_txt = if plat.is_cached() {
             format!("{pace_lbl} · 缓存")
         } else {
@@ -3916,18 +3904,18 @@ impl WidgetRenderer {
             &status_txt,
             &self.fmt_exp_right_sub,
             Rect {
-                x: right - 120.0,
+                x: right - 124.0,
                 y: sub_y,
-                w: 120.0,
+                w: 124.0,
                 h: sub_h,
             },
             brush,
             rgba(pr, pg, pb, alpha),
         );
 
-        // Quota bucket cards area: y = 66..body_bottom
-        let cards_top = body_top + 25.0;
-        let cards_h = (body_bottom - cards_top).max(66.0);
+        // Open fused quota columns: y = 66..body_bottom (NO container boxes!)
+        let cols_top = body_top + 24.0;
+        let cols_h = (body_bottom - cols_top).max(70.0);
         let active_group = plat.active_group(g_idx);
         let mut buckets: Vec<&AiQuotaBucket> = Vec::with_capacity(2);
         if let Some(g) = active_group {
@@ -3946,11 +3934,10 @@ impl WidgetRenderer {
                 plat,
                 Rect {
                     x: left,
-                    y: cards_top,
+                    y: cols_top,
                     w: body_w,
-                    h: cards_h,
+                    h: cols_h,
                 },
-                card_bg,
                 fg,
                 fg_muted,
                 is_dark,
@@ -3959,33 +3946,11 @@ impl WidgetRenderer {
             return;
         }
 
-        let gap = 8.0f32;
+        let gap = 20.0f32;
         let cols = buckets.len();
         let col_w = (body_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32;
         for (idx, bucket) in buckets.iter().enumerate() {
             let cx = left + idx as f32 * (col_w + gap);
-            let card_r = Rect {
-                x: cx,
-                y: cards_top,
-                w: col_w,
-                h: cards_h,
-            };
-            unsafe {
-                brush.SetColor(&card_bg);
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: card_r.x,
-                            top: card_r.y,
-                            right: card_r.x + card_r.w,
-                            bottom: card_r.y + card_r.h,
-                        },
-                        radiusX: 12.0,
-                        radiusY: 12.0,
-                    },
-                    brush,
-                );
-            }
             let pct = bucket.remaining_pct(now_epoch, plat.is_cached());
             let frac = bucket.effective_fraction(now_epoch, plat.is_cached());
             let tone = bucket.tone(now_epoch, plat.is_cached());
@@ -3994,16 +3959,16 @@ impl WidgetRenderer {
             let eta = bucket.eta_text(now_epoch, plat.is_cached());
             let reset_clock = bucket.reset_clock_text(now_epoch);
 
-            // Row 1: Bucket label (left) + ETA countdown (right)
+            // Row 1: Bucket label (11.0dp SemiBold) + Right-aligned ETA countdown (11.5dp SemiBold)
             self.draw_direct_text(
                 dc,
                 &bucket.label,
-                &self.fmt_exp_tiny_left,
+                &self.fmt_exp_sub,
                 Rect {
-                    x: cx + 11.0,
-                    y: cards_top + 7.0,
-                    w: col_w * 0.55,
-                    h: 16.0,
+                    x: cx,
+                    y: cols_top,
+                    w: col_w * 0.56,
+                    h: 18.0,
                 },
                 brush,
                 fg_sub,
@@ -4012,11 +3977,11 @@ impl WidgetRenderer {
                 self.draw_direct_text(
                     dc,
                     &eta,
-                    &self.fmt_exp_right_sub,
+                    &self.fmt_single_trail,
                     Rect {
                         x: cx + col_w * 0.42,
-                        y: cards_top + 6.0,
-                        w: col_w * 0.58 - 11.0,
+                        y: cols_top,
+                        w: col_w * 0.58,
                         h: 18.0,
                     },
                     brush,
@@ -4024,20 +3989,20 @@ impl WidgetRenderer {
                 );
             }
 
-            // Row 2: Hero percentage number + "%" unit
+            // Row 2: Dominant Hero remaining percentage (32.0dp Bold + 13.0dp Bold "%")
             let num_str = format!("{pct}");
             let num_w = self
-                .measure_text_width(&num_str, &self.fmt_exp_card_num, 72.0)
+                .measure_text_width(&num_str, &self.fmt_exp_weather_hero, 92.0)
                 .ceil();
             self.draw_direct_text(
                 dc,
                 &num_str,
-                &self.fmt_exp_card_num,
+                &self.fmt_exp_weather_hero,
                 Rect {
-                    x: cx + 11.0,
-                    y: cards_top + 23.0,
+                    x: cx,
+                    y: cols_top + 18.0,
                     w: num_w + 4.0,
-                    h: 30.0,
+                    h: 38.0,
                 },
                 brush,
                 fg,
@@ -4045,34 +4010,34 @@ impl WidgetRenderer {
             self.draw_direct_text(
                 dc,
                 "%",
-                &self.fmt_exp_unit,
+                &self.fmt_exp_hdr_bold,
                 Rect {
-                    x: cx + 11.0 + num_w + 2.0,
-                    y: cards_top + 34.0,
-                    w: 18.0,
-                    h: 16.0,
+                    x: cx + num_w + 2.0,
+                    y: cols_top + 33.0,
+                    w: 20.0,
+                    h: 18.0,
                 },
                 brush,
                 fg_sub,
             );
 
-            // Row 3: Slim rounded progress bar
-            let bar_y = cards_top + cards_h - 28.0;
+            // Row 3: Full-bleed slim rounded progress bar (6.0dp)
+            let bar_y = cols_top + cols_h - 27.0;
             self.draw_quota_progress_bar(
                 dc,
                 brush,
                 Rect {
-                    x: cx + 11.0,
+                    x: cx,
                     y: bar_y,
-                    w: (col_w - 22.0).max(24.0),
-                    h: 5.5,
+                    w: col_w.max(24.0),
+                    h: 6.0,
                 },
                 frac,
                 track_col,
                 tone_col,
             );
 
-            // Row 4: Exact local reset clock
+            // Row 4: Local reset timestamp (10.5dp)
             let foot = if !reset_clock.is_empty() {
                 format!("{reset_clock} 刷新")
             } else {
@@ -4083,10 +4048,10 @@ impl WidgetRenderer {
                 &foot,
                 &self.fmt_exp_tiny_left,
                 Rect {
-                    x: cx + 11.0,
-                    y: cards_top + cards_h - 19.0,
-                    w: (col_w - 22.0).max(40.0),
-                    h: 15.0,
+                    x: cx,
+                    y: cols_top + cols_h - 16.0,
+                    w: col_w.max(40.0),
+                    h: 16.0,
                 },
                 brush,
                 fg_muted,
@@ -4101,28 +4066,11 @@ impl WidgetRenderer {
         brush: &ID2D1SolidColorBrush,
         plat: &AiPlatformQuota,
         rect: Rect,
-        card_bg: D2D1_COLOR_F,
         fg: D2D1_COLOR_F,
         fg_muted: D2D1_COLOR_F,
         is_dark: bool,
         alpha: f32,
     ) {
-        unsafe {
-            brush.SetColor(&card_bg);
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: rect.x,
-                        top: rect.y,
-                        right: rect.x + rect.w,
-                        bottom: rect.y + rect.h,
-                    },
-                    radiusX: 12.0,
-                    radiusY: 12.0,
-                },
-                brush,
-            );
-        }
         let (ar, ag, ab) = plat.kind.accent_rgb(is_dark);
         let headline = format!("{} · {}", plat.kind.display_name(), plat.status.label_zh());
         self.draw_direct_text(
@@ -4130,9 +4078,9 @@ impl WidgetRenderer {
             &headline,
             &self.fmt_exp_hdr_bold,
             Rect {
-                x: rect.x + 14.0,
-                y: rect.y + 18.0,
-                w: rect.w - 28.0,
+                x: rect.x,
+                y: rect.y + 8.0,
+                w: rect.w,
                 h: 22.0,
             },
             brush,
@@ -4148,9 +4096,9 @@ impl WidgetRenderer {
             note,
             &self.fmt_exp_sub,
             Rect {
-                x: rect.x + 14.0,
-                y: rect.y + 44.0,
-                w: rect.w - 28.0,
+                x: rect.x,
+                y: rect.y + 34.0,
+                w: rect.w,
                 h: 20.0,
             },
             brush,
@@ -4161,9 +4109,9 @@ impl WidgetRenderer {
             "真实数据零造假 · 检测到可用额度接口后自动展示余量与刷新时间",
             &self.fmt_exp_tiny_left,
             Rect {
-                x: rect.x + 14.0,
-                y: rect.y + rect.h - 22.0,
-                w: rect.w - 28.0,
+                x: rect.x,
+                y: rect.y + rect.h - 18.0,
+                w: rect.w,
                 h: 16.0,
             },
             brush,
