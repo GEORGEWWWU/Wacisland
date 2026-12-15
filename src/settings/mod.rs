@@ -901,6 +901,7 @@ impl DropdownKind {
 pub enum ResetField {
     StartAtSignIn,
     HideInFullscreen,
+    IgnoreMouseInFullscreen,
     HideFromCapture,
     ClipboardAutoPaste,
     AutoCheckUpdates,
@@ -996,6 +997,7 @@ impl ResetField {
         match self {
             Self::StartAtSignIn => crate::desktop::starts_at_sign_in(),
             Self::HideInFullscreen => cfg.hide_in_fullscreen,
+            Self::IgnoreMouseInFullscreen => cfg.ignore_mouse_in_fullscreen,
             Self::HideFromCapture => cfg.hide_from_capture,
             Self::ClipboardAutoPaste => cfg.clipboard_auto_paste,
             Self::AutoCheckUpdates => cfg.auto_check_updates != def.auto_check_updates,
@@ -1190,6 +1192,7 @@ impl ResetField {
         match self {
             Self::StartAtSignIn | Self::HideFromCapture => return false,
             Self::HideInFullscreen => cfg.hide_in_fullscreen = false,
+            Self::IgnoreMouseInFullscreen => cfg.ignore_mouse_in_fullscreen = false,
             Self::ClipboardAutoPaste => cfg.clipboard_auto_paste = false,
             Self::AutoCheckUpdates => cfg.auto_check_updates = def.auto_check_updates,
             Self::UiFont => {
@@ -1393,6 +1396,7 @@ pub enum ControlId {
     MaterialCard(GlassMaterial),
     ToggleStartAtSignIn,
     ToggleHideInFullscreen,
+    ToggleIgnoreMouseInFullscreen,
     ToggleHideFromCapture,
     ToggleClipboardAutoPaste,
     ToggleAutoCheckUpdates,
@@ -2408,6 +2412,11 @@ impl SettingsWindow {
             }
             ControlId::ToggleHideInFullscreen => {
                 cfg.hide_in_fullscreen = !cfg.hide_in_fullscreen;
+
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleIgnoreMouseInFullscreen => {
+                cfg.ignore_mouse_in_fullscreen = !cfg.ignore_mouse_in_fullscreen;
 
                 SettingsAction::ConfigChanged
             }
@@ -3881,7 +3890,7 @@ impl SettingsWindow {
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         let row_h = 46.0;
-        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 6.0 };
+        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 7.0 };
         draw_card(&self.dc, card, theme);
         let rows = [
             (
@@ -3897,6 +3906,10 @@ impl SettingsWindow {
             (
                 IconKind::Fullscreen, "全屏时隐藏", "全屏看视频或玩游戏时自动隐藏，退出后恢复",
                 ControlId::ToggleHideInFullscreen, ResetField::HideInFullscreen, cfg.hide_in_fullscreen,
+            ),
+            (
+                IconKind::Pointer, "全屏时忽略鼠标", "全屏时保持显示，但忽略悬停与点击并穿透到底层窗口",
+                ControlId::ToggleIgnoreMouseInFullscreen, ResetField::IgnoreMouseInFullscreen, cfg.ignore_mouse_in_fullscreen,
             ),
             (
                 IconKind::CaptureOff, "截图时隐藏",
@@ -3925,7 +3938,7 @@ impl SettingsWindow {
             self.push_reset_btn(row, reset, cfg, theme);
         }
 
-        let font_row = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
+        let font_row = Rect { x: card.x, y: card.y + row_h * 6.0, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, font_row, IconKind::Lyrics,
             "界面字体", "自定义灵动岛与设置窗口的显示字体",
@@ -8584,6 +8597,7 @@ mod tests {
             ControlId::ToggleClockPomoAutoNext,
             ControlId::ToggleStartAtSignIn,
             ControlId::ToggleHideInFullscreen,
+            ControlId::ToggleIgnoreMouseInFullscreen,
             ControlId::ToggleHideFromCapture,
             ControlId::ToggleCalendarWidget,
             ControlId::Dropdown(DropdownKind::ClockStyle),

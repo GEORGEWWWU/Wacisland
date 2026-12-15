@@ -332,6 +332,7 @@ pub struct AppConfig {
     pub theme_mode: ThemeMode,
     pub hidden: bool,
     pub hide_in_fullscreen: bool,
+    pub ignore_mouse_in_fullscreen: bool,
     pub hide_from_capture: bool,
     pub auto_check_updates: bool,
     pub toast_enabled: bool,
@@ -489,6 +490,7 @@ impl Default for AppConfig {
             theme_mode: ThemeMode::Auto,
             hidden: false,
             hide_in_fullscreen: false,
+            ignore_mouse_in_fullscreen: false,
             hide_from_capture: false,
             auto_check_updates: true,
             toast_enabled: true,
@@ -1163,6 +1165,19 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize mouse_passthrough");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize mouse_passthrough");
         assert!(parsed.mouse_passthrough);
+    }
+
+    #[test]
+    fn ignore_mouse_in_fullscreen_defaults_off_and_round_trips() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.ignore_mouse_in_fullscreen);
+        let legacy: AppConfig = serde_json::from_str("{}").expect("deserialize empty config");
+        assert!(!legacy.ignore_mouse_in_fullscreen);
+        cfg.ignore_mouse_in_fullscreen = true;
+        let json = serde_json::to_string(&cfg).expect("serialize ignore_mouse_in_fullscreen");
+        let parsed: AppConfig =
+            serde_json::from_str(&json).expect("deserialize ignore_mouse_in_fullscreen");
+        assert!(parsed.ignore_mouse_in_fullscreen);
     }
 
     #[test]

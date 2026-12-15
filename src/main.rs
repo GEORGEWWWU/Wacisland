@@ -1055,9 +1055,10 @@ unsafe extern "system" fn island_wndproc(
                 handled = true;
             }
             WM_NCHITTEST => {
-                let inside = app
-                    .island
-                    .point_inside_pill(loword_i32(lparam), hiword_i32(lparam));
+                let inside = !app.island.is_mouse_ignored(&app.cfg)
+                    && app
+                        .island
+                        .point_inside_pill(loword_i32(lparam), hiword_i32(lparam));
                 custom_result = Some(LRESULT(if inside {
                     HTCLIENT as isize
                 } else {

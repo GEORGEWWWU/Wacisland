@@ -18,6 +18,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::General,
+        "全屏时忽略鼠标",
+        "全屏时保持显示，但忽略悬停与点击并穿透到底层窗口",
+    ),
+    (
+        SettingsTab::General,
         "截图时隐藏",
         "截图或录屏时自动隐藏，不影响桌面上正常点击",
     ),

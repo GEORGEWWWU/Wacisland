@@ -490,6 +490,7 @@ pub struct IslandWindow {
 
     pub expanded: bool,
     pub is_visible: bool,
+    fullscreen_active: bool,
     fullscreen_blocked: bool,
     fullscreen_last_checked: Option<Instant>,
     topmost_last_checked: Option<Instant>,
@@ -781,6 +782,7 @@ impl IslandWindow {
                 motion_enabled: system_animation_enabled(),
                 expanded: false,
                 is_visible: false,
+                fullscreen_active: false,
                 fullscreen_blocked: false,
                 fullscreen_last_checked: None,
                 topmost_last_checked: None,
@@ -1157,6 +1159,9 @@ impl IslandWindow {
     }
 
     pub fn on_mouse_wheel(&mut self, delta: i16) {
+        if self.passthrough_ex_style_active {
+            return;
+        }
         if self.expanded
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay)
@@ -1356,21 +1361,43 @@ impl IslandWindow {
         }
     }
 
+    #[inline]
+    pub fn is_fullscreen_mouse_ignored(&self, cfg: &AppConfig) -> bool {
+        cfg.ignore_mouse_in_fullscreen && self.fullscreen_active
+    }
+
+    #[inline]
+    pub fn is_mouse_ignored(&self, cfg: &AppConfig) -> bool {
+        cfg.mouse_passthrough || self.is_fullscreen_mouse_ignored(cfg)
+    }
+
     pub fn refresh_fullscreen(&mut self, cfg: &AppConfig) {
         let now = Instant::now();
-        let blocked = if !cfg.hide_in_fullscreen {
+        let need_check = cfg.hide_in_fullscreen || cfg.ignore_mouse_in_fullscreen;
+        let active = if !need_check {
             self.fullscreen_last_checked = None;
             false
-        } else if self.fullscreen_last_checked.is_none_or(|last| now - last >= Duration::from_millis(200)) {
+        } else if self
+            .fullscreen_last_checked
+            .is_none_or(|last| now - last >= Duration::from_millis(200))
+        {
             self.fullscreen_last_checked = Some(now);
             crate::desktop::fullscreen_on_island_monitor(self.hwnd)
         } else {
-            return;
+            self.fullscreen_active
         };
-        if blocked != self.fullscreen_blocked {
+        let (blocked, _, passthrough) = resolve_fullscreen_mouse_state(
+            cfg.mouse_passthrough,
+            cfg.hide_in_fullscreen,
+            cfg.ignore_mouse_in_fullscreen,
+            active,
+        );
+        if active != self.fullscreen_active || blocked != self.fullscreen_blocked {
+            self.fullscreen_active = active;
             self.fullscreen_blocked = blocked;
             self.dirty = true;
         }
+        self.sync_mouse_passthrough_style(passthrough);
     }
 
     pub fn wants_audio(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
@@ -1433,6 +1460,8 @@ impl IslandWindow {
             }
             self.dragging_seek = false;
             self.seek_preview = None;
+            self.file_relay_drag_press = None;
+            self.outside_mouse_down = false;
             self.hover_target = HitTarget::None;
             self.pressed_target = HitTarget::None;
             self.pointer_inside_pill = false;
@@ -1885,7 +1914,7 @@ impl IslandWindow {
     }
 
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.is_mouse_ignored(cfg));
         if !self.is_visible {
             return;
         }
@@ -1934,6 +1963,24 @@ impl IslandWindow {
         }
         self.dispatch_due_calendar_reminders(cfg);
         self.dispatch_due_clock_alerts(cfg);
+
+        // 全螢幕忽略滑鼠時保持原樣顯示，不淡出、不偵測懸停或點按
+        if self.is_fullscreen_mouse_ignored(cfg) {
+            if self.passthrough_hovered || self.passthrough_target < 1.0 {
+                self.passthrough_hovered = false;
+                self.passthrough_target = 1.0;
+                self.dirty = true;
+            }
+            self.hover_enter_at = None;
+            self.hover_leave_at = None;
+            self.pointer_inside_pill = false;
+            self.outside_mouse_down = false;
+            if self.hover_target != HitTarget::None {
+                self.hover_target = HitTarget::None;
+                self.dirty = true;
+            }
+            return;
+        }
 
         let mut pt = POINT::default();
         let mut wr = RECT::default();
@@ -2186,6 +2233,9 @@ impl IslandWindow {
     }
 
     pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) -> Option<Vec<std::path::PathBuf>> {
+        if self.passthrough_ex_style_active {
+            return None;
+        }
         if self.active_banner.is_some() {
             self.hover_target = HitTarget::None;
             return None;
@@ -2221,7 +2271,7 @@ impl IslandWindow {
     }
 
     pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32) {
-        if self.active_banner.is_some() { return; }
+        if self.passthrough_ex_style_active || self.active_banner.is_some() { return; }
         self.ensure_topmost_if_needed(None);
         self.xiaoyu.notify_user_activity();
         let scale = self.dpi / 96.0;
@@ -2261,6 +2311,9 @@ impl IslandWindow {
         cfg: &AppConfig,
         media: &MediaSnapshot,
     ) -> IslandEvent {
+        if self.passthrough_ex_style_active {
+            return IslandEvent::None;
+        }
         if self.active_banner.is_some() || self.pending_banner.is_some() {
             self.pending_banner=None;
             self.banner_fade_from=self.banner_opacity;
@@ -2964,6 +3017,9 @@ impl IslandWindow {
     }
 
     pub fn on_rbutton_up(&mut self) -> IslandEvent {
+        if self.passthrough_ex_style_active {
+            return IslandEvent::None;
+        }
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -3013,7 +3069,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.refresh_fullscreen(cfg);
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.is_mouse_ignored(cfg));
         self.apply_scale(gpu, cfg);
         if self.needs_gpu_recovery {
             return;
@@ -3565,7 +3621,10 @@ impl IslandWindow {
         self.radius_spring.set_target(target_r);
         self.morph_spring.set_target(target_morph);
 
-        self.passthrough_target = if cfg.mouse_passthrough && self.passthrough_hovered {
+        self.passthrough_target = if cfg.mouse_passthrough
+            && !self.is_fullscreen_mouse_ignored(cfg)
+            && self.passthrough_hovered
+        {
             0.0
         } else {
             1.0
@@ -4714,6 +4773,33 @@ mod pager_tests {
         assert_eq!(f_snap, 0.0);
         assert_eq!(v_snap, 0.0);
     }
+
+    #[test]
+    fn fullscreen_ignore_mouse_state_matrix() {
+        // 僅開啟「全屏時忽略滑鼠」：非全屏不穿透；全屏時不隱藏、啟用忽略與系統穿透
+        assert_eq!(
+            resolve_fullscreen_mouse_state(false, false, true, false),
+            (false, false, false)
+        );
+        assert_eq!(
+            resolve_fullscreen_mouse_state(false, false, true, true),
+            (false, true, true)
+        );
+        // 同時開啟「全屏時隱藏」與「全屏時忽略滑鼠」：全屏時隱藏且穿透
+        assert_eq!(
+            resolve_fullscreen_mouse_state(false, true, true, true),
+            (true, true, true)
+        );
+        // 全域滑鼠穿透與全屏忽略共存：全屏時優先進入不淡出忽略態，但系統穿透保持開啟
+        assert_eq!(
+            resolve_fullscreen_mouse_state(true, false, true, true),
+            (false, true, true)
+        );
+        assert_eq!(
+            resolve_fullscreen_mouse_state(true, false, true, false),
+            (false, false, true)
+        );
+    }
 }
 
 const PAGER_OUTER_KEEP_MARGIN_DIP: f32 = 10.0;
@@ -4828,6 +4914,23 @@ fn step_passthrough_fade(current: f32, target: f32, dt: f32, motion_enabled: boo
     let animating = (next - dst).abs() > 0.001 || (next - cur).abs() > 0.001;
     let visual = next * next * (3.0 - 2.0 * next);
     (next, visual, animating)
+}
+
+#[inline]
+fn resolve_fullscreen_mouse_state(
+    mouse_passthrough: bool,
+    hide_in_fullscreen: bool,
+    ignore_mouse_in_fullscreen: bool,
+    fullscreen_active: bool,
+) -> (bool, bool, bool) {
+    let fullscreen_blocked = hide_in_fullscreen && fullscreen_active;
+    let ignore_fullscreen_mouse = ignore_mouse_in_fullscreen && fullscreen_active;
+    let passthrough_ex_style = mouse_passthrough || ignore_fullscreen_mouse;
+    (
+        fullscreen_blocked,
+        ignore_fullscreen_mouse,
+        passthrough_ex_style,
+    )
 }
 
 #[inline]
