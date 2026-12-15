@@ -431,6 +431,7 @@ pub enum HitTarget {
     AlbumArt,
     Clipboard(crate::widgets::ClipboardHit),
     Calendar(crate::widgets::CalendarHit),
+    Clock(crate::widgets::ClockHit),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -489,6 +490,7 @@ pub struct IslandLayout {
     pub widget_hits: [Rect; crate::widgets::WidgetKind::COUNT],
     pub clipboard_layout: crate::widgets::ClipboardCardLayout,
     pub calendar_layout: crate::widgets::CalendarCardLayout,
+    pub clock_layout: crate::widgets::ClockCardLayout,
     panel_opacity: f32,
     side_shape: Option<SideShape>,
 }
@@ -2197,6 +2199,14 @@ impl IslandRenderer {
                     HitTarget::None
                 };
             }
+            let clock_hit = layout.clock_layout.hit_test(x, y);
+            if clock_hit != crate::widgets::ClockHit::None {
+                return if layout.panel_opacity >= 0.65 {
+                    HitTarget::Clock(clock_hit)
+                } else {
+                    HitTarget::None
+                };
+            }
         }
         if layout.art_hit.contains(x, y) {
             return HitTarget::AlbumArt;
@@ -2312,6 +2322,10 @@ impl IslandRenderer {
         cal_view_ym: (i32, u8),
         cal_selected_ymd: (i32, u8, u8),
         cal_scroll: usize,
+        clock_tab: crate::clock::ClockTab,
+        clock_scroll: usize,
+        clock_city_picker: bool,
+        clock_alarm_editor: Option<&crate::widgets::ClockAlarmEditor>,
         weather_vfx_time: f32,
         cover_transition: f32,
         track_blur_pulse: f32,
@@ -2519,6 +2533,7 @@ impl IslandRenderer {
         };
         self.layout.clipboard_layout.clear();
         self.layout.calendar_layout.clear();
+        self.layout.clock_layout.clear();
         let clip_hover = match hover_target {
             HitTarget::Clipboard(ch) => ch,
             _ => crate::widgets::ClipboardHit::None,
@@ -3024,8 +3039,17 @@ impl IslandRenderer {
                             HitTarget::Calendar(ch) => ch,
                             _ => crate::widgets::CalendarHit::None,
                         },
+                        clock_tab,
+                        clock_scroll,
+                        clock_city_picker,
+                        clock_alarm_editor,
+                        match hover_target {
+                            HitTarget::Clock(ch) => ch,
+                            _ => crate::widgets::ClockHit::None,
+                        },
                         &mut renderer.layout.clipboard_layout,
                         &mut renderer.layout.calendar_layout,
+                        &mut renderer.layout.clock_layout,
                     );
                     renderer.draw_widget_card_settings_btn(
                         dc,

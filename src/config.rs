@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::calendar::LocalScheduleItem;
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
+use crate::clock::{default_world_cities, AlarmItem, ClockWidgetStyle};
 use crate::logger;
 use crate::weather::{
     WeatherExpandedStyle, WeatherExtraMetric, WeatherPrimaryLayout, WeatherProvider,
@@ -405,6 +406,19 @@ pub struct AppConfig {
     pub calendar_ics_url: String,
     #[serde(default)]
     pub calendar_schedules: Vec<LocalScheduleItem>,
+    pub clock_widget_enabled: bool,
+    #[serde(deserialize_with = "deserialize_widget_expand_mode")]
+    pub clock_expand_mode: WidgetExpandMode,
+    pub clock_style: ClockWidgetStyle,
+    #[serde(default = "default_world_cities")]
+    pub clock_world_cities: Vec<String>,
+    #[serde(default)]
+    pub clock_alarms: Vec<AlarmItem>,
+    pub clock_alarm_sound: bool,
+    pub clock_pomo_focus_min: u32,
+    pub clock_pomo_short_break_min: u32,
+    pub clock_pomo_long_break_min: u32,
+    pub clock_pomo_auto_next: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -519,6 +533,16 @@ impl Default for AppConfig {
             calendar_expand_mode: WidgetExpandMode::Expandable,
             calendar_ics_url: String::new(),
             calendar_schedules: Vec::new(),
+            clock_widget_enabled: false,
+            clock_expand_mode: WidgetExpandMode::Expandable,
+            clock_style: ClockWidgetStyle::Smart,
+            clock_world_cities: default_world_cities(),
+            clock_alarms: Vec::new(),
+            clock_alarm_sound: true,
+            clock_pomo_focus_min: 25,
+            clock_pomo_short_break_min: 5,
+            clock_pomo_long_break_min: 15,
+            clock_pomo_auto_next: true,
             extra: BTreeMap::new(),
         }
     }
@@ -533,6 +557,7 @@ impl AppConfig {
             WidgetKind::Clipboard => self.clipboard_expand_mode,
             WidgetKind::Battery => self.battery_expand_mode,
             WidgetKind::Calendar => self.calendar_expand_mode,
+            WidgetKind::Clock => self.clock_expand_mode,
         }
     }
 
@@ -727,6 +752,16 @@ impl AppConfig {
             0.0
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
+        self.clock_pomo_focus_min = self.clock_pomo_focus_min.clamp(5, 90);
+        self.clock_pomo_short_break_min = self.clock_pomo_short_break_min.clamp(1, 30);
+        self.clock_pomo_long_break_min = self.clock_pomo_long_break_min.clamp(5, 60);
+        self.clock_world_cities
+            .retain(|id| crate::clock::find_world_city(id).is_some());
+        for a in &mut self.clock_alarms {
+            a.hour = a.hour.min(23);
+            a.minute = a.minute.min(59);
+            a.repeat_mask &= 0x7F;
+        }
         self.sync_widget_order();
         let mut order = Vec::with_capacity(WidgetKind::COUNT);
         for kind in self
@@ -748,6 +783,7 @@ impl AppConfig {
             WidgetKind::Clipboard => self.clipboard_widget_enabled,
             WidgetKind::Battery => self.battery_widget_enabled,
             WidgetKind::Calendar => self.calendar_widget_enabled,
+            WidgetKind::Clock => self.clock_widget_enabled,
         }
     }
 
@@ -759,6 +795,7 @@ impl AppConfig {
             WidgetKind::Clipboard => self.clipboard_widget_enabled = enabled,
             WidgetKind::Battery => self.battery_widget_enabled = enabled,
             WidgetKind::Calendar => self.calendar_widget_enabled = enabled,
+            WidgetKind::Clock => self.clock_widget_enabled = enabled,
         }
         if enabled {
             if !self.widget_order.contains(&kind) {
@@ -868,6 +905,7 @@ mod tests {
             cfg.sidebar_order,
             [
                 WidgetKind::Weather,
+                WidgetKind::Clock,
                 WidgetKind::Calendar,
                 WidgetKind::Resource,
                 WidgetKind::Network,

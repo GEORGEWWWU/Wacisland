@@ -37,6 +37,10 @@ use crate::clipboard::{
     ClipboardContent, ClipboardExpandedStyle, ClipboardFilter, ClipboardSnapshot, ClipboardThumb,
     ClipboardWidgetStyle,
 };
+use crate::clock::{
+    ClockCompactAccent, ClockService, ClockSnapshot, ClockTab, ClockWidgetStyle, PomodoroPhase,
+    TimerMode, WORLD_CITY_CATALOG,
+};
 use crate::config::AppConfig;
 use crate::gfx::{rgba, GpuContext};
 use crate::island::renderer::Rect;
@@ -58,10 +62,11 @@ pub enum WidgetKind {
     Clipboard,
     Battery,
     Calendar,
+    Clock,
 }
 
 impl WidgetKind {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Resource,
         Self::Network,
@@ -69,8 +74,10 @@ impl WidgetKind {
         Self::Clipboard,
         Self::Battery,
         Self::Calendar,
+        Self::Clock,
     ];
     pub const DEFAULT_SIDEBAR_ORDER: [Self; Self::COUNT] = [
+        Self::Clock,
         Self::Calendar,
         Self::Weather,
         Self::Resource,
@@ -88,6 +95,7 @@ impl WidgetKind {
             Self::Clipboard => 3,
             Self::Battery => 4,
             Self::Calendar => 5,
+            Self::Clock => 6,
         }
     }
 
@@ -99,8 +107,79 @@ impl WidgetKind {
             Self::Clipboard => "剪贴板",
             Self::Battery => "设备电量",
             Self::Calendar => "日历日程",
+            Self::Clock => "时钟",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClockHit {
+    #[default]
+    None,
+    SelectTab(ClockTab),
+    StopRinging,
+    SnoozeRinging,
+    ToggleCityPicker,
+    AddCity(&'static str),
+    RemoveCity(usize),
+    AlarmNew,
+    AlarmToggle(u64),
+    AlarmEdit(u64),
+    AlarmEdHourUp,
+    AlarmEdHourDown,
+    AlarmEdMinUp,
+    AlarmEdMinDown,
+    AlarmEdWeekday(u8),
+    AlarmEdNextLabel,
+    AlarmEdSave,
+    AlarmEdCancel,
+    AlarmEdDelete,
+    StopwatchToggle,
+    StopwatchLapReset,
+    TimerSelectMode(TimerMode),
+    TimerPresetSecs(u64),
+    TimerAdjustSecs(i64),
+    TimerToggle,
+    TimerReset,
+    PomoSelectPhase(PomodoroPhase),
+    PomoSkipPhase,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClockCardLayout {
+    pub zones: Vec<(ClockHit, Rect)>,
+    pub max_scroll: usize,
+    pub editor_hour_rect: Rect,
+    pub editor_min_rect: Rect,
+    pub timer_ring_rect: Rect,
+}
+
+impl ClockCardLayout {
+    pub fn clear(&mut self) {
+        self.zones.clear();
+        self.max_scroll = 0;
+        self.editor_hour_rect = Rect::default();
+        self.editor_min_rect = Rect::default();
+        self.timer_ring_rect = Rect::default();
+    }
+
+    pub fn hit_test(&self, x: f32, y: f32) -> ClockHit {
+        for &(hit, r) in self.zones.iter().rev() {
+            if r.contains(x, y) {
+                return hit;
+            }
+        }
+        ClockHit::None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClockAlarmEditor {
+    pub editing_id: Option<u64>,
+    pub hour: u8,
+    pub minute: u8,
+    pub repeat_mask: u8,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -330,6 +409,7 @@ pub struct WidgetSnapshot {
     pub clipboard: ClipboardSnapshot,
     pub battery: BatterySnapshot,
     pub calendar: CalendarSnapshot,
+    pub clock: ClockSnapshot,
 }
 
 impl Default for WidgetSnapshot {
@@ -368,6 +448,7 @@ impl Default for WidgetSnapshot {
             clipboard: ClipboardSnapshot::default(),
             battery: BatterySnapshot::default(),
             calendar: CalendarSnapshot::default(),
+            clock: ClockSnapshot::default(),
         }
     }
 }
@@ -390,6 +471,8 @@ pub struct WidgetMonitor {
     weather_service: WeatherService,
     battery_service: BatteryService,
     calendar_service: CalendarService,
+    clock_service: ClockService,
+    clock_active_tab: ClockTab,
     primed: bool,
 }
 
@@ -413,8 +496,34 @@ impl WidgetMonitor {
             weather_service: WeatherService::new(),
             battery_service: BatteryService::new(),
             calendar_service: CalendarService::new(),
+            clock_service: ClockService::new(),
+            clock_active_tab: ClockTab::WorldClock,
             primed: false,
         }
+    }
+
+    pub fn clock_service_mut(&mut self) -> &mut ClockService {
+        &mut self.clock_service
+    }
+
+    pub fn set_clock_active_tab(&mut self, tab: ClockTab) {
+        self.clock_active_tab = tab;
+    }
+
+    pub fn is_clock_realtime_active(&self, expanded_on_clock: bool) -> bool {
+        self.clock_service.is_realtime_active(expanded_on_clock, self.clock_active_tab)
+    }
+
+    pub fn take_clock_chime(&mut self) -> bool {
+        self.clock_service.take_pending_chime()
+    }
+
+    pub fn take_clock_toast(&mut self) -> Option<(String, String)> {
+        self.clock_service.take_pending_toast()
+    }
+
+    pub fn take_clock_disable_alarm_ids(&mut self) -> Vec<u64> {
+        self.clock_service.take_pending_disable_alarm_ids()
     }
 
     pub fn take_calendar_reminders(&mut self) -> Vec<(String, String)> {
@@ -484,6 +593,29 @@ impl WidgetMonitor {
             false
         };
 
+        let clock_changed = if cfg.clock_widget_enabled {
+            let expanded_on_clock = expanded_widget == Some(WidgetKind::Clock);
+            if self.clock_service.poll(
+                &cfg.clock_world_cities,
+                &cfg.clock_alarms,
+                cfg.clock_style,
+                cfg.clock_pomo_focus_min,
+                cfg.clock_pomo_short_break_min,
+                cfg.clock_pomo_long_break_min,
+                cfg.clock_pomo_auto_next,
+                cfg.clock_alarm_sound,
+                expanded_on_clock,
+                self.clock_active_tab,
+            ) {
+                self.snapshot.clock = self.clock_service.snapshot().clone();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         if !want_cpu && !want_gpu && !want_ram && !want_net {
             self.last_sample_at = None;
             self.prev_cpu = None;
@@ -492,7 +624,7 @@ impl WidgetMonitor {
             self.prev_gpu_at = None;
             self.prev_net = None;
             self.primed = false;
-            return weather_changed || battery_changed || calendar_changed;
+            return weather_changed || battery_changed || calendar_changed || clock_changed;
         }
 
         if want_gpu && (!self.gpu_probed || !self.active_gpu_id.eq_ignore_ascii_case(&cfg.resource_gpu_id)) {
@@ -522,7 +654,7 @@ impl WidgetMonitor {
         let interval_ms = if self.primed { 1000 } else { 250 };
         if let Some(last) = self.last_sample_at {
             if now.duration_since(last).as_millis() < interval_ms {
-                return weather_changed || battery_changed || calendar_changed;
+                return weather_changed || battery_changed || calendar_changed || clock_changed;
             }
         }
 
@@ -1427,6 +1559,7 @@ pub fn compute_widget_hit_rects(
         (WidgetKind::Clipboard, Rect::default()),
         (WidgetKind::Battery, Rect::default()),
         (WidgetKind::Calendar, Rect::default()),
+        (WidgetKind::Clock, Rect::default()),
     ];
     let half_gap = WIDGET_ITEM_GAP * 0.5;
     for kind in WidgetKind::ALL {
@@ -1501,6 +1634,7 @@ pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
         WidgetKind::Clipboard => cfg.clipboard_widget_enabled,
         WidgetKind::Battery => cfg.battery_widget_enabled,
         WidgetKind::Calendar => cfg.calendar_widget_enabled,
+        WidgetKind::Clock => cfg.clock_widget_enabled,
     }
 }
 
@@ -1694,6 +1828,15 @@ pub fn measure_widget_width(
             } else {
                 let suf_w = estimate_calendar_text_width(&calendar.compact_suffix);
                 (title_w + 5.0 + suf_w + 6.0).clamp(52.0, 220.0)
+            }
+        }
+        WidgetKind::Clock => {
+            if !cfg.clock_widget_enabled {
+                return 0.0;
+            }
+            match cfg.clock_style {
+                ClockWidgetStyle::WorldDual => 118.0,
+                ClockWidgetStyle::Smart | ClockWidgetStyle::Compact => 58.0,
             }
         }
     }
@@ -2108,6 +2251,9 @@ pub struct WidgetRenderer {
     fmt_single_center: IDWriteTextFormat,
     fmt_clip_row: IDWriteTextFormat,
     fmt_clip_wrap: IDWriteTextFormat,
+    fmt_clock_hero_center: IDWriteTextFormat,
+    fmt_clock_ring_center: IDWriteTextFormat,
+    fmt_clock_time_right: IDWriteTextFormat,
     round_stroke: Option<ID2D1StrokeStyle>,
     clip_thumbs: std::cell::RefCell<std::collections::HashMap<u64, ID2D1Bitmap1>>,
     /// 天氣特效切換平滑插值狀態（0.45s smoothstep）。
@@ -2325,6 +2471,30 @@ impl WidgetRenderer {
             fmt_single_center,
             fmt_clip_row,
             fmt_clip_wrap,
+            fmt_clock_hero_center: gpu.create_text_format(
+                font,
+                24.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            fmt_clock_ring_center: gpu.create_text_format(
+                font,
+                16.5,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            fmt_clock_time_right: gpu.create_text_format(
+                font,
+                14.0,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
             round_stroke,
             clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
             weather_vfx_tr: std::cell::Cell::new(crate::weather_vfx::WeatherTransition::new()),
@@ -2542,6 +2712,34 @@ impl WidgetRenderer {
             }
         }
 
+        if is_widget_visible(cfg, WidgetKind::Clock) {
+            let ck = &snap.clock;
+            let primary = if ck.compact_text.is_empty() {
+                "00:00"
+            } else {
+                ck.compact_text.as_str()
+            };
+            let secondary = ck.compact_secondary.as_str();
+            let mut key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ fnv_str(primary);
+            key = key.wrapping_mul(0x100000001B3) ^ fnv_str(secondary);
+            key = key.wrapping_mul(0x100000001B3) ^ (ck.compact_accent as u64);
+            let idx = WidgetKind::Clock.index();
+            if self.compact_w_cache[idx].0 == key {
+                out[idx] = self.compact_w_cache[idx].1;
+            } else {
+                let icon_w = 17.5;
+                let p_w = self.measure_text_width(primary, &self.fmt_single_lead, 160.0).ceil();
+                let w = if secondary.is_empty() {
+                    (icon_w + p_w + 5.0).clamp(48.0, 180.0)
+                } else {
+                    let s_w = self.measure_text_width(secondary, &self.fmt_single_lead, 160.0).ceil();
+                    (icon_w + p_w + 6.0 + s_w + 5.0).clamp(76.0, 230.0)
+                };
+                self.compact_w_cache[idx] = (key, w);
+                out[idx] = w;
+            }
+        }
+
         out
     }
 
@@ -2669,6 +2867,9 @@ impl WidgetRenderer {
                 WidgetKind::Calendar => {
                     self.draw_calendar_widget(dc, brush, &snap.calendar, slot, is_dark, item_alpha);
                 }
+                WidgetKind::Clock => {
+                    self.draw_clock_widget(dc, brush, &snap.clock, slot, is_dark, item_alpha);
+                }
             }
         }
 
@@ -2702,8 +2903,14 @@ impl WidgetRenderer {
         cal_scroll: usize,
         clip_hover: ClipboardHit,
         cal_hover: CalendarHit,
+        clock_tab: ClockTab,
+        clock_scroll: usize,
+        clock_city_picker: bool,
+        clock_alarm_editor: Option<&ClockAlarmEditor>,
+        clock_hover: ClockHit,
         clip_layout: &mut ClipboardCardLayout,
         cal_layout: &mut CalendarCardLayout,
+        clock_layout: &mut ClockCardLayout,
     ) {
         if alpha <= 0.01 || pill.w < 160.0 || pill.h < 90.0 {
             return;
@@ -2763,6 +2970,23 @@ impl WidgetRenderer {
                     cal_scroll,
                     cal_hover,
                     cal_layout,
+                );
+            }
+            WidgetKind::Clock => {
+                self.draw_expanded_clock(
+                    dc,
+                    brush,
+                    cfg,
+                    &snap.clock,
+                    pill,
+                    is_dark,
+                    alpha,
+                    clock_tab,
+                    clock_scroll,
+                    clock_city_picker,
+                    clock_alarm_editor,
+                    clock_hover,
+                    clock_layout,
                 );
             }
         }
@@ -5125,6 +5349,825 @@ impl WidgetRenderer {
                 1.15,
                 stroke,
             );
+        }
+    }
+
+    fn clock_accent_color(accent: ClockCompactAccent, is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
+        match accent {
+            ClockCompactAccent::Focus | ClockCompactAccent::Ringing => {
+                if is_dark { rgba(0.984, 0.443, 0.522, alpha) } else { rgba(0.882, 0.114, 0.282, alpha) }
+            }
+            ClockCompactAccent::Break => {
+                if is_dark { rgba(0.204, 0.827, 0.600, alpha) } else { rgba(0.020, 0.588, 0.412, alpha) }
+            }
+            ClockCompactAccent::Countdown => {
+                if is_dark { rgba(0.984, 0.749, 0.141, alpha) } else { rgba(0.851, 0.467, 0.024, alpha) }
+            }
+            ClockCompactAccent::Stopwatch => {
+                if is_dark { rgba(0.220, 0.741, 0.973, alpha) } else { rgba(0.008, 0.518, 0.780, alpha) }
+            }
+            ClockCompactAccent::Neutral => primary_text_color(is_dark, alpha),
+        }
+    }
+
+    fn draw_clock_widget(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        ck: &ClockSnapshot,
+        slot: Rect,
+        is_dark: bool,
+        alpha: f32,
+    ) {
+        let fg = primary_text_color(is_dark, alpha);
+        let muted = secondary_text_color(is_dark, alpha);
+        let track = if is_dark { rgba(1.0, 1.0, 1.0, 0.16 * alpha) } else { rgba(0.0, 0.0, 0.0, 0.14 * alpha) };
+        let accent = Self::clock_accent_color(ck.compact_accent, is_dark, alpha);
+        let cy = slot.y + slot.h * 0.5;
+        let icon_cx = slot.x + 8.5;
+
+        if let Some(prog) = ck.compact_progress {
+            self.draw_battery_ring(dc, brush, icon_cx, cy, 5.8, 1.9, (prog * 100.0).round().clamp(0.0, 100.0) as u8, track, accent);
+        } else if ck.compact_accent == ClockCompactAccent::Ringing {
+            let pulse_r = 4.2 + ck.ringing_pulse * 2.0;
+            unsafe {
+                brush.SetColor(&Self::clock_accent_color(ClockCompactAccent::Ringing, is_dark, (0.28 + 0.35 * ck.ringing_pulse) * alpha));
+                dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: icon_cx, y: cy }, radiusX: pulse_r, radiusY: pulse_r }, brush);
+                brush.SetColor(&accent);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: icon_cx, y: cy }, radiusX: 3.0, radiusY: 3.0 }, brush);
+            }
+        } else {
+            let ring_col = if ck.compact_accent == ClockCompactAccent::Neutral {
+                if is_dark { rgba(0.92, 0.94, 0.98, 0.78 * alpha) } else { rgba(0.14, 0.16, 0.22, 0.78 * alpha) }
+            } else {
+                accent
+            };
+            let stroke = self.round_stroke.as_ref();
+            unsafe {
+                brush.SetColor(&ring_col);
+                dc.DrawEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: icon_cx, y: cy }, radiusX: 5.4, radiusY: 5.4 },
+                    brush,
+                    1.35,
+                    stroke,
+                );
+                dc.DrawLine(D2D_POINT_2F { x: icon_cx, y: cy }, D2D_POINT_2F { x: icon_cx, y: cy - 3.0 }, brush, 1.25, stroke);
+                dc.DrawLine(D2D_POINT_2F { x: icon_cx, y: cy }, D2D_POINT_2F { x: icon_cx + 2.4, y: cy + 1.0 }, brush, 1.25, stroke);
+            }
+        }
+
+        let primary = if ck.compact_text.is_empty() { "00:00" } else { ck.compact_text.as_str() };
+        let text_x = slot.x + 17.5;
+        let text_col = if ck.compact_accent == ClockCompactAccent::Neutral { fg } else { accent };
+        if ck.compact_secondary.is_empty() {
+            self.draw_direct_text(
+                dc,
+                primary,
+                &self.fmt_single_lead,
+                Rect { x: text_x, y: single_line_y(cy), w: (slot.w - 19.5).max(24.0), h: SINGLE_LINE_H },
+                brush,
+                text_col,
+            );
+        } else {
+            let p_w = self.measure_text_width(primary, &self.fmt_single_lead, 90.0).ceil();
+            self.draw_direct_text(
+                dc,
+                primary,
+                &self.fmt_single_lead,
+                Rect { x: text_x, y: single_line_y(cy), w: p_w + 2.0, h: SINGLE_LINE_H },
+                brush,
+                fg,
+            );
+            let sec_x = text_x + p_w + 6.0;
+            let sec_w = (slot.x + slot.w - sec_x - 2.0).max(16.0);
+            self.draw_direct_text(
+                dc,
+                &ck.compact_secondary,
+                &self.fmt_single_lead,
+                Rect { x: sec_x, y: single_line_y(cy), w: sec_w, h: SINGLE_LINE_H },
+                brush,
+                muted,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_clock(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        brush: &ID2D1SolidColorBrush,
+        cfg: &AppConfig,
+        ck: &ClockSnapshot,
+        pill: Rect,
+        is_dark: bool,
+        alpha: f32,
+        active_tab: ClockTab,
+        scroll: usize,
+        city_picker_open: bool,
+        alarm_editor: Option<&ClockAlarmEditor>,
+        hover: ClockHit,
+        layout: &mut ClockCardLayout,
+    ) {
+        layout.clear();
+        let pad = 14.0;
+        let body_x = pill.x + pad;
+        let body_w = (pill.w - pad * 2.0).max(260.0);
+        let body_y = pill.y + 42.0;
+        let body_h = (pill.h - 42.0 - pad).max(96.0);
+
+        let fg = primary_text_color(is_dark, alpha);
+        let sec = secondary_text_color(is_dark, alpha);
+        let muted = if is_dark { rgba(0.60, 0.64, 0.72, 0.68 * alpha) } else { rgba(0.42, 0.45, 0.52, 0.72 * alpha) };
+        let row_bg = if is_dark { rgba(1.0, 1.0, 1.0, 0.055 * alpha) } else { rgba(0.0, 0.0, 0.0, 0.045 * alpha) };
+        let row_hover = if is_dark { rgba(1.0, 1.0, 1.0, 0.11 * alpha) } else { rgba(0.0, 0.0, 0.0, 0.085 * alpha) };
+        let tab_active_bg = if is_dark { rgba(1.0, 1.0, 1.0, 0.13 * alpha) } else { rgba(0.0, 0.0, 0.0, 0.095 * alpha) };
+        let coral = Self::clock_accent_color(ClockCompactAccent::Focus, is_dark, alpha);
+        let mint = Self::clock_accent_color(ClockCompactAccent::Break, is_dark, alpha);
+        let amber = Self::clock_accent_color(ClockCompactAccent::Countdown, is_dark, alpha);
+        let sky = Self::clock_accent_color(ClockCompactAccent::Stopwatch, is_dark, alpha);
+        let track = if is_dark { rgba(1.0, 1.0, 1.0, 0.09 * alpha) } else { rgba(0.0, 0.0, 0.0, 0.085 * alpha) };
+
+        let fill_pill = |r: Rect, rad: f32, col: D2D1_COLOR_F| unsafe {
+            brush.SetColor(&col);
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: rad, radiusY: rad },
+                brush,
+            );
+        };
+
+        // 1. Header segmented tabs (strictly stops before Settings Gear at pill.w - 44)
+        let hdr_w = (pill.w - pad - 46.0).max(220.0);
+        let tab_gap = 4.0;
+        let tab_w = ((hdr_w - tab_gap * 3.0) / 4.0).clamp(52.0, 78.0);
+        for (idx, tab) in ClockTab::ALL.iter().copied().enumerate() {
+            let r = Rect {
+                x: body_x + idx as f32 * (tab_w + tab_gap),
+                y: pill.y + 12.0,
+                w: tab_w,
+                h: 24.0,
+            };
+            let is_sel = tab == active_tab;
+            let hit = ClockHit::SelectTab(tab);
+            if is_sel {
+                fill_pill(r, 8.0, tab_active_bg);
+            } else if hover == hit {
+                fill_pill(r, 8.0, row_bg);
+            }
+            self.draw_direct_text(dc, tab.label_zh(), &self.fmt_exp_btn, r, brush, if is_sel { fg } else { sec });
+            let dot_col = match tab {
+                ClockTab::Stopwatch if ck.stopwatch_running => Some(sky),
+                ClockTab::Timer if ck.timer_running => Some(match ck.timer_mode {
+                    TimerMode::Countdown => amber,
+                    TimerMode::Pomodoro => match ck.pomo_phase {
+                        PomodoroPhase::Focus => coral,
+                        PomodoroPhase::ShortBreak | PomodoroPhase::LongBreak => mint,
+                    },
+                }),
+                _ => None,
+            };
+            if let Some(dc_col) = dot_col {
+                unsafe {
+                    brush.SetColor(&dc_col);
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: r.x + r.w - 7.0, y: r.y + 6.5 }, radiusX: 2.3, radiusY: 2.3 },
+                        brush,
+                    );
+                }
+            }
+            layout.zones.push((hit, r));
+        }
+
+        // 2. Ringing alert override
+        if let Some(title) = &ck.ringing_title {
+            let cx = body_x + body_w * 0.5;
+            let pulse = ck.ringing_pulse;
+            unsafe {
+                brush.SetColor(&Self::clock_accent_color(ClockCompactAccent::Ringing, is_dark, (0.16 + 0.22 * pulse) * alpha));
+                dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: body_y + 20.0 }, radiusX: 14.0 + pulse * 4.0, radiusY: 14.0 + pulse * 4.0 }, brush);
+                brush.SetColor(&coral);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: body_y + 20.0 }, radiusX: 7.0, radiusY: 7.0 }, brush);
+            }
+            self.draw_direct_text(
+                dc,
+                title,
+                &self.fmt_clock_ring_center,
+                Rect { x: body_x, y: body_y + 39.0, w: body_w, h: 22.0 },
+                brush,
+                fg,
+            );
+            if let Some(detail) = &ck.ringing_detail {
+                self.draw_direct_text(
+                    dc,
+                    detail,
+                    &self.fmt_exp_center,
+                    Rect { x: body_x, y: body_y + 61.0, w: body_w, h: 18.0 },
+                    brush,
+                    sec,
+                );
+            }
+            let btn_y = body_y + body_h - 34.0;
+            let btn_h = 30.0;
+            if ck.ringing_can_snooze {
+                let bw = 128.0;
+                let gap = 12.0;
+                let bx = cx - bw - gap * 0.5;
+                let r_snz = Rect { x: bx, y: btn_y, w: bw, h: btn_h };
+                let r_stp = Rect { x: bx + bw + gap, y: btn_y, w: bw, h: btn_h };
+                fill_pill(r_snz, 10.0, if hover == ClockHit::SnoozeRinging { row_hover } else { row_bg });
+                self.draw_direct_text(dc, "稍后提醒 5分", &self.fmt_exp_btn, r_snz, brush, amber);
+                let stop_bg = Self::clock_accent_color(ClockCompactAccent::Ringing, is_dark, if hover == ClockHit::StopRinging { 0.30 * alpha } else { 0.22 * alpha });
+                fill_pill(r_stp, 10.0, stop_bg);
+                self.draw_direct_text(dc, "停止闹钟", &self.fmt_exp_btn, r_stp, brush, coral);
+                layout.zones.push((ClockHit::SnoozeRinging, r_snz));
+                layout.zones.push((ClockHit::StopRinging, r_stp));
+            } else {
+                let r_stp = Rect { x: cx - 72.0, y: btn_y, w: 144.0, h: btn_h };
+                let stop_bg = Self::clock_accent_color(ClockCompactAccent::Ringing, is_dark, if hover == ClockHit::StopRinging { 0.30 * alpha } else { 0.22 * alpha });
+                fill_pill(r_stp, 10.0, stop_bg);
+                self.draw_direct_text(dc, "知道了", &self.fmt_exp_btn, r_stp, brush, coral);
+                layout.zones.push((ClockHit::StopRinging, r_stp));
+            }
+            return;
+        }
+
+        // 3. Per-tab content
+        match active_tab {
+            ClockTab::WorldClock => {
+                let local_str = if city_picker_open {
+                    "选择城市  滚轮查看更多".to_string()
+                } else if ck.world_clocks.len() > 3 {
+                    format!("本地时间  {:02}:{:02}:{:02}  ·  滚轮翻页", ck.local_hour, ck.local_minute, ck.local_second)
+                } else {
+                    format!("本地时间  {:02}:{:02}:{:02}", ck.local_hour, ck.local_minute, ck.local_second)
+                };
+                self.draw_direct_text(
+                    dc,
+                    &local_str,
+                    &self.fmt_exp_tiny_left,
+                    Rect { x: body_x + 2.0, y: body_y, w: body_w - 68.0, h: 18.0 },
+                    brush,
+                    muted,
+                );
+                let add_r = Rect { x: body_x + body_w - 58.0, y: body_y, w: 58.0, h: 18.0 };
+                fill_pill(add_r, 6.0, if hover == ClockHit::ToggleCityPicker { row_hover } else { row_bg });
+                self.draw_direct_text(
+                    dc,
+                    if city_picker_open { "返回" } else { "+ 城市" },
+                    &self.fmt_exp_tiny_center,
+                    add_r,
+                    brush,
+                    if city_picker_open { amber } else { sec },
+                );
+                layout.zones.push((ClockHit::ToggleCityPicker, add_r));
+
+                let list_y = body_y + 22.0;
+                if city_picker_open {
+                    let cols = 3usize;
+                    let total_rows = WORLD_CITY_CATALOG.len().div_ceil(cols);
+                    let visible_rows = 3usize;
+                    layout.max_scroll = total_rows.saturating_sub(visible_rows);
+                    let start_row = scroll.min(layout.max_scroll);
+                    let col_gap = 6.0;
+                    let row_gap = 4.0;
+                    let cell_w = (body_w - col_gap * 2.0) / 3.0;
+                    let cell_h = 29.0;
+                    for vr in 0..visible_rows {
+                        let r_idx = start_row + vr;
+                        for c_idx in 0..cols {
+                            let idx = r_idx * cols + c_idx;
+                            let Some(city) = WORLD_CITY_CATALOG.get(idx) else { break };
+                            let cr = Rect {
+                                x: body_x + c_idx as f32 * (cell_w + col_gap),
+                                y: list_y + vr as f32 * (cell_h + row_gap),
+                                w: cell_w,
+                                h: cell_h,
+                            };
+                            let added = cfg.clock_world_cities.iter().any(|id| id == city.id);
+                            let hit = ClockHit::AddCity(city.id);
+                            let bg = if added {
+                                Self::clock_accent_color(ClockCompactAccent::Countdown, is_dark, 0.16 * alpha)
+                            } else if hover == hit {
+                                row_hover
+                            } else {
+                                row_bg
+                            };
+                            fill_pill(cr, 8.0, bg);
+                            let label = if added { format!("✓ {}", city.name_zh) } else { city.name_zh.to_string() };
+                            self.draw_direct_text(dc, &label, &self.fmt_exp_btn, cr, brush, if added { amber } else { fg });
+                            layout.zones.push((hit, cr));
+                        }
+                    }
+                } else if ck.world_clocks.is_empty() {
+                    self.draw_direct_text(
+                        dc,
+                        "暂无世界时钟，点击右上角 + 城市 添加",
+                        &self.fmt_exp_center,
+                        Rect { x: body_x, y: list_y + 28.0, w: body_w, h: 24.0 },
+                        brush,
+                        muted,
+                    );
+                } else {
+                    let visible = 3usize;
+                    layout.max_scroll = ck.world_clocks.len().saturating_sub(visible);
+                    let start = scroll.min(layout.max_scroll);
+                    let row_h = 30.0;
+                    let row_gap = 3.0;
+                    for (vi, entry) in ck.world_clocks.iter().enumerate().skip(start).take(visible) {
+                        let rr = Rect { x: body_x, y: list_y + (vi - start) as f32 * (row_h + row_gap), w: body_w, h: row_h };
+                        fill_pill(rr, 9.0, row_bg);
+                        let cy = rr.y + rr.h * 0.5;
+                        // Day/Night dot
+                        unsafe {
+                            brush.SetColor(if entry.is_daytime { &amber } else { &sky });
+                            dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: rr.x + 13.0, y: cy }, radiusX: 3.6, radiusY: 3.6 }, brush);
+                        }
+                        self.draw_direct_text(
+                            dc,
+                            entry.name_zh,
+                            &self.fmt_exp_sub,
+                            Rect { x: rr.x + 23.0, y: rr.y, w: 68.0, h: rr.h },
+                            brush,
+                            fg,
+                        );
+                        self.draw_direct_text(
+                            dc,
+                            &entry.relative_text,
+                            &self.fmt_exp_tiny_left,
+                            Rect { x: rr.x + 92.0, y: rr.y, w: (rr.w - 178.0).max(56.0), h: rr.h },
+                            brush,
+                            muted,
+                        );
+                        let time_str = format!("{:02}:{:02}", entry.hour, entry.minute);
+                        self.draw_direct_text(
+                            dc,
+                            &time_str,
+                            &self.fmt_clock_time_right,
+                            Rect { x: rr.x + rr.w - 86.0, y: rr.y, w: 58.0, h: rr.h },
+                            brush,
+                            fg,
+                        );
+                        let del_r = Rect { x: rr.x + rr.w - 24.0, y: rr.y + 5.0, w: 20.0, h: 20.0 };
+                        let del_hit = ClockHit::RemoveCity(vi);
+                        if hover == del_hit {
+                            fill_pill(del_r, 6.0, row_hover);
+                        }
+                        self.draw_direct_text(
+                            dc,
+                            "×",
+                            &self.fmt_exp_tiny_center,
+                            del_r,
+                            brush,
+                            if hover == del_hit { coral } else { muted },
+                        );
+                        layout.zones.push((del_hit, del_r));
+                    }
+                }
+            }
+
+            ClockTab::Alarm => {
+                if let Some(ed) = alarm_editor {
+                    // Inline Alarm Editor
+                    let col_w = 50.0;
+                    let hx = body_x + 4.0;
+                    let mx = hx + col_w + 14.0;
+                    let h_up = Rect { x: hx, y: body_y + 10.0, w: col_w, h: 22.0 };
+                    let h_val = Rect { x: hx, y: body_y + 34.0, w: col_w, h: 42.0 };
+                    let h_dn = Rect { x: hx, y: body_y + 78.0, w: col_w, h: 22.0 };
+                    let m_up = Rect { x: mx, y: body_y + 10.0, w: col_w, h: 22.0 };
+                    let m_val = Rect { x: mx, y: body_y + 34.0, w: col_w, h: 42.0 };
+                    let m_dn = Rect { x: mx, y: body_y + 78.0, w: col_w, h: 22.0 };
+                    layout.editor_hour_rect = Rect { x: hx, y: body_y + 10.0, w: col_w, h: 90.0 };
+                    layout.editor_min_rect = Rect { x: mx, y: body_y + 10.0, w: col_w, h: 90.0 };
+
+                    for (r, hit, sym) in [
+                        (h_up, ClockHit::AlarmEdHourUp, "▲"),
+                        (h_dn, ClockHit::AlarmEdHourDown, "▼"),
+                        (m_up, ClockHit::AlarmEdMinUp, "▲"),
+                        (m_dn, ClockHit::AlarmEdMinDown, "▼"),
+                    ] {
+                        fill_pill(r, 7.0, if hover == hit { row_hover } else { row_bg });
+                        self.draw_direct_text(dc, sym, &self.fmt_exp_tiny_center, r, brush, sec);
+                        layout.zones.push((hit, r));
+                    }
+                    let h_s = format!("{:02}", ed.hour);
+                    let m_s = format!("{:02}", ed.minute);
+                    self.draw_direct_text(dc, &h_s, &self.fmt_clock_hero_center, h_val, brush, fg);
+                    self.draw_direct_text(dc, ":", &self.fmt_clock_hero_center, Rect { x: hx + col_w, y: body_y + 32.0, w: 14.0, h: 42.0 }, brush, muted);
+                    self.draw_direct_text(dc, &m_s, &self.fmt_clock_hero_center, m_val, brush, fg);
+
+                    // Right side: weekdays + label + Save/Cancel/Delete
+                    let rx = body_x + 128.0;
+                    let rw = (body_w - 128.0).max(160.0);
+                    const WD: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
+                    let wd_gap = 4.0;
+                    let wd_w = ((rw - wd_gap * 6.0) / 7.0).floor().max(20.0);
+                    for (i, name) in WD.iter().enumerate() {
+                        let r = Rect { x: rx + i as f32 * (wd_w + wd_gap), y: body_y + 4.0, w: wd_w, h: 24.0 };
+                        let active = (ed.repeat_mask & (1u8 << i)) != 0;
+                        let hit = ClockHit::AlarmEdWeekday(i as u8);
+                        let bg = if active {
+                            Self::clock_accent_color(ClockCompactAccent::Countdown, is_dark, 0.22 * alpha)
+                        } else if hover == hit {
+                            row_hover
+                        } else {
+                            row_bg
+                        };
+                        fill_pill(r, 7.0, bg);
+                        self.draw_direct_text(dc, name, &self.fmt_exp_tiny_center, r, brush, if active { amber } else { sec });
+                        layout.zones.push((hit, r));
+                    }
+
+                    let lbl_r = Rect { x: rx, y: body_y + 38.0, w: rw, h: 26.0 };
+                    fill_pill(lbl_r, 8.0, if hover == ClockHit::AlarmEdNextLabel { row_hover } else { row_bg });
+                    let lbl_txt = format!("标签：{}   点击切换", if ed.label.is_empty() { "闹钟" } else { ed.label.as_str() });
+                    self.draw_direct_text(dc, &lbl_txt, &self.fmt_exp_btn, lbl_r, brush, fg);
+                    layout.zones.push((ClockHit::AlarmEdNextLabel, lbl_r));
+
+                    let act_y = body_y + body_h - 32.0;
+                    let act_h = 28.0;
+                    let save_w = 68.0;
+                    let cancel_w = 56.0;
+                    let r_save = Rect { x: rx + rw - save_w, y: act_y, w: save_w, h: act_h };
+                    let r_cancel = Rect { x: r_save.x - 6.0 - cancel_w, y: act_y, w: cancel_w, h: act_h };
+                    let save_bg = Self::clock_accent_color(ClockCompactAccent::Countdown, is_dark, if hover == ClockHit::AlarmEdSave { 0.30 * alpha } else { 0.22 * alpha });
+                    fill_pill(r_save, 8.0, save_bg);
+                    self.draw_direct_text(dc, "保存", &self.fmt_exp_btn, r_save, brush, amber);
+                    fill_pill(r_cancel, 8.0, if hover == ClockHit::AlarmEdCancel { row_hover } else { row_bg });
+                    self.draw_direct_text(dc, "取消", &self.fmt_exp_btn, r_cancel, brush, sec);
+                    layout.zones.push((ClockHit::AlarmEdSave, r_save));
+                    layout.zones.push((ClockHit::AlarmEdCancel, r_cancel));
+                    if ed.editing_id.is_some() {
+                        let del_w = 52.0;
+                        let r_del = Rect { x: rx, y: act_y, w: del_w, h: act_h };
+                        let del_bg = Self::clock_accent_color(ClockCompactAccent::Focus, is_dark, if hover == ClockHit::AlarmEdDelete { 0.26 * alpha } else { 0.16 * alpha });
+                        fill_pill(r_del, 8.0, del_bg);
+                        self.draw_direct_text(dc, "删除", &self.fmt_exp_btn, r_del, brush, coral);
+                        layout.zones.push((ClockHit::AlarmEdDelete, r_del));
+                    }
+                } else {
+                    // Alarm List
+                    let hint = if ck.next_alarm_hint.is_empty() {
+                        "暂未开启闹钟"
+                    } else {
+                        ck.next_alarm_hint.as_str()
+                    };
+                    self.draw_direct_text(
+                        dc,
+                        hint,
+                        &self.fmt_exp_tiny_left,
+                        Rect { x: body_x + 2.0, y: body_y, w: body_w - 66.0, h: 18.0 },
+                        brush,
+                        if ck.next_alarm_hint.is_empty() { muted } else { amber },
+                    );
+                    let new_r = Rect { x: body_x + body_w - 58.0, y: body_y, w: 58.0, h: 18.0 };
+                    fill_pill(new_r, 6.0, if hover == ClockHit::AlarmNew { row_hover } else { row_bg });
+                    self.draw_direct_text(dc, "+ 新建", &self.fmt_exp_tiny_center, new_r, brush, fg);
+                    layout.zones.push((ClockHit::AlarmNew, new_r));
+
+                    let list_y = body_y + 22.0;
+                    if cfg.clock_alarms.is_empty() {
+                        self.draw_direct_text(
+                            dc,
+                            "暂无闹钟",
+                            &self.fmt_exp_center,
+                            Rect { x: body_x, y: list_y + 14.0, w: body_w, h: 20.0 },
+                            brush,
+                            muted,
+                        );
+                        let cta_r = Rect { x: body_x + (body_w - 110.0) * 0.5, y: list_y + 42.0, w: 110.0, h: 30.0 };
+                        let cta_bg = Self::clock_accent_color(ClockCompactAccent::Countdown, is_dark, if hover == ClockHit::AlarmNew { 0.28 * alpha } else { 0.18 * alpha });
+                        fill_pill(cta_r, 10.0, cta_bg);
+                        self.draw_direct_text(dc, "+ 新建闹钟", &self.fmt_exp_btn, cta_r, brush, amber);
+                        layout.zones.push((ClockHit::AlarmNew, cta_r));
+                    } else {
+                        let visible = 3usize;
+                        layout.max_scroll = cfg.clock_alarms.len().saturating_sub(visible);
+                        let start = scroll.min(layout.max_scroll);
+                        let row_h = 30.0;
+                        let row_gap = 3.0;
+                        for (vi, alarm) in cfg.clock_alarms.iter().enumerate().skip(start).take(visible) {
+                            let rr = Rect { x: body_x, y: list_y + (vi - start) as f32 * (row_h + row_gap), w: body_w, h: row_h };
+                            let edit_hit = ClockHit::AlarmEdit(alarm.id);
+                            fill_pill(rr, 9.0, if hover == edit_hit { row_hover } else { row_bg });
+                            let t_col = if alarm.enabled { fg } else { muted };
+                            let s_col = if alarm.enabled { sec } else { muted };
+                            let t_str = alarm.time_text();
+                            self.draw_direct_text(dc, &t_str, &self.fmt_exp_hdr_bold, Rect { x: rr.x + 10.0, y: rr.y, w: 54.0, h: rr.h }, brush, t_col);
+                            let meta = format!(
+                                "{} · {}",
+                                if alarm.label.trim().is_empty() { "闹钟" } else { alarm.label.as_str() },
+                                alarm.repeat_summary()
+                            );
+                            self.draw_direct_text(
+                                dc,
+                                &meta,
+                                &self.fmt_exp_tiny_left,
+                                Rect { x: rr.x + 66.0, y: rr.y, w: (rr.w - 118.0).max(60.0), h: rr.h },
+                                brush,
+                                s_col,
+                            );
+                            let edit_r = Rect { x: rr.x, y: rr.y, w: rr.w - 48.0, h: rr.h };
+                            layout.zones.push((edit_hit, edit_r));
+
+                            // Tactile pill toggle switch
+                            let sw_r = Rect { x: rr.x + rr.w - 42.0, y: rr.y + 6.0, w: 34.0, h: 18.0 };
+                            let sw_hit = ClockHit::AlarmToggle(alarm.id);
+                            let sw_bg = if alarm.enabled {
+                                amber
+                            } else if is_dark {
+                                rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+                            } else {
+                                rgba(0.0, 0.0, 0.0, 0.16 * alpha)
+                            };
+                            fill_pill(sw_r, 9.0, sw_bg);
+                            let knob_x = if alarm.enabled { sw_r.x + sw_r.w - 9.0 } else { sw_r.x + 9.0 };
+                            unsafe {
+                                brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.96 * alpha));
+                                dc.FillEllipse(
+                                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: knob_x, y: sw_r.y + 9.0 }, radiusX: 6.5, radiusY: 6.5 },
+                                    brush,
+                                );
+                            }
+                            layout.zones.push((sw_hit, sw_r));
+                        }
+                    }
+                }
+            }
+
+            ClockTab::Stopwatch => {
+                let left_w = (body_w * 0.51).clamp(168.0, 192.0);
+                let hero_str = crate::clock::format_stopwatch_hero(ck.stopwatch_elapsed_ms);
+                self.draw_direct_text(
+                    dc,
+                    &hero_str,
+                    &self.fmt_clock_hero_center,
+                    Rect { x: body_x, y: body_y + 12.0, w: left_w, h: 46.0 },
+                    brush,
+                    if ck.stopwatch_running { fg } else if ck.stopwatch_elapsed_ms > 0 { sec } else { fg },
+                );
+                let status_txt = if ck.stopwatch_running {
+                    "计时中"
+                } else if ck.stopwatch_elapsed_ms > 0 {
+                    "已暂停"
+                } else {
+                    "准备就绪"
+                };
+                self.draw_direct_text(
+                    dc,
+                    status_txt,
+                    &self.fmt_exp_tiny_center,
+                    Rect { x: body_x, y: body_y + 56.0, w: left_w, h: 16.0 },
+                    brush,
+                    if ck.stopwatch_running { sky } else { muted },
+                );
+
+                let btn_y = body_y + body_h - 34.0;
+                let btn_h = 30.0;
+                let btn_gap = 8.0;
+                let btn_w = (left_w - btn_gap) * 0.5;
+                let r_lap = Rect { x: body_x, y: btn_y, w: btn_w, h: btn_h };
+                let r_tog = Rect { x: body_x + btn_w + btn_gap, y: btn_y, w: btn_w, h: btn_h };
+                let lap_enabled = ck.stopwatch_running || ck.stopwatch_elapsed_ms > 0;
+                fill_pill(r_lap, 10.0, if lap_enabled && hover == ClockHit::StopwatchLapReset { row_hover } else { row_bg });
+                let lap_lbl = if ck.stopwatch_running { "计次" } else if ck.stopwatch_elapsed_ms > 0 { "复位" } else { "计次" };
+                self.draw_direct_text(dc, lap_lbl, &self.fmt_exp_btn, r_lap, brush, if lap_enabled { fg } else { muted });
+                if lap_enabled {
+                    layout.zones.push((ClockHit::StopwatchLapReset, r_lap));
+                }
+
+                let tog_accent = if ck.stopwatch_running { ClockCompactAccent::Focus } else { ClockCompactAccent::Break };
+                let tog_bg = Self::clock_accent_color(tog_accent, is_dark, if hover == ClockHit::StopwatchToggle { 0.30 * alpha } else { 0.20 * alpha });
+                fill_pill(r_tog, 10.0, tog_bg);
+                let tog_lbl = if ck.stopwatch_running { "暂停" } else if ck.stopwatch_elapsed_ms > 0 { "继续" } else { "开始" };
+                self.draw_direct_text(dc, tog_lbl, &self.fmt_exp_btn, r_tog, brush, if ck.stopwatch_running { coral } else { mint });
+                layout.zones.push((ClockHit::StopwatchToggle, r_tog));
+
+                // Right column: Lap list
+                let rx = body_x + left_w + 10.0;
+                let rw = (body_w - left_w - 10.0).max(120.0);
+                if ck.stopwatch_laps.is_empty() {
+                    self.draw_direct_text(
+                        dc,
+                        "暂无分段记录",
+                        &self.fmt_exp_center,
+                        Rect { x: rx, y: body_y + 34.0, w: rw, h: 20.0 },
+                        brush,
+                        muted,
+                    );
+                    self.draw_direct_text(
+                        dc,
+                        "运行中点击计次记录分段",
+                        &self.fmt_exp_tiny_center,
+                        Rect { x: rx, y: body_y + 56.0, w: rw, h: 16.0 },
+                        brush,
+                        muted,
+                    );
+                } else {
+                    let visible = 4usize;
+                    layout.max_scroll = ck.stopwatch_laps.len().saturating_sub(visible);
+                    let start = scroll.min(layout.max_scroll);
+                    let row_h = 26.0;
+                    let row_gap = 3.0;
+                    for (vi, lap) in ck.stopwatch_laps.iter().enumerate().skip(start).take(visible) {
+                        let rr = Rect { x: rx, y: body_y + (vi - start) as f32 * (row_h + row_gap), w: rw, h: row_h };
+                        fill_pill(rr, 7.0, row_bg);
+                        let is_fast = ck.stopwatch_fastest_idx == Some(lap.index);
+                        let is_slow = ck.stopwatch_slowest_idx == Some(lap.index);
+                        let split_col = if is_fast { mint } else if is_slow { coral } else { fg };
+                        let idx_s = format!("#{:02}", lap.index);
+                        let split_s = format!("+{}", crate::clock::format_stopwatch_hero(lap.split_ms));
+                        let tot_s = crate::clock::format_stopwatch_hero(lap.total_ms);
+                        self.draw_direct_text(dc, &idx_s, &self.fmt_exp_tiny_left, Rect { x: rr.x + 6.0, y: rr.y, w: 28.0, h: rr.h }, brush, muted);
+                        self.draw_direct_text(dc, &split_s, &self.fmt_exp_tiny_center, Rect { x: rr.x + 32.0, y: rr.y, w: (rw - 94.0).max(52.0), h: rr.h }, brush, split_col);
+                        self.draw_direct_text(dc, &tot_s, &self.fmt_exp_tiny_center, Rect { x: rr.x + rw - 60.0, y: rr.y, w: 56.0, h: rr.h }, brush, sec);
+                    }
+                }
+            }
+
+            ClockTab::Timer => {
+                let is_pomo = ck.timer_mode == TimerMode::Pomodoro;
+                let ring_accent_kind = if !is_pomo {
+                    ClockCompactAccent::Countdown
+                } else {
+                    match ck.pomo_phase {
+                        PomodoroPhase::Focus => ClockCompactAccent::Focus,
+                        PomodoroPhase::ShortBreak | PomodoroPhase::LongBreak => ClockCompactAccent::Break,
+                    }
+                };
+                let ring_col = Self::clock_accent_color(ring_accent_kind, is_dark, alpha);
+                let ring_cx = body_x + 54.0;
+                let ring_cy = body_y + body_h * 0.5;
+                let ring_r = 44.0;
+                let prog_pct = if ck.timer_total_ms > 0 {
+                    (ck.timer_remaining_ms as f32 / ck.timer_total_ms as f32 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                self.draw_battery_ring(dc, brush, ring_cx, ring_cy, ring_r, 4.5, prog_pct.round() as u8, track, ring_col);
+                layout.timer_ring_rect = Rect { x: ring_cx - 48.0, y: ring_cy - 48.0, w: 96.0, h: 96.0 };
+
+                let rem_s = crate::clock::format_timer_mmss(ck.timer_remaining_ms);
+                let rem_fmt = if rem_s.len() > 5 {
+                    &self.fmt_single_center
+                } else {
+                    &self.fmt_clock_ring_center
+                };
+                self.draw_direct_text(
+                    dc,
+                    &rem_s,
+                    rem_fmt,
+                    Rect { x: ring_cx - 40.0, y: ring_cy - 17.0, w: 80.0, h: 24.0 },
+                    brush,
+                    fg,
+                );
+                let sub_lbl = if is_pomo {
+                    if ck.timer_running {
+                        match ck.pomo_phase {
+                            PomodoroPhase::Focus => "专注中",
+                            PomodoroPhase::ShortBreak => "短休息",
+                            PomodoroPhase::LongBreak => "长休息",
+                        }
+                    } else {
+                        ck.pomo_phase.label_zh()
+                    }
+                } else if ck.timer_running {
+                    "计时中"
+                } else {
+                    "倒计时"
+                };
+                self.draw_direct_text(
+                    dc,
+                    sub_lbl,
+                    &self.fmt_exp_tiny_center,
+                    Rect { x: ring_cx - 36.0, y: ring_cy + 8.0, w: 72.0, h: 15.0 },
+                    brush,
+                    ring_col,
+                );
+
+                // Right column: Mode switch + Presets/Phases + Actions
+                let rx = body_x + 116.0;
+                let rw = (body_w - 116.0).max(180.0);
+
+                // Row 1: Mode switcher + cycle dots / quick +/-
+                let r_cd = Rect { x: rx, y: body_y + 2.0, w: 54.0, h: 22.0 };
+                let r_pm = Rect { x: rx + 58.0, y: body_y + 2.0, w: 54.0, h: 22.0 };
+                fill_pill(r_cd, 7.0, if !is_pomo { tab_active_bg } else if hover == ClockHit::TimerSelectMode(TimerMode::Countdown) { row_bg } else { rgba(0.0, 0.0, 0.0, 0.0) });
+                fill_pill(r_pm, 7.0, if is_pomo { tab_active_bg } else if hover == ClockHit::TimerSelectMode(TimerMode::Pomodoro) { row_bg } else { rgba(0.0, 0.0, 0.0, 0.0) });
+                self.draw_direct_text(dc, "倒计时", &self.fmt_exp_tiny_center, r_cd, brush, if !is_pomo { amber } else { sec });
+                self.draw_direct_text(dc, "番茄钟", &self.fmt_exp_tiny_center, r_pm, brush, if is_pomo { coral } else { sec });
+                layout.zones.push((ClockHit::TimerSelectMode(TimerMode::Countdown), r_cd));
+                layout.zones.push((ClockHit::TimerSelectMode(TimerMode::Pomodoro), r_pm));
+
+                if is_pomo {
+                    // 4 cycle dots + today count
+                    let dots_x = rx + rw - 92.0;
+                    let dots_y = body_y + 13.0;
+                    for d in 0..4u8 {
+                        let filled = d < ck.pomo_cycle_pos;
+                        unsafe {
+                            brush.SetColor(if filled { &coral } else { &track });
+                            dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: dots_x + d as f32 * 10.0, y: dots_y }, radiusX: 3.0, radiusY: 3.0 }, brush);
+                        }
+                    }
+                    let today_s = format!("今日 {}", ck.pomo_completed_today);
+                    self.draw_direct_text(dc, &today_s, &self.fmt_exp_tiny_center, Rect { x: rx + rw - 48.0, y: body_y + 2.0, w: 48.0, h: 22.0 }, brush, muted);
+                } else {
+                    let r_m1 = Rect { x: rx + rw - 78.0, y: body_y + 2.0, w: 36.0, h: 22.0 };
+                    let r_p1 = Rect { x: rx + rw - 38.0, y: body_y + 2.0, w: 38.0, h: 22.0 };
+                    fill_pill(r_m1, 7.0, if hover == ClockHit::TimerAdjustSecs(-60) { row_hover } else { row_bg });
+                    fill_pill(r_p1, 7.0, if hover == ClockHit::TimerAdjustSecs(60) { row_hover } else { row_bg });
+                    self.draw_direct_text(dc, "-1分", &self.fmt_exp_tiny_center, r_m1, brush, sec);
+                    self.draw_direct_text(dc, "+1分", &self.fmt_exp_tiny_center, r_p1, brush, sec);
+                    layout.zones.push((ClockHit::TimerAdjustSecs(-60), r_m1));
+                    layout.zones.push((ClockHit::TimerAdjustSecs(60), r_p1));
+                }
+
+                // Row 2: Presets (Countdown) or Phases (Pomodoro)
+                let mid_y = body_y + 34.0;
+                if is_pomo {
+                    let phases = [
+                        (PomodoroPhase::Focus, format!("专注 {}分", cfg.clock_pomo_focus_min), coral, ClockCompactAccent::Focus),
+                        (PomodoroPhase::ShortBreak, format!("短休 {}分", cfg.clock_pomo_short_break_min), mint, ClockCompactAccent::Break),
+                        (PomodoroPhase::LongBreak, format!("长休 {}分", cfg.clock_pomo_long_break_min), mint, ClockCompactAccent::Break),
+                    ];
+                    let gap = 5.0;
+                    let pw = (rw - gap * 2.0) / 3.0;
+                    for (i, (ph, lbl, col, acc)) in phases.into_iter().enumerate() {
+                        let pr = Rect { x: rx + i as f32 * (pw + gap), y: mid_y, w: pw, h: 26.0 };
+                        let sel = ck.pomo_phase == ph;
+                        let hit = ClockHit::PomoSelectPhase(ph);
+                        let bg = if sel {
+                            Self::clock_accent_color(acc, is_dark, 0.18 * alpha)
+                        } else if hover == hit {
+                            row_hover
+                        } else {
+                            row_bg
+                        };
+                        fill_pill(pr, 8.0, bg);
+                        self.draw_direct_text(dc, &lbl, &self.fmt_exp_tiny_center, pr, brush, if sel { col } else { sec });
+                        layout.zones.push((hit, pr));
+                    }
+                } else {
+                    const PRESETS: [(u64, &str); 5] = [(60, "1分"), (300, "5分"), (600, "10分"), (900, "15分"), (1800, "30分")];
+                    let gap = 4.0;
+                    let pw = (rw - gap * 4.0) / 5.0;
+                    for (i, (secs, lbl)) in PRESETS.iter().copied().enumerate() {
+                        let pr = Rect { x: rx + i as f32 * (pw + gap), y: mid_y, w: pw, h: 26.0 };
+                        let sel = !ck.timer_running && ck.timer_total_ms == secs * 1000;
+                        let hit = ClockHit::TimerPresetSecs(secs);
+                        let bg = if sel {
+                            Self::clock_accent_color(ClockCompactAccent::Countdown, is_dark, 0.18 * alpha)
+                        } else if hover == hit {
+                            row_hover
+                        } else {
+                            row_bg
+                        };
+                        fill_pill(pr, 8.0, bg);
+                        self.draw_direct_text(dc, lbl, &self.fmt_exp_tiny_center, pr, brush, if sel { amber } else { sec });
+                        layout.zones.push((hit, pr));
+                    }
+                }
+
+                // Row 3: Primary Start/Pause + Reset + Skip/+1m
+                let act_y = body_y + body_h - 34.0;
+                let act_h = 30.0;
+                let gap = 6.0;
+                let side_w = 54.0;
+                let main_w = (rw - side_w * 2.0 - gap * 2.0).max(74.0);
+                let r_main = Rect { x: rx, y: act_y, w: main_w, h: act_h };
+                let r_rst = Rect { x: rx + main_w + gap, y: act_y, w: side_w, h: act_h };
+                let r_ext = Rect { x: r_rst.x + side_w + gap, y: act_y, w: side_w, h: act_h };
+
+                let main_bg = Self::clock_accent_color(ring_accent_kind, is_dark, if hover == ClockHit::TimerToggle { 0.30 * alpha } else { 0.20 * alpha });
+                fill_pill(r_main, 10.0, main_bg);
+                let main_lbl = if ck.timer_running {
+                    "暂停"
+                } else if ck.timer_remaining_ms < ck.timer_total_ms && ck.timer_remaining_ms > 0 {
+                    "继续"
+                } else if is_pomo && ck.pomo_phase == PomodoroPhase::Focus {
+                    "开始专注"
+                } else {
+                    "开始"
+                };
+                self.draw_direct_text(dc, main_lbl, &self.fmt_exp_btn, r_main, brush, ring_col);
+                layout.zones.push((ClockHit::TimerToggle, r_main));
+
+                fill_pill(r_rst, 10.0, if hover == ClockHit::TimerReset { row_hover } else { row_bg });
+                self.draw_direct_text(dc, "复位", &self.fmt_exp_btn, r_rst, brush, sec);
+                layout.zones.push((ClockHit::TimerReset, r_rst));
+
+                if is_pomo {
+                    fill_pill(r_ext, 10.0, if hover == ClockHit::PomoSkipPhase { row_hover } else { row_bg });
+                    self.draw_direct_text(dc, "跳过", &self.fmt_exp_btn, r_ext, brush, sec);
+                    layout.zones.push((ClockHit::PomoSkipPhase, r_ext));
+                } else {
+                    let ext_hit = if ck.timer_running { ClockHit::TimerAdjustSecs(60) } else { ClockHit::TimerAdjustSecs(30) };
+                    let ext_lbl = if ck.timer_running { "+1分" } else { "+30秒" };
+                    fill_pill(r_ext, 10.0, if hover == ext_hit { row_hover } else { row_bg });
+                    self.draw_direct_text(dc, ext_lbl, &self.fmt_exp_tiny_center, r_ext, brush, sec);
+                    layout.zones.push((ext_hit, r_ext));
+                }
+            }
         }
     }
 
@@ -7755,6 +8798,15 @@ fn compute_widget_cache_key(
         mix(&mut h, fnv_str(&snap.calendar.compact_label));
         mix(&mut h, fnv_str(&snap.calendar.compact_suffix));
     }
+    if cfg.clock_widget_enabled {
+        let ck = &snap.clock;
+        mix(&mut h, cfg.clock_style as u64);
+        mix(&mut h, ck.compact_accent as u64);
+        mix(&mut h, fnv_str(&ck.compact_text));
+        mix(&mut h, fnv_str(&ck.compact_secondary));
+        mix(&mut h, ck.compact_progress.map_or(0, |p| (p * 100.0).round() as u64 + 1));
+        mix(&mut h, (ck.ringing_pulse * 20.0).round() as u64);
+    }
     for i in 0..WidgetKind::COUNT {
         mix(&mut h, (anim.slot_x[i] * 4.0).round() as i64 as u64);
         mix(&mut h, (anim.slot_w[i] * 4.0).round() as i64 as u64);
@@ -8111,10 +9163,11 @@ mod tests {
         cfg.set_widget_enabled(WidgetKind::Clipboard, true);
         cfg.set_widget_enabled(WidgetKind::Battery, true);
         cfg.set_widget_enabled(WidgetKind::Calendar, true);
+        cfg.set_widget_enabled(WidgetKind::Clock, true);
 
         let mut anim = WidgetAnimator::new(&cfg, 290.0, 0.34);
         let (frame, _) = anim.update(&cfg, &w, &c, &cal, false, false, 0.016, false);
-        let pill = Rect { x: 100.0, y: 10.0, w: 500.0, h: 28.0 };
+        let pill = Rect { x: 100.0, y: 10.0, w: 640.0, h: 28.0 };
         let hits = compute_widget_hit_rects(frame, pill, false);
 
         for (_, r) in hits {
@@ -8150,5 +9203,241 @@ mod tests {
             parsed.weather_expanded_style,
             crate::weather::WeatherExpandedStyle::Detailed
         );
+    }
+
+    #[test]
+    fn clock_uiux_interactive_and_visual_audit() {
+        use crate::clock::{AlarmItem, ClockCompactAccent, ClockTab, PomodoroPhase, StopwatchLap, TimerMode};
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_PROPERTIES1,
+            D2D1_MAP_OPTIONS_READ,
+        };
+        use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        let gpu = GpuContext::new().expect("gpu");
+        let dpi = 144.0f32;
+        let scale = dpi / 96.0;
+        let dc = gpu.create_device_context(dpi).expect("dc");
+        let brush = unsafe { dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None) }.expect("brush");
+        let wr = WidgetRenderer::new(&gpu, &dc).expect("wr");
+
+        let mut cfg = AppConfig::default();
+        cfg.set_widget_enabled(WidgetKind::Clock, true);
+        cfg.clock_world_cities = vec![
+            "tokyo".into(),
+            "london".into(),
+            "new_york".into(),
+            "sydney".into(),
+        ];
+        cfg.clock_alarms = vec![
+            AlarmItem { id: 1, hour: 7, minute: 30, enabled: true, repeat_mask: 0x1F, label: "起床".into() },
+            AlarmItem { id: 2, hour: 14, minute: 0, enabled: false, repeat_mask: 0, label: "会议".into() },
+            AlarmItem { id: 3, hour: 22, minute: 30, enabled: true, repeat_mask: 0x7F, label: "休息".into() },
+        ];
+
+        let mut svc = crate::clock::ClockService::new();
+        svc.poll(&cfg.clock_world_cities, &cfg.clock_alarms, cfg.clock_style, 25, 5, 15, true, false, true, ClockTab::WorldClock);
+        let mut snap = WidgetSnapshot::default();
+        snap.clock = svc.snapshot().clone();
+        snap.clock.stopwatch_running = true;
+        snap.clock.stopwatch_elapsed_ms = 83_450;
+        snap.clock.stopwatch_laps = vec![
+            StopwatchLap { index: 4, split_ms: 19_210, total_ms: 83_450 },
+            StopwatchLap { index: 3, split_ms: 14_080, total_ms: 64_240 },
+            StopwatchLap { index: 2, split_ms: 28_640, total_ms: 50_160 },
+            StopwatchLap { index: 1, split_ms: 21_520, total_ms: 21_520 },
+        ];
+        snap.clock.stopwatch_fastest_idx = Some(3);
+        snap.clock.stopwatch_slowest_idx = Some(2);
+
+        let pill = Rect { x: 10.0, y: 10.0, w: 385.0, h: 174.0 };
+        let gear_safe = Rect { x: pill.x + pill.w - 40.0, y: pill.y + 8.0, w: 32.0, h: 32.0 };
+        let canvas_w = 405.0f32;
+        let canvas_h = 194.0f32;
+        let px_w = (canvas_w * scale).round() as u32;
+        let px_h = (canvas_h * scale).round() as u32;
+        let target_bmp = gpu.create_offscreen_bitmap(&dc, px_w, px_h, dpi).expect("target bmp");
+        let cpu_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let cpu_bmp = unsafe {
+            dc.CreateBitmap(
+                windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: px_w, height: px_h },
+                None,
+                0,
+                &cpu_props,
+            )
+        }
+        .expect("cpu bmp");
+
+        let dump_dir = std::env::var("WACISLAND_UIUX_DUMP").ok();
+        if let Some(ref dir) = dump_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
+        let editor = ClockAlarmEditor {
+            editing_id: Some(1),
+            hour: 7,
+            minute: 30,
+            repeat_mask: 0x1F,
+            label: "起床".into(),
+        };
+
+        struct Case<'a> {
+            name: &'a str,
+            dark: bool,
+            tab: ClockTab,
+            city_picker: bool,
+            editor: Option<&'a ClockAlarmEditor>,
+            timer_mode: TimerMode,
+            pomo_phase: PomodoroPhase,
+            ringing: bool,
+        }
+
+        let cases = [
+            Case { name: "01_world_dark", dark: true, tab: ClockTab::WorldClock, city_picker: false, editor: None, timer_mode: TimerMode::Countdown, pomo_phase: PomodoroPhase::Focus, ringing: false },
+            Case { name: "02_world_picker_dark", dark: true, tab: ClockTab::WorldClock, city_picker: true, editor: None, timer_mode: TimerMode::Countdown, pomo_phase: PomodoroPhase::Focus, ringing: false },
+            Case { name: "03_alarm_list_dark", dark: true, tab: ClockTab::Alarm, city_picker: false, editor: None, timer_mode: TimerMode::Countdown, pomo_phase: PomodoroPhase::Focus, ringing: false },
+            Case { name: "04_alarm_editor_dark", dark: true, tab: ClockTab::Alarm, city_picker: false, editor: Some(&editor), timer_mode: TimerMode::Countdown, pomo_phase: PomodoroPhase::Focus, ringing: false },
+            Case { name: "05_stopwatch_dark", dark: true, tab: ClockTab::Stopwatch, city_picker: false, editor: None, timer_mode: TimerMode::Countdown, pomo_phase: PomodoroPhase::Focus, ringing: false },
+            Case { name: "06_timer_countdown_dark", dark: true, tab: ClockTab::Timer, city_picker: false, editor: None, timer_mode: TimerMode::Countdown, pomo_phase: PomodoroPhase::Focus, ringing: false },
+            Case { name: "07_timer_pomodoro_dark", dark: true, tab: ClockTab::Timer, city_picker: false, editor: None, timer_mode: TimerMode::Pomodoro, pomo_phase: PomodoroPhase::Focus, ringing: false },
+            Case { name: "08_ringing_light", dark: false, tab: ClockTab::Alarm, city_picker: false, editor: None, timer_mode: TimerMode::Countdown, pomo_phase: PomodoroPhase::Focus, ringing: true },
+        ];
+
+        for narrow_pill in [pill, Rect { x: 10.0, y: 10.0, w: 360.0, h: 174.0 }] {
+            let narrow_gear = Rect { x: narrow_pill.x + narrow_pill.w - 40.0, y: narrow_pill.y + 8.0, w: 32.0, h: 32.0 };
+            for tab in ClockTab::ALL {
+                let mut lay = ClockCardLayout::default();
+                let mut s_hr = snap.clone();
+                s_hr.clock.timer_total_ms = 5400 * 1000;
+                s_hr.clock.timer_remaining_ms = 5399 * 1000;
+                unsafe {
+                    dc.SetTarget(&target_bmp);
+                    dc.BeginDraw();
+                    dc.Clear(Some(&rgba(0.92, 0.94, 0.96, 1.0)));
+                }
+                wr.draw_expanded_clock(&dc, &brush, &cfg, &s_hr.clock, narrow_pill, false, 1.0, tab, 0, false, None, ClockHit::None, &mut lay);
+                unsafe { dc.EndDraw(None, None).expect("EndDraw narrow"); }
+                for &(hit, r) in &lay.zones {
+                    assert!(r.x >= narrow_pill.x + 12.0 - 0.5 && r.x + r.w <= narrow_pill.x + narrow_pill.w - 12.0 + 0.5, "narrow {:?} out of X bounds: {:?}", hit, r);
+                    assert!(r.y >= narrow_pill.y + 10.0 && r.y + r.h <= narrow_pill.y + narrow_pill.h - 10.0, "narrow {:?} out of Y bounds: {:?}", hit, r);
+                    let og = !(r.x + r.w <= narrow_gear.x || r.x >= narrow_gear.x + narrow_gear.w || r.y + r.h <= narrow_gear.y || r.y >= narrow_gear.y + narrow_gear.h);
+                    assert!(!og, "narrow {:?} collides with gear!", hit);
+                }
+            }
+        }
+
+        let mut wr_mut = WidgetRenderer::new(&gpu, &dc).expect("wr_mut");
+        for (accent, text, sec_txt, prog) in [
+            (ClockCompactAccent::Neutral, "14:35", "", None),
+            (ClockCompactAccent::Neutral, "14:35", "东京 15:35", None),
+            (ClockCompactAccent::Focus, "24:59", "", Some(0.96)),
+            (ClockCompactAccent::Stopwatch, "01:23.4", "", None),
+            (ClockCompactAccent::Ringing, "起床", "", None),
+        ] {
+            let mut s_c = snap.clone();
+            s_c.clock.compact_accent = accent;
+            s_c.clock.compact_text = text.into();
+            s_c.clock.compact_secondary = sec_txt.into();
+            s_c.clock.compact_progress = prog;
+            let cw = wr_mut.measure_compact_widths(&cfg, &s_c)[WidgetKind::Clock.index()];
+            let expected_min = wr_mut.measure_text_width(text, &wr_mut.fmt_single_lead, 160.0) + 17.5;
+            assert!(cw >= expected_min, "compact clock width {cw} too small for '{text}' ({expected_min})");
+        }
+
+        for c in &cases {
+            cfg.theme_mode = if c.dark { crate::config::ThemeMode::Dark } else { crate::config::ThemeMode::Light };
+            let mut s = snap.clone();
+            s.clock.timer_mode = c.timer_mode;
+            s.clock.pomo_phase = c.pomo_phase;
+            s.clock.pomo_cycle_pos = 2;
+            s.clock.pomo_completed_today = 3;
+            s.clock.timer_total_ms = if c.timer_mode == TimerMode::Pomodoro { 25 * 60 * 1000 } else { 5 * 60 * 1000 };
+            s.clock.timer_remaining_ms = if c.timer_mode == TimerMode::Pomodoro { 17 * 60 * 1000 + 42 * 1000 } else { 3 * 60 * 1000 + 18 * 1000 };
+            s.clock.timer_running = c.timer_mode == TimerMode::Pomodoro;
+            if c.ringing {
+                s.clock.ringing_title = Some("起床".into());
+                s.clock.ringing_detail = Some("07:30 响铃中".into());
+                s.clock.ringing_can_snooze = true;
+                s.clock.ringing_pulse = 0.7;
+                s.clock.compact_accent = ClockCompactAccent::Ringing;
+            }
+
+            let mut layout = ClockCardLayout::default();
+            unsafe {
+                dc.SetTarget(&target_bmp);
+                dc.BeginDraw();
+                let bg_outer = if c.dark { rgba(0.06, 0.06, 0.08, 1.0) } else { rgba(0.88, 0.90, 0.93, 1.0) };
+                dc.Clear(Some(&bg_outer));
+                let pill_bg = if c.dark { rgba(0.11, 0.12, 0.14, 0.98) } else { rgba(0.97, 0.98, 0.99, 0.98) };
+                brush.SetColor(&pill_bg);
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pill.d2d(), radiusX: 28.0, radiusY: 28.0 }, &brush);
+            }
+            wr.draw_expanded_clock(
+                &dc,
+                &brush,
+                &cfg,
+                &s.clock,
+                pill,
+                c.dark,
+                1.0,
+                c.tab,
+                0,
+                c.city_picker,
+                c.editor,
+                ClockHit::None,
+                &mut layout,
+            );
+            unsafe {
+                let g_bg = if c.dark { rgba(1.0, 1.0, 1.0, 0.12) } else { rgba(0.0, 0.0, 0.0, 0.09) };
+                brush.SetColor(&g_bg);
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: pill.x + pill.w - 24.0, y: pill.y + 24.0 },
+                        radiusX: 12.0,
+                        radiusY: 12.0,
+                    },
+                    &brush,
+                );
+                dc.EndDraw(None, None).expect("EndDraw");
+            }
+
+            assert!(!layout.zones.is_empty(), "{}: must have interactive hit zones", c.name);
+            for &(hit, r) in &layout.zones {
+                assert!(r.x >= pill.x + 12.0 - 0.5, "{}: {:?} violates left margin ({:.1})", c.name, hit, r.x);
+                assert!(r.x + r.w <= pill.x + pill.w - 12.0 + 0.5, "{}: {:?} violates right margin ({:.1})", c.name, hit, r.x + r.w);
+                assert!(r.y >= pill.y + 10.0, "{}: {:?} violates top margin ({:.1})", c.name, hit, r.y);
+                assert!(r.y + r.h <= pill.y + pill.h - 10.0, "{}: {:?} violates bottom margin ({:.1})", c.name, hit, r.y + r.h);
+                assert!(r.w >= 18.0 && r.h >= 18.0, "{}: {:?} too small ({:.1}x{:.1})", c.name, hit, r.w, r.h);
+                let overlaps_gear = !(r.x + r.w <= gear_safe.x || r.x >= gear_safe.x + gear_safe.w || r.y + r.h <= gear_safe.y || r.y >= gear_safe.y + gear_safe.h);
+                assert!(!overlaps_gear, "{}: {:?} collides with Settings Gear safe area! rect={:?}", c.name, hit, r);
+                let center_hit = layout.hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5);
+                assert_eq!(center_hit, hit, "{}: center click mismatch for {:?}", c.name, hit);
+            }
+
+            if let Some(ref dir) = dump_dir {
+                unsafe {
+                    cpu_bmp.CopyFromBitmap(None, &target_bmp, None).expect("CopyFromBitmap");
+                    let mapped = cpu_bmp.Map(D2D1_MAP_OPTIONS_READ).expect("Map");
+                    let mut raw = Vec::with_capacity((px_w * px_h * 4) as usize);
+                    for row in 0..px_h {
+                        let ptr = mapped.bits.add((row * mapped.pitch) as usize);
+                        raw.extend_from_slice(std::slice::from_raw_parts(ptr, (px_w * 4) as usize));
+                    }
+                    let _ = cpu_bmp.Unmap();
+                    let path = format!("{}/{}_{}x{}.bgra", dir, c.name, px_w, px_h);
+                    std::fs::write(path, raw).expect("write bgra");
+                }
+            }
+        }
     }
 }

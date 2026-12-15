@@ -398,6 +398,42 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "快速新增、重复与管理本地日程",
     ),
     (SettingsTab::WidgetCalendar, "组件排序", "灵动岛组件显示顺序"),
+    (
+        SettingsTab::WidgetClock,
+        "开启时钟",
+        "支持世界时钟、闹钟、秒表与番茄钟倒计时",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "灵动岛显示样式",
+        "选择收起时在灵动岛上展示的时钟样式",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "闹钟与计时提示音",
+        "闹钟或倒计时结束时播放提示音",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "番茄钟专注时长",
+        "设置每轮专注倒计时的分钟数",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "番茄钟短休息时长",
+        "设置专注结束后的短休息分钟数",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "番茄钟长休息时长",
+        "设置每四轮专注后的长休息分钟数",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "自动进入下一阶段",
+        "番茄钟每阶段结束后自动开始下一阶段",
+    ),
+    (SettingsTab::WidgetClock, "组件排序", "灵动岛组件显示顺序"),
 ];
 
 pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &str) -> bool {
@@ -453,6 +489,8 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
         (SettingsTab::WidgetBattery, _) => cfg.battery_widget_enabled,
         (SettingsTab::WidgetCalendar, "开启日历日程") => true,
         (SettingsTab::WidgetCalendar, _) => cfg.calendar_widget_enabled,
+        (SettingsTab::WidgetClock, "开启时钟") => true,
+        (SettingsTab::WidgetClock, _) => cfg.clock_widget_enabled,
         _ => true,
     }
 }

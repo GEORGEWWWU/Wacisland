@@ -21,6 +21,7 @@ mod weather_vfx;
 mod clipboard;
 mod battery;
 mod calendar;
+mod clock;
 mod widgets;
 mod xiaoyu;
 
@@ -704,6 +705,16 @@ fn handle_island_event(
                 app.island.mark_dirty();
             }
         }
+        IslandEvent::SaveClockAlarms(alarms) => {
+            app.cfg.clock_alarms = alarms;
+            app.cfg.save();
+            app.island.mark_dirty();
+        }
+        IslandEvent::SaveClockWorldCities(cities) => {
+            app.cfg.clock_world_cities = cities;
+            app.cfg.save();
+            app.island.mark_dirty();
+        }
     }
 }
 
@@ -820,6 +831,20 @@ unsafe extern "system" fn island_wndproc(
                     let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
                     app.island.poll_topmost(own_overlay);
                     app.island.poll_cursor(&app.cfg);
+                    let disable_ids = app.island.take_clock_disable_alarm_ids();
+                    if !disable_ids.is_empty() {
+                        let mut changed = false;
+                        for a in &mut app.cfg.clock_alarms {
+                            if disable_ids.contains(&a.id) && a.enabled {
+                                a.enabled = false;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            app.cfg.save();
+                            app.island.mark_dirty();
+                        }
+                    }
                     app.island.poll_liquid_glass(&app.gpu, &app.cfg);
                     let snap = app.smtc.snapshot();
                     app.maybe_trim_memory(snap.has_session && snap.is_playing);

@@ -103,6 +103,7 @@ pub enum SettingsTab {
     WidgetClipboard = 8,
     WidgetBattery = 9,
     WidgetCalendar = 10,
+    WidgetClock = 11,
 }
 
 const EXPAND_DELAY_PRESETS_MS: [u32; 8] = [0, 50, 100, 150, 200, 300, 500, 800];
@@ -155,6 +156,11 @@ pub enum DropdownKind {
     BatteryExpandedStyle,
     BatteryExpandMode,
     CalendarExpandMode,
+    ClockExpandMode,
+    ClockStyle,
+    ClockPomoFocus,
+    ClockPomoShortBreak,
+    ClockPomoLongBreak,
     CalendarRepeat,
     CalendarDuration,
     ResourceGpu,
@@ -247,7 +253,12 @@ impl DropdownKind {
             | Self::WeatherExpandMode
             | Self::ClipboardExpandMode
             | Self::BatteryExpandMode
-            | Self::CalendarExpandMode => &["可展开", "仅翻页", "不交互"],
+            | Self::CalendarExpandMode
+            | Self::ClockExpandMode => &["可展开", "仅翻页", "不交互"],
+            Self::ClockStyle => &["智能动态", "极简时间", "双时区"],
+            Self::ClockPomoFocus => &["15 分钟", "20 分钟", "25 分钟", "30 分钟", "45 分钟", "60 分钟"],
+            Self::ClockPomoShortBreak => &["3 分钟", "5 分钟", "10 分钟", "15 分钟"],
+            Self::ClockPomoLongBreak => &["10 分钟", "15 分钟", "20 分钟", "30 分钟"],
             Self::CalendarRepeat => &["仅一次", "每天", "每周", "每月"],
             Self::CalendarDuration => &["单点提醒", "15 分钟", "30 分钟", "1 小时", "2 小时", "全天"],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
@@ -407,6 +418,14 @@ impl DropdownKind {
                 .iter()
                 .position(|&m| m == cfg.calendar_expand_mode)
                 .unwrap_or(0),
+            Self::ClockExpandMode => WidgetExpandMode::ALL
+                .iter()
+                .position(|&m| m == cfg.clock_expand_mode)
+                .unwrap_or(0),
+            Self::ClockStyle => cfg.clock_style.to_index(),
+            Self::ClockPomoFocus => nearest_preset_index(&[15, 20, 25, 30, 45, 60], cfg.clock_pomo_focus_min),
+            Self::ClockPomoShortBreak => nearest_preset_index(&[3, 5, 10, 15], cfg.clock_pomo_short_break_min),
+            Self::ClockPomoLongBreak => nearest_preset_index(&[10, 15, 20, 30], cfg.clock_pomo_long_break_min),
             Self::CalendarRepeat | Self::CalendarDuration | Self::ResourceGpu => 0,
         }
     }
@@ -742,6 +761,48 @@ impl DropdownKind {
                     }
                 }
             }
+            Self::ClockExpandMode => {
+                if let Some(&v) = WidgetExpandMode::ALL.get(idx) {
+                    if cfg.clock_expand_mode != v {
+                        cfg.clock_expand_mode = v;
+                        return true;
+                    }
+                }
+            }
+            Self::ClockStyle => {
+                let v = crate::clock::ClockWidgetStyle::from_index(idx);
+                if cfg.clock_style != v {
+                    cfg.clock_style = v;
+                    return true;
+                }
+            }
+            Self::ClockPomoFocus => {
+                const P: [u32; 6] = [15, 20, 25, 30, 45, 60];
+                if let Some(&v) = P.get(idx) {
+                    if cfg.clock_pomo_focus_min != v {
+                        cfg.clock_pomo_focus_min = v;
+                        return true;
+                    }
+                }
+            }
+            Self::ClockPomoShortBreak => {
+                const P: [u32; 4] = [3, 5, 10, 15];
+                if let Some(&v) = P.get(idx) {
+                    if cfg.clock_pomo_short_break_min != v {
+                        cfg.clock_pomo_short_break_min = v;
+                        return true;
+                    }
+                }
+            }
+            Self::ClockPomoLongBreak => {
+                const P: [u32; 4] = [10, 15, 20, 30];
+                if let Some(&v) = P.get(idx) {
+                    if cfg.clock_pomo_long_break_min != v {
+                        cfg.clock_pomo_long_break_min = v;
+                        return true;
+                    }
+                }
+            }
             Self::UiFont | Self::CalendarRepeat | Self::CalendarDuration => {}
         }
         false
@@ -825,6 +886,13 @@ pub enum ResetField {
     BatteryStyle,
     BatteryExpandedStyle,
     CalendarWidgetEnabled,
+    ClockWidgetEnabled,
+    ClockStyle,
+    ClockAlarmSound,
+    ClockPomoFocus,
+    ClockPomoShortBreak,
+    ClockPomoLongBreak,
+    ClockPomoAutoNext,
 }
 
 impl ResetField {
@@ -990,6 +1058,17 @@ impl ResetField {
                     || (cfg.widget_expand_enabled
                         && cfg.calendar_expand_mode != def.calendar_expand_mode)
             }
+            Self::ClockWidgetEnabled => {
+                cfg.clock_widget_enabled != def.clock_widget_enabled
+                    || (cfg.widget_expand_enabled
+                        && cfg.clock_expand_mode != def.clock_expand_mode)
+            }
+            Self::ClockStyle => cfg.clock_style != def.clock_style,
+            Self::ClockAlarmSound => cfg.clock_alarm_sound != def.clock_alarm_sound,
+            Self::ClockPomoFocus => cfg.clock_pomo_focus_min != def.clock_pomo_focus_min,
+            Self::ClockPomoShortBreak => cfg.clock_pomo_short_break_min != def.clock_pomo_short_break_min,
+            Self::ClockPomoLongBreak => cfg.clock_pomo_long_break_min != def.clock_pomo_long_break_min,
+            Self::ClockPomoAutoNext => cfg.clock_pomo_auto_next != def.clock_pomo_auto_next,
         }
     }
 
@@ -1150,6 +1229,16 @@ impl ResetField {
                 cfg.set_widget_enabled(WidgetKind::Calendar, def.calendar_widget_enabled);
                 cfg.calendar_expand_mode = def.calendar_expand_mode;
             }
+            Self::ClockWidgetEnabled => {
+                cfg.set_widget_enabled(WidgetKind::Clock, def.clock_widget_enabled);
+                cfg.clock_expand_mode = def.clock_expand_mode;
+            }
+            Self::ClockStyle => cfg.clock_style = def.clock_style,
+            Self::ClockAlarmSound => cfg.clock_alarm_sound = def.clock_alarm_sound,
+            Self::ClockPomoFocus => cfg.clock_pomo_focus_min = def.clock_pomo_focus_min,
+            Self::ClockPomoShortBreak => cfg.clock_pomo_short_break_min = def.clock_pomo_short_break_min,
+            Self::ClockPomoLongBreak => cfg.clock_pomo_long_break_min = def.clock_pomo_long_break_min,
+            Self::ClockPomoAutoNext => cfg.clock_pomo_auto_next = def.clock_pomo_auto_next,
         }
         true
     }
@@ -1226,6 +1315,9 @@ pub enum ControlId {
     ToggleBatteryWidget,
     SelectBatteryStyle(BatteryWidgetStyle),
     ToggleCalendarWidget,
+    ToggleClockWidget,
+    ToggleClockAlarmSound,
+    ToggleClockPomoAutoNext,
     BtnCalendarToggleComposer,
     BtnCalendarCancelComposer,
     BtnCalendarFilter(u8),
@@ -1951,6 +2043,7 @@ impl SettingsWindow {
             Some(ControlId::Nav(SettingsTab::WidgetClipboard)) => Some(WidgetKind::Clipboard),
             Some(ControlId::Nav(SettingsTab::WidgetBattery)) => Some(WidgetKind::Battery),
             Some(ControlId::Nav(SettingsTab::WidgetCalendar)) => Some(WidgetKind::Calendar),
+            Some(ControlId::Nav(SettingsTab::WidgetClock)) => Some(WidgetKind::Clock),
             _ => None,
         }
     }
@@ -2568,6 +2661,24 @@ impl SettingsWindow {
                 logger::info("SETTINGS", &format!("Calendar widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
+            ControlId::ToggleClockWidget => {
+                let next = !cfg.clock_widget_enabled;
+                cfg.set_widget_enabled(WidgetKind::Clock, next);
+                if !next {
+                    self.open_dropdown = None;
+                    self.scroll_y = 0.0;
+                }
+                logger::info("SETTINGS", &format!("Clock widget -> {}", next));
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleClockAlarmSound => {
+                cfg.clock_alarm_sound = !cfg.clock_alarm_sound;
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleClockPomoAutoNext => {
+                cfg.clock_pomo_auto_next = !cfg.clock_pomo_auto_next;
+                SettingsAction::ConfigChanged
+            }
             ControlId::BtnCalendarToggleComposer => {
                 self.cal_composer_open = !self.cal_composer_open;
                 self.cal_editing_id = None;
@@ -2930,14 +3041,16 @@ impl SettingsWindow {
                 | SettingsTab::WidgetWeather
                 | SettingsTab::WidgetClipboard
                 | SettingsTab::WidgetBattery
-                | SettingsTab::WidgetCalendar => {
+                | SettingsTab::WidgetCalendar
+                | SettingsTab::WidgetClock => {
                     let kind = match tab {
                         SettingsTab::WidgetResource => WidgetKind::Resource,
                         SettingsTab::WidgetNetwork => WidgetKind::Network,
                         SettingsTab::WidgetWeather => WidgetKind::Weather,
                         SettingsTab::WidgetClipboard => WidgetKind::Clipboard,
                         SettingsTab::WidgetBattery => WidgetKind::Battery,
-                        _ => WidgetKind::Calendar,
+                        SettingsTab::WidgetCalendar => WidgetKind::Calendar,
+                        _ => WidgetKind::Clock,
                     };
                     5 + cfg.sidebar_order.iter().position(|k| *k == kind).unwrap_or(kind.index())
                 }
@@ -2955,7 +3068,7 @@ impl SettingsWindow {
             if r.y + r.h <= 48.0 || r.y >= SETTINGS_H_DIP - 10.0 { continue; }
             fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
             draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
-            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程" };
+            let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetClock => "时钟" };
             draw_text_s(&self.dc, &format!("{page} · {desc}"), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
             self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
         }
@@ -3013,6 +3126,7 @@ impl SettingsWindow {
                 WidgetKind::Clipboard => (SettingsTab::WidgetClipboard, IconKind::Log),
                 WidgetKind::Battery => (SettingsTab::WidgetBattery, IconKind::Power),
                 WidgetKind::Calendar => (SettingsTab::WidgetCalendar, IconKind::Calendar),
+                WidgetKind::Clock => (SettingsTab::WidgetClock, IconKind::Delay),
             };
             let lifted = self.sidebar.floating == Some(kind) && self.sidebar.lift > 0.0;
             let nr = Rect { x: RAIL_ITEM_X, y: self.sidebar.y[kind.index()], w: RAIL_ITEM_W, h: 34.0 };
@@ -3297,6 +3411,9 @@ impl SettingsWindow {
                 }
                 SettingsTab::WidgetCalendar => {
                     self.render_calendar_widget_tab(content_x, content_w, cfg, &theme);
+                }
+                SettingsTab::WidgetClock => {
+                    self.render_clock_widget_tab(content_x, content_w, cfg, &theme);
                 }
             }
 
@@ -6758,6 +6875,153 @@ impl SettingsWindow {
             cfg,
             theme,
         );
+    }
+
+    fn render_clock_widget_tab(
+        &mut self,
+        cx: f32,
+        cw: f32,
+        cfg: &AppConfig,
+        theme: &Theme,
+    ) {
+        draw_text_s(
+            &self.dc,
+            "时钟",
+            &self.fmt_page_title,
+            Rect { x: cx, y: 16.0, w: cw, h: 24.0 },
+            theme.text_primary,
+        );
+
+        let row_h = 46.0;
+        let card1 = Rect { x: cx, y: 52.0, w: cw, h: row_h };
+        draw_card(&self.dc, card1, theme);
+        let show_expand_dd = cfg.clock_widget_enabled && cfg.widget_expand_enabled;
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            card1,
+            IconKind::Delay,
+            "开启时钟",
+            "支持世界时钟、闹钟、秒表与番茄钟倒计时",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            if show_expand_dd { 174.0 } else { 88.0 },
+        );
+        let toggle = Rect {
+            x: card1.x + card1.w - 78.0,
+            y: card1.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        if show_expand_dd {
+            let w = self.dropdown_width(DropdownKind::ClockExpandMode, 140.0);
+            let dd_exp = Rect { x: toggle.x - 8.0 - w, y: card1.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
+            self.draw_inline_dropdown(dd_exp, DropdownKind::ClockExpandMode, cfg.clock_expand_mode.label_zh(), None, theme);
+        }
+        self.zones.push(HitZone { id: ControlId::ToggleClockWidget, rect: toggle });
+        draw_toggle(&self.dc, toggle, cfg.clock_widget_enabled, self.hovered == Some(ControlId::ToggleClockWidget), theme);
+        self.push_reset_btn(card1, ResetField::ClockWidgetEnabled, cfg, theme);
+
+        if !cfg.clock_widget_enabled {
+            self.max_scroll_y = 0.0;
+            self.scroll_y = 0.0;
+            return;
+        }
+
+        let mut y = card1.y + card1.h + 12.0;
+        let style_card = Rect { x: cx, y, w: cw, h: row_h };
+        draw_card(&self.dc, style_card, theme);
+        self.draw_dropdown_row(
+            style_card,
+            IconKind::Style,
+            "灵动岛显示样式",
+            "选择收起时在灵动岛上展示的时钟样式",
+            DropdownKind::ClockStyle,
+            cfg.clock_style.label_zh(),
+            Some(ResetField::ClockStyle),
+            None,
+            cfg,
+            theme,
+        );
+        y += row_h + 12.0;
+
+        let sound_card = Rect { x: cx, y, w: cw, h: row_h };
+        draw_card(&self.dc, sound_card, theme);
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            sound_card,
+            IconKind::Bell,
+            "闹钟与计时提示音",
+            "闹钟或倒计时结束时播放提示音",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            88.0,
+        );
+        let snd_toggle = Rect {
+            x: sound_card.x + sound_card.w - 78.0,
+            y: sound_card.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        self.zones.push(HitZone { id: ControlId::ToggleClockAlarmSound, rect: snd_toggle });
+        draw_toggle(&self.dc, snd_toggle, cfg.clock_alarm_sound, self.hovered == Some(ControlId::ToggleClockAlarmSound), theme);
+        self.push_reset_btn(sound_card, ResetField::ClockAlarmSound, cfg, theme);
+        y += row_h + 12.0;
+
+        // Pomodoro group card (4 rows)
+        let pomo_card = Rect { x: cx, y, w: cw, h: row_h * 4.0 };
+        draw_card(&self.dc, pomo_card, theme);
+        let focus_val = format!("{} 分钟", cfg.clock_pomo_focus_min);
+        let short_val = format!("{} 分钟", cfg.clock_pomo_short_break_min);
+        let long_val = format!("{} 分钟", cfg.clock_pomo_long_break_min);
+        let r0 = Rect { x: cx, y, w: cw, h: row_h };
+        self.draw_dropdown_row(
+            r0, IconKind::Delay, "番茄钟专注时长", "设置每轮专注倒计时的分钟数",
+            DropdownKind::ClockPomoFocus, &focus_val, Some(ResetField::ClockPomoFocus), None, cfg, theme,
+        );
+
+        let r1 = Rect { x: cx, y: y + row_h, w: cw, h: row_h };
+        self.draw_dropdown_row(
+            r1, IconKind::Idle, "番茄钟短休息时长", "设置专注结束后的短休息分钟数",
+            DropdownKind::ClockPomoShortBreak, &short_val, Some(ResetField::ClockPomoShortBreak), None, cfg, theme,
+        );
+
+        let r2 = Rect { x: cx, y: y + row_h * 2.0, w: cw, h: row_h };
+        self.draw_dropdown_row(
+            r2, IconKind::Idle, "番茄钟长休息时长", "设置每四轮专注后的长休息分钟数",
+            DropdownKind::ClockPomoLongBreak, &long_val, Some(ResetField::ClockPomoLongBreak), None, cfg, theme,
+        );
+
+        let r3 = Rect { x: cx, y: y + row_h * 3.0, w: cw, h: row_h };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r3,
+            IconKind::Motion,
+            "自动进入下一阶段",
+            "番茄钟每阶段结束后自动开始下一阶段",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            88.0,
+        );
+        let auto_toggle = Rect {
+            x: r3.x + r3.w - 78.0,
+            y: r3.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        self.zones.push(HitZone { id: ControlId::ToggleClockPomoAutoNext, rect: auto_toggle });
+        draw_toggle(&self.dc, auto_toggle, cfg.clock_pomo_auto_next, self.hovered == Some(ControlId::ToggleClockPomoAutoNext), theme);
+        self.push_reset_btn(r3, ResetField::ClockPomoAutoNext, cfg, theme);
+        y += pomo_card.h + 12.0;
+
+        self.render_widget_order_card(cx, y, cw, WidgetKind::Clock, cfg, theme);
+        self.max_scroll_y = 0.0;
+        self.scroll_y = 0.0;
     }
 
     fn render_calendar_widget_tab(

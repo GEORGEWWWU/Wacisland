@@ -117,6 +117,8 @@ pub enum IslandEvent {
     SelectSession(String),
     SaveClipboardPinned(Vec<String>),
     ToggleCalendarDone { id: u64, date_key: String },
+    SaveClockAlarms(Vec<crate::clock::AlarmItem>),
+    SaveClockWorldCities(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -565,6 +567,10 @@ pub struct IslandWindow {
     calendar_view_ym: (i32, u8),
     calendar_selected_ymd: (i32, u8, u8),
     calendar_scroll: usize,
+    clock_tab: crate::clock::ClockTab,
+    clock_scroll: usize,
+    clock_city_picker: bool,
+    clock_alarm_editor: Option<crate::widgets::ClockAlarmEditor>,
     clipboard_was_expanded: bool,
     clipboard_was_enabled: bool,
     expanded_target: crate::widgets::ExpandedTarget,
@@ -838,6 +844,10 @@ impl IslandWindow {
                     (y, m, d)
                 },
                 calendar_scroll: 0,
+                clock_tab: crate::clock::ClockTab::WorldClock,
+                clock_scroll: 0,
+                clock_city_picker: false,
+                clock_alarm_editor: None,
                 clipboard_was_expanded: false,
                 clipboard_was_enabled: cfg.clipboard_widget_enabled,
                 expanded_target: crate::widgets::ExpandedTarget::Base,
@@ -888,6 +898,46 @@ impl IslandWindow {
                 app_icon: None,
             });
         }
+    }
+
+    fn dispatch_due_clock_alerts(&mut self, cfg: &AppConfig) {
+        if !cfg.clock_widget_enabled {
+            return;
+        }
+        if self.widget_monitor.take_clock_chime() && cfg.clock_alarm_sound {
+            let snd = if cfg.toast_sound == crate::config::ToastSound::Mute {
+                crate::config::ToastSound::Crisp
+            } else {
+                cfg.toast_sound
+            };
+            let vol = cfg.toast_volume_percent.max(55);
+            crate::toast::play_toast_sound(snd, vol);
+        }
+        if let Some((title, detail)) = self.widget_monitor.take_clock_toast() {
+            let id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(2);
+            let ck = &self.widget_monitor.snapshot().clock;
+            self.show_toast(ToastNotification {
+                id,
+                aumid: String::new(),
+                launch: String::new(),
+                activation_type: String::new(),
+                app_name: "时钟".to_string(),
+                title,
+                body: detail,
+                time_label: format!("{:02}:{:02}", ck.local_hour, ck.local_minute),
+                avatar: None,
+                avatar_circle: false,
+                app_icon: None,
+            });
+            self.dirty = true;
+        }
+    }
+
+    pub fn take_clock_disable_alarm_ids(&mut self) -> Vec<u64> {
+        self.widget_monitor.take_clock_disable_alarm_ids()
     }
 
     pub fn show_power_banner(&mut self, banner: PowerBanner) {
@@ -1020,6 +1070,55 @@ impl IslandWindow {
             if next != self.calendar_scroll {
                 self.calendar_scroll = next;
                 self.dirty = true;
+            }
+        } else if self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clock)
+        {
+            let mut cursor_dip = None;
+            let mut pt = POINT::default();
+            let mut wr = RECT::default();
+            unsafe {
+                if GetCursorPos(&mut pt).is_ok() && GetWindowRect(self.hwnd, &mut wr).is_ok() {
+                    let s = self.dpi / 96.0;
+                    cursor_dip = Some(((pt.x - wr.left) as f32 / s, (pt.y - wr.top) as f32 / s));
+                }
+            }
+            let dir: i64 = if delta > 0 { 1 } else { -1 };
+            let mut handled = false;
+            if let Some((cx, cy)) = cursor_dip {
+                if self.clock_tab == crate::clock::ClockTab::Alarm {
+                    if let Some(ed) = &mut self.clock_alarm_editor {
+                        if self.renderer.layout.clock_layout.editor_hour_rect.contains(cx, cy) {
+                            ed.hour = ((i32::from(ed.hour) + dir as i32).rem_euclid(24)) as u8;
+                            self.dirty = true;
+                            handled = true;
+                        } else if self.renderer.layout.clock_layout.editor_min_rect.contains(cx, cy) {
+                            ed.minute = ((i32::from(ed.minute) + dir as i32).rem_euclid(60)) as u8;
+                            self.dirty = true;
+                            handled = true;
+                        }
+                    }
+                } else if self.clock_tab == crate::clock::ClockTab::Timer
+                    && self.renderer.layout.clock_layout.timer_ring_rect.contains(cx, cy)
+                    && self.widget_monitor.snapshot().clock.timer_mode == crate::clock::TimerMode::Countdown
+                {
+                    self.widget_monitor.clock_service_mut().adjust_countdown_seconds(dir * 60);
+                    self.dirty = true;
+                    handled = true;
+                }
+            }
+            if !handled {
+                let max_s = self.renderer.layout.clock_layout.max_scroll;
+                let next = if delta < 0 {
+                    (self.clock_scroll + 1).min(max_s)
+                } else {
+                    self.clock_scroll.saturating_sub(1)
+                };
+                if next != self.clock_scroll {
+                    self.clock_scroll = next;
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -1680,6 +1779,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.dispatch_due_calendar_reminders(cfg);
+        self.dispatch_due_clock_alerts(cfg);
 
         let mut pt = POINT::default();
         let mut wr = RECT::default();
@@ -1910,7 +2010,8 @@ impl IslandWindow {
             | HitTarget::NextSession
             | HitTarget::AlbumArt
             | HitTarget::Clipboard(_)
-            | HitTarget::Calendar(_) => true,
+            | HitTarget::Calendar(_)
+            | HitTarget::Clock(_) => true,
             HitTarget::PillBody => {
                 self.active_toast.is_some()
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
@@ -2315,6 +2416,259 @@ impl IslandWindow {
                         }
                     }
                     CalendarHit::None => IslandEvent::None,
+                }
+            }
+            HitTarget::Clock(clock_hit) => {
+                use crate::clock::{AlarmItem, ClockTab, ALARM_LABEL_PRESETS};
+                use crate::widgets::{ClockAlarmEditor, ClockHit};
+                match clock_hit {
+                    ClockHit::SelectTab(tab) => {
+                        self.clock_tab = tab;
+                        self.clock_scroll = 0;
+                        self.clock_city_picker = false;
+                        self.clock_alarm_editor = None;
+                        self.widget_monitor.set_clock_active_tab(tab);
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::StopRinging => {
+                        self.widget_monitor.clock_service_mut().stop_ringing();
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::SnoozeRinging => {
+                        self.widget_monitor.clock_service_mut().snooze_ringing();
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::ToggleCityPicker => {
+                        self.clock_city_picker = !self.clock_city_picker;
+                        self.clock_scroll = 0;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::AddCity(cid) => {
+                        let mut cities = cfg.clock_world_cities.clone();
+                        if let Some(pos) = cities.iter().position(|c| c == cid) {
+                            cities.remove(pos);
+                        } else {
+                            cities.push(cid.to_string());
+                        }
+                        self.dirty = true;
+                        IslandEvent::SaveClockWorldCities(cities)
+                    }
+                    ClockHit::RemoveCity(idx) => {
+                        let mut cities = cfg.clock_world_cities.clone();
+                        if idx < cities.len() {
+                            cities.remove(idx);
+                            self.clock_scroll = self.clock_scroll.min(cities.len().saturating_sub(3));
+                            self.dirty = true;
+                            IslandEvent::SaveClockWorldCities(cities)
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    ClockHit::AlarmNew => {
+                        let ck = &self.widget_monitor.snapshot().clock;
+                        let next_min = (ck.local_minute + 5) % 60;
+                        let next_hr = if ck.local_minute + 5 >= 60 { (ck.local_hour + 1) % 24 } else { ck.local_hour };
+                        self.clock_alarm_editor = Some(ClockAlarmEditor {
+                            editing_id: None,
+                            hour: next_hr,
+                            minute: next_min,
+                            repeat_mask: 0,
+                            label: "闹钟".to_string(),
+                        });
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmToggle(id) => {
+                        let mut alarms = cfg.clock_alarms.clone();
+                        if let Some(a) = alarms.iter_mut().find(|a| a.id == id) {
+                            a.enabled = !a.enabled;
+                            self.dirty = true;
+                            IslandEvent::SaveClockAlarms(alarms)
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    ClockHit::AlarmEdit(id) => {
+                        if let Some(a) = cfg.clock_alarms.iter().find(|a| a.id == id) {
+                            self.clock_alarm_editor = Some(ClockAlarmEditor {
+                                editing_id: Some(a.id),
+                                hour: a.hour,
+                                minute: a.minute,
+                                repeat_mask: a.repeat_mask,
+                                label: a.label.clone(),
+                            });
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdHourUp => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            ed.hour = (ed.hour + 1) % 24;
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdHourDown => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            ed.hour = (ed.hour + 23) % 24;
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdMinUp => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            ed.minute = (ed.minute + 1) % 60;
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdMinDown => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            ed.minute = (ed.minute + 59) % 60;
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdWeekday(bit) => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            if bit < 7 {
+                                ed.repeat_mask ^= 1u8 << bit;
+                                self.dirty = true;
+                            }
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdNextLabel => {
+                        if let Some(ed) = &mut self.clock_alarm_editor {
+                            let cur_idx = ALARM_LABEL_PRESETS.iter().position(|&p| p == ed.label).unwrap_or(0);
+                            let next = ALARM_LABEL_PRESETS[(cur_idx + 1) % ALARM_LABEL_PRESETS.len()];
+                            ed.label = next.to_string();
+                            self.dirty = true;
+                        }
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdSave => {
+                        if let Some(ed) = self.clock_alarm_editor.take() {
+                            let mut alarms = cfg.clock_alarms.clone();
+                            if let Some(eid) = ed.editing_id {
+                                if let Some(a) = alarms.iter_mut().find(|a| a.id == eid) {
+                                    a.hour = ed.hour;
+                                    a.minute = ed.minute;
+                                    a.repeat_mask = ed.repeat_mask;
+                                    a.label = ed.label;
+                                    a.enabled = true;
+                                }
+                            } else {
+                                let new_id = alarms.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+                                alarms.push(AlarmItem {
+                                    id: new_id,
+                                    hour: ed.hour,
+                                    minute: ed.minute,
+                                    enabled: true,
+                                    repeat_mask: ed.repeat_mask,
+                                    label: ed.label,
+                                });
+                            }
+                            alarms.sort_by_key(|a| (a.hour, a.minute, a.id));
+                            self.dirty = true;
+                            IslandEvent::SaveClockAlarms(alarms)
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    ClockHit::AlarmEdCancel => {
+                        self.clock_alarm_editor = None;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::AlarmEdDelete => {
+                        if let Some(ed) = self.clock_alarm_editor.take() {
+                            if let Some(eid) = ed.editing_id {
+                                let mut alarms = cfg.clock_alarms.clone();
+                                alarms.retain(|a| a.id != eid);
+                                self.dirty = true;
+                                IslandEvent::SaveClockAlarms(alarms)
+                            } else {
+                                IslandEvent::None
+                            }
+                        } else {
+                            IslandEvent::None
+                        }
+                    }
+                    ClockHit::StopwatchToggle => {
+                        self.widget_monitor.clock_service_mut().stopwatch_toggle();
+                        self.clock_tab = ClockTab::Stopwatch;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::StopwatchLapReset => {
+                        self.widget_monitor.clock_service_mut().stopwatch_lap_or_reset();
+                        self.clock_scroll = 0;
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerSelectMode(mode) => {
+                        self.widget_monitor.clock_service_mut().set_timer_mode(
+                            mode,
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerPresetSecs(secs) => {
+                        self.widget_monitor.clock_service_mut().set_countdown_seconds(secs);
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerAdjustSecs(delta) => {
+                        self.widget_monitor.clock_service_mut().adjust_countdown_seconds(delta);
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerToggle => {
+                        self.widget_monitor.clock_service_mut().timer_toggle(
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::TimerReset => {
+                        self.widget_monitor.clock_service_mut().timer_reset(
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::PomoSelectPhase(phase) => {
+                        self.widget_monitor.clock_service_mut().set_pomo_phase(
+                            phase,
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::PomoSkipPhase => {
+                        self.widget_monitor.clock_service_mut().skip_pomo_phase(
+                            cfg.clock_pomo_focus_min,
+                            cfg.clock_pomo_short_break_min,
+                            cfg.clock_pomo_long_break_min,
+                        );
+                        self.dirty = true;
+                        IslandEvent::None
+                    }
+                    ClockHit::None => IslandEvent::None,
                 }
             }
             HitTarget::PillBody => {
@@ -2793,6 +3147,7 @@ impl IslandWindow {
                 crate::widgets::WidgetKind::Clipboard => cfg.clipboard_widget_enabled,
                 crate::widgets::WidgetKind::Battery => cfg.battery_widget_enabled,
                 crate::widgets::WidgetKind::Calendar => cfg.calendar_widget_enabled,
+                crate::widgets::WidgetKind::Clock => cfg.clock_widget_enabled,
             };
             if side_mode || !enabled || !cfg.can_page_widget(wk) {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
@@ -2802,6 +3157,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.dispatch_due_calendar_reminders(cfg);
+        self.dispatch_due_clock_alerts(cfg);
         let standalone_widgets = widgets_visible
             && !media.has_session
             && !self.xiaoyu.is_visible()
@@ -2875,6 +3231,8 @@ impl IslandWindow {
             (cw, 261.0, 28.0)
         } else if self.expanded_target
             == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard)
+            || self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clock)
         {
             let cw = (cfg.expanded_width * 1.18).clamp(360.0, (mon_w_dip - 32.0).max(360.0));
             (cw, 174.0, 28.0)
@@ -2978,6 +3336,13 @@ impl IslandWindow {
             None
         };
         let toast_comet_active = toast_comet_progress.is_some_and(|p| p < 1.0);
+        let clock_realtime_active = !side_mode
+            && cfg.clock_widget_enabled
+            && self.widget_monitor.is_clock_realtime_active(
+                self.expanded
+                    && self.expanded_target
+                        == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clock),
+            );
         let fast_animating = morph_active
             || self.cover_transition > 0.0
             || self.banner_phase != 0
@@ -2986,7 +3351,8 @@ impl IslandWindow {
             || self.lyric_countdown_visible()
             || self.xiaoyu.wants_high_refresh(!side_mode)
             || self.dragging_seek
-            || toast_comet_active;
+            || toast_comet_active
+            || clock_realtime_active;
         let weather_vfx_active = !side_mode
             && self.expanded
             && self.expanded_target
@@ -3301,6 +3667,10 @@ impl IslandWindow {
             self.calendar_view_ym,
             self.calendar_selected_ymd,
             self.calendar_scroll,
+            self.clock_tab,
+            self.clock_scroll,
+            self.clock_city_picker,
+            self.clock_alarm_editor.as_ref(),
             self.created_at.elapsed().as_secs_f32(),
             self.cover_transition,
             self.track_blur_pulse,
