@@ -20,17 +20,24 @@ use crate::lyrics::http::{http_get, http_post_local};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AiCompactStyle {
     #[default]
+    TagDualRing,
     CompactRing,
     NamePercent,
     MinimalDot,
 }
 
 impl AiCompactStyle {
-    pub const ALL: [Self; 3] = [Self::CompactRing, Self::NamePercent, Self::MinimalDot];
+    pub const ALL: [Self; 4] = [
+        Self::TagDualRing,
+        Self::CompactRing,
+        Self::NamePercent,
+        Self::MinimalDot,
+    ];
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::CompactRing => "迷你环与余量",
+            Self::TagDualRing => "简称双环与余量",
+            Self::CompactRing => "双环与余量",
             Self::NamePercent => "简称与倒计时",
             Self::MinimalDot => "极简百分比",
         }
@@ -78,11 +85,11 @@ impl AiPlatformKind {
 
     pub fn short_tag(self) -> &'static str {
         match self {
-            Self::Antigravity => "AG",
+            Self::Antigravity => "AGI",
             Self::Codex => "CDX",
-            Self::ClaudeCode => "CLD",
+            Self::ClaudeCode => "CC",
             Self::WorkBuddy => "WB",
-            Self::Cursor => "CUR",
+            Self::Cursor => "Cursor",
         }
     }
 
@@ -294,6 +301,16 @@ pub struct AiQuotaSnapshot {
     pub generation: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct AiCompactSummary {
+    pub kind: AiPlatformKind,
+    pub primary_pct: Option<u8>,
+    pub primary_tone: AiQuotaTone,
+    pub secondary_pct: Option<u8>,
+    pub secondary_tone: AiQuotaTone,
+    pub eta: String,
+}
+
 impl AiQuotaSnapshot {
     pub fn active_platform(&self) -> Option<&AiPlatformQuota> {
         if self.platforms.is_empty() {
@@ -305,7 +322,7 @@ impl AiQuotaSnapshot {
         }
     }
 
-    pub fn compact_summary(&self, now_epoch: i64) -> Option<(AiPlatformKind, Option<u8>, String, AiQuotaTone)> {
+    pub fn compact_summary(&self, now_epoch: i64) -> Option<AiCompactSummary> {
         // Prefer currently selected platform if it has quota, otherwise first platform with quota, else first detected.
         let plat = self
             .active_platform()
@@ -320,19 +337,37 @@ impl AiQuotaSnapshot {
         } else {
             0
         };
-        if let Some(bucket) = plat.headline_bucket(g_idx) {
-            let pct = bucket.remaining_pct(now_epoch, plat.is_cached());
-            let eta = bucket.eta_text(now_epoch, plat.is_cached());
-            let tone = bucket.tone(now_epoch, plat.is_cached());
-            Some((plat.kind, Some(pct), eta, tone))
-        } else {
-            Some((
-                plat.kind,
-                None,
-                plat.status.label_zh().to_string(),
-                AiQuotaTone::Muted,
-            ))
+        let is_cached = plat.is_cached();
+        if let Some(group) = plat.active_group(g_idx) {
+            if let Some(primary) = group.primary.as_ref().or(group.secondary.as_ref()) {
+                let primary_pct = primary.remaining_pct(now_epoch, is_cached);
+                let primary_tone = primary.tone(now_epoch, is_cached);
+                let eta = primary.eta_text(now_epoch, is_cached);
+                let (secondary_pct, secondary_tone) = match (&group.primary, &group.secondary) {
+                    (Some(_), Some(sec)) => (
+                        Some(sec.remaining_pct(now_epoch, is_cached)),
+                        sec.tone(now_epoch, is_cached),
+                    ),
+                    _ => (None, AiQuotaTone::Muted),
+                };
+                return Some(AiCompactSummary {
+                    kind: plat.kind,
+                    primary_pct: Some(primary_pct),
+                    primary_tone,
+                    secondary_pct,
+                    secondary_tone,
+                    eta,
+                });
+            }
         }
+        Some(AiCompactSummary {
+            kind: plat.kind,
+            primary_pct: None,
+            primary_tone: AiQuotaTone::Muted,
+            secondary_pct: None,
+            secondary_tone: AiQuotaTone::Muted,
+            eta: plat.status.label_zh().to_string(),
+        })
     }
 }
 
@@ -1625,6 +1660,12 @@ mod tests {
         assert_eq!(parsed.groups[0].primary.as_ref().unwrap().remaining_pct(0, false), 84);
         assert_eq!(parsed.groups[0].secondary.as_ref().unwrap().remaining_pct(0, false), 62);
         assert_eq!(parsed.groups[1].primary.as_ref().unwrap().remaining_pct(0, false), 30);
+        assert_eq!(AiPlatformKind::Antigravity.short_tag(), "AGI");
+        assert_eq!(AiPlatformKind::Codex.short_tag(), "CDX");
+        assert_eq!(AiPlatformKind::ClaudeCode.short_tag(), "CC");
+        assert_eq!(AiPlatformKind::WorkBuddy.short_tag(), "WB");
+        assert_eq!(AiPlatformKind::Cursor.short_tag(), "Cursor");
+        assert_eq!(AiCompactStyle::default(), AiCompactStyle::TagDualRing);
     }
 
     #[test]

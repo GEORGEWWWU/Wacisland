@@ -555,7 +555,7 @@ impl Default for AppConfig {
             clock_pomo_auto_next: true,
             ai_quota_widget_enabled: false,
             ai_quota_expand_mode: WidgetExpandMode::Expandable,
-            ai_quota_style: AiCompactStyle::CompactRing,
+            ai_quota_style: AiCompactStyle::TagDualRing,
             ai_quota_expanded_style: AiExpandedStyle::DetailCards,
             ai_quota_refresh_secs: 60,
             extra: BTreeMap::new(),

@@ -1924,7 +1924,8 @@ pub fn measure_widget_width(
                 return 0.0;
             }
             match cfg.ai_quota_style {
-                AiCompactStyle::CompactRing => 54.0,
+                AiCompactStyle::TagDualRing => 82.0,
+                AiCompactStyle::CompactRing => 56.0,
                 AiCompactStyle::NamePercent => 92.0,
                 AiCompactStyle::MinimalDot => 46.0,
             }
@@ -2861,9 +2862,11 @@ impl WidgetRenderer {
             let now_epoch = current_unix_secs();
             let summary = snap.ai_quota.compact_summary(now_epoch);
             let (tag, pct_txt, eta_txt) = match &summary {
-                Some((kind, Some(pct), eta, _)) => (kind.short_tag(), format!("{pct}%"), eta.as_str()),
-                Some((kind, None, status, _)) => (kind.short_tag(), status.clone(), ""),
-                None => ("AI", "扫描".to_string(), ""),
+                Some(s) => match s.primary_pct {
+                    Some(pct) => (s.kind.short_tag(), format!("{pct}%"), s.eta.as_str()),
+                    None => (s.kind.short_tag(), s.eta.clone(), ""),
+                },
+                None => ("AGI", "扫描".to_string(), ""),
             };
             let mut key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (cfg.ai_quota_style as u64);
             key = key.wrapping_mul(0x100000001B3) ^ fnv_str(tag);
@@ -2874,9 +2877,14 @@ impl WidgetRenderer {
                 out[idx] = self.compact_w_cache[idx].1;
             } else {
                 let w = match cfg.ai_quota_style {
+                    AiCompactStyle::TagDualRing => {
+                        let tag_w = self.measure_text_width(tag, &self.fmt_single_lead, 58.0).ceil();
+                        let tw = self.measure_text_width(&pct_txt, &self.fmt_single_lead, 90.0).ceil();
+                        (4.0 + tag_w + 4.0 + 15.5 + 3.5 + tw + 4.0).clamp(66.0, 168.0)
+                    }
                     AiCompactStyle::CompactRing => {
                         let tw = self.measure_text_width(&pct_txt, &self.fmt_single_lead, 90.0).ceil();
-                        (18.0 + tw + 4.0).clamp(44.0, 118.0)
+                        (20.0 + tw + 4.0).clamp(46.0, 120.0)
                     }
                     AiCompactStyle::NamePercent => {
                         let line = if eta_txt.is_empty() {
@@ -2884,8 +2892,8 @@ impl WidgetRenderer {
                         } else {
                             format!("{tag} {pct_txt} {eta_txt}")
                         };
-                        let tw = self.measure_text_width(&line, &self.fmt_single_lead, 170.0).ceil();
-                        (6.0 + tw + 5.0).clamp(52.0, 178.0)
+                        let tw = self.measure_text_width(&line, &self.fmt_single_lead, 180.0).ceil();
+                        (6.0 + tw + 5.0).clamp(52.0, 186.0)
                     }
                     AiCompactStyle::MinimalDot => {
                         let tw = self.measure_text_width(&pct_txt, &self.fmt_single_lead, 80.0).ceil();
@@ -3189,9 +3197,23 @@ impl WidgetRenderer {
         let cy = slot.y + slot.h * 0.5;
         let summary = ai.compact_summary(now_epoch);
 
-        let (kind_opt, pct_opt, eta, tone) = match summary {
-            Some((k, p, e, t)) => (Some(k), p, e, t),
-            None => (None, None, String::new(), AiQuotaTone::Muted),
+        let (kind_opt, pct_opt, tone, sec_pct_opt, sec_tone, eta) = match summary {
+            Some(s) => (
+                Some(s.kind),
+                s.primary_pct,
+                s.primary_tone,
+                s.secondary_pct,
+                s.secondary_tone,
+                s.eta,
+            ),
+            None => (
+                None,
+                None,
+                AiQuotaTone::Muted,
+                None,
+                AiQuotaTone::Muted,
+                String::new(),
+            ),
         };
         let (ar, ag, ab) = match (pct_opt, kind_opt) {
             (Some(_), _) if tone != AiQuotaTone::Ok => tone.rgb(is_dark),
@@ -3199,6 +3221,19 @@ impl WidgetRenderer {
             _ => AiQuotaTone::Muted.rgb(is_dark),
         };
         let accent = rgba(ar, ag, ab, alpha);
+        let (ir, ig, ib) = match sec_pct_opt {
+            Some(_) if sec_tone != AiQuotaTone::Ok => sec_tone.rgb(is_dark),
+            Some(_) => {
+                // Distinct inner ring hue when healthy: emerald for non-green platforms, sky for Codex
+                if kind_opt == Some(crate::ai_monitor::AiPlatformKind::Codex) {
+                    if is_dark { (0.220, 0.741, 0.973) } else { (0.008, 0.518, 0.780) }
+                } else {
+                    AiQuotaTone::Ok.rgb(is_dark)
+                }
+            }
+            None => AiQuotaTone::Muted.rgb(is_dark),
+        };
+        let inner_accent = rgba(ir, ig, ib, alpha);
         let main_txt = match pct_opt {
             Some(p) => format!("{p}%"),
             None => {
@@ -3209,18 +3244,66 @@ impl WidgetRenderer {
                 }
             }
         };
+        let tag = kind_opt.map(|k| k.short_tag()).unwrap_or("AGI");
+
+        let draw_dual_ring = |cx: f32| {
+            let outer_col = if pct_opt.is_some() {
+                accent
+            } else {
+                rgba(ar, ag, ab, 0.50 * alpha)
+            };
+            self.draw_battery_ring(dc, brush, cx, cy, 6.8, 1.75, pct_opt.unwrap_or(100), track, outer_col);
+            let inner_track = if is_dark {
+                rgba(1.0, 1.0, 1.0, 0.12 * alpha)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.11 * alpha)
+            };
+            if let Some(sp) = sec_pct_opt {
+                self.draw_battery_ring(dc, brush, cx, cy, 3.9, 1.55, sp, inner_track, inner_accent);
+            } else {
+                self.draw_battery_ring(dc, brush, cx, cy, 3.9, 1.55, 0, inner_track, inner_track);
+            }
+        };
 
         match cfg.ai_quota_style {
+            AiCompactStyle::TagDualRing => {
+                let mut cur_x = slot.x + 4.0;
+                let tag_w = self.measure_text_width(tag, &self.fmt_single_lead, 58.0).ceil();
+                self.draw_direct_text(
+                    dc,
+                    tag,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: cur_x,
+                        y: single_line_y(cy),
+                        w: tag_w + 2.0,
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    accent,
+                );
+                cur_x += tag_w + 4.0;
+                let ring_cx = cur_x + 7.75;
+                draw_dual_ring(ring_cx);
+                let tx = cur_x + 15.5 + 3.5;
+                self.draw_direct_text(
+                    dc,
+                    &main_txt,
+                    &self.fmt_single_lead,
+                    Rect {
+                        x: tx,
+                        y: single_line_y(cy),
+                        w: (slot.x + slot.w - tx - 2.0).max(20.0),
+                        h: SINGLE_LINE_H,
+                    },
+                    brush,
+                    if pct_opt.is_some() { fg } else { muted },
+                );
+            }
             AiCompactStyle::CompactRing => {
-                let ring_cx = slot.x + 8.5;
-                let ring_pct = pct_opt.unwrap_or(100);
-                let ring_col = if pct_opt.is_some() {
-                    accent
-                } else {
-                    rgba(ar, ag, ab, 0.55 * alpha)
-                };
-                self.draw_battery_ring(dc, brush, ring_cx, cy, 5.8, 1.9, ring_pct, track, ring_col);
-                let tx = slot.x + 18.0;
+                let ring_cx = slot.x + 9.25;
+                draw_dual_ring(ring_cx);
+                let tx = slot.x + 20.0;
                 self.draw_direct_text(
                     dc,
                     &main_txt,
@@ -3236,9 +3319,8 @@ impl WidgetRenderer {
                 );
             }
             AiCompactStyle::NamePercent => {
-                let tag = kind_opt.map(|k| k.short_tag()).unwrap_or("AI");
                 let mut cur_x = slot.x + 4.0;
-                let tag_w = self.measure_text_width(tag, &self.fmt_single_lead, 44.0).ceil();
+                let tag_w = self.measure_text_width(tag, &self.fmt_single_lead, 58.0).ceil();
                 self.draw_direct_text(
                     dc,
                     tag,

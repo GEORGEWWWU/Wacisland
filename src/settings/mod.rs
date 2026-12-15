@@ -261,7 +261,7 @@ impl DropdownKind {
             | Self::CalendarExpandMode
             | Self::ClockExpandMode
             | Self::AiQuotaExpandMode => &["可展开", "仅翻页", "不交互"],
-            Self::AiQuotaStyle => &["迷你环与余量", "简称与倒计时", "极简百分比"],
+            Self::AiQuotaStyle => &["简称双环与余量", "双环与余量", "简称与倒计时", "极简百分比"],
             Self::AiQuotaExpandedStyle => &["双窗详情", "多平台总览"],
             Self::AiQuotaRefreshInterval => &["每 30 秒", "每 1 分钟", "每 2 分钟", "每 5 分钟"],
             Self::ClockStyle => &["智能动态", "极简时间", "双时区"],
