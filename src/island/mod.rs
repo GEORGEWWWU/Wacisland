@@ -119,6 +119,7 @@ pub enum IslandEvent {
     ToggleCalendarDone { id: u64, date_key: String },
     SaveClockAlarms(Vec<crate::clock::AlarmItem>),
     SaveClockWorldCities(Vec<String>),
+    SaveClockDefaultCity(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -924,7 +925,7 @@ impl IslandWindow {
                 aumid: String::new(),
                 launch: String::new(),
                 activation_type: String::new(),
-                app_name: "时钟".to_string(),
+                app_name: "时钟计时".to_string(),
                 title,
                 body: detail,
                 time_label: format!("{:02}:{:02}", ck.local_hour, ck.local_minute),
@@ -2467,6 +2468,15 @@ impl IslandWindow {
                         } else {
                             IslandEvent::None
                         }
+                    }
+                    ClockHit::SetDefaultCity(cid) => {
+                        let next = if cfg.clock_default_city == cid {
+                            String::new()
+                        } else {
+                            cid.to_string()
+                        };
+                        self.dirty = true;
+                        IslandEvent::SaveClockDefaultCity(next)
                     }
                     ClockHit::AlarmNew => {
                         let ck = &self.widget_monitor.snapshot().clock;

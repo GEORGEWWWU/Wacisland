@@ -400,7 +400,7 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::WidgetCalendar, "组件排序", "灵动岛组件显示顺序"),
     (
         SettingsTab::WidgetClock,
-        "开启时钟",
+        "开启时钟计时",
         "支持世界时钟、闹钟、秒表与番茄钟倒计时",
     ),
     (
@@ -489,7 +489,7 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
         (SettingsTab::WidgetBattery, _) => cfg.battery_widget_enabled,
         (SettingsTab::WidgetCalendar, "开启日历日程") => true,
         (SettingsTab::WidgetCalendar, _) => cfg.calendar_widget_enabled,
-        (SettingsTab::WidgetClock, "开启时钟") => true,
+        (SettingsTab::WidgetClock, "开启时钟计时") => true,
         (SettingsTab::WidgetClock, _) => cfg.clock_widget_enabled,
         _ => true,
     }

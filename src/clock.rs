@@ -129,6 +129,28 @@ pub fn find_world_city(id: &str) -> Option<&'static WorldCityDef> {
     WORLD_CITY_CATALOG.iter().find(|c| c.id == id)
 }
 
+pub fn local_city_name_from_offset(offset_min: i32) -> &'static str {
+    match offset_min {
+        480 => "北京",
+        540 => "东京",
+        420 => "曼谷",
+        330 => "孟买",
+        240 => "迪拜",
+        180 => "莫斯科",
+        120 => "开罗",
+        60 => "巴黎",
+        0 => "伦敦",
+        -180 => "圣保罗",
+        -240 | -300 => "纽约",
+        -360 => "芝加哥",
+        -420 | -480 => "洛杉矶",
+        -600 => "檀香山",
+        600 | 660 => "悉尼",
+        720 | 780 => "奥克兰",
+        _ => "本地",
+    }
+}
+
 pub fn default_world_cities() -> Vec<String> {
     vec![
         "tokyo".to_string(),
@@ -185,6 +207,7 @@ impl AlarmItem {
 
 #[derive(Debug, Clone, Default)]
 pub struct WorldClockEntry {
+    pub id: &'static str,
     pub name_zh: &'static str,
     pub hour: u8,
     pub minute: u8,
@@ -253,6 +276,7 @@ pub struct ClockSnapshot {
     pub ringing_pulse: f32,
     pub compact_text: String,
     pub compact_secondary: String,
+    pub compact_dual_sw: String,
     pub compact_progress: Option<f32>,
     pub compact_accent: ClockCompactAccent,
 }
@@ -326,7 +350,7 @@ impl ClockService {
             last_cfg_hash: 0,
             snapshot: ClockSnapshot::default(),
         };
-        svc.rebuild_snapshot_now(&default_world_cities(), &[], ClockWidgetStyle::Smart, 25, 5, 15);
+        svc.rebuild_snapshot_now(&default_world_cities(), "", &[], ClockWidgetStyle::Smart, 25, 5, 15);
         svc
     }
 
@@ -512,7 +536,11 @@ impl ClockService {
     }
 
     pub fn stop_ringing(&mut self) {
-        self.ringing = None;
+        if let Some(alert) = self.ringing.take() {
+            if alert.kind == RingingKind::Timer && self.countdown_rem_ms == 0 {
+                self.countdown_rem_ms = self.countdown_total_ms;
+            }
+        }
         self.last_sec_stamp = u32::MAX;
     }
 
@@ -565,9 +593,11 @@ impl ClockService {
 
     /// Polls clock state, alarms, timer/pomodoro completion, and stopwatch.
     /// Returns `true` when `snapshot` changed and the UI should repaint.
+    #[allow(clippy::too_many_arguments)]
     pub fn poll(
         &mut self,
         world_cities: &[String],
+        default_city_id: &str,
         alarms: &[AlarmItem],
         style: ClockWidgetStyle,
         pomo_focus_min: u32,
@@ -729,7 +759,7 @@ impl ClockService {
 
         // 5. Decide if snapshot needs rebuild
         let sec_stamp = u32::from(local_st.wHour) * 3600 + u32::from(local_st.wMinute) * 60 + u32::from(local_st.wSecond);
-        let cfg_hash = hash_clock_cfg(world_cities, alarms, style, pomo_focus_min, pomo_short_min, pomo_long_min);
+        let cfg_hash = hash_clock_cfg(world_cities, default_city_id, alarms, style, pomo_focus_min, pomo_short_min, pomo_long_min);
         let realtime = self.is_realtime_active(expanded_on_clock, active_tab);
         if !changed && !realtime && sec_stamp == self.last_sec_stamp && cfg_hash == self.last_cfg_hash {
             return false;
@@ -737,7 +767,7 @@ impl ClockService {
 
         self.last_sec_stamp = sec_stamp;
         self.last_cfg_hash = cfg_hash;
-        self.rebuild_snapshot(utc_st, local_st, now, world_cities, alarms, style);
+        self.rebuild_snapshot(utc_st, local_st, now, world_cities, default_city_id, alarms, style);
         true
     }
 
@@ -767,6 +797,7 @@ impl ClockService {
     fn rebuild_snapshot_now(
         &mut self,
         world_cities: &[String],
+        default_city_id: &str,
         alarms: &[AlarmItem],
         style: ClockWidgetStyle,
         _focus_min: u32,
@@ -774,15 +805,17 @@ impl ClockService {
         _long_min: u32,
     ) {
         let (utc_st, local_st) = read_system_and_local_time();
-        self.rebuild_snapshot(utc_st, local_st, Instant::now(), world_cities, alarms, style);
+        self.rebuild_snapshot(utc_st, local_st, Instant::now(), world_cities, default_city_id, alarms, style);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rebuild_snapshot(
         &mut self,
         utc_st: SYSTEMTIME,
         local_st: SYSTEMTIME,
         now: Instant,
         world_cities: &[String],
+        default_city_id: &str,
         alarms: &[AlarmItem],
         style: ClockWidgetStyle,
     ) {
@@ -832,56 +865,80 @@ impl ClockService {
             (None, None, false, 0.0)
         };
 
-        // Compact pill smart priority: Ringing > Active Timer/Pomodoro > Active Stopwatch > Idle Style
-        let (compact_text, compact_secondary, compact_progress, compact_accent) = if let Some(alert) = &self.ringing {
-            (
-                alert.title.clone(),
-                String::new(),
-                None,
-                ClockCompactAccent::Ringing,
-            )
-        } else if self.timer_started_at.is_some() {
-            let prog = (timer_rem as f32 / timer_tot as f32).clamp(0.0, 1.0);
-            let accent = match self.timer_mode {
-                TimerMode::Countdown => ClockCompactAccent::Countdown,
-                TimerMode::Pomodoro => match self.pomo_phase {
-                    PomodoroPhase::Focus => ClockCompactAccent::Focus,
-                    PomodoroPhase::ShortBreak | PomodoroPhase::LongBreak => ClockCompactAccent::Break,
-                },
-            };
-            (
-                format_timer_mmss(timer_rem),
-                String::new(),
-                Some(prog),
-                accent,
-            )
-        } else if self.sw_started_at.is_some() {
-            (
-                format_stopwatch_compact(sw_elapsed),
-                String::new(),
-                None,
-                ClockCompactAccent::Stopwatch,
-            )
-        } else {
-            let local_hm = format!("{:02}:{:02}", local_st.wHour, local_st.wMinute);
-            match style {
-                ClockWidgetStyle::WorldDual => {
-                    if let Some(first) = world_entries.first() {
-                        (
-                            local_hm,
-                            format!("{} {:02}:{:02}", first.name_zh, first.hour, first.minute),
-                            None,
-                            ClockCompactAccent::Neutral,
-                        )
-                    } else {
-                        (local_hm, String::new(), None, ClockCompactAccent::Neutral)
+        // Compact pill smart priority:
+        // Ringing > Both Timer & Stopwatch > Timer > Stopwatch > Default City (or Local City) Time
+        let (compact_text, compact_secondary, compact_dual_sw, compact_progress, compact_accent) =
+            if let Some(alert) = &self.ringing {
+                (
+                    alert.title.clone(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    ClockCompactAccent::Ringing,
+                )
+            } else if self.timer_started_at.is_some() {
+                let prog = (timer_rem as f32 / timer_tot as f32).clamp(0.0, 1.0);
+                let accent = match self.timer_mode {
+                    TimerMode::Countdown => ClockCompactAccent::Countdown,
+                    TimerMode::Pomodoro => match self.pomo_phase {
+                        PomodoroPhase::Focus => ClockCompactAccent::Focus,
+                        PomodoroPhase::ShortBreak | PomodoroPhase::LongBreak => ClockCompactAccent::Break,
+                    },
+                };
+                let dual_sw = if self.sw_started_at.is_some() {
+                    format_stopwatch_compact(sw_elapsed)
+                } else {
+                    String::new()
+                };
+                (
+                    format_timer_mmss(timer_rem),
+                    String::new(),
+                    dual_sw,
+                    Some(prog),
+                    accent,
+                )
+            } else if self.sw_started_at.is_some() {
+                (
+                    format_stopwatch_compact(sw_elapsed),
+                    String::new(),
+                    String::new(),
+                    None,
+                    ClockCompactAccent::Stopwatch,
+                )
+            } else {
+                let default_entry = if !default_city_id.is_empty() {
+                    world_entries.iter().find(|e| e.id == default_city_id)
+                } else {
+                    None
+                };
+                let primary_label = if let Some(entry) = default_entry {
+                    format!("{} {:02}:{:02}", entry.name_zh, entry.hour, entry.minute)
+                } else {
+                    let local_city = local_city_name_from_offset(local_offset_min);
+                    format!("{} {:02}:{:02}", local_city, local_st.wHour, local_st.wMinute)
+                };
+                match style {
+                    ClockWidgetStyle::WorldDual => {
+                        let second_entry = world_entries
+                            .iter()
+                            .find(|e| default_entry.is_none_or(|d| d.id != e.id));
+                        if let Some(sec_e) = second_entry {
+                            (
+                                primary_label,
+                                format!("{} {:02}:{:02}", sec_e.name_zh, sec_e.hour, sec_e.minute),
+                                String::new(),
+                                None,
+                                ClockCompactAccent::Neutral,
+                            )
+                        } else {
+                            (primary_label, String::new(), String::new(), None, ClockCompactAccent::Neutral)
+                        }
+                    }
+                    ClockWidgetStyle::Smart | ClockWidgetStyle::Compact => {
+                        (primary_label, String::new(), String::new(), None, ClockCompactAccent::Neutral)
                     }
                 }
-                ClockWidgetStyle::Smart | ClockWidgetStyle::Compact => {
-                    (local_hm, String::new(), None, ClockCompactAccent::Neutral)
-                }
-            }
-        };
+            };
 
         self.snapshot = ClockSnapshot {
             local_hour: local_st.wHour as u8,
@@ -907,6 +964,7 @@ impl ClockService {
             ringing_pulse,
             compact_text,
             compact_secondary,
+            compact_dual_sw,
             compact_progress,
             compact_accent,
         };
@@ -1118,6 +1176,7 @@ fn compute_world_clock(
     };
 
     WorldClockEntry {
+        id: def.id,
         name_zh: def.name_zh,
         hour,
         minute,
@@ -1184,6 +1243,7 @@ fn compute_next_alarm_hint(alarms: &[AlarmItem], local_st: SYSTEMTIME) -> String
 
 fn hash_clock_cfg(
     world_cities: &[String],
+    default_city_id: &str,
     alarms: &[AlarmItem],
     style: ClockWidgetStyle,
     focus_min: u32,
@@ -1199,6 +1259,10 @@ fn hash_clock_cfg(
     mix(&mut h, u64::from(focus_min));
     mix(&mut h, u64::from(short_min));
     mix(&mut h, u64::from(long_min));
+    for &b in default_city_id.as_bytes() {
+        mix(&mut h, u64::from(b));
+    }
+    mix(&mut h, 0xFE);
     for c in world_cities {
         for &b in c.as_bytes() {
             mix(&mut h, u64::from(b));
@@ -1264,7 +1328,7 @@ mod tests {
         svc.sw_accum_ms = 45_000;
         svc.stopwatch_lap_or_reset();
         svc.stopwatch_toggle(); // pause
-        let changed = svc.poll(&[], &[], ClockWidgetStyle::Smart, 25, 5, 15, true, false, true, ClockTab::Stopwatch);
+        let changed = svc.poll(&[], "", &[], ClockWidgetStyle::Smart, 25, 5, 15, true, false, true, ClockTab::Stopwatch);
         assert!(changed);
         let snap = svc.snapshot();
         assert_eq!(snap.stopwatch_laps.len(), 3);
@@ -1273,6 +1337,25 @@ mod tests {
         svc.stopwatch_lap_or_reset(); // reset while paused
         assert_eq!(svc.sw_accum_ms, 0);
         assert!(svc.sw_laps.is_empty());
+    }
+
+    #[test]
+    fn compact_shows_default_city_and_both_timer_and_stopwatch_simultaneously() {
+        let mut svc = ClockService::new();
+        let cities = vec!["tokyo".to_string(), "new_york".to_string()];
+        // 1. Default city = tokyo -> idle shows "东京 HH:MM"
+        svc.poll(&cities, "tokyo", &[], ClockWidgetStyle::Smart, 25, 5, 15, true, false, false, ClockTab::WorldClock);
+        assert!(svc.snapshot().compact_text.starts_with("东京 "), "got: {}", svc.snapshot().compact_text);
+        assert!(svc.snapshot().compact_dual_sw.is_empty());
+
+        // 2. Both Timer AND Stopwatch running -> both displayed simultaneously!
+        svc.timer_toggle(25, 5, 15);
+        svc.stopwatch_toggle();
+        svc.poll(&cities, "tokyo", &[], ClockWidgetStyle::Smart, 25, 5, 15, true, false, false, ClockTab::WorldClock);
+        let snap = svc.snapshot();
+        assert!(snap.compact_progress.is_some(), "timer ring must be active");
+        assert!(!snap.compact_text.is_empty(), "timer text must be present");
+        assert!(!snap.compact_dual_sw.is_empty(), "stopwatch text must also be displayed simultaneously");
     }
 
     #[test]

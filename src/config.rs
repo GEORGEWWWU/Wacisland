@@ -413,6 +413,8 @@ pub struct AppConfig {
     #[serde(default = "default_world_cities")]
     pub clock_world_cities: Vec<String>,
     #[serde(default)]
+    pub clock_default_city: String,
+    #[serde(default)]
     pub clock_alarms: Vec<AlarmItem>,
     pub clock_alarm_sound: bool,
     pub clock_pomo_focus_min: u32,
@@ -537,6 +539,7 @@ impl Default for AppConfig {
             clock_expand_mode: WidgetExpandMode::Expandable,
             clock_style: ClockWidgetStyle::Smart,
             clock_world_cities: default_world_cities(),
+            clock_default_city: String::new(),
             clock_alarms: Vec::new(),
             clock_alarm_sound: true,
             clock_pomo_focus_min: 25,
@@ -757,6 +760,11 @@ impl AppConfig {
         self.clock_pomo_long_break_min = self.clock_pomo_long_break_min.clamp(5, 60);
         self.clock_world_cities
             .retain(|id| crate::clock::find_world_city(id).is_some());
+        if !self.clock_default_city.is_empty()
+            && !self.clock_world_cities.iter().any(|c| c == &self.clock_default_city)
+        {
+            self.clock_default_city.clear();
+        }
         for a in &mut self.clock_alarms {
             a.hour = a.hour.min(23);
             a.minute = a.minute.min(59);
@@ -764,6 +772,10 @@ impl AppConfig {
         }
         self.sync_widget_order();
         let mut order = Vec::with_capacity(WidgetKind::COUNT);
+        // If upgrading from a config that predates Clock, pin Clock to slot 0 by default
+        if !self.sidebar_order.is_empty() && !self.sidebar_order.contains(&WidgetKind::Clock) {
+            order.push(WidgetKind::Clock);
+        }
         for kind in self
             .sidebar_order
             .iter()
@@ -904,8 +916,8 @@ mod tests {
         assert_eq!(
             cfg.sidebar_order,
             [
-                WidgetKind::Weather,
                 WidgetKind::Clock,
+                WidgetKind::Weather,
                 WidgetKind::Calendar,
                 WidgetKind::Resource,
                 WidgetKind::Network,

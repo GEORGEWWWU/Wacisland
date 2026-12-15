@@ -107,7 +107,7 @@ impl WidgetKind {
             Self::Clipboard => "剪贴板",
             Self::Battery => "设备电量",
             Self::Calendar => "日历日程",
-            Self::Clock => "时钟",
+            Self::Clock => "时钟计时",
         }
     }
 }
@@ -122,6 +122,7 @@ pub enum ClockHit {
     ToggleCityPicker,
     AddCity(&'static str),
     RemoveCity(usize),
+    SetDefaultCity(&'static str),
     AlarmNew,
     AlarmToggle(u64),
     AlarmEdit(u64),
@@ -597,6 +598,7 @@ impl WidgetMonitor {
             let expanded_on_clock = expanded_widget == Some(WidgetKind::Clock);
             if self.clock_service.poll(
                 &cfg.clock_world_cities,
+                &cfg.clock_default_city,
                 &cfg.clock_alarms,
                 cfg.clock_style,
                 cfg.clock_pomo_focus_min,
@@ -2733,25 +2735,34 @@ impl WidgetRenderer {
         if is_widget_visible(cfg, WidgetKind::Clock) {
             let ck = &snap.clock;
             let primary = if ck.compact_text.is_empty() {
-                "00:00"
+                "本地 00:00"
             } else {
                 ck.compact_text.as_str()
             };
             let secondary = ck.compact_secondary.as_str();
+            let dual_sw = ck.compact_dual_sw.as_str();
             let mut key = font_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ fnv_str(primary);
             key = key.wrapping_mul(0x100000001B3) ^ fnv_str(secondary);
+            key = key.wrapping_mul(0x100000001B3) ^ fnv_str(dual_sw);
             key = key.wrapping_mul(0x100000001B3) ^ (ck.compact_accent as u64);
             let idx = WidgetKind::Clock.index();
             if self.compact_w_cache[idx].0 == key {
                 out[idx] = self.compact_w_cache[idx].1;
             } else {
-                let icon_w = 17.5;
-                let p_w = self.measure_text_width(primary, &self.fmt_single_lead, 160.0).ceil();
-                let w = if secondary.is_empty() {
-                    (icon_w + p_w + 5.0).clamp(48.0, 180.0)
+                let p_w = self.measure_text_width(primary, &self.fmt_single_lead, 180.0).ceil();
+                let w = if !dual_sw.is_empty() {
+                    let sw_w = self.measure_text_width(dual_sw, &self.fmt_single_lead, 120.0).ceil();
+                    (17.5 + p_w + 8.0 + 11.0 + sw_w + 5.0).clamp(96.0, 240.0)
+                } else if ck.compact_accent == ClockCompactAccent::Neutral {
+                    if secondary.is_empty() {
+                        (4.0 + p_w + 5.0).clamp(52.0, 180.0)
+                    } else {
+                        let s_w = self.measure_text_width(secondary, &self.fmt_single_lead, 160.0).ceil();
+                        (4.0 + p_w + 8.0 + s_w + 5.0).clamp(96.0, 250.0)
+                    }
                 } else {
-                    let s_w = self.measure_text_width(secondary, &self.fmt_single_lead, 160.0).ceil();
-                    (icon_w + p_w + 6.0 + s_w + 5.0).clamp(76.0, 230.0)
+                    let icon_w = if ck.compact_progress.is_some() { 17.5 } else { 13.0 };
+                    (icon_w + p_w + 5.0).clamp(48.0, 180.0)
                 };
                 self.compact_w_cache[idx] = (key, w);
                 out[idx] = w;
@@ -5401,70 +5412,105 @@ impl WidgetRenderer {
         let muted = secondary_text_color(is_dark, alpha);
         let track = if is_dark { rgba(1.0, 1.0, 1.0, 0.16 * alpha) } else { rgba(0.0, 0.0, 0.0, 0.14 * alpha) };
         let accent = Self::clock_accent_color(ck.compact_accent, is_dark, alpha);
+        let sky = Self::clock_accent_color(ClockCompactAccent::Stopwatch, is_dark, alpha);
         let cy = slot.y + slot.h * 0.5;
-        let icon_cx = slot.x + 8.5;
+        let primary = if ck.compact_text.is_empty() { "本地 00:00" } else { ck.compact_text.as_str() };
 
-        if let Some(prog) = ck.compact_progress {
+        // Idle default / WorldDual: pure text without clock icon ("北京 14:22" or "北京 14:22  东京 15:22")
+        if ck.compact_accent == ClockCompactAccent::Neutral {
+            let text_x = slot.x + 4.0;
+            if ck.compact_secondary.is_empty() {
+                self.draw_direct_text(
+                    dc,
+                    primary,
+                    &self.fmt_single_lead,
+                    Rect { x: text_x, y: single_line_y(cy), w: (slot.w - 6.0).max(28.0), h: SINGLE_LINE_H },
+                    brush,
+                    fg,
+                );
+            } else {
+                let p_w = self.measure_text_width(primary, &self.fmt_single_lead, 140.0).ceil();
+                self.draw_direct_text(
+                    dc,
+                    primary,
+                    &self.fmt_single_lead,
+                    Rect { x: text_x, y: single_line_y(cy), w: p_w + 2.0, h: SINGLE_LINE_H },
+                    brush,
+                    fg,
+                );
+                let sec_x = text_x + p_w + 8.0;
+                let sec_w = (slot.x + slot.w - sec_x - 2.0).max(16.0);
+                self.draw_direct_text(
+                    dc,
+                    &ck.compact_secondary,
+                    &self.fmt_single_lead,
+                    Rect { x: sec_x, y: single_line_y(cy), w: sec_w, h: SINGLE_LINE_H },
+                    brush,
+                    muted,
+                );
+            }
+            return;
+        }
+
+        // Active states: Ringing / Timer (+ optional simultaneous Stopwatch) / Stopwatch
+        let text_x = if let Some(prog) = ck.compact_progress {
+            let icon_cx = slot.x + 8.5;
             self.draw_battery_ring(dc, brush, icon_cx, cy, 5.8, 1.9, (prog * 100.0).round().clamp(0.0, 100.0) as u8, track, accent);
+            slot.x + 17.5
         } else if ck.compact_accent == ClockCompactAccent::Ringing {
-            let pulse_r = 4.2 + ck.ringing_pulse * 2.0;
+            let icon_cx = slot.x + 6.5;
+            let pulse_r = 4.0 + ck.ringing_pulse * 1.8;
             unsafe {
                 brush.SetColor(&Self::clock_accent_color(ClockCompactAccent::Ringing, is_dark, (0.28 + 0.35 * ck.ringing_pulse) * alpha));
                 dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: icon_cx, y: cy }, radiusX: pulse_r, radiusY: pulse_r }, brush);
                 brush.SetColor(&accent);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: icon_cx, y: cy }, radiusX: 2.8, radiusY: 2.8 }, brush);
+            }
+            slot.x + 13.0
+        } else {
+            // Stopwatch running alone
+            let icon_cx = slot.x + 6.5;
+            unsafe {
+                brush.SetColor(&sky);
                 dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: icon_cx, y: cy }, radiusX: 3.0, radiusY: 3.0 }, brush);
             }
-        } else {
-            let ring_col = if ck.compact_accent == ClockCompactAccent::Neutral {
-                if is_dark { rgba(0.92, 0.94, 0.98, 0.78 * alpha) } else { rgba(0.14, 0.16, 0.22, 0.78 * alpha) }
-            } else {
-                accent
-            };
-            let stroke = self.round_stroke.as_ref();
-            unsafe {
-                brush.SetColor(&ring_col);
-                dc.DrawEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: icon_cx, y: cy }, radiusX: 5.4, radiusY: 5.4 },
-                    brush,
-                    1.35,
-                    stroke,
-                );
-                dc.DrawLine(D2D_POINT_2F { x: icon_cx, y: cy }, D2D_POINT_2F { x: icon_cx, y: cy - 3.0 }, brush, 1.25, stroke);
-                dc.DrawLine(D2D_POINT_2F { x: icon_cx, y: cy }, D2D_POINT_2F { x: icon_cx + 2.4, y: cy + 1.0 }, brush, 1.25, stroke);
-            }
-        }
+            slot.x + 13.0
+        };
 
-        let primary = if ck.compact_text.is_empty() { "00:00" } else { ck.compact_text.as_str() };
-        let text_x = slot.x + 17.5;
-        let text_col = if ck.compact_accent == ClockCompactAccent::Neutral { fg } else { accent };
-        if ck.compact_secondary.is_empty() {
-            self.draw_direct_text(
-                dc,
-                primary,
-                &self.fmt_single_lead,
-                Rect { x: text_x, y: single_line_y(cy), w: (slot.w - 19.5).max(24.0), h: SINGLE_LINE_H },
-                brush,
-                text_col,
-            );
-        } else {
-            let p_w = self.measure_text_width(primary, &self.fmt_single_lead, 90.0).ceil();
+        if !ck.compact_dual_sw.is_empty() {
+            // Simultaneous Timer + Stopwatch display!
+            let p_w = self.measure_text_width(primary, &self.fmt_single_lead, 120.0).ceil();
             self.draw_direct_text(
                 dc,
                 primary,
                 &self.fmt_single_lead,
                 Rect { x: text_x, y: single_line_y(cy), w: p_w + 2.0, h: SINGLE_LINE_H },
                 brush,
-                fg,
+                accent,
             );
-            let sec_x = text_x + p_w + 6.0;
-            let sec_w = (slot.x + slot.w - sec_x - 2.0).max(16.0);
+            let sw_dot_x = text_x + p_w + 11.0;
+            unsafe {
+                brush.SetColor(&sky);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sw_dot_x, y: cy }, radiusX: 2.8, radiusY: 2.8 }, brush);
+            }
+            let sw_text_x = sw_dot_x + 6.5;
+            let sw_w = (slot.x + slot.w - sw_text_x - 2.0).max(20.0);
             self.draw_direct_text(
                 dc,
-                &ck.compact_secondary,
+                &ck.compact_dual_sw,
                 &self.fmt_single_lead,
-                Rect { x: sec_x, y: single_line_y(cy), w: sec_w, h: SINGLE_LINE_H },
+                Rect { x: sw_text_x, y: single_line_y(cy), w: sw_w, h: SINGLE_LINE_H },
                 brush,
-                muted,
+                sky,
+            );
+        } else {
+            self.draw_direct_text(
+                dc,
+                primary,
+                &self.fmt_single_lead,
+                Rect { x: text_x, y: single_line_y(cy), w: (slot.x + slot.w - text_x - 2.0).max(24.0), h: SINGLE_LINE_H },
+                brush,
+                accent,
             );
         }
     }
@@ -5611,12 +5657,23 @@ impl WidgetRenderer {
         // 3. Per-tab content
         match active_tab {
             ClockTab::WorldClock => {
+                let default_city_name = if !cfg.clock_default_city.is_empty() {
+                    crate::clock::find_world_city(&cfg.clock_default_city).map(|c| c.name_zh)
+                } else {
+                    None
+                };
                 let local_str = if city_picker_open {
                     "选择城市  滚轮查看更多".to_string()
+                } else if let Some(dname) = default_city_name {
+                    if ck.world_clocks.len() > 3 {
+                        format!("默认显示：{}  ·  本地 {:02}:{:02}  ·  滚轮翻页", dname, ck.local_hour, ck.local_minute)
+                    } else {
+                        format!("默认显示：{}  ·  本地 {:02}:{:02}", dname, ck.local_hour, ck.local_minute)
+                    }
                 } else if ck.world_clocks.len() > 3 {
-                    format!("本地时间  {:02}:{:02}:{:02}  ·  滚轮翻页", ck.local_hour, ck.local_minute, ck.local_second)
+                    format!("本地时间  {:02}:{:02}:{:02}  ·  点★设默认", ck.local_hour, ck.local_minute, ck.local_second)
                 } else {
-                    format!("本地时间  {:02}:{:02}:{:02}", ck.local_hour, ck.local_minute, ck.local_second)
+                    format!("本地时间  {:02}:{:02}:{:02}  ·  点★设默认", ck.local_hour, ck.local_minute, ck.local_second)
                 };
                 self.draw_direct_text(
                     dc,
@@ -5711,7 +5768,7 @@ impl WidgetRenderer {
                             dc,
                             &entry.relative_text,
                             &self.fmt_exp_tiny_left,
-                            Rect { x: rr.x + 92.0, y: rr.y, w: (rr.w - 178.0).max(56.0), h: rr.h },
+                            Rect { x: rr.x + 92.0, y: rr.y, w: (rr.w - 200.0).max(48.0), h: rr.h },
                             brush,
                             muted,
                         );
@@ -5720,10 +5777,27 @@ impl WidgetRenderer {
                             dc,
                             &time_str,
                             &self.fmt_clock_time_right,
-                            Rect { x: rr.x + rr.w - 86.0, y: rr.y, w: 58.0, h: rr.h },
+                            Rect { x: rr.x + rr.w - 108.0, y: rr.y, w: 58.0, h: rr.h },
                             brush,
                             fg,
                         );
+                        let is_def = cfg.clock_default_city == entry.id;
+                        let star_r = Rect { x: rr.x + rr.w - 46.0, y: rr.y + 5.0, w: 20.0, h: 20.0 };
+                        let star_hit = ClockHit::SetDefaultCity(entry.id);
+                        if is_def {
+                            fill_pill(star_r, 6.0, Self::clock_accent_color(ClockCompactAccent::Countdown, is_dark, 0.16 * alpha));
+                        } else if hover == star_hit {
+                            fill_pill(star_r, 6.0, row_hover);
+                        }
+                        self.draw_direct_text(
+                            dc,
+                            if is_def { "★" } else { "☆" },
+                            &self.fmt_clock_chip,
+                            star_r,
+                            brush,
+                            if is_def || hover == star_hit { amber } else { muted },
+                        );
+                        layout.zones.push((star_hit, star_r));
                         let del_r = Rect { x: rr.x + rr.w - 24.0, y: rr.y + 5.0, w: 20.0, h: 20.0 };
                         let del_hit = ClockHit::RemoveCity(vi);
                         if hover == del_hit {
@@ -8822,6 +8896,7 @@ fn compute_widget_cache_key(
         mix(&mut h, ck.compact_accent as u64);
         mix(&mut h, fnv_str(&ck.compact_text));
         mix(&mut h, fnv_str(&ck.compact_secondary));
+        mix(&mut h, fnv_str(&ck.compact_dual_sw));
         mix(&mut h, ck.compact_progress.map_or(0, |p| (p * 100.0).round() as u64 + 1));
         mix(&mut h, (ck.ringing_pulse * 20.0).round() as u64);
     }
@@ -9255,7 +9330,7 @@ mod tests {
         ];
 
         let mut svc = crate::clock::ClockService::new();
-        svc.poll(&cfg.clock_world_cities, &cfg.clock_alarms, cfg.clock_style, 25, 5, 15, true, false, true, ClockTab::WorldClock);
+        svc.poll(&cfg.clock_world_cities, &cfg.clock_default_city, &cfg.clock_alarms, cfg.clock_style, 25, 5, 15, true, false, true, ClockTab::WorldClock);
         let mut snap = WidgetSnapshot::default();
         snap.clock = svc.snapshot().clone();
         snap.clock.stopwatch_running = true;
@@ -9355,20 +9430,22 @@ mod tests {
         }
 
         let mut wr_mut = WidgetRenderer::new(&gpu, &dc).expect("wr_mut");
-        for (accent, text, sec_txt, prog) in [
-            (ClockCompactAccent::Neutral, "14:35", "", None),
-            (ClockCompactAccent::Neutral, "14:35", "东京 15:35", None),
-            (ClockCompactAccent::Focus, "24:59", "", Some(0.96)),
-            (ClockCompactAccent::Stopwatch, "01:23.4", "", None),
-            (ClockCompactAccent::Ringing, "起床", "", None),
+        for (accent, text, sec_txt, dual_sw, prog) in [
+            (ClockCompactAccent::Neutral, "北京 14:35", "", "", None),
+            (ClockCompactAccent::Neutral, "东京 15:35", "纽约 01:35", "", None),
+            (ClockCompactAccent::Focus, "24:59", "", "", Some(0.96)),
+            (ClockCompactAccent::Focus, "24:59", "", "01:23.4", Some(0.96)),
+            (ClockCompactAccent::Stopwatch, "01:23.4", "", "", None),
+            (ClockCompactAccent::Ringing, "起床", "", "", None),
         ] {
             let mut s_c = snap.clone();
             s_c.clock.compact_accent = accent;
             s_c.clock.compact_text = text.into();
             s_c.clock.compact_secondary = sec_txt.into();
+            s_c.clock.compact_dual_sw = dual_sw.into();
             s_c.clock.compact_progress = prog;
             let cw = wr_mut.measure_compact_widths(&cfg, &s_c)[WidgetKind::Clock.index()];
-            let expected_min = wr_mut.measure_text_width(text, &wr_mut.fmt_single_lead, 160.0) + 17.5;
+            let expected_min = wr_mut.measure_text_width(text, &wr_mut.fmt_single_lead, 180.0) + 4.0;
             assert!(cw >= expected_min, "compact clock width {cw} too small for '{text}' ({expected_min})");
         }
 

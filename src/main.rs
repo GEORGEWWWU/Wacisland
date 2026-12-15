@@ -711,7 +711,17 @@ fn handle_island_event(
             app.island.mark_dirty();
         }
         IslandEvent::SaveClockWorldCities(cities) => {
+            if !app.cfg.clock_default_city.is_empty()
+                && !cities.iter().any(|c| c == &app.cfg.clock_default_city)
+            {
+                app.cfg.clock_default_city.clear();
+            }
             app.cfg.clock_world_cities = cities;
+            app.cfg.save();
+            app.island.mark_dirty();
+        }
+        IslandEvent::SaveClockDefaultCity(city) => {
+            app.cfg.clock_default_city = city;
             app.cfg.save();
             app.island.mark_dirty();
         }
