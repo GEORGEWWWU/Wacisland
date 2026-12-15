@@ -125,8 +125,8 @@ float sliding_drop(float2 p, float t, float2 cell, float spd, float sc, float cu
     float tl = cell.y * (0.48 + 0.18 * rnd.y), ty = -d.y, tr = 0.0;
     if (ty > 0.0 && ty < tl) {
         float u = ty / tl, ss = 7.5 * sc;
-        tr = max(smoothstep(1.0, 0.0, abs(d.x) / max(rm * 0.42 * (1.0 - u * 0.82), 0.35)) * pow(1.0 - u, 1.55) * 0.46,
-                 smoothstep(1.0, 0.15, length(float2(d.x, (frac(ty / ss + rnd.x * 5.0) - 0.5) * ss)) / (rm * 0.28)) * pow(1.0 - u, 0.9) * 0.55);
+        tr = max(smoothstep(1.0, 0.0, abs(d.x) / max(rm * 0.42 * (1.0 - u * 0.82), 0.35)) * pow(saturate(1.0 - u), 1.55) * 0.46,
+                 smoothstep(1.0, 0.15, length(float2(d.x, (frac(ty / ss + rnd.x * 5.0) - 0.5) * ss)) / (rm * 0.28)) * pow(saturate(1.0 - u), 0.9) * 0.55);
     }
     return max(md, tr);
 }

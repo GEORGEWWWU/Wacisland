@@ -1369,7 +1369,7 @@ fn zh_condition_to_icon(text: &str, is_day: bool) -> WeatherIcon {
         WeatherIcon::Rain
     } else if text.contains('雾') || text.contains('霾') || text.contains('沙') || text.contains('尘') {
         WeatherIcon::Fog
-    } else if text.contains('阴') || text.contains('风') {
+    } else if text.contains('阴') || crate::weather_vfx::is_windy_condition(text) {
         WeatherIcon::Cloudy
     } else if text.contains('云') {
         WeatherIcon::PartlyCloudy
@@ -1424,6 +1424,9 @@ mod tests {
         assert_eq!(wmo_code_to_zh_and_icon(96, true), ("雷阵雨夹冰雹", WeatherIcon::Storm));
         assert_eq!(zh_condition_to_icon("浮尘", true), WeatherIcon::Fog);
         assert_eq!(zh_condition_to_icon("大风", true), WeatherIcon::Cloudy);
+        assert_eq!(zh_condition_to_icon("台风", true), WeatherIcon::Cloudy);
+        assert_eq!(zh_condition_to_icon("晴间多云 微风", true), WeatherIcon::PartlyCloudy);
+        assert_eq!(zh_condition_to_icon("微风", true), WeatherIcon::ClearDay);
     }
 
     #[test]

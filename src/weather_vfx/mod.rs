@@ -79,7 +79,7 @@ fn has_ascii_ci(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn is_windy_condition(c: &str) -> bool {
+pub(crate) fn is_windy_condition(c: &str) -> bool {
     ["台风", "颱風", "飓风", "颶風", "龙卷", "龍捲", "大风", "大風", "强风", "強風",
      "烈风", "烈風", "狂风", "狂風", "暴风", "暴風", "风暴", "風暴", "疾风", "疾風", "劲风", "勁風"]
         .iter().any(|k| c.contains(k))
