@@ -12,7 +12,7 @@ use input::{
 
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Result};
+use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -41,7 +41,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect, IsIconic,
     KillTimer, LoadCursorW, LoadIconW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, HCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, SM_CXSCREEN,
+    SetWindowPos, SetWindowTextW, ShowWindow, HCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_VISIBLE,
 };
@@ -1606,6 +1606,7 @@ pub struct SettingsWindow {
     dropdown_scroll: usize,
     reset_confirm_pending: bool,
     last_dark_applied: bool,
+    last_lang_code: u8,
     acrylic_active: bool,
     last_activity_at: Instant,
     last_tele_ws_tenth: u32,
@@ -1666,14 +1667,11 @@ impl SettingsWindow {
             let scr_w = GetSystemMetrics(SM_CXSCREEN);
             let scr_h = GetSystemMetrics(SM_CYSCREEN);
 
+            let win_title = HSTRING::from(crate::i18n::tr("Wacisland 设置").as_ref());
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP,
                 class_name,
-                if crate::i18n::is_english() {
-                    w!("Wacisland Settings")
-                } else {
-                    w!("Wacisland 设置")
-                },
+                &win_title,
                 WS_POPUP | WS_VISIBLE,
                 (scr_w - SETTINGS_W_DIP as i32) / 2,
                 (scr_h - SETTINGS_H_DIP as i32) / 2,
@@ -1781,6 +1779,7 @@ impl SettingsWindow {
                 dropdown_scroll: 0,
                 reset_confirm_pending: false,
                 last_dark_applied: is_dark,
+                last_lang_code: crate::i18n::lang_code(),
                 acrylic_active,
                 last_activity_at: Instant::now(),
                 last_tele_ws_tenth: 0,
@@ -3327,6 +3326,11 @@ impl SettingsWindow {
         current_fps: f32,
     ) {
         self.refresh_text_formats(gpu);
+        let lc = crate::i18n::lang_code();
+        if self.last_lang_code != lc {
+            self.last_lang_code = lc;
+            unsafe { let _ = SetWindowTextW(self.hwnd, &HSTRING::from(crate::i18n::tr("Wacisland 设置").as_ref())); }
+        }
         if unsafe { IsIconic(self.hwnd).as_bool() } {
             unsafe { let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID); }
             return;

@@ -699,7 +699,7 @@ impl Dialog {
                         format!("{percent}%    ·    {speed}")
                     };
                     unsafe {
-                        let _ = SetWindowTextW(self.detail, &HSTRING::from(label));
+                        let _ = SetWindowTextW(self.detail, &HSTRING::from(crate::i18n::tr(&label).as_ref()));
                         let _ = InvalidateRect(self.hwnd, None, false);
                     }
                 }

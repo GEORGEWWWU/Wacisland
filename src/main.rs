@@ -280,7 +280,7 @@ fn main() {
             unsafe { OleUninitialize(); }
             return;
         }
-        let msg = format!("Wacisland 初始化失败：\n{:?}", err);
+        let msg = format!("{}\n{:?}", crate::i18n::tr("Wacisland 初始化失败："), err);
         let wmsg = windows::core::HSTRING::from(msg);
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::MessageBoxW(

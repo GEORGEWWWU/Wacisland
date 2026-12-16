@@ -1422,7 +1422,8 @@ impl IslandRenderer {
             unsafe { self.solid_brush.SetColor(&rgba(tone,tone,tone,0.96)); }
             draw_text(dc,&format!("{}%",notice.percent),&self.fmt_toast_app,Rect{x:pill.x+pill.w-50.0,y:pill.y-0.3,w:38.0,h:pill.h}.d2d(),&self.solid_brush);
         } else {
-            draw_text(dc, &notice.text, &self.fmt_compact_lyric_leading,
+            let notice_text = crate::i18n::tr(&notice.text);
+            draw_text(dc, &notice_text, &self.fmt_compact_lyric_leading,
                 Rect { x: pill.x + 32.0, y: pill.y - 0.3, w: (pill.w - 40.0).max(0.0), h: pill.h }.d2d(), &self.solid_brush);
         }
     }
@@ -1596,9 +1597,10 @@ impl IslandRenderer {
         let label_x = badge_cx + badge_r + 7.5;
         let label_w = (pct_x - label_x - 2.0).max(20.0);
         unsafe { self.solid_brush.SetColor(&primary); }
+        let power_label = crate::i18n::tr(banner.kind.label_zh());
         draw_text(
             dc,
-            banner.kind.label_zh(),
+            &power_label,
             &self.fmt_compact_lyric_leading,
             Rect {
                 x: label_x,
@@ -2063,6 +2065,8 @@ impl IslandRenderer {
     }
 
     pub fn measure_xiaoyu_greeting_width(&mut self, gpu: &GpuContext, text: &str) -> f32 {
+        let text = crate::i18n::tr(text);
+        let text = text.as_ref();
         if text.is_empty() {
             return 0.0;
         }
@@ -2100,6 +2104,9 @@ impl IslandRenderer {
         headline: &str,
         subline: &str,
     ) -> f32 {
+        let headline = crate::i18n::tr(headline);
+        let subline = crate::i18n::tr(subline);
+        let (headline, subline) = (headline.as_ref(), subline.as_ref());
         if self.cached_xiaoyu_exp_headline == headline
             && self.cached_xiaoyu_exp_subline == subline
         {
@@ -2841,8 +2848,9 @@ impl IslandRenderer {
         if toast.is_none() && !media.has_session && xiaoyu_compact_text_alpha > 0.01 {
             if let Some(xy) = xiaoyu {
                 if let Some(greeting) = xy.greeting {
+                    let greeting = crate::i18n::tr(greeting);
                     self.xiaoyu_wave_cache
-                        .sync(gpu, &self.fmt_compact_lyric_leading, greeting);
+                        .sync(gpu, &self.fmt_compact_lyric_leading, &greeting);
                     let is_wave_anim = matches!(
                         xy.chat_wave,
                         XiaoyuChatWave::Entering | XiaoyuChatWave::Exiting
@@ -2883,7 +2891,7 @@ impl IslandRenderer {
                                 if self.render_lyric_wave_to_offscreen(
                                     dc,
                                     &bmp,
-                                    LyricContent::Text(greeting),
+                                    LyricContent::Text(&greeting),
                                     &self.xiaoyu_wave_cache,
                                     is_outgoing,
                                     xy.chat_wave_elapsed,
@@ -3589,9 +3597,10 @@ impl IslandRenderer {
                 } else {
                     WaveBlurPass::All
                 };
+                let greeting = crate::i18n::tr(greeting);
                 self.draw_lyric_wave_slot(
                     dc,
-                    LyricContent::Text(greeting),
+                    LyricContent::Text(&greeting),
                     &self.xiaoyu_wave_cache,
                     is_outgoing,
                     frame.chat_wave_elapsed,
@@ -4952,17 +4961,18 @@ impl IslandRenderer {
 
         if !media.has_session {
             if let Some(xy) = xiaoyu {
-                let headline = xy
-                    .expanded_greeting
-                    .or(xy.greeting)
-                    .unwrap_or_else(|| xy.expression.expanded_title_zh());
+                let headline = crate::i18n::tr(
+                    xy.expanded_greeting
+                        .or(xy.greeting)
+                        .unwrap_or_else(|| xy.expression.expanded_title_zh()),
+                );
                 if side_mode {
                     unsafe {
                         self.solid_brush.SetColor(&fg_primary);
                     }
                     draw_text_no_snap(
                         dc,
-                        headline,
+                        &headline,
                         &self.fmt_compact_title,
                         D2D_RECT_F {
                             left: pill.x + 43.0,
@@ -4974,6 +4984,7 @@ impl IslandRenderer {
                     );
                 } else {
                     let subline = current_xiaoyu_subline(cfg.use_24h_time);
+                    let subline = crate::i18n::tr(&subline);
                     let locked_lane_w = (idle_expanded_width - 78.0 - 52.0).max(170.0);
                     let text_left = pill.x + 78.0;
                     let text_right = text_left + locked_lane_w;
@@ -4986,7 +4997,7 @@ impl IslandRenderer {
                             right: text_right,
                             bottom: mid_y + 1.0,
                         };
-                        draw_text(dc, headline, &self.fmt_exp_title, r1, &self.solid_brush);
+                        draw_text(dc, &headline, &self.fmt_exp_title, r1, &self.solid_brush);
 
                         self.solid_brush.SetColor(&fg_secondary);
                         let r2 = D2D_RECT_F {
@@ -5020,7 +5031,7 @@ impl IslandRenderer {
                     };
                     draw_text(
                         dc,
-                        &format!("{} · {}", date_str, crate::i18n::pick("等待媒体播放", "Waiting for media")),
+                        &format!("{} · {}", date_str, crate::i18n::tr("等待媒体播放")),
                         &self.fmt_idle_sub,
                         r2,
                         &self.solid_brush,
@@ -5451,7 +5462,7 @@ fn format_local_time_strings(
     style: crate::config::IdleTimeStyle,
 ) -> (String, String) {
     let en = crate::i18n::is_english();
-    let week = if en {
+    let week = crate::i18n::tr(if en {
         match day_of_week {
             0 => "Sun",
             1 => "Mon",
@@ -5471,7 +5482,7 @@ fn format_local_time_strings(
             5 => "周五",
             _ => "周六",
         }
-    };
+    });
     let month_en = match month {
         1 => "Jan", 2 => "Feb", 3 => "Mar", 4 => "Apr", 5 => "May", 6 => "Jun",
         7 => "Jul", 8 => "Aug", 9 => "Sep", 10 => "Oct", 11 => "Nov", _ => "Dec",
