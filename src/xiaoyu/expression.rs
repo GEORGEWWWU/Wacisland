@@ -66,6 +66,25 @@ impl Expression {
     }
 
     pub fn expanded_title_zh(self) -> &'static str {
+        if crate::i18n::is_english() {
+            return match self {
+                Self::Neutral => "Xiaoyu · Daydreaming",
+                Self::Happy => "Xiaoyu · Feeling good",
+                Self::BigSmile => "Xiaoyu · Super happy!",
+                Self::Smug => "Xiaoyu · Feeling smug",
+                Self::Sparkle => "Xiaoyu · Starry-eyed",
+                Self::Angry => "Xiaoyu · A bit grumpy",
+                Self::Sad => "Xiaoyu · Feeling blue",
+                Self::Speechless => "Xiaoyu · Speechless...",
+                Self::Surprised => "Xiaoyu · Whoa!",
+                Self::Sleepy => "Xiaoyu · Fast asleep",
+                Self::Yawn => "Xiaoyu · Big yawn...",
+                Self::Shy => "Xiaoyu · A little shy",
+                Self::Curious => "Xiaoyu · Curious",
+                Self::Love => "Xiaoyu · Sending love",
+                Self::Playful => "Xiaoyu · Feeling playful",
+            };
+        }
         match self {
             Self::Neutral => "小雨助手 · 静静发呆中",
             Self::Happy => "小雨助手 · 心情不错呀",

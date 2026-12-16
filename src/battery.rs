@@ -1344,7 +1344,11 @@ fn probe_logitech_hidpp(
                 let kind = infer_device_kind(raw_name, caps.usage_page, caps.usage);
                 let mut name = clean_device_name(raw_name, kind);
                 if name.eq_ignore_ascii_case("Logitech") || name == kind.short_label() {
-                    name = format!("罗技设备 #{dev_idx}");
+                    name = if crate::i18n::is_english() {
+                        format!("Logitech #{dev_idx}")
+                    } else {
+                        format!("罗技设备 #{dev_idx}")
+                    };
                 }
                 results.push(BatteryDevice {
                     id: format!("logi:{:04x}:{}", pid, dev_idx),

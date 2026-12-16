@@ -100,11 +100,25 @@ impl SystemNotice {
     pub fn capslock(enabled: bool) -> Self {
         Self::text(
             NoticeKind::CapsLock,
-            if enabled { "大写锁定 已开启" } else { "大写锁定 已关闭" },
+            if crate::i18n::is_english() {
+                if enabled { "Caps Lock On" } else { "Caps Lock Off" }
+            } else if enabled {
+                "大写锁定 已开启"
+            } else {
+                "大写锁定 已关闭"
+            },
         )
     }
     pub fn peripheral(connected: bool, name: &str, percent: u8) -> Self {
-        let label = if connected && percent > 0 {
+        let label = if crate::i18n::is_english() {
+            if connected && percent > 0 {
+                format!("Connected \"{name}\" {}%", percent.min(100))
+            } else if connected {
+                format!("Connected \"{name}\"")
+            } else {
+                format!("Disconnected \"{name}\"")
+            }
+        } else if connected && percent > 0 {
             format!("已连接 “{name}” {}%", percent.min(100))
         } else if connected {
             format!("已连接 “{name}”")
@@ -586,7 +600,11 @@ impl SystemMonitor {
                     if self.drives[i].as_ref() != Some(&name) {
                         notices.push(SystemNotice::text(
                             NoticeKind::UsbInserted,
-                            format!("已插入 “{name}”"),
+                            if crate::i18n::is_english() {
+                                format!("Connected \"{name}\"")
+                            } else {
+                                format!("已插入 “{name}”")
+                            },
                         ));
                         self.drives[i] = Some(name);
                     }
@@ -695,20 +713,25 @@ fn removed_usb_volumes(drives: &mut [Option<String>; 26], mask: u32) -> Vec<Syst
                 return None;
             }
             name.take()
-                .map(|name| SystemNotice::text(NoticeKind::UsbRemoved, format!("已拔出 “{name}”")))
+                .map(|name| SystemNotice::text(NoticeKind::UsbRemoved, if crate::i18n::is_english() { format!("Removed \"{name}\"") } else { format!("已拔出 “{name}”") }))
         })
         .collect()
 }
 
 fn network_changes(previous: &[(GUID, String)], next: &[(GUID, String)]) -> Vec<SystemNotice> {
     let mut out = Vec::new();
-    for (old, new, kind, verb) in [
-        (previous, next, NoticeKind::NetworkDisconnected, "已断开"),
-        (next, previous, NoticeKind::NetworkConnected, "已连接"),
+    for (old, new, kind, verb_zh, verb_en) in [
+        (previous, next, NoticeKind::NetworkDisconnected, "已断开", "Disconnected"),
+        (next, previous, NoticeKind::NetworkConnected, "已连接", "Connected"),
     ] {
         for (id, name) in old {
             if !new.iter().any(|(other, _)| id == other) {
-                out.push(SystemNotice::text(kind, format!("{verb} “{name}”")));
+                let text = if crate::i18n::is_english() {
+                    format!("{verb_en} \"{name}\"")
+                } else {
+                    format!("{verb_zh} “{name}”")
+                };
+                out.push(SystemNotice::text(kind, text));
             }
         }
     }
@@ -771,7 +794,11 @@ unsafe fn usb_volume_name(index: usize) -> Option<String> {
     let end = label.iter().position(|c| *c == 0).unwrap_or(label.len());
     let name = String::from_utf16_lossy(&label[..end]);
     Some(if name.trim().is_empty() {
-        format!("USB 驱动器 ({letter}:)")
+        if crate::i18n::is_english() {
+            format!("USB Drive ({letter}:)")
+        } else {
+            format!("USB 驱动器 ({letter}:)")
+        }
     } else {
         format!("{name} ({letter}:)")
     })

@@ -246,7 +246,7 @@ impl XiaoyuController {
         if !self.is_visible() || self.is_exiting() {
             return;
         }
-        const EXPANDED_GREET_POOL: &[(&str, Expression)] = &[
+        const EXPANDED_GREET_POOL_ZH: &[(&str, Expression)] = &[
             ("Hi~ 还忙吗？", Expression::Happy),
             ("你总算来看我啦~", Expression::BigSmile),
             ("嘿嘿，近距离看看小雨嘛~", Expression::Sparkle),
@@ -258,12 +258,29 @@ impl XiaoyuController {
             ("嗨~ 今天过得顺心吗？", Expression::Curious),
             ("来啦来啦，小雨随时待命~", Expression::Playful),
         ];
-        let mut idx = self.rng.index(EXPANDED_GREET_POOL.len());
-        if idx == self.last_expanded_idx && EXPANDED_GREET_POOL.len() > 1 {
-            idx = (idx + 1) % EXPANDED_GREET_POOL.len();
+        const EXPANDED_GREET_POOL_EN: &[(&str, Expression)] = &[
+            ("Hey~ still busy?", Expression::Happy),
+            ("You came to see me!", Expression::BigSmile),
+            ("Hehe, up close with Xiaoyu~", Expression::Sparkle),
+            ("Heya~ need something?", Expression::Curious),
+            ("Missed you! Glad you popped in~", Expression::Love),
+            ("Take a breather if you're tired~", Expression::Happy),
+            ("Yay, nice to see you!", Expression::BigSmile),
+            ("I was waiting for you~", Expression::Shy),
+            ("Hey~ how's your day going?", Expression::Curious),
+            ("Here I am! Ready anytime~", Expression::Playful),
+        ];
+        let pool = if crate::i18n::is_english() {
+            EXPANDED_GREET_POOL_EN
+        } else {
+            EXPANDED_GREET_POOL_ZH
+        };
+        let mut idx = self.rng.index(pool.len());
+        if idx == self.last_expanded_idx && pool.len() > 1 {
+            idx = (idx + 1) % pool.len();
         }
         self.last_expanded_idx = idx;
-        let (msg, expr) = EXPANDED_GREET_POOL[idx];
+        let (msg, expr) = pool[idx];
         self.expanded_greeting_text = Some(msg);
         if self.lifecycle == XiaoyuLifecycle::Active && self.action != ActionKind::WakeYawn {
             self.expr.set(expr);
@@ -1427,7 +1444,37 @@ impl XiaoyuController {
 
     fn pick_startup_intro(&mut self, hour: u16, minute: u16) -> (&'static str, Expression) {
         let mins = hour * 60 + minute;
-        let pool: &[(&'static str, Expression)] = if (5 * 60..11 * 60 + 30).contains(&mins) {
+        let pool: &[(&'static str, Expression)] = if crate::i18n::is_english() {
+            if (5 * 60..11 * 60 + 30).contains(&mins) {
+                &[
+                    ("Morning! I'm Xiaoyu, here with you!", Expression::BigSmile),
+                    ("Hi~ Xiaoyu here, let's have a great day!", Expression::Happy),
+                    ("Hey! Your island buddy Xiaoyu is up~", Expression::Sparkle),
+                    ("Ta-da~ Xiaoyu reporting for duty!", Expression::BigSmile),
+                ]
+            } else if (11 * 60 + 30..18 * 60).contains(&mins) {
+                &[
+                    ("Hi~ I'm Xiaoyu, nice to see you!", Expression::BigSmile),
+                    ("Hey! Xiaoyu's hanging out up here~", Expression::Happy),
+                    ("Hello! Ready to chill with Xiaoyu?", Expression::Sparkle),
+                    ("Heya~ your desktop buddy is here!", Expression::Love),
+                ]
+            } else if (18 * 60..22 * 60).contains(&mins) {
+                &[
+                    ("Evening! Xiaoyu's here to unwind~", Expression::Happy),
+                    ("Hi~ long day? You did great!", Expression::Love),
+                    ("Hello! Keeping you company tonight~", Expression::BigSmile),
+                    ("Hey! Good to see you on the island~", Expression::Sparkle),
+                ]
+            } else {
+                &[
+                    ("Hi~ night owl mode with Xiaoyu!", Expression::Sparkle),
+                    ("Hey~ don't stay up too late!", Expression::Love),
+                    ("Hello! Your late-night buddy is here~", Expression::Happy),
+                    ("Xiaoyu's here — you're not alone tonight~", Expression::Shy),
+                ]
+            }
+        } else if (5 * 60..11 * 60 + 30).contains(&mins) {
             &[
                 ("早安！我是小雨，今天也来陪你啦~", Expression::BigSmile),
                 ("嗨~ 我是小雨助手，新的一天请多关照！", Expression::Happy),
@@ -1461,7 +1508,51 @@ impl XiaoyuController {
 
     fn pick_time_greeting(&mut self, hour: u16, minute: u16) -> (&'static str, Expression) {
         let mins = hour * 60 + minute;
-        let pool: &[(&'static str, Expression)] = if (5 * 60..9 * 60).contains(&mins) {
+        let pool: &[(&'static str, Expression)] = if crate::i18n::is_english() {
+            if (5 * 60..9 * 60).contains(&mins) {
+                &[
+                    ("Good morning~", Expression::Happy),
+                    ("Rise and shine!", Expression::BigSmile),
+                    ("Have an awesome day~", Expression::Sparkle),
+                    ("Hey, Xiaoyu's here!", Expression::Happy),
+                ]
+            } else if (9 * 60..11 * 60 + 30).contains(&mins) {
+                &[
+                    ("Morning~", Expression::Happy),
+                    ("Stay happy today!", Expression::BigSmile),
+                    ("Hey~ right here!", Expression::Sparkle),
+                    ("Remember to hydrate~", Expression::Happy),
+                ]
+            } else if (11 * 60 + 30..13 * 60 + 30).contains(&mins) {
+                &[
+                    ("Time for lunch~", Expression::Happy),
+                    ("Take a quick nap~", Expression::Smug),
+                    ("Food o'clock!", Expression::BigSmile),
+                    ("Lunch break vibes~", Expression::Love),
+                ]
+            } else if (13 * 60 + 30..18 * 60).contains(&mins) {
+                &[
+                    ("Good afternoon~", Expression::Happy),
+                    ("Sip some water~", Expression::Happy),
+                    ("You've got this!", Expression::Sparkle),
+                    ("Time for a stretch~", Expression::BigSmile),
+                ]
+            } else if (18 * 60..22 * 60).contains(&mins) {
+                &[
+                    ("Good evening~", Expression::Happy),
+                    ("Great work today~", Expression::Love),
+                    ("Time to chill~", Expression::Smug),
+                    ("Sending a heart~", Expression::Love),
+                ]
+            } else {
+                &[
+                    ("Getting late — rest up~", Expression::Shy),
+                    ("Don't stay up too late~", Expression::Happy),
+                    ("Sweet dreams~", Expression::Love),
+                    ("Night watch with you~", Expression::Sparkle),
+                ]
+            }
+        } else if (5 * 60..9 * 60).contains(&mins) {
             &[
                 ("早上好呀~", Expression::Happy),
                 ("早安，元气满满！", Expression::BigSmile),
@@ -1511,7 +1602,7 @@ impl XiaoyuController {
         if self.rng.unit() < 0.25 {
             return self.pick_time_greeting(hour, minute);
         }
-        const CHAT_POOL: &[(&str, Expression)] = &[
+        const CHAT_POOL_ZH: &[(&str, Expression)] = &[
             ("今天过得怎么样呀？", Expression::Curious),
             ("你在忙什么好玩的事呀？", Expression::Curious),
             ("偷偷瞄你一眼~", Expression::Smug),
@@ -1533,11 +1624,37 @@ impl XiaoyuController {
             ("嘿嘿，猜猜我现在什么心情？", Expression::Playful),
             ("有没有想好下一顿吃什么呀？", Expression::Curious),
         ];
-        self.pick_from_pairs(CHAT_POOL)
+        const CHAT_POOL_EN: &[(&str, Expression)] = &[
+            ("How's your day going?", Expression::Curious),
+            ("Working on something fun?", Expression::Curious),
+            ("Just peeking at you~", Expression::Smug),
+            ("Right here with you~", Expression::Happy),
+            ("Blink a bit, rest your eyes~", Expression::Happy),
+            ("Time for a sip of water~", Expression::Sparkle),
+            ("Caught you slacking~", Expression::Smug),
+            ("Resident VIP of the island~", Expression::Smug),
+            ("Feel like some music?", Expression::Curious),
+            ("Glad to hang out with you~", Expression::Love),
+            ("Sending a tiny energy boost!", Expression::Sparkle),
+            ("You're doing great~", Expression::Love),
+            ("Roll your shoulders a bit~", Expression::BigSmile),
+            ("How's the weather looking?", Expression::Curious),
+            ("Just felt like saying hi~", Expression::Shy),
+            ("Always up here if you need me~", Expression::Happy),
+            ("You look cool in focus mode!", Expression::Sparkle),
+            ("Take a 2-min breather~", Expression::Love),
+            ("Hehe, guess my mood!", Expression::Playful),
+            ("Any idea what to eat next?", Expression::Curious),
+        ];
+        self.pick_from_pairs(if crate::i18n::is_english() {
+            CHAT_POOL_EN
+        } else {
+            CHAT_POOL_ZH
+        })
     }
 
     fn pick_post_sleep_chat(&mut self) -> (&'static str, Expression) {
-        const WAKE_POOL: &[(&str, Expression)] = &[
+        const WAKE_POOL_ZH: &[(&str, Expression)] = &[
             ("呼~ 睡得好香呀", Expression::Happy),
             ("唔...伸个大懒腰，满血复活！", Expression::BigSmile),
             ("发呆好久啦，你在忙什么呢？", Expression::Curious),
@@ -1545,7 +1662,19 @@ impl XiaoyuController {
             ("唔...刚刚眯了一小会儿~", Expression::Happy),
             ("醒啦醒啦，继续陪你呀！", Expression::Sparkle),
         ];
-        self.pick_from_pairs(WAKE_POOL)
+        const WAKE_POOL_EN: &[(&str, Expression)] = &[
+            ("Phew~ that was a good nap!", Expression::Happy),
+            ("Big stretch... fully recharged!", Expression::BigSmile),
+            ("Zoned out — what're you up to?", Expression::Curious),
+            ("Snuck a quick nap, didn't notice right~", Expression::Shy),
+            ("Mmm... just closed my eyes a sec~", Expression::Happy),
+            ("Wide awake! Back with you!", Expression::Sparkle),
+        ];
+        self.pick_from_pairs(if crate::i18n::is_english() {
+            WAKE_POOL_EN
+        } else {
+            WAKE_POOL_ZH
+        })
     }
 }
 

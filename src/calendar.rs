@@ -525,13 +525,19 @@ impl CalendarSnapshot {
             let evs = self.index.events_for_date(y, m, d);
             if let Some(ev) = evs.into_iter().find(|e| !e.done) {
                 let day_lbl = if offset == 1 {
-                    "明天".to_string()
+                    crate::i18n::pick("明天", "Tmrw").to_string()
                 } else if offset == 2 {
-                    "后天".to_string()
+                    crate::i18n::pick("后天", "In 2d").to_string()
+                } else if crate::i18n::is_english() {
+                    format!("{m:02}/{d:02}")
                 } else {
                     format!("{}月{}日", m, d)
                 };
-                return Some(format!("下一项：{} {} · {}", day_lbl, ev.time_label(), ev.title));
+                return Some(if crate::i18n::is_english() {
+                    format!("Next: {} {} · {}", day_lbl, ev.time_label(), ev.title)
+                } else {
+                    format!("下一项：{} {} · {}", day_lbl, ev.time_label(), ev.title)
+                });
             }
         }
         None
@@ -711,7 +717,11 @@ impl CalendarService {
                             *g = Arc::new(parsed);
                         }
                         if let Ok(mut s) = status_slot.lock() {
-                            *s = format!("已同步 {} 条", n);
+                            *s = if crate::i18n::is_english() {
+                                format!("Synced {n}")
+                            } else {
+                                format!("已同步 {} 条", n)
+                            };
                         }
                         logger::info("CALENDAR", &format!("ICS synced: {raw_bytes}B, parsed {raw_count}, kept {n}"));
                     }
@@ -843,7 +853,7 @@ fn compute_compact_status_indexed(
         if diff <= 0 {
             return (short, "进行中".to_string(), true);
         }
-        return (short, format!("{}后", format_countdown(diff)), true);
+        return (short, if crate::i18n::is_english() { format!("in {}", format_countdown(diff)) } else { format!("{}后", format_countdown(diff)) }, true);
     }
 
     let (ty, tm, td) = add_days(today_y, today_m, today_d, 1);
@@ -862,7 +872,7 @@ fn compute_compact_status_indexed(
     }
     if let Some((diff, ev)) = best_tmr {
         let short = short_title(&ev.title, 6);
-        return (short, format!("{}后", format_countdown(diff)), true);
+        return (short, if crate::i18n::is_english() { format!("in {}", format_countdown(diff)) } else { format!("{}后", format_countdown(diff)) }, true);
     }
 
     if let Some(ev) = first_allday {

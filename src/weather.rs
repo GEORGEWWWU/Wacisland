@@ -225,6 +225,7 @@ impl WeatherData {
             self.condition.as_str()
         };
 
+        let cond = crate::i18n::tr(cond);
         let mut out = match primary {
             WeatherPrimaryLayout::IconTemp => temp,
             WeatherPrimaryLayout::CityTemp => format!("{} {}", city, temp),
@@ -244,7 +245,11 @@ impl WeatherData {
                 out.push_str(&format!(" · {:.0}km/h", self.wind_kmh.round()));
             }
             WeatherExtraMetric::FeelsLike => {
-                out.push_str(&format!(" · 体感{:.0}°", self.feels_like_c.round()));
+                if crate::i18n::is_english() {
+                    out.push_str(&format!(" · Feels {:.0}°", self.feels_like_c.round()));
+                } else {
+                    out.push_str(&format!(" · 体感{:.0}°", self.feels_like_c.round()));
+                }
             }
             WeatherExtraMetric::HumidityAndWind => {
                 out.push_str(&format!(
@@ -1093,7 +1098,11 @@ fn fetch_open_meteo(
         visibility_km: None,
         hourly,
         daily,
-        status_note: format!("已更新 · {} {} {:.0}°C", city, cond, temp.round()),
+        status_note: if crate::i18n::is_english() {
+            format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(&cond), temp.round())
+        } else {
+            format!("已更新 · {} {} {:.0}°C", city, cond, temp.round())
+        },
         needs_key: false,
     })
 }
@@ -1191,7 +1200,11 @@ fn fetch_qweather(
         visibility_km,
         hourly: Vec::new(),
         daily: Vec::new(),
-        status_note: format!("已更新 · {} {} {:.0}°C", city, text, temp.round()),
+        status_note: if crate::i18n::is_english() {
+            format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(&text), temp.round())
+        } else {
+            format!("已更新 · {} {} {:.0}°C", city, text, temp.round())
+        },
         needs_key: false,
     })
 }
@@ -1288,7 +1301,11 @@ fn fetch_openweathermap(
         visibility_km,
         hourly: Vec::new(),
         daily: Vec::new(),
-        status_note: format!("已更新 · {} {} {:.0}°C", city, cond, temp.round()),
+        status_note: if crate::i18n::is_english() {
+            format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(&cond), temp.round())
+        } else {
+            format!("已更新 · {} {} {:.0}°C", city, cond, temp.round())
+        },
         needs_key: false,
     })
 }

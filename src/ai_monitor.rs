@@ -1581,7 +1581,11 @@ fn probe_workbuddy(proc_running: bool, now_epoch: i64) -> Option<AiPlatformQuota
     }
 
     let note = if model_count > 0 {
-        format!("本地已识别 · 已配置 {model_count} 个模型")
+        if crate::i18n::is_english() {
+            format!("Detected · {model_count} models")
+        } else {
+            format!("本地已识别 · 已配置 {model_count} 个模型")
+        }
     } else if proc_running {
         "本地进程运行中 · 暂未开放额度接口".to_string()
     } else {
@@ -1787,12 +1791,20 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 pub fn format_compact_eta(total_secs: u64) -> String {
     if total_secs == 0 {
-        return "即将刷新".to_string();
+        return crate::i18n::pick("即将刷新", "Soon").to_string();
     }
     let days = total_secs / 86400;
     let hours = (total_secs % 86400) / 3600;
     let mins = (total_secs % 3600) / 60;
-    if days > 0 {
+    if crate::i18n::is_english() {
+        if days > 0 {
+            format!("{days}d {hours}h")
+        } else if hours > 0 {
+            format!("{hours}h {mins:02}m")
+        } else {
+            format!("{}m", mins.max(1))
+        }
+    } else if days > 0 {
         format!("{days}天{hours}时")
     } else if hours > 0 {
         format!("{hours}时{mins:02}分")
@@ -1829,8 +1841,8 @@ pub fn format_local_reset_clock(reset_epoch: i64, now_epoch: i64) -> String {
     let day_diff =
         days_from_civil(ty as i64, tm as i64, td as i64) - days_from_civil(ny as i64, nm as i64, nd as i64);
     match day_diff {
-        0 => format!("今日 {th:02}:{tmin:02}"),
-        1 => format!("明日 {th:02}:{tmin:02}"),
+        0 => if crate::i18n::is_english() { format!("Today {th:02}:{tmin:02}") } else { format!("今日 {th:02}:{tmin:02}") },
+        1 => if crate::i18n::is_english() { format!("Tmrw {th:02}:{tmin:02}") } else { format!("明日 {th:02}:{tmin:02}") },
         _ => format!("{tm:02}/{td:02} {th:02}:{tmin:02}"),
     }
 }

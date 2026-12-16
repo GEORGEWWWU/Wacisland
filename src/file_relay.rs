@@ -189,7 +189,11 @@ impl FileRelayStore {
         } else if total_bytes > 0 {
             format_file_size(total_bytes)
         } else {
-            format!("{} 个文件夹", self.items.len())
+            if crate::i18n::is_english() {
+                format!("{} folders", self.items.len())
+            } else {
+                format!("{} 个文件夹", self.items.len())
+            }
         };
         FileRelaySnapshot {
             items: self.items.clone(),

@@ -111,51 +111,88 @@ impl OfflineAgent {
                     .collect::<String>()
             })
             .unwrap_or_default();
-        let text = match topic {
-            Topic::Downpour => format!("{city}有暴雨，出门注意安全呀~"),
-            Topic::Storm => format!("{city}有雷雨，出门要注意安全呀~"),
-            Topic::Rain => format!("{city}正在下雨，带上伞再出门呀~"),
-            Topic::SoonRain => format!("{city}接下来可能有雨，记得带伞呀~"),
-            Topic::Snow => format!("{city}有雪，穿暖一点，走路慢一点~"),
-            Topic::Fog => format!("{city}有雾，出行留意能见度呀~"),
-            Topic::Wind => format!("{city}风有些大，出门留意身边呀~"),
-            Topic::Cold => format!("{city}体感有点冷，多穿一件再出门呀~"),
-            Topic::Heat => format!("{city}体感有点热，找阴凉处歇歇、喝点水呀~"),
-            Topic::Dry => format!("{city}空气有些干，记得喝水和保湿呀~"),
-            Topic::Swing => format!("{city}今天温差有点大，带件薄外套吧~"),
-            Topic::Pleasant => format!("{city}这会儿挺舒适，有空看看窗外呀~"),
-            Topic::Weather => {
-                let w = w.unwrap();
-                format!(
-                    "{city}现在{}，约{:.0}度哦~",
-                    w.condition.chars().take(7).collect::<String>(),
-                    w.temp_c
-                )
+        let text = if crate::i18n::is_english() {
+            let pfx = if city.is_empty() { String::new() } else { format!("{city}: ") };
+            match topic {
+                Topic::Downpour => format!("{pfx}Heavy rain — stay safe out there!"),
+                Topic::Storm => format!("{pfx}Stormy outside — be careful!"),
+                Topic::Rain => format!("{pfx}Raining now — grab an umbrella!"),
+                Topic::SoonRain => format!("{pfx}Rain soon — pack an umbrella!"),
+                Topic::Snow => format!("{pfx}Snowy out — bundle up!"),
+                Topic::Fog => format!("{pfx}Foggy out — watch your step!"),
+                Topic::Wind => format!("{pfx}Pretty windy outside today!"),
+                Topic::Cold => format!("{pfx}Chilly out — wear a layer!"),
+                Topic::Heat => format!("{pfx}Hot out — stay cool & hydrate!"),
+                Topic::Dry => format!("{pfx}Dry air today — drink some water!"),
+                Topic::Swing => format!("{pfx}Big temp swing — bring a jacket!"),
+                Topic::Pleasant => format!("{pfx}Lovely weather out right now!"),
+                Topic::Weather => {
+                    let w = w.unwrap();
+                    let cond = crate::i18n::tr(&w.condition);
+                    format!("{pfx}{cond}, {:.0}°C right now", w.temp_c)
+                }
+                Topic::Night => "Getting late — don't forget to sleep!".into(),
+                Topic::Morning => if self.variant % 2 == 0 {
+                    "Morning! Ready for a fresh start?"
+                } else {
+                    "Good morning! Grab some breakfast~"
+                }.into(),
+                Topic::Lunch => "Lunchtime! Take a real break~".into(),
+                Topic::Afternoon => "Afternoon! Rest your eyes for a sec~".into(),
+                Topic::Evening => "Evening! Time to wind down~".into(),
+                Topic::Cpu => format!("CPU's at {:.0}% — I'll wait with you~", c.widgets.cpu_percent),
+                Topic::Ram => format!("RAM's at {:.0}% — maybe close a few tabs?", c.widgets.ram_percent),
+                Topic::Network => "Network's busy — hanging out with you~".into(),
+                Topic::Media => format!("Liked \"{}\"? Play it again?", c.media.title.chars().take(16).collect::<String>()),
+                Topic::Missing => "Weather's not ready yet — check back soon!".into(),
             }
-            Topic::Night => "夜深啦，事情慢慢做，也给自己留点睡眠呀~".into(),
-            Topic::Morning => if self.variant % 2 == 0 {
-                "早呀~ 新的一天，先伸个懒腰吧！"
-            } else {
-                "早安呀，吃点早餐再开始忙吧~"
+        } else {
+            match topic {
+                Topic::Downpour => format!("{city}有暴雨，出门注意安全呀~"),
+                Topic::Storm => format!("{city}有雷雨，出门要注意安全呀~"),
+                Topic::Rain => format!("{city}正在下雨，带上伞再出门呀~"),
+                Topic::SoonRain => format!("{city}接下来可能有雨，记得带伞呀~"),
+                Topic::Snow => format!("{city}有雪，穿暖一点，走路慢一点~"),
+                Topic::Fog => format!("{city}有雾，出行留意能见度呀~"),
+                Topic::Wind => format!("{city}风有些大，出门留意身边呀~"),
+                Topic::Cold => format!("{city}体感有点冷，多穿一件再出门呀~"),
+                Topic::Heat => format!("{city}体感有点热，找阴凉处歇歇、喝点水呀~"),
+                Topic::Dry => format!("{city}空气有些干，记得喝水和保湿呀~"),
+                Topic::Swing => format!("{city}今天温差有点大，带件薄外套吧~"),
+                Topic::Pleasant => format!("{city}这会儿挺舒适，有空看看窗外呀~"),
+                Topic::Weather => {
+                    let w = w.unwrap();
+                    format!(
+                        "{city}现在{}，约{:.0}度哦~",
+                        w.condition.chars().take(7).collect::<String>(),
+                        w.temp_c
+                    )
+                }
+                Topic::Night => "夜深啦，事情慢慢做，也给自己留点睡眠呀~".into(),
+                Topic::Morning => if self.variant % 2 == 0 {
+                    "早呀~ 新的一天，先伸个懒腰吧！"
+                } else {
+                    "早安呀，吃点早餐再开始忙吧~"
+                }
+                .into(),
+                Topic::Lunch => "到饭点啦，先好好吃饭，忙碌也等得起~".into(),
+                Topic::Afternoon => "下午好呀~ 眨眨眼，看看远处再继续吧~".into(),
+                Topic::Evening => "傍晚好呀，忙了一天，给自己松口气吧~".into(),
+                Topic::Cpu => format!(
+                    "CPU这会儿约{:.0}%在忙，小雨陪你等一等~",
+                    c.widgets.cpu_percent
+                ),
+                Topic::Ram => format!(
+                    "内存已用约{:.0}%，可以收起不用的程序呀~",
+                    c.widgets.ram_percent
+                ),
+                Topic::Network => "网络正在传输数据呢，小雨陪你等一等~".into(),
+                Topic::Media => format!(
+                    "刚才的《{}》，你还想再听一遍吗~",
+                    c.media.title.chars().take(10).collect::<String>()
+                ),
+                Topic::Missing => "天气还没准备好，等有消息了我再告诉你呀~".into(),
             }
-            .into(),
-            Topic::Lunch => "到饭点啦，先好好吃饭，忙碌也等得起~".into(),
-            Topic::Afternoon => "下午好呀~ 眨眨眼，看看远处再继续吧~".into(),
-            Topic::Evening => "傍晚好呀，忙了一天，给自己松口气吧~".into(),
-            Topic::Cpu => format!(
-                "CPU这会儿约{:.0}%在忙，小雨陪你等一等~",
-                c.widgets.cpu_percent
-            ),
-            Topic::Ram => format!(
-                "内存已用约{:.0}%，可以收起不用的程序呀~",
-                c.widgets.ram_percent
-            ),
-            Topic::Network => "网络正在传输数据呢，小雨陪你等一等~".into(),
-            Topic::Media => format!(
-                "刚才的《{}》，你还想再听一遍吗~",
-                c.media.title.chars().take(10).collect::<String>()
-            ),
-            Topic::Missing => "天气还没准备好，等有消息了我再告诉你呀~".into(),
         };
         let expression = match topic {
             Topic::Downpour | Topic::Storm | Topic::Fog | Topic::Wind => Expression::Curious,

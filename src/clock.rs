@@ -186,6 +186,24 @@ impl AlarmItem {
 
     pub fn repeat_summary(&self) -> String {
         let mask = self.repeat_mask & 0x7F;
+        if crate::i18n::is_english() {
+            return match mask {
+                0 => "Once".to_string(),
+                0x7F => "Daily".to_string(),
+                0x1F => "Weekdays".to_string(),
+                0x60 => "Weekends".to_string(),
+                _ => {
+                    const NAMES: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+                    NAMES
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| (mask & (1 << i)) != 0)
+                        .map(|(_, &n)| n)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+            };
+        }
         match mask {
             0 => "仅一次".to_string(),
             0x7F => "每天".to_string(),
@@ -638,7 +656,11 @@ impl ClockService {
                         RingingKind::Timer,
                         None,
                         "计时结束".to_string(),
-                        format!("{} 倒计时已完成", format_duration_brief(self.countdown_total_ms)),
+                        if crate::i18n::is_english() {
+                            format!("{} timer done", format_duration_brief(self.countdown_total_ms))
+                        } else {
+                            format!("{} 倒计时已完成", format_duration_brief(self.countdown_total_ms))
+                        },
                         alarm_sound,
                     );
                 }
@@ -664,7 +686,11 @@ impl ClockService {
                                 RingingKind::PomodoroFocusDone,
                                 None,
                                 "专注完成".to_string(),
-                                format!("今日第 {} 个番茄，进入{}", self.pomo_completed_today, next_phase.label_zh()),
+                                if crate::i18n::is_english() {
+                                    format!("Focus #{} done · {}", self.pomo_completed_today, crate::i18n::tr(next_phase.label_zh()))
+                                } else {
+                                    format!("今日第 {} 个番茄，进入{}", self.pomo_completed_today, next_phase.label_zh())
+                                },
                                 alarm_sound,
                             );
                         }
@@ -700,7 +726,11 @@ impl ClockService {
                 RingingKind::Alarm,
                 Some(sn.alarm_id),
                 sn.label,
-                format!("{:02}:{:02} 稍后提醒", local_st.wHour, local_st.wMinute),
+                if crate::i18n::is_english() {
+                    format!("{:02}:{:02} Snoozed", local_st.wHour, local_st.wMinute)
+                } else {
+                    format!("{:02}:{:02} 稍后提醒", local_st.wHour, local_st.wMinute)
+                },
                 alarm_sound,
             );
         }
@@ -740,7 +770,11 @@ impl ClockService {
                 RingingKind::Alarm,
                 Some(alarm.id),
                 title,
-                format!("{} 响铃中", alarm.time_text()),
+                if crate::i18n::is_english() {
+                    format!("{} Ringing", alarm.time_text())
+                } else {
+                    format!("{} 响铃中", alarm.time_text())
+                },
                 alarm_sound,
             );
             break;
@@ -912,9 +946,9 @@ impl ClockService {
                     None
                 };
                 let primary_label = if let Some(entry) = default_entry {
-                    format!("{} {:02}:{:02}", entry.name_zh, entry.hour, entry.minute)
+                    format!("{} {:02}:{:02}", crate::i18n::tr(entry.name_zh), entry.hour, entry.minute)
                 } else {
-                    let local_city = local_city_name_from_offset(local_offset_min);
+                    let local_city = crate::i18n::tr(local_city_name_from_offset(local_offset_min));
                     format!("{} {:02}:{:02}", local_city, local_st.wHour, local_st.wMinute)
                 };
                 match style {
@@ -1021,6 +1055,19 @@ fn format_duration_brief(ms: u64) -> String {
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
     let s = secs % 60;
+    if crate::i18n::is_english() {
+        return if h > 0 && m > 0 {
+            format!("{h}h {m}m")
+        } else if h > 0 {
+            format!("{h}h")
+        } else if m > 0 && s > 0 {
+            format!("{m}m {s}s")
+        } else if m > 0 {
+            format!("{m}m")
+        } else {
+            format!("{s}s")
+        };
+    }
     if h > 0 && m > 0 {
         format!("{}小时{}分", h, m)
     } else if h > 0 {
@@ -1163,7 +1210,20 @@ fn compute_world_clock(
     };
 
     let diff_min = city_offset_min - local_offset_min;
-    let relative_text = if diff_min == 0 {
+    let relative_text = if crate::i18n::is_english() {
+        let day_en = crate::i18n::tr(day_word);
+        if diff_min == 0 {
+            format!("{day_en}, same TZ")
+        } else {
+            let sign = if diff_min > 0 { "+" } else { "-" };
+            let abs = diff_min.abs();
+            if abs % 60 == 0 {
+                format!("{day_en} {sign}{}h", abs / 60)
+            } else {
+                format!("{day_en} {sign}{}.{}h", abs / 60, (abs % 60) * 10 / 60)
+            }
+        }
+    } else if diff_min == 0 {
         format!("{} 同区", day_word)
     } else {
         let sign = if diff_min > 0 { "+" } else { "-" };
@@ -1228,7 +1288,17 @@ fn compute_next_alarm_hint(alarms: &[AlarmItem], local_st: SYSTEMTIME) -> String
             let d = mins / 1440;
             let h = (mins % 1440) / 60;
             let m = mins % 60;
-            if d > 0 {
+            if crate::i18n::is_english() {
+                if d > 0 {
+                    format!("In {d}d {h}h")
+                } else if h > 0 && m > 0 {
+                    format!("In {h}h {m}m")
+                } else if h > 0 {
+                    format!("In {h}h")
+                } else {
+                    format!("In {}m", m.max(1))
+                }
+            } else if d > 0 {
                 format!("{}天{}小时后响铃", d, h)
             } else if h > 0 && m > 0 {
                 format!("{}小时{}分后响铃", h, m)

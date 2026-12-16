@@ -2361,10 +2361,11 @@ impl CachedText {
     ) {
         let w_q = (rect.w.max(8.0) * 4.0).round() as u32;
         let h_q = (rect.h.max(8.0) * 4.0).round() as u32;
-        let key = (val_key, w_q, h_q, fmt_tag);
+        let key = (val_key, w_q, h_q, fmt_tag | (u8::from(crate::i18n::is_english()) << 7));
         if self.key != key || self.layout.is_none() {
             let s = text_fn();
-            self.layout = crate::gfx::with_utf16(&s, |wide| unsafe {
+            let s = crate::i18n::tr(&s);
+            self.layout = crate::gfx::with_utf16(s, |wide| unsafe {
                 gpu.dwrite_factory
                     .CreateTextLayout(wide, fmt, rect.w.max(8.0), rect.h.max(8.0))
                     .ok()
@@ -3544,7 +3545,11 @@ impl WidgetRenderer {
                 ("拖入暂存".to_string(), fg_muted)
             } else {
                 (
-                    format!("{} 项 · {}", relay.items.len(), relay.total_size_label),
+                    if crate::i18n::is_english() {
+                format!("{} items · {}", relay.items.len(), relay.total_size_label)
+            } else {
+                format!("{} 项 · {}", relay.items.len(), relay.total_size_label)
+            },
                     fg_muted,
                 )
             };
@@ -4482,7 +4487,11 @@ impl WidgetRenderer {
         }
 
         let status_txt = if plat.is_cached() {
-            format!("{pace_lbl} · 缓存")
+            if crate::i18n::is_english() {
+                format!("{} · Cached", crate::i18n::tr(pace_lbl))
+            } else {
+                format!("{pace_lbl} · 缓存")
+            }
         } else {
             pace_lbl.to_string()
         };
@@ -4626,7 +4635,11 @@ impl WidgetRenderer {
 
             // Row 4: Local reset timestamp (10.5dp)
             let foot = if !reset_clock.is_empty() {
+                if crate::i18n::is_english() {
+                format!("Resets {reset_clock}")
+            } else {
                 format!("{reset_clock} 刷新")
+            }
             } else {
                 "刷新时间待同步".to_string()
             };
@@ -5549,7 +5562,11 @@ impl WidgetRenderer {
         let count_lbl = if batt.devices.is_empty() {
             if batt.probing { "扫描中…".to_string() } else { "未检测到设备".to_string() }
         } else {
-            format!("{} 台在线", batt.devices.len())
+            if crate::i18n::is_english() {
+                format!("{} online", batt.devices.len())
+            } else {
+                format!("{} 台在线", batt.devices.len())
+            }
         };
         self.draw_direct_text(
             dc,
@@ -5744,7 +5761,7 @@ impl WidgetRenderer {
                 );
                 self.draw_direct_text(
                     dc,
-                    if hero.charging { "% 充电中" } else { "%" },
+                    if hero.charging { crate::i18n::pick("% 充电中", "% Charging") } else { "%" },
                     &self.fmt_exp_unit,
                     Rect { x: lr.x + (num_s.len() as f32) * 13.0, y: lr.y + 17.0, w: 56.0, h: 16.0 },
                     brush,
@@ -6264,8 +6281,17 @@ impl WidgetRenderer {
 
         let hdr_y = pill.y + 13.0;
         let hdr_title = match view_mode {
-            CalendarViewMode::Day => format!("{}年{}月", vy, vm),
-            CalendarViewMode::Month => format!("{}年", vy),
+            CalendarViewMode::Day => if crate::i18n::is_english() {
+                const MON: [&str; 12] = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+                format!("{} {}", MON[(vm.saturating_sub(1) as usize).min(11)], vy)
+            } else {
+                format!("{}年{}月", vy, vm)
+            },
+            CalendarViewMode::Month => if crate::i18n::is_english() {
+                format!("{}", vy)
+            } else {
+                format!("{}年", vy)
+            },
             CalendarViewMode::Year => format!("{} - {}", decade_start, decade_start + 11),
         };
         let text_w = self.measure_text_width(&hdr_title, &self.fmt_exp_hdr_bold, 110.0);
@@ -6363,12 +6389,24 @@ impl WidgetRenderer {
         let count_part = if max_scroll_hdr > 0 {
             let shown_from = scroll_start_hdr + 1 + usize::from(hero_idx.is_some());
             let shown_to = (shown_from + visible_slots_hdr - 1).min(events.len());
-            format!("{}-{} / {} 项", shown_from, shown_to, events.len())
+            if crate::i18n::is_english() {
+                format!("{}-{} / {}", shown_from, shown_to, events.len())
+            } else {
+                format!("{}-{} / {} 项", shown_from, shown_to, events.len())
+            }
+        } else if crate::i18n::is_english() {
+            format!("{} events", events.len())
         } else {
             format!("{} 项", events.len())
         };
         let right_hdr = if is_sel_today {
-            format!("今天 · {}月{}日 {} · {}", sm, sd, wd_str, count_part)
+            if crate::i18n::is_english() {
+                format!("Today · {sm:02}/{sd:02} {} · {count_part}", crate::i18n::tr(wd_str))
+            } else {
+                format!("今天 · {}月{}日 {} · {}", sm, sd, wd_str, count_part)
+            }
+        } else if crate::i18n::is_english() {
+            format!("{sm:02}/{sd:02} {} · {count_part}", crate::i18n::tr(wd_str))
         } else {
             format!("{}月{}日 {} · {}", sm, sd, wd_str, count_part)
         };
@@ -6555,7 +6593,12 @@ impl WidgetRenderer {
                             dc.DrawRoundedRectangle(&rr, brush, 1.0, None);
                         }
                     }
-                    let lbl = format!("{}月", m);
+                    let lbl = if crate::i18n::is_english() {
+            const MON: [&str; 12] = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+            MON[(m.saturating_sub(1) as usize).min(11)].to_string()
+        } else {
+            format!("{}月", m)
+        };
                     self.draw_direct_text(
                         dc,
                         &lbl,
@@ -6718,7 +6761,11 @@ impl WidgetRenderer {
                         if hero.is_ongoing_at(now_min) {
                             "进行中".to_string()
                         } else if diff > 0 {
-                            format!("{} 后开始", crate::calendar::format_countdown(diff))
+                            if crate::i18n::is_english() {
+                    format!("In {}", crate::calendar::format_countdown(diff))
+                } else {
+                    format!("{} 后开始", crate::calendar::format_countdown(diff))
+                }
                         } else if hero.is_ended_at(now_min) {
                             "已结束".to_string()
                         } else {
@@ -7397,12 +7444,24 @@ impl WidgetRenderer {
                     "选择城市  滚轮查看更多".to_string()
                 } else if let Some(dname) = default_city_name {
                     if ck.world_clocks.len() > 3 {
-                        format!("默认显示：{}  ·  本地 {:02}:{:02}  ·  滚轮翻页", dname, ck.local_hour, ck.local_minute)
+                        if crate::i18n::is_english() {
+                            format!("Default: {} · Local {:02}:{:02} · Scroll", crate::i18n::tr(dname), ck.local_hour, ck.local_minute)
+                        } else {
+                            format!("默认显示：{}  ·  本地 {:02}:{:02}  ·  滚轮翻页", dname, ck.local_hour, ck.local_minute)
+                        }
+                    } else if crate::i18n::is_english() {
+                        format!("Default: {} · Local {:02}:{:02}", crate::i18n::tr(dname), ck.local_hour, ck.local_minute)
                     } else {
                         format!("默认显示：{}  ·  本地 {:02}:{:02}", dname, ck.local_hour, ck.local_minute)
                     }
                 } else if ck.world_clocks.len() > 3 {
-                    format!("本地时间  {:02}:{:02}:{:02}  ·  点★设默认", ck.local_hour, ck.local_minute, ck.local_second)
+                    if crate::i18n::is_english() {
+                        format!("Local {:02}:{:02}:{:02} · Tap ★ to pin", ck.local_hour, ck.local_minute, ck.local_second)
+                    } else {
+                        format!("本地时间  {:02}:{:02}:{:02}  ·  点★设默认", ck.local_hour, ck.local_minute, ck.local_second)
+                    }
+                } else if crate::i18n::is_english() {
+                    format!("Local {:02}:{:02}:{:02} · Tap ★ to pin", ck.local_hour, ck.local_minute, ck.local_second)
                 } else {
                     format!("本地时间  {:02}:{:02}:{:02}  ·  点★设默认", ck.local_hour, ck.local_minute, ck.local_second)
                 };
@@ -7602,7 +7661,12 @@ impl WidgetRenderer {
 
                     let lbl_r = Rect { x: rx, y: body_y + 38.0, w: rw, h: 26.0 };
                     fill_pill(lbl_r, 8.0, if hover == ClockHit::AlarmEdNextLabel { row_hover } else { row_bg });
-                    let lbl_txt = format!("标签：{}   点击切换", if ed.label.is_empty() { "闹钟" } else { ed.label.as_str() });
+                    let lbl_txt = if crate::i18n::is_english() {
+            let l = if ed.label.is_empty() { "Alarm" } else { crate::i18n::tr(ed.label.as_str()) };
+            format!("Label: {l}  (Tap to cycle)")
+        } else {
+            format!("标签：{}   点击切换", if ed.label.is_empty() { "闹钟" } else { ed.label.as_str() })
+        };
                     self.draw_direct_text(dc, &lbl_txt, &self.fmt_clock_btn, lbl_r, brush, fg);
                     layout.zones.push((ClockHit::AlarmEdNextLabel, lbl_r));
 
@@ -7892,7 +7956,11 @@ impl WidgetRenderer {
                             dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: dots_x + d as f32 * 10.0, y: dots_y }, radiusX: 3.0, radiusY: 3.0 }, brush);
                         }
                     }
-                    let today_s = format!("今日 {}", ck.pomo_completed_today);
+                    let today_s = if crate::i18n::is_english() {
+            format!("Today {}", ck.pomo_completed_today)
+        } else {
+            format!("今日 {}", ck.pomo_completed_today)
+        };
                     self.draw_direct_text(dc, &today_s, &self.fmt_clock_chip, Rect { x: rx + rw - 48.0, y: body_y + 2.0, w: 48.0, h: 22.0 }, brush, muted);
                 } else {
                     let r_m1 = Rect { x: rx + rw - 78.0, y: body_y + 2.0, w: 36.0, h: 22.0 };
@@ -7909,9 +7977,9 @@ impl WidgetRenderer {
                 let mid_y = body_y + 34.0;
                 if is_pomo {
                     let phases = [
-                        (PomodoroPhase::Focus, format!("专注 {}分", cfg.clock_pomo_focus_min), coral, ClockCompactAccent::Focus),
-                        (PomodoroPhase::ShortBreak, format!("短休 {}分", cfg.clock_pomo_short_break_min), mint, ClockCompactAccent::Break),
-                        (PomodoroPhase::LongBreak, format!("长休 {}分", cfg.clock_pomo_long_break_min), mint, ClockCompactAccent::Break),
+                        (PomodoroPhase::Focus, if crate::i18n::is_english() { format!("Focus {}m", cfg.clock_pomo_focus_min) } else { format!("专注 {}分", cfg.clock_pomo_focus_min) }, coral, ClockCompactAccent::Focus),
+                        (PomodoroPhase::ShortBreak, if crate::i18n::is_english() { format!("Short {}m", cfg.clock_pomo_short_break_min) } else { format!("短休 {}分", cfg.clock_pomo_short_break_min) }, mint, ClockCompactAccent::Break),
+                        (PomodoroPhase::LongBreak, if crate::i18n::is_english() { format!("Long {}m", cfg.clock_pomo_long_break_min) } else { format!("长休 {}分", cfg.clock_pomo_long_break_min) }, mint, ClockCompactAccent::Break),
                     ];
                     let gap = 5.0;
                     let pw = (rw - gap * 2.0) / 3.0;
@@ -8064,7 +8132,7 @@ impl WidgetRenderer {
         let temp_str = format!("{:.0}°", w.temp_c.round());
         let hl_compact = match (w.temp_max_c, w.temp_min_c) {
             (Some(hi), Some(lo)) => format!("{:.0}° / {:.0}°", hi.round(), lo.round()),
-            _ => format!("体感 {:.0}°", w.feels_like_c.round()),
+            _ => if crate::i18n::is_english() { format!("Feels {:.0}°", w.feels_like_c.round()) } else { format!("体感 {:.0}°", w.feels_like_c.round()) },
         };
         let wind_str = if w.wind_dir.is_empty() {
             format!("{:.0} km/h", w.wind_kmh.round())
@@ -8109,7 +8177,11 @@ impl WidgetRenderer {
 
                 let right_x = pill.x + pad_x + 104.0;
                 let right_w = (pill.x + pill.w - pad_x - right_x).max(80.0);
-                let cond_line = format!("{} · 体感 {:.0}°", w.condition, w.feels_like_c.round());
+                let cond_line = if crate::i18n::is_english() {
+            format!("{} · Feels {:.0}°", crate::i18n::tr(&w.condition), w.feels_like_c.round())
+        } else {
+            format!("{} · 体感 {:.0}°", w.condition, w.feels_like_c.round())
+        };
                 self.draw_direct_text(
                     dc,
                     &cond_line,
@@ -8118,7 +8190,11 @@ impl WidgetRenderer {
                     brush,
                     text_pri,
                 );
-                let sub_right = format!("{} · 湿度 {}%", hl_compact, w.humidity);
+                let sub_right = if crate::i18n::is_english() {
+            format!("{} · Hum {}%", hl_compact, w.humidity)
+        } else {
+            format!("{} · 湿度 {}%", hl_compact, w.humidity)
+        };
                 self.draw_direct_text(
                     dc,
                     &sub_right,
@@ -8218,7 +8294,11 @@ impl WidgetRenderer {
                     brush,
                     text_pri,
                 );
-                let sub = format!("{} · 湿度 {}% · {}", hl_compact, w.humidity, wind_str);
+                let sub = if crate::i18n::is_english() {
+            format!("{} · Hum {}% · {}", hl_compact, w.humidity, crate::i18n::tr(&wind_str))
+        } else {
+            format!("{} · 湿度 {}% · {}", hl_compact, w.humidity, wind_str)
+        };
                 self.draw_direct_text(
                     dc,
                     &sub,
@@ -8601,7 +8681,11 @@ impl WidgetRenderer {
             gpu.gpu_name.as_str()
         };
         let header_meta = if snap.logical_cores > 0 {
-            format!("{} 核 · {}", snap.logical_cores, gpu_lbl)
+            if crate::i18n::is_english() {
+                format!("{}C · {}", snap.logical_cores, gpu_lbl)
+            } else {
+                format!("{} 核 · {}", snap.logical_cores, gpu_lbl)
+            }
         } else {
             gpu_lbl.to_string()
         };
@@ -8616,7 +8700,11 @@ impl WidgetRenderer {
                 let card_w = (inner_w - gap * 2.0) / 3.0;
 
                 let cpu_sub = if snap.logical_cores > 0 {
-                    format!("{} 逻辑核", snap.logical_cores)
+                    if crate::i18n::is_english() {
+                format!("{} Threads", snap.logical_cores)
+            } else {
+                format!("{} 逻辑核", snap.logical_cores)
+            }
                 } else {
                     "处理器".to_string()
                 };
@@ -8666,7 +8754,11 @@ impl WidgetRenderer {
                         brush,
                         text_pri,
                     );
-                    let pk_s = format!("峰{:.0}%", peak.max(*pct).round());
+                    let pk_s = if crate::i18n::is_english() {
+                format!("Pk {:.0}%", peak.max(*pct).round())
+            } else {
+                format!("峰{:.0}%", peak.max(*pct).round())
+            };
                     self.draw_direct_text(
                         dc,
                         &pk_s,
@@ -8780,7 +8872,11 @@ impl WidgetRenderer {
                 let right_r = Rect { x: left_r.x + half_w + gap, y: card_y, w: half_w, h: card_h };
                 self.draw_luminous_bento_card(dc, brush, right_r, 14.0, gpu_rgb, is_dark, alpha);
                 let g_lbl = format!("GPU {:.0}%", snap.gpu_percent.round());
-                let r_lbl = format!("内存 {:.0}%", snap.ram_percent.round());
+                let r_lbl = if crate::i18n::is_english() {
+                format!("RAM {:.0}%", snap.ram_percent.round())
+            } else {
+                format!("内存 {:.0}%", snap.ram_percent.round())
+            };
                 self.draw_direct_text(
                     dc,
                     &g_lbl,
@@ -8806,11 +8902,13 @@ impl WidgetRenderer {
                 self.draw_luminous_sparkline(dc, brush, gr, &snap.gpu_history, snap.cpu_history_len, gpu_rgb, alpha);
                 self.draw_luminous_sparkline(dc, brush, gr, &snap.cpu_history, snap.cpu_history_len, cpu_rgb, alpha);
                 let mem_line = if snap.ram_total_gb > 0.2 {
-                    format!(
-                        "可用 {:.1} GB / 共 {:.0} GB",
-                        (snap.ram_total_gb - snap.ram_used_gb).max(0.0),
-                        snap.ram_total_gb.round()
-                    )
+                    let free_gb = (snap.ram_total_gb - snap.ram_used_gb).max(0.0);
+                    let total_gb = snap.ram_total_gb.round();
+                    if crate::i18n::is_english() {
+                        format!("{free_gb:.1} / {total_gb:.0} GB free")
+                    } else {
+                        format!("可用 {free_gb:.1} GB / 共 {total_gb:.0} GB")
+                    }
                 } else {
                     "实时硬件负载曲线".to_string()
                 };
@@ -8832,12 +8930,20 @@ impl WidgetRenderer {
                     "内存".to_string()
                 };
                 let gpu_detail = if snap.vram_total_gb > 0.2 {
+                    if crate::i18n::is_english() {
+                    format!("VRAM {:.1}G", snap.vram_used_gb)
+                } else {
                     format!("显存 {:.1}G", snap.vram_used_gb)
+                }
                 } else {
                     "显卡".to_string()
                 };
                 let cpu_detail = if snap.logical_cores > 0 {
+                    if crate::i18n::is_english() {
+                    format!("{} Cores", snap.logical_cores)
+                } else {
                     format!("{} 核", snap.logical_cores)
+                }
                 } else {
                     "处理器".to_string()
                 };
@@ -8918,7 +9024,11 @@ impl WidgetRenderer {
         let peak_dl = format!("{}/s", format_speed_compact(snap.peak_rx_bps));
         let peak_ul = format!("{}/s", format_speed_compact(snap.peak_tx_bps));
 
-        let header_meta = format!("{} · {} 活跃接口", snap.net_link_label, snap.net_active_ifaces);
+        let header_meta = if crate::i18n::is_english() {
+            format!("{} · {} active", crate::i18n::tr(&snap.net_link_label), snap.net_active_ifaces)
+        } else {
+            format!("{} · {} 活跃接口", snap.net_link_label, snap.net_active_ifaces)
+        };
         self.draw_card_header(dc, brush, pill, "网络", "监控", dl_rgb, &header_meta, is_dark, alpha);
 
         let card_y = pill.y + 42.0;
@@ -8950,7 +9060,7 @@ impl WidgetRenderer {
                         brush,
                         acc,
                     );
-                    let pk_lbl = format!("峰 {}", pk);
+                    let pk_lbl = if crate::i18n::is_english() { format!("Pk {pk}") } else { format!("峰 {}", pk) };
                     self.draw_direct_text(
                         dc,
                         &pk_lbl,
@@ -8985,7 +9095,7 @@ impl WidgetRenderer {
                     };
                     self.draw_luminous_sparkline(dc, brush, spark, hist, snap.net_history_len, *rgb, alpha);
 
-                    let tot_lbl = format!("累计 {}", tot);
+                    let tot_lbl = if crate::i18n::is_english() { format!("Tot {tot}") } else { format!("累计 {}", tot) };
                     self.draw_direct_text(
                         dc,
                         &tot_lbl,
@@ -9016,7 +9126,7 @@ impl WidgetRenderer {
                 );
                 self.draw_direct_text(
                     dc,
-                    &format!("累计 ↓{}", tot_dl),
+                    &if crate::i18n::is_english() { format!("Tot ↓{tot_dl}") } else { format!("累计 ↓{}", tot_dl) },
                     &self.fmt_exp_right_sub,
                     Rect { x: pill.x + pad_x + inner_w * 0.67, y: card_y + 1.0, w: inner_w * 0.33, h: 15.0 },
                     brush,
@@ -9059,7 +9169,11 @@ impl WidgetRenderer {
                 self.draw_luminous_sparkline(dc, brush, gr, &snap.tx_history, snap.net_history_len, ul_rgb, alpha);
                 self.draw_luminous_sparkline(dc, brush, gr, &snap.rx_history, snap.net_history_len, dl_rgb, alpha);
 
-                let foot = format!("峰值 ↓ {} · ↑ {}   |   累计 ↑ {}", peak_dl, peak_ul, tot_ul);
+                let foot = if crate::i18n::is_english() {
+            format!("Peak ↓ {peak_dl} · ↑ {peak_ul}  |  Tot ↑ {tot_ul}")
+        } else {
+            format!("峰值 ↓ {} · ↑ {}   |   累计 ↑ {}", peak_dl, peak_ul, tot_ul)
+        };
                 self.draw_direct_text(
                     dc,
                     &foot,
@@ -9073,8 +9187,8 @@ impl WidgetRenderer {
                 let gap = 8.0;
                 let row_h = (card_h - gap) * 0.5;
                 let rows = [
-                    ("↓ 下载", &dl_s, speed_log_norm(snap.rx_bps), format!("峰 {} · 累计 {}", peak_dl, tot_dl), dl_rgb, dl_col),
-                    ("↑ 上传", &ul_s, speed_log_norm(snap.tx_bps), format!("峰 {} · 累计 {}", peak_ul, tot_ul), ul_rgb, ul_col),
+                    ("↓ 下载", &dl_s, speed_log_norm(snap.rx_bps), if crate::i18n::is_english() { format!("Pk {peak_dl} · Tot {tot_dl}") } else { format!("峰 {} · 累计 {}", peak_dl, tot_dl) }, dl_rgb, dl_col),
+                    ("↑ 上传", &ul_s, speed_log_norm(snap.tx_bps), if crate::i18n::is_english() { format!("Pk {peak_ul} · Tot {tot_ul}") } else { format!("峰 {} · 累计 {}", peak_ul, tot_ul) }, ul_rgb, ul_col),
                 ];
                 for (i, (lbl, rate, norm, sub, rgb, col)) in rows.iter().enumerate() {
                     let rr = Rect {
