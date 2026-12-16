@@ -310,6 +310,7 @@ const DICT: &[(&str, &str)] = &[
     ("QQ 音乐", "QQ Music"),
     ("ROG Omni 键盘", "ROG Omni Keyboard"),
     ("ROG Omni 鼠标", "ROG Omni Mouse"),
+    ("Wacisland 初始化失败：", "Wacisland failed to initialize:"),
     ("Wacisland 更新", "Wacisland Update"),
     ("Wacisland 设置", "Wacisland Settings"),
     ("XX月XX日 XX:XX", "Mon DD HH:MM"),
@@ -564,6 +565,7 @@ const DICT: &[(&str, &str)] = &[
     ("已在运行，完成一次对话或登录 Codex CLI 后自动同步额度", "Running; chat or sign in to sync"),
     ("已复制", "Copied"),
     ("已手动指定监控显卡，点击右侧重置可恢复自动", "Manual GPU · Reset for auto"),
+    ("已断开电源", "Unplugged"),
     ("已是最新版本", "Up to Date"),
     ("已暂停", "Paused"),
     ("已更新", "Updated"),
@@ -765,6 +767,7 @@ const DICT: &[(&str, &str)] = &[
     ("歌词快了就减，慢了就加，每次微调 0.1 秒", "Adjust sync in 0.1s steps"),
     ("歌词源选择", "Lyrics Source"),
     ("歌词过渡效果", "Lyrics Transition"),
+    ("正在充电", "Charging"),
     ("正在取消…", "Canceling…"),
     ("正在检查更新", "Checking for Updates"),
     ("正在检索匹配城市…", "Searching cities…"),
@@ -812,6 +815,7 @@ const DICT: &[(&str, &str)] = &[
     ("独立占用", "Private"),
     ("电池胶囊 + 数值", "Pill + %"),
     ("电量", "Battery"),
+    ("电量不足", "Low battery"),
     ("电量环 + 数值", "Ring + %"),
     ("界面字体", "Interface Font"),
     ("界面语言", "Language"),
@@ -842,6 +846,7 @@ const DICT: &[(&str, &str)] = &[
     ("空白", "Blank"),
     ("窄徽标配单行数字，最省宽度", "Slim badge"),
     ("立即检查新版本", "Check for a new release now"),
+    ("等待媒体播放", "Waiting for media"),
     ("等待本地服务返回额度", "Waiting for quota…"),
     ("等待获取天气…", "Waiting for weather…"),
     ("简体中文", "简体中文"),
@@ -1054,12 +1059,21 @@ mod tests {
         assert_eq!(tr("界面语言"), "Language");
         assert_eq!(tr("界面字体"), "Interface Font");
         assert_eq!(tr("退出 Wacisland"), "Quit Wacisland");
+        assert_eq!(tr("等待媒体播放"), "Waiting for media");
+        assert_eq!(tr("正在充电"), "Charging");
+        assert_eq!(tr("已断开电源"), "Unplugged");
+        assert_eq!(tr("电量不足"), "Low battery");
+        assert_eq!(tr("Wacisland 初始化失败："), "Wacisland failed to initialize:");
         assert_eq!(tr("ASCII unchanged"), "ASCII unchanged");
 
         set_language(AppLanguage::ZhTw);
         assert!(!is_english());
         assert_eq!(tr("通用设置"), "通用設定");
         assert_eq!(tr("界面语言"), "介面語言");
+        assert_eq!(tr("等待媒体播放"), "等待媒體播放");
+        assert_eq!(tr("正在充电"), "正在充電");
+        assert_eq!(tr("已断开电源"), "已斷開電源");
+        assert_eq!(tr("电量不足"), "電量不足");
         assert_eq!(tr("简体中文"), "简体中文");
         assert_eq!(tr("繁體中文"), "繁體中文");
 
