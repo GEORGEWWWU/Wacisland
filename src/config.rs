@@ -276,9 +276,19 @@ where
         .collect())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppLanguage {
+    #[default]
+    Auto,
+    ZhCn,
+    EnUs,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub language: AppLanguage,
     pub material: GlassMaterial,
     pub ui_font_family: String,
     pub ui_font_size_px: u32,
@@ -441,6 +451,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: AppLanguage::Auto,
             material: GlassMaterial::Acrylic,
             ui_font_family: String::new(),
             ui_font_size_px: UI_FONT_SIZE_PX_DEFAULT,

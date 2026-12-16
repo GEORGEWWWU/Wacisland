@@ -9519,6 +9519,7 @@ impl WidgetRenderer {
     }
 
     fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32) -> f32 {
+        let text = crate::i18n::tr(text);
         if text.is_empty() {
             return 0.0;
         }
@@ -9548,6 +9549,7 @@ impl WidgetRenderer {
         brush: &ID2D1SolidColorBrush,
         color: D2D1_COLOR_F,
     ) {
+        let text = crate::i18n::tr(text);
         crate::gfx::with_utf16(text, |wide| {
         unsafe {
             brush.SetColor(&color);
@@ -10560,6 +10562,7 @@ fn compute_widget_cache_key(
         *h = h.wrapping_mul(0x100000001b3);
     };
     mix(&mut h, is_dark as u64);
+    mix(&mut h, crate::i18n::is_english() as u64);
     mix(&mut h, (dpi * 10.0).round() as u64);
     mix(&mut h, (dip_w * 4.0).round() as u64);
     mix(&mut h, (dip_h * 4.0).round() as u64);

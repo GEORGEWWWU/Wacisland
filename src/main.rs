@@ -8,6 +8,7 @@ mod display;
 mod drop;
 mod file_relay;
 mod gfx;
+mod i18n;
 mod island;
 mod logger;
 mod lyrics;
@@ -299,6 +300,7 @@ fn main() {
 
 fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core::Result<()> {
     let cfg = AppConfig::load();
+    crate::i18n::set_language(cfg.language);
     crate::gfx::set_ui_font(&cfg.ui_font_family, cfg.ui_font_size_px);
     let gpu = GpuContext::new()?;
     logger::info(
@@ -1443,6 +1445,7 @@ unsafe extern "system" fn settings_wndproc(
                         update_theme = Some(app.cfg.theme_mode);
                     }
                     SettingsAction::ConfigChanged => {
+                        crate::i18n::set_language(app.cfg.language);
                         crate::gfx::set_ui_font(&app.cfg.ui_font_family, app.cfg.ui_font_size_px);
                         app.toast.set_enabled(app.cfg.toast_enabled);
                         app.smtc.set_selection(

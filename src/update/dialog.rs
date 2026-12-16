@@ -174,7 +174,7 @@ pub fn check(manual: bool, anchor: HWND, theme: ThemeMode) {
                     MessageBoxW(
                         anchor,
                         &HSTRING::from(error.to_string()),
-                        w!("Wacisland 更新"),
+                        if crate::i18n::is_english() { w!("Wacisland Update") } else { w!("Wacisland 更新") },
                         MB_ICONERROR,
                     );
                 }
@@ -200,7 +200,7 @@ pub(super) fn show_failure(text: &str, theme: ThemeMode) {
             MessageBoxW(
                 None,
                 &HSTRING::from(text),
-                w!("Wacisland 更新"),
+                if crate::i18n::is_english() { w!("Wacisland Update") } else { w!("Wacisland 更新") },
                 MB_ICONERROR | MB_SETFOREGROUND,
             );
         }
@@ -478,7 +478,11 @@ impl Dialog {
                 1,
             ),
             Phase::Downloading { release, .. } => (
-                format!("正在下载 {}", release.tag),
+                if crate::i18n::is_english() {
+                    format!("Downloading {}", release.tag)
+                } else {
+                    format!("正在下载 {}", release.tag)
+                },
                 "0%    ·    0 KB/s".to_owned(),
                 ["", "", "取消更新"],
                 2,
@@ -500,11 +504,11 @@ impl Dialog {
         };
         self.layout();
         unsafe {
-            let _ = SetWindowTextW(self.title, &HSTRING::from(title));
-            let _ = SetWindowTextW(self.detail, &HSTRING::from(detail));
+            let _ = SetWindowTextW(self.title, &HSTRING::from(crate::i18n::tr(&title)));
+            let _ = SetWindowTextW(self.detail, &HSTRING::from(crate::i18n::tr(&detail)));
             for (index, label) in labels.into_iter().enumerate() {
                 let button = self.buttons[index];
-                let _ = SetWindowTextW(button, &HSTRING::from(label));
+                let _ = SetWindowTextW(button, &HSTRING::from(crate::i18n::tr(label)));
                 let _ = EnableWindow(button, true);
                 let _ = ShowWindow(button, if label.is_empty() { SW_HIDE } else { SW_SHOWNA });
                 let _ = InvalidateRect(button, None, true);
@@ -580,7 +584,7 @@ impl Dialog {
             (Phase::Downloading { transfer, .. }, THIRD) => {
                 transfer.cancel.store(true, Ordering::Relaxed);
                 unsafe {
-                    let _ = SetWindowTextW(self.detail, w!("正在取消…"));
+                    let _ = SetWindowTextW(self.detail, if crate::i18n::is_english() { w!("Canceling…") } else { w!("正在取消…") });
                     let _ = EnableWindow(self.buttons[2], false);
                 }
             }
@@ -632,7 +636,11 @@ impl Dialog {
                     Ok(_) if manual => {
                         self.phase = Phase::Notice {
                             title: "已是最新版本",
-                            detail: format!("当前版本 v{VERSION}"),
+                            detail: if crate::i18n::is_english() {
+                                format!("Current version v{VERSION}")
+                            } else {
+                                format!("当前版本 v{VERSION}")
+                            },
                             retry: None,
                         };
                         self.refresh();

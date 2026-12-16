@@ -28,6 +28,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::General,
+        "界面语言",
+        "自定义灵动岛与设置窗口的显示语言",
+    ),
+    (
+        SettingsTab::General,
         "界面字体",
         "自定义灵动岛与设置窗口的显示字体",
     ),
@@ -548,7 +553,9 @@ pub(super) fn normalize(text: &str) -> String {
 }
 
 pub(super) fn matches(query: &str, title: &str, description: &str) -> bool {
-    let text = format!("{title} {description}").to_lowercase();
+    let tr_title = crate::i18n::tr(title);
+    let tr_desc = crate::i18n::tr(description);
+    let text = format!("{title} {description} {tr_title} {tr_desc}").to_lowercase();
     query.split_whitespace().all(|word| text.contains(word))
 }
 

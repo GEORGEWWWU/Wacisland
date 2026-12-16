@@ -5020,7 +5020,7 @@ impl IslandRenderer {
                     };
                     draw_text(
                         dc,
-                        &format!("{} · 等待媒体播放", date_str),
+                        &format!("{} · {}", date_str, crate::i18n::pick("等待媒体播放", "Waiting for media")),
                         &self.fmt_idle_sub,
                         r2,
                         &self.solid_brush,
@@ -5450,14 +5450,31 @@ fn format_local_time_strings(
     use_24h: bool,
     style: crate::config::IdleTimeStyle,
 ) -> (String, String) {
-    let week = match day_of_week {
-        0 => "周日",
-        1 => "周一",
-        2 => "周二",
-        3 => "周三",
-        4 => "周四",
-        5 => "周五",
-        _ => "周六",
+    let en = crate::i18n::is_english();
+    let week = if en {
+        match day_of_week {
+            0 => "Sun",
+            1 => "Mon",
+            2 => "Tue",
+            3 => "Wed",
+            4 => "Thu",
+            5 => "Fri",
+            _ => "Sat",
+        }
+    } else {
+        match day_of_week {
+            0 => "周日",
+            1 => "周一",
+            2 => "周二",
+            3 => "周三",
+            4 => "周四",
+            5 => "周五",
+            _ => "周六",
+        }
+    };
+    let month_en = match month {
+        1 => "Jan", 2 => "Feb", 3 => "Mar", 4 => "Apr", 5 => "May", 6 => "Jun",
+        7 => "Jul", 8 => "Aug", 9 => "Sep", 10 => "Oct", 11 => "Nov", _ => "Dec",
     };
     let show_secs = style.shows_seconds();
     let time_part = if use_24h {
@@ -5481,7 +5498,7 @@ fn format_local_time_strings(
     let compact = match style {
         crate::config::IdleTimeStyle::MonthDayCn
         | crate::config::IdleTimeStyle::MonthDayCnSeconds => {
-            format!("{}月{}日 {}", month, day, time_part)
+            if en { format!("{} {} {}", month_en, day, time_part) } else { format!("{}月{}日 {}", month, day, time_part) }
         }
         crate::config::IdleTimeStyle::YearMonthDaySlash => {
             format!("{:04}/{:02}/{:02} {}", year, month, day, time_part)
@@ -5493,12 +5510,12 @@ fn format_local_time_strings(
             format!("{:04}-{:02}-{:02} {}", year, month, day, time_part)
         }
         crate::config::IdleTimeStyle::MonthDayWeek => {
-            format!("{}月{}日 {} {}", month, day, week, time_part)
+            if en { format!("{} {}, {} {}", month_en, day, week, time_part) } else { format!("{}月{}日 {} {}", month, day, week, time_part) }
         }
         crate::config::IdleTimeStyle::TimeOnly
         | crate::config::IdleTimeStyle::TimeSecondsOnly => time_part,
     };
-    let date = format!("{}月{}日 {}", month, day, week);
+    let date = if en { format!("{} {}, {}", month_en, day, week) } else { format!("{}月{}日 {}", month, day, week) };
     (compact, date)
 }
 
@@ -5522,30 +5539,19 @@ fn current_local_time_strings(
 
 pub(super) fn current_xiaoyu_subline(use_24h: bool) -> String {
     let st = unsafe { GetLocalTime() };
-    let week = match st.wDayOfWeek {
-        0 => "周日",
-        1 => "周一",
-        2 => "周二",
-        3 => "周三",
-        4 => "周四",
-        5 => "周五",
-        _ => "周六",
-    };
+    let (_, date) = format_local_time_strings(
+        st.wYear, st.wMonth, st.wDay, st.wDayOfWeek, st.wHour, st.wMinute, st.wSecond, use_24h,
+        crate::config::IdleTimeStyle::TimeOnly,
+    );
     if use_24h {
-        format!(
-            "{}月{}日 {} · {:02}:{:02}",
-            st.wMonth, st.wDay, week, st.wHour, st.wMinute
-        )
+        format!("{} · {:02}:{:02}", date, st.wHour, st.wMinute)
     } else {
         let h12 = match st.wHour % 12 {
             0 => 12,
             h => h,
         };
         let meridiem = if st.wHour < 12 { "AM" } else { "PM" };
-        format!(
-            "{}月{}日 {} · {:02}:{:02} {}",
-            st.wMonth, st.wDay, week, h12, st.wMinute, meridiem
-        )
+        format!("{} · {:02}:{:02} {}", date, h12, st.wMinute, meridiem)
     }
 }
 

@@ -196,6 +196,7 @@ pub fn draw_text_s(
     color: D2D1_COLOR_F,
 ) {
     trace_search_row(text, rect);
+    let text = crate::i18n::tr(text);
     crate::gfx::with_utf16(text, |wide| {
         unsafe {
             with_brush(dc, color, rect, 1.0, |br| {

@@ -50,7 +50,7 @@ use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::calendar::{LocalScheduleItem, ScheduleRepeat};
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::config::{
-    AppConfig, AutoHideAction, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
+    AppConfig, AppLanguage, AutoHideAction, CollapseTrigger, ExpandTrigger, GlassMaterial, IdleContent, IdleTimeStyle,
     IslandPosition, LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode,
     ToastSound, WidgetExpandMode, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
     ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX,
@@ -173,6 +173,7 @@ pub enum DropdownKind {
     CalendarRepeat,
     CalendarDuration,
     ResourceGpu,
+    Language,
     UiFont,
 }
 
@@ -277,6 +278,7 @@ impl DropdownKind {
             Self::CalendarRepeat => &["仅一次", "每天", "每周", "每月"],
             Self::CalendarDuration => &["单点提醒", "15 分钟", "30 分钟", "1 小时", "2 小时", "全天"],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
+            Self::Language => &["跟随系统", "简体中文", "English"],
             Self::UiFont => &["系统默认"],
         }
     }
@@ -356,6 +358,11 @@ impl DropdownKind {
                 .unwrap_or(0),
             Self::TargetMonitor => 0,
             Self::SmtcSession => 0,
+            Self::Language => match cfg.language {
+                AppLanguage::Auto => 0,
+                AppLanguage::ZhCn => 1,
+                AppLanguage::EnUs => 2,
+            },
             Self::UiFont => 0,
             Self::LyricSourceMode => {
                 if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
@@ -891,6 +898,18 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::Language => {
+                let v = match idx {
+                    1 => AppLanguage::ZhCn,
+                    2 => AppLanguage::EnUs,
+                    _ => AppLanguage::Auto,
+                };
+                if cfg.language != v {
+                    cfg.language = v;
+                    crate::i18n::set_language(v);
+                    return true;
+                }
+            }
             Self::UiFont | Self::CalendarRepeat | Self::CalendarDuration => {}
         }
         false
@@ -904,6 +923,7 @@ pub enum ResetField {
     HideFromCapture,
     ClipboardAutoPaste,
     AutoCheckUpdates,
+    Language,
     UiFont,
     ToastEnabled,
     ToastCometBorder,
@@ -999,6 +1019,7 @@ impl ResetField {
             Self::HideFromCapture => cfg.hide_from_capture,
             Self::ClipboardAutoPaste => cfg.clipboard_auto_paste,
             Self::AutoCheckUpdates => cfg.auto_check_updates != def.auto_check_updates,
+            Self::Language => cfg.language != def.language,
             Self::UiFont => {
                 cfg.ui_font_family != def.ui_font_family
                     || cfg.ui_font_size_px != def.ui_font_size_px
@@ -1192,6 +1213,10 @@ impl ResetField {
             Self::HideInFullscreen => cfg.hide_in_fullscreen = false,
             Self::ClipboardAutoPaste => cfg.clipboard_auto_paste = false,
             Self::AutoCheckUpdates => cfg.auto_check_updates = def.auto_check_updates,
+            Self::Language => {
+                cfg.language = def.language;
+                crate::i18n::set_language(cfg.language);
+            }
             Self::UiFont => {
                 cfg.ui_font_family = def.ui_font_family;
                 cfg.ui_font_size_px = def.ui_font_size_px;
@@ -1642,7 +1667,11 @@ impl SettingsWindow {
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP,
                 class_name,
-                w!("Wacisland 设置"),
+                if crate::i18n::is_english() {
+                    w!("Wacisland Settings")
+                } else {
+                    w!("Wacisland 设置")
+                },
                 WS_POPUP | WS_VISIBLE,
                 (scr_w - SETTINGS_W_DIP as i32) / 2,
                 (scr_h - SETTINGS_H_DIP as i32) / 2,
@@ -2902,7 +2931,11 @@ impl SettingsWindow {
                     cfg.weather_city_id = cand.location_id;
                     self.city_query_buf = cand.name.clone();
                     self.city_candidates.clear();
-                    self.city_search_status = format!("已锁定城市：{} · {}", cand.name, cand.subtitle);
+                    self.city_search_status = if crate::i18n::is_english() {
+                        format!("City set: {} · {}", cand.name, cand.subtitle)
+                    } else {
+                        format!("已锁定城市：{} · {}", cand.name, cand.subtitle)
+                    };
                     self.focused_input = None;
 
                     return SettingsAction::ConfigChanged;
@@ -3168,7 +3201,7 @@ impl SettingsWindow {
             fill_rr(&self.dc, r, 6.0, if self.hovered == Some(ControlId::SearchResult(*index)) { theme.hover_bg } else { theme.card_bg });
             draw_text_s(&self.dc, title, &self.fmt_row_title, Rect { x: r.x + 12.0, y: r.y + 4.0, w: r.w - 24.0, h: 22.0 }, theme.text_primary);
             let page = match tab { SettingsTab::General => "通用设置", SettingsTab::Appearance => "外观与材质", SettingsTab::Media => "媒体与待机", SettingsTab::Layout => "布局与交互", SettingsTab::About => "性能与关于", SettingsTab::WidgetResource => "资源监控", SettingsTab::WidgetNetwork => "网络监控", SettingsTab::WidgetWeather => "实时天气", SettingsTab::WidgetClipboard => "剪贴板", SettingsTab::WidgetBattery => "设备电量", SettingsTab::WidgetCalendar => "日历日程", SettingsTab::WidgetClock => "时钟计时", SettingsTab::WidgetAiQuota => "Agent 监控", SettingsTab::WidgetFileRelay => "文件中转站" };
-            draw_text_s(&self.dc, &format!("{page} · {desc}"), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
+            draw_text_s(&self.dc, &format!("{} · {}", crate::i18n::tr(page), crate::i18n::tr(desc)), &self.fmt_row_sub, Rect { x: r.x + 12.0, y: r.y + 27.0, w: r.w - 24.0, h: 20.0 }, theme.text_muted);
             self.zones.push(HitZone { id: ControlId::SearchResult(*index), rect: Rect { y: r.y.max(48.0), h: (r.y+r.h).min(SETTINGS_H_DIP-10.0)-r.y.max(48.0), ..r } });
         }
         unsafe { self.dc.PopAxisAlignedClip(); }
@@ -3881,7 +3914,7 @@ impl SettingsWindow {
             Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary,
         );
         let row_h = 46.0;
-        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 6.0 };
+        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * 7.0 };
         draw_card(&self.dc, card, theme);
         let rows = [
             (
@@ -3925,7 +3958,21 @@ impl SettingsWindow {
             self.push_reset_btn(row, reset, cfg, theme);
         }
 
-        let font_row = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
+        let lang_row = Rect { x: card.x, y: card.y + row_h * 5.0, w: card.w, h: row_h };
+        self.draw_dropdown_row(
+            lang_row,
+            IconKind::Globe,
+            "界面语言",
+            "自定义灵动岛与设置窗口的显示语言",
+            DropdownKind::Language,
+            DropdownKind::Language.options()[DropdownKind::Language.selected_index(cfg)],
+            Some(ResetField::Language),
+            None,
+            cfg,
+            theme,
+        );
+
+        let font_row = Rect { x: card.x, y: card.y + row_h * 6.0, w: card.w, h: row_h };
         draw_setting_row_header(
             &self.dc, &mut self.svg, font_row, IconKind::Lyrics,
             "界面字体", "自定义灵动岛与设置窗口的显示字体",
@@ -4684,7 +4731,11 @@ impl SettingsWindow {
             } else {
                 first_label
                     .map(|label| format!("{} +{}", label, selected_count - 1))
-                    .unwrap_or_else(|| format!("已选 {} 个会话", selected_count))
+                    .unwrap_or_else(|| if crate::i18n::is_english() {
+                        format!("{} sessions selected", selected_count)
+                    } else {
+                        format!("已选 {} 个会话", selected_count)
+                    })
             };
             self.draw_dropdown_row(
                 rm, IconKind::Source, "手动选择媒体会话", "只跟随勾选的播放器，有多个时优先正在播放的",
@@ -5106,7 +5157,7 @@ impl SettingsWindow {
             "原生刷新率".to_string()
         };
         let stats = [
-            ("当前内存占用", format!("{:.1} MB", ws_mb), format!("独立占用 {:.1} MB", priv_mb)),
+            ("当前内存占用", format!("{:.1} MB", ws_mb), if crate::i18n::is_english() { format!("Private {:.1} MB", priv_mb) } else { format!("独立占用 {:.1} MB", priv_mb) }),
             ("图形渲染", if gpu.is_hardware { "D3D11 + D2D 1.3".to_string() } else { "软件兼容".to_string() }, gpu.gpu_name.clone()),
             ("实时刷新率", fps_val, fps_sub),
         ];
@@ -5470,7 +5521,11 @@ impl SettingsWindow {
             "原选显卡不可用，已自动切回主力显卡".to_string()
         } else if cfg.resource_gpu_id.is_empty() {
             if let Some((_, default_name)) = self.gpu_choices.get(1) {
-                format!("当前自动选中：{}", default_name)
+                if crate::i18n::is_english() {
+                    format!("Auto-selected: {}", default_name)
+                } else {
+                    format!("当前自动选中：{}", default_name)
+                }
             } else {
                 "默认自动监控主力显卡，也可手动切换".to_string()
             }
@@ -5788,9 +5843,17 @@ impl SettingsWindow {
             cfg.weather_auto_location = true;
             cfg.save();
             cfg_changed = true;
-            self.city_search_status = format!("未找到“{}”，已自动切回按网络定位", res.query);
+            self.city_search_status = if crate::i18n::is_english() {
+                format!("\"{}\" not found, reverted to auto location", res.query)
+            } else {
+                format!("未找到“{}”，已自动切回按网络定位", res.query)
+            };
         } else {
-            self.city_search_status = format!("找到 {} 个匹配城市，请点击选择", res.candidates.len());
+            self.city_search_status = if crate::i18n::is_english() {
+                format!("Found {} cities, click to select", res.candidates.len())
+            } else {
+                format!("找到 {} 个匹配城市，请点击选择", res.candidates.len())
+            };
             self.city_candidates = res.candidates;
         }
         (true, cfg_changed)
@@ -6608,7 +6671,11 @@ impl SettingsWindow {
         let loc_sub = if cfg.weather_auto_location {
             "默认按当前网络自动定位，也可手动搜索切换城市".to_string()
         } else if !cfg.weather_city_name.is_empty() {
-            format!("当前城市：{}，可在下方重新搜索切换", cfg.weather_city_name)
+            if crate::i18n::is_english() {
+                format!("Current city: {}, search below to change", cfg.weather_city_name)
+            } else {
+                format!("当前城市：{}，可在下方重新搜索切换", cfg.weather_city_name)
+            }
         } else {
             "在下方输入城市名搜索并点选".to_string()
         };
@@ -7569,9 +7636,9 @@ impl SettingsWindow {
 
         let mut tab_x = cx;
         for (filter_idx, label) in [
-            (0u8, format!("全部 {}", all_cnt)),
-            (1u8, format!("今日 {}", today_cnt)),
-            (2u8, format!("近期 {}", recent_cnt)),
+            (0u8, if crate::i18n::is_english() { format!("All {}", all_cnt) } else { format!("全部 {}", all_cnt) }),
+            (1u8, if crate::i18n::is_english() { format!("Today {}", today_cnt) } else { format!("今日 {}", today_cnt) }),
+            (2u8, if crate::i18n::is_english() { format!("Upcoming {}", recent_cnt) } else { format!("近期 {}", recent_cnt) }),
         ] {
             let tw = (label.chars().count() as f32 * 8.5 + 18.0).clamp(62.0, 108.0);
             let tr = Rect { x: tab_x, y, w: tw, h: 24.0 };
@@ -7929,7 +7996,11 @@ impl SettingsWindow {
         let pos = cfg.widget_order_position(kind);
         let subtitle = match pos {
             Some((rank, total)) if total > 1 => {
-                format!("当前排在第 {} 位，共 {} 项，可左右调整显示顺序", rank, total)
+                if crate::i18n::is_english() {
+                    format!("Position {} of {}, reorder left or right", rank, total)
+                } else {
+                    format!("当前排在第 {} 位，共 {} 项，可左右调整显示顺序", rank, total)
+                }
             }
             Some(_) => "当前仅开启了这 1 项，开启更多功能后可调整顺序".to_string(),
             None => "开启后自动加入灵动岛，支持手动调整左右顺序".to_string(),
@@ -8012,6 +8083,7 @@ impl SettingsWindow {
 
     fn dropdown_width(&self, kind: DropdownKind, max_w: f32) -> f32 {
         let est = |s: &str| -> f32 {
+            let s = crate::i18n::tr(s);
             s.chars().map(|c| {
                 if !c.is_ascii() { 13.6 }
                 else if matches!(c, ' ' | '.' | ':' | '-' | 'i' | 'l' | 'I' | '1' | '/') { 4.8 }
