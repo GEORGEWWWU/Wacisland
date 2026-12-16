@@ -21,7 +21,7 @@
 
 <p>
   <a href="https://github.com/GEORGEWWWU/Wacisland/releases/latest/download/Wacisland-Windows-amd64.exe"><img src="https://img.shields.io/badge/下载便携版-Windows%20x64-18181B?style=for-the-badge&amp;logo=windows&amp;logoColor=white" alt="下载 Windows x64 便携版" /></a>
-  <a href="xiaoyu_api.md"><img src="https://img.shields.io/badge/小雨助手-文档与插件接口-3F3F46?style=for-the-badge" alt="小雨助手文档与插件接口" /></a>
+  <a href="XiaoyuAPI.md"><img src="https://img.shields.io/badge/小雨助手-文档与插件接口-3F3F46?style=for-the-badge" alt="小雨助手文档与插件接口" /></a>
 </p>
 
 <p>
@@ -70,7 +70,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>小雨助手（离线情境伙伴）</h3>
-      <p>纯本地规则驱动，无 AI 模型与额外后台线程。内置三节点浮空骨骼、15 种表情与逐字波浪字幕，复用天气、资源、网络与时段快照提供自然问候与播报，并预留 <code>DecisionProvider</code> 插件接口。详见 <a href="xiaoyu_api.md">小雨助手技术文档</a>。</p>
+      <p>纯本地规则驱动，无 AI 模型与额外后台线程。内置三节点浮空骨骼、15 种表情与逐字波浪字幕，复用天气、资源、网络与时段快照提供自然问候与播报，并预留 <code>DecisionProvider</code> 插件接口。详见 <a href="XiaoyuAPI.md">小雨助手技术文档</a>。</p>
     </td>
     <td width="50%" valign="top">
       <h3>交互定制、多屏适配与自更新</h3>
@@ -180,7 +180,7 @@
 - **自动隐藏与待机**：在「媒体与待机 → 自动隐藏操作」中可选择「切换至待机」「暂停媒体后隐藏」或「无媒体时隐藏」。
 - **微信新消息提醒**：开启系统通知接管后自动生效，全程不注入进程、不读取内存与聊天内容，通过系统窗口闪烁与音频会话事件毫秒级触发提醒。
 - **剪贴板点击直插**：在「通用设置」中按需开启「点击剪贴板条目后自动粘贴」（默认关闭），开启后点击条目自动写入并粘贴到上一个活动窗口。
-- **小雨助手**：默认启用，亦可在「媒体与待机 → 待机显示内容」中切换；开启「实时天气」并定位后可在问候中播报本地天气与提醒。完整机制与插件扩展接口请参阅 [xiaoyu_api.md](xiaoyu_api.md)。
+- **小雨助手**：默认启用，亦可在「媒体与待机 → 待机显示内容」中切换；开启「实时天气」并定位后可在问候中播报本地天气与提醒。完整机制与插件扩展接口请参阅 [XiaoyuAPI.md](XiaoyuAPI.md)。
 - **自动检查更新**：默认随启动检查 GitHub Release，可在「通用设置」中关闭或手动检查；下载遵循 Windows 系统代理，安装失败自动回滚旧版。
 
 </details>
@@ -259,7 +259,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 | 路径 | 职责 |
 | --- | --- |
-| [xiaoyu_api.md](xiaoyu_api.md) | 小雨助手功能说明、渲染架构与预留插件扩展接口文档 |
+| [XiaoyuAPI.md](XiaoyuAPI.md) | 小雨助手功能说明、渲染架构与预留插件扩展接口文档 |
 | [src/main.rs](src/main.rs) | 单实例、主消息循环、ShellHook 与 GPU 设备恢复 |
 | [src/gfx](src/gfx) | D3D11、Direct2D 1.3、DirectWrite、液态玻璃 / 彗星流光 HLSL 着色器与 SVG 图标 |
 | [src/island](src/island) | 灵动岛布局、渲染、侧翼组件与命中区域裁剪 |
