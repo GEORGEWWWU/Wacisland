@@ -41,6 +41,13 @@ Liquid Glass refraction, real-time desktop Acrylic, and Solid materials driven d
 
 <img width="3840" height="2160" alt="Wacisland Overview" src="https://github.com/user-attachments/assets/49cb94b5-8df8-4753-925f-1a2bdcf8a579" />
 
+<img width="1220" height="99" alt="0 9 0" src="https://github.com/user-attachments/assets/dd84a1be-205c-4b37-9a55-68f9de422c83" />
+
+<img width="1920" height="1080" alt="Wacisland-0 6 0-功能组件-布局搭配" src="https://github.com/user-attachments/assets/0ad426d8-2f66-41a3-aaf6-945b923812ac" />
+
+<img width="1920" height="1080" alt="Wacisland-0 5 0-Liquid-Glass-Poster" src="https://github.com/user-attachments/assets/7ef7e40b-81d3-4634-94a4-ef0bcd7bd433" />
+
+
 </div>
 
 ---
