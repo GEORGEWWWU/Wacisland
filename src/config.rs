@@ -282,6 +282,7 @@ pub enum AppLanguage {
     #[default]
     Auto,
     ZhCn,
+    ZhTw,
     EnUs,
 }
 

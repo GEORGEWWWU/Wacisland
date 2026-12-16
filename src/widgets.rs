@@ -2361,11 +2361,11 @@ impl CachedText {
     ) {
         let w_q = (rect.w.max(8.0) * 4.0).round() as u32;
         let h_q = (rect.h.max(8.0) * 4.0).round() as u32;
-        let key = (val_key, w_q, h_q, fmt_tag | (u8::from(crate::i18n::is_english()) << 7));
+        let key = (val_key, w_q, h_q, fmt_tag ^ (crate::i18n::lang_code() << 6));
         if self.key != key || self.layout.is_none() {
             let s = text_fn();
             let s = crate::i18n::tr(&s);
-            self.layout = crate::gfx::with_utf16(s, |wide| unsafe {
+            self.layout = crate::gfx::with_utf16(&s, |wide| unsafe {
                 gpu.dwrite_factory
                     .CreateTextLayout(wide, fmt, rect.w.max(8.0), rect.h.max(8.0))
                     .ok()
@@ -7665,7 +7665,7 @@ impl WidgetRenderer {
                     let lbl_r = Rect { x: rx, y: body_y + 38.0, w: rw, h: 26.0 };
                     fill_pill(lbl_r, 8.0, if hover == ClockHit::AlarmEdNextLabel { row_hover } else { row_bg });
                     let lbl_txt = if crate::i18n::is_english() {
-            let l = if ed.label.is_empty() { "Alarm" } else { crate::i18n::tr(ed.label.as_str()) };
+            let l = if ed.label.is_empty() { std::borrow::Cow::Borrowed("Alarm") } else { crate::i18n::tr(ed.label.as_str()) };
             format!("Label: {l}  (Tap to cycle)")
         } else {
             format!("标签：{}   点击切换", if ed.label.is_empty() { "闹钟" } else { ed.label.as_str() })
@@ -9643,19 +9643,19 @@ impl WidgetRenderer {
         if text.is_empty() {
             return 0.0;
         }
-        crate::gfx::with_utf16(text, |wide| unsafe {
+        crate::gfx::with_utf16(&text, |wide| unsafe {
             let Ok(layout) = self
                 .dwrite_factory
                 .CreateTextLayout(wide, fmt, max_w.max(8.0), 24.0)
             else {
-                return estimate_calendar_text_width(text).min(max_w);
+                return estimate_calendar_text_width(&text).min(max_w);
             };
             let mut metrics =
                 windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut metrics).is_ok() {
                 metrics.widthIncludingTrailingWhitespace.min(max_w)
             } else {
-                estimate_calendar_text_width(text).min(max_w)
+                estimate_calendar_text_width(&text).min(max_w)
             }
         })
     }
@@ -9670,7 +9670,7 @@ impl WidgetRenderer {
         color: D2D1_COLOR_F,
     ) {
         let text = crate::i18n::tr(text);
-        crate::gfx::with_utf16(text, |wide| {
+        crate::gfx::with_utf16(&text, |wide| {
         unsafe {
             brush.SetColor(&color);
             windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawText(
@@ -10682,7 +10682,7 @@ fn compute_widget_cache_key(
         *h = h.wrapping_mul(0x100000001b3);
     };
     mix(&mut h, is_dark as u64);
-    mix(&mut h, crate::i18n::is_english() as u64);
+    mix(&mut h, crate::i18n::lang_code() as u64);
     mix(&mut h, (dpi * 10.0).round() as u64);
     mix(&mut h, (dip_w * 4.0).round() as u64);
     mix(&mut h, (dip_h * 4.0).round() as u64);

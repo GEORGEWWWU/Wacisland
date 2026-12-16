@@ -504,11 +504,11 @@ impl Dialog {
         };
         self.layout();
         unsafe {
-            let _ = SetWindowTextW(self.title, &HSTRING::from(crate::i18n::tr(&title)));
-            let _ = SetWindowTextW(self.detail, &HSTRING::from(crate::i18n::tr(&detail)));
+            let _ = SetWindowTextW(self.title, &HSTRING::from(crate::i18n::tr(&title).as_ref()));
+            let _ = SetWindowTextW(self.detail, &HSTRING::from(crate::i18n::tr(&detail).as_ref()));
             for (index, label) in labels.into_iter().enumerate() {
                 let button = self.buttons[index];
-                let _ = SetWindowTextW(button, &HSTRING::from(crate::i18n::tr(label)));
+                let _ = SetWindowTextW(button, &HSTRING::from(crate::i18n::tr(label).as_ref()));
                 let _ = EnableWindow(button, true);
                 let _ = ShowWindow(button, if label.is_empty() { SW_HIDE } else { SW_SHOWNA });
                 let _ = InvalidateRect(button, None, true);

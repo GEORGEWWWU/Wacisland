@@ -197,7 +197,7 @@ pub fn draw_text_s(
 ) {
     trace_search_row(text, rect);
     let text = crate::i18n::tr(text);
-    crate::gfx::with_utf16(text, |wide| {
+    crate::gfx::with_utf16(&text, |wide| {
         unsafe {
             with_brush(dc, color, rect, 1.0, |br| {
                 let rt: &ID2D1RenderTarget = dc;

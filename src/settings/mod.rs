@@ -278,7 +278,7 @@ impl DropdownKind {
             Self::CalendarRepeat => &["仅一次", "每天", "每周", "每月"],
             Self::CalendarDuration => &["单点提醒", "15 分钟", "30 分钟", "1 小时", "2 小时", "全天"],
             Self::ResourceGpu => &[crate::widgets::GPU_AUTO_LABEL],
-            Self::Language => &["跟随系统", "简体中文", "English"],
+            Self::Language => &["跟随系统", "简体中文", "繁體中文", "English"],
             Self::UiFont => &["系统默认"],
         }
     }
@@ -361,7 +361,8 @@ impl DropdownKind {
             Self::Language => match cfg.language {
                 AppLanguage::Auto => 0,
                 AppLanguage::ZhCn => 1,
-                AppLanguage::EnUs => 2,
+                AppLanguage::ZhTw => 2,
+                AppLanguage::EnUs => 3,
             },
             Self::UiFont => 0,
             Self::LyricSourceMode => {
@@ -901,7 +902,8 @@ impl DropdownKind {
             Self::Language => {
                 let v = match idx {
                     1 => AppLanguage::ZhCn,
-                    2 => AppLanguage::EnUs,
+                    2 => AppLanguage::ZhTw,
+                    3 => AppLanguage::EnUs,
                     _ => AppLanguage::Auto,
                 };
                 if cfg.language != v {
