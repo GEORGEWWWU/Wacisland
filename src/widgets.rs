@@ -5543,11 +5543,14 @@ impl WidgetRenderer {
         let emerald = battery_semantic_color(90, false, is_dark, alpha);
 
         let hdr_y = pill.y + 14.0;
+        let gap = if crate::i18n::is_english() { 4.0 } else { 0.0 };
+        let w1 = self.measure_text_width("设备", &self.fmt_exp_hdr_bold, 110.0).ceil() + 2.0;
+        let w2 = self.measure_text_width("电量", &self.fmt_exp_hdr_bold, 110.0).ceil() + 2.0;
         self.draw_direct_text(
             dc,
             "设备",
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x, y: hdr_y, w: 30.0, h: 20.0 },
+            Rect { x: pill.x + pad_x, y: hdr_y, w: w1, h: 20.0 },
             brush,
             fg,
         );
@@ -5555,7 +5558,7 @@ impl WidgetRenderer {
             dc,
             "电量",
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x + 28.0, y: hdr_y, w: 34.0, h: 20.0 },
+            Rect { x: pill.x + pad_x + w1 + gap, y: hdr_y, w: w2, h: 20.0 },
             brush,
             emerald,
         );
@@ -9255,11 +9258,14 @@ impl WidgetRenderer {
         let pad_x = 14.0;
         let hdr_right = pill.x + pill.w - 44.0;
         let y = pill.y + 15.5;
+        let gap = if crate::i18n::is_english() { 4.0 } else { 0.0 };
+        let w1 = self.measure_text_width(lead_plain, &self.fmt_exp_hdr_bold, 110.0).ceil() + 2.0;
+        let w2 = self.measure_text_width(lead_accent, &self.fmt_exp_hdr_bold, 110.0).ceil() + 2.0;
         self.draw_direct_text(
             dc,
             lead_plain,
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x, y, w: 28.0, h: 17.0 },
+            Rect { x: pill.x + pad_x, y, w: w1, h: 17.0 },
             brush,
             text_pri,
         );
@@ -9267,11 +9273,11 @@ impl WidgetRenderer {
             dc,
             lead_accent,
             &self.fmt_exp_hdr_bold,
-            Rect { x: pill.x + pad_x + 25.0, y, w: 32.0, h: 17.0 },
+            Rect { x: pill.x + pad_x + w1 + gap, y, w: w2, h: 17.0 },
             brush,
             acc,
         );
-        let meta_x = pill.x + pad_x + 60.0;
+        let meta_x = pill.x + pad_x + w1 + gap + w2 + 4.0;
         let meta_w = (hdr_right - meta_x).max(40.0);
         self.draw_direct_text(
             dc,
