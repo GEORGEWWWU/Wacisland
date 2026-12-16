@@ -8,7 +8,8 @@
 
 **第三代 Windows 原生灵动岛 · 原生 GPU 渲染 · 单文件便携**
 
-将媒体播控、双行歌词、多维组件、系统与微信通知以及离线小雨助手融于屏幕顶部。液态玻璃、实时亚克力与实体纯色，由纯 Rust 与 Windows 原生图形管线驱动。
+将媒体播控、双行歌词、多维组件、系统与微信通知以及离线小雨助手融于屏幕顶部。<br />
+液态玻璃、实时亚克力与实体纯色，由纯 Rust 与 Windows 原生图形管线驱动。
 
 <p>
   <a href="https://github.com/GEORGEWWWU/Wacisland/releases/latest"><img src="https://img.shields.io/github/v/release/GEORGEWWWU/Wacisland?style=flat-square&amp;logo=github&amp;color=18181B" alt="最新发行版" /></a>
@@ -26,16 +27,16 @@
 </p>
 
 <p>
-  <a href="#features">核心特性</a> •
-  <a href="#architecture">渲染架构</a> •
-  <a href="#benchmarks">工程指标与性能</a> •
-  <a href="#quickstart">快速开始</a> •
-  <a href="#build-source">源码构建</a> •
+  <a href="#features">核心特性</a> ·
+  <a href="#architecture">渲染架构</a> ·
+  <a href="#benchmarks">工程指标与性能</a> ·
+  <a href="#quickstart">快速开始</a> ·
+  <a href="xiaoyu_api.md">小雨助手文档</a> ·
+  <a href="#build-source">源码构建</a> ·
   <a href="#credits">开发者</a>
 </p>
 
 <img width="3840" height="2160" alt="Wacisland-v1 0-Widgets-Poster" src="https://github.com/user-attachments/assets/49cb94b5-8df8-4753-925f-1a2bdcf8a579" />
-
 
 </div>
 
@@ -43,37 +44,37 @@
 
 <a name="features"></a>
 
-## ✨ 核心特性
+## 核心特性
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🎨 原生三材质、亚克力设置与启动动画</h3>
-      <p>支持<b>液态玻璃</b>（DXGI 桌面复制 + HLSL 折射高光）、<b>实时桌面亚克力</b>与<b>实体纯色</b>（均支持独立外边框与透明度调节）。设置窗口全版本支持 Win10/Win11 实时亚克力（自动纯色兜底）、首开呈现迪士尼风小雨骨骼打招呼与 45° 扫光启动动画，关窗即释放交换链资源。</p>
+      <h3>原生三材质、亚克力设置与启动动画</h3>
+      <p>支持 <b>液态玻璃</b>（DXGI 桌面复制 + HLSL 折射高光）、<b>实时桌面亚克力</b> 与 <b>实体纯色</b>（均支持独立外边框与透明度调节）。设置窗口全版本支持 Win10/Win11 实时亚克力（自动纯色兜底），首开呈现小雨骨骼打招呼与 45° 扫光启动动画，关窗即释放交换链资源。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🎵 媒体播控、频谱与双行歌词</h3>
+      <h3>媒体播控、频谱与双行歌词</h3>
       <p>基于 Windows SMTC 实时读取媒体会话与进度，支持手动指定源与浏览器标签精准跳转；WASAPI 回环采样与 2048 点 FFT 驱动五段频谱；多源歌词匹配支持逐字卡拉 OK、双行翻译与时间轴偏移微调。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🧩 九大可编排灵动组件与文件中转站</h3>
-      <p>内置<b>Agent 监控</b>（自动识别 Antigravity / Codex / Claude Code / WorkBuddy / Cursor 额度）、<b>时钟计时</b>（世界时钟 / 闹钟 / 秒表 / 计时与番茄钟）、<b>文件中转站</b>（原生 OLE 文件拖入暂存、8 宫格真实图标、批量拖出）、<b>系统资源</b>（CPU/GPU/内存）、<b>实时网速</b>、<b>实时天气</b>（全天气 7 支微型 HLSL 立体动效）、<b>日历日程</b>（ICS / RRULE）、<b>外设电量</b>（蓝牙 / 2.4G）与<b>剪贴板历史</b>，支持自由启停与拖拽排序。</p>
+      <h3>九大可编排灵动组件与文件中转站</h3>
+      <p>内置 <b>Agent 监控</b>（自动识别 Antigravity / Codex / Claude Code / WorkBuddy / Cursor 额度）、<b>时钟计时</b>（世界时钟 / 闹钟 / 秒表 / 计时与番茄钟）、<b>文件中转站</b>（原生 OLE 文件拖入暂存、8 宫格真实图标、批量拖出）、<b>系统资源</b>（CPU/GPU/内存）、<b>实时网速</b>、<b>实时天气</b>（全天气 7 支微型 HLSL 立体动效）、<b>日历日程</b>（ICS / RRULE）、<b>外设电量</b>（蓝牙 / 2.4G）与 <b>剪贴板历史</b>，支持自由启停与拖拽排序。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🔔 系统通知、微信提醒与全局感知</h3>
-      <p>接管系统 Toast 通知并支持桌面应用 <code>CustomActivator</code> COM 回调精准跳转；内置<b>零注入合规微信新消息毫秒级提醒</b>（兼容微信 3.x / 4.0，点击直达窗口）；支持输入法、音量、<b>屏幕亮度</b>、<b>大小写锁定</b>、<b>蓝牙 / 2.4G 外设连接</b>、USB、网络与电源状态胶囊提示。</p>
+      <h3>系统通知、微信提醒与全局感知</h3>
+      <p>接管系统 Toast 通知并支持桌面应用 <code>CustomActivator</code> COM 回调精准跳转；内置 <b>零注入合规微信新消息毫秒级提醒</b>（兼容微信 3.x / 4.0，点击直达窗口）；支持输入法、音量、<b>屏幕亮度</b>、<b>大小写锁定</b>、<b>蓝牙 / 2.4G 外设连接</b>、USB、网络与电源状态胶囊提示。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🌧️ 小雨助手（离线情境伙伴）</h3>
-      <p>纯本地规则驱动，无 AI 模型与额外后台线程。复用灵动岛已获取的天气、资源、网络与时段信息提供自然问候与状态播报，<code>src/xiaoyu/agent.rs</code> 预留扩展决策接口。</p>
+      <h3>小雨助手（离线情境伙伴）</h3>
+      <p>纯本地规则驱动，无 AI 模型与额外后台线程。内置三节点浮空骨骼、15 种表情与逐字波浪字幕，复用天气、资源、网络与时段快照提供自然问候与播报，并预留 <code>DecisionProvider</code> 扩展接口。详见 <a href="xiaoyu_api.md">小雨助手技术文档</a>。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🖱️ 交互、多屏与自更新</h3>
-      <p>可分别调节展开/收起触发方式、延迟与弹簧物理参数；胶囊外点击穿透，支持多显示器定位、全屏自动隐藏、100%–250% 缩放以及 GitHub Release 自动检查与静默更新。</p>
+      <h3>交互定制、多屏适配与自更新</h3>
+      <p>可分别调节展开/收起触发方式、延迟与弹簧物理参数；胶囊外点击穿透，支持多显示器定位、全屏自动隐藏、100%–250% DPI 缩放以及 GitHub Release 自动检查与静默更新。</p>
     </td>
   </tr>
 </table>
@@ -83,16 +84,16 @@
 | 形态 | 显示与交互 |
 | --- | --- |
 | **媒体常态 / 歌词态** | 封面、歌名、五段实时频谱或单/双行滚动歌词，胶囊宽度随内容自适应伸缩。 |
-| **媒体展开态** | 完整封面、曲目、歌手、来源与进度条；支持播控、拖动定位与跳转至来源应用/浏览器标签。 |
-| **功能组件翼 / 面板** | 顶栏紧凑展示已开启的 Agent 监控、时钟计时、文件中转站、天气、资源、网速、日程、外设电量与剪贴板入口（全量 DirectWrite 真实测宽），悬停/点击或拖入文件自动展开对应面板。 |
-| **通知与系统感知** | 系统 Toast（含彗星流光动效）、微信新消息提醒，以及输入法/音量/屏幕亮度/大小写锁定/蓝牙与 2.4G 外设连接/USB/网络/电源瞬态胶囊。 |
-| **待机与小雨助手** | 支持日期时间、空白胶囊、小雨助手待机或按设置自动隐藏；展开可直达设置或听取状态播报。 |
+| **媒体展开态** | 完整封面、曲目、歌手、来源与进度条；支持播控、拖动定位与跳转至来源应用或浏览器标签。 |
+| **功能组件翼 / 面板** | 顶栏紧凑展示已开启的 Agent 监控、时钟计时、文件中转站、天气、资源、网速、日程、外设电量与剪贴板入口（全量 DirectWrite 真实测宽），悬停、点击或拖入文件自动展开对应面板。 |
+| **通知与系统感知** | 系统 Toast（含彗星流光动效）、微信新消息提醒，以及输入法、音量、屏幕亮度、大小写锁定、蓝牙/2.4G 外设连接、USB、网络与电源瞬态胶囊。 |
+| **待机与小雨助手** | 支持小雨助手、日期时间、空白胶囊待机或按设置自动隐藏；展开可直达设置或听取状态播报。 |
 
 ---
 
 <a name="architecture"></a>
 
-## ⚡ 第三代渲染架构
+## 第三代渲染架构
 
 | 维度 | WebView / Electron | .NET / Skia | **Wacisland (v1.0.0)** |
 | --- | --- | --- | --- |
@@ -107,7 +108,7 @@
 
 <a name="benchmarks"></a>
 
-## 📊 工程指标与性能
+## 工程指标与性能
 
 ### v1.0.0 实测工程指标
 
@@ -136,7 +137,7 @@
 
 <a name="quickstart"></a>
 
-## 🚀 快速开始
+## 快速开始
 
 1. 从 [Releases](https://github.com/GEORGEWWWU/Wacisland/releases/latest) 下载 `Wacisland-Windows-amd64.exe`。
 2. 在 Windows 10（1903 或更新版本）或 Windows 11 的 x64 设备上双击运行（单文件便携，无需安装）。
@@ -147,11 +148,11 @@
 - **自动隐藏与待机**：在「媒体与待机 → 自动隐藏操作」中可选择「切换至待机」「暂停媒体后隐藏」或「无媒体时隐藏」。
 - **微信新消息提醒**：开启系统通知接管后自动生效，全程不注入进程、不读取内存与聊天内容，通过系统窗口闪烁与音频会话事件毫秒级触发提醒，点击弹窗即可唤醒微信窗口。
 - **剪贴板点击直插**：在「通用设置」中可按需开启「点击剪贴板条目后自动粘贴」（默认关闭），开启后点击条目会自动写入剪贴板并粘贴到上一个活动窗口。
-- **小雨助手**：在「媒体与待机 → 待机显示内容」中选择「小雨助手」即可启用；开启「实时天气」并定位后可在问候中播报本地天气与提醒。
+- **小雨助手**：默认启用，亦可在「媒体与待机 → 待机显示内容」中随时切换；开启「实时天气」并定位后可在问候中播报本地天气与提醒。完整机制与插件扩展接口请参阅 [xiaoyu_api.md](xiaoyu_api.md)。
 - **自动检查更新**：默认随启动检查 GitHub Release，可在「通用设置」中关闭或手动检查；下载遵循 Windows 系统代理，安装失败时自动回滚旧版。
 
 <details>
-<summary>🧪 系统感知提示预览命令（PowerShell）</summary>
+<summary>系统感知提示预览命令（PowerShell）</summary>
 
 先启动 Wacisland，再在项目目录中执行以下命令发送预览提示（仅展示效果，不修改系统状态）：
 
@@ -180,7 +181,7 @@ $app = '.\dist\Wacisland-Windows-amd64.exe'
 
 </details>
 
-### 🎮 交互一览
+### 交互一览
 
 | 操作 | 响应 |
 | --- | --- |
@@ -195,7 +196,7 @@ $app = '.\dist\Wacisland-Windows-amd64.exe'
 
 <a name="build-source"></a>
 
-## 🛠️ 源码构建
+## 源码构建
 
 需要 Rust MSVC 工具链（`x86_64-pc-windows-msvc`）、Visual Studio Build Tools（C++ 工作负载）与 Windows SDK。
 
@@ -211,7 +212,7 @@ cargo build --release --locked
 cargo test --locked --release -- --test-threads=1
 ```
 
-### 📦 打包发布
+### 打包发布
 
 仓库内置 `scripts/package.ps1`，可执行「预检 → 构建 → PE 与体积校验 → 备份旧产物 → 原子替换 → 校验和与构建清单」完整发布流程：
 
@@ -228,10 +229,11 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 | `-KeepBackups <n>` | 历史回滚副本保留数量，默认 3（0 为全部清理） |
 
 <details>
-<summary>📂 查看源码导航</summary>
+<summary>查看源码与文档导航</summary>
 
 | 路径 | 职责 |
 | --- | --- |
+| [xiaoyu_api.md](xiaoyu_api.md) | 小雨助手功能说明、渲染架构与预留插件扩展接口文档 |
 | [src/main.rs](src/main.rs) | 单实例、主消息循环、ShellHook 与 GPU 设备恢复 |
 | [src/gfx](src/gfx) | D3D11、Direct2D 1.3、DirectWrite、液态玻璃 / 彗星流光 HLSL 着色器与 SVG 图标 |
 | [src/island](src/island) | 灵动岛布局、渲染、侧翼组件与命中区域裁剪 |
@@ -239,7 +241,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 | [src/smtc.rs](src/smtc.rs) · [src/audio.rs](src/audio.rs) | SMTC 媒体会话、播控与 WASAPI FFT 频谱采集 |
 | [src/lyrics](src/lyrics) | 多源歌词抓取、LRC / 逐字解析、打分匹配与缓存 |
 | [src/toast.rs](src/toast.rs) | 系统 Toast 监听、`CustomActivator` 跳转与微信零注入提醒 |
-| [src/settings](src/settings) · [src/tray.rs](src/tray.rs) | 亚克力设置窗口、迪士尼风启动动画、搜索、输入法光标跟随与托盘菜单 |
+| [src/settings](src/settings) · [src/tray.rs](src/tray.rs) | 亚克力设置窗口、启动动画、搜索、输入法光标跟随与托盘菜单 |
 | [src/xiaoyu](src/xiaoyu) | 小雨助手离线情境决策、骨骼动作、表情与渲染 |
 | [src/drop.rs](src/drop.rs) · [src/file_relay.rs](src/file_relay.rs) · [src/ai_monitor.rs](src/ai_monitor.rs) · [src/clock.rs](src/clock.rs) | 原生 OLE 文件拖入/拖出、文件中转站 8 宫格、多平台 Agent 监控与时钟计时 |
 | [src/weather.rs](src/weather.rs) · [src/weather_vfx](src/weather_vfx) · [src/calendar.rs](src/calendar.rs) · [src/battery.rs](src/battery.rs) · [src/clipboard.rs](src/clipboard.rs) | 天气定位、全天气 7 支微型 HLSL 动效、ICS 日程、蓝牙/2.4G 外设电量与本地剪贴板历史 |
@@ -253,7 +255,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 <a name="credits"></a>
 
-## 👤 开发者与许可
+## 开发者与许可
 
 <div align="center">
 
@@ -265,6 +267,6 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
 </p>
 
-如果 Wacisland 对你有帮助，欢迎点亮一颗 ⭐ [Star](https://github.com/GEORGEWWWU/Wacisland)。
+如果 Wacisland 对你有帮助，欢迎在 GitHub 点亮 [Star](https://github.com/GEORGEWWWU/Wacisland)。
 
 </div>
