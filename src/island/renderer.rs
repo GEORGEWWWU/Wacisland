@@ -1282,12 +1282,12 @@ impl IslandRenderer {
 
     pub fn weather_vfx_snapshot(
         &self,
-    ) -> (
+    ) -> Option<(
         crate::weather_vfx::WeatherScene,
         crate::weather_vfx::WeatherScene,
         f32,
         crate::weather_vfx::WeatherSurfaceState,
-    ) {
+    )> {
         self.widget_renderer.weather_vfx_snapshot()
     }
 

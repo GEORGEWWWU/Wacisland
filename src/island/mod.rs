@@ -4002,43 +4002,44 @@ impl IslandWindow {
             && passthrough_opacity > 0.01
             && displayed_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
-            && morph_t > 0.25
+            && morph_t > 0.42
         {
-            let mf = ((morph_t - 0.25) / 0.55).clamp(0.0, 1.0);
+            let mf = ((morph_t - 0.42) / 0.48).clamp(0.0, 1.0);
             let smooth_mf = mf * mf * (3.0 - 2.0 * mf);
             (smooth_mf * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
         } else {
             0.0
         };
         if weather_vfx_intensity > 0.01 {
-            let weather_snap = &self.widget_monitor.snapshot().weather;
-            let (vfx_from, vfx_to, vfx_blend, vfx_surface) = self.renderer.weather_vfx_snapshot();
-            let (sr_mins, ss_mins) = (
-                weather_snap.sunrise_mins.unwrap_or(360.0),
-                weather_snap.sunset_mins.unwrap_or(1080.0),
-            );
-            let target_px = unsafe { self.target_bitmap.GetPixelSize() };
-            unsafe { self.dc.SetTarget(None) };
-            let _ = self.weather_vfx.apply_to_swap_chain(
-                gpu,
-                &self.swap_chain,
-                target_px.width,
-                target_px.height,
-                self.dpi,
-                pill,
-                corner_r,
-                self.created_at.elapsed().as_secs_f32(),
-                weather_vfx_intensity,
-                cfg.is_dark_effective(),
-                vfx_from,
-                vfx_to,
-                vfx_blend,
-                vfx_surface,
-                sr_mins,
-                ss_mins,
-                weather_snap.utc_offset_secs,
-            );
-            unsafe { self.dc.SetTarget(&self.target_bitmap) };
+            if let Some((vfx_from, vfx_to, vfx_blend, vfx_surface)) = self.renderer.weather_vfx_snapshot() {
+                let weather_snap = &self.widget_monitor.snapshot().weather;
+                let (sr_mins, ss_mins) = (
+                    weather_snap.sunrise_mins.unwrap_or(360.0),
+                    weather_snap.sunset_mins.unwrap_or(1080.0),
+                );
+                let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+                unsafe { self.dc.SetTarget(None) };
+                let _ = self.weather_vfx.apply_to_swap_chain(
+                    gpu,
+                    &self.swap_chain,
+                    target_px.width,
+                    target_px.height,
+                    self.dpi,
+                    pill,
+                    corner_r,
+                    self.created_at.elapsed().as_secs_f32(),
+                    weather_vfx_intensity,
+                    cfg.is_dark_effective(),
+                    vfx_from,
+                    vfx_to,
+                    vfx_blend,
+                    vfx_surface,
+                    sr_mins,
+                    ss_mins,
+                    weather_snap.utc_offset_secs,
+                );
+                unsafe { self.dc.SetTarget(&self.target_bitmap) };
+            }
         } else if self.weather_vfx.is_active() {
             self.weather_vfx.release_resources();
             self.renderer.reset_weather_vfx_transition();

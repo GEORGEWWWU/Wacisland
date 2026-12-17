@@ -17,7 +17,7 @@ SamplerState src_samp : register(s0);
 
 struct VfxCtx {
     float3 rgb; float out_a; float2 base_uv, dip_pos, pill_sz, uv_n;
-    float aspect, d_in, dpi_scale, fade, bg_protect, t;
+    float aspect, d_in, dpi_scale, fade, surf_fade, bg_protect, t;
 };
 
 static const float2x2 FBM_ROT = float2x2(0.80, -0.60, 0.60, 0.80);
@@ -137,6 +137,15 @@ float static_bead(float2 p, float t, float cs, float cut, float sd) {
     float2 rnd; float2 d = cell_delta(p, float2(cs, cs), 0.52, float2(sd * 19.3, sd * 31.7), rnd);
     if (rnd.x < cut) return 0.0;
     return smoothstep(1.0, 0.12, length(float2(d.x, d.y * 0.88)) / ((1.15 + 1.35 * rnd.y) * (0.86 + 0.14 * sin(t * (0.55 + rnd.y * 0.7) + rnd.x * 18.0)))) * 0.62;
+}
+
+float residual_bead(float2 p, float t, float cs, float cut_dry, float cut_wet, float wet, float sd) {
+    float2 rnd; float2 d = cell_delta(p, float2(cs, cs), 0.52, float2(sd * 19.3, sd * 31.7), rnd);
+    float thr = lerp(cut_dry, cut_wet, wet);
+    float life = smoothstep(thr, thr + 0.16, rnd.x) * saturate(wet * 1.4);
+    if (life <= 0.005) return 0.0;
+    float rad = (1.15 + 1.35 * rnd.y) * (0.45 + 0.55 * life) * (0.86 + 0.14 * sin(t * (0.55 + rnd.y * 0.7) + rnd.x * 18.0));
+    return smoothstep(1.0, 0.12, length(float2(d.x, d.y * 0.88)) / max(rad, 0.35)) * 0.62 * life;
 }
 
 float rain_h(float2 p, float2 sz, float t, float st) {
@@ -389,8 +398,8 @@ bool init_ctx(float4 pos, out float4 bc, out VfxCtx c) {
     float2 buv = (pos.xy - copy_rect.xy) * copy_rect.zw;
     bc = src_tex.SampleLevel(src_samp, buv, 0);
     c = (VfxCtx)0;
-    float inten = saturate(anim_params.y) * saturate(extra_params.y);
-    if (inten <= 0.001 || bc.a <= 0.001) return false;
+    float card_inten = saturate(anim_params.y);
+    if (card_inten <= 0.001 || bc.a <= 0.001) return false;
     float2 hs = pill_rect.zw * 0.5; float dp = sd_rrect(pos.xy - (pill_rect.xy + hs), hs, copy_bounds.z);
     if (dp > 0.5) return false;
     float ds = max(copy_bounds.w, 0.5), ef = saturate(-dp / (3.2 * ds));
@@ -399,30 +408,30 @@ bool init_ctx(float4 pos, out float4 bc, out VfxCtx c) {
     c.rgb = bc.rgb; c.out_a = bc.a; c.base_uv = buv; c.dip_pos = (pos.xy - pill_rect.xy) / ds;
     c.pill_sz = max(pill_rect.zw / ds, 1.0); c.uv_n = c.dip_pos / c.pill_sz;
     c.aspect = c.pill_sz.x / c.pill_sz.y; c.d_in = max(-dp / ds, 0.0);
-    c.dpi_scale = ds; c.fade = inten * ef; c.t = anim_params.x;
+    c.dpi_scale = ds; c.surf_fade = card_inten * ef; c.fade = c.surf_fade * saturate(extra_params.y); c.t = anim_params.x;
     c.bg_protect = anim_params.z > 0.5 ? smoothstep(0.66, 0.28, lum) : smoothstep(0.20, 0.56, lum);
     return true;
 }
 
-// 全 16 場景統一物理地表過渡疊加（編譯期裁死碼 ＋ [branch] uniform 0 成本跳過 ＋ 邊緣早退）
+// 全 16 場景統一物理地表過渡疊加（獨立 surf_fade 連續渲染不隨轉場熄滅 ＋ 殘留水珠錯峰平滑蒸發）
 float4 apply_surface_overlay(VfxCtx c, float4 res, bool skip_rain, bool skip_snow, bool skip_atmos) {
     float3 col = res.rgb;
     [branch] if (surface.x > 0.015) {
         float wet = saturate(surface.x);
         float p_span = smoothstep(0.5 * (1.0 - wet), 0.5 * (1.0 - wet) + 0.18, 0.5 - abs(c.uv_n.x - 0.5));
-        float bot_film = exp(-max(c.pill_sz.y - c.dip_pos.y, 0.0) * 0.28) * p_span * wet * c.fade;
+        float bot_film = exp(-max(c.pill_sz.y - c.dip_pos.y, 0.0) * 0.28) * p_span * wet * c.surf_fade;
         if (bot_film > 0.002) {
             float sh = 0.78 + 0.22 * sin(c.dip_pos.x * 0.14 - c.t * 1.1);
             col = tint_pm(col, float3(0.46, 0.68, 0.90), bot_film * 0.24 * c.bg_protect, c.out_a);
             col = add_pm(col, float3(0.86, 0.94, 1.0) * (bot_film * sh * 0.22 * lerp(0.35, 1.0, c.bg_protect)), c.out_a);
         }
-        if (!skip_rain) {
+        if (!skip_rain && c.fade > 0.002) {
             float edge_w = smoothstep(0.32, 0.92, c.uv_n.y) * 0.72 + exp(-c.d_in * 0.12) * 0.65;
             if (edge_w > 0.02) {
-                float b = max(static_bead(c.dip_pos, c.t * 0.6, 24.0, lerp(0.88, 0.52, wet), 11.0),
-                              static_bead(c.dip_pos + float2(9.5, 11.0), c.t * 0.5, 16.0, lerp(0.92, 0.68, wet), 23.0) * 0.70) * wet;
-                if (b > 0.02) {
-                    float bm = smoothstep(0.05, 0.55, b) * saturate(edge_w) * c.fade * lerp(0.28, 1.0, c.bg_protect);
+                float b = max(residual_bead(c.dip_pos, c.t * 0.6, 24.0, 0.88, 0.50, wet, 11.0),
+                              residual_bead(c.dip_pos + float2(9.5, 11.0), c.t * 0.5, 16.0, 0.92, 0.64, wet, 23.0) * 0.70);
+                if (b > 0.015) {
+                    float bm = smoothstep(0.04, 0.52, b) * saturate(edge_w) * c.fade * lerp(0.28, 1.0, c.bg_protect);
                     col = add_pm(col, float3(0.90, 0.96, 1.0) * (bm * 0.26), c.out_a);
                 }
             }
@@ -431,7 +440,7 @@ float4 apply_surface_overlay(VfxCtx c, float4 res, bool skip_rain, bool skip_sno
     if (!skip_snow) {
         [branch] if (surface.y > 0.015) {
             float sn = saturate(surface.y);
-            float eb = smoothstep(10.0 * sn + 1.5, 0.0, c.d_in) * sn * c.fade * lerp(0.32, 1.0, c.bg_protect);
+            float eb = smoothstep(10.0 * sn + 1.5, 0.0, c.d_in) * sn * c.surf_fade * lerp(0.32, 1.0, c.bg_protect);
             if (eb > 0.005) {
                 float cv = vnoise(c.dip_pos * 0.32 + float2(3.1, 7.4));
                 float fm = smoothstep(0.32, 0.85, eb + (cv - 0.5) * 0.45) * eb;
@@ -443,11 +452,11 @@ float4 apply_surface_overlay(VfxCtx c, float4 res, bool skip_rain, bool skip_sno
     if (!skip_atmos) {
         [branch] if (surface.z > 0.02) {
             float ms = saturate(surface.z);
-            float mf = smoothstep(0.42, 1.0, c.uv_n.y) * (0.55 + 0.45 * vnoise(float2(c.uv_n.x * c.aspect * 1.4 - c.t * 0.05, c.uv_n.y * 2.2))) * ms * c.fade * c.bg_protect;
+            float mf = smoothstep(0.42, 1.0, c.uv_n.y) * (0.55 + 0.45 * vnoise(float2(c.uv_n.x * c.aspect * 1.4 - c.t * 0.05, c.uv_n.y * 2.2))) * ms * c.surf_fade * c.bg_protect;
             col = tint_pm(col, float3(0.84, 0.90, 0.95), mf * 0.22, c.out_a);
         }
         [branch] if (surface.w > 0.02) {
-            float df = smoothstep(0.52, 1.0, c.uv_n.y) * saturate(surface.w) * c.fade * c.bg_protect;
+            float df = smoothstep(0.52, 1.0, c.uv_n.y) * saturate(surface.w) * c.surf_fade * c.bg_protect;
             col = tint_pm(col, float3(0.82, 0.62, 0.36), df * 0.24, c.out_a);
         }
     }
@@ -456,36 +465,42 @@ float4 apply_surface_overlay(VfxCtx c, float4 res, bool skip_rain, bool skip_sno
 
 float4 ps_clear(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    float4 r = ((int)(anim_params.w + 0.5) == 0) ? eval_clear_day(c) : eval_clear_night(c, extra_params.x);
+    float4 r = c.fade > 0.001 ? (((int)(anim_params.w + 0.5) == 0) ? eval_clear_day(c) : eval_clear_night(c, extra_params.x)) : bc;
     return apply_surface_overlay(c, r, false, false, false);
 }
 
 float4 ps_clouds(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return apply_surface_overlay(c, eval_clouds(c, (int)(anim_params.w + 0.5), extra_params.x), false, false, false);
+    float4 r = c.fade > 0.001 ? eval_clouds(c, (int)(anim_params.w + 0.5), extra_params.x) : bc;
+    return apply_surface_overlay(c, r, false, false, false);
 }
 
 float4 ps_windy(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return apply_surface_overlay(c, eval_windy(c), false, false, false);
+    float4 r = c.fade > 0.001 ? eval_windy(c) : bc;
+    return apply_surface_overlay(c, r, false, false, false);
 }
 
 float4 ps_rain(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return apply_surface_overlay(c, eval_rain_storm(c, extra_params.z, extra_params.w), true, false, false);
+    float4 r = c.fade > 0.001 ? eval_rain_storm(c, extra_params.z, extra_params.w) : bc;
+    return apply_surface_overlay(c, r, true, false, false);
 }
 
 float4 ps_hail(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return apply_surface_overlay(c, eval_hail(c), false, false, false);
+    float4 r = c.fade > 0.001 ? eval_hail(c) : bc;
+    return apply_surface_overlay(c, r, false, false, false);
 }
 
 float4 ps_snow(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return apply_surface_overlay(c, eval_snow(c, extra_params.z), false, true, false);
+    float4 r = c.fade > 0.001 ? eval_snow(c, extra_params.z) : bc;
+    return apply_surface_overlay(c, r, false, true, false);
 }
 
 float4 ps_atmos(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return apply_surface_overlay(c, eval_fog(c, extra_params.w), false, false, true);
+    float4 r = c.fade > 0.001 ? eval_fog(c, extra_params.w) : bc;
+    return apply_surface_overlay(c, r, false, false, true);
 }

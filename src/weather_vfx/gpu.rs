@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use crate::gfx::GpuContext;
 use crate::island::renderer::Rect;
 use crate::logger;
-use super::{blended_gpu_palette, CelestialState, WeatherScene, WeatherSurfaceState};
+use super::{gpu_palette, CelestialState, WeatherScene, WeatherSurfaceState};
 
 const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_vs.cso"));
 const PS_BYTECODES: [&[u8]; 7] = [
@@ -71,14 +71,13 @@ impl WeatherVfxPipeline {
             })
         }
     }
-    /// 僅保留當前活躍族群的 1 支微型 Pixel Shader，切換時即刻釋放舊著色器並提示回收驅動暫存頁。
+    /// 僅保留當前活躍族群的 1 支微型 Pixel Shader，切換時即刻釋放舊著色器（不在動畫中點同步 Trim 避免卡頓）。
     fn ensure_ps(&mut self, gpu: &GpuContext, grp: usize) -> Result<()> {
         if self.ps.as_ref().is_some_and(|(g, _)| *g == grp) { return Ok(()); }
         self.ps = None;
         let ps_bc = crate::gfx::decode_shader_bytecode(PS_BYTECODES[grp])?;
         let ps = unsafe { create_out(|o| gpu.d3d_device.CreatePixelShader(&ps_bc, None, Some(o)))? };
         self.ps = Some((grp, ps));
-        gpu.trim_gpu_memory();
         Ok(())
     }
 }
@@ -169,7 +168,7 @@ impl WeatherVfxEngine {
         }
 
         let (active, fade_mod) = if from == to { (to, 1.0) } else if blend < 0.5 { (from, 1.0 - blend * 2.0) } else { (to, (blend - 0.5) * 2.0) };
-        let pal = blended_gpu_palette(from, to, blend, is_dark);
+        let pal = gpu_palette(active, is_dark);
         let moon = self.cached_moon_phase(anim_time);
         let cel = self.cached_celestial(anim_time, sunrise_mins, sunset_mins, utc_offset_secs, moon).for_scene(active);
         let (intensity_flag, sub_mode) = match active {
@@ -182,6 +181,8 @@ impl WeatherVfxEngine {
             _ => (0.0, 0.0),
         };
         let grp = ps_group(active);
+        let from_grp = ps_group(from);
+        let handoff = |orig_grp: usize| if from != to && blend >= 0.5 && from_grp == orig_grp { fade_mod.clamp(0.0, 1.0) } else { 1.0 };
         let (Some(rtv), Some(copy_tex), Some(copy_srv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.copy_tex.as_ref(), self.copy_srv.as_ref(), self.pipeline.as_mut()) else { return false; };
         if pipe.ensure_ps(gpu, grp).is_err() { return false; }
         let Some((_, ps)) = pipe.ps.as_ref() else { return false; };
@@ -194,7 +195,7 @@ impl WeatherVfxEngine {
             extra_params: [if active.needs_moon() { moon } else { 0.0 }, fade_mod.clamp(0.0, 1.0), intensity_flag, sub_mode],
             sky_top: pal.sky_top, sky_bot: pal.sky_bot, cloud_lo: pal.cloud_lo, cloud_hi: pal.cloud_hi, accent_col: pal.accent, cloud_cfg: pal.cloud_cfg,
             celestial: cel,
-            surface: [surface.wetness, surface.snow_cover, surface.mist_linger, surface.dust_cover],
+            surface: [surface.wetness, surface.snow_cover * handoff(5), surface.mist_linger * handoff(6), surface.dust_cover * handoff(6)],
         };
         let src_box = D3D11_BOX { left: sc.left as u32, top: sc.top as u32, front: 0, right: sc.right as u32, bottom: sc.bottom as u32, back: 1 };
         let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: canvas_w as f32, Height: canvas_h as f32, MinDepth: 0.0, MaxDepth: 1.0 };

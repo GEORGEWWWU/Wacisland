@@ -358,6 +358,10 @@ impl WeatherTransition {
         Self { from: WeatherScene::ClearDay, to: WeatherScene::ClearDay, start_t: 0.0, last_t: 0.0, blend: 1.0, init: false, last_prev_hint: None, surface: WeatherSurfaceState::ZERO }
     }
     #[inline] pub fn reset_for_expand(&mut self) { self.init = false; }
+    #[inline] pub fn active_state(&self) -> Option<(WeatherScene, WeatherScene, f32, WeatherSurfaceState)> {
+        self.init.then_some((self.from, self.to, self.blend, self.surface))
+    }
+    #[cfg(test)]
     #[inline] pub fn current_state(&self) -> (WeatherScene, WeatherScene, f32, WeatherSurfaceState) { (self.from, self.to, self.blend, self.surface) }
 
     pub fn update_with_context(
@@ -402,7 +406,6 @@ impl WeatherTransition {
 
 #[inline] fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 #[inline] fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)] }
-#[inline] fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] { [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t), lerp(a[3], b[3], t)] }
 
 pub fn blended_sky_backdrop(from: WeatherScene, to: WeatherScene, blend: f32, is_dark: bool) -> SkyStop {
     let (a, b) = (SKY_BACKDROPS[from as usize][usize::from(is_dark)], SKY_BACKDROPS[to as usize][usize::from(is_dark)]);
@@ -411,15 +414,10 @@ pub fn blended_sky_backdrop(from: WeatherScene, to: WeatherScene, blend: f32, is
     }
 }
 
-pub fn blended_gpu_palette(from: WeatherScene, to: WeatherScene, blend: f32, is_dark: bool) -> GpuPalette {
-    let (a, b) = (GPU_PALETTES[from as usize][usize::from(is_dark)], GPU_PALETTES[to as usize][usize::from(is_dark)]);
-    if from == to || blend >= 0.999 { b } else {
-        GpuPalette {
-            sky_top: lerp4(a.sky_top, b.sky_top, blend), sky_bot: lerp4(a.sky_bot, b.sky_bot, blend),
-            cloud_lo: lerp4(a.cloud_lo, b.cloud_lo, blend), cloud_hi: lerp4(a.cloud_hi, b.cloud_hi, blend),
-            accent: lerp4(a.accent, b.accent, blend), cloud_cfg: lerp4(a.cloud_cfg, b.cloud_cfg, blend),
-        }
-    }
+/// 依當前活躍 GPU 場景直接查表取得純淨色盤與恆定雲速，避免跨場景插值 `cloud_cfg` 乘以大 `t` 引發背景暴閃與色盤污染。
+#[inline]
+pub fn gpu_palette(scene: WeatherScene, is_dark: bool) -> GpuPalette {
+    GPU_PALETTES[scene as usize][usize::from(is_dark)]
 }
 
 #[inline] fn resolve_weather_is_day(live_is_day: bool, icon: WeatherIcon) -> bool {
@@ -493,17 +491,20 @@ mod tests {
 
         // 驗證 15 秒內所有核心物理轉場完成且中段可見，且每次收合重展開會重播一次
         let mut tr_exp = WeatherTransition::new();
+        assert!(tr_exp.active_state().is_none());
         let (_, _, _, s0) = tr_exp.update_with_context(WeatherScene::ClearDay, 1.0, Some(WeatherScene::Rain), 20.0);
-        assert!(s0.wetness > 0.65);
+        assert!(tr_exp.active_state().is_some() && s0.wetness > 0.65);
         for i in 1..=150 {
             tr_exp.update_with_context(WeatherScene::ClearDay, 1.0 + i as f32 * 0.1, Some(WeatherScene::Rain), 20.0);
         }
         assert!(tr_exp.current_state().3.wetness < 0.05, "Rain->ClearDay should dry within 15s");
-        // 收合後重新展開應重播一次演出
+        // 收合後重新展開應重播一次演出，且重置期間 active_state() 為 None 防首幀閃錯場景
         tr_exp.reset_for_expand();
+        assert!(tr_exp.active_state().is_none());
         let (f_re, to_re, b_re, s_re) = tr_exp.update_with_context(WeatherScene::ClearDay, 20.0, Some(WeatherScene::Rain), 20.0);
         assert_eq!((f_re, to_re), (WeatherScene::Rain, WeatherScene::ClearDay));
         assert!(b_re == 0.0 && s_re.wetness > 0.65);
+        assert_eq!(gpu_palette(WeatherScene::Cloudy, true).cloud_cfg, GPU_PALETTES[WeatherScene::Cloudy as usize][1].cloud_cfg);
 
         let mut s_rain = WeatherSurfaceState::seeded(WeatherScene::Rain, None);
         for _ in 0..140 { s_rain.step(WeatherScene::Rain, 0.1, 20.0); }

@@ -2696,13 +2696,13 @@ impl WidgetRenderer {
 
     pub fn weather_vfx_snapshot(
         &self,
-    ) -> (
+    ) -> Option<(
         crate::weather_vfx::WeatherScene,
         crate::weather_vfx::WeatherScene,
         f32,
         crate::weather_vfx::WeatherSurfaceState,
-    ) {
-        self.weather_vfx_tr.get().current_state()
+    )> {
+        self.weather_vfx_tr.get().active_state()
     }
 
     pub fn reset_weather_vfx_transition(&self) {

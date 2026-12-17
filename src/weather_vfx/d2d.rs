@@ -184,11 +184,14 @@ pub fn draw_weather_background_vfx(
             if sc == WeatherScene::ClearNight { draw_meteors(&c); } else if sc == WeatherScene::Storm { draw_storm_bolt(&c); }
         }
     });
-    // 強風／沙塵／暴雪平息後殘留微弱餘風漸息
-    if alpha > 0.01 && surface.wind_energy > 0.12
+    // 強風／沙塵／暴雪平息後殘留微弱餘風漸息（平滑淡出，並在原強風退場時依 blend 接棒避免雙重疊加）
+    let wind_fade = ((surface.wind_energy - 0.12) / 0.35).clamp(0.0, 1.0);
+    let wind_handoff = if from != to && matches!(from, WeatherScene::Windy | WeatherScene::Sandstorm | WeatherScene::Blizzard) { blend } else { 1.0 };
+    let linger_a = alpha * surface.wind_energy * 0.65 * wind_fade * wind_handoff;
+    if linger_a > 0.005
         && !matches!(to, WeatherScene::Windy | WeatherScene::Sandstorm | WeatherScene::Blizzard)
     {
-        let c = DrawCtx { dc, brush, stroke, pill, is_dark, alpha: alpha * surface.wind_energy * 0.65, t };
+        let c = DrawCtx { dc, brush, stroke, pill, is_dark, alpha: linger_a, t };
         let linger_wind = ps(PKind::Wind, 8, 73, 125.0, 55.0, 18.0, 18.0, 0.18, 0.0, 0.75, [0.86, 0.94, 1.0], [0.22, 0.44, 0.62], 0.22, 0.18);
         unsafe { draw_particles(&c, &linger_wind); }
     }
@@ -397,7 +400,7 @@ pub fn draw_weather_foreground_vfx(
 
     if alpha > 0.008 && surface.has_residual_effects() {
         let c = DrawCtx { dc, brush, stroke, pill, is_dark, alpha, t };
-        unsafe { draw_surface_transitions(&c, &ledges, to, surface); }
+        unsafe { draw_surface_transitions(&c, &ledges, from, to, blend, surface); }
     }
 }
 
@@ -427,7 +430,7 @@ unsafe fn draw_snow_mounds(
 }
 
 /// 繪製全 16 種天氣的物理地表累積與消散過渡（全批次 SetColor、零堆配置）。
-unsafe fn draw_surface_transitions(c: &DrawCtx<'_>, ledges: &[UiLedge; 3], active: WeatherScene, s: WeatherSurfaceState) {
+unsafe fn draw_surface_transitions(c: &DrawCtx<'_>, ledges: &[UiLedge; 3], from: WeatherScene, active: WeatherScene, blend: f32, s: WeatherSurfaceState) {
     // 1. 積水帶（雨中增寬加深＋漣漪；雨停收縮變乾＋晴天蒸散微光）
     if s.wetness > 0.02 {
         let w = s.wetness.clamp(0.0, 1.0);
@@ -474,13 +477,17 @@ unsafe fn draw_surface_transitions(c: &DrawCtx<'_>, ledges: &[UiLedge; 3], activ
         }
     }
 
-    // 2. 雪停後殘留積雪慢慢融化（共用批次繪製）＋ 融雪垂滴
+    // 2. 雪停後殘留積雪慢慢融化（由原雪丘依 blend 平滑接棒，同網格參數避免雙層重影）＋ 融雪垂滴
     if !active.is_precipitating_snow() && s.snow_cover > 0.02 {
-        let sn = s.snow_cover.clamp(0.0, 1.0);
-        let (rgb, ba) = (c.rgb([0.95, 0.98, 1.0], [0.96, 0.99, 1.0]), c.a(0.56, 0.62) * sn);
-        for (li, &l) in ledges.iter().enumerate() {
-            let cnt = (((l.x2 - l.x1).max(20.0) / 26.0) as usize).clamp(4, 11);
-            draw_snow_mounds(c, li, l, cnt, 0.28, 3.0, 4.8, 0.0, sn, rgb, ba, true);
+        let snow_handoff = if from != active && from.is_precipitating_snow() { blend } else { 1.0 };
+        if snow_handoff > 0.01 {
+            let sn = s.snow_cover.clamp(0.0, 1.0);
+            let sc_ctx = DrawCtx { alpha: c.alpha * snow_handoff, ..*c };
+            let (rgb, ba) = (sc_ctx.rgb([0.95, 0.98, 1.0], [0.96, 0.99, 1.0]), sc_ctx.a(0.56, 0.62) * sn);
+            for (li, &l) in ledges.iter().enumerate() {
+                let cnt = (((l.x2 - l.x1).max(20.0) / 22.0) as usize).clamp(4, 14);
+                draw_snow_mounds(&sc_ctx, li, l, cnt, 0.24, 3.6, 5.2, 0.0, sn, rgb, ba, true);
+            }
         }
     }
     if s.melt_drip > 0.05 {
