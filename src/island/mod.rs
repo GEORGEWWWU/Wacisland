@@ -1360,58 +1360,27 @@ impl IslandWindow {
         }
     }
 
-    #[inline]
-    fn effective_mouse_passthrough(&self, cfg: &AppConfig) -> bool {
-        cfg.mouse_passthrough || self.game_mode_active
-    }
-
-    pub fn refresh_fullscreen_immediate(&mut self, cfg: &AppConfig) {
-        self.fullscreen_last_checked = None;
-        self.refresh_fullscreen(cfg);
-    }
+    fn effective_mouse_passthrough(&self, cfg: &AppConfig) -> bool { cfg.mouse_passthrough || self.game_mode_active }
+    pub fn refresh_fullscreen_immediate(&mut self, cfg: &AppConfig) { self.fullscreen_last_checked = None; self.refresh_fullscreen(cfg); }
 
     pub fn refresh_fullscreen(&mut self, cfg: &AppConfig) {
+        use crate::config::FullscreenBehavior as FB;
         let now = Instant::now();
-        let behavior = cfg.fullscreen_behavior;
-        let (blocked, game_active) = if behavior == crate::config::FullscreenBehavior::Off {
-            self.fullscreen_last_checked = None;
-            self.game_mode_detector.clear_cache();
-            (false, false)
-        } else if self
-            .fullscreen_last_checked
-            .is_none_or(|last| now - last >= Duration::from_millis(200))
-        {
+        let (blocked, game_active) = if cfg.fullscreen_behavior == FB::Off {
+            self.fullscreen_last_checked = None; self.game_mode_detector.clear_cache(); (false, false)
+        } else if self.fullscreen_last_checked.is_none_or(|last| now - last >= Duration::from_millis(200)) {
             self.fullscreen_last_checked = Some(now);
-            match behavior {
-                crate::config::FullscreenBehavior::HideAll => {
-                    self.game_mode_detector.clear_cache();
-                    (crate::desktop::fullscreen_on_island_monitor(self.hwnd), false)
-                }
-                crate::config::FullscreenBehavior::GameMode => (
-                    false,
-                    self.game_mode_detector
-                        .is_game_active(self.hwnd, &cfg.game_mode_processes),
-                ),
-                crate::config::FullscreenBehavior::Off => (false, false),
+            match cfg.fullscreen_behavior {
+                FB::HideAll => { self.game_mode_detector.clear_cache(); (crate::desktop::fullscreen_on_island_monitor(self.hwnd), false) }
+                FB::GameMode => (false, self.game_mode_detector.is_game_active(self.hwnd, &cfg.game_mode_processes)),
+                FB::Off => (false, false),
             }
-        } else {
-            return;
-        };
-        if blocked != self.fullscreen_blocked {
-            self.fullscreen_blocked = blocked;
-            self.dirty = true;
-        }
+        } else { return; };
+        if blocked != self.fullscreen_blocked { self.fullscreen_blocked = blocked; self.dirty = true; }
         if game_active != self.game_mode_active {
             self.game_mode_active = game_active;
-            if game_active {
-                let (exe, reason) = self.game_mode_detector.last_match();
-                logger::info(
-                    "ISLAND",
-                    &format!("Game mode passthrough activated (exe={exe}, reason={reason})"),
-                );
-            } else {
-                logger::info("ISLAND", "Game mode passthrough deactivated");
-            }
+            let (exe, reason) = self.game_mode_detector.last_match();
+            logger::info("ISLAND", &if game_active { format!("Game mode passthrough activated (exe={exe}, reason={reason})") } else { "Game mode passthrough deactivated".into() });
             self.dirty = true;
         }
         self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
@@ -2014,9 +1983,7 @@ impl IslandWindow {
             self.passthrough_target = 1.0;
             self.dirty = true;
         }
-        if self.game_mode_active {
-            return;
-        }
+        if self.game_mode_active { return; }
 
         if self.active_banner.is_some() {
             self.hover_enter_at = None;

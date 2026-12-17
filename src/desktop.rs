@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::core::{s, Result, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, ERROR_FILENAME_EXCED_RANGE, ERROR_FILE_NOT_FOUND, E_NOTIMPL, HINSTANCE,
-    HWND, LPARAM, RECT, WPARAM,
+    BOOL, ERROR_FILENAME_EXCED_RANGE, ERROR_FILE_NOT_FOUND, E_NOTIMPL, HINSTANCE, HWND, LPARAM,
+    RECT, WPARAM,
 };
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -17,24 +18,22 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, EnumWindows, GetClassNameW, GetClipCursor, GetDesktopWindow,
-    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SetWindowDisplayAffinity, SetWindowPos, EVENT_SYSTEM_DESKTOPSWITCH,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_SWITCHEND, GWL_EXSTYLE,
-    GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_EX_TOPMOST, WS_THICKFRAME,
+    CreateWindowExW, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetWindowDisplayAffinity, SetWindowPos,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_SWITCHEND, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
 };
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClipCursor, GetWindowTextW, IsZoomed, GWL_STYLE, WS_CAPTION, WS_THICKFRAME};
 
 pub const WM_APP_ZORDER_SYNC: u32 = 0x8000 + 206;
 
@@ -211,136 +210,41 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
     }
 }
 
-/// 兩層前景遊戲偵測器（快取前景進程檔名，避免 200ms 輪詢重複 OpenProcess）
 #[derive(Default)]
-pub struct GameModeDetector {
-    cached_hwnd: isize,
-    cached_pid: u32,
-    cached_exe: String,
-    last_reason: &'static str,
-}
+pub struct GameModeDetector { cached_hwnd: isize, cached_pid: u32, cached_exe: String, last_reason: &'static str }
 
 impl GameModeDetector {
-    pub fn clear_cache(&mut self) {
-        self.cached_hwnd = 0;
-        self.cached_pid = 0;
-        self.cached_exe.clear();
-        self.last_reason = "";
-    }
+    pub fn clear_cache(&mut self) { self.cached_hwnd = 0; self.cached_pid = 0; self.cached_exe.clear(); self.last_reason = ""; }
+    pub fn last_match(&self) -> (&str, &'static str) { (&self.cached_exe, self.last_reason) }
 
-    pub fn last_match(&self) -> (&str, &'static str) {
-        (self.cached_exe.as_str(), self.last_reason)
-    }
-
-    /// 判斷目前前景視窗是否處於遊戲中：
-    /// 1) 層 2（進程名單）：命中使用者自訂進程即啟用（涵蓋視窗化／模擬器／無邊框／全螢幕）；
-    /// 2) 層 1（自動全螢幕遊戲）：獨佔 D3D 全螢幕，或靈動島所在螢幕的無邊框全螢幕，
-    ///    並排除一般最大化視窗（防自動隱藏工作列／無工作列副螢幕／Electron 最大化誤判）
-    ///    與常見瀏覽器／通訊／影音／開發／啟動器程式。
-    /// 只要焦點切換離開該遊戲視窗，立即回傳 false。
+    /// 兩層前景遊戲偵測：層 2 命中使用者名單即啟用；層 1 偵測獨佔 D3D 或非最大化無邊框全螢幕（排除常見非遊戲軟體）。
     pub fn is_game_active(&mut self, island: HWND, custom_processes: &str) -> bool {
         self.last_reason = "";
         unsafe {
-            let foreground = GetForegroundWindow();
-            if foreground.is_invalid()
-                || foreground == GetDesktopWindow()
-                || foreground == GetShellWindow()
-                || IsIconic(foreground).as_bool()
-            {
-                return false;
-            }
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() || fg == GetDesktopWindow() || fg == GetShellWindow() || IsIconic(fg).as_bool() { return false; }
             let mut pid = 0u32;
-            GetWindowThreadProcessId(foreground, Some(&mut pid));
-            if pid == 0 || pid == std::process::id() {
-                return false;
-            }
-            let fg_class = ClassNameBuf::from_hwnd(foreground);
-            if is_desktop_host_class_buf(&fg_class)
-                || is_taskbar_class_buf(&fg_class)
-                || is_shell_flyout_class_buf(&fg_class)
-            {
-                return false;
-            }
-            let mut cloaked = 0u32;
-            if DwmGetWindowAttribute(
-                foreground,
-                DWMWA_CLOAKED,
-                (&mut cloaked as *mut u32).cast(),
-                4,
-            )
-            .is_ok()
-                && cloaked != 0
-            {
-                return false;
-            }
-
-            let fg_key = foreground.0 as isize;
-            if self.cached_hwnd != fg_key || self.cached_pid != pid {
-                self.cached_hwnd = fg_key;
-                self.cached_pid = pid;
-                self.cached_exe.clear();
-                query_process_exe_basename(pid, &mut self.cached_exe);
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == 0 || pid == std::process::id() || is_shell_or_cloaked_window(fg) { return false; }
+            if self.cached_hwnd != fg.0 as isize || self.cached_pid != pid {
+                self.cached_hwnd = fg.0 as isize; self.cached_pid = pid; self.cached_exe.clear();
+                query_process_exe_basename(pid, &mut self.cached_exe, true);
             }
             let exe = self.cached_exe.as_str();
-
-            // 層 2：自訂進程名單（精準涵蓋視窗化與模擬器遊戲）
-            if !exe.is_empty() && crate::config::matches_game_process_list(custom_processes, exe) {
-                self.last_reason = "custom_list";
-                return true;
-            }
-
-            // 層 1：靈動島所在螢幕的全螢幕遊戲自動偵測
-            let island_monitor = MonitorFromWindow(island, MONITOR_DEFAULTTONULL);
-            let fg_monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL);
-            if island_monitor.is_invalid() || island_monitor != fg_monitor {
+            if !exe.is_empty() && crate::config::matches_game_process_list(custom_processes, exe) { self.last_reason = "custom_list"; return true; }
+            let (island_mon, fg_mon) = (MonitorFromWindow(island, MONITOR_DEFAULTTONULL), MonitorFromWindow(fg, MONITOR_DEFAULTTONULL));
+            if island_mon.is_invalid() || island_mon != fg_mon || is_maximized_framed_style(IsZoomed(fg).as_bool(), GetWindowLongW(fg, GWL_STYLE) as u32) { return false; }
+            let non_game = is_non_game_fullscreen_exe(exe);
+            if SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) {
+                if !non_game { self.last_reason = "d3d_fullscreen"; return true; }
                 return false;
             }
-            if is_maximized_framed_window(foreground) {
-                // 一般最大化桌面視窗（含自動隱藏工作列／副螢幕無工作列／Electron 自繪無邊框最大化）
-                // 不視為無邊框全螢幕遊戲；若確為最大化視窗化遊戲可由層 2 名單覆蓋
-                return false;
-            }
-            if SHQueryUserNotificationState()
-                .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
-            {
-                if !is_non_game_fullscreen_exe(exe) {
-                    self.last_reason = "d3d_fullscreen";
-                    return true;
-                }
-                return false;
-            }
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetMonitorInfoW(island_monitor, &mut info).as_bool() {
-                return false;
-            }
-            let mut frame = RECT::default();
-            if DwmGetWindowAttribute(
-                foreground,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                (&mut frame as *mut RECT).cast(),
-                std::mem::size_of::<RECT>() as u32,
-            )
-            .is_err()
-                && GetWindowRect(foreground, &mut frame).is_err()
-            {
-                return false;
-            }
-            if !covers_monitor(frame, info.rcMonitor) {
-                return false;
-            }
-            if is_non_game_fullscreen_exe(exe) {
-                // 瀏覽器／通訊／影音等非遊戲程式全螢幕（如 YouTube / Discord 直播 / PotPlayer）
-                // 預設不誤觸，僅在明確鎖鼠於視窗子區域（如雲端遊戲／網頁 FPS）時才視為遊戲
+            let (mut info, mut frame) = (MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() }, RECT::default());
+            let ok_frame = DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut frame as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_ok() || GetWindowRect(fg, &mut frame).is_ok();
+            if !GetMonitorInfoW(island_mon, &mut info).as_bool() || !ok_frame || !covers_monitor(frame, info.rcMonitor) { return false; }
+            if non_game {
                 let mut clip = RECT::default();
-                if GetClipCursor(&mut clip).is_ok()
-                    && is_cursor_strictly_confined(clip, info.rcMonitor)
-                {
-                    self.last_reason = "cursor_confined";
-                    return true;
-                }
+                if GetClipCursor(&mut clip).is_ok() && is_cursor_strictly_confined(clip, info.rcMonitor) { self.last_reason = "cursor_confined"; return true; }
                 return false;
             }
             self.last_reason = "borderless_fullscreen";
@@ -349,251 +253,71 @@ impl GameModeDetector {
     }
 }
 
-fn query_process_exe_basename(pid: u32, out: &mut String) {
-    query_process_exe_basename_cased(pid, out, true);
+unsafe fn is_shell_or_cloaked_window(hwnd: HWND) -> bool {
+    let cls = ClassNameBuf::from_hwnd(hwnd);
+    let mut cloaked = 0u32;
+    is_desktop_host_class_buf(&cls) || is_taskbar_class_buf(&cls) || is_shell_flyout_class_buf(&cls)
+        || (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok() && cloaked != 0)
 }
 
-fn query_process_exe_basename_cased(pid: u32, out: &mut String, lowercase: bool) {
+fn query_process_exe_basename(pid: u32, out: &mut String, lowercase: bool) {
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return;
-        };
-        let mut buf = [0u16; 260];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if !ok || len == 0 {
-            return;
-        }
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return; };
+        let (mut buf, mut len) = ([0u16; 260], 260u32);
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 { return; }
         let slice = &buf[..len as usize];
-        let start = slice
-            .iter()
-            .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
-            .map_or(0, |i| i + 1);
-        for ch in std::char::decode_utf16(slice[start..].iter().copied()) {
-            if let Ok(c) = ch {
-                out.push(if lowercase { c.to_ascii_lowercase() } else { c });
-            }
-        }
+        let start = slice.iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16).map_or(0, |i| i + 1);
+        for c in std::char::decode_utf16(slice[start..].iter().copied()).flatten() { out.push(if lowercase { c.to_ascii_lowercase() } else { c }); }
     }
 }
 
-/// 枚舉目前正在執行的頂層可見視窗進程，供設定頁遊戲進程名單快速勾選（按需掃描，不常駐記憶體）
 pub fn enumerate_running_window_processes() -> Vec<(String, String)> {
+    const IGNORED: &[&str] = &["explorer.exe", "applicationframehost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "textinputhost.exe", "lockapp.exe", "systemsettings.exe"];
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return BOOL(1);
-        }
-        let mut pid = 0u32;
+        if !IsWindowVisible(hwnd).as_bool() || is_shell_or_cloaked_window(hwnd) { return BOOL(1); }
+        let (mut pid, mut tbuf) = (0u32, [0u16; 96]);
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == std::process::id() {
-            return BOOL(1);
-        }
-        let cls = ClassNameBuf::from_hwnd(hwnd);
-        if is_desktop_host_class_buf(&cls)
-            || is_taskbar_class_buf(&cls)
-            || is_shell_flyout_class_buf(&cls)
-        {
-            return BOOL(1);
-        }
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok()
-            && cloaked != 0
-        {
-            return BOOL(1);
-        }
-        let mut title_buf = [0u16; 96];
-        let title_len = GetWindowTextW(hwnd, &mut title_buf);
-        if title_len <= 0 {
-            return BOOL(1);
-        }
-        let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
-        let title = title.trim();
-        if title.is_empty() {
-            return BOOL(1);
-        }
-        let mut exe = String::new();
-        query_process_exe_basename_cased(pid, &mut exe, false);
-        if exe.is_empty() {
-            return BOOL(1);
-        }
-        let lower = exe.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "explorer.exe"
-                | "applicationframehost.exe"
-                | "shellexperiencehost.exe"
-                | "startmenuexperiencehost.exe"
-                | "searchhost.exe"
-                | "textinputhost.exe"
-                | "lockapp.exe"
-                | "systemsettings.exe"
-        ) {
-            return BOOL(1);
-        }
+        let tlen = GetWindowTextW(hwnd, &mut tbuf);
+        if pid == 0 || pid == std::process::id() || tlen <= 0 { return BOOL(1); }
+        let (title_raw, mut exe) = (String::from_utf16_lossy(&tbuf[..tlen as usize]), String::new());
+        let title = title_raw.trim();
+        query_process_exe_basename(pid, &mut exe, false);
+        if title.is_empty() || exe.is_empty() || IGNORED.iter().any(|s| s.eq_ignore_ascii_case(&exe)) { return BOOL(1); }
         let out = &mut *(lparam.0 as *mut Vec<(String, String)>);
-        if out.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&exe)) {
-            return BOOL(1);
+        if !out.iter().any(|(e, _)| e.eq_ignore_ascii_case(&exe)) {
+            let short = if title.chars().count() > 16 { format!("{}…", title.chars().take(15).collect::<String>()) } else { title.into() };
+            out.push((exe.clone(), format!("{short} ({exe})")));
         }
-        let short_title: String = if title.chars().count() > 16 {
-            let mut s: String = title.chars().take(15).collect();
-            s.push('…');
-            s
-        } else {
-            title.to_string()
-        };
-        let label = format!("{short_title} ({exe})");
-        out.push((exe, label));
         BOOL(1)
     }
-
     let mut items: Vec<(String, String)> = Vec::new();
-    unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut items as *mut Vec<(String, String)>) as isize));
-    }
+    unsafe { let _ = EnumWindows(Some(enum_proc), LPARAM((&mut items as *mut Vec<(String, String)>) as isize)); }
     items.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
     items.truncate(16);
     items
 }
 
-fn is_maximized_framed_style(zoomed: bool, style: u32) -> bool {
-    if !zoomed {
-        return false;
-    }
-    let caption = WS_CAPTION.0;
-    let thickframe = WS_THICKFRAME.0;
-    (style & caption) == caption || (style & thickframe) != 0
-}
-
-unsafe fn is_maximized_framed_window(hwnd: HWND) -> bool {
-    if !IsZoomed(hwnd).as_bool() {
-        return false;
-    }
-    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-    is_maximized_framed_style(true, style)
-}
+fn is_maximized_framed_style(zoomed: bool, style: u32) -> bool { zoomed && ((style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0) }
 
 fn is_non_game_fullscreen_exe(exe_lower: &str) -> bool {
-    matches!(
-        exe_lower,
-        // 瀏覽器
-        "chrome.exe"
-            | "msedge.exe"
-            | "firefox.exe"
-            | "brave.exe"
-            | "opera.exe"
-            | "vivaldi.exe"
-            | "arc.exe"
-            | "360chrome.exe"
-            | "360chromex.exe"
-            | "360se.exe"
-            | "qqbrowser.exe"
-            // 通訊與會議（含語音／螢幕分享全螢幕）
-            | "discord.exe"
-            | "discordptb.exe"
-            | "discordcanary.exe"
-            | "qq.exe"
-            | "weixin.exe"
-            | "wechat.exe"
-            | "telegram.exe"
-            | "line.exe"
-            | "slack.exe"
-            | "teams.exe"
-            | "ms-teams.exe"
-            | "zoom.exe"
-            | "feishu.exe"
-            | "lark.exe"
-            | "dingtalk.exe"
-            | "kook.exe"
-            | "oopz.exe"
-            | "ts3client_win64.exe"
-            | "teamspeak-client.exe"
-            // 影音與串流播放
-            | "potplayermini64.exe"
-            | "potplayermini.exe"
-            | "vlc.exe"
-            | "mpv.exe"
-            | "mpc-hc64.exe"
-            | "mpc-be64.exe"
-            | "video.ui.exe"
-            | "microsoft.media.player.exe"
-            | "bilibili.exe"
-            | "iqiyi.exe"
-            | "qqlive.exe"
-            | "youkumedia.exe"
-            | "kodi.exe"
-            | "plex.exe"
-            | "obs64.exe"
-            // 音樂播放器
-            | "spotify.exe"
-            | "cloudmusic.exe"
-            | "qqmusic.exe"
-            | "kugou.exe"
-            | "lx-music-desktop.exe"
-            | "applemusic.exe"
-            // 開發與筆記工具
-            | "code.exe"
-            | "cursor.exe"
-            | "antigravity.exe"
-            | "windsurf.exe"
-            | "devenv.exe"
-            | "idea64.exe"
-            | "pycharm64.exe"
-            | "webstorm64.exe"
-            | "clion64.exe"
-            | "rustrover64.exe"
-            | "goland64.exe"
-            | "rider64.exe"
-            | "windowsterminal.exe"
-            | "wezterm-gui.exe"
-            | "alacritty.exe"
-            | "obsidian.exe"
-            | "notion.exe"
-            // 遊戲啟動器本體（非遊戲進程）
-            | "steam.exe"
-            | "steamwebhelper.exe"
-            | "epicgameslauncher.exe"
-            | "battle.net.exe"
-            | "riotclientux.exe"
-            | "riotclientservices.exe"
-            | "eadesktop.exe"
-            | "upc.exe"
-            | "hoyoplay.exe"
-            // 辦公、遠端桌面與系統（保留 Parsec / Moonlight 等串流遊戲工具不排除）
-            | "powerpnt.exe"
-            | "winword.exe"
-            | "excel.exe"
-            | "wps.exe"
-            | "wpp.exe"
-            | "mstsc.exe"
-            | "anydesk.exe"
-            | "teamviewer.exe"
-            | "todesk.exe"
-            | "sunloginclient.exe"
-            | "explorer.exe"
-            | "photos.exe"
-            | "applicationframehost.exe"
-    )
+    // 常見非遊戲全螢幕程式（保留 Parsec / Moonlight 等串流遊戲工具不排除）
+    const EXES: &[&str] = &[
+        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe", "360chrome.exe", "360chromex.exe", "360se.exe", "qqbrowser.exe",
+        "discord.exe", "discordptb.exe", "discordcanary.exe", "qq.exe", "weixin.exe", "wechat.exe", "telegram.exe", "line.exe", "slack.exe", "teams.exe", "ms-teams.exe", "zoom.exe", "feishu.exe", "lark.exe", "dingtalk.exe", "kook.exe", "oopz.exe", "ts3client_win64.exe", "teamspeak-client.exe",
+        "potplayermini64.exe", "potplayermini.exe", "vlc.exe", "mpv.exe", "mpc-hc64.exe", "mpc-be64.exe", "video.ui.exe", "microsoft.media.player.exe", "bilibili.exe", "iqiyi.exe", "qqlive.exe", "youkumedia.exe", "kodi.exe", "plex.exe", "obs64.exe",
+        "spotify.exe", "cloudmusic.exe", "qqmusic.exe", "kugou.exe", "lx-music-desktop.exe", "applemusic.exe",
+        "code.exe", "cursor.exe", "antigravity.exe", "windsurf.exe", "devenv.exe", "idea64.exe", "pycharm64.exe", "webstorm64.exe", "clion64.exe", "rustrover64.exe", "goland64.exe", "rider64.exe", "windowsterminal.exe", "wezterm-gui.exe", "alacritty.exe", "obsidian.exe", "notion.exe",
+        "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "battle.net.exe", "riotclientux.exe", "riotclientservices.exe", "eadesktop.exe", "upc.exe", "hoyoplay.exe",
+        "powerpnt.exe", "winword.exe", "excel.exe", "wps.exe", "wpp.exe", "mstsc.exe", "anydesk.exe", "teamviewer.exe", "todesk.exe", "sunloginclient.exe", "explorer.exe", "photos.exe", "applicationframehost.exe",
+    ];
+    EXES.contains(&exe_lower)
 }
 
-fn is_cursor_strictly_confined(clip: RECT, monitor: RECT) -> bool {
-    let cw = clip.right - clip.left;
-    let ch = clip.bottom - clip.top;
-    let mw = monitor.right - monitor.left;
-    let mh = monitor.bottom - monitor.top;
-    cw > 0
-        && ch > 0
-        && clip.left >= monitor.left
-        && clip.top >= monitor.top
-        && clip.right <= monitor.right
-        && clip.bottom <= monitor.bottom
-        && (cw < mw || ch < mh)
+fn is_cursor_strictly_confined(clip: RECT, mon: RECT) -> bool {
+    let (cw, ch, mw, mh) = (clip.right - clip.left, clip.bottom - clip.top, mon.right - mon.left, mon.bottom - mon.top);
+    cw > 0 && ch > 0 && clip.left >= mon.left && clip.top >= mon.top && clip.right <= mon.right && clip.bottom <= mon.bottom && (cw < mw || ch < mh)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1063,35 +787,10 @@ mod tests {
 
     #[test]
     fn non_game_fullscreen_and_cursor_confinement_classify_accurately() {
-        assert!(is_non_game_fullscreen_exe("chrome.exe"));
-        assert!(is_non_game_fullscreen_exe("discord.exe"));
-        assert!(is_non_game_fullscreen_exe("discordptb.exe"));
-        assert!(is_non_game_fullscreen_exe("code.exe"));
-        assert!(is_non_game_fullscreen_exe("steam.exe"));
-        assert!(is_non_game_fullscreen_exe("potplayermini64.exe"));
-        assert!(is_non_game_fullscreen_exe("powerpnt.exe"));
-        assert!(!is_non_game_fullscreen_exe("genshinimpact.exe"));
-        assert!(!is_non_game_fullscreen_exe("parsec.exe"));
-        assert!(!is_non_game_fullscreen_exe(""));
-
-        // 一般最大化（含 Electron 自繪無邊框）應識別為桌面最大化而非全螢幕遊戲
-        assert!(is_maximized_framed_style(true, WS_CAPTION.0));
-        assert!(is_maximized_framed_style(true, WS_THICKFRAME.0));
-        assert!(is_maximized_framed_style(true, WS_CAPTION.0 | WS_THICKFRAME.0));
-        // 無邊框 WS_POPUP 遊戲（不含完整 WS_CAPTION 與 WS_THICKFRAME）或非最大化不得排除
-        assert!(!is_maximized_framed_style(false, WS_CAPTION.0 | WS_THICKFRAME.0));
-        assert!(!is_maximized_framed_style(true, 0x8000_0000)); // WS_POPUP
-        assert!(!is_maximized_framed_style(true, 0x0080_0000)); // 僅 WS_BORDER，非完整 WS_CAPTION
-
+        assert!(["chrome.exe", "discord.exe", "discordptb.exe", "code.exe", "steam.exe", "potplayermini64.exe", "powerpnt.exe"].iter().all(|e| is_non_game_fullscreen_exe(e)));
+        assert!(["genshinimpact.exe", "parsec.exe", ""].iter().all(|e| !is_non_game_fullscreen_exe(e)));
+        assert!(is_maximized_framed_style(true, WS_CAPTION.0) && is_maximized_framed_style(true, WS_THICKFRAME.0) && !is_maximized_framed_style(false, WS_CAPTION.0 | WS_THICKFRAME.0) && !is_maximized_framed_style(true, 0x8000_0000) && !is_maximized_framed_style(true, 0x0080_0000));
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        assert!(!is_cursor_strictly_confined(mon, mon));
-        assert!(is_cursor_strictly_confined(
-            RECT { left: 100, top: 100, right: 1820, bottom: 980 },
-            mon
-        ));
-        assert!(!is_cursor_strictly_confined(
-            RECT { left: -1920, top: 0, right: 1920, bottom: 1080 },
-            mon
-        ));
+        assert!(!is_cursor_strictly_confined(mon, mon) && is_cursor_strictly_confined(RECT { left: 100, top: 100, right: 1820, bottom: 980 }, mon) && !is_cursor_strictly_confined(RECT { left: -1920, top: 0, right: 1920, bottom: 1080 }, mon));
     }
 }

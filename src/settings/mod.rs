@@ -50,10 +50,9 @@ use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::calendar::{LocalScheduleItem, ScheduleRepeat};
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::config::{
-    AppConfig, AppLanguage, AutoHideAction, CollapseTrigger, ExpandTrigger, FullscreenBehavior,
-    GlassMaterial, IdleContent, IdleTimeStyle, IslandPosition, LyricSource, LyricSourceMode,
-    LyricTransition, SideIdleContent, ThemeMode, ToastSound, WidgetExpandMode, ACRYLIC_BLUR_MAX,
-    ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
+    AppConfig, AppLanguage, AutoHideAction, CollapseTrigger, ExpandTrigger, FullscreenBehavior, GlassMaterial, IdleContent, IdleTimeStyle,
+    IslandPosition, LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode,
+    ToastSound, WidgetExpandMode, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
     ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX,
     LIQUID_GLASS_BG_OPACITY_MIN, LIQUID_GLASS_MAGNIFY_MAX, LIQUID_GLASS_MAGNIFY_MIN,
     LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX,
@@ -363,11 +362,7 @@ impl DropdownKind {
                 .unwrap_or(0),
             Self::TargetMonitor => 0,
             Self::SmtcSession => 0,
-            Self::FullscreenBehavior => match cfg.fullscreen_behavior {
-                FullscreenBehavior::Off => 0,
-                FullscreenBehavior::GameMode => 1,
-                FullscreenBehavior::HideAll => 2,
-            },
+            Self::FullscreenBehavior => match cfg.fullscreen_behavior { FullscreenBehavior::Off => 0, FullscreenBehavior::GameMode => 1, FullscreenBehavior::HideAll => 2 },
             Self::GameProcessPicker => 0,
             Self::Language => match cfg.language {
                 AppLanguage::Auto => 0,
@@ -640,20 +635,10 @@ impl DropdownKind {
                     return true;
                 }
             }
-            Self::TargetMonitor
-            | Self::SmtcSession
-            | Self::ResourceGpu
-            | Self::GameProcessPicker => {}
+            Self::TargetMonitor | Self::SmtcSession | Self::ResourceGpu | Self::GameProcessPicker => {}
             Self::FullscreenBehavior => {
-                let v = match idx {
-                    1 => FullscreenBehavior::GameMode,
-                    2 => FullscreenBehavior::HideAll,
-                    _ => FullscreenBehavior::Off,
-                };
-                if cfg.fullscreen_behavior != v {
-                    cfg.fullscreen_behavior = v;
-                    return true;
-                }
+                let v = match idx { 1 => FullscreenBehavior::GameMode, 2 => FullscreenBehavior::HideAll, _ => FullscreenBehavior::Off };
+                if cfg.fullscreen_behavior != v { cfg.fullscreen_behavior = v; return true; }
             }
             Self::LyricSourceMode => {
                 let v = if idx == 0 {
@@ -2271,22 +2256,11 @@ impl SettingsWindow {
             }
             if kind == DropdownKind::GameProcessPicker {
                 if let Some((exe, _)) = self.running_window_choices.get(idx) {
-                    let added = crate::config::toggle_game_process_in_list(
-                        &mut cfg.game_mode_processes,
-                        exe,
-                    );
-                    logger::info(
-                        "SETTINGS",
-                        &format!(
-                            "Game mode process {} -> {}",
-                            if added { "added" } else { "removed" },
-                            exe
-                        ),
-                    );
+                    let added = crate::config::toggle_game_process_in_list(&mut cfg.game_mode_processes, exe);
+                    logger::info("SETTINGS", &format!("Game mode process {} -> {exe}", if added { "added" } else { "removed" }));
                     return SettingsAction::ConfigChanged;
                 }
-                self.open_dropdown = None;
-                return SettingsAction::None;
+                self.open_dropdown = None; return SettingsAction::None;
             }
             self.open_dropdown = None;
             if kind == DropdownKind::CalendarRepeat {
@@ -2347,12 +2321,7 @@ impl SettingsWindow {
                 return SettingsAction::None;
             }
             if kind.apply_index(idx, cfg) {
-                if kind == DropdownKind::FullscreenBehavior
-                    && cfg.fullscreen_behavior != FullscreenBehavior::GameMode
-                    && self.focused_input == Some(WeatherInputField::GameModeProcesses)
-                {
-                    self.focused_input = None;
-                }
+                if kind == DropdownKind::FullscreenBehavior && cfg.fullscreen_behavior != FullscreenBehavior::GameMode && self.focused_input == Some(WeatherInputField::GameModeProcesses) { self.focused_input = None; }
 
                 logger::info(
                     "SETTINGS",
@@ -2371,8 +2340,7 @@ impl SettingsWindow {
                 } else if kind == DropdownKind::ResourceGpu {
                     self.refresh_gpus();
                 } else if kind == DropdownKind::GameProcessPicker {
-                    self.running_window_choices =
-                        crate::desktop::enumerate_running_window_processes();
+                    self.running_window_choices = crate::desktop::enumerate_running_window_processes();
                 } else if kind == DropdownKind::UiFont {
                     if self.font_choices.is_empty() { self.refresh_fonts(cfg); }
                     let selected = if cfg.ui_font_family.is_empty() {
@@ -3699,14 +3667,7 @@ impl SettingsWindow {
                             .collect()
                     }
                 } else if kind == DropdownKind::GameProcessPicker {
-                    if self.running_window_choices.is_empty() {
-                        vec!["暂无可用窗口".to_string()]
-                    } else {
-                        self.running_window_choices
-                            .iter()
-                            .map(|(_, label)| label.clone())
-                            .collect()
-                    }
+                    if self.running_window_choices.is_empty() { vec!["暂无可用窗口".into()] } else { self.running_window_choices.iter().map(|(_, l)| l.clone()).collect() }
                 } else {
                     Vec::new()
                 };
@@ -3748,20 +3709,11 @@ impl SettingsWindow {
                         .map(|(row, _)| row)
                         .collect()
                 } else if kind == DropdownKind::GameProcessPicker {
-                    self.running_window_choices
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (exe, _))| {
-                            crate::config::matches_game_process_list(&cfg.game_mode_processes, exe)
-                        })
-                        .map(|(row, _)| row)
-                        .collect()
+                    self.running_window_choices.iter().enumerate().filter(|(_, (exe, _))| crate::config::matches_game_process_list(&cfg.game_mode_processes, exe)).map(|(r, _)| r).collect()
                 } else {
                     Vec::new()
                 };
-                let selected_idx = if kind == DropdownKind::SmtcSession
-                    || kind == DropdownKind::GameProcessPicker
-                {
+                let selected_idx = if kind == DropdownKind::SmtcSession || kind == DropdownKind::GameProcessPicker {
                     multi_selected.first().copied().unwrap_or(usize::MAX)
                 } else if kind == DropdownKind::CalendarRepeat {
                     ScheduleRepeat::ALL
@@ -3997,10 +3949,9 @@ impl SettingsWindow {
         );
         let row_h = 46.0;
         let is_game_mode = cfg.fullscreen_behavior == FullscreenBehavior::GameMode;
-        let main_rows = if is_game_mode { 8.0 } else { 7.0 };
-        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * main_rows };
+        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * if is_game_mode { 8.0 } else { 7.0 } };
         draw_card(&self.dc, card, theme);
-        let top_rows = [
+        let rows = [
             (
                 IconKind::Power, "开机自启", "开机登录系统后自动运行",
                 ControlId::ToggleStartAtSignIn, ResetField::StartAtSignIn,
@@ -4011,79 +3962,6 @@ impl SettingsWindow {
                 "降低刷新率并关闭复杂特效，更省电省资源",
                 ControlId::TogglePerformanceMode, ResetField::PerformanceMode, cfg.performance_mode,
             ),
-        ];
-        let mut cur_row = 0.0f32;
-        for (icon, title, description, control, reset, enabled) in top_rows {
-            let row = Rect { y: card.y + row_h * cur_row, h: row_h, ..card };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, row, icon, title, description,
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-            );
-            let toggle = Rect { x: row.x + row.w - 78.0, y: row.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-            self.zones.push(HitZone { id: control, rect: toggle });
-            draw_toggle(&self.dc, toggle, enabled, self.hovered == Some(control), theme);
-            self.push_reset_btn(row, reset, cfg, theme);
-            cur_row += 1.0;
-        }
-
-        let fs_row = Rect { x: card.x, y: card.y + row_h * cur_row, w: card.w, h: row_h };
-        self.draw_dropdown_row(
-            fs_row,
-            IconKind::Fullscreen,
-            "全屏时隐藏",
-            "关闭、游戏模式自动忽略鼠标或全屏全部隐藏",
-            DropdownKind::FullscreenBehavior,
-            DropdownKind::FullscreenBehavior.options()[DropdownKind::FullscreenBehavior.selected_index(cfg)],
-            Some(ResetField::HideInFullscreen),
-            None,
-            cfg,
-            theme,
-        );
-        cur_row += 1.0;
-
-        if is_game_mode {
-            let proc_row = Rect { x: card.x, y: card.y + row_h * cur_row, w: card.w, h: row_h };
-            let pick_w = self.dropdown_width(DropdownKind::GameProcessPicker, 110.0);
-            let input_w = 186.0f32;
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, proc_row, IconKind::Session,
-                "游戏进程名单", "全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, pick_w + input_w + 56.0,
-            );
-            let dd_pick = Rect {
-                x: proc_row.x + proc_row.w - 38.0 - pick_w,
-                y: proc_row.y + (row_h - 26.0) * 0.5,
-                w: pick_w,
-                h: 26.0,
-            };
-            let box_r = Rect {
-                x: dd_pick.x - 8.0 - input_w,
-                y: proc_row.y + (row_h - 26.0) * 0.5,
-                w: input_w,
-                h: 26.0,
-            };
-            self.draw_editable_input_box(
-                box_r,
-                WeatherInputField::GameModeProcesses,
-                &cfg.game_mode_processes,
-                "如 GenshinImpact.exe, hd-player.exe",
-                false,
-                0.0,
-                theme,
-                theme.pill_bg,
-            );
-            self.draw_inline_dropdown(
-                dd_pick,
-                DropdownKind::GameProcessPicker,
-                "选择窗口",
-                None,
-                theme,
-            );
-            self.push_reset_btn(proc_row, ResetField::GameModeProcesses, cfg, theme);
-            cur_row += 1.0;
-        }
-
-        let mid_rows = [
             (
                 IconKind::CaptureOff, "截图时隐藏",
                 if crate::desktop::supports_capture_exclusion() {
@@ -4099,7 +3977,23 @@ impl SettingsWindow {
                 ControlId::ToggleClipboardAutoPaste, ResetField::ClipboardAutoPaste, cfg.clipboard_auto_paste,
             ),
         ];
-        for (icon, title, description, control, reset, enabled) in mid_rows {
+        let mut cur_row = 0.0f32;
+        for (i, (icon, title, description, control, reset, enabled)) in rows.into_iter().enumerate() {
+            if i == 2 {
+                let fs_row = Rect { y: card.y + row_h * cur_row, h: row_h, ..card };
+                self.draw_dropdown_row(fs_row, IconKind::Fullscreen, "全屏时隐藏", "关闭、游戏模式自动忽略鼠标或全屏全部隐藏", DropdownKind::FullscreenBehavior, DropdownKind::FullscreenBehavior.options()[DropdownKind::FullscreenBehavior.selected_index(cfg)], Some(ResetField::HideInFullscreen), None, cfg, theme);
+                cur_row += 1.0;
+                if is_game_mode {
+                    let proc_row = Rect { y: card.y + row_h * cur_row, h: row_h, ..card };
+                    let (pick_w, input_w) = (self.dropdown_width(DropdownKind::GameProcessPicker, 110.0), 186.0f32);
+                    draw_setting_row_header(&self.dc, &mut self.svg, proc_row, IconKind::Session, "游戏进程名单", "全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加", theme, &self.fmt_row_title, &self.fmt_row_sub, pick_w + input_w + 56.0);
+                    let dd_pick = Rect { x: proc_row.x + proc_row.w - 38.0 - pick_w, y: proc_row.y + (row_h - 26.0) * 0.5, w: pick_w, h: 26.0 };
+                    self.draw_editable_input_box(Rect { x: dd_pick.x - 8.0 - input_w, w: input_w, ..dd_pick }, WeatherInputField::GameModeProcesses, &cfg.game_mode_processes, "如 GenshinImpact.exe, hd-player.exe", false, 0.0, theme, theme.pill_bg);
+                    self.draw_inline_dropdown(dd_pick, DropdownKind::GameProcessPicker, "选择窗口", None, theme);
+                    self.push_reset_btn(proc_row, ResetField::GameModeProcesses, cfg, theme);
+                    cur_row += 1.0;
+                }
+            }
             let row = Rect { y: card.y + row_h * cur_row, h: row_h, ..card };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, row, icon, title, description,
@@ -6390,9 +6284,7 @@ impl SettingsWindow {
             WeatherInputField::CalendarDate => f(&mut self.cal_date_buf, &mut caret, &mut anchor),
             WeatherInputField::CalendarTime => f(&mut self.cal_time_buf, &mut caret, &mut anchor),
             WeatherInputField::CalendarEndTime => f(&mut self.cal_end_time_buf, &mut caret, &mut anchor),
-            WeatherInputField::GameModeProcesses => {
-                f(&mut cfg.game_mode_processes, &mut caret, &mut anchor)
-            }
+            WeatherInputField::GameModeProcesses => f(&mut cfg.game_mode_processes, &mut caret, &mut anchor),
         };
         self.input_caret = caret;
         self.input_anchor = anchor;
@@ -8265,9 +8157,7 @@ impl SettingsWindow {
                 for (_, lbl) in &self.gpu_choices { best = best.max(est(lbl)); }
                 best = best.max(est(crate::widgets::GPU_AUTO_LABEL));
             }
-            DropdownKind::GameProcessPicker => {
-                best = est("选择窗口");
-            }
+            DropdownKind::GameProcessPicker => best = est("选择窗口"),
             DropdownKind::UiFont => {
                 best = est("系统默认");
                 for lbl in self.font_choices.iter().take(40) { best = best.max(est(lbl)); }
