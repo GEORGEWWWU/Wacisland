@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext5, ID2D1SolidColorBru
 use crate::island::renderer::Rect;
 use crate::weather::WeatherExpandedStyle;
 
-use super::{hash12_cpu, storm_flash_pulse, WeatherScene};
+use super::{hash12_cpu, storm_flash_pulse, WeatherScene, WeatherSurfaceState};
 
 struct DrawCtx<'a> {
     dc: &'a ID2D1DeviceContext5, brush: &'a ID2D1SolidColorBrush, stroke: Option<&'a ID2D1StrokeStyle>,
@@ -173,7 +173,8 @@ fn run_blended(from: WeatherScene, to: WeatherScene, blend: f32, alpha: f32, mut
 #[allow(clippy::too_many_arguments)]
 pub fn draw_weather_background_vfx(
     dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush, stroke: Option<&ID2D1StrokeStyle>,
-    from: WeatherScene, to: WeatherScene, blend: f32, pill: Rect, is_dark: bool, alpha: f32, t: f32,
+    from: WeatherScene, to: WeatherScene, blend: f32, surface: WeatherSurfaceState,
+    pill: Rect, is_dark: bool, alpha: f32, t: f32,
 ) {
     run_blended(from, to, blend, alpha, |sc, a| {
         if a <= 0.005 { return; }
@@ -183,6 +184,14 @@ pub fn draw_weather_background_vfx(
             if sc == WeatherScene::ClearNight { draw_meteors(&c); } else if sc == WeatherScene::Storm { draw_storm_bolt(&c); }
         }
     });
+    // 強風／沙塵／暴雪平息後殘留微弱餘風漸息
+    if alpha > 0.01 && surface.wind_energy > 0.12
+        && !matches!(to, WeatherScene::Windy | WeatherScene::Sandstorm | WeatherScene::Blizzard)
+    {
+        let c = DrawCtx { dc, brush, stroke, pill, is_dark, alpha: alpha * surface.wind_energy * 0.65, t };
+        let linger_wind = ps(PKind::Wind, 8, 73, 125.0, 55.0, 18.0, 18.0, 0.18, 0.0, 0.75, [0.86, 0.94, 1.0], [0.22, 0.44, 0.62], 0.22, 0.18);
+        unsafe { draw_particles(&c, &linger_wind); }
+    }
 }
 
 unsafe fn draw_particles(c: &DrawCtx<'_>, sp: &PSpec) {
@@ -324,7 +333,8 @@ unsafe fn draw_storm_bolt(c: &DrawCtx<'_>) {
 #[allow(clippy::too_many_arguments)]
 pub fn draw_weather_foreground_vfx(
     dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush, stroke: Option<&ID2D1StrokeStyle>,
-    from: WeatherScene, to: WeatherScene, blend: f32, style: WeatherExpandedStyle, pill: Rect, is_dark: bool, alpha: f32, t: f32,
+    from: WeatherScene, to: WeatherScene, blend: f32, surface: WeatherSurfaceState,
+    style: WeatherExpandedStyle, pill: Rect, is_dark: bool, alpha: f32, t: f32,
 ) {
     let ledges = collect_ui_ledges(style, pill);
     run_blended(from, to, blend, alpha, |sc, a| {
@@ -352,7 +362,14 @@ pub fn draw_weather_foreground_vfx(
                     }
                 }
                 FgKind::Beads { max_l, step, min_n, max_n, cut, rx0, drx, ay, spd, snow, rd, rl, ad, al } => {
-                    let (rgb, ba) = (c.rgb(rd, rl), c.a(ad, al));
+                    let growth = if snow {
+                        surface.snow_cover.clamp(0.18, 1.0)
+                    } else if sc.is_precipitating_rain() {
+                        surface.wetness.clamp(0.28, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let (rgb, ba) = (c.rgb(rd, rl), c.a(ad, al) * (0.45 + 0.55 * growth));
                     for (li, l) in ledges[..max_l].iter().enumerate() {
                         let (span, cnt) = ((l.x2 - l.x1).max(20.0), (((l.x2 - l.x1).max(20.0) / step) as usize).clamp(min_n, max_n));
                         if snow {
@@ -361,11 +378,12 @@ pub fn draw_weather_foreground_vfx(
                                 let s = (li * 41 + bi * 13 + 5) as f32;
                                 let (r1, r2) = (hash12_cpu(s, 17.3), hash12_cpu(s + 9.1, 61.7));
                                 if r1 < cut { continue; }
-                                let (rx, ry) = ((rx0 + r2 * drx) * (0.88 + 0.12 * (t * spd + r2 * 6.28).sin()), if l.top { 1.3 + r1 * 1.1 } else { 1.1 + r1 * 0.9 });
+                                let rx = (rx0 + r2 * drx) * (0.55 + 0.45 * growth) * (0.88 + 0.12 * (t * spd + r2 * 6.28).sin());
+                                let ry = (if l.top { 1.3 + r1 * 1.1 } else { 1.1 + r1 * 0.9 }) * (0.35 + 0.65 * growth);
                                 m[n] = (l.x1 + ((bi as f32 + 0.18 + r1 * 0.64) / cnt as f32) * span, if l.top { l.y + ry * 0.35 } else { l.y - ry * 0.35 }, rx, ry);
                                 n += 1;
                             }
-                            c.rgba(c.rgb([0.54, 0.76, 0.96], [0.34, 0.60, 0.86]), c.a(0.30, 0.26));
+                            c.rgba(c.rgb([0.54, 0.76, 0.96], [0.34, 0.60, 0.86]), c.a(0.30, 0.26) * growth);
                             for &(mx, my, rx, ry) in &m[..n] { c.oval(mx, my + 0.45, rx * 1.05, ry); }
                             c.rgba(rgb, ba);
                             for &(mx, my, rx, ry) in &m[..n] { c.oval(mx, my, rx * 0.86, ry * 0.78); }
@@ -374,7 +392,7 @@ pub fn draw_weather_foreground_vfx(
                                 let s = (li * 53 + bi * 17 + 7) as f32;
                                 let (r1, r2) = (hash12_cpu(s, 12.98), hash12_cpu(s + 3.1, 78.23));
                                 if r1 < cut { continue; }
-                                let rx = rx0 + r2 * drx;
+                                let rx = (rx0 + r2 * drx) * (0.65 + 0.35 * growth);
                                 c.rgba(rgb, (0.40 + 0.60 * (0.5 + 0.5 * (t * (spd + r2 * 0.9) + r1 * 6.28).sin())) * ba);
                                 c.oval(l.x1 + ((bi as f32 + 0.15 + r1 * 0.70) / cnt as f32) * span, l.y - rx * ay * 0.4, rx, rx * ay);
                             }
@@ -389,6 +407,147 @@ pub fn draw_weather_foreground_vfx(
             }
         }
     });
+
+    if alpha > 0.008 && surface.has_residual_effects() {
+        let c = DrawCtx { dc, brush, stroke, pill, is_dark, alpha, t };
+        unsafe { draw_surface_transitions(&c, &ledges, to, surface); }
+    }
+}
+
+/// 繪製全 16 種天氣的物理地表累積與消散過渡（積水增深／變乾蒸散、殘雪融化垂滴、碎冰縮小、積沙沖刷）。
+unsafe fn draw_surface_transitions(c: &DrawCtx<'_>, ledges: &[UiLedge; 3], active: WeatherScene, s: WeatherSurfaceState) {
+    // 1. 積水帶（雨中慢慢增寬加深＋漣漪；雨停轉晴後收縮分段變乾＋暖陽蒸散微光）
+    if s.wetness > 0.02 {
+        let w = s.wetness.clamp(0.0, 1.0);
+        let rain_now = active.is_precipitating_rain();
+        let body_col = c.rgb([0.52, 0.74, 0.96], [0.18, 0.44, 0.72]);
+        let glint_col = c.rgb([0.92, 0.97, 1.0], [0.76, 0.90, 1.0]);
+        for (idx, l) in [ledges[1], ledges[2]].into_iter().enumerate() {
+            let span = (l.x2 - l.x1).max(20.0);
+            let puddles = if idx == 0 { 3usize } else { 4usize };
+            for pi in 0..puddles {
+                let pf = pi as f32;
+                let r1 = hash12_cpu(pf * 7.3 + idx as f32 * 19.0, 31.7);
+                let cx = l.x1 + ((pf + 0.25 + r1 * 0.50) / puddles as f32) * span;
+                let rx = (span / puddles as f32) * (0.24 + 0.34 * w) * (0.80 + 0.35 * r1);
+                let ry = (0.75 + 1.35 * w) * if idx == 1 { 1.15 } else { 0.85 };
+                if rx < 2.2 { continue; }
+                let py = l.y - ry * 0.35;
+                c.rgba(body_col, c.a(0.28, 0.22) * w);
+                c.oval(cx, py + 0.35, rx, ry);
+                let shim = 0.65 + 0.35 * (c.t * (1.2 + r1) + pf * 2.1).sin();
+                c.rgba(glint_col, c.a(0.46, 0.38) * w * shim);
+                c.oval(cx, py - 0.15, rx * 0.72, (ry * 0.42).max(0.45));
+                // 雨中積水漣漪
+                if rain_now {
+                    let rp = (c.t * (0.95 + r1 * 0.65) + pf * 0.37).fract();
+                    let rr = (1.5 + rp * rx * 0.55).min(rx * 0.85);
+                    c.rgba(glint_col, (1.0 - rp) * c.a(0.36, 0.28) * w);
+                    c.oval(cx + (r1 - 0.5) * rx * 0.4, py, rr, (0.35 + rp * 0.85).min(1.4));
+                }
+            }
+            // 晴天積水蒸發微光（細微水氣緩緩升起）
+            if s.evap_shimmer > 0.04 && idx == 1 {
+                c.rgba(c.rgb([0.96, 0.98, 1.0], [1.0, 0.98, 0.92]), c.a(0.26, 0.22) * s.evap_shimmer);
+                for vi in 0..6 {
+                    let vf = vi as f32;
+                    let r1 = hash12_cpu(vf * 11.3, 47.9);
+                    let ph = (c.t * (0.28 + r1 * 0.18) + r1 * 3.0).fract();
+                    let vx = l.x1 + (0.12 + 0.76 * hash12_cpu(vf * 5.7, 83.1)) * span + (c.t * 1.1 + vf).sin() * 2.5;
+                    let vy = l.y - 2.0 - ph * 14.0;
+                    let env = (ph * PI).sin();
+                    if env > 0.08 && in_rrect(vx, vy, c.pill, 3.0) {
+                        c.rgba(c.rgb([0.96, 0.98, 1.0], [1.0, 0.98, 0.92]), c.a(0.28, 0.22) * s.evap_shimmer * env);
+                        c.oval(vx, vy, 1.6 + ph * 1.4, 0.85 + ph * 0.5);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 雪停後殘留積雪慢慢融化（變矮變窄＋融雪垂滴）
+    if !active.is_precipitating_snow() && s.snow_cover > 0.02 {
+        let sn = s.snow_cover.clamp(0.0, 1.0);
+        for (li, l) in ledges.iter().enumerate() {
+            let span = (l.x2 - l.x1).max(20.0);
+            let cnt = ((span / 26.0) as usize).clamp(4, 11);
+            for bi in 0..cnt {
+                let sf = (li * 41 + bi * 13 + 5) as f32;
+                let (r1, r2) = (hash12_cpu(sf, 17.3), hash12_cpu(sf + 9.1, 61.7));
+                if r1 < 0.28 { continue; }
+                let mx = l.x1 + ((bi as f32 + 0.18 + r1 * 0.64) / cnt as f32) * span;
+                let rx = (3.0 + r2 * 4.8) * (0.35 + 0.65 * sn);
+                let ry = (0.75 + r1 * 1.05) * sn;
+                let my = if l.top { l.y + ry * 0.35 } else { l.y - ry * 0.35 };
+                c.rgba(c.rgb([0.60, 0.80, 0.98], [0.36, 0.64, 0.88]), c.a(0.26, 0.22) * sn);
+                c.oval(mx, my + 0.35, rx * 1.05, ry);
+                c.rgba(c.rgb([0.95, 0.98, 1.0], [0.96, 0.99, 1.0]), c.a(0.56, 0.62) * sn);
+                c.oval(mx, my, rx * 0.84, ry * 0.78);
+            }
+        }
+    }
+    // 融雪／融冰垂滴水珠（自頂緣與分隔線緩緩凝結下滴）
+    if s.melt_drip > 0.05 {
+        let dr = s.melt_drip.clamp(0.0, 1.0);
+        let dcol = c.rgb([0.84, 0.94, 1.0], [0.16, 0.46, 0.74]);
+        for (li, l) in ledges.iter().take(2).enumerate() {
+            let span = (l.x2 - l.x1).max(20.0);
+            for di in 0..4 {
+                let df = (li * 17 + di * 7 + 3) as f32;
+                let r1 = hash12_cpu(df, 59.3);
+                let ph = (c.t * (0.42 + r1 * 0.22) + r1 * 4.0).fract();
+                let dx = l.x1 + (0.10 + 0.80 * hash12_cpu(df + 2.3, 19.1)) * span;
+                if ph < 0.55 {
+                    let g = ph / 0.55;
+                    let r = 0.65 + g * 0.85;
+                    c.rgba(dcol, c.a(0.62, 0.54) * dr * g);
+                    c.oval(dx, l.y + r * 0.9, r * 0.78, r * 1.15);
+                } else {
+                    let u = (ph - 0.55) / 0.45;
+                    let dy = l.y + 1.5 + u * u * 18.0;
+                    if in_rrect(dx, dy, c.pill, 2.5) {
+                        c.rgba(dcol, (1.0 - u) * c.a(0.66, 0.56) * dr);
+                        c.oval(dx, dy, 0.90, 1.45);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 冰雹碎冰／凍雨薄冰累積與慢慢縮小融化
+    if s.ice_cover > 0.02 {
+        let ic = s.ice_cover.clamp(0.0, 1.0);
+        let l = ledges[2];
+        let span = (l.x2 - l.x1).max(20.0);
+        for ii in 0..10 {
+            let f = ii as f32;
+            let (r1, r2) = (hash12_cpu(f * 6.7, 29.3), hash12_cpu(f * 13.1, 71.9));
+            let ix = l.x1 + (0.06 + 0.88 * ((f + r1 * 0.6) / 10.0)) * span;
+            let r = (0.95 + r2 * 1.25) * (0.35 + 0.65 * ic);
+            if r < 0.45 || !in_rrect(ix, l.y - r * 0.5, c.pill, 2.0) { continue; }
+            c.rgba(c.rgb([0.76, 0.92, 1.0], [0.28, 0.54, 0.82]), c.a(0.58, 0.46) * ic);
+            c.oval(ix, l.y - r * 0.45, r * 1.15, r * 0.72);
+            c.rgba([1.0; 3], c.a(0.76, 0.66) * ic);
+            c.oval(ix - r * 0.25, l.y - r * 0.65, r * 0.45, r * 0.32);
+        }
+    }
+
+    // 4. 沙塵暴／霧霾底緣殘留積沙（晴朗緩散、下雨快速沖淨）
+    if s.dust_cover > 0.02 {
+        let du = s.dust_cover.clamp(0.0, 1.0);
+        let l = ledges[2];
+        let span = (l.x2 - l.x1).max(20.0);
+        let dcol = c.rgb([0.92, 0.72, 0.42], [0.66, 0.44, 0.18]);
+        for di in 0..6 {
+            let f = di as f32;
+            let r1 = hash12_cpu(f * 9.3, 41.1);
+            let cx = l.x1 + ((f + 0.2 + r1 * 0.6) / 6.0) * span;
+            let rx = (span / 6.0) * (0.28 + 0.30 * du);
+            let ry = (0.7 + 1.1 * du) * (0.7 + 0.5 * r1);
+            c.rgba(dcol, c.a(0.32, 0.26) * du);
+            c.oval(cx, l.y - ry * 0.35, rx, ry);
+        }
+    }
 }
 
 unsafe fn draw_fg_impacts(c: &DrawCtx<'_>, ledges: &[UiLedge], sc: WeatherScene) {

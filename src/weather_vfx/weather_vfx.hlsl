@@ -8,6 +8,8 @@ cbuffer WeatherVfxParams : register(b0) {
     float4 anim_params;   // (time_sec, intensity, is_dark, scene_id 0..15)
     float4 extra_params;  // (moon_phase, blend_fade, intensity_flag, sub_mode)
     float4 sky_top, sky_bot, cloud_lo, cloud_hi, accent_col, cloud_cfg;
+    float4 celestial;     // (cx, cy, visibility, warm_tint)
+    float4 surface;       // (wetness, snow_cover, mist_linger, dust_cover)
 };
 
 Texture2D<float4> src_tex : register(t0);
@@ -69,17 +71,17 @@ float2 sample_cloud_lit(float2 p, float t, float spd, float cov, float2 loff) {
     return float2(smoothstep(cov, cov + 0.44, fbm3(wp)), smoothstep(cov, cov + 0.44, fbm3(wp + loff)));
 }
 
-// 攝影級連續物理太陽 PSF（晴天／日間多雲共用）
-float3 eval_sun(float2 dl, float d, float ang, float t, float tr, float warm) {
-    float fwd = 0.38 + 0.62 * smoothstep(-0.35, 0.72, dot(dl / max(d, 1e-4), normalize(float2(-0.78, 0.62))));
+// 攝影級連續物理太陽 PSF（晴天／日間多雲共用，支援真實弧線方向與晨昏色溫）
+float3 eval_sun(float2 dl, float d, float ang, float t, float tr, float warm, float2 fwd_dir) {
+    float fwd = 0.38 + 0.62 * smoothstep(-0.35, 0.72, dot(dl / max(d, 1e-4), fwd_dir));
     float core = (smoothstep(0.082, 0.016, d) * 0.62 + exp(-sq(d / 0.068)) * 1.25) * tr;
     float cor = (0.56 / (1.0 + pow(d / 0.108, 2.35)) + 0.28 / (1.0 + pow(d / 0.245, 2.10))) * (0.40 + 0.60 * tr) * (0.96 + 0.04 * sin(t * 0.92));
     float mie = (exp(-d * 1.95) * 0.38 + exp(-d * 0.85) * 0.18) * (0.50 + 0.50 * tr);
     float sp = (pow(abs(cos((ang - 0.30) * 3.0)), 10.0) * 0.65 + pow(abs(cos((ang + 0.18) * 6.0)), 16.0) * 0.35)
         * smoothstep(0.060, 0.22, d) * exp(-d * 2.20) * fwd * (0.88 + 0.12 * sin(t * 0.72 + ang * 2.0)) * tr * 0.36;
-    float3 raw = float3(1.0, 0.996, 0.985) * core
-        + lerp(float3(1.0, 0.965, 0.885), float3(1.0, 0.935, 0.810), warm) * (cor + sp)
-        + lerp(float3(0.84, 0.92, 1.0), float3(0.95, 0.92, 0.87), warm * 0.5) * mie;
+    float3 raw = lerp(float3(1.0, 0.996, 0.985), float3(1.0, 0.94, 0.82), warm * 0.55) * core
+        + lerp(float3(1.0, 0.965, 0.885), float3(1.0, 0.74, 0.44), warm) * (cor + sp)
+        + lerp(float3(0.84, 0.92, 1.0), float3(1.0, 0.78, 0.56), warm * 0.72) * mie;
     return raw / (1.0 + raw * 0.34);
 }
 
@@ -185,7 +187,7 @@ float4 eval_rain_storm(VfxCtx c, float st, float sub_mode) {
             col = add_pm(col, float3(0.88, 0.96, 1.0) * (pow(saturate(cv), 2.6) * 0.18 * fm), c.out_a);
         }
     }
-    float hs = is_sleet ? 0.72 : 1.0;
+    float hs = (is_sleet ? 0.72 : 1.0) * lerp(0.42, 1.0, saturate(surface.x));
     float hc = rain_h(c.dip_pos, c.pill_sz, c.t, st) * hs;
     float2 g = float2(ddx(hc), ddy(hc)) * c.dpi_scale;
     if (hc <= 0.004) return float4(add_pm(col, float3(0.78, 0.90, 1.0) * (exp(-c.d_in * 0.55) * smoothstep(0.30, 0.0, c.uv_n.y) * 0.09 * c.fade), c.out_a), c.out_a);
@@ -223,7 +225,8 @@ float4 eval_snow(VfxCtx c, float blizz) {
     float wc = sample_cloud(float2(c.uv_n.x * c.aspect * (1.15 - blizz * 0.28), c.uv_n.y * (1.55 + blizz * 0.35)) + float2(4.2, 0.8), c.t, cloud_cfg.x, cloud_cfg.z);
     float3 col = tint_pm(c.rgb, sky_top.rgb, (sky_top.a + wc * (0.14 + blizz * 0.12)) * smoothstep(1.05, 0.08, c.uv_n.y) * c.bg_protect * c.fade, c.out_a);
     float text_safe = lerp(1.0, 0.38, blizz * smoothstep(0.68, 0.94, c.uv_n.y));
-    float eb = smoothstep((12.0 + blizz * 2.5) + saturate(length((c.uv_n - 0.5) * float2(1.45, 1.65)) - 0.50) * (13.0 + blizz * 2.5), 0.0, c.d_in) * text_safe;
+    float snow_grow = lerp(0.32, 1.0, saturate(surface.y));
+    float eb = smoothstep(((12.0 + blizz * 2.5) + saturate(length((c.uv_n - 0.5) * float2(1.45, 1.65)) - 0.50) * (13.0 + blizz * 2.5)) * snow_grow, 0.0, c.d_in) * text_safe * snow_grow;
     if (eb > 0.005) {
         float2 p1 = c.dip_pos * 0.145, wp = float2(vnoise(p1 + float2(2.3, 7.1)), vnoise(p1 + float2(11.7, 4.9)));
         float cv = frost_at(c.dip_pos, wp, c.t), fm = smoothstep(0.28 - blizz * 0.05, 0.82, eb + (cv - 0.48) * 0.60) * eb * c.fade * lerp(0.32, 1.0, c.bg_protect);
@@ -270,19 +273,25 @@ float4 eval_windy(VfxCtx c) {
 
 // 晴日（0）/ 晴夜（1）/ 多雲日夜＆陰天（2..4）/ 霧霾（5）
 float4 eval_clear_day(VfxCtx c) {
-    float3 col = tint_pm(c.rgb, lerp(sky_top.rgb, sky_bot.rgb, c.uv_n.y), sky_top.a * c.bg_protect * c.fade, c.out_a);
-    float2 su = float2(0.76, 0.09), dl = (c.uv_n - su) * float2(c.aspect, 1.0), cp = float2(c.uv_n.x * c.aspect * 0.974 - c.uv_n.y * 0.225, c.uv_n.x * c.aspect * 0.225 + c.uv_n.y * 0.974);
+    float warm = saturate(celestial.w);
+    float3 st_col = lerp(sky_top.rgb, float3(0.86, 0.52, 0.32), warm * 0.42);
+    float3 sb_col = lerp(sky_bot.rgb, float3(1.00, 0.72, 0.44), warm * 0.54);
+    float3 col = tint_pm(c.rgb, lerp(st_col, sb_col, c.uv_n.y), sky_top.a * c.bg_protect * c.fade, c.out_a);
+    float2 su = celestial.xy, dl = (c.uv_n - su) * float2(c.aspect, 1.0), cp = float2(c.uv_n.x * c.aspect * 0.974 - c.uv_n.y * 0.225, c.uv_n.x * c.aspect * 0.225 + c.uv_n.y * 0.974);
     float dist = length(dl), ang = atan2(dl.y, dl.x), wp = fbm2(cp * float2(0.95, 2.35) + float2(-c.t * 0.018, 0));
     float cir = smoothstep(0.40, 0.78, fbm3(cp * float2(1.08, 5.20) + float2(-c.t * 0.024, wp * 0.72)) * 0.56 + fbm2(cp * float2(0.60, 2.95) + float2(-c.t * 0.038 + 4.7, wp * 0.45 + 1.9)) * 0.44) * (0.28 + 0.72 * smoothstep(1.08, 0.10, c.uv_n.y));
-    col = add_pm(col, lerp(accent_col.rgb, float3(1.0, 0.99, 0.97), 0.38 + 0.62 * exp(-dist * 1.40)) * (cir * accent_col.a * c.bg_protect * c.fade), c.out_a);
+    float3 cir_col = lerp(accent_col.rgb, lerp(float3(1.0, 0.99, 0.97), float3(1.0, 0.84, 0.64), warm * 0.75), 0.38 + 0.62 * exp(-dist * 1.40));
+    col = add_pm(col, cir_col * (cir * accent_col.a * c.bg_protect * c.fade), c.out_a);
+    float2 fdir = normalize(float2(0.50, 0.58) - su);
     float hr = clamp(c.aspect * 0.33, 0.56, 0.80);
-    float am = (0.40 + 0.60 * smoothstep(-0.35, 0.72, dot(dl / max(dist, 1e-4), normalize(float2(-0.78, 0.62))))) * (0.88 + 0.12 * sin(ang * 3.0 - c.t * 0.22)) * (0.95 + 0.05 * sin(c.t * 0.80));
+    float am = (0.40 + 0.60 * smoothstep(-0.35, 0.72, dot(dl / max(dist, 1e-4), fdir))) * (0.88 + 0.12 * sin(ang * 3.0 - c.t * 0.22)) * (0.95 + 0.05 * sin(c.t * 0.80));
     float3 rb = (float3(1.0,0.58,0.50)*exp(-sq((dist-(hr-0.044))/0.058))*0.56 + float3(0.92,0.99,0.76)*exp(-sq((dist-hr)/0.066))*0.44 + float3(0.48,0.78,1.0)*exp(-sq((dist-(hr+0.048))/0.070))*0.58 + float3(0.76,0.56,1.0)*exp(-sq((dist-(hr+0.088))/0.066))*0.44 + float3(0.94,0.97,1.0)*exp(-sq((dist-(hr-0.004))/0.120))*0.24) * am;
-    float2 fa = float2(0.42, 0.58) - su;
+    float2 fa = float2(0.50, 0.56) - su;
     float d1 = length((c.uv_n - (su + fa * (0.46 + 0.018 * sin(c.t * 0.42)))) * float2(c.aspect, 1)), d2 = length((c.uv_n - (su + fa * (0.90 + 0.022 * cos(c.t * 0.34)))) * float2(c.aspect, 1)), d3 = length((c.uv_n - (su + fa * (1.32 + 0.016 * sin(c.t * 0.50)))) * float2(c.aspect, 1));
     float3 fl = float3(0.94,0.98,1.0)*(exp(-sq(d1/0.165))*0.26) + float3(0.86,0.94,1.0)*(exp(-pow(d2/0.160,2.6))*0.15 + exp(-sq((d2-0.160)/0.026))*0.08) + float3(0.76,0.90,1.0)*(exp(-pow(d3/0.095,2.4))*0.10) + float3(0.82,0.72,1.0)*(exp(-sq((d3-0.092)/0.024))*0.06);
     float rg = exp(-c.d_in * 0.48) * smoothstep(0.40, 0.0, c.uv_n.y) * (0.10 + 0.20 * exp(-sq((c.uv_n.x - (frac(c.t * 0.11) * 1.6 - 0.3)) * 4.2)));
-    return float4(add_pm(col, max((eval_sun(dl, dist, ang, c.t, 1.0, 0.15) + rb * 0.54 + fl) * (sky_bot.a * c.fade * lerp(0.34, 1.0, c.bg_protect)) + float3(0.92, 0.97, 1.0) * (rg * c.fade * 0.40) + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
+    float sv = saturate(celestial.z);
+    return float4(add_pm(col, max((eval_sun(dl, dist, ang, c.t, 1.0, lerp(0.14, 0.90, warm), fdir) + rb * 0.54 + fl) * (sky_bot.a * sv * c.fade * lerp(0.34, 1.0, c.bg_protect)) + float3(0.92, 0.97, 1.0) * (rg * c.fade * 0.40) + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
 }
 
 float4 eval_clear_night(VfxCtx c, float mphase) {
@@ -291,44 +300,57 @@ float4 eval_clear_night(VfxCtx c, float mphase) {
     float be = exp(-sq((mw.y - (0.34 - c.aspect * 0.14)) / 0.34)), dust = fbm3(mw * float2(1.35, 2.60) + float2(-c.t * 0.008, 1.7));
     col = add_pm(col, lerp(accent_col.rgb, float3(0.62, 0.68, 0.98), smoothstep(0.35, 0.75, dust)) * (be * smoothstep(0.30, 0.78, dust) * (1.0 - smoothstep(0.44, 0.68, fbm2(mw * float2(1.9, 4.2) + float2(7.3, 2.1))) * 0.42) * cloud_lo.a * c.bg_protect * c.fade), c.out_a);
     col = add_pm(col, eval_stars(c, (0.45 + 0.55 * be) * smoothstep(0.95, 0.08, c.uv_n.y), 0.86, accent_col.a), c.out_a);
-    float hs, dm; float2 md;
-    float3 moon = eval_moon(c, col, float2(0.74, 0.21), 0.086, mphase, 1.0, hs, dm, md);
-    float lr = clamp(c.aspect * 0.26, 0.42, 0.62), la = (0.45 + 0.55 * smoothstep(-0.25, 0.75, dot(md / max(dm, 1e-4), normalize(float2(-0.72, 0.69))))) * hs * (0.96 + 0.04 * sin(c.t * 0.7));
-    float3 halo = (float3(0.68, 0.80, 0.98) * exp(-sq((dm - (lr - 0.018)) / 0.040)) * 0.22 + float3(0.50, 0.66, 0.96) * exp(-sq((dm - (lr + 0.020)) / 0.052)) * 0.14) * la;
-    float rim = exp(-c.d_in * 0.48) * smoothstep(0.58, 0.0, c.uv_n.y * 0.8 + (1.0 - c.uv_n.x) * 0.35);
-    return float4(add_pm(col, max((moon + halo * 0.34) * (sky_bot.a * c.fade * lerp(0.32, 1.0, c.bg_protect)) + float3(0.64, 0.78, 0.96) * (rim * 0.11 * hs * c.fade) + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
+    float mv = saturate(celestial.z), hs = 0.25, dm = 1.0; float2 muv = celestial.xy, md = 0.0;
+    float3 moon_glow = 0.0;
+    if (mv > 0.01) {
+        float3 moon = eval_moon(c, col, muv, 0.086, mphase, mv, hs, dm, md);
+        float2 mdir = normalize(float2(0.50, 0.62) - muv);
+        float lr = clamp(c.aspect * 0.26, 0.42, 0.62), la = (0.45 + 0.55 * smoothstep(-0.25, 0.75, dot(md / max(dm, 1e-4), mdir))) * hs * (0.96 + 0.04 * sin(c.t * 0.7));
+        float3 halo = (float3(0.68, 0.80, 0.98) * exp(-sq((dm - (lr - 0.018)) / 0.040)) * 0.22 + float3(0.50, 0.66, 0.96) * exp(-sq((dm - (lr + 0.020)) / 0.052)) * 0.14) * la;
+        moon_glow = (moon + halo * 0.34) * mv;
+    }
+    float rim = exp(-c.d_in * 0.48) * smoothstep(0.62, 0.0, length(c.uv_n - muv) * 0.85);
+    return float4(add_pm(col, max(moon_glow * (sky_bot.a * c.fade * lerp(0.32, 1.0, c.bg_protect)) + float3(0.64, 0.78, 0.96) * (rim * 0.11 * hs * mv * c.fade) + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
 }
 
 float4 eval_clouds(VfxCtx c, int sc, float mphase) {
-    float3 col = tint_pm(c.rgb, lerp(sky_top.rgb, sky_bot.rgb, c.uv_n.y), sky_top.a * c.bg_protect * c.fade, c.out_a);
+    float warm = (sc == 2) ? saturate(celestial.w) : 0.0;
+    float3 st_col = lerp(sky_top.rgb, float3(0.80, 0.50, 0.34), warm * 0.38);
+    float3 sb_col = lerp(sky_bot.rgb, float3(0.98, 0.72, 0.48), warm * 0.46);
+    float3 col = tint_pm(c.rgb, lerp(st_col, sb_col, c.uv_n.y), sky_top.a * c.bg_protect * c.fade, c.out_a);
     float2 cp = float2(c.uv_n.x * c.aspect * 1.38, c.uv_n.y * 1.62);
     float sm = smoothstep(sc == 4 ? 1.10 : 1.06, sc == 4 ? 0.04 : 0.08, c.uv_n.y) * c.fade;
     float cf = sample_cloud(cp * (sc == 4 ? 0.78 : 0.82) + float2(3.1, 1.4), c.t, cloud_cfg.x, cloud_cfg.z);
-    float2 cn = sample_cloud_lit(cp * (sc == 4 ? 1.24 : 1.32) + float2(11.7, 4.9), c.t, cloud_cfg.y, cloud_cfg.w, sc == 4 ? float2(0.05, -0.13) : normalize(float2(0.75, -0.66)) * 0.14);
+    float2 ldir = normalize(celestial.xy - float2(0.50, 0.60));
+    float2 loff = (sc == 4) ? float2(ldir.x * 0.07, -0.12) : normalize(float2(ldir.x, min(ldir.y, -0.25))) * 0.14;
+    float2 cn = sample_cloud_lit(cp * (sc == 4 ? 1.24 : 1.32) + float2(11.7, 4.9), c.t, cloud_cfg.y, cloud_cfg.w, loff);
     float lit = saturate((cn.x - cn.y) * (sc == 2 ? 3.2 : (sc == 3 ? 2.8 : 2.4)) + (sc == 3 ? 0.30 : 0.38));
     if (sc == 4) {
         col = tint_pm(col, lerp(cloud_lo.rgb, cloud_hi.rgb, lit * 0.84), saturate(cf * cloud_lo.a + cn.x * 0.78) * sm * cloud_hi.a * c.bg_protect, c.out_a);
-        float sb = saturate(1.0 - cn.x * 0.75) * exp(-length((c.uv_n - float2(0.68, 0.18)) * float2(c.aspect, 1.4)) * 1.35);
-        return float4(add_pm(col, accent_col.rgb * ((smoothstep(0.56, 0.92, lit) * cn.x * accent_col.a + sb * 0.12) * sm * sky_bot.a), c.out_a), c.out_a);
+        float sb = saturate(1.0 - cn.x * 0.75) * exp(-length((c.uv_n - float2(celestial.x, min(celestial.y, 0.32))) * float2(c.aspect, 1.4)) * 1.35);
+        return float4(add_pm(col, accent_col.rgb * ((smoothstep(0.56, 0.92, lit) * cn.x * accent_col.a + sb * 0.12 * saturate(celestial.z + 0.35)) * sm * sky_bot.a), c.out_a), c.out_a);
     }
     if (sc == 3) {
         col = add_pm(col, eval_stars(c, saturate(1.0 - (cf * 0.55 + cn.x * 0.85)) * smoothstep(1.06, 0.08, c.uv_n.y), 0.88, accent_col.a), c.out_a);
-        float hs, dm; float2 md;
-        float3 moon = eval_moon(c, col, float2(0.74, 0.20), 0.082, mphase, clamp(exp(-cn.x * 1.35), 0.28, 1.0), hs, dm, md);
+        float mv = saturate(celestial.z), hs = 0.0, dm = 2.0; float2 md = 0.0;
+        float3 moon = mv > 0.01 ? eval_moon(c, col, celestial.xy, 0.082, mphase, clamp(exp(-cn.x * 1.35), 0.28, 1.0) * mv, hs, dm, md) : 0.0;
         col = tint_pm(tint_pm(col, accent_col.rgb, cf * 0.55 * sm * cloud_lo.a * c.bg_protect, c.out_a), lerp(cloud_lo.rgb, cloud_hi.rgb, saturate(lit * 0.72 + smoothstep(0.85, 0.05, c.uv_n.y) * 0.18)), cn.x * 0.80 * sm * cloud_hi.a * c.bg_protect, c.out_a);
-        float silv = exp(-dm * 1.75) * pow(lit, 1.45) * cn.x * (1.0 - cn.x * 0.35) * hs;
+        float silv = mv > 0.01 ? exp(-dm * 1.75) * pow(lit, 1.45) * cn.x * (1.0 - cn.x * 0.35) * hs * mv : 0.0;
         return float4(add_pm(col, max((moon + float3(0.68, 0.80, 0.98) * (silv * 0.30)) * (sky_bot.a * sm * lerp(0.32, 1.0, c.bg_protect)) + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
     }
-    col = tint_pm(tint_pm(col, accent_col.rgb, cf * accent_col.a * sm * cloud_lo.a * c.bg_protect, c.out_a), lerp(cloud_lo.rgb, cloud_hi.rgb, saturate(lit * 0.78 + smoothstep(0.85, 0.05, c.uv_n.y) * 0.22)), cn.x * 0.82 * sm * cloud_hi.a * c.bg_protect, c.out_a);
-    float2 su = float2(0.76, 0.10), sd = (c.uv_n - su) * float2(c.aspect, 1.0), dr = float2(-c.t * cloud_cfg.y, sin(c.t * 0.07) * 0.06);
+    float3 chi_col = lerp(cloud_hi.rgb, float3(1.0, 0.88, 0.74), warm * 0.55);
+    col = tint_pm(tint_pm(col, accent_col.rgb, cf * accent_col.a * sm * cloud_lo.a * c.bg_protect, c.out_a), lerp(cloud_lo.rgb, chi_col, saturate(lit * 0.78 + smoothstep(0.85, 0.05, c.uv_n.y) * 0.22)), cn.x * 0.82 * sm * cloud_hi.a * c.bg_protect, c.out_a);
+    float2 su = celestial.xy, sd = (c.uv_n - su) * float2(c.aspect, 1.0), dr = float2(-c.t * cloud_cfg.y, sin(c.t * 0.07) * 0.06);
+    float2 fdir = normalize(float2(0.50, 0.60) - su);
     float ds = length(sd), cs = smoothstep(0.42, 0.86, fbm2(float2(su.x * c.aspect * 1.38, su.y * 1.62) * 1.32 + float2(11.7, 4.9) + dr));
-    float gr = 0.0, re = smoothstep(0.08, 0.28, ds) * smoothstep(-0.28, 0.65, dot(sd / max(ds, 1e-4), normalize(float2(-0.76, 0.65)))) * exp(-ds * 1.18);
+    float gr = 0.0, re = smoothstep(0.08, 0.28, ds) * smoothstep(-0.28, 0.65, dot(sd / max(ds, 1e-4), fdir)) * exp(-ds * 1.18);
     if (re > 0.01) {
         [unroll] for (int s = 1; s <= 3; s++) { float k = (float)s * 0.27; float2 sp = c.uv_n + (su - c.uv_n) * k; gr += smoothstep(0.68, 0.36, fbm2(float2(sp.x * c.aspect * 1.38, sp.y * 1.62) * 1.32 + float2(11.7, 4.9) + dr)) * (1.0 - k * 0.40); }
         gr = (gr * 0.333) * re * (0.42 + 0.58 * (1.0 - cn.x * 0.65));
     }
     float silv = exp(-ds * 1.60) * pow(lit, 1.50) * cn.x * (1.0 - cn.x * 0.35);
-    float3 comp = (eval_sun(sd, ds, atan2(sd.y, sd.x), c.t, clamp(exp(-(cn.x * 0.92 + cs * 0.42) * 1.45), 0.26, 1.0), 0.58) * 0.72 + float3(1.0, 0.96, 0.87) * (silv * 0.52 + gr * 0.34)) * sm * lerp(0.32, 1.0, c.bg_protect) + cloud_hi.rgb * (cn.x * 0.050 * sm);
+    float sv = saturate(celestial.z);
+    float3 comp = (eval_sun(sd, ds, atan2(sd.y, sd.x), c.t, clamp(exp(-(cn.x * 0.92 + cs * 0.42) * 1.45), 0.26, 1.0), lerp(0.45, 0.94, warm), fdir) * 0.72 + lerp(float3(1.0, 0.96, 0.87), float3(1.0, 0.82, 0.58), warm * 0.70) * (silv * 0.52 + gr * 0.34)) * sv * sm * lerp(0.32, 1.0, c.bg_protect) + chi_col * (cn.x * 0.050 * sm);
     return float4(add_pm(col, max(comp * sky_bot.a + dither8(c.dip_pos, c.t), 0.0), c.out_a), c.out_a);
 }
 
@@ -380,39 +402,98 @@ bool init_ctx(float4 pos, out float4 bc, out VfxCtx c) {
     return true;
 }
 
+// 全 16 場景統一物理地表過渡疊加（殘留水珠蒸乾／窗霜融退／低空薄霧散開／浮塵沉降，零額外紋理採樣）
+float4 apply_surface_overlay(VfxCtx c, float4 res, int sc) {
+    float3 col = res.rgb;
+    bool is_rain_sc = (sc == 6 || sc == 7 || sc == 11 || sc == 12);
+    bool is_snow_sc = (sc == 8 || sc == 14);
+    bool is_atmos_sc = (sc == 5 || sc == 9 || sc == 10);
+
+    // 1. 雨後／融雪殘留積水反光膜 ＋ 逐漸縮小蒸發的玻璃殘珠
+    if (surface.x > 0.015) {
+        float wet = saturate(surface.x);
+        float p_span = smoothstep(0.5 * (1.0 - wet), 0.5 * (1.0 - wet) + 0.18, 0.5 - abs(c.uv_n.x - 0.5));
+        float bot_film = exp(-max(c.pill_sz.y - c.dip_pos.y, 0.0) * 0.28) * p_span * wet * c.fade;
+        if (bot_film > 0.002) {
+            float sh = 0.78 + 0.22 * sin(c.dip_pos.x * 0.14 - c.t * 1.1);
+            col = tint_pm(col, float3(0.46, 0.68, 0.90), bot_film * 0.24 * c.bg_protect, c.out_a);
+            col = add_pm(col, float3(0.86, 0.94, 1.0) * (bot_film * sh * 0.22 * lerp(0.35, 1.0, c.bg_protect)), c.out_a);
+        }
+        if (!is_rain_sc) {
+            float cut = lerp(0.88, 0.52, wet);
+            float b = max(static_bead(c.dip_pos, c.t * 0.6, 24.0, cut, 11.0),
+                          static_bead(c.dip_pos + float2(9.5, 11.0), c.t * 0.5, 16.0, lerp(0.92, 0.68, wet), 23.0) * 0.70) * wet;
+            if (b > 0.02) {
+                float edge_w = smoothstep(0.32, 0.92, c.uv_n.y) * 0.72 + exp(-c.d_in * 0.12) * 0.65;
+                float bm = smoothstep(0.05, 0.55, b) * saturate(edge_w) * c.fade * lerp(0.28, 1.0, c.bg_protect);
+                col = add_pm(col, float3(0.90, 0.96, 1.0) * (bm * 0.26), c.out_a);
+            }
+        }
+    }
+
+    // 2. 雪停後邊緣薄霜慢慢融退（收窄退散）
+    if (!is_snow_sc && surface.y > 0.015) {
+        float sn = saturate(surface.y);
+        float eb = smoothstep(10.0 * sn + 1.5, 0.0, c.d_in) * sn * c.fade * lerp(0.32, 1.0, c.bg_protect);
+        if (eb > 0.005) {
+            float cv = vnoise(c.dip_pos * 0.32 + float2(3.1, 7.4));
+            float fm = smoothstep(0.32, 0.85, eb + (cv - 0.5) * 0.45) * eb;
+            col = tint_pm(col, float3(0.86, 0.94, 1.0), fm * 0.28, c.out_a);
+            col = add_pm(col, float3(0.94, 0.98, 1.0) * (fm * pow(cv, 2.0) * 0.20), c.out_a);
+        }
+    }
+
+    // 3. 霧後／雨後低空殘霧緩慢散開
+    if (!is_atmos_sc && surface.z > 0.02) {
+        float ms = saturate(surface.z);
+        float mf = smoothstep(0.42, 1.0, c.uv_n.y) * (0.55 + 0.45 * vnoise(float2(c.uv_n.x * c.aspect * 1.4 - c.t * 0.05, c.uv_n.y * 2.2))) * ms * c.fade * c.bg_protect;
+        col = tint_pm(col, float3(0.84, 0.90, 0.95), mf * 0.22, c.out_a);
+    }
+
+    // 4. 沙塵／浮霾殘留暖塵薄幕沉降消散
+    if (!is_atmos_sc && surface.w > 0.02) {
+        float ds = saturate(surface.w);
+        float df = smoothstep(0.52, 1.0, c.uv_n.y) * ds * c.fade * c.bg_protect;
+        col = tint_pm(col, float3(0.82, 0.62, 0.36), df * 0.24, c.out_a);
+    }
+
+    return float4(col, res.a);
+}
+
 float4 ps_clear(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
     int sc = (int)(anim_params.w + 0.5);
-    [branch] if (sc == 0) return eval_clear_day(c);
-    return eval_clear_night(c, extra_params.x);
+    float4 r = (sc == 0) ? eval_clear_day(c) : eval_clear_night(c, extra_params.x);
+    return apply_surface_overlay(c, r, sc);
 }
 
 float4 ps_clouds(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return eval_clouds(c, (int)(anim_params.w + 0.5), extra_params.x);
+    int sc = (int)(anim_params.w + 0.5);
+    return apply_surface_overlay(c, eval_clouds(c, sc, extra_params.x), sc);
 }
 
 float4 ps_windy(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return eval_windy(c);
+    return apply_surface_overlay(c, eval_windy(c), 15);
 }
 
 float4 ps_rain(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return eval_rain_storm(c, extra_params.z, extra_params.w);
+    return apply_surface_overlay(c, eval_rain_storm(c, extra_params.z, extra_params.w), (int)(anim_params.w + 0.5));
 }
 
 float4 ps_hail(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return eval_hail(c);
+    return apply_surface_overlay(c, eval_hail(c), 13);
 }
 
 float4 ps_snow(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return eval_snow(c, extra_params.z);
+    return apply_surface_overlay(c, eval_snow(c, extra_params.z), (int)(anim_params.w + 0.5));
 }
 
 float4 ps_atmos(float4 pos : SV_Position) : SV_Target {
     float4 bc; VfxCtx c; if (!init_ctx(pos, bc, c)) return bc;
-    return eval_fog(c, extra_params.w);
+    return apply_surface_overlay(c, eval_fog(c, extra_params.w), (int)(anim_params.w + 0.5));
 }

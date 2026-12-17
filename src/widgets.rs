@@ -2421,7 +2421,7 @@ pub struct WidgetRenderer {
     round_stroke: Option<ID2D1StrokeStyle>,
     clip_thumbs: std::cell::RefCell<std::collections::HashMap<u64, ID2D1Bitmap1>>,
     file_relay_icons: std::cell::RefCell<std::collections::HashMap<String, Option<ID2D1Bitmap1>>>,
-    /// 天氣特效切換平滑插值狀態（0.45s smoothstep）。
+    /// 天氣特效平滑過渡與物理地表狀態機（積水／積雪／融化／蒸散／風勢慣性）。
     weather_vfx_tr: std::cell::Cell<crate::weather_vfx::WeatherTransition>,
 
     ring_arcs: [CachedArc; 3],
@@ -2692,6 +2692,17 @@ impl WidgetRenderer {
             cache_key: 0,
             compact_w_cache: [(0, 0.0); WidgetKind::COUNT],
         })
+    }
+
+    pub fn weather_vfx_snapshot(
+        &self,
+    ) -> (
+        crate::weather_vfx::WeatherScene,
+        crate::weather_vfx::WeatherScene,
+        f32,
+        crate::weather_vfx::WeatherSurfaceState,
+    ) {
+        self.weather_vfx_tr.get().current_state()
     }
 
     pub fn measure_compact_widths(
@@ -8084,7 +8095,8 @@ impl WidgetRenderer {
             w.wind_kmh,
         );
         let mut vfx_tr = self.weather_vfx_tr.get();
-        let (vfx_from, vfx_to, vfx_blend) = vfx_tr.update(vfx_target, anim_time);
+        let (vfx_from, vfx_to, vfx_blend, vfx_surface) =
+            vfx_tr.update_with_context(vfx_target, anim_time, w.prev_hour_scene, w.temp_c);
         self.weather_vfx_tr.set(vfx_tr);
         self.draw_weather_sky_backdrop(dc, vfx_from, vfx_to, vfx_blend, pill, is_dark, alpha);
         crate::weather_vfx::d2d::draw_weather_background_vfx(
@@ -8094,6 +8106,7 @@ impl WidgetRenderer {
             vfx_from,
             vfx_to,
             vfx_blend,
+            vfx_surface,
             pill,
             is_dark,
             alpha,
@@ -8558,6 +8571,7 @@ impl WidgetRenderer {
             vfx_from,
             vfx_to,
             vfx_blend,
+            vfx_surface,
             cfg.weather_expanded_style,
             pill,
             is_dark,

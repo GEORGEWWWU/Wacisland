@@ -1280,6 +1280,17 @@ impl IslandRenderer {
         self.release_transient_blur_surfaces();
     }
 
+    pub fn weather_vfx_snapshot(
+        &self,
+    ) -> (
+        crate::weather_vfx::WeatherScene,
+        crate::weather_vfx::WeatherScene,
+        f32,
+        crate::weather_vfx::WeatherSurfaceState,
+    ) {
+        self.widget_renderer.weather_vfx_snapshot()
+    }
+
     fn measure_text_width_with_format(
         gpu: &GpuContext,
         fmt: &IDWriteTextFormat,

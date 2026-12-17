@@ -4012,12 +4012,12 @@ impl IslandWindow {
         };
         if weather_vfx_intensity > 0.01 {
             let weather_snap = &self.widget_monitor.snapshot().weather;
-            let vfx_scene = crate::weather_vfx::WeatherScene::from_weather_data(
-                weather_snap.icon,
-                &weather_snap.condition,
-                weather_snap.is_day,
-                weather_snap.wind_kmh,
+            let (vfx_from, vfx_to, vfx_blend, vfx_surface) = self.renderer.weather_vfx_snapshot();
+            let (sr_mins, ss_mins) = (
+                weather_snap.sunrise_mins.unwrap_or(360.0),
+                weather_snap.sunset_mins.unwrap_or(1080.0),
             );
+            let local_mins = crate::weather_vfx::current_local_mins(weather_snap.utc_offset_secs);
             let target_px = unsafe { self.target_bitmap.GetPixelSize() };
             unsafe { self.dc.SetTarget(None) };
             let _ = self.weather_vfx.apply_to_swap_chain(
@@ -4031,7 +4031,13 @@ impl IslandWindow {
                 self.created_at.elapsed().as_secs_f32(),
                 weather_vfx_intensity,
                 cfg.is_dark_effective(),
-                vfx_scene,
+                vfx_from,
+                vfx_to,
+                vfx_blend,
+                vfx_surface,
+                sr_mins,
+                ss_mins,
+                local_mins,
             );
             unsafe { self.dc.SetTarget(&self.target_bitmap) };
         } else if self.weather_vfx.is_active() {
