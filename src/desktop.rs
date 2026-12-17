@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::core::{s, Result, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, ERROR_FILENAME_EXCED_RANGE, ERROR_FILE_NOT_FOUND, E_NOTIMPL, HINSTANCE, HWND, LPARAM,
-    RECT, WPARAM,
+    CloseHandle, BOOL, ERROR_FILENAME_EXCED_RANGE, ERROR_FILE_NOT_FOUND, E_NOTIMPL, HINSTANCE,
+    HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -17,17 +17,20 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
-    GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SetWindowDisplayAffinity, SetWindowPos,
-    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_SWITCHEND, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW,
+    CreateWindowExW, EnumWindows, GetClassNameW, GetClipCursor, GetDesktopWindow,
+    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetWindowDisplayAffinity, SetWindowPos, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_SWITCHEND, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW,
     SWP_NOSENDCHANGING, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
     WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
 };
@@ -205,6 +208,284 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
         }
         covers_monitor(frame, info.rcMonitor)
     }
+}
+
+/// 兩層前景遊戲偵測器（快取前景進程檔名，避免 200ms 輪詢重複 OpenProcess）
+#[derive(Default)]
+pub struct GameModeDetector {
+    cached_hwnd: isize,
+    cached_pid: u32,
+    cached_exe: String,
+}
+
+impl GameModeDetector {
+    pub fn clear_cache(&mut self) {
+        self.cached_hwnd = 0;
+        self.cached_pid = 0;
+        self.cached_exe.clear();
+    }
+
+    /// 判斷目前前景視窗是否處於遊戲中：
+    /// 1) 層 2（進程名單）：命中使用者自訂進程即啟用（涵蓋視窗化／模擬器／無邊框／全螢幕）；
+    /// 2) 層 1（自動全螢幕遊戲）：獨佔 D3D 全螢幕，或靈動島所在螢幕的無邊框全螢幕且排除瀏覽器與影音播放器。
+    /// 只要焦點切換離開該遊戲視窗，立即回傳 false。
+    pub fn is_game_active(&mut self, island: HWND, custom_processes: &str) -> bool {
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if foreground.is_invalid()
+                || foreground == GetDesktopWindow()
+                || foreground == GetShellWindow()
+                || IsIconic(foreground).as_bool()
+            {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(foreground, Some(&mut pid));
+            if pid == 0 || pid == std::process::id() {
+                return false;
+            }
+            let fg_class = ClassNameBuf::from_hwnd(foreground);
+            if is_desktop_host_class_buf(&fg_class)
+                || is_taskbar_class_buf(&fg_class)
+                || is_shell_flyout_class_buf(&fg_class)
+            {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                foreground,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                4,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return false;
+            }
+
+            let fg_key = foreground.0 as isize;
+            if self.cached_hwnd != fg_key || self.cached_pid != pid {
+                self.cached_hwnd = fg_key;
+                self.cached_pid = pid;
+                self.cached_exe.clear();
+                query_process_exe_basename(pid, &mut self.cached_exe);
+            }
+            let exe = self.cached_exe.as_str();
+
+            // 層 2：自訂進程名單（精準涵蓋視窗化與模擬器遊戲）
+            if !exe.is_empty() && crate::config::matches_game_process_list(custom_processes, exe) {
+                return true;
+            }
+
+            // 層 1：靈動島所在螢幕的全螢幕遊戲自動偵測
+            let island_monitor = MonitorFromWindow(island, MONITOR_DEFAULTTONULL);
+            let fg_monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL);
+            if island_monitor.is_invalid() || island_monitor != fg_monitor {
+                return false;
+            }
+            if SHQueryUserNotificationState()
+                .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+            {
+                return !is_non_game_fullscreen_exe(exe);
+            }
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(island_monitor, &mut info).as_bool() {
+                return false;
+            }
+            let mut frame = RECT::default();
+            if DwmGetWindowAttribute(
+                foreground,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut frame as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_err()
+                && GetWindowRect(foreground, &mut frame).is_err()
+            {
+                return false;
+            }
+            if !covers_monitor(frame, info.rcMonitor) {
+                return false;
+            }
+            if is_non_game_fullscreen_exe(exe) {
+                // 瀏覽器／影音播放器全螢幕（如 YouTube / Netflix / PotPlayer）預設不誤觸，
+                // 僅在明確鎖鼠於視窗子區域（如雲端遊戲／網頁 FPS）時才視為遊戲
+                let mut clip = RECT::default();
+                return GetClipCursor(&mut clip).is_ok()
+                    && is_cursor_strictly_confined(clip, info.rcMonitor);
+            }
+            true
+        }
+    }
+}
+
+fn query_process_exe_basename(pid: u32, out: &mut String) {
+    query_process_exe_basename_cased(pid, out, true);
+}
+
+fn query_process_exe_basename_cased(pid: u32, out: &mut String, lowercase: bool) {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return;
+        };
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return;
+        }
+        let slice = &buf[..len as usize];
+        let start = slice
+            .iter()
+            .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+            .map_or(0, |i| i + 1);
+        for ch in std::char::decode_utf16(slice[start..].iter().copied()) {
+            if let Ok(c) = ch {
+                out.push(if lowercase { c.to_ascii_lowercase() } else { c });
+            }
+        }
+    }
+}
+
+/// 枚舉目前正在執行的頂層可見視窗進程，供設定頁遊戲進程名單快速勾選（按需掃描，不常駐記憶體）
+pub fn enumerate_running_window_processes() -> Vec<(String, String)> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return BOOL(1);
+        }
+        let cls = ClassNameBuf::from_hwnd(hwnd);
+        if is_desktop_host_class_buf(&cls)
+            || is_taskbar_class_buf(&cls)
+            || is_shell_flyout_class_buf(&cls)
+        {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+        let mut title_buf = [0u16; 96];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+        let title = title.trim();
+        if title.is_empty() {
+            return BOOL(1);
+        }
+        let mut exe = String::new();
+        query_process_exe_basename_cased(pid, &mut exe, false);
+        if exe.is_empty() {
+            return BOOL(1);
+        }
+        let lower = exe.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "explorer.exe"
+                | "applicationframehost.exe"
+                | "shellexperiencehost.exe"
+                | "startmenuexperiencehost.exe"
+                | "searchhost.exe"
+                | "textinputhost.exe"
+                | "lockapp.exe"
+                | "systemsettings.exe"
+        ) {
+            return BOOL(1);
+        }
+        let out = &mut *(lparam.0 as *mut Vec<(String, String)>);
+        if out.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&exe)) {
+            return BOOL(1);
+        }
+        let short_title: String = if title.chars().count() > 16 {
+            let mut s: String = title.chars().take(15).collect();
+            s.push('…');
+            s
+        } else {
+            title.to_string()
+        };
+        let label = format!("{short_title} ({exe})");
+        out.push((exe, label));
+        BOOL(1)
+    }
+
+    let mut items: Vec<(String, String)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut items as *mut Vec<(String, String)>) as isize));
+    }
+    items.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    items.truncate(16);
+    items
+}
+
+fn is_non_game_fullscreen_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "360chrome.exe"
+            | "360chromex.exe"
+            | "360se.exe"
+            | "qqbrowser.exe"
+            | "potplayermini64.exe"
+            | "potplayermini.exe"
+            | "vlc.exe"
+            | "mpv.exe"
+            | "mpc-hc64.exe"
+            | "mpc-be64.exe"
+            | "video.ui.exe"
+            | "microsoft.media.player.exe"
+            | "bilibili.exe"
+            | "iqiyi.exe"
+            | "qqlive.exe"
+            | "youkumedia.exe"
+            | "kodi.exe"
+            | "plex.exe"
+            | "powerpnt.exe"
+            | "wps.exe"
+            | "wpp.exe"
+            | "mstsc.exe"
+            | "explorer.exe"
+            | "photos.exe"
+            | "applicationframehost.exe"
+    )
+}
+
+fn is_cursor_strictly_confined(clip: RECT, monitor: RECT) -> bool {
+    let cw = clip.right - clip.left;
+    let ch = clip.bottom - clip.top;
+    let mw = monitor.right - monitor.left;
+    let mh = monitor.bottom - monitor.top;
+    cw > 0
+        && ch > 0
+        && clip.left >= monitor.left
+        && clip.top >= monitor.top
+        && clip.right <= monitor.right
+        && clip.bottom <= monitor.bottom
+        && (cw < mw || ch < mh)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -670,5 +951,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn non_game_fullscreen_and_cursor_confinement_classify_accurately() {
+        assert!(is_non_game_fullscreen_exe("chrome.exe"));
+        assert!(is_non_game_fullscreen_exe("potplayermini64.exe"));
+        assert!(is_non_game_fullscreen_exe("powerpnt.exe"));
+        assert!(!is_non_game_fullscreen_exe("genshinimpact.exe"));
+        assert!(!is_non_game_fullscreen_exe(""));
+
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(!is_cursor_strictly_confined(mon, mon));
+        assert!(is_cursor_strictly_confined(
+            RECT { left: 100, top: 100, right: 1820, bottom: 980 },
+            mon
+        ));
+        assert!(!is_cursor_strictly_confined(
+            RECT { left: -1920, top: 0, right: 1920, bottom: 1080 },
+            mon
+        ));
     }
 }

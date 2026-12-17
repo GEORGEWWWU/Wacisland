@@ -492,6 +492,8 @@ pub struct IslandWindow {
     pub is_visible: bool,
     fullscreen_blocked: bool,
     fullscreen_last_checked: Option<Instant>,
+    game_mode_active: bool,
+    game_mode_detector: crate::desktop::GameModeDetector,
     topmost_last_checked: Option<Instant>,
     passthrough_ex_style_active: bool,
     passthrough_hovered: bool,
@@ -783,6 +785,8 @@ impl IslandWindow {
                 is_visible: false,
                 fullscreen_blocked: false,
                 fullscreen_last_checked: None,
+                game_mode_active: false,
+                game_mode_detector: crate::desktop::GameModeDetector::default(),
                 topmost_last_checked: None,
                 passthrough_ex_style_active: cfg.mouse_passthrough,
                 passthrough_hovered: false,
@@ -1356,14 +1360,40 @@ impl IslandWindow {
         }
     }
 
+    #[inline]
+    fn effective_mouse_passthrough(&self, cfg: &AppConfig) -> bool {
+        cfg.mouse_passthrough || self.game_mode_active
+    }
+
+    pub fn refresh_fullscreen_immediate(&mut self, cfg: &AppConfig) {
+        self.fullscreen_last_checked = None;
+        self.refresh_fullscreen(cfg);
+    }
+
     pub fn refresh_fullscreen(&mut self, cfg: &AppConfig) {
         let now = Instant::now();
-        let blocked = if !cfg.hide_in_fullscreen {
+        let behavior = cfg.fullscreen_behavior;
+        let (blocked, game_active) = if behavior == crate::config::FullscreenBehavior::Off {
             self.fullscreen_last_checked = None;
-            false
-        } else if self.fullscreen_last_checked.is_none_or(|last| now - last >= Duration::from_millis(200)) {
+            self.game_mode_detector.clear_cache();
+            (false, false)
+        } else if self
+            .fullscreen_last_checked
+            .is_none_or(|last| now - last >= Duration::from_millis(200))
+        {
             self.fullscreen_last_checked = Some(now);
-            crate::desktop::fullscreen_on_island_monitor(self.hwnd)
+            match behavior {
+                crate::config::FullscreenBehavior::HideAll => {
+                    self.game_mode_detector.clear_cache();
+                    (crate::desktop::fullscreen_on_island_monitor(self.hwnd), false)
+                }
+                crate::config::FullscreenBehavior::GameMode => (
+                    false,
+                    self.game_mode_detector
+                        .is_game_active(self.hwnd, &cfg.game_mode_processes),
+                ),
+                crate::config::FullscreenBehavior::Off => (false, false),
+            }
         } else {
             return;
         };
@@ -1371,6 +1401,19 @@ impl IslandWindow {
             self.fullscreen_blocked = blocked;
             self.dirty = true;
         }
+        if game_active != self.game_mode_active {
+            self.game_mode_active = game_active;
+            logger::info(
+                "ISLAND",
+                if game_active {
+                    "Game mode passthrough activated"
+                } else {
+                    "Game mode passthrough deactivated"
+                },
+            );
+            self.dirty = true;
+        }
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
     }
 
     pub fn wants_audio(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
@@ -1885,7 +1928,7 @@ impl IslandWindow {
     }
 
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         if !self.is_visible {
             return;
         }
@@ -1969,6 +2012,9 @@ impl IslandWindow {
             self.passthrough_hovered = false;
             self.passthrough_target = 1.0;
             self.dirty = true;
+        }
+        if self.game_mode_active {
+            return;
         }
 
         if self.active_banner.is_some() {
@@ -3013,7 +3059,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.refresh_fullscreen(cfg);
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         self.apply_scale(gpu, cfg);
         if self.needs_gpu_recovery {
             return;
