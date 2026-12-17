@@ -169,174 +169,108 @@ const GPU_PALETTES: [[GpuPalette; 2]; WeatherScene::COUNT] = [
      gp([0.08,0.20,0.32,0.22],[0.14,0.28,0.40,0.98],[0.12,0.22,0.32,0.38],[0.52,0.68,0.80,0.44],[0.68,0.88,0.96,0.34],[0.22,0.36,0.26,0.30])],
 ];
 
-/// 16 場景物理地表目標與消散係數（全資料驅動，覆蓋全部 16×16 天氣轉場）。
+/// 16 場景物理地表目標與消散倍率（全資料驅動，覆蓋全部 16×16 天氣轉場並校準於 15 秒內演完）。
 #[derive(Clone, Copy)]
 struct SurfaceSpec {
     wet: f32, snow: f32, ice: f32, dust: f32, mist: f32, wind: f32,
     wet_in: f32, dry_mul: f32, melt_mul: f32, wash_mul: f32,
 }
-const fn ss(
-    wet: f32, snow: f32, ice: f32, dust: f32, mist: f32, wind: f32,
-    wet_in: f32, dry_mul: f32, melt_mul: f32, wash_mul: f32,
-) -> SurfaceSpec {
+const fn ss(wet: f32, snow: f32, ice: f32, dust: f32, mist: f32, wind: f32, wet_in: f32, dry_mul: f32, melt_mul: f32, wash_mul: f32) -> SurfaceSpec {
     SurfaceSpec { wet, snow, ice, dust, mist, wind, wet_in, dry_mul, melt_mul, wash_mul }
 }
-
 const SURFACE_SPECS: [SurfaceSpec; WeatherScene::COUNT] = [
-    // 0: ClearDay（暖陽快乾、快融雪、驅霧）
-    ss(0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.04, 1.45, 1.35, 0.65),
-    // 1: ClearNight（夜晚慢陰乾、慢融雪）
-    ss(0.00, 0.00, 0.00, 0.00, 0.04, 0.00, 0.04, 0.72, 0.45, 0.55),
-    // 2: PartlyCloudyDay
-    ss(0.00, 0.00, 0.00, 0.00, 0.00, 0.10, 0.04, 1.15, 1.05, 0.65),
-    // 3: PartlyCloudyNight
-    ss(0.00, 0.00, 0.00, 0.00, 0.05, 0.08, 0.04, 0.68, 0.42, 0.55),
-    // 4: Cloudy
-    ss(0.00, 0.00, 0.00, 0.00, 0.10, 0.12, 0.04, 0.80, 0.75, 0.60),
-    // 5: Fog（凝結微露、極慢蒸發）
-    ss(0.26, 0.00, 0.00, 0.00, 1.00, 0.00, 0.03, 0.35, 0.55, 0.45),
-    // 6: Rain（慢慢積水、加速融雪、沖刷沙塵）
-    ss(0.82, 0.00, 0.00, 0.00, 0.34, 0.25, 0.065, 0.20, 1.75, 2.40),
-    // 7: Storm（快速積水、強洗淨）
-    ss(0.96, 0.00, 0.00, 0.00, 0.44, 0.70, 0.095, 0.20, 1.90, 3.00),
-    // 8: Snow（慢慢積雪）
-    ss(0.08, 0.82, 0.12, 0.00, 0.24, 0.20, 0.025, 0.30, 0.15, 1.20),
-    // 9: Haze（沉降浮霾）
-    ss(0.00, 0.00, 0.00, 0.58, 0.68, 0.06, 0.04, 0.75, 0.70, 0.40),
-    // 10: Sandstorm（乾熱吸乾＋厚積沙）
-    ss(0.00, 0.00, 0.00, 1.00, 0.52, 0.92, 0.04, 1.75, 1.10, 0.25),
-    // 11: HeavyRain（暴雨急速積水）
-    ss(1.00, 0.00, 0.00, 0.00, 0.50, 0.58, 0.115, 0.20, 2.10, 3.20),
-    // 12: Sleet（凍雨雨夾雪：濕＋薄冰＋淺雪）
-    ss(0.68, 0.36, 0.74, 0.00, 0.32, 0.35, 0.060, 0.28, 0.35, 1.80),
-    // 13: Hail（冰雹：碎冰堆積＋冷濕）
-    ss(0.52, 0.12, 0.94, 0.00, 0.28, 0.58, 0.060, 0.35, 0.50, 2.20),
-    // 14: Blizzard（暴雪：快積厚雪＋強雪霧）
-    ss(0.06, 1.00, 0.28, 0.00, 0.52, 0.88, 0.025, 0.25, 0.10, 1.50),
-    // 15: Windy（大風：加速吹乾＋吹散殘霧）
-    ss(0.00, 0.00, 0.00, 0.12, 0.00, 1.00, 0.04, 1.65, 0.95, 1.35),
+    ss(0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.06, 1.45, 1.38, 0.85), // 0 ClearDay
+    ss(0.00, 0.00, 0.00, 0.00, 0.04, 0.00, 0.06, 0.92, 0.88, 0.78), // 1 ClearNight
+    ss(0.00, 0.00, 0.00, 0.00, 0.00, 0.10, 0.06, 1.22, 1.18, 0.85), // 2 PartlyCloudyDay
+    ss(0.00, 0.00, 0.00, 0.00, 0.05, 0.08, 0.06, 0.90, 0.86, 0.78), // 3 PartlyCloudyNight
+    ss(0.00, 0.00, 0.00, 0.00, 0.10, 0.12, 0.06, 0.96, 0.95, 0.82), // 4 Cloudy
+    ss(0.26, 0.00, 0.00, 0.00, 1.00, 0.00, 0.05, 0.55, 0.82, 0.65), // 5 Fog
+    ss(0.82, 0.00, 0.00, 0.00, 0.34, 0.25, 0.072, 0.35, 1.85, 2.50), // 6 Rain
+    ss(0.96, 0.00, 0.00, 0.00, 0.44, 0.70, 0.095, 0.35, 2.00, 3.00), // 7 Storm
+    ss(0.08, 0.82, 0.12, 0.00, 0.24, 0.20, 0.04, 0.45, 0.22, 1.30), // 8 Snow
+    ss(0.00, 0.00, 0.00, 0.58, 0.68, 0.06, 0.06, 0.92, 0.88, 0.60), // 9 Haze
+    ss(0.00, 0.00, 0.00, 1.00, 0.52, 0.92, 0.06, 1.75, 1.25, 0.40), // 10 Sandstorm
+    ss(1.00, 0.00, 0.00, 0.00, 0.50, 0.58, 0.110, 0.35, 2.15, 3.20), // 11 HeavyRain
+    ss(0.68, 0.36, 0.74, 0.00, 0.32, 0.35, 0.068, 0.45, 0.50, 1.90), // 12 Sleet
+    ss(0.52, 0.12, 0.94, 0.00, 0.28, 0.58, 0.068, 0.55, 0.65, 2.20), // 13 Hail
+    ss(0.06, 1.00, 0.28, 0.00, 0.52, 0.88, 0.04, 0.40, 0.18, 1.60), // 14 Blizzard
+    ss(0.00, 0.00, 0.00, 0.12, 0.00, 1.00, 0.06, 1.68, 1.15, 1.50), // 15 Windy
 ];
 
-/// 物理地表與懸浮殘留快照（全標量 Copy，零堆配置，供 D2D 與 HLSL 共享）。
+#[inline]
+fn approach(cur: f32, target: f32, up: f32, down: f32, dt: f32) -> f32 {
+    if target > cur { (cur + up * dt).min(target) } else if cur > target { (cur - down * dt).max(target) } else { cur }
+}
+
+/// 物理地表與懸浮殘留快照（全標量 Copy，零堆配置，供 D2D 與 HLSL 鎖步共享）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WeatherSurfaceState {
-    pub wetness: f32,
-    pub snow_cover: f32,
-    pub ice_cover: f32,
-    pub dust_cover: f32,
-    pub mist_linger: f32,
-    pub wind_energy: f32,
-    pub melt_drip: f32,
-    pub evap_shimmer: f32,
+    pub wetness: f32, pub snow_cover: f32, pub ice_cover: f32, pub dust_cover: f32,
+    pub mist_linger: f32, pub wind_energy: f32, pub melt_drip: f32, pub evap_shimmer: f32,
 }
 
 impl WeatherSurfaceState {
-    pub const ZERO: Self = Self {
-        wetness: 0.0, snow_cover: 0.0, ice_cover: 0.0, dust_cover: 0.0,
-        mist_linger: 0.0, wind_energy: 0.0, melt_drip: 0.0, evap_shimmer: 0.0,
-    };
+    pub const ZERO: Self = Self { wetness: 0.0, snow_cover: 0.0, ice_cover: 0.0, dust_cover: 0.0, mist_linger: 0.0, wind_energy: 0.0, melt_drip: 0.0, evap_shimmer: 0.0 };
 
     fn seeded(target: WeatherScene, prev_hour: Option<WeatherScene>) -> Self {
         let cur = SURFACE_SPECS[target as usize];
         if let Some(prev) = prev_hour.filter(|&p| p != target) {
             let ps = SURFACE_SPECS[prev as usize];
             Self {
-                wetness: (ps.wet * 0.85).max(cur.wet * 0.30),
-                snow_cover: (ps.snow * 0.85).max(cur.snow * 0.25),
-                ice_cover: (ps.ice * 0.82).max(cur.ice * 0.25),
-                dust_cover: (ps.dust * 0.82).max(cur.dust * 0.25),
-                mist_linger: (ps.mist * 0.78).max(cur.mist * 0.35),
-                wind_energy: (ps.wind * 0.75).max(cur.wind * 0.35),
-                melt_drip: 0.0,
-                evap_shimmer: 0.0,
+                wetness: (ps.wet * 0.86).max(cur.wet * 0.16), snow_cover: (ps.snow * 0.85).max(cur.snow * 0.15),
+                ice_cover: (ps.ice * 0.84).max(cur.ice * 0.16), dust_cover: (ps.dust * 0.84).max(cur.dust * 0.16),
+                mist_linger: (ps.mist * 0.80).max(cur.mist * 0.22), wind_energy: (ps.wind * 0.78).max(cur.wind * 0.25),
+                melt_drip: 0.0, evap_shimmer: 0.0,
             }
         } else {
-            // 首次檢視正在進行中的降水／沙塵／霧氣時，從約三成自然累積至滿態，呈現「慢慢積水／積雪」過程。
+            // 無前一時段變化時，從 15% 自然累積至滿態，讓每次展開於 15 秒內呈現「慢慢積水／積雪」過程
             Self {
-                wetness: cur.wet * 0.32,
-                snow_cover: cur.snow * 0.28,
-                ice_cover: cur.ice * 0.30,
-                dust_cover: cur.dust * 0.32,
-                mist_linger: cur.mist * 0.40,
-                wind_energy: cur.wind * 0.45,
-                melt_drip: 0.0,
-                evap_shimmer: 0.0,
+                wetness: cur.wet * 0.15, snow_cover: cur.snow * 0.15, ice_cover: cur.ice * 0.16,
+                dust_cover: cur.dust * 0.16, mist_linger: cur.mist * 0.22, wind_energy: cur.wind * 0.28,
+                melt_drip: 0.0, evap_shimmer: 0.0,
             }
         }
     }
 
+    fn merge_max(&mut self, o: Self) {
+        self.wetness = self.wetness.max(o.wetness); self.snow_cover = self.snow_cover.max(o.snow_cover);
+        self.ice_cover = self.ice_cover.max(o.ice_cover); self.dust_cover = self.dust_cover.max(o.dust_cover);
+        self.mist_linger = self.mist_linger.max(o.mist_linger); self.wind_energy = self.wind_energy.max(o.wind_energy);
+    }
+
+    #[inline]
+    fn is_settled(&self, sp: SurfaceSpec) -> bool {
+        (self.wetness - sp.wet).abs() < 1e-4 && (self.snow_cover - sp.snow).abs() < 1e-4
+            && (self.ice_cover - sp.ice).abs() < 1e-4 && (self.dust_cover - sp.dust).abs() < 1e-4
+            && (self.mist_linger - sp.mist).abs() < 1e-4 && (self.wind_energy - sp.wind).abs() < 1e-4
+            && self.melt_drip < 1e-3 && self.evap_shimmer < 1e-3
+    }
+
     pub fn step(&mut self, target: WeatherScene, dt: f32, temp_c: f32) {
         let dt = dt.clamp(0.0, 0.25);
-        if dt <= 1e-5 { return; }
         let sp = SURFACE_SPECS[target as usize];
-        let temp_melt = ((temp_c + 2.0) / 14.0).clamp(0.35, 1.85);
-        let wind_boost = 1.0 + self.wind_energy * 0.55;
+        if dt <= 1e-5 || self.is_settled(sp) { return; }
+        let temp_melt = ((temp_c + 4.0) / 14.0).clamp(0.55, 1.75);
+        let wind_boost = 1.0 + self.wind_energy * 0.50;
 
-        // 1. 積雪：降雪中慢慢堆積；非降雪時慢慢融化並轉化為積水
-        let prev_snow = self.snow_cover;
-        if sp.snow > self.snow_cover {
-            self.snow_cover = (self.snow_cover + 0.055 * dt).min(sp.snow);
-        } else if self.snow_cover > sp.snow {
-            let melt_rate = 0.044 * sp.melt_mul * temp_melt;
-            self.snow_cover = (self.snow_cover - melt_rate * dt).max(sp.snow);
-        }
-        let melted_snow = (prev_snow - self.snow_cover).max(0.0);
+        let (prev_snow, prev_ice) = (self.snow_cover, self.ice_cover);
+        self.snow_cover = approach(self.snow_cover, sp.snow, 0.072, 0.095 * sp.melt_mul * temp_melt, dt);
+        self.ice_cover = approach(self.ice_cover, sp.ice, 0.078, 0.105 * sp.melt_mul * temp_melt, dt);
+        let melted = (prev_snow - self.snow_cover).max(0.0) * 0.62 + (prev_ice - self.ice_cover).max(0.0) * 0.50;
+        if melted > 0.0 { self.wetness = (self.wetness + melted).min(0.82); }
+        let drip_t = if melted > 1e-4 { ((self.snow_cover + self.ice_cover * 0.7) * 1.4).clamp(0.20, 1.0) } else { 0.0 };
+        self.melt_drip += (drip_t - self.melt_drip) * (dt * 3.8).min(1.0);
 
-        // 2. 碎冰／薄冰：冰雹／凍雨累積，其餘天氣融化轉積水
-        let prev_ice = self.ice_cover;
-        if sp.ice > self.ice_cover {
-            self.ice_cover = (self.ice_cover + 0.068 * dt).min(sp.ice);
-        } else if self.ice_cover > sp.ice {
-            let melt_rate = 0.056 * sp.melt_mul * temp_melt;
-            self.ice_cover = (self.ice_cover - melt_rate * dt).max(sp.ice);
-        }
-        let melted_ice = (prev_ice - self.ice_cover).max(0.0);
-
-        // 融雪與融冰注入地表積水，驅動垂滴動畫
-        let melt_water = melted_snow * 0.90 + melted_ice * 0.70;
-        if melt_water > 0.0 {
-            self.wetness = (self.wetness + melt_water).min(0.92);
-        }
-        let drip_target = if (melted_snow + melted_ice) > 1e-4 {
-            ((self.snow_cover + self.ice_cover * 0.7) * 1.4).clamp(0.20, 1.0)
-        } else {
-            0.0
-        };
-        self.melt_drip += (drip_target - self.melt_drip) * (dt * 3.2).min(1.0);
-
-        // 3. 積水／水膜：雨中慢慢累積；停雨後依日照與風勢慢慢蒸發變乾
         let prev_wet = self.wetness;
-        if sp.wet > self.wetness {
-            self.wetness = (self.wetness + sp.wet_in * dt).min(sp.wet);
-        } else if self.wetness > sp.wet {
-            let evap_rate = 0.042 * sp.dry_mul * wind_boost;
-            self.wetness = (self.wetness - evap_rate * dt).max(sp.wet);
-        }
-        let evap_active = prev_wet > self.wetness + 1e-5
-            && matches!(target, WeatherScene::ClearDay | WeatherScene::PartlyCloudyDay);
-        let evap_target = if evap_active { self.wetness.min(0.85) } else { 0.0 };
-        self.evap_shimmer += (evap_target - self.evap_shimmer) * (dt * 2.4).min(1.0);
+        self.wetness = approach(self.wetness, sp.wet, sp.wet_in, 0.068 * sp.dry_mul * wind_boost, dt);
+        let evap_t = if prev_wet > self.wetness + 1e-5 && matches!(target, WeatherScene::ClearDay | WeatherScene::PartlyCloudyDay) {
+            self.wetness.min(0.85)
+        } else { 0.0 };
+        self.evap_shimmer += (evap_t - self.evap_shimmer) * (dt * 3.0).min(1.0);
 
-        // 4. 沙塵／浮霾：沙塵暴與霧霾堆積，晴朗緩散，降雨快速沖刷洗淨
-        if sp.dust > self.dust_cover {
-            self.dust_cover = (self.dust_cover + 0.060 * dt).min(sp.dust);
-        } else if self.dust_cover > sp.dust {
-            self.dust_cover = (self.dust_cover - 0.048 * sp.wash_mul * wind_boost * dt).max(sp.dust);
-        }
-
-        // 5. 霧靄／雨後水氣：霧與雨中累積，轉晴或大風緩慢散開
-        if sp.mist > self.mist_linger {
-            self.mist_linger = (self.mist_linger + 0.065 * dt).min(sp.mist);
-        } else if self.mist_linger > sp.mist {
-            self.mist_linger = (self.mist_linger - 0.052 * sp.dry_mul * wind_boost * dt).max(sp.mist);
-        }
-
-        // 6. 風勢慣性：強風漸起漸歇
-        if sp.wind > self.wind_energy {
-            self.wind_energy = (self.wind_energy + 0.14 * dt).min(sp.wind);
-        } else if self.wind_energy > sp.wind {
-            self.wind_energy = (self.wind_energy - 0.10 * dt).max(sp.wind);
-        }
+        self.dust_cover = approach(self.dust_cover, sp.dust, 0.072, 0.082 * sp.wash_mul * wind_boost, dt);
+        self.mist_linger = approach(self.mist_linger, sp.mist, 0.078, 0.085 * sp.dry_mul * wind_boost, dt);
+        self.wind_energy = approach(self.wind_energy, sp.wind, 0.16, 0.11, dt);
     }
 
     #[inline]
@@ -349,73 +283,47 @@ impl WeatherSurfaceState {
 /// 太陽與月亮依真實日出／日落與月相計算之卡片歸一化座標與晨昏色溫。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CelestialState {
-    pub sun_x: f32,
-    pub sun_y: f32,
-    pub sun_vis: f32,
-    pub sun_warm: f32,
-    pub moon_x: f32,
-    pub moon_y: f32,
-    pub moon_vis: f32,
+    pub sun_x: f32, pub sun_y: f32, pub sun_vis: f32, pub sun_warm: f32,
+    pub moon_x: f32, pub moon_y: f32, pub moon_vis: f32,
 }
 
 impl CelestialState {
-    /// 依當地分鐘數（0..1440）、日出／日落分鐘數與真實月相（0..1）計算太陽與月亮弧線位置。
     pub fn compute(now_mins: f32, sunrise_mins: f32, sunset_mins: f32, moon_phase: f32) -> Self {
         let now = now_mins.rem_euclid(1440.0);
         let sr = sunrise_mins.clamp(0.0, 1380.0);
         let ss = sunset_mins.clamp(sr + 60.0, 1440.0);
         let day_len = (ss - sr).max(60.0);
 
-        // 太陽：東(0.14) -> 正午中天(0.50, y=0.09) -> 西(0.86)，含日出前／日落後 24 分鐘晨昏漸變
-        let u_sun = (now - sr) / day_len;
+        let (u_sun, tw) = ((now - sr) / day_len, 24.0 / day_len);
         let u_sc = u_sun.clamp(0.0, 1.0);
         let elev_s = (u_sc * std::f32::consts::PI).sin().max(0.0);
-        let twilight_margin = 24.0 / day_len;
-        let sun_vis = smoothstep(-twilight_margin, 0.04, u_sun)
-            * (1.0 - smoothstep(0.96, 1.0 + twilight_margin, u_sun));
-        let sink_s = if u_sun < 0.0 { (-u_sun / twilight_margin).min(1.0) * 0.14 }
-            else if u_sun > 1.0 { ((u_sun - 1.0) / twilight_margin).min(1.0) * 0.14 }
-            else { 0.0 };
-        let sun_x = lerp(0.14, 0.86, u_sc);
-        let sun_y = lerp(0.54, 0.09, elev_s.powf(0.80)) + sink_s;
-        let sun_warm = (1.0 - elev_s.powf(0.65)).clamp(0.08, 0.96);
+        let sun_vis = smoothstep(-tw, 0.04, u_sun) * (1.0 - smoothstep(0.96, 1.0 + tw, u_sun));
+        let sink_s = if u_sun < 0.0 { (-u_sun / tw).min(1.0) * 0.14 } else if u_sun > 1.0 { ((u_sun - 1.0) / tw).min(1.0) * 0.14 } else { 0.0 };
 
-        // 月亮：結合真實月相推算月出時間（新月隨日出、滿月隨日落、弦月滯後 ±6h）
         let mp = moon_phase.rem_euclid(1.0);
         let moonrise = (sr + mp * 1440.0).rem_euclid(1440.0);
-        let full_w = 0.5 - 0.5 * (mp * std::f32::consts::TAU).cos();
-        let moon_dur = lerp(day_len, 1440.0 - day_len, full_w).clamp(480.0, 960.0);
+        let moon_dur = lerp(day_len, 1440.0 - day_len, 0.5 - 0.5 * (mp * std::f32::consts::TAU).cos()).clamp(480.0, 960.0);
         let elapsed_m = (now - moonrise).rem_euclid(1440.0);
-        let moon_margin = 24.0;
-        let (u_moon, moon_vis, sink_m) = if elapsed_m <= moon_dur + moon_margin {
-            let um = elapsed_m / moon_dur;
-            let vis = smoothstep(0.0, 0.04, um)
-                * (1.0 - smoothstep(0.96, 1.0 + moon_margin / moon_dur, um));
-            let sink = if um > 1.0 { ((um - 1.0) / (moon_margin / moon_dur)).min(1.0) * 0.14 } else { 0.0 };
-            (um.clamp(0.0, 1.0), vis, sink)
-        } else if elapsed_m >= 1440.0 - moon_margin {
-            let pre = (1440.0 - elapsed_m) / moon_margin;
+        let (u_moon, moon_vis, sink_m) = if elapsed_m <= moon_dur + 24.0 {
+            let (um, mw) = (elapsed_m / moon_dur, 24.0 / moon_dur);
+            (um.clamp(0.0, 1.0), smoothstep(0.0, 0.04, um) * (1.0 - smoothstep(0.96, 1.0 + mw, um)), if um > 1.0 { ((um - 1.0) / mw).min(1.0) * 0.14 } else { 0.0 })
+        } else if elapsed_m >= 1416.0 {
+            let pre = (1440.0 - elapsed_m) / 24.0;
             (0.0, (1.0 - pre).clamp(0.0, 1.0) * 0.45, pre * 0.14)
-        } else {
-            (0.5, 0.0, 0.18)
-        };
+        } else { (0.5, 0.0, 0.18) };
         let elev_m = (u_moon * std::f32::consts::PI).sin().max(0.0);
-        let moon_x = lerp(0.16, 0.84, u_moon);
-        let moon_y = lerp(0.54, 0.14, elev_m.powf(0.82)) + sink_m;
 
-        Self { sun_x, sun_y, sun_vis, sun_warm, moon_x, moon_y, moon_vis }
+        Self {
+            sun_x: lerp(0.14, 0.86, u_sc), sun_y: lerp(0.54, 0.09, elev_s.powf(0.80)) + sink_s,
+            sun_vis, sun_warm: (1.0 - elev_s.powf(0.65)).clamp(0.08, 0.96),
+            moon_x: lerp(0.16, 0.84, u_moon), moon_y: lerp(0.54, 0.14, elev_m.powf(0.82)) + sink_m, moon_vis,
+        }
     }
 
-    /// 針對指定天氣場景輸出注入 HLSL `celestial` 的 4 分量參數 `(x, y, vis, warm)`。
     pub fn for_scene(self, sc: WeatherScene) -> [f32; 4] {
         match sc {
-            WeatherScene::ClearDay | WeatherScene::PartlyCloudyDay => {
-                // 若 API 判定仍為日間但時鐘略超邊界，保底呈現低垂夕陽／朝陽不突兀消失
-                [self.sun_x, self.sun_y, self.sun_vis.max(0.22), self.sun_warm]
-            }
-            WeatherScene::ClearNight | WeatherScene::PartlyCloudyNight => {
-                [self.moon_x, self.moon_y, self.moon_vis, 0.0]
-            }
+            WeatherScene::ClearDay | WeatherScene::PartlyCloudyDay => [self.sun_x, self.sun_y, self.sun_vis.max(0.22), self.sun_warm],
+            WeatherScene::ClearNight | WeatherScene::PartlyCloudyNight => [self.moon_x, self.moon_y, self.moon_vis, 0.0],
             _ => [self.sun_x, self.sun_y, self.sun_vis, self.sun_warm],
         }
     }
@@ -427,7 +335,6 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// 取得目標城市當地分鐘數（0.0..1440.0）；若無城市時區則回退本機系統時間。
 pub fn current_local_mins(utc_offset_secs: Option<i32>) -> f32 {
     if let Some(off) = utc_offset_secs {
         if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
@@ -438,64 +345,41 @@ pub fn current_local_mins(utc_offset_secs: Option<i32>) -> f32 {
     st.wHour as f32 * 60.0 + st.wMinute as f32 + st.wSecond as f32 / 60.0
 }
 
-/// 統一平滑過渡器（大氣 2.6 秒柔和插值 ＋ 全 16 種天氣物理地表狀態機）。
+/// 統一平滑過渡器（大氣 2.2s 插值 ＋ 15 秒全天氣物理地表演出，每次收合重展開自動重播一次）。
 #[derive(Clone, Copy)]
 pub struct WeatherTransition {
-    from: WeatherScene,
-    to: WeatherScene,
-    start_t: f32,
-    last_t: f32,
-    blend: f32,
-    init: bool,
-    last_prev_hint: Option<WeatherScene>,
-    surface: WeatherSurfaceState,
+    from: WeatherScene, to: WeatherScene, start_t: f32, last_t: f32, blend: f32,
+    init: bool, last_prev_hint: Option<WeatherScene>, surface: WeatherSurfaceState,
 }
 
 impl WeatherTransition {
-    pub const DURATION: f32 = 2.6;
+    pub const DURATION: f32 = 2.2;
     pub const fn new() -> Self {
-        Self {
-            from: WeatherScene::ClearDay, to: WeatherScene::ClearDay,
-            start_t: 0.0, last_t: 0.0, blend: 1.0, init: false,
-            last_prev_hint: None, surface: WeatherSurfaceState::ZERO,
-        }
+        Self { from: WeatherScene::ClearDay, to: WeatherScene::ClearDay, start_t: 0.0, last_t: 0.0, blend: 1.0, init: false, last_prev_hint: None, surface: WeatherSurfaceState::ZERO }
     }
-    pub fn current_state(&self) -> (WeatherScene, WeatherScene, f32, WeatherSurfaceState) {
-        (self.from, self.to, self.blend, self.surface)
-    }
+    #[inline] pub fn reset_for_expand(&mut self) { self.init = false; }
+    #[inline] pub fn current_state(&self) -> (WeatherScene, WeatherScene, f32, WeatherSurfaceState) { (self.from, self.to, self.blend, self.surface) }
 
     pub fn update_with_context(
-        &mut self,
-        target: WeatherScene,
-        t: f32,
-        prev_hour: Option<WeatherScene>,
-        temp_c: f32,
+        &mut self, target: WeatherScene, t: f32, prev_hour: Option<WeatherScene>, temp_c: f32,
     ) -> (WeatherScene, WeatherScene, f32, WeatherSurfaceState) {
-        if !self.init {
-            let surface = WeatherSurfaceState::seeded(target, prev_hour);
+        // 首次展開或收合／切頁重置後重新展開：重播一次 15 秒過渡演出
+        if !self.init || t < self.last_t {
+            let from_sc = prev_hour.filter(|&p| p != target).unwrap_or(target);
+            let (blend, start_t) = if from_sc != target { (0.0, t) } else { (1.0, t) };
             *self = Self {
-                from: target, to: target, start_t: t, last_t: t, blend: 1.0,
-                init: true, last_prev_hint: prev_hour, surface,
+                from: from_sc, to: target, start_t, last_t: t, blend, init: true,
+                last_prev_hint: prev_hour, surface: WeatherSurfaceState::seeded(target, prev_hour),
             };
-            return (target, target, 1.0, self.surface);
+            return (self.from, self.to, self.blend, self.surface);
         }
         if target != self.to {
             self.from = if self.blend >= 0.5 { self.to } else { self.from };
-            self.to = target;
-            self.start_t = t;
-            self.blend = 0.0;
-            self.last_prev_hint = prev_hour;
+            self.to = target; self.start_t = t; self.blend = 0.0; self.last_prev_hint = prev_hour;
         } else if prev_hour != self.last_prev_hint {
-            // 首次網路請求剛回來且帶有上一小時不同天氣時，平滑補種殘留地表狀態
             self.last_prev_hint = prev_hour;
             if let Some(prev) = prev_hour.filter(|&p| p != target) {
-                let seeded = WeatherSurfaceState::seeded(target, Some(prev));
-                self.surface.wetness = self.surface.wetness.max(seeded.wetness);
-                self.surface.snow_cover = self.surface.snow_cover.max(seeded.snow_cover);
-                self.surface.ice_cover = self.surface.ice_cover.max(seeded.ice_cover);
-                self.surface.dust_cover = self.surface.dust_cover.max(seeded.dust_cover);
-                self.surface.mist_linger = self.surface.mist_linger.max(seeded.mist_linger);
-                self.surface.wind_energy = self.surface.wind_energy.max(seeded.wind_energy);
+                self.surface.merge_max(WeatherSurfaceState::seeded(target, Some(prev)));
             }
         }
         if self.from != self.to {
@@ -607,39 +491,46 @@ mod tests {
         let mid_night = CelestialState::compute(0.0, 360.0, 1080.0, 0.5);
         assert!(mid_night.moon_vis > 0.8 && mid_night.moon_y < 0.22);
 
-        // 驗證全天氣物理過渡：雨慢慢積水 -> 轉晴慢慢變乾；雪慢慢融化 -> 轉積水 -> 變乾；沙塵遇雨快速洗淨
-        let mut s_rain = WeatherSurfaceState::ZERO;
-        for _ in 0..80 { s_rain.step(WeatherScene::Rain, 0.1, 20.0); }
-        let wet_after_rain = s_rain.wetness;
-        assert!(wet_after_rain > 0.45);
-        for _ in 0..120 { s_rain.step(WeatherScene::ClearDay, 0.1, 24.0); }
-        assert!(s_rain.wetness < wet_after_rain * 0.35);
+        // 驗證 15 秒內所有核心物理轉場完成且中段可見，且每次收合重展開會重播一次
+        let mut tr_exp = WeatherTransition::new();
+        let (_, _, _, s0) = tr_exp.update_with_context(WeatherScene::ClearDay, 1.0, Some(WeatherScene::Rain), 20.0);
+        assert!(s0.wetness > 0.65);
+        for i in 1..=150 {
+            tr_exp.update_with_context(WeatherScene::ClearDay, 1.0 + i as f32 * 0.1, Some(WeatherScene::Rain), 20.0);
+        }
+        assert!(tr_exp.current_state().3.wetness < 0.05, "Rain->ClearDay should dry within 15s");
+        // 收合後重新展開應重播一次演出
+        tr_exp.reset_for_expand();
+        let (f_re, to_re, b_re, s_re) = tr_exp.update_with_context(WeatherScene::ClearDay, 20.0, Some(WeatherScene::Rain), 20.0);
+        assert_eq!((f_re, to_re), (WeatherScene::Rain, WeatherScene::ClearDay));
+        assert!(b_re == 0.0 && s_re.wetness > 0.65);
+
+        let mut s_rain = WeatherSurfaceState::seeded(WeatherScene::Rain, None);
+        for _ in 0..140 { s_rain.step(WeatherScene::Rain, 0.1, 20.0); }
+        assert!(s_rain.wetness > 0.80);
 
         let mut s_snow = WeatherSurfaceState::seeded(WeatherScene::ClearDay, Some(WeatherScene::Snow));
-        let init_snow = s_snow.snow_cover;
-        let init_wet = s_snow.wetness;
-        for _ in 0..50 { s_snow.step(WeatherScene::ClearDay, 0.1, 14.0); }
+        let (init_snow, init_wet) = (s_snow.snow_cover, s_snow.wetness);
+        for _ in 0..35 { s_snow.step(WeatherScene::ClearDay, 0.1, 16.0); }
         assert!(s_snow.snow_cover < init_snow && s_snow.wetness > init_wet);
-        for _ in 0..250 { s_snow.step(WeatherScene::ClearDay, 0.1, 18.0); }
-        assert!(s_snow.snow_cover < 0.05 && s_snow.wetness < 0.15);
+        for _ in 0..115 { s_snow.step(WeatherScene::ClearDay, 0.1, 16.0); }
+        assert!(s_snow.snow_cover < 0.02 && s_snow.wetness < 0.08, "Snow->ClearDay full melt+dry within 15s");
+
+        let mut s_hail = WeatherSurfaceState::seeded(WeatherScene::ClearDay, Some(WeatherScene::Hail));
+        for _ in 0..150 { s_hail.step(WeatherScene::ClearDay, 0.1, 18.0); }
+        assert!(s_hail.ice_cover < 0.02 && s_hail.wetness < 0.08);
 
         let mut s_sand = WeatherSurfaceState::seeded(WeatherScene::Rain, Some(WeatherScene::Sandstorm));
         for _ in 0..60 { s_sand.step(WeatherScene::Rain, 0.1, 18.0); }
-        assert!(s_sand.dust_cover < 0.20 && s_sand.wetness > 0.35);
-
-        // 驗證冰雹／大霧／大風等其餘全部 16 場景轉場均平滑收斂且數值合法
-        let mut s_hail = WeatherSurfaceState::seeded(WeatherScene::ClearDay, Some(WeatherScene::Hail));
-        assert!(s_hail.ice_cover > 0.70);
-        for _ in 0..220 { s_hail.step(WeatherScene::ClearDay, 0.1, 20.0); }
-        assert!(s_hail.ice_cover < 0.08 && s_hail.wetness < 0.25);
+        assert!(s_sand.dust_cover < 0.05 && s_sand.wetness > 0.45);
 
         let mut s_wind_dry = WeatherSurfaceState::seeded(WeatherScene::Windy, Some(WeatherScene::HeavyRain));
         let mut s_calm_dry = WeatherSurfaceState::seeded(WeatherScene::Cloudy, Some(WeatherScene::HeavyRain));
-        for _ in 0..60 {
+        for _ in 0..50 {
             s_wind_dry.step(WeatherScene::Windy, 0.1, 18.0);
             s_calm_dry.step(WeatherScene::Cloudy, 0.1, 18.0);
         }
-        assert!(s_wind_dry.wetness < s_calm_dry.wetness, "Windy should dry puddles faster than Cloudy");
+        assert!(s_wind_dry.wetness < s_calm_dry.wetness);
 
         let all_scenes = [
             WeatherScene::ClearDay, WeatherScene::ClearNight, WeatherScene::PartlyCloudyDay,

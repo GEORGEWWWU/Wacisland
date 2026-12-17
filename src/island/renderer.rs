@@ -1291,6 +1291,10 @@ impl IslandRenderer {
         self.widget_renderer.weather_vfx_snapshot()
     }
 
+    pub fn reset_weather_vfx_transition(&self) {
+        self.widget_renderer.reset_weather_vfx_transition();
+    }
+
     fn measure_text_width_with_format(
         gpu: &GpuContext,
         fmt: &IDWriteTextFormat,

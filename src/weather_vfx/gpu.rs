@@ -89,11 +89,12 @@ pub struct WeatherVfxEngine {
     backbuffer_rtv: Option<ID3D11RenderTargetView>, copy_tex: Option<ID3D11Texture2D>,
     copy_srv: Option<ID3D11ShaderResourceView>, copy_tex_size: (u32, u32),
     moon_phase_cache: Option<(f32, f32)>,
+    celestial_cache: Option<(f32, f32, f32, Option<i32>, CelestialState)>,
 }
 
 impl WeatherVfxEngine {
     pub fn new() -> Self {
-        Self { d3d_ctx: None, pipeline: None, backbuffer_rtv: None, copy_tex: None, copy_srv: None, copy_tex_size: (0, 0), moon_phase_cache: None }
+        Self { d3d_ctx: None, pipeline: None, backbuffer_rtv: None, copy_tex: None, copy_srv: None, copy_tex_size: (0, 0), moon_phase_cache: None, celestial_cache: None }
     }
     pub fn is_active(&self) -> bool { self.pipeline.is_some() || self.copy_tex.is_some() || self.backbuffer_rtv.is_some() }
     pub fn release_swap_chain_target(&mut self) { self.backbuffer_rtv = None; }
@@ -107,6 +108,16 @@ impl WeatherVfxEngine {
         let ph = super::current_moon_phase();
         self.moon_phase_cache = Some((anim_time, ph));
         ph
+    }
+    fn cached_celestial(&mut self, anim_time: f32, sr: f32, ss: f32, tz: Option<i32>, moon: f32) -> CelestialState {
+        if let Some((lt, csr, css, ctz, st)) = self.celestial_cache {
+            if (anim_time - lt).abs() < 10.0 && (csr - sr).abs() < 0.5 && (css - ss).abs() < 0.5 && ctz == tz {
+                return st;
+            }
+        }
+        let st = CelestialState::compute(super::current_local_mins(tz), sr, ss, moon);
+        self.celestial_cache = Some((anim_time, sr, ss, tz, st));
+        st
     }
     fn ensure_copy_texture(&mut self, gpu: &GpuContext, min_w: u32, min_h: u32) -> bool {
         let (tw, th) = (min_w.max(1).div_ceil(64) * 64, min_h.max(1).div_ceil(64) * 64);
@@ -131,7 +142,7 @@ impl WeatherVfxEngine {
         anim_time: f32, intensity: f32, is_dark: bool,
         from: WeatherScene, to: WeatherScene, blend: f32,
         surface: WeatherSurfaceState,
-        sunrise_mins: f32, sunset_mins: f32, local_mins: f32,
+        sunrise_mins: f32, sunset_mins: f32, utc_offset_secs: Option<i32>,
     ) -> bool {
         if canvas_w == 0 || canvas_h == 0 || intensity <= 0.01 || pill_dip.w < 120.0 || pill_dip.h < 60.0 { return false; }
         let scale = (dpi / 96.0).max(0.5);
@@ -160,7 +171,7 @@ impl WeatherVfxEngine {
         let (active, fade_mod) = if from == to { (to, 1.0) } else if blend < 0.5 { (from, 1.0 - blend * 2.0) } else { (to, (blend - 0.5) * 2.0) };
         let pal = blended_gpu_palette(from, to, blend, is_dark);
         let moon = self.cached_moon_phase(anim_time);
-        let cel = CelestialState::compute(local_mins, sunrise_mins, sunset_mins, moon).for_scene(active);
+        let cel = self.cached_celestial(anim_time, sunrise_mins, sunset_mins, utc_offset_secs, moon).for_scene(active);
         let (intensity_flag, sub_mode) = match active {
             WeatherScene::Storm => (1.0, 1.0),
             WeatherScene::HeavyRain => (1.0, 0.0),

@@ -376,28 +376,12 @@ impl WeatherService {
                         match result {
                             Ok(mut data) => {
                                 data.fetched_at = Some(Instant::now());
-                                if data.prev_hour_scene.is_none()
-                                    && guard.data.valid
-                                    && guard.data.city == data.city
-                                {
-                                    let old_sc = crate::weather_vfx::WeatherScene::from_weather_data(
-                                        guard.data.icon,
-                                        &guard.data.condition,
-                                        guard.data.is_day,
-                                        guard.data.wind_kmh,
-                                    );
-                                    let new_sc = crate::weather_vfx::WeatherScene::from_weather_data(
-                                        data.icon,
-                                        &data.condition,
-                                        data.is_day,
-                                        data.wind_kmh,
-                                    );
-                                    if old_sc != new_sc {
+                                if data.prev_hour_scene.is_none() && guard.data.valid && guard.data.city == data.city {
+                                    let sc = |d: &WeatherData| crate::weather_vfx::WeatherScene::from_weather_data(d.icon, &d.condition, d.is_day, d.wind_kmh);
+                                    let old_sc = sc(&guard.data);
+                                    if old_sc != sc(&data) {
                                         data.prev_hour_scene = Some(old_sc);
-                                    } else if guard
-                                        .last_fetched_at
-                                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2700))
-                                    {
+                                    } else if guard.last_fetched_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2700)) {
                                         data.prev_hour_scene = guard.data.prev_hour_scene;
                                     }
                                 }
@@ -1036,27 +1020,12 @@ fn fetch_open_meteo(
         .and_then(Value::as_f64)
         .map(|x| x as f32);
 
-    let utc_offset_secs = v
-        .get("utc_offset_seconds")
-        .and_then(Value::as_i64)
-        .map(|x| x as i32);
-    let parsed_sr = v
-        .get("daily")
-        .and_then(|d| d.get("sunrise"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
-        .and_then(parse_iso_local_mins);
-    let parsed_ss = v
-        .get("daily")
-        .and_then(|d| d.get("sunset"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
-        .and_then(parse_iso_local_mins);
+    let utc_offset_secs = v.get("utc_offset_seconds").and_then(Value::as_i64).map(|x| x as i32);
+    let daily_first_mins = |k: &str| {
+        v.get("daily")?.get(k)?.as_array()?.first()?.as_str().and_then(parse_iso_local_mins)
+    };
     let (est_sr, est_ss) = estimate_sun_times_mins(lat, lon, utc_offset_secs);
-    let sunrise_mins = parsed_sr.or(Some(est_sr));
-    let sunset_mins = parsed_ss.or(Some(est_ss));
+    let (sunrise_mins, sunset_mins) = (daily_first_mins("sunrise").or(Some(est_sr)), daily_first_mins("sunset").or(Some(est_ss)));
 
     let cur_time = cur.get("time").and_then(Value::as_str).unwrap_or("");
     let cur_scene = crate::weather_vfx::WeatherScene::from_weather_data(icon, cond, is_day, wind);
@@ -1501,8 +1470,7 @@ fn zh_condition_to_icon(text: &str, is_day: bool) -> WeatherIcon {
 }
 
 fn parse_iso_local_mins(iso: &str) -> Option<f32> {
-    let time_part = iso.split('T').nth(1)?;
-    let mut parts = time_part.split(':');
+    let mut parts = iso.split('T').nth(1)?.split(':');
     let h: f32 = parts.next()?.parse().ok()?;
     let m: f32 = parts.next()?.get(..2).unwrap_or("0").parse().ok()?;
     Some((h * 60.0 + m).clamp(0.0, 1440.0))
@@ -1513,39 +1481,24 @@ fn unix_to_local_mins(unix_secs: i64, tz_offset_secs: i32) -> f32 {
     ((unix_secs + tz_offset_secs as i64).rem_euclid(86_400) as f32) / 60.0
 }
 
-/// 依經緯度與當日年積日以 NOAA 簡化天文公式估算日出／日落當地分鐘數（誤差 ±2 分鐘，零外部依賴）。
+/// 依經緯度與年積日以 NOAA 簡化公式估算日出／日落當地分鐘數（誤差 ±2 分鐘，零外部依賴）。
 pub fn estimate_sun_times_mins(lat_deg: f64, lon_deg: f64, utc_offset_secs: Option<i32>) -> (f32, f32) {
-    if lat_deg.abs() < 1e-4 && lon_deg.abs() < 1e-4 {
-        return (360.0, 1080.0);
-    }
+    if lat_deg.abs() < 1e-4 && lon_deg.abs() < 1e-4 { return (360.0, 1080.0); }
     let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     const MDAYS: [u16; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    let month = (st.wMonth.clamp(1, 12) - 1) as usize;
     let leap = (st.wYear % 4 == 0 && (st.wYear % 100 != 0 || st.wYear % 400 == 0)) && st.wMonth > 2;
-    let doy = (MDAYS[month] + st.wDay + u16::from(leap)) as f64;
-    let tz_mins = utc_offset_secs
-        .map(|s| s as f64 / 60.0)
-        .unwrap_or_else(|| (lon_deg / 15.0).round() * 60.0);
-    let gamma = (2.0 * std::f64::consts::PI / 365.0) * (doy - 1.0);
-    let eq_time = 229.18
-        * (0.000075 + 0.001868 * gamma.cos() - 0.032077 * gamma.sin()
-            - 0.014615 * (2.0 * gamma).cos() - 0.040849 * (2.0 * gamma).sin());
-    let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin()
-        - 0.006758 * (2.0 * gamma).cos() + 0.000907 * (2.0 * gamma).sin()
-        - 0.002697 * (3.0 * gamma).cos() + 0.00148 * (3.0 * gamma).sin();
+    let doy = (MDAYS[(st.wMonth.clamp(1, 12) - 1) as usize] + st.wDay + u16::from(leap)) as f64;
+    let tz_mins = utc_offset_secs.map(|s| s as f64 / 60.0).unwrap_or_else(|| (lon_deg / 15.0).round() * 60.0);
+    let g = (2.0 * std::f64::consts::PI / 365.0) * (doy - 1.0);
+    let eq = 229.18 * (0.000075 + 0.001868 * g.cos() - 0.032077 * g.sin() - 0.014615 * (2.0 * g).cos() - 0.040849 * (2.0 * g).sin());
+    let decl = 0.006918 - 0.399912 * g.cos() + 0.070257 * g.sin() - 0.006758 * (2.0 * g).cos()
+        + 0.000907 * (2.0 * g).sin() - 0.002697 * (3.0 * g).cos() + 0.00148 * (3.0 * g).sin();
     let lat = lat_deg.clamp(-89.0, 89.0).to_radians();
     let cos_ha = (90.833_f64.to_radians().cos() / (lat.cos() * decl.cos())) - lat.tan() * decl.tan();
-    if cos_ha <= -1.0 {
-        return (0.0, 1440.0);
-    }
-    if cos_ha >= 1.0 {
-        return (720.0, 720.0);
-    }
-    let ha_deg = cos_ha.acos().to_degrees();
-    let noon = 720.0 - 4.0 * lon_deg - eq_time + tz_mins;
-    let sr = (noon - 4.0 * ha_deg).rem_euclid(1440.0) as f32;
-    let ss = (noon + 4.0 * ha_deg).rem_euclid(1440.0) as f32;
-    (sr, ss)
+    if cos_ha <= -1.0 { return (0.0, 1440.0); }
+    if cos_ha >= 1.0 { return (720.0, 720.0); }
+    let (ha, noon) = (cos_ha.acos().to_degrees(), 720.0 - 4.0 * lon_deg - eq + tz_mins);
+    ((noon - 4.0 * ha).rem_euclid(1440.0) as f32, (noon + 4.0 * ha).rem_euclid(1440.0) as f32)
 }
 
 #[cfg(test)]

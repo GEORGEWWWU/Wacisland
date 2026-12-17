@@ -2705,6 +2705,12 @@ impl WidgetRenderer {
         self.weather_vfx_tr.get().current_state()
     }
 
+    pub fn reset_weather_vfx_transition(&self) {
+        let mut tr = self.weather_vfx_tr.get();
+        tr.reset_for_expand();
+        self.weather_vfx_tr.set(tr);
+    }
+
     pub fn measure_compact_widths(
         &mut self,
         cfg: &AppConfig,

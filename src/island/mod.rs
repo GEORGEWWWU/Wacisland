@@ -4017,7 +4017,6 @@ impl IslandWindow {
                 weather_snap.sunrise_mins.unwrap_or(360.0),
                 weather_snap.sunset_mins.unwrap_or(1080.0),
             );
-            let local_mins = crate::weather_vfx::current_local_mins(weather_snap.utc_offset_secs);
             let target_px = unsafe { self.target_bitmap.GetPixelSize() };
             unsafe { self.dc.SetTarget(None) };
             let _ = self.weather_vfx.apply_to_swap_chain(
@@ -4037,11 +4036,12 @@ impl IslandWindow {
                 vfx_surface,
                 sr_mins,
                 ss_mins,
-                local_mins,
+                weather_snap.utc_offset_secs,
             );
             unsafe { self.dc.SetTarget(&self.target_bitmap) };
         } else if self.weather_vfx.is_active() {
             self.weather_vfx.release_resources();
+            self.renderer.reset_weather_vfx_transition();
         }
         if let Some(wr) = {
             let mut r = RECT::default();
