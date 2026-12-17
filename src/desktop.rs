@@ -27,12 +27,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, EnumWindows, GetClassNameW, GetClipCursor, GetDesktopWindow,
     GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetWindowDisplayAffinity, SetWindowPos, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_SWITCHEND, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SetWindowDisplayAffinity, SetWindowPos, EVENT_SYSTEM_DESKTOPSWITCH,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_SWITCHEND, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_EX_TOPMOST, WS_THICKFRAME,
 };
 
 pub const WM_APP_ZORDER_SYNC: u32 = 0x8000 + 206;
@@ -216,6 +217,7 @@ pub struct GameModeDetector {
     cached_hwnd: isize,
     cached_pid: u32,
     cached_exe: String,
+    last_reason: &'static str,
 }
 
 impl GameModeDetector {
@@ -223,13 +225,21 @@ impl GameModeDetector {
         self.cached_hwnd = 0;
         self.cached_pid = 0;
         self.cached_exe.clear();
+        self.last_reason = "";
+    }
+
+    pub fn last_match(&self) -> (&str, &'static str) {
+        (self.cached_exe.as_str(), self.last_reason)
     }
 
     /// 判斷目前前景視窗是否處於遊戲中：
     /// 1) 層 2（進程名單）：命中使用者自訂進程即啟用（涵蓋視窗化／模擬器／無邊框／全螢幕）；
-    /// 2) 層 1（自動全螢幕遊戲）：獨佔 D3D 全螢幕，或靈動島所在螢幕的無邊框全螢幕且排除瀏覽器與影音播放器。
+    /// 2) 層 1（自動全螢幕遊戲）：獨佔 D3D 全螢幕，或靈動島所在螢幕的無邊框全螢幕，
+    ///    並排除一般最大化視窗（防自動隱藏工作列／無工作列副螢幕／Electron 最大化誤判）
+    ///    與常見瀏覽器／通訊／影音／開發／啟動器程式。
     /// 只要焦點切換離開該遊戲視窗，立即回傳 false。
     pub fn is_game_active(&mut self, island: HWND, custom_processes: &str) -> bool {
+        self.last_reason = "";
         unsafe {
             let foreground = GetForegroundWindow();
             if foreground.is_invalid()
@@ -275,6 +285,7 @@ impl GameModeDetector {
 
             // 層 2：自訂進程名單（精準涵蓋視窗化與模擬器遊戲）
             if !exe.is_empty() && crate::config::matches_game_process_list(custom_processes, exe) {
+                self.last_reason = "custom_list";
                 return true;
             }
 
@@ -284,10 +295,19 @@ impl GameModeDetector {
             if island_monitor.is_invalid() || island_monitor != fg_monitor {
                 return false;
             }
+            if is_maximized_framed_window(foreground) {
+                // 一般最大化桌面視窗（含自動隱藏工作列／副螢幕無工作列／Electron 自繪無邊框最大化）
+                // 不視為無邊框全螢幕遊戲；若確為最大化視窗化遊戲可由層 2 名單覆蓋
+                return false;
+            }
             if SHQueryUserNotificationState()
                 .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
             {
-                return !is_non_game_fullscreen_exe(exe);
+                if !is_non_game_fullscreen_exe(exe) {
+                    self.last_reason = "d3d_fullscreen";
+                    return true;
+                }
+                return false;
             }
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -312,12 +332,18 @@ impl GameModeDetector {
                 return false;
             }
             if is_non_game_fullscreen_exe(exe) {
-                // 瀏覽器／影音播放器全螢幕（如 YouTube / Netflix / PotPlayer）預設不誤觸，
-                // 僅在明確鎖鼠於視窗子區域（如雲端遊戲／網頁 FPS）時才視為遊戲
+                // 瀏覽器／通訊／影音等非遊戲程式全螢幕（如 YouTube / Discord 直播 / PotPlayer）
+                // 預設不誤觸，僅在明確鎖鼠於視窗子區域（如雲端遊戲／網頁 FPS）時才視為遊戲
                 let mut clip = RECT::default();
-                return GetClipCursor(&mut clip).is_ok()
-                    && is_cursor_strictly_confined(clip, info.rcMonitor);
+                if GetClipCursor(&mut clip).is_ok()
+                    && is_cursor_strictly_confined(clip, info.rcMonitor)
+                {
+                    self.last_reason = "cursor_confined";
+                    return true;
+                }
+                return false;
             }
+            self.last_reason = "borderless_fullscreen";
             true
         }
     }
@@ -436,9 +462,27 @@ pub fn enumerate_running_window_processes() -> Vec<(String, String)> {
     items
 }
 
+fn is_maximized_framed_style(zoomed: bool, style: u32) -> bool {
+    if !zoomed {
+        return false;
+    }
+    let caption = WS_CAPTION.0;
+    let thickframe = WS_THICKFRAME.0;
+    (style & caption) == caption || (style & thickframe) != 0
+}
+
+unsafe fn is_maximized_framed_window(hwnd: HWND) -> bool {
+    if !IsZoomed(hwnd).as_bool() {
+        return false;
+    }
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    is_maximized_framed_style(true, style)
+}
+
 fn is_non_game_fullscreen_exe(exe_lower: &str) -> bool {
     matches!(
         exe_lower,
+        // 瀏覽器
         "chrome.exe"
             | "msedge.exe"
             | "firefox.exe"
@@ -450,6 +494,27 @@ fn is_non_game_fullscreen_exe(exe_lower: &str) -> bool {
             | "360chromex.exe"
             | "360se.exe"
             | "qqbrowser.exe"
+            // 通訊與會議（含語音／螢幕分享全螢幕）
+            | "discord.exe"
+            | "discordptb.exe"
+            | "discordcanary.exe"
+            | "qq.exe"
+            | "weixin.exe"
+            | "wechat.exe"
+            | "telegram.exe"
+            | "line.exe"
+            | "slack.exe"
+            | "teams.exe"
+            | "ms-teams.exe"
+            | "zoom.exe"
+            | "feishu.exe"
+            | "lark.exe"
+            | "dingtalk.exe"
+            | "kook.exe"
+            | "oopz.exe"
+            | "ts3client_win64.exe"
+            | "teamspeak-client.exe"
+            // 影音與串流播放
             | "potplayermini64.exe"
             | "potplayermini.exe"
             | "vlc.exe"
@@ -464,10 +529,53 @@ fn is_non_game_fullscreen_exe(exe_lower: &str) -> bool {
             | "youkumedia.exe"
             | "kodi.exe"
             | "plex.exe"
+            | "obs64.exe"
+            // 音樂播放器
+            | "spotify.exe"
+            | "cloudmusic.exe"
+            | "qqmusic.exe"
+            | "kugou.exe"
+            | "lx-music-desktop.exe"
+            | "applemusic.exe"
+            // 開發與筆記工具
+            | "code.exe"
+            | "cursor.exe"
+            | "antigravity.exe"
+            | "windsurf.exe"
+            | "devenv.exe"
+            | "idea64.exe"
+            | "pycharm64.exe"
+            | "webstorm64.exe"
+            | "clion64.exe"
+            | "rustrover64.exe"
+            | "goland64.exe"
+            | "rider64.exe"
+            | "windowsterminal.exe"
+            | "wezterm-gui.exe"
+            | "alacritty.exe"
+            | "obsidian.exe"
+            | "notion.exe"
+            // 遊戲啟動器本體（非遊戲進程）
+            | "steam.exe"
+            | "steamwebhelper.exe"
+            | "epicgameslauncher.exe"
+            | "battle.net.exe"
+            | "riotclientux.exe"
+            | "riotclientservices.exe"
+            | "eadesktop.exe"
+            | "upc.exe"
+            | "hoyoplay.exe"
+            // 辦公、遠端桌面與系統（保留 Parsec / Moonlight 等串流遊戲工具不排除）
             | "powerpnt.exe"
+            | "winword.exe"
+            | "excel.exe"
             | "wps.exe"
             | "wpp.exe"
             | "mstsc.exe"
+            | "anydesk.exe"
+            | "teamviewer.exe"
+            | "todesk.exe"
+            | "sunloginclient.exe"
             | "explorer.exe"
             | "photos.exe"
             | "applicationframehost.exe"
@@ -956,10 +1064,24 @@ mod tests {
     #[test]
     fn non_game_fullscreen_and_cursor_confinement_classify_accurately() {
         assert!(is_non_game_fullscreen_exe("chrome.exe"));
+        assert!(is_non_game_fullscreen_exe("discord.exe"));
+        assert!(is_non_game_fullscreen_exe("discordptb.exe"));
+        assert!(is_non_game_fullscreen_exe("code.exe"));
+        assert!(is_non_game_fullscreen_exe("steam.exe"));
         assert!(is_non_game_fullscreen_exe("potplayermini64.exe"));
         assert!(is_non_game_fullscreen_exe("powerpnt.exe"));
         assert!(!is_non_game_fullscreen_exe("genshinimpact.exe"));
+        assert!(!is_non_game_fullscreen_exe("parsec.exe"));
         assert!(!is_non_game_fullscreen_exe(""));
+
+        // 一般最大化（含 Electron 自繪無邊框）應識別為桌面最大化而非全螢幕遊戲
+        assert!(is_maximized_framed_style(true, WS_CAPTION.0));
+        assert!(is_maximized_framed_style(true, WS_THICKFRAME.0));
+        assert!(is_maximized_framed_style(true, WS_CAPTION.0 | WS_THICKFRAME.0));
+        // 無邊框 WS_POPUP 遊戲（不含完整 WS_CAPTION 與 WS_THICKFRAME）或非最大化不得排除
+        assert!(!is_maximized_framed_style(false, WS_CAPTION.0 | WS_THICKFRAME.0));
+        assert!(!is_maximized_framed_style(true, 0x8000_0000)); // WS_POPUP
+        assert!(!is_maximized_framed_style(true, 0x0080_0000)); // 僅 WS_BORDER，非完整 WS_CAPTION
 
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         assert!(!is_cursor_strictly_confined(mon, mon));

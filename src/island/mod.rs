@@ -1403,14 +1403,15 @@ impl IslandWindow {
         }
         if game_active != self.game_mode_active {
             self.game_mode_active = game_active;
-            logger::info(
-                "ISLAND",
-                if game_active {
-                    "Game mode passthrough activated"
-                } else {
-                    "Game mode passthrough deactivated"
-                },
-            );
+            if game_active {
+                let (exe, reason) = self.game_mode_detector.last_match();
+                logger::info(
+                    "ISLAND",
+                    &format!("Game mode passthrough activated (exe={exe}, reason={reason})"),
+                );
+            } else {
+                logger::info("ISLAND", "Game mode passthrough deactivated");
+            }
             self.dirty = true;
         }
         self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
