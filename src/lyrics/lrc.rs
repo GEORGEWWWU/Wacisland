@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LyricWord {
     pub start_secs: f64,
@@ -41,22 +43,24 @@ impl LyricLine {
     }
 }
 
-pub fn unescape_lrc_entities(raw: &str) -> String {
+pub fn unescape_lrc_entities(raw: &str) -> Cow<'_, str> {
     if !raw.contains('&') {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
-    raw.replace("&#10;", "\n")
-        .replace("&#13;", "\r")
-        .replace("&#32;", " ")
-        .replace("&#38;", "&")
-        .replace("&#39;", "'")
-        .replace("&#40;", "(")
-        .replace("&#41;", ")")
-        .replace("&#45;", "-")
-        .replace("&#58;", ":")
-        .replace("&apos;", "'")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
+    Cow::Owned(
+        raw.replace("&#10;", "\n")
+            .replace("&#13;", "\r")
+            .replace("&#32;", " ")
+            .replace("&#38;", "&")
+            .replace("&#39;", "'")
+            .replace("&#40;", "(")
+            .replace("&#41;", ")")
+            .replace("&#45;", "-")
+            .replace("&#58;", ":")
+            .replace("&apos;", "'")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&"),
+    )
 }
 
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
@@ -109,16 +113,34 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         }
     }
 
+    finalize_timed_lines(raw_entries, false, false)
+}
+
+pub(crate) fn finalize_timed_lines(
+    mut raw_entries: Vec<(f64, String)>,
+    skip_double_slash: bool,
+    dedup_same_time_any_text: bool,
+) -> Vec<LyricLine> {
     raw_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut lines: Vec<LyricLine> = Vec::with_capacity(raw_entries.len());
     let mut pending_empty_ts: Option<f64> = None;
 
     for (ts, body) in raw_entries {
-        if body.is_empty() {
+        if !ts.is_finite() || ts < 0.0 {
+            continue;
+        }
+        let trimmed = body.trim();
+        if trimmed.is_empty() || (skip_double_slash && trimmed == "//") {
             if pending_empty_ts.is_none() && !lines.is_empty() {
                 pending_empty_ts = Some(ts);
             }
+            continue;
+        }
+        if dedup_same_time_any_text
+            && lines.last().is_some_and(|prev| (ts - prev.time_secs).abs() < 0.005)
+        {
+            pending_empty_ts = None;
             continue;
         }
         if let Some(empty_ts) = pending_empty_ts.take() {
@@ -128,16 +150,19 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 }
             }
         }
+        let text = if trimmed.len() == body.len() { body } else { trimmed.to_string() };
         lines.push(LyricLine {
             time_secs: ts,
-            text: body,
+            text,
             translation: None,
             explicit_interlude_after: false,
             words: Vec::new(),
         });
     }
 
-    lines.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 0.005 && a.text == b.text);
+    if !dedup_same_time_any_text {
+        lines.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 0.005 && a.text == b.text);
+    }
     lines
 }
 
@@ -204,7 +229,7 @@ fn parse_timestamp(tag: &str) -> Option<f64> {
     Some(mins * 60.0 + secs)
 }
 
-fn clean_lyric_body(raw: &str) -> String {
+pub(crate) fn clean_lyric_body(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -249,38 +274,73 @@ pub fn is_credit_line(text: &str) -> bool {
     t.chars().count() <= 32 && t.contains(" - ")
 }
 
+fn push_yrc_word(
+    text: &mut String,
+    words: &mut Vec<LyricWord>,
+    utf16_cursor: &mut usize,
+    raw_word: &str,
+    w_start_ms: u64,
+    w_dur_ms: u64,
+) {
+    let word_clean = unescape_lrc_entities(raw_word);
+    if word_clean.is_empty() {
+        return;
+    }
+    let u16_start = *utf16_cursor;
+    *utf16_cursor += word_clean.encode_utf16().count();
+    text.push_str(&word_clean);
+    words.push(LyricWord {
+        start_secs: w_start_ms as f64 / 1000.0,
+        end_secs: (w_start_ms + w_dur_ms.max(15)) as f64 / 1000.0,
+        utf16_start: u16_start,
+        utf16_end: *utf16_cursor,
+    });
+}
+
+fn finalize_yrc_line(line_start_ms: u64, text: String, mut words: Vec<LyricWord>) -> Option<LyricLine> {
+    let clean_text = text.trim().to_string();
+    if clean_text.is_empty() {
+        return None;
+    }
+    let leading_bytes = text.len() - text.trim_start().len();
+    if leading_bytes > 0 {
+        let lead_count = text[..leading_bytes].encode_utf16().count();
+        for w in &mut words {
+            w.utf16_start = w.utf16_start.saturating_sub(lead_count);
+            w.utf16_end = w.utf16_end.saturating_sub(lead_count);
+        }
+    }
+    let max_u16 = clean_text.encode_utf16().count();
+    words.retain(|w| w.utf16_start < max_u16 && w.utf16_end > w.utf16_start);
+    for w in &mut words {
+        w.utf16_end = w.utf16_end.min(max_u16);
+    }
+    let time_secs = words.first().map(|w| w.start_secs).unwrap_or(line_start_ms as f64 / 1000.0);
+    Some(LyricLine {
+        time_secs,
+        text: clean_text,
+        translation: None,
+        explicit_interlude_after: false,
+        words,
+    })
+}
+
+fn sort_and_dedup_yrc_lines(lines: &mut Vec<LyricLine>) {
+    lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+    lines.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 0.005 && a.text == b.text);
+}
+
 pub fn parse_qq_yrc(raw: &str) -> Vec<LyricLine> {
     let mut lines: Vec<LyricLine> = Vec::new();
     for raw_line in raw.lines() {
-        let trimmed = raw_line.trim();
-        let Some((line_start_ms, _line_dur_ms, body)) = parse_yrc_line_header(trimmed) else {
-            continue;
-        };
-        let mut text = String::with_capacity(body.len());
-        let mut words: Vec<LyricWord> = Vec::new();
-        let mut utf16_cursor = 0usize;
+        let Some((line_start_ms, _, body)) = parse_yrc_line_header(raw_line.trim()) else { continue };
+        let (mut text, mut words, mut utf16_cursor) = (String::with_capacity(body.len()), Vec::new(), 0usize);
         let bytes = body.as_bytes();
-        let mut seg_start = 0usize;
-        let mut i = 0usize;
+        let (mut seg_start, mut i) = (0usize, 0usize);
         while i < bytes.len() {
             if bytes[i] == b'(' {
                 if let Some((w_start_ms, w_dur_ms, close_idx)) = parse_word_tuple(body, i, false) {
-                    let word_raw = &body[seg_start..i];
-                    let word_clean = unescape_lrc_entities(word_raw);
-                    if !word_clean.is_empty() {
-                        let u16_len = word_clean.encode_utf16().count();
-                        let u16_start = utf16_cursor;
-                        utf16_cursor += u16_len;
-                        text.push_str(&word_clean);
-                        let start_secs = w_start_ms as f64 / 1000.0;
-                        let end_secs = (w_start_ms + w_dur_ms.max(15)) as f64 / 1000.0;
-                        words.push(LyricWord {
-                            start_secs,
-                            end_secs,
-                            utf16_start: u16_start,
-                            utf16_end: utf16_cursor,
-                        });
-                    }
+                    push_yrc_word(&mut text, &mut words, &mut utf16_cursor, &body[seg_start..i], w_start_ms, w_dur_ms);
                     i = close_idx + 1;
                     seg_start = i;
                     continue;
@@ -288,39 +348,11 @@ pub fn parse_qq_yrc(raw: &str) -> Vec<LyricLine> {
             }
             i += 1;
         }
-        let clean_text = text.trim().to_string();
-        if clean_text.is_empty() {
-            continue;
+        if let Some(line) = finalize_yrc_line(line_start_ms, text, words) {
+            lines.push(line);
         }
-        let leading_u16 = text.len() - text.trim_start().len();
-        if leading_u16 > 0 {
-            let lead_count = text[..leading_u16].encode_utf16().count();
-            for w in &mut words {
-                w.utf16_start = w.utf16_start.saturating_sub(lead_count);
-                w.utf16_end = w.utf16_end.saturating_sub(lead_count);
-            }
-        }
-        let max_u16 = clean_text.encode_utf16().count();
-        words.retain(|w| {
-            w.utf16_start < max_u16 && w.utf16_end > w.utf16_start
-        });
-        for w in &mut words {
-            w.utf16_end = w.utf16_end.min(max_u16);
-        }
-        let time_secs = words
-            .first()
-            .map(|w| w.start_secs)
-            .unwrap_or(line_start_ms as f64 / 1000.0);
-        lines.push(LyricLine {
-            time_secs,
-            text: clean_text,
-            translation: None,
-            explicit_interlude_after: false,
-            words,
-        });
     }
-    lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
-    lines.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 0.005 && a.text == b.text);
+    sort_and_dedup_yrc_lines(&mut lines);
     lines
 }
 
@@ -328,15 +360,9 @@ pub fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
     let mut lines: Vec<LyricLine> = Vec::new();
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with('{') {
-            continue; // NetEase YRC metadata JSON lines
-        }
-        let Some((line_start_ms, _line_dur_ms, body)) = parse_yrc_line_header(trimmed) else {
-            continue;
-        };
-        let mut text = String::with_capacity(body.len());
-        let mut words: Vec<LyricWord> = Vec::new();
-        let mut utf16_cursor = 0usize;
+        if trimmed.starts_with('{') { continue; }
+        let Some((line_start_ms, _, body)) = parse_yrc_line_header(trimmed) else { continue };
+        let (mut text, mut words, mut utf16_cursor) = (String::with_capacity(body.len()), Vec::new(), 0usize);
         let bytes = body.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -345,63 +371,21 @@ pub fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
                     let text_start = close_idx + 1;
                     let mut next = text_start;
                     while next < bytes.len() {
-                        if bytes[next] == b'(' && parse_word_tuple(body, next, true).is_some() {
-                            break;
-                        }
+                        if bytes[next] == b'(' && parse_word_tuple(body, next, true).is_some() { break; }
                         next += 1;
                     }
-                    let word_clean = unescape_lrc_entities(&body[text_start..next]);
-                    if !word_clean.is_empty() {
-                        let u16_len = word_clean.encode_utf16().count();
-                        let u16_start = utf16_cursor;
-                        utf16_cursor += u16_len;
-                        text.push_str(&word_clean);
-                        let start_secs = w_start_ms as f64 / 1000.0;
-                        let end_secs = (w_start_ms + w_dur_ms.max(15)) as f64 / 1000.0;
-                        words.push(LyricWord {
-                            start_secs,
-                            end_secs,
-                            utf16_start: u16_start,
-                            utf16_end: utf16_cursor,
-                        });
-                    }
+                    push_yrc_word(&mut text, &mut words, &mut utf16_cursor, &body[text_start..next], w_start_ms, w_dur_ms);
                     i = next;
                     continue;
                 }
             }
             i += 1;
         }
-        let clean_text = text.trim().to_string();
-        if clean_text.is_empty() {
-            continue;
+        if let Some(line) = finalize_yrc_line(line_start_ms, text, words) {
+            lines.push(line);
         }
-        let leading_u16 = text.len() - text.trim_start().len();
-        if leading_u16 > 0 {
-            let lead_count = text[..leading_u16].encode_utf16().count();
-            for w in &mut words {
-                w.utf16_start = w.utf16_start.saturating_sub(lead_count);
-                w.utf16_end = w.utf16_end.saturating_sub(lead_count);
-            }
-        }
-        let max_u16 = clean_text.encode_utf16().count();
-        words.retain(|w| w.utf16_start < max_u16 && w.utf16_end > w.utf16_start);
-        for w in &mut words {
-            w.utf16_end = w.utf16_end.min(max_u16);
-        }
-        let time_secs = words
-            .first()
-            .map(|w| w.start_secs)
-            .unwrap_or(line_start_ms as f64 / 1000.0);
-        lines.push(LyricLine {
-            time_secs,
-            text: clean_text,
-            translation: None,
-            explicit_interlude_after: false,
-            words,
-        });
     }
-    lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
-    lines.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 0.005 && a.text == b.text);
+    sort_and_dedup_yrc_lines(&mut lines);
     lines
 }
 
