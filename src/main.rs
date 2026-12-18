@@ -1138,6 +1138,7 @@ unsafe extern "system" fn island_wndproc(
                 app.island.on_display_change(&app.gpu, &app.cfg);
                 if let Some(ref mut sw) = app.settings {
                     sw.refresh_monitors();
+                    sw.invalidate_gpus();
                     let snap = app.smtc.snapshot();
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                 }
