@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::ffi::{CStr, CString};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -1171,8 +1171,8 @@ fn utf16le_eq_aumid(raw: &[u8], target: &str) -> bool {
         .eq(target.trim().encode_utf16().map(norm))
 }
 
-fn parse_lnk_toast_activator(buf: &[u8], target_aumid: &str) -> Option<GUID> {
-    if buf.len() < 76 || buf[0..4] != [0x4C, 0x00, 0x00, 0x00] { return None; }
+fn parse_lnk_propstore_slice(buf: &[u8], target_aumid: &str) -> Option<GUID> {
+    if buf.len() < 24 { return None; }
     let u32_le = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
     let mut from = 4usize;
     while let Some(rel) = buf[from..].windows(20).position(|w| w == APPUSERMODEL_PROPSTORE_MAGIC) {
@@ -1206,6 +1206,44 @@ fn parse_lnk_toast_activator(buf: &[u8], target_aumid: &str) -> Option<GUID> {
     None
 }
 
+#[cfg(test)]
+fn parse_lnk_toast_activator(buf: &[u8], target_aumid: &str) -> Option<GUID> {
+    if buf.len() < 76 || buf[0..4] != [0x4C, 0x00, 0x00, 0x00] { return None; }
+    parse_lnk_propstore_slice(buf, target_aumid)
+}
+
+fn read_exact_up_to(reader: &mut impl Read, buf: &mut [u8]) -> usize {
+    let mut n = 0;
+    while n < buf.len() {
+        match reader.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    n
+}
+
+fn read_lnk_toast_activator(reader: &mut (impl Read + Seek), buf: &mut [u8; 8192], target_aumid: &str) -> Option<GUID> {
+    let n = read_exact_up_to(reader, buf);
+    if n < 76 || buf[0..4] != [0x4C, 0x00, 0x00, 0x00] {
+        return None;
+    }
+    if let Some(g) = parse_lnk_propstore_slice(&buf[..n], target_aumid) {
+        return Some(g);
+    }
+    if n == buf.len() {
+        if let Ok(file_len) = reader.seek(SeekFrom::End(0)) {
+            if file_len > buf.len() as u64
+                && reader.seek(SeekFrom::End(-(buf.len() as i64))).is_ok()
+            {
+                let tail_n = read_exact_up_to(reader, buf);
+                return parse_lnk_propstore_slice(&buf[..tail_n], target_aumid);
+            }
+        }
+    }
+    None
+}
+
 fn scan_start_menu_dir(dir: &Path, aumid: &str, buf: &mut [u8; 8192], depth: u8) -> Option<GUID> {
     if depth == 0 { return None; }
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
@@ -1216,19 +1254,60 @@ fn scan_start_menu_dir(dir: &Path, aumid: &str, buf: &mut [u8; 8192], depth: u8)
             if let Some(g) = scan_start_menu_dir(&path, aumid, buf, depth - 1) { return Some(g); }
         } else if ft.is_file() && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
             let Ok(mut f) = std::fs::File::open(&path) else { continue };
-            let mut n = 0;
-            while n < buf.len() { match f.read(&mut buf[n..]) { Ok(0) | Err(_) => break, Ok(k) => n += k } }
-            if let Some(g) = parse_lnk_toast_activator(&buf[..n], aumid) { return Some(g); }
+            if let Some(g) = read_lnk_toast_activator(&mut f, buf, aumid) { return Some(g); }
         }
     }
     None
 }
 
-fn resolve_custom_activator_clsid(aumid: &str) -> Option<GUID> {
-    let t = aumid.trim();
-    if t.is_empty() { return None; }
-    let alt = t.contains('\\').then(|| t.replace('\\', "/"));
-    for cand in std::iter::once(t).chain(alt.as_deref()) {
+const CUSTOM_ACTIVATOR_CACHE_CAP: usize = 16;
+const REGDB_E_CLASSNOTREG: HRESULT = HRESULT(0x8004_0154u32 as i32);
+
+static CUSTOM_ACTIVATOR_CACHE: Mutex<Vec<(String, Option<GUID>)>> = Mutex::new(Vec::new());
+
+fn normalize_aumid_cache_key(aumid: &str) -> String {
+    aumid
+        .trim()
+        .chars()
+        .map(|c| if c == '\\' { '/' } else { c.to_ascii_lowercase() })
+        .collect()
+}
+
+fn aumid_registry_candidates(t: &str) -> (Option<String>, Option<String>) {
+    let fwd = t.contains('\\').then(|| t.replace('\\', "/"));
+    let back = t.contains('/').then(|| t.replace('/', "\\"));
+    (fwd, back)
+}
+
+fn cache_get_custom_activator(cache: &mut Vec<(String, Option<GUID>)>, key: &str) -> Option<Option<GUID>> {
+    let pos = cache.iter().position(|(k, _)| k == key)?;
+    let entry = cache.remove(pos);
+    let val = entry.1;
+    cache.push(entry);
+    Some(val)
+}
+
+fn cache_put_custom_activator(cache: &mut Vec<(String, Option<GUID>)>, key: String, val: Option<GUID>) {
+    if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+        cache.remove(pos);
+    } else if cache.len() >= CUSTOM_ACTIVATOR_CACHE_CAP {
+        cache.remove(0);
+    }
+    cache.push((key, val));
+}
+
+fn invalidate_custom_activator_cache(aumid: &str) {
+    let key = normalize_aumid_cache_key(aumid);
+    if let Ok(mut cache) = CUSTOM_ACTIVATOR_CACHE.lock() {
+        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+            cache.remove(pos);
+        }
+    }
+}
+
+fn resolve_custom_activator_clsid_uncached(t: &str) -> Option<GUID> {
+    let (fwd, back) = aumid_registry_candidates(t);
+    for cand in std::iter::once(t).chain(fwd.as_deref()).chain(back.as_deref()) {
         let key = format!("Software\\Classes\\AppUserModelId\\{}", cand);
         let raw = read_registry_string(HKEY_CURRENT_USER, &key, "CustomActivator")
             .or_else(|| read_registry_string(HKEY_LOCAL_MACHINE, &key, "CustomActivator"));
@@ -1241,23 +1320,58 @@ fn resolve_custom_activator_clsid(aumid: &str) -> Option<GUID> {
     })
 }
 
+fn resolve_custom_activator_clsid(aumid: &str) -> Option<GUID> {
+    let t = aumid.trim();
+    if t.is_empty() { return None; }
+    let key = normalize_aumid_cache_key(t);
+    if let Ok(mut cache) = CUSTOM_ACTIVATOR_CACHE.lock() {
+        if let Some(hit) = cache_get_custom_activator(&mut cache, &key) {
+            return hit;
+        }
+    }
+    let resolved = resolve_custom_activator_clsid_uncached(t);
+    if let Ok(mut cache) = CUSTOM_ACTIVATOR_CACHE.lock() {
+        cache_put_custom_activator(&mut cache, key, resolved);
+    }
+    resolved
+}
+
 #[inline]
 fn should_try_custom_activator(aumid: &str, launch: &str, act_type: &str) -> bool {
     !aumid.is_empty() && !launch.is_empty() && !act_type.eq_ignore_ascii_case("system")
 }
 
-unsafe fn try_activate_custom_activator(clsid: &GUID, aumid: &str, launch: &str, app_name: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CustomActivateOutcome {
+    Activated,
+    ClassNotReg,
+    Failed,
+}
+
+unsafe fn try_activate_custom_activator(clsid: &GUID, aumid: &str, launch: &str, app_name: &str) -> CustomActivateOutcome {
     let _ = AllowSetForegroundWindow(ASFW_ANY);
-    let Ok(cb) = CoCreateInstance::<_, INotificationActivationCallback>(clsid, None, CLSCTX_LOCAL_SERVER) else { return false };
+    let cb = match CoCreateInstance::<_, INotificationActivationCallback>(clsid, None, CLSCTX_LOCAL_SERVER) {
+        Ok(cb) => cb,
+        Err(err) => {
+            if err.code() == REGDB_E_CLASSNOTREG {
+                return CustomActivateOutcome::ClassNotReg;
+            }
+            return CustomActivateOutcome::Failed;
+        }
+    };
     let (aumid_w, args_w) = (windows::core::HSTRING::from(aumid), windows::core::HSTRING::from(launch));
     let empty = NotificationUserInputData { key: PCWSTR::null(), value: PCWSTR::null() };
     let hr = cb.activate(PCWSTR(aumid_w.as_ptr()), PCWSTR(args_w.as_ptr()), &empty, 0);
     if hr.is_ok() {
         logger::info("TOAST", &format!("Activated CustomActivator {:?} for '{}'", clsid, app_name));
-        true
+        CustomActivateOutcome::Activated
     } else {
         logger::warn("TOAST", &format!("CustomActivator failed for '{}' ({:?}): 0x{:08X}", app_name, clsid, hr.0 as u32));
-        false
+        if hr == REGDB_E_CLASSNOTREG {
+            CustomActivateOutcome::ClassNotReg
+        } else {
+            CustomActivateOutcome::Failed
+        }
     }
 }
 
@@ -1314,7 +1428,20 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
 
         if should_try_custom_activator(aumid, launch, act_type) {
             if let Some(clsid) = resolve_custom_activator_clsid(aumid) {
-                if try_activate_custom_activator(&clsid, aumid, launch, app_name) { return; }
+                match try_activate_custom_activator(&clsid, aumid, launch, app_name) {
+                    CustomActivateOutcome::Activated => return,
+                    CustomActivateOutcome::ClassNotReg => {
+                        invalidate_custom_activator_cache(aumid);
+                        if let Some(fresh) = resolve_custom_activator_clsid(aumid).filter(|g| *g != clsid) {
+                            if try_activate_custom_activator(&fresh, aumid, launch, app_name)
+                                == CustomActivateOutcome::Activated
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    CustomActivateOutcome::Failed => {}
+                }
             }
         }
 
@@ -1395,11 +1522,13 @@ struct BrowserWindow {
     hwnd: HWND,
     title: String,
     is_iconic: bool,
+    title_score: u32,
 }
 
 const AUDIO_ONLY_SCORE: u32 = 20;
 const TOP_TAB_STRIP_BONUS: u32 = 25;
 const TEXT_MATCH_MIN_SCORE: u32 = 50;
+const SATISFACTORY_TAB_SCORE: u32 = 700;
 
 const AUDIO_PLAYING_BADGES: &[&str] = &[
     "正在播放音訊",
@@ -1427,34 +1556,34 @@ fn matches_exe_or_exact_lower(lower: &str, exact_name: &str, exe_name: &str) -> 
     tail == exe_name || tail == exact_name
 }
 
-fn resolve_browser_exes(aumid: &str, source_app: &str) -> Option<&'static [&'static str]> {
+fn resolve_browser_exe(aumid: &str, source_app: &str) -> Option<&'static str> {
     struct BrowserRule {
-        exes: &'static [&'static str],
+        exe: &'static str,
         exact: &'static [&'static str],
         word: Option<&'static str>,
         contains: &'static [&'static str],
     }
 
     const RULES: &[BrowserRule] = &[
-        BrowserRule { exes: &["chrome.exe"], exact: &["chrome"], word: Some("chrome"), contains: &[] },
+        BrowserRule { exe: "chrome.exe", exact: &["chrome"], word: Some("chrome"), contains: &[] },
         BrowserRule {
-            exes: &["msedge.exe"],
+            exe: "msedge.exe",
             exact: &["msedge", "edge"],
             word: Some("edge"),
             contains: &["msedge", "microsoft edge"],
         },
-        BrowserRule { exes: &["brave.exe"], exact: &["brave"], word: Some("brave"), contains: &["bravesoftware"] },
-        BrowserRule { exes: &["firefox.exe"], exact: &["firefox"], word: None, contains: &["firefox"] },
-        BrowserRule { exes: &["vivaldi.exe"], exact: &["vivaldi"], word: Some("vivaldi"), contains: &[] },
-        BrowserRule { exes: &["opera.exe"], exact: &["opera"], word: Some("opera"), contains: &[] },
+        BrowserRule { exe: "brave.exe", exact: &["brave"], word: Some("brave"), contains: &["bravesoftware"] },
+        BrowserRule { exe: "firefox.exe", exact: &["firefox"], word: None, contains: &["firefox"] },
+        BrowserRule { exe: "vivaldi.exe", exact: &["vivaldi"], word: Some("vivaldi"), contains: &[] },
+        BrowserRule { exe: "opera.exe", exact: &["opera"], word: Some("opera"), contains: &[] },
         BrowserRule {
-            exes: &["arc.exe"],
+            exe: "arc.exe",
             exact: &["arc", "arc browser"],
             word: None,
             contains: &["thebrowsercompany.arc"],
         },
         BrowserRule {
-            exes: &["zen.exe"],
+            exe: "zen.exe",
             exact: &["zen", "zen browser"],
             word: None,
             contains: &["zen-browser", "zenbrowser", "zen.browser"],
@@ -1466,19 +1595,13 @@ fn resolve_browser_exes(aumid: &str, source_app: &str) -> Option<&'static [&'sta
     let inputs = [aumid_lower.as_str(), src_lower.as_str()];
 
     RULES.iter().find_map(|r| {
-        let exe = r.exes[0];
         let matched = inputs.iter().any(|s| {
-            r.exact.iter().any(|&ex| matches_exe_or_exact_lower(s, ex, exe))
+            r.exact.iter().any(|&ex| matches_exe_or_exact_lower(s, ex, r.exe))
                 || r.word.is_some_and(|w| has_word_token(s, w))
                 || r.contains.iter().any(|&sub| s.contains(sub))
         });
-        matched.then_some(r.exes)
+        matched.then_some(r.exe)
     })
-}
-
-fn has_audio_playing_badge(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    AUDIO_PLAYING_BADGES.iter().any(|b| lower.contains(b))
 }
 
 fn strip_leading_unread_count(s: &str) -> &str {
@@ -1505,7 +1628,7 @@ fn split_parenthesized_alias(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn normalize_media_match_text(text: &str) -> String {
+fn normalize_media_match_text_with_audio(text: &str) -> (String, bool) {
     let mut s = strip_leading_unread_count(text.trim()).to_ascii_lowercase();
     const SUFFIX_TOKENS: &[&str] = &[
         " - google chrome",
@@ -1514,25 +1637,44 @@ fn normalize_media_match_text(text: &str) -> String {
         " - mozilla firefox",
         " - vivaldi",
         " - opera",
+        " - arc",
+        " - zen browser",
         " - youtube",
         " - twitch",
     ];
-    for tok in SUFFIX_TOKENS.iter().chain(AUDIO_PLAYING_BADGES.iter()) {
+    for tok in SUFFIX_TOKENS {
         if s.contains(tok) {
             s = s.replace(tok, " ");
         }
     }
+    let mut has_audio = false;
+    for badge in AUDIO_PLAYING_BADGES {
+        if s.contains(badge) {
+            has_audio = true;
+            s = s.replace(badge, " ");
+        }
+    }
     let mut out = String::with_capacity(s.len());
+    let mut prev_dash = false;
     for word in s.split_whitespace() {
         if word == "-" {
+            if out.is_empty() || prev_dash {
+                continue;
+            }
+            out.push_str(" -");
+            prev_dash = true;
             continue;
         }
         if !out.is_empty() {
             out.push(' ');
         }
         out.push_str(word);
+        prev_dash = false;
     }
-    out
+    if prev_dash && out.ends_with(" -") {
+        out.truncate(out.len() - 2);
+    }
+    (out, has_audio)
 }
 
 struct MediaMatchQuery {
@@ -1544,8 +1686,8 @@ struct MediaMatchQuery {
 
 impl MediaMatchQuery {
     fn new(title: &str, artist: &str) -> Self {
-        let title_norm = normalize_media_match_text(title);
-        let artist_norm = normalize_media_match_text(artist);
+        let (title_norm, _) = normalize_media_match_text_with_audio(title);
+        let (artist_norm, _) = normalize_media_match_text_with_audio(artist);
         let title_chars = title_norm.chars().count();
         let artist_chars = artist_norm.chars().count();
         Self {
@@ -1557,8 +1699,7 @@ impl MediaMatchQuery {
     }
 
     fn score(&self, candidate: &str) -> u32 {
-        let cand_norm = normalize_media_match_text(candidate);
-        let has_audio = has_audio_playing_badge(candidate);
+        let (cand_norm, has_audio) = normalize_media_match_text_with_audio(candidate);
 
         let mut text_score = 0u32;
         let cand_chars = cand_norm.chars().count();
@@ -1613,7 +1754,7 @@ fn score_tab_or_title(candidate: &str, title: &str, artist: &str) -> u32 {
     MediaMatchQuery::new(title, artist).score(candidate)
 }
 
-unsafe fn window_matches_exe(hwnd: HWND, targets: &[&str]) -> bool {
+unsafe fn window_matches_exe(hwnd: HWND, target: &str) -> bool {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 {
@@ -1641,14 +1782,12 @@ unsafe fn window_matches_exe(hwnd: HWND, targets: &[&str]) -> bool {
         .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
         .map_or(0, |i| i + 1);
     let name = &slice[start..];
-    targets.iter().any(|target| {
-        let tb = target.as_bytes();
-        name.len() == tb.len()
-            && name
-                .iter()
-                .zip(tb.iter())
-                .all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
-    })
+    let tb = target.as_bytes();
+    name.len() == tb.len()
+        && name
+            .iter()
+            .zip(tb.iter())
+            .all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
 }
 
 unsafe fn window_title_string(hwnd: HWND) -> String {
@@ -1664,13 +1803,13 @@ unsafe fn window_title_string(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..copied as usize])
 }
 
-struct EnumBrowserCtx<'a> {
-    exe_names: &'a [&'static str],
+struct EnumBrowserCtx {
+    exe_name: &'static str,
     out: Vec<BrowserWindow>,
 }
 
 unsafe extern "system" fn enum_browser_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let ctx = &mut *(lparam.0 as *mut EnumBrowserCtx<'_>);
+    let ctx = &mut *(lparam.0 as *mut EnumBrowserCtx);
     if !IsWindowVisible(hwnd).as_bool() {
         return BOOL(1);
     }
@@ -1681,19 +1820,20 @@ unsafe extern "system" fn enum_browser_windows_proc(hwnd: HWND, lparam: LPARAM) 
     if (ex & WS_EX_TOOLWINDOW.0) != 0 {
         return BOOL(1);
     }
-    if window_matches_exe(hwnd, ctx.exe_names) {
+    if window_matches_exe(hwnd, ctx.exe_name) {
         ctx.out.push(BrowserWindow {
             hwnd,
             title: window_title_string(hwnd),
             is_iconic: IsIconic(hwnd).as_bool(),
+            title_score: 0,
         });
     }
     BOOL(1)
 }
 
-unsafe fn enumerate_browser_windows(exe_names: &[&'static str]) -> Vec<BrowserWindow> {
+unsafe fn enumerate_browser_windows(exe_name: &'static str) -> Vec<BrowserWindow> {
     let mut ctx = EnumBrowserCtx {
-        exe_names,
+        exe_name,
         out: Vec::new(),
     };
     let _ = EnumWindows(
@@ -1704,6 +1844,7 @@ unsafe fn enumerate_browser_windows(exe_names: &[&'static str]) -> Vec<BrowserWi
 }
 
 unsafe fn bring_window_to_foreground(hwnd: HWND) {
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
     if IsIconic(hwnd).as_bool() {
         let _ = ShowWindow(hwnd, SW_RESTORE);
     }
@@ -1869,8 +2010,14 @@ unsafe fn find_best_tab_in_window(
                     if let Ok(items) = node.FindAll(TreeScope_Descendants, &tab_item_cond) {
                         let len = items.Length().unwrap_or(0).max(0);
                         for i in 0..len {
+                            if started.elapsed() >= WALK_TIME_BUDGET {
+                                break;
+                            }
                             if let Ok(el) = items.GetElement(i) {
                                 evaluate_tab_element(el, win_top, top_band_px, query, &mut scanned, &mut best);
+                                if best.as_ref().is_some_and(|(_, _, s)| *s >= SATISFACTORY_TAB_SCORE) {
+                                    return (scanned, best);
+                                }
                             }
                         }
                     }
@@ -1878,6 +2025,9 @@ unsafe fn find_best_tab_in_window(
                 }
                 if ctrl_type == UIA_TabItemControlTypeId {
                     evaluate_tab_element(node, win_top, top_band_px, query, &mut scanned, &mut best);
+                    if best.as_ref().is_some_and(|(_, _, s)| *s >= SATISFACTORY_TAB_SCORE) {
+                        return (scanned, best);
+                    }
                     continue;
                 }
             }
@@ -1889,6 +2039,9 @@ unsafe fn find_best_tab_in_window(
 
         let mut child_opt = walker.GetFirstChildElement(&node).ok();
         while let Some(child) = child_opt {
+            if visited + queue.len() >= MAX_VISITED_NODES || started.elapsed() >= WALK_TIME_BUDGET {
+                break;
+            }
             let next = walker.GetNextSiblingElement(&child).ok();
             queue.push_back((child, depth + 1));
             child_opt = next;
@@ -1898,24 +2051,45 @@ unsafe fn find_best_tab_in_window(
     (scanned, best)
 }
 
-unsafe fn restore_and_try_select_tab(
+#[allow(clippy::too_many_arguments)]
+unsafe fn focus_and_select_tab(
+    hwnd: HWND,
+    already_foreground: bool,
+    tab_el: &IUIAutomationElement,
+    action: &str,
+    source_app: &str,
+    win_count: usize,
+    total_tabs_scanned: usize,
+    tab_name: &str,
+    score: u32,
+) {
+    if !already_foreground {
+        bring_window_to_foreground(hwnd);
+    }
+    let (method, switched) = select_tab_element(tab_el);
+    logger::info(
+        "UI",
+        &format!(
+            "{action} '{source_app}' (windows={win_count}, tabs_scanned={total_tabs_scanned}, method={method}, switched={switched}, score={score}, tab='{tab_name}')"
+        ),
+    );
+}
+
+unsafe fn restore_and_find_tab(
     uia: &IUIAutomation,
     hwnd: HWND,
     query: &MediaMatchQuery,
     total_tabs_scanned: &mut usize,
-) -> Option<(String, &'static str, bool, u32)> {
+) -> Option<(IUIAutomationElement, String, u32)> {
     bring_window_to_foreground(hwnd);
     thread::sleep(Duration::from_millis(80));
     let (scanned, tab_hit) = find_best_tab_in_window(uia, hwnd, query);
     *total_tabs_scanned += scanned;
-    tab_hit.map(|(tab_el, tab_name, score)| {
-        let (method, switched) = select_tab_element(&tab_el);
-        (tab_name, method, switched, score)
-    })
+    tab_hit
 }
 
 pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist: &str) {
-    let Some(exe_names) = resolve_browser_exes(aumid, source_app) else {
+    let Some(exe_name) = resolve_browser_exe(aumid, source_app) else {
         activate_aumid(aumid, "", "", source_app);
         return;
     };
@@ -1946,7 +2120,7 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                 );
             }
 
-            let windows = unsafe { enumerate_browser_windows(exe_names) };
+            let mut windows = unsafe { enumerate_browser_windows(exe_name) };
             let win_count = windows.len();
             if windows.is_empty() {
                 activate_aumid_sync(&aumid, "", "", &source_app);
@@ -1954,19 +2128,21 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
             }
 
             let query = MediaMatchQuery::new(&title, &artist);
+            for w in &mut windows {
+                w.title_score = query.score(&w.title);
+            }
 
-            if let Some((win, title_score)) = windows
+            if let Some(win) = windows
                 .iter()
-                .map(|w| (w, query.score(&w.title)))
-                .filter(|(_, s)| *s >= 200)
-                .max_by_key(|(w, s)| (*s, u32::from(!w.is_iconic)))
+                .filter(|w| w.title_score >= 200)
+                .max_by_key(|w| (w.title_score, u32::from(!w.is_iconic)))
             {
                 unsafe { bring_window_to_foreground(win.hwnd) };
                 logger::info(
                     "UI",
                     &format!(
                         "Focused existing '{}' active tab without UIA (windows={}, title_score={}, title='{}')",
-                        source_app, win_count, title_score, win.title
+                        source_app, win_count, win.title_score, win.title
                     ),
                 );
                 return;
@@ -1978,7 +2154,7 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                 let Some(uia) = create_uia_client() else {
                     if let Some(best_win) = windows
                         .iter()
-                        .max_by_key(|w| (query.score(&w.title), u32::from(!w.is_iconic)))
+                        .max_by_key(|w| (w.title_score, u32::from(!w.is_iconic)))
                     {
                         bring_window_to_foreground(best_win.hwnd);
                         logger::info(
@@ -1998,6 +2174,9 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                         if visible_best.as_ref().is_none_or(|(_, _, _, bs)| score > *bs) {
                             visible_best = Some((win.hwnd, tab_el, tab_name, score));
                         }
+                        if score >= SATISFACTORY_TAB_SCORE {
+                            break;
+                        }
                     }
                 }
 
@@ -2005,46 +2184,48 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     .as_ref()
                     .filter(|(_, _, _, s)| *s >= TEXT_MATCH_MIN_SCORE)
                 {
-                    bring_window_to_foreground(*hwnd);
-                    let (method, switched) = select_tab_element(tab_el);
-                    logger::info(
-                        "UI",
-                        &format!(
-                            "Focused existing '{}' window & tab (windows={}, tabs_scanned={}, method={}, switched={}, score={}, tab='{}')",
-                            source_app, win_count, total_tabs_scanned, method, switched, score, tab_name
-                        ),
+                    focus_and_select_tab(
+                        *hwnd,
+                        false,
+                        tab_el,
+                        "Focused existing window & tab",
+                        &source_app,
+                        win_count,
+                        total_tabs_scanned,
+                        tab_name,
+                        *score,
                     );
                     return;
                 }
 
-                if let Some((iconic_win, iconic_score)) = windows
+                if let Some(iconic_win) = windows
                     .iter()
                     .filter(|w| w.is_iconic)
-                    .map(|w| (w, query.score(&w.title)))
-                    .max_by_key(|(_, s)| *s)
-                    .filter(|(_, s)| {
-                        should_prefer_iconic_window(visible_best.as_ref().map(|(_, _, _, v)| *v), *s)
+                    .max_by_key(|w| w.title_score)
+                    .filter(|w| {
+                        should_prefer_iconic_window(visible_best.as_ref().map(|(_, _, _, v)| *v), w.title_score)
                     })
                 {
-                    if let Some((tab_name, method, switched, score)) = restore_and_try_select_tab(
-                        &uia,
-                        iconic_win.hwnd,
-                        &query,
-                        &mut total_tabs_scanned,
-                    ) {
-                        logger::info(
-                            "UI",
-                            &format!(
-                                "Restored minimized '{}' & switched tab (windows={}, tabs_scanned={}, method={}, switched={}, score={}, tab='{}')",
-                                source_app, win_count, total_tabs_scanned, method, switched, score, tab_name
-                            ),
+                    if let Some((tab_el, tab_name, score)) =
+                        restore_and_find_tab(&uia, iconic_win.hwnd, &query, &mut total_tabs_scanned)
+                    {
+                        focus_and_select_tab(
+                            iconic_win.hwnd,
+                            true,
+                            &tab_el,
+                            "Restored minimized & switched tab",
+                            &source_app,
+                            win_count,
+                            total_tabs_scanned,
+                            &tab_name,
+                            score,
                         );
                     } else {
                         logger::info(
                             "UI",
                             &format!(
                                 "Restored minimized '{}' window ('{}', windows={}, tabs_scanned={}, title_score={})",
-                                source_app, iconic_win.title, win_count, total_tabs_scanned, iconic_score
+                                source_app, iconic_win.title, win_count, total_tabs_scanned, iconic_win.title_score
                             ),
                         );
                     }
@@ -2052,37 +2233,38 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                 }
 
                 if let Some((hwnd, tab_el, tab_name, score)) = visible_best {
-                    bring_window_to_foreground(hwnd);
-                    let (method, switched) = select_tab_element(&tab_el);
-                    logger::info(
-                        "UI",
-                        &format!(
-                            "Focused existing '{}' audio-fallback tab (windows={}, tabs_scanned={}, method={}, switched={}, score={}, tab='{}')",
-                            source_app, win_count, total_tabs_scanned, method, switched, score, tab_name
-                        ),
+                    focus_and_select_tab(
+                        hwnd,
+                        false,
+                        &tab_el,
+                        "Focused audio-fallback tab",
+                        &source_app,
+                        win_count,
+                        total_tabs_scanned,
+                        &tab_name,
+                        score,
                     );
                     return;
                 }
 
                 if let Some(best_win) = windows
                     .iter()
-                    .max_by_key(|w| (query.score(&w.title), u32::from(!w.is_iconic)))
+                    .max_by_key(|w| (w.title_score, u32::from(!w.is_iconic)))
                 {
                     if best_win.is_iconic {
-                        if let Some((tab_name, method, switched, score)) =
-                            restore_and_try_select_tab(
-                                &uia,
-                                best_win.hwnd,
-                                &query,
-                                &mut total_tabs_scanned,
-                            )
+                        if let Some((tab_el, tab_name, score)) =
+                            restore_and_find_tab(&uia, best_win.hwnd, &query, &mut total_tabs_scanned)
                         {
-                            logger::info(
-                                "UI",
-                                &format!(
-                                    "Restored '{}' & switched tab (windows={}, tabs_scanned={}, method={}, switched={}, score={}, tab='{}')",
-                                    source_app, win_count, total_tabs_scanned, method, switched, score, tab_name
-                                ),
+                            focus_and_select_tab(
+                                best_win.hwnd,
+                                true,
+                                &tab_el,
+                                "Restored & switched tab",
+                                &source_app,
+                                win_count,
+                                total_tabs_scanned,
+                                &tab_name,
+                                score,
                             );
                             return;
                         }
@@ -2309,23 +2491,23 @@ mod toast_icon_tests {
 
     #[test]
     fn browser_media_source_resolution_and_tab_scoring() {
-        assert_eq!(resolve_browser_exes("Chrome", "Chrome"), Some(&["chrome.exe"][..]));
-        assert_eq!(resolve_browser_exes("msedge", "Microsoft Edge"), Some(&["msedge.exe"][..]));
-        assert_eq!(resolve_browser_exes("Edge", "Edge"), Some(&["msedge.exe"][..]));
-        assert_eq!(resolve_browser_exes("cloudmusic.exe", "网易云音乐"), None);
+        assert_eq!(resolve_browser_exe("Chrome", "Chrome"), Some("chrome.exe"));
+        assert_eq!(resolve_browser_exe("msedge", "Microsoft Edge"), Some("msedge.exe"));
+        assert_eq!(resolve_browser_exe("Edge", "Edge"), Some("msedge.exe"));
+        assert_eq!(resolve_browser_exe("cloudmusic.exe", "网易云音乐"), None);
 
-        assert_eq!(resolve_browser_exes("Arc.exe", "Arc"), Some(&["arc.exe"][..]));
+        assert_eq!(resolve_browser_exe("Arc.exe", "Arc"), Some("arc.exe"));
         assert_eq!(
-            resolve_browser_exes("TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc", "Arc"),
-            Some(&["arc.exe"][..])
+            resolve_browser_exe("TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc", "Arc"),
+            Some("arc.exe")
         );
-        assert_eq!(resolve_browser_exes("zen.exe", "Zen Browser"), Some(&["zen.exe"][..]));
-        assert_eq!(resolve_browser_exes("StarCraft.exe", "StarCraft II"), None);
-        assert_eq!(resolve_browser_exes("SearchHost.exe", "Windows Search"), None);
-        assert_eq!(resolve_browser_exes("ArchivePlayer.exe", "Archive"), None);
-        assert_eq!(resolve_browser_exes("ZenlessZoneZero.exe", "ZenlessZoneZero"), None);
-        assert_eq!(resolve_browser_exes("FrozenPlayer.exe", "Frozen"), None);
-        assert_eq!(resolve_browser_exes("RyzenMaster.exe", "AMD Ryzen"), None);
+        assert_eq!(resolve_browser_exe("zen.exe", "Zen Browser"), Some("zen.exe"));
+        assert_eq!(resolve_browser_exe("StarCraft.exe", "StarCraft II"), None);
+        assert_eq!(resolve_browser_exe("SearchHost.exe", "Windows Search"), None);
+        assert_eq!(resolve_browser_exe("ArchivePlayer.exe", "Archive"), None);
+        assert_eq!(resolve_browser_exe("ZenlessZoneZero.exe", "ZenlessZoneZero"), None);
+        assert_eq!(resolve_browser_exe("FrozenPlayer.exe", "Frozen"), None);
+        assert_eq!(resolve_browser_exe("RyzenMaster.exe", "AMD Ryzen"), None);
 
         let title = "【老皮】歐齁";
         let artist = "老皮 (mobilmobil)";
@@ -2376,6 +2558,15 @@ mod toast_icon_tests {
             score_tab_or_title("Today Live News Report From", long_title, ""),
             150
         );
+
+        // 验证保留独立 '-' 分隔符后，"Artist - Song (Official MV)" 按 '-' 分段匹配生效
+        let mv_title = "Artist - Song (Official MV)";
+        let s_seg_song = score_tab_or_title("Song (Official MV) [4K] - Bilibili", mv_title, "");
+        let s_seg_artist = score_tab_or_title("Artist Live Concert - Arc", mv_title, "");
+        let s_seg_zen = score_tab_or_title("Artist - Song (Official MV) - Zen Browser", mv_title, "");
+        assert_eq!(s_seg_song, 110, "expected exact '-' segment match for song");
+        assert_eq!(s_seg_artist, 110, "expected exact '-' segment match for artist");
+        assert!(s_seg_zen >= 200, "expected full match after stripping Zen suffix, got {s_seg_zen}");
     }
 
     #[test]
@@ -2441,6 +2632,40 @@ mod toast_icon_tests {
         assert!(!should_try_custom_activator("com.squirrel.Discord.Discord", "", ""));
         assert!(!should_try_custom_activator("Chrome", "arg=1", "system"));
         assert!(should_try_custom_activator("Chrome", "0|Default|https://example.com", ""));
+
+        // 验证 >8KB .lnk 校验文件头后能从文件尾 8192 字节解析 PropertyStore
+        let mut big_lnk = vec![0u8; 10_000];
+        big_lnk[0] = 0x4C;
+        let tail_payload = &lnk[76..];
+        big_lnk.extend_from_slice(tail_payload);
+        let mut buf = [0u8; 8192];
+        assert_eq!(
+            read_lnk_toast_activator(&mut std::io::Cursor::new(&big_lnk), &mut buf, "chrome/app"),
+            Some(g)
+        );
+        // 损坏文件头的大文件必须被拒绝
+        big_lnk[0] = 0x00;
+        assert_eq!(
+            read_lnk_toast_activator(&mut std::io::Cursor::new(&big_lnk), &mut buf, "chrome/app"),
+            None
+        );
+
+        // 验证 \ <-> / 双向归一化与 16 笔有界缓存淘汰
+        assert_eq!(
+            aumid_registry_candidates("App/Sub"),
+            (None, Some("App\\Sub".to_string()))
+        );
+        assert_eq!(
+            aumid_registry_candidates("App\\Sub"),
+            (Some("App/Sub".to_string()), None)
+        );
+        let mut cache = Vec::new();
+        for i in 0..20 {
+            cache_put_custom_activator(&mut cache, format!("app/{i}"), Some(g));
+        }
+        assert_eq!(cache.len(), CUSTOM_ACTIVATOR_CACHE_CAP);
+        assert_eq!(cache_get_custom_activator(&mut cache, "app/0"), None);
+        assert_eq!(cache_get_custom_activator(&mut cache, "app/19"), Some(Some(g)));
     }
 
     #[test]
