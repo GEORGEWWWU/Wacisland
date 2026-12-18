@@ -4,7 +4,7 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{E_ACCESSDENIED, HWND, LUID, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
@@ -24,7 +24,6 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     DXGI_OUTDUPL_MOVE_RECT,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 use crate::config::{
     AppConfig, LIQUID_GLASS_BG_OPACITY_MAX, LIQUID_GLASS_BG_OPACITY_MIN, LIQUID_GLASS_MAGNIFY_MAX,
@@ -199,32 +198,53 @@ impl GlassPipeline {
     }
 }
 
-struct OutputDuplicator {
-    duplication: IDXGIOutputDuplication,
-    desktop_rect: RECT,
-    has_desktop_frame: bool,
-    device_name: [u16; 32],
+struct SdrWhiteState {
     display_target: Option<(LUID, u32)>,
     sdr_white_scale: f32,
     sdr_white_checked_at: Option<Instant>,
 }
 
-impl OutputDuplicator {
-    fn refresh_sdr_white(&mut self) -> bool {
-        let first_check = self.sdr_white_checked_at.is_none();
+impl SdrWhiteState {
+    fn new() -> Self {
+        Self {
+            display_target: None,
+            sdr_white_scale: 1.0,
+            sdr_white_checked_at: None,
+        }
+    }
+
+    fn refresh(&mut self, device_name: &[u16; 32]) -> bool {
+        self.refresh_with(
+            Instant::now(),
+            || find_display_target_for_gdi_name(device_name),
+            query_sdr_white_scale,
+        )
+    }
+
+    fn refresh_with<F, Q>(
+        &mut self,
+        now: Instant,
+        find_target: F,
+        query_scale: Q,
+    ) -> bool
+    where
+        F: FnOnce() -> Option<(LUID, u32)>,
+        Q: FnOnce(LUID, u32) -> Option<f32>,
+    {
         if let Some(t) = self.sdr_white_checked_at {
-            if t.elapsed() < SDR_WHITE_REFRESH_INTERVAL {
+            if now.saturating_duration_since(t) < SDR_WHITE_REFRESH_INTERVAL {
                 return false;
             }
         }
-        self.sdr_white_checked_at = Some(Instant::now());
-        if first_check {
-            self.display_target = find_display_target_for_gdi_name(&self.device_name);
+        self.sdr_white_checked_at = Some(now);
+        if self.display_target.is_none() {
+            self.display_target = find_target();
         }
         let Some((adapter_id, target_id)) = self.display_target else {
             return false;
         };
-        let Some(new_scale) = query_sdr_white_scale(adapter_id, target_id) else {
+        let Some(new_scale) = query_scale(adapter_id, target_id) else {
+            self.display_target = None;
             return false;
         };
         let changed = (new_scale - self.sdr_white_scale).abs() > 1e-4;
@@ -233,9 +253,23 @@ impl OutputDuplicator {
     }
 }
 
-struct FrameGuard(IDXGIOutputDuplication);
+struct OutputDuplicator {
+    duplication: IDXGIOutputDuplication,
+    desktop_rect: RECT,
+    has_desktop_frame: bool,
+    device_name: [u16; 32],
+    sdr_white: SdrWhiteState,
+}
 
-impl Drop for FrameGuard {
+impl OutputDuplicator {
+    fn refresh_sdr_white(&mut self) -> bool {
+        self.sdr_white.refresh(&self.device_name)
+    }
+}
+
+struct FrameGuard<'a>(&'a IDXGIOutputDuplication);
+
+impl Drop for FrameGuard<'_> {
     fn drop(&mut self) {
         unsafe {
             let _ = self.0.ReleaseFrame();
@@ -361,17 +395,23 @@ impl LiquidGlassEngine {
         self.last_capture_rect = None;
     }
 
+    pub fn reset_duplicator(&mut self) {
+        self.duplicator = None;
+        self.has_valid_bg = false;
+        self.last_capture_rect = None;
+        self.bg_sdr_white_scale = 1.0;
+        self.retry_after = None;
+        self.logged_unavailable = false;
+    }
+
     pub fn poll_desktop_backdrop(
         &mut self,
         gpu: &GpuContext,
-        hwnd: HWND,
+        win_rect: RECT,
         dpi: f32,
         pill_dip: Rect,
+        refraction_strength: f32,
     ) -> BackdropUpdate {
-        let mut win_rect = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
-            return BackdropUpdate::Unavailable;
-        }
         if win_rect.right <= win_rect.left || win_rect.bottom <= win_rect.top {
             return BackdropUpdate::Unavailable;
         }
@@ -386,7 +426,7 @@ impl LiquidGlassEngine {
         } else {
             win_rect
         };
-        let reach_px = (CAPTURE_REACH_DIP * scale).ceil() as i32;
+        let reach_px = (capture_reach_dip(refraction_strength) * scale).ceil() as i32;
         self.sync_backdrop_for_rect(gpu, pill_screen, reach_px)
     }
 
@@ -408,13 +448,15 @@ impl LiquidGlassEngine {
         let Some(ctx) = self.ensure_context(gpu) else {
             return BackdropUpdate::Unavailable;
         };
+        let Some(mut dup) = self.duplicator.take() else {
+            return BackdropUpdate::Unavailable;
+        };
+
         let mut sdr_white_changed = false;
-        if self.bg_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            if let Some(dup) = self.duplicator.as_mut() {
-                if dup.refresh_sdr_white() {
-                    self.bg_sdr_white_scale = dup.sdr_white_scale;
-                    sdr_white_changed = true;
-                }
+        if self.has_valid_bg && self.bg_format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            if dup.refresh_sdr_white() {
+                self.bg_sdr_white_scale = dup.sdr_white.sdr_white_scale;
+                sdr_white_changed = true;
             }
         }
         let unchanged = if sdr_white_changed {
@@ -423,16 +465,10 @@ impl LiquidGlassEngine {
             BackdropUpdate::Unchanged
         };
 
-        let Some((duplication, out_rect, mut has_desktop_frame)) = self
-            .duplicator
-            .as_ref()
-            .map(|dup| (dup.duplication.clone(), dup.desktop_rect, dup.has_desktop_frame))
-        else {
-            return BackdropUpdate::Unavailable;
-        };
-
+        let out_rect = dup.desktop_rect;
         let cap_rect = clamp_capture_rect(win_rect, reach_px, out_rect);
         if cap_rect.right <= cap_rect.left || cap_rect.bottom <= cap_rect.top {
+            self.duplicator = Some(dup);
             return BackdropUpdate::Unavailable;
         }
         let local_cap = RECT {
@@ -442,74 +478,95 @@ impl LiquidGlassEngine {
             bottom: cap_rect.bottom - out_rect.top,
         };
 
-        let max_attempts = if !has_desktop_frame { 3 } else { 1 };
+        let (result, keep_dup) =
+            self.poll_duplicator_frames(gpu, &ctx, &mut dup, cap_rect, local_cap, just_attached, unchanged);
+        if keep_dup {
+            self.duplicator = Some(dup);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_duplicator_frames(
+        &mut self,
+        gpu: &GpuContext,
+        ctx: &ID3D11DeviceContext,
+        dup: &mut OutputDuplicator,
+        cap_rect: RECT,
+        local_cap: RECT,
+        just_attached: bool,
+        unchanged: BackdropUpdate,
+    ) -> (BackdropUpdate, bool) {
+        let max_attempts = if !dup.has_desktop_frame { 3 } else { 1 };
         for attempt in 0..max_attempts {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            let timeout_ms = if just_attached && !has_desktop_frame {
+            let timeout_ms = if just_attached && !dup.has_desktop_frame {
                 if attempt == 0 { 16 } else { 4 }
             } else {
                 0
             };
             let acquire_hr = unsafe {
-                duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+                dup.duplication
+                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
             };
 
             match acquire_hr {
                 Ok(()) => {
-                    let _guard = FrameGuard(duplication.clone());
+                    let guard = FrameGuard(&dup.duplication);
                     if frame_info.LastPresentTime != 0 {
-                        has_desktop_frame = true;
-                        if let Some(dup) = self.duplicator.as_mut() {
-                            dup.has_desktop_frame = true;
-                        }
+                        dup.has_desktop_frame = true;
                     }
-                    if !frame_has_valid_desktop_image(has_desktop_frame, frame_info.LastPresentTime)
-                    {
+                    if !frame_has_valid_desktop_image(
+                        dup.has_desktop_frame,
+                        frame_info.LastPresentTime,
+                    ) {
                         continue;
                     }
                     let rect_changed = self.last_capture_rect != Some(cap_rect);
                     let must_copy = !self.has_valid_bg
                         || rect_changed
                         || frame_touches_rect(
-                            &duplication,
+                            &dup.duplication,
                             &frame_info,
                             local_cap,
                             &mut self.dirty_buf,
                             &mut self.move_buf,
                         );
                     if !must_copy {
-                        return unchanged;
+                        return (unchanged, true);
                     }
                     let Some(desktop_tex) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok())
                     else {
-                        return unchanged;
+                        return (unchanged, true);
                     };
                     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe {
                         desktop_tex.GetDesc(&mut src_desc);
                     }
+                    let Some(src_box) =
+                        src_box_within_surface(local_cap, src_desc.Width, src_desc.Height)
+                    else {
+                        drop(guard);
+                        self.has_valid_bg = false;
+                        self.last_capture_rect = None;
+                        self.bg_sdr_white_scale = 1.0;
+                        self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
+                        return (BackdropUpdate::Unavailable, false);
+                    };
                     let valid_w = (cap_rect.right - cap_rect.left) as u32;
                     let valid_h = (cap_rect.bottom - cap_rect.top) as u32;
                     if !self.ensure_bg_texture(gpu, valid_w, valid_h, src_desc.Format) {
-                        return BackdropUpdate::Unavailable;
+                        return (BackdropUpdate::Unavailable, true);
                     }
                     if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                        if let Some(dup) = self.duplicator.as_mut() {
-                            dup.refresh_sdr_white();
-                            self.bg_sdr_white_scale = dup.sdr_white_scale;
-                        }
+                        dup.sdr_white.refresh(&dup.device_name);
+                        self.bg_sdr_white_scale = dup.sdr_white.sdr_white_scale;
+                    } else {
+                        self.bg_sdr_white_scale = 1.0;
                     }
                     let Some(bg_tex) = self.bg_tex.as_ref() else {
-                        return BackdropUpdate::Unavailable;
-                    };
-                    let src_box = D3D11_BOX {
-                        left: local_cap.left as u32,
-                        top: local_cap.top as u32,
-                        front: 0,
-                        right: local_cap.right as u32,
-                        bottom: local_cap.bottom as u32,
-                        back: 1,
+                        return (BackdropUpdate::Unavailable, true);
                     };
                     unsafe {
                         ctx.CopySubresourceRegion(
@@ -527,10 +584,10 @@ impl LiquidGlassEngine {
                     self.bg_valid_size = (valid_w, valid_h);
                     self.has_valid_bg = true;
                     self.last_capture_rect = Some(cap_rect);
-                    return BackdropUpdate::Updated;
+                    return (BackdropUpdate::Updated, true);
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    return unchanged;
+                    return (unchanged, true);
                 }
                 Err(err)
                     if err.code() == DXGI_ERROR_ACCESS_LOST
@@ -544,22 +601,20 @@ impl LiquidGlassEngine {
                         );
                         self.logged_unavailable = true;
                     }
-                    self.duplicator = None;
                     self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
-                    return BackdropUpdate::Unavailable;
+                    return (BackdropUpdate::Unavailable, false);
                 }
                 Err(err) => {
                     if !self.logged_unavailable {
                         logger::warn("GFX", &format!("Liquid glass AcquireNextFrame failed: {err}"));
                         self.logged_unavailable = true;
                     }
-                    self.duplicator = None;
                     self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
-                    return BackdropUpdate::Unavailable;
+                    return (BackdropUpdate::Unavailable, false);
                 }
             }
         }
-        unchanged
+        (unchanged, true)
     }
 
     fn ensure_duplicator(&mut self, gpu: &GpuContext, center_x: i32, center_y: i32) -> bool {
@@ -570,6 +625,7 @@ impl LiquidGlassEngine {
             self.duplicator = None;
             self.has_valid_bg = false;
             self.last_capture_rect = None;
+            self.bg_sdr_white_scale = 1.0;
         }
         if let Some(retry_at) = self.retry_after {
             if Instant::now() < retry_at {
@@ -585,7 +641,6 @@ impl LiquidGlassEngine {
         };
 
         let mut chosen: Option<(u32, IDXGIOutput1, RECT, [u16; 32])> = None;
-        let mut fallback: Option<(u32, IDXGIOutput1, RECT, [u16; 32])> = None;
         let mut idx = 0u32;
         loop {
             let output = match unsafe { adapter.EnumOutputs(idx) } {
@@ -601,16 +656,20 @@ impl LiquidGlassEngine {
                             chosen = Some((idx, out1, rect, desc.DeviceName));
                             break;
                         }
-                        if fallback.is_none() {
-                            fallback = Some((idx, out1, rect, desc.DeviceName));
-                        }
                     }
                 }
             }
             idx += 1;
         }
 
-        let Some((output_index, output1, desktop_rect, device_name)) = chosen.or(fallback) else {
+        let Some((output_index, output1, desktop_rect, device_name)) = chosen else {
+            if !self.logged_unavailable {
+                logger::warn(
+                    "GFX",
+                    "Liquid glass DXGI output not found on D3D adapter; using translucent fallback",
+                );
+                self.logged_unavailable = true;
+            }
             self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
             return false;
         };
@@ -644,9 +703,7 @@ impl LiquidGlassEngine {
                     desktop_rect,
                     has_desktop_frame: false,
                     device_name,
-                    display_target: None,
-                    sdr_white_scale: 1.0,
-                    sdr_white_checked_at: None,
+                    sdr_white: SdrWhiteState::new(),
                 });
                 self.retry_after = None;
                 self.logged_unavailable = false;
@@ -678,10 +735,7 @@ impl LiquidGlassEngine {
         let (cur_w, cur_h) = self.bg_tex_size;
         let fits = self.bg_tex.is_some()
             && self.bg_format == format
-            && cur_w >= min_w
-            && cur_h >= min_h
-            && cur_w <= target_w.saturating_mul(2)
-            && cur_h <= target_h.saturating_mul(2);
+            && bg_texture_fits(cur_w, cur_h, min_w, min_h, target_w, target_h);
         if fits {
             return true;
         }
@@ -731,7 +785,7 @@ impl LiquidGlassEngine {
         &mut self,
         gpu: &GpuContext,
         swap_chain: &IDXGISwapChain1,
-        hwnd: HWND,
+        win_origin: (i32, i32),
         canvas_w_px: u32,
         canvas_h_px: u32,
         dpi: f32,
@@ -742,12 +796,6 @@ impl LiquidGlassEngine {
         if canvas_w_px == 0 || canvas_h_px == 0 {
             return false;
         }
-        let mut win_rect = RECT::default();
-        let win_origin = if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok() {
-            (win_rect.left, win_rect.top)
-        } else {
-            (0, 0)
-        };
         let Some(rtv) = self.ensure_backbuffer_rtv(gpu, swap_chain) else {
             return false;
         };
@@ -765,7 +813,7 @@ impl LiquidGlassEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_to_rtv(
+    fn render_to_rtv(
         &mut self,
         gpu: &GpuContext,
         rtv: &ID3D11RenderTargetView,
@@ -951,13 +999,13 @@ impl LiquidGlassEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_backdrop_bgra(&mut self, gpu: &GpuContext, width: u32, height: u32, bgra: &[u8]) {
+    fn set_test_backdrop_bgra(&mut self, gpu: &GpuContext, width: u32, height: u32, bgra: &[u8]) {
         assert_eq!(bgra.len(), (width * height * 4) as usize);
         self.set_test_backdrop_raw(gpu, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, width * 4, bgra.as_ptr().cast(), 1.0);
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_backdrop_hdr_f16(
+    fn set_test_backdrop_hdr_f16(
         &mut self,
         gpu: &GpuContext,
         width: u32,
@@ -1085,6 +1133,57 @@ fn query_sdr_white_scale(adapter_id: LUID, target_id: u32) -> Option<f32> {
 fn bucket_align(v: u32, align: u32) -> u32 {
     let rem = v % align;
     if rem == 0 { v } else { v + (align - rem) }
+}
+
+fn capture_reach_dip(refraction_strength: f32) -> f32 {
+    let s = refraction_strength.clamp(0.0, 1.0);
+    if s <= 0.0 {
+        4.0
+    } else {
+        4.0 + (CAPTURE_REACH_DIP - 4.0) * s
+    }
+}
+
+fn bg_texture_fits(
+    cur_w: u32,
+    cur_h: u32,
+    min_w: u32,
+    min_h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> bool {
+    let cur_area = (cur_w as u64).saturating_mul(cur_h as u64);
+    let target_area = (target_w as u64).saturating_mul(target_h as u64);
+    cur_w >= min_w
+        && cur_h >= min_h
+        && cur_w <= target_w.saturating_mul(2)
+        && cur_h <= target_h.saturating_mul(2)
+        && cur_area <= target_area.saturating_mul(2)
+}
+
+fn src_box_within_surface(local_cap: RECT, surface_w: u32, surface_h: u32) -> Option<D3D11_BOX> {
+    if local_cap.left < 0
+        || local_cap.top < 0
+        || local_cap.right <= local_cap.left
+        || local_cap.bottom <= local_cap.top
+    {
+        return None;
+    }
+    let left = local_cap.left as u32;
+    let top = local_cap.top as u32;
+    let right = local_cap.right as u32;
+    let bottom = local_cap.bottom as u32;
+    if right > surface_w || bottom > surface_h {
+        return None;
+    }
+    Some(D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right,
+        bottom,
+        back: 1,
+    })
 }
 
 fn point_in_rect(x: i32, y: i32, r: RECT) -> bool {
@@ -1425,6 +1524,48 @@ mod tests {
         engine.release_resources();
     }
 
+    fn run_glass_frames_bench(
+        engine: &mut LiquidGlassEngine,
+        gpu: &GpuContext,
+        ctx: &ID3D11DeviceContext,
+        rtv: &ID3D11RenderTargetView,
+        w: u32,
+        h: u32,
+        sample_mem: bool,
+    ) -> (f64, f64, f64, (f32, f32), (f32, f32)) {
+        let mut us = Vec::with_capacity(1800);
+        let (mut snap_300, mut snap_900) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
+        for frame in 0..1800u32 {
+            let t = (frame as f32 * 0.02).sin() * 0.5 + 0.5;
+            let (pw, ph) = (196.0 + t * 130.0, 28.0 + t * 114.0);
+            let pill = Rect { x: (680.0 - pw) * 0.5, y: 10.0, w: pw, h: ph };
+            let t0 = Instant::now();
+            assert!(engine.render_to_rtv(
+                gpu,
+                rtv,
+                (0, 0),
+                w,
+                h,
+                96.0,
+                pill,
+                14.0 + t * 18.0,
+                LiquidGlassStyle::default_for_theme(frame % 2 == 0),
+            ));
+            unsafe { ctx.Flush() };
+            us.push(t0.elapsed().as_secs_f64() * 1e6);
+            if sample_mem {
+                if frame == 299 {
+                    snap_300 = get_process_memory_mb();
+                } else if frame == 899 {
+                    snap_900 = get_process_memory_mb();
+                }
+            }
+        }
+        us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let avg = us.iter().sum::<f64>() / us.len() as f64;
+        (avg, us[us.len() / 2], us[(us.len() * 95) / 100], snap_300, snap_900)
+    }
+
     #[test]
     #[ignore = "GPU hardware memory and frame-time benchmark"]
     fn benchmark_liquid_glass_gpu_memory_and_frame_time() {
@@ -1474,30 +1615,12 @@ mod tests {
         }
         unsafe { ctx.Flush() };
 
-        let rt_desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            ..Default::default()
-        };
-        let (rt_tex, rtv) = unsafe {
-            let mut rt: Option<ID3D11Texture2D> = None;
-            gpu.d3d_device.CreateTexture2D(&rt_desc, None, Some(&mut rt)).unwrap();
-            let rt = rt.unwrap();
-            let mut rtv: Option<ID3D11RenderTargetView> = None;
-            gpu.d3d_device
-                .CreateRenderTargetView(&rt, None, Some(&mut rtv))
-                .unwrap();
-            (rt, rtv.unwrap())
-        };
+        let (rt_tex, rtv, _stage_tex) = create_test_rt(&gpu, w, h);
         let desktop_tex = unsafe {
+            let mut dt_desc = D3D11_TEXTURE2D_DESC::default();
+            rt_tex.GetDesc(&mut dt_desc);
             let mut dt: Option<ID3D11Texture2D> = None;
-            gpu.d3d_device.CreateTexture2D(&rt_desc, None, Some(&mut dt)).unwrap();
+            gpu.d3d_device.CreateTexture2D(&dt_desc, None, Some(&mut dt)).unwrap();
             dt.unwrap()
         };
         unsafe { ctx.Flush() };
@@ -1560,47 +1683,12 @@ mod tests {
             m_first.0 - ws0, m_first.1 - priv0,
         );
 
-        let mut samples_us = Vec::with_capacity(1800);
-        let mut snap_300 = (0.0, 0.0);
-        let mut snap_900 = (0.0, 0.0);
-        for frame in 0..1800u32 {
-            let t = (frame as f32 * 0.02).sin() * 0.5 + 0.5;
-            let pill_w = 196.0 + t * 130.0;
-            let pill_h = 28.0 + t * 114.0;
-            let pill = Rect {
-                x: (680.0 - pill_w) * 0.5,
-                y: 10.0,
-                w: pill_w,
-                h: pill_h,
-            };
-            let t0 = Instant::now();
-            assert!(engine.render_to_rtv(
-                &gpu,
-                &rtv,
-                (0, 0),
-                w,
-                h,
-                96.0,
-                pill,
-                14.0 + t * 18.0,
-                LiquidGlassStyle::default_for_theme(frame % 2 == 0),
-            ));
-            unsafe { ctx.Flush() };
-            samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
-            if frame == 299 {
-                snap_300 = get_process_memory_mb();
-            } else if frame == 899 {
-                snap_900 = get_process_memory_mb();
-            }
-        }
+        let (avg, p50, p95, snap_300, snap_900) =
+            run_glass_frames_bench(&mut engine, &gpu, &ctx, &rtv, w, h, true);
         let (ws_end, priv_end) = get_process_memory_mb();
         engine.release_resources();
         gpu.trim_gpu_memory();
         let (ws_rel, priv_rel) = get_process_memory_mb();
-        samples_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let avg = samples_us.iter().sum::<f64>() / samples_us.len() as f64;
-        let p50 = samples_us[samples_us.len() / 2];
-        let p95 = samples_us[(samples_us.len() * 95) / 100];
 
         eprintln!(
             "LIQUID_GLASS_BENCH gpu={} ws_delta={:+.3}MB priv_delta={:+.3}MB after_rel=({:+.3}MB,{:+.3}MB) drift_priv={:+.3}MB avg={:.1}us p50={:.1}us p95={:.1}us",
@@ -1629,31 +1717,19 @@ mod tests {
         let (w, h) = (680u32, 224u32);
         let (_rt_tex, rtv, _stage_tex) = create_test_rt(&gpu, w, h);
         let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
-        let run_1800 = |engine: &mut LiquidGlassEngine| -> (f64, f64, f64) {
-            let mut us = Vec::with_capacity(1800);
-            for frame in 0..1800u32 {
-                let t = (frame as f32 * 0.02).sin() * 0.5 + 0.5;
-                let (pw, ph) = (196.0 + t * 130.0, 28.0 + t * 114.0);
-                let pill = Rect { x: (680.0 - pw) * 0.5, y: 10.0, w: pw, h: ph };
-                let t0 = Instant::now();
-                assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 14.0 + t * 18.0, LiquidGlassStyle::default_for_theme(frame % 2 == 0)));
-                unsafe { ctx.Flush() };
-                us.push(t0.elapsed().as_secs_f64() * 1e6);
-            }
-            us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            (us.iter().sum::<f64>() / us.len() as f64, us[us.len() / 2], us[(us.len() * 95) / 100])
-        };
 
         let mut engine = LiquidGlassEngine::new();
         let sdr_buf = vec![128u8; (384 * 128 * 4) as usize];
         engine.set_test_backdrop_bgra(&gpu, 384, 128, &sdr_buf);
-        let _ = run_1800(&mut engine); // warmup
-        let (s_avg, s_p50, s_p95) = run_1800(&mut engine);
+        let _ = run_glass_frames_bench(&mut engine, &gpu, &ctx, &rtv, w, h, false); // warmup
+        let (s_avg, s_p50, s_p95, _, _) =
+            run_glass_frames_bench(&mut engine, &gpu, &ctx, &rtv, w, h, false);
 
         let (m0_ws, m0_priv) = get_process_memory_mb();
         let hdr_buf = vec![f32_to_f16(1.5); (384 * 128 * 4) as usize];
         engine.set_test_backdrop_hdr_f16(&gpu, 384, 128, &hdr_buf, 3.0);
-        let (h_avg, h_p50, h_p95) = run_1800(&mut engine);
+        let (h_avg, h_p50, h_p95, _, _) =
+            run_glass_frames_bench(&mut engine, &gpu, &ctx, &rtv, w, h, false);
         let (m1_ws, m1_priv) = get_process_memory_mb();
         engine.release_resources();
         eprintln!(
@@ -1718,5 +1794,96 @@ mod tests {
         assert!(frame_has_valid_desktop_image(false, 123_456));
         assert!(frame_has_valid_desktop_image(true, 0));
         assert!(frame_has_valid_desktop_image(true, 999_999));
+    }
+
+    #[test]
+    fn sdr_white_refresh_retries_after_initial_failure_and_resets_stale_target() {
+        let mut st = SdrWhiteState::new();
+        let t0 = Instant::now();
+        let target = (LUID { LowPart: 7, HighPart: 0 }, 42);
+
+        // 首次探測目標失敗，應維持預設 1.0 並於 2 秒內節流
+        assert!(!st.refresh_with(t0, || None, |_, _| Some(3.0)));
+        assert!(st.display_target.is_none());
+        assert_eq!(st.sdr_white_scale, 1.0);
+
+        let mut called_within_cooldown = false;
+        assert!(!st.refresh_with(
+            t0 + Duration::from_millis(500),
+            || {
+                called_within_cooldown = true;
+                Some(target)
+            },
+            |_, _| Some(3.0),
+        ));
+        assert!(!called_within_cooldown);
+
+        // 超過 2 秒後重試解析目標並成功更新 SDR 白點比例
+        let t1 = t0 + SDR_WHITE_REFRESH_INTERVAL + Duration::from_millis(1);
+        assert!(st.refresh_with(t1, || Some(target), |_, _| Some(3.0)));
+        assert_eq!(st.display_target, Some(target));
+        assert!((st.sdr_white_scale - 3.0).abs() < 1e-6);
+
+        // 當目標失效（query 回 None）時必須清空 display_target 以便下次重查
+        let t2 = t1 + SDR_WHITE_REFRESH_INTERVAL + Duration::from_millis(1);
+        assert!(!st.refresh_with(t2, || unreachable!("should use cached target first"), |_, _| None));
+        assert!(st.display_target.is_none());
+
+        // 下一次冷卻到期應重新呼叫 find_target 並恢復新比例
+        let t3 = t2 + SDR_WHITE_REFRESH_INTERVAL + Duration::from_millis(1);
+        let new_target = (LUID { LowPart: 9, HighPart: 0 }, 99);
+        assert!(st.refresh_with(t3, || Some(new_target), |_, _| Some(2.5)));
+        assert_eq!(st.display_target, Some(new_target));
+        assert!((st.sdr_white_scale - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn src_box_within_surface_rejects_out_of_bounds_after_resolution_shrink() {
+        let valid = src_box_within_surface(
+            RECT { left: 100, top: 20, right: 500, bottom: 220 },
+            1920,
+            1080,
+        )
+        .expect("within bounds");
+        assert_eq!((valid.left, valid.top, valid.right, valid.bottom), (100, 20, 500, 220));
+
+        // 模擬解析度縮小後舊 desktop_rect 算出越界區域
+        assert!(src_box_within_surface(
+            RECT { left: 100, top: 20, right: 1600, bottom: 220 },
+            1280,
+            720,
+        )
+        .is_none());
+        assert!(src_box_within_surface(
+            RECT { left: -4, top: 0, right: 100, bottom: 100 },
+            1920,
+            1080,
+        )
+        .is_none());
+        assert!(src_box_within_surface(
+            RECT { left: 100, top: 100, right: 100, bottom: 200 },
+            1920,
+            1080,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn capture_reach_dip_scales_with_refraction_strength() {
+        assert_eq!(capture_reach_dip(0.0), 4.0);
+        assert_eq!(capture_reach_dip(-0.5), 4.0);
+        assert!((capture_reach_dip(0.5) - 26.0).abs() < 1e-5);
+        assert!((capture_reach_dip(1.0) - 48.0).abs() < 1e-5);
+        assert!((capture_reach_dip(2.0) - 48.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bg_texture_fits_shrinks_when_total_area_exceeds_2x() {
+        // 4K 200% DPI 展開態 1536x640 收起回 896x384：單維未超 2x，但總面積超 2x 必須縮容
+        assert!(!bg_texture_fits(1536, 640, 820, 340, 896, 384));
+        // 面積在 2x 內且容納 min 尺寸則重用避免抖動
+        assert!(bg_texture_fits(896, 384, 700, 300, 768, 320));
+        // 容納不下新尺寸必須擴容
+        assert!(!bg_texture_fits(768, 320, 800, 320, 896, 320));
     }
 }
