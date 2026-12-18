@@ -693,8 +693,10 @@ impl WidgetMonitor {
             let is_batt_exp = expanded_widget == Some(WidgetKind::Battery);
             self.battery_service
                 .poll_if_due(is_batt_exp && self.snapshot.battery.devices.is_empty(), is_batt_exp);
-            let next_batt = self.battery_service.snapshot();
-            if next_batt.revision != self.snapshot.battery.revision {
+            if let Some(next_batt) = self
+                .battery_service
+                .snapshot_if_changed(self.snapshot.battery.revision)
+            {
                 self.snapshot.battery = next_batt;
                 true
             } else {
