@@ -270,6 +270,29 @@ fn http_request(
         }
         let mut bytes = Vec::new();
         if status == 200 {
+            let mut cl_buf = [0u16; 32];
+            let mut cl_bytes = (cl_buf.len() * std::mem::size_of::<u16>()) as u32;
+            let expected_len = if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                PCWSTR::null(),
+                Some(cl_buf.as_mut_ptr().cast()),
+                &mut cl_bytes,
+                null_mut(),
+            )
+            .is_ok()
+            {
+                let units = (cl_bytes as usize / std::mem::size_of::<u16>()).min(cl_buf.len());
+                parse_content_length_utf16(&cl_buf[..units])
+            } else {
+                None
+            };
+            if let Some(len) = expected_len {
+                if len > max_response_bytes {
+                    return None;
+                }
+                bytes = Vec::with_capacity(len);
+            }
             loop {
                 if !pending(WinHttpReadData(
                     request.0,
@@ -296,6 +319,26 @@ fn http_request(
     }
 }
 
+fn parse_content_length_utf16(units: &[u16]) -> Option<usize> {
+    let mut parsed = 0usize;
+    let mut any = false;
+    for &u in units {
+        if u == 0 || matches!(u, 0x20 | 0x09 | 0x0D | 0x0A) {
+            continue;
+        }
+        if (b'0' as u16..=b'9' as u16).contains(&u) {
+            any = true;
+            parsed = parsed
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((u - b'0' as u16) as usize))
+                .unwrap_or(usize::MAX);
+        } else {
+            return None;
+        }
+    }
+    any.then_some(parsed)
+}
+
 pub fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for &b in input.as_bytes() {
@@ -313,12 +356,22 @@ pub fn url_encode(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::url_encode;
+    use super::{parse_content_length_utf16, url_encode};
 
     #[test]
     fn url_encodes_utf8_and_reserved_chars() {
         assert_eq!(url_encode("晴天"), "%E6%99%B4%E5%A4%A9");
         assert_eq!(url_encode("a b&c=d"), "a%20b%26c%3Dd");
         assert_eq!(url_encode("Hello_World-1.0~"), "Hello_World-1.0~");
+    }
+
+    #[test]
+    fn parses_utf16_content_length_safely() {
+        let to_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert_eq!(parse_content_length_utf16(&to_u16("4096\0")), Some(4096));
+        assert_eq!(parse_content_length_utf16(&to_u16("  123456 \r\n")), Some(123_456));
+        assert_eq!(parse_content_length_utf16(&to_u16("99999999999999999999999999")), Some(usize::MAX));
+        assert_eq!(parse_content_length_utf16(&to_u16("")), None);
+        assert_eq!(parse_content_length_utf16(&to_u16("12ab")), None);
     }
 }

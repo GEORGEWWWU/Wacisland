@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::config::AppConfig;
 use crate::logger;
-use crate::lyrics::http::{http_get_with_limit, USER_AGENT};
+use crate::lyrics::http::http_get_with_limit;
 
 const ICS_REFRESH_SECS: u64 = 45 * 60;
 const MAX_ICS_BYTES: usize = 4 * 1024 * 1024;
@@ -160,6 +161,24 @@ struct IndexedEvent {
     from_ics: bool,
 }
 
+impl IndexedEvent {
+    fn to_calendar_event(&self, date_key: &str, check_done: bool) -> CalendarEvent {
+        let done = check_done
+            && !self.done_dates.is_empty()
+            && self.done_dates.iter().any(|d| d == date_key);
+        CalendarEvent {
+            id: self.id.clone(),
+            local_id: self.local_id,
+            title: self.title.clone(),
+            date_key: date_key.to_string(),
+            start_min: self.start_min,
+            end_min: self.end_min,
+            done,
+            from_ics: self.from_ics,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CalendarIndex {
     by_ym: HashMap<(i32, u8), Vec<IndexedEvent>>,
@@ -250,40 +269,23 @@ impl CalendarIndex {
         if let Some(bucket) = self.by_ym.get(&(year, month)) {
             for ev in bucket {
                 if ev.orig_d == day {
-                    let done = !ev.done_dates.is_empty() && ev.done_dates.iter().any(|d| d == &date_key);
-                    out.push(CalendarEvent {
-                        id: ev.id.clone(),
-                        local_id: ev.local_id,
-                        title: ev.title.clone(),
-                        date_key: date_key.clone(),
-                        start_min: ev.start_min,
-                        end_min: ev.end_min,
-                        done,
-                        from_ics: ev.from_ics,
-                    });
+                    out.push(ev.to_calendar_event(&date_key, true));
                 }
             }
         }
 
         for ev in &self.spans {
-            if target_days >= ev.orig_days && target_days < ev.orig_days + ev.span_days as i32 && ev.exdates.binary_search(&target_days).is_err() {
-                out.push(CalendarEvent { id: ev.id.clone(), local_id: ev.local_id, title: ev.title.clone(), date_key: date_key.clone(), start_min: ev.start_min, end_min: ev.end_min, done: false, from_ics: ev.from_ics });
+            if target_days >= ev.orig_days
+                && target_days < ev.orig_days + ev.span_days as i32
+                && ev.exdates.binary_search(&target_days).is_err()
+            {
+                out.push(ev.to_calendar_event(&date_key, false));
             }
         }
 
         for ev in &self.recurring {
             if matches_indexed_occurrence(ev, year, month, day, target_wd) {
-                let done = !ev.done_dates.is_empty() && ev.done_dates.iter().any(|d| d == &date_key);
-                out.push(CalendarEvent {
-                    id: ev.id.clone(),
-                    local_id: ev.local_id,
-                    title: ev.title.clone(),
-                    date_key: date_key.clone(),
-                    start_min: ev.start_min,
-                    end_min: ev.end_min,
-                    done,
-                    from_ics: ev.from_ics,
-                });
+                out.push(ev.to_calendar_event(&date_key, true));
             }
         }
 
@@ -413,7 +415,7 @@ fn matches_ics_recurrence_start(ev: &IndexedEvent, r: &IcsRecurrence, y: i32, m:
             else if interval == 1 && r.bymonth_mask == 0 { ((delta + 1) / 7) as u32 * wd_mask.count_ones() + count_wds(ev.orig_wd as i32, 0, ((delta + 1) % 7) - 1, wd_mask) }
             else {
                 (0..=delta / interval).filter(|&k| (wd_mask == 0 || (wd_mask & (1u8 << (ev.orig_wd as i32 + k * interval).rem_euclid(7))) != 0)
-                    && (r.bymonth_mask == 0 || (r.bymonth_mask & (1u16 << add_days(ev.orig_y, ev.orig_m, ev.orig_d, k * interval).1)) != 0)).take(count as usize + 1).count() as u32
+                    && (r.bymonth_mask == 0 || (r.bymonth_mask & (1u16 << days_to_ymd(ev.orig_days + k * interval).1)) != 0)).take(count as usize + 1).count() as u32
             };
             occ <= count
         }
@@ -434,10 +436,10 @@ fn matches_ics_recurrence_start(ev: &IndexedEvent, r: &IcsRecurrence, y: i32, m:
                 let base_wk_days = ev.orig_days - orig_off;
                 for ws in 0..=wk_steps {
                     let (lo, hi) = (if ws == 0 { orig_off } else { 0 }, if ws == wk_steps { tgt_off } else { 6 });
-                    let wk_delta = (base_wk_days + (ws as i32) * interval * 7) - ev.orig_days;
+                    let wk_start_days = base_wk_days + (ws as i32) * interval * 7;
                     for o in lo..=hi {
                         if (mask & (1u8 << (wkst + o).rem_euclid(7))) != 0 {
-                            let (_, cm, _) = add_days(ev.orig_y, ev.orig_m, ev.orig_d, wk_delta + o);
+                            let (_, cm, _) = days_to_ymd(wk_start_days + o);
                             if (r.bymonth_mask & (1u16 << cm)) != 0 {
                                 occ = occ.saturating_add(1);
                                 if occ > count { return false; }
@@ -546,6 +548,7 @@ impl CalendarSnapshot {
 
 pub struct CalendarService {
     ics_events: Arc<Mutex<Arc<Vec<IcsEvent>>>>,
+    ics_gen: Arc<AtomicU64>,
     ics_status: Arc<Mutex<String>>,
     in_flight: Arc<AtomicBool>,
     last_url: String,
@@ -553,7 +556,9 @@ pub struct CalendarService {
     last_revision: u64,
     last_compact: String,
     last_minute_key: (i32, u8, u8, u16),
-    last_data_hash: u64,
+    last_ics_gen: u64,
+    last_local_hash: u64,
+    last_lang_en: bool,
     cached_index: Arc<CalendarIndex>,
     reminded_day: (i32, u8, u8),
     reminded_keys: std::collections::HashSet<String>,
@@ -570,6 +575,7 @@ impl CalendarService {
     pub fn new() -> Self {
         Self {
             ics_events: Arc::new(Mutex::new(Arc::new(Vec::new()))),
+            ics_gen: Arc::new(AtomicU64::new(0)),
             ics_status: Arc::new(Mutex::new(String::new())),
             in_flight: Arc::new(AtomicBool::new(false)),
             last_url: String::new(),
@@ -577,7 +583,9 @@ impl CalendarService {
             last_revision: 0,
             last_compact: String::new(),
             last_minute_key: (0, 0, 0, 0),
-            last_data_hash: 0,
+            last_ics_gen: 0,
+            last_local_hash: 0,
+            last_lang_en: crate::i18n::is_english(),
             cached_index: Arc::new(CalendarIndex::default()),
             reminded_day: (0, 0, 0),
             reminded_keys: std::collections::HashSet::new(),
@@ -593,24 +601,31 @@ impl CalendarService {
         self.maybe_fetch_ics(cfg);
 
         let (y, m, d, now_min) = local_now();
-        let ics_arc = self
-            .ics_events
-            .lock()
-            .map(|g| Arc::clone(&g))
-            .unwrap_or_else(|_| Arc::new(Vec::new()));
-
-        let data_hash = hash_calendar_sources(&cfg.calendar_schedules, &ics_arc);
-        let data_changed = data_hash != self.last_data_hash || self.last_revision == 0;
+        let minute_key = (y, m, d, now_min);
+        let ics_gen = self.ics_gen.load(Ordering::Acquire);
+        let local_hash = hash_local_schedules(&cfg.calendar_schedules);
+        let lang_en = crate::i18n::is_english();
+        let data_changed = self.last_revision == 0
+            || ics_gen != self.last_ics_gen
+            || local_hash != self.last_local_hash;
+        if !data_changed && minute_key == self.last_minute_key && lang_en == self.last_lang_en {
+            return None;
+        }
         if data_changed {
+            let ics_arc = self
+                .ics_events
+                .lock()
+                .map(|g| Arc::clone(&g))
+                .unwrap_or_else(|_| Arc::new(Vec::new()));
             self.cached_index = Arc::new(CalendarIndex::build(&cfg.calendar_schedules, &ics_arc));
-            self.last_data_hash = data_hash;
+            self.last_ics_gen = ics_gen;
+            self.last_local_hash = local_hash;
         }
 
         if (y, m, d) != self.reminded_day {
             self.reminded_day = (y, m, d);
             self.reminded_keys.clear();
         }
-        let minute_key = (y, m, d, now_min);
         if data_changed || minute_key != self.last_minute_key {
             for ev in self.cached_index.events_for_date(y, m, d) {
                 if !ev.done && ev.start_min == Some(now_min) {
@@ -630,6 +645,7 @@ impl CalendarService {
         let changed = data_changed
             || minute_key != self.last_minute_key
             || compact_key != self.last_compact;
+        self.last_lang_en = lang_en;
         if !changed {
             return None;
         }
@@ -656,6 +672,7 @@ impl CalendarService {
                 if let Ok(mut g) = self.ics_events.lock() {
                     *g = Arc::new(Vec::new());
                 }
+                self.ics_gen.fetch_add(1, Ordering::Release);
                 if let Ok(mut s) = self.ics_status.lock() {
                     s.clear();
                 }
@@ -685,6 +702,7 @@ impl CalendarService {
         }
         let url_owned = url.to_string();
         let events_slot = Arc::clone(&self.ics_events);
+        let gen_slot = Arc::clone(&self.ics_gen);
         let status_slot = Arc::clone(&self.ics_status);
         let in_flight = Arc::clone(&self.in_flight);
 
@@ -695,8 +713,12 @@ impl CalendarService {
                 let raw = if let Some((host, port, secure, path)) = parse_ics_http_url(&url_owned) {
                     let cancel = AtomicBool::new(false);
                     let deadline = Instant::now() + Duration::from_secs(15);
-                    let hdrs = format!("User-Agent: {USER_AGENT}\r\n");
-                    http_get_with_limit(host, port, secure, path, &hdrs, &cancel, deadline, MAX_ICS_BYTES)
+                    let req_path: Cow<'_, str> = if path.starts_with('/') {
+                        Cow::Borrowed(path)
+                    } else {
+                        Cow::Owned(format!("/{path}"))
+                    };
+                    http_get_with_limit(host, port, secure, &req_path, "", &cancel, deadline, MAX_ICS_BYTES)
                         .filter(|(status, body)| (200..300).contains(status) && body.len() <= MAX_ICS_BYTES)
                         .and_then(|(_, body)| String::from_utf8(body).ok())
                 } else {
@@ -708,7 +730,8 @@ impl CalendarService {
                 match raw {
                     Some(text) => {
                         let (raw_bytes, (ty, tm, td, _)) = (text.len(), local_now());
-                        let all = parse_ics(&text);
+                        let cutoff = ymd_to_days(ty, tm, td) - ICS_PAST_RETENTION_DAYS;
+                        let all = parse_ics_with_cutoff(&text, Some(cutoff));
                         drop(text);
                         let raw_count = all.len();
                         let parsed = prune_ics_events(all, (ty, tm, td));
@@ -716,6 +739,7 @@ impl CalendarService {
                         if let Ok(mut g) = events_slot.lock() {
                             *g = Arc::new(parsed);
                         }
+                        gen_slot.fetch_add(1, Ordering::Release);
                         if let Ok(mut s) = status_slot.lock() {
                             *s = if crate::i18n::is_english() {
                                 format!("Synced {n}")
@@ -742,7 +766,8 @@ fn parse_ics_http_url(url: &str) -> Option<(&str, u16, bool, &str)> {
     let strip_ci = |p: &str| url.get(..p.len()).filter(|s| s.eq_ignore_ascii_case(p)).map(|_| &url[p.len()..]);
     let (secure, rest) = strip_ci("https://").or_else(|| strip_ci("webcal://")).or_else(|| strip_ci("webcals://"))
         .map(|r| (true, r)).or_else(|| strip_ci("http://").map(|r| (false, r)))?;
-    let ((auth, path), def_port) = (rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..])), if secure { 443 } else { 80 });
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let ((auth, path), def_port) = (rest.find(['/', '?']).map_or((rest, "/"), |i| (&rest[..i], &rest[i..])), if secure { 443 } else { 80 });
     let (host, port) = if let Some(v6) = auth.strip_prefix('[') {
         let end = v6.find(']')?;
         (&v6[..end], if v6[end + 1..].is_empty() { def_port } else { v6[end + 1..].strip_prefix(':')?.parse::<u16>().ok()? })
@@ -750,7 +775,7 @@ fn parse_ics_http_url(url: &str) -> Option<(&str, u16, bool, &str)> {
     (!host.is_empty() && port != 0).then_some((host, port, secure, path))
 }
 
-fn hash_calendar_sources(schedules: &[LocalScheduleItem], ics: &[IcsEvent]) -> u64 {
+fn hash_local_schedules(schedules: &[LocalScheduleItem]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
@@ -776,6 +801,23 @@ fn hash_calendar_sources(schedules: &[LocalScheduleItem], ics: &[IcsEvent]) -> u
             mix_str(&mut h, d);
         }
     }
+    h
+}
+
+#[cfg(test)]
+fn hash_calendar_sources(schedules: &[LocalScheduleItem], ics: &[IcsEvent]) -> u64 {
+    let mut h = hash_local_schedules(schedules);
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    let mix_str = |h: &mut u64, s: &str| {
+        for &b in s.as_bytes() {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        *h ^= 0xFF;
+    };
     mix(&mut h, ics.len() as u64);
     for e in ics {
         mix_str(&mut h, &e.uid);
@@ -911,9 +953,15 @@ fn short_title(title: &str, max_chars: usize) -> String {
 
 fn insert_unique_ymd(v: &mut Vec<(i32, u8, u8)>, d: (i32, u8, u8)) { let i = v.partition_point(|x| x < &d); if v.get(i) != Some(&d) { v.insert(i, d); } }
 
+#[allow(dead_code)]
 pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
+    parse_ics_with_cutoff(raw, None)
+}
+
+fn parse_ics_with_cutoff(raw: &str, cutoff_days: Option<i32>) -> Vec<IcsEvent> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let (mut out, mut overrides): (Vec<IcsEvent>, Vec<(String, (i32, u8, u8))>) = (Vec::new(), Vec::new());
+    let mut out: Vec<IcsEvent> = Vec::new();
+    let mut overrides: HashMap<String, Vec<(i32, u8, u8)>> = HashMap::new();
     let (mut in_event, mut depth, mut cancelled, mut stopped) = (false, 0u32, false, false);
     let (mut uid, mut summary, mut cur) = (String::new(), String::new(), String::with_capacity(256));
     let (mut dtstart, mut dtend, mut rec_id, mut recurrence) = (None, None::<(i32, u8, u8, Option<u16>)>, None, None::<IcsRecurrence>);
@@ -925,31 +973,39 @@ pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
             (dtstart, dtend, rec_id, recurrence) = (None, None, None, None);
         } else if line.eq_ignore_ascii_case("END:VEVENT") {
             if in_event {
-                if let Some(rd) = rec_id.filter(|_| !uid.is_empty()) { overrides.push((uid.clone(), rd)); }
+                if let Some(rd) = rec_id.filter(|_| !uid.is_empty()) {
+                    overrides.entry(uid.clone()).or_default().push(rd);
+                }
                 if let Some((y, m, d, start_min)) = dtstart.filter(|_| !cancelled && !summary.trim().is_empty()) {
-                    let id = match (&uid[..], rec_id) {
-                        ("", _) => format!("{:04}{:02}{:02}-{}", y, m, d, out.len()),
-                        (u, Some((ry, rm, rd))) => format!("{}@{:04}{:02}{:02}", u, ry, rm, rd),
-                        (u, None) => u.to_string(),
-                    };
                     let (end_min, span_days) = match (start_min, dtend) {
                         (Some(st), Some((ey, em, ed, emn))) if (ey, em, ed) == (y, m, d) => (emn.filter(|&e| e > st), 1),
                         (Some(_), Some((ey, em, ed, _))) if (ey, em, ed) > (y, m, d) => (Some(23 * 60 + 59), 1),
                         (None, Some((ey, em, ed, _))) => (None, (ymd_to_days(ey, em, ed) - ymd_to_days(y, m, d)).clamp(1, 366) as u16),
                         _ => (None, 1),
                     };
-                    let repeat = match recurrence.map(|r| r.freq) {
-                        Some(IcsFreq::Daily) => ScheduleRepeat::Daily, Some(IcsFreq::Weekly) => ScheduleRepeat::Weekly,
-                        Some(IcsFreq::Monthly) => ScheduleRepeat::Monthly, _ => ScheduleRepeat::Once,
-                    };
-                    out.push(IcsEvent { uid: id, title: unescape_ics_text(&summary), year: y, month: m, day: d, start_min, end_min, span_days, repeat, recurrence, exdates: std::mem::take(&mut exdates) });
-                    if out.len() >= MAX_ICS_PARSE_EVENTS { (in_event, depth) = (false, 0); return true; }
+                    let skip_expired = recurrence.is_none()
+                        && cutoff_days.is_some_and(|cutoff| {
+                            ymd_to_days(y, m, d) + span_days.max(1) as i32 - 1 < cutoff
+                        });
+                    if !skip_expired {
+                        let id = match (&uid[..], rec_id) {
+                            ("", _) => format!("{:04}{:02}{:02}-{}", y, m, d, out.len()),
+                            (u, Some((ry, rm, rd))) => format!("{}@{:04}{:02}{:02}", u, ry, rm, rd),
+                            (u, None) => u.to_string(),
+                        };
+                        let repeat = match recurrence.map(|r| r.freq) {
+                            Some(IcsFreq::Daily) => ScheduleRepeat::Daily, Some(IcsFreq::Weekly) => ScheduleRepeat::Weekly,
+                            Some(IcsFreq::Monthly) => ScheduleRepeat::Monthly, _ => ScheduleRepeat::Once,
+                        };
+                        out.push(IcsEvent { uid: id, title: unescape_ics_text(&summary), year: y, month: m, day: d, start_min, end_min, span_days, repeat, recurrence, exdates: std::mem::take(&mut exdates) });
+                        if out.len() >= MAX_ICS_PARSE_EVENTS { (in_event, depth) = (false, 0); return true; }
+                    }
                 }
             }
             (in_event, depth) = (false, 0);
         } else if in_event {
-            if line.len() >= 6 && line[..6].eq_ignore_ascii_case("BEGIN:") { depth += 1; }
-            else if line.len() >= 4 && line[..4].eq_ignore_ascii_case("END:") { depth = depth.saturating_sub(1); }
+            if line.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("BEGIN:")) { depth += 1; }
+            else if line.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("END:")) { depth = depth.saturating_sub(1); }
             else if depth == 0 {
                 if let Some((key_part, val)) = line.split_once(':') {
                     let (key, val) = (key_part.split(';').next().unwrap_or(key_part), val.trim());
@@ -972,8 +1028,14 @@ pub fn parse_ics(raw: &str) -> Vec<IcsEvent> {
         else { if !cur.is_empty() { stopped = flush(&cur); cur.clear(); if stopped { break; } } cur.push_str(line); }
     }
     if !cur.is_empty() && !stopped { let _ = flush(&cur); }
-    for (ouid, rd) in &overrides {
-        for ev in out.iter_mut().filter(|e| e.recurrence.is_some() && e.uid == *ouid) { insert_unique_ymd(&mut ev.exdates, *rd); }
+    if !overrides.is_empty() {
+        for ev in out.iter_mut().filter(|e| e.recurrence.is_some()) {
+            if let Some(rds) = overrides.get(&ev.uid) {
+                for &rd in rds {
+                    insert_unique_ymd(&mut ev.exdates, rd);
+                }
+            }
+        }
     }
     out
 }
@@ -990,8 +1052,9 @@ fn parse_ics_rrule(val: &str) -> Option<IcsRecurrence> {
         else if k.eq_ignore_ascii_case("UNTIL") { until = parse_ics_dtstart(v); }
         else if k.eq_ignore_ascii_case("COUNT") { count = v.parse::<u32>().ok().filter(|&n| n >= 1); }
         else if k.eq_ignore_ascii_case("BYDAY") {
-            for t in v.split(',').map(str::trim).filter(|t| t.len() >= 2) {
-                let (ord_s, day_s) = t.split_at(t.len() - 2);
+            for t in v.split(',').map(str::trim) {
+                let Some(split) = t.len().checked_sub(2).filter(|&i| t.is_char_boundary(i)) else { continue; };
+                let (ord_s, day_s) = t.split_at(split);
                 let Some(wd) = parse_ics_weekday(day_s) else { continue; };
                 let slot = if ord_s.is_empty() { 0u8 } else if let Some(o) = ord_s.parse::<i8>().ok().filter(|&o| (-5..=5).contains(&o) && o != 0) { if o > 0 { o as u8 } else { (5 - o) as u8 } } else { continue; };
                 byday[wd as usize] |= 1u16 << slot;
@@ -1016,10 +1079,8 @@ pub fn prune_ics_events(events: Vec<IcsEvent>, today: (i32, u8, u8)) -> Vec<IcsE
         Some(((u64::from(!open_rec) << 32) | (dist as u32 as u64), ev))
     }).collect();
     if active.len() > MAX_ICS_EVENTS {
-        let (mut lo, mut hi) = (0u64, active.iter().map(|&(k, _)| k).max().unwrap_or(0));
-        while lo < hi { let mid = lo + (hi - lo) / 2; if active.iter().filter(|&&(k, _)| k <= mid).count() >= MAX_ICS_EVENTS { hi = mid; } else { lo = mid + 1; } }
-        let mut eq_left = MAX_ICS_EVENTS - active.iter().filter(|&&(k, _)| k < lo).count();
-        active.retain(|&(k, _)| k < lo || (k == lo && { let ok = eq_left > 0; eq_left = eq_left.saturating_sub(1); ok }));
+        active.select_nth_unstable_by_key(MAX_ICS_EVENTS, |&(k, _)| k);
+        active.truncate(MAX_ICS_EVENTS);
     }
     active.into_iter().map(|(_, ev)| ev).collect()
 }
@@ -1048,18 +1109,15 @@ fn unescape_ics_text(s: &str) -> String {
 }
 
 fn parse_ics_dtstart(val: &str) -> Option<(i32, u8, u8, Option<u16>)> {
-    if val.len() < 8 {
-        return None;
-    }
-    let y: i32 = val[0..4].parse().ok()?;
-    let m: u8 = val[4..6].parse().ok()?;
-    let d: u8 = val[6..8].parse().ok()?;
+    let y: i32 = val.get(0..4)?.parse().ok()?;
+    let m: u8 = val.get(4..6)?.parse().ok()?;
+    let d: u8 = val.get(6..8)?.parse().ok()?;
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    if val.len() >= 13 && matches!(val.as_bytes()[8], b'T' | b't') {
-        let hh: u16 = val[9..11].parse().ok()?;
-        let mm: u16 = val[11..13].parse().ok()?;
+    if val.as_bytes().get(8).is_some_and(|b| matches!(b, b'T' | b't')) && val.len() >= 13 {
+        let hh: u16 = val.get(9..11)?.parse().ok()?;
+        let mm: u16 = val.get(11..13)?.parse().ok()?;
         if hh < 24 && mm < 60 {
             let mut total_min = (hh * 60 + mm) as i32;
             let (mut ay, mut am, mut ad) = (y, m, d);
@@ -1178,37 +1236,21 @@ pub fn shift_month(year: i32, month: u8, delta: i32) -> (i32, u8) {
     (ny.clamp(1900, 2200), nm)
 }
 
-pub fn add_days(mut y: i32, mut m: u8, mut d: u8, mut delta: i32) -> (i32, u8, u8) {
-    while delta > 0 {
-        let dim = days_in_month(y, m);
-        if d < dim {
-            d += 1;
-        } else {
-            d = 1;
-            if m < 12 {
-                m += 1;
-            } else {
-                m = 1;
-                y += 1;
-            }
-        }
-        delta -= 1;
-    }
-    while delta < 0 {
-        if d > 1 {
-            d -= 1;
-        } else {
-            if m > 1 {
-                m -= 1;
-            } else {
-                m = 12;
-                y -= 1;
-            }
-            d = days_in_month(y, m);
-        }
-        delta += 1;
-    }
-    (y, m, d)
+pub fn add_days(y: i32, m: u8, d: u8, delta: i32) -> (i32, u8, u8) {
+    days_to_ymd(ymd_to_days(y, m, d) + delta)
+}
+
+pub fn days_to_ymd(days: i32) -> (i32, u8, u8) {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((y + i64::from(m <= 2)) as i32, m as u8, d as u8)
 }
 
 pub fn ymd_to_days(y: i32, m: u8, d: u8) -> i32 {
@@ -1344,5 +1386,88 @@ mod tests {
         let mut hist = String::from("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:n1\r\nSUMMARY:今日\r\nDTSTART:20261212T100000\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:r1\r\nSUMMARY:周会\r\nDTSTART:20200106T100000\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n");
         for i in 0..1500 { hist.push_str(&format!("BEGIN:VEVENT\r\nUID:o{i}\r\nSUMMARY:旧{i}\r\nDTSTART:20200101T090000\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\n")); }
         assert_eq!(prune_ics_events(parse_ics(&hist), (2026, 12, 12)).len(), 2);
+    }
+
+    #[test]
+    fn ics_malformed_non_ascii_never_panics() {
+        let bad = concat!(
+            "BEGIN:VCALENDAR\r\n",
+            "BEGIN:VEVENT\r\n",
+            "中文开头行无冒号\r\n",
+            "端:值\r\n",
+            "UID:bad-1\r\n",
+            "SUMMARY:畸形测试\r\n",
+            "DTSTART:2026中文11T上午点\r\n",
+            "DTEND:二〇二六年十二月十一日\r\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=周一,二,MO\r\n",
+            "END:VEVENT\r\n",
+            "BEGIN:VEVENT\r\n",
+            "UID:bad-2\r\n",
+            "SUMMARY:时间非ASCII\r\n",
+            "DTSTART:20261211T中文时间\r\n",
+            "END:VEVENT\r\n",
+            "BEGIN:VEVENT\r\n",
+            "UID:ok-1\r\n",
+            "SUMMARY:正常事件\r\n",
+            "DTSTART:20261211T093000\r\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=周五,FR\r\n",
+            "END:VEVENT\r\n",
+            "END:VCALENDAR\r\n",
+        );
+        let events = parse_ics(bad);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].uid, "ok-1");
+        assert_eq!(events[0].start_min, Some(9 * 60 + 30));
+    }
+
+    #[test]
+    fn days_to_ymd_roundtrips_and_matches_step_math() {
+        let mut cur = (1900i32, 1u8, 1u8);
+        let mut day_num = ymd_to_days(cur.0, cur.1, cur.2);
+        // 完整跨越 300+ 年含平年、4年闰、100年非闰(1900/2100)、400年闰(2000)
+        for _ in 0..115_000 {
+            assert_eq!(days_to_ymd(day_num), cur);
+            assert_eq!(ymd_to_days(cur.0, cur.1, cur.2), day_num);
+            let dim = days_in_month(cur.0, cur.1);
+            cur = if cur.2 < dim {
+                (cur.0, cur.1, cur.2 + 1)
+            } else if cur.1 < 12 {
+                (cur.0, cur.1 + 1, 1)
+            } else {
+                (cur.0 + 1, 1, 1)
+            };
+            day_num += 1;
+        }
+        assert_eq!(add_days(2024, 2, 28, 1), (2024, 2, 29));
+        assert_eq!(add_days(2024, 3, 1, -1), (2024, 2, 29));
+        assert_eq!(add_days(2000, 1, 1, -1), (1999, 12, 31));
+        assert_eq!(add_days(2026, 12, 11, -365 * 20), (2006, 12, 16));
+    }
+
+    #[test]
+    fn parse_ics_with_cutoff_and_host_query_url_work() {
+        let ics = concat!(
+            "BEGIN:VCALENDAR\r\n",
+            "BEGIN:VEVENT\r\nUID:old-once\r\nSUMMARY:过期单次\r\nDTSTART:20200101T090000\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:new-once\r\nSUMMARY:近期单次\r\nDTSTART:20261210T090000\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:rec-1\r\nSUMMARY:老周会\r\nDTSTART:20200106T090000\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:rec-1\r\nRECURRENCE-ID:20200113T090000\r\nSUMMARY:过期改期\r\nDTSTART:20200114T100000\r\nEND:VEVENT\r\n",
+            "END:VCALENDAR\r\n",
+        );
+        let cutoff = ymd_to_days(2026, 12, 12) - ICS_PAST_RETENTION_DAYS;
+        let parsed = parse_ics_with_cutoff(ics, Some(cutoff));
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.iter().any(|e| e.uid == "new-once"));
+        let rec = parsed.iter().find(|e| e.uid == "rec-1").unwrap();
+        assert!(rec.exdates.contains(&(2020, 1, 13)));
+
+        assert_eq!(
+            parse_ics_http_url("https://cal.example.com?token=abc"),
+            Some(("cal.example.com", 443, true, "?token=abc"))
+        );
+        assert_eq!(
+            parse_ics_http_url("http://cal.example.com:8080?a=1/2#frag"),
+            Some(("cal.example.com", 8080, false, "?a=1/2"))
+        );
     }
 }

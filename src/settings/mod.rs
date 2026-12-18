@@ -5,9 +5,9 @@ mod search;
 mod splash;
 
 use input::{
-    is_disallowed_single_line_char, read_clipboard_unicode, sanitize_paste_text, text_backspace,
-    text_delete_forward, text_insert_str, text_move_caret, text_selected_slice,
-    text_selection_range, write_clipboard_unicode,
+    is_disallowed_single_line_char, mask_secret_display, read_clipboard_unicode,
+    sanitize_paste_text, text_backspace, text_delete_forward, text_insert_str, text_move_caret,
+    text_selected_slice, text_selection_range, write_clipboard_unicode,
 };
 
 use std::time::{Duration, Instant};
@@ -69,8 +69,8 @@ use crate::physics::clamp01;
 use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
     draw_dropdown_popup, draw_feature_tag, draw_material_card, draw_reset_icon_btn,
-    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_s, draw_toggle,
-    draw_toggle_disabled, fill_rr, stroke_rr, Theme, DROPDOWN_ITEM_GAP,
+    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_layout_s, draw_text_s,
+    draw_toggle, draw_toggle_disabled, fill_rr, stroke_rr, Theme, DROPDOWN_ITEM_GAP,
 };
 use crate::smtc::MediaSnapshot;
 use crate::weather::{
@@ -6282,7 +6282,23 @@ impl SettingsWindow {
 
     const INPUT_LAYOUT_MAX_W: f32 = 32768.0;
 
-    fn caret_x_for_index(&self, text: &str, char_idx: usize) -> f32 {
+    fn create_input_text_layout(
+        &self,
+        text: &str,
+        height: f32,
+    ) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
+        crate::gfx::with_utf16(text, |wide| unsafe {
+            self.dwrite_factory
+                .CreateTextLayout(wide, &self.fmt_input, Self::INPUT_LAYOUT_MAX_W, height)
+                .ok()
+        })
+    }
+
+    fn layout_caret_x(
+        layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+        text: &str,
+        char_idx: usize,
+    ) -> f32 {
         if text.is_empty() || char_idx == 0 {
             return 0.0;
         }
@@ -6291,26 +6307,29 @@ impl SettingsWindow {
             .take(char_idx)
             .map(|c| c.len_utf16() as u32)
             .sum();
-        crate::gfx::with_utf16(text, |wide| unsafe {
-            let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(wide, &self.fmt_input, Self::INPUT_LAYOUT_MAX_W, 26.0)
-            else {
-                return 0.0;
-            };
-            let mut px = 0.0f32;
-            let mut py = 0.0f32;
-            let mut metrics =
-                windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-            if layout
-                .HitTestTextPosition(utf16_pos, false, &mut px, &mut py, &mut metrics)
-                .is_ok()
-            {
-                px.max(0.0)
-            } else {
-                0.0
-            }
-        })
+        let mut px = 0.0f32;
+        let mut py = 0.0f32;
+        let mut metrics =
+            windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+        if unsafe {
+            layout.HitTestTextPosition(utf16_pos, false, &mut px, &mut py, &mut metrics)
+        }
+        .is_ok()
+        {
+            px.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn caret_x_for_index(&self, text: &str, char_idx: usize) -> f32 {
+        if text.is_empty() || char_idx == 0 {
+            return 0.0;
+        }
+        let Some(layout) = self.create_input_text_layout(text, 26.0) else {
+            return 0.0;
+        };
+        Self::layout_caret_x(&layout, text, char_idx)
     }
 
     fn hit_test_input_x(&self, text: &str, local_x: f32) -> usize {
@@ -6357,7 +6376,6 @@ impl SettingsWindow {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn draw_editable_input_box(
         &mut self,
@@ -6420,8 +6438,8 @@ impl SettingsWindow {
                 self.ime_anchor_dip = Some((caret_r.x, box_r.y + box_r.h + 2.0));
             }
         } else if !focused {
-            let disp = if mask && val.len() > 6 {
-                format!("{}••••{}", &val[..3], &val[val.len() - 3..])
+            let disp = if mask {
+                mask_secret_display(val)
             } else {
                 val.to_string()
             };
@@ -6436,39 +6454,63 @@ impl SettingsWindow {
             let char_len = val.chars().count();
             let caret = self.input_caret.min(char_len);
             let anchor = self.input_anchor.min(char_len);
-            let scroll_x = self.compute_input_scroll_x(val, caret, inner_r.w);
             let (sel_s, sel_e) = text_selection_range(caret, anchor, char_len);
+            let layout = self.create_input_text_layout(val, inner_r.h);
+            let caret_raw_x = layout
+                .as_ref()
+                .map_or(0.0, |l| Self::layout_caret_x(l, val, caret));
+            let pad = 6.0;
+            let scroll_x = if caret_raw_x > inner_r.w - pad {
+                (caret_raw_x - (inner_r.w - pad)).max(0.0)
+            } else {
+                0.0
+            };
             if sel_s < sel_e {
-                let x0 = self.caret_x_for_index(val, sel_s) - scroll_x;
-                let x1 = self.caret_x_for_index(val, sel_e) - scroll_x;
-                if x1 > x0 {
-                    let sel_r = Rect {
-                        x: inner_r.x + x0,
-                        y: inner_r.y + (inner_r.h - 16.0) * 0.5,
-                        w: (x1 - x0).max(2.0),
-                        h: 16.0,
-                    };
-                    fill_rr(
-                        &self.dc,
-                        sel_r,
-                        2.5,
-                        rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.34),
-                    );
+                if let Some(l) = layout.as_ref() {
+                    let x0 = Self::layout_caret_x(l, val, sel_s) - scroll_x;
+                    let x1 = Self::layout_caret_x(l, val, sel_e) - scroll_x;
+                    if x1 > x0 {
+                        let sel_r = Rect {
+                            x: inner_r.x + x0,
+                            y: inner_r.y + (inner_r.h - 16.0) * 0.5,
+                            w: (x1 - x0).max(2.0),
+                            h: 16.0,
+                        };
+                        fill_rr(
+                            &self.dc,
+                            sel_r,
+                            2.5,
+                            rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.34),
+                        );
+                    }
                 }
             }
-            draw_text_s(
-                &self.dc,
-                val,
-                &self.fmt_input,
-                Rect {
-                    x: inner_r.x - scroll_x,
-                    y: inner_r.y,
-                    w: Self::INPUT_LAYOUT_MAX_W,
-                    h: inner_r.h,
-                },
-                theme.text_primary,
-            );
-            let cx = self.caret_x_for_index(val, caret) - scroll_x;
+            if let Some(l) = layout.as_ref() {
+                draw_text_layout_s(
+                    &self.dc,
+                    l,
+                    windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
+                        x: inner_r.x - scroll_x,
+                        y: inner_r.y,
+                    },
+                    inner_r,
+                    theme.text_primary,
+                );
+            } else {
+                draw_text_s(
+                    &self.dc,
+                    val,
+                    &self.fmt_input,
+                    Rect {
+                        x: inner_r.x - scroll_x,
+                        y: inner_r.y,
+                        w: Self::INPUT_LAYOUT_MAX_W,
+                        h: inner_r.h,
+                    },
+                    theme.text_primary,
+                );
+            }
+            let cx = caret_raw_x - scroll_x;
             let caret_r = Rect {
                 x: inner_r.x + cx,
                 y: inner_r.y + (inner_r.h - 15.0) * 0.5,
