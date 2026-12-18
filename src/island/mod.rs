@@ -3634,10 +3634,15 @@ impl IslandWindow {
             || self.dragging_seek
             || toast_comet_active
             || clock_realtime_active;
+        let weather_ready = {
+            let ws = &self.widget_monitor.snapshot().weather;
+            ws.valid && !ws.needs_key
+        };
         let weather_vfx_active = !side_mode
             && self.expanded
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
+            && weather_ready
             && self.motion_enabled;
         let non_weather_ambient = (media.has_session
             && media.is_playing
@@ -3907,15 +3912,17 @@ impl IslandWindow {
             None
         };
 
-        let weather_card_shown = !side_mode && self.active_toast.is_none() && self.active_banner.is_none()
-            && passthrough_opacity > 0.01 && morph_t > 0.42
-            && displayed_target == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather);
-        let weather_vfx_intensity = if weather_card_shown && self.motion_enabled {
+        let on_weather_card = !side_mode && self.active_toast.is_none() && self.active_banner.is_none()
+            && morph_t > 0.42
+            && displayed_target == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
+            && weather_ready;
+        let weather_card_visible = on_weather_card && passthrough_opacity > 0.01;
+        let weather_vfx_intensity = if weather_card_visible && self.motion_enabled {
             let mf = ((morph_t - 0.42) / 0.48).clamp(0.0, 1.0);
             (mf * mf * (3.0 - 2.0 * mf) * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
         } else { 0.0 };
         let anim_time = self.created_at.elapsed().as_secs_f32();
-        let weather_vfx_state = (weather_card_shown && self.motion_enabled)
+        let weather_vfx_state = (weather_card_visible && self.motion_enabled)
             .then(|| self.renderer.step_weather_vfx(&self.widget_monitor.snapshot().weather, dt));
         let (weather_sr_mins, weather_ss_mins, weather_utc_off) = {
             let ws = &self.widget_monitor.snapshot().weather;
@@ -4001,6 +4008,7 @@ impl IslandWindow {
                 side_shape,
                 self.side_outline.as_ref().map(|(_, geometry)| geometry),
                 liquid_glass_prepass,
+                self.motion_enabled,
                 weather_bg_hook,
             );
         }
@@ -4043,7 +4051,7 @@ impl IslandWindow {
             }
         } else {
             if self.weather_vfx.has_transient_targets() { self.weather_vfx.release_transient_targets(); }
-            if !weather_card_shown { self.renderer.reset_weather_vfx_transition(); }
+            if !on_weather_card { self.renderer.reset_weather_vfx_transition(); }
         }
         if let Some(wr) = {
             let mut r = RECT::default();

@@ -77,12 +77,12 @@ impl WeatherEnv {
 #[derive(Clone, Copy, Debug, PartialEq)] pub struct SkyStop { pub top: [f32; 3], pub bot: [f32; 3], pub top_a: f32, pub bot_a: f32 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuPalette {
-    pub sky_top: [f32; 4], pub sky_bot: [f32; 4], pub cloud_lo: [f32; 4],
-    pub cloud_hi: [f32; 4], pub accent: [f32; 4], pub cloud_cfg: [f32; 4],
+    pub cloud_lo: [f32; 4], pub cloud_hi: [f32; 4], pub accent: [f32; 4], pub cloud_cfg: [f32; 4],
+    pub glow_scale: f32,
 }
 const fn sk(top: [f32; 3], bot: [f32; 3], top_a: f32, bot_a: f32) -> SkyStop { SkyStop { top, bot, top_a, bot_a } }
-const fn gp(sky_top: [f32; 4], sky_bot: [f32; 4], cloud_lo: [f32; 4], cloud_hi: [f32; 4], accent: [f32; 4], cloud_cfg: [f32; 4]) -> GpuPalette {
-    GpuPalette { sky_top, sky_bot, cloud_lo, cloud_hi, accent, cloud_cfg }
+const fn gp(glow_scale: f32, cloud_lo: [f32; 4], cloud_hi: [f32; 4], accent: [f32; 4], cloud_cfg: [f32; 4]) -> GpuPalette {
+    GpuPalette { cloud_lo, cloud_hi, accent, cloud_cfg, glow_scale }
 }
 
 /// 16 場景背景天空漸層：`[0] = 淺色`, `[1] = 深色`。
@@ -105,40 +105,40 @@ const SKY_BACKDROPS: [[SkyStop; 2]; WeatherScene::COUNT] = [
     [sk([0.24,0.42,0.56],[0.42,0.56,0.66],0.26,0.14), sk([0.10,0.22,0.34],[0.06,0.13,0.22],0.40,0.22)], // 15 Windy
 ];
 
-/// 16 場景 GPU 著色參數：`[0] = 淺色`, `[1] = 深色`。
+/// 16 場景 GPU 著色參數：`[0] = 淺色`, `[1] = 深色`（雪／暴雪以 `cloud_lo` 存天幕覆蓋色，`glow_scale` 存入 `extra_params.w`）。
 const GPU_PALETTES: [[GpuPalette; 2]; WeatherScene::COUNT] = [
-    [gp([0.22,0.50,0.92,0.13],[0.46,0.72,0.99,0.66],[0.0;4],[0.0;4],[0.78,0.89,1.00,0.20],[0.0;4]),
-     gp([0.22,0.50,0.92,0.19],[0.46,0.72,0.99,0.82],[0.0;4],[0.0;4],[0.78,0.89,1.00,0.26],[0.0;4])],
-    [gp([0.06,0.11,0.25,0.14],[0.03,0.05,0.12,0.62],[0.0,0.0,0.0,0.14],[0.0;4],[0.32,0.48,0.88,0.26],[0.0;4]),
-     gp([0.06,0.11,0.25,0.22],[0.03,0.05,0.12,0.82],[0.0,0.0,0.0,0.22],[0.0;4],[0.32,0.48,0.88,0.42],[0.0;4])],
-    [gp([0.20,0.46,0.84,0.11],[0.38,0.60,0.88,0.78],[0.56,0.65,0.78,0.16],[0.99,1.00,1.00,0.24],[0.86,0.91,0.98,0.55],[0.048,0.088,0.36,0.42]),
-     gp([0.20,0.46,0.84,0.16],[0.38,0.60,0.88,1.00],[0.32,0.42,0.58,0.20],[0.95,0.98,1.00,0.32],[0.68,0.78,0.92,0.55],[0.048,0.088,0.36,0.42])],
-    [gp([0.06,0.11,0.24,0.14],[0.03,0.06,0.14,0.62],[0.28,0.35,0.48,0.18],[0.64,0.72,0.84,0.25],[0.36,0.43,0.56,0.18],[0.040,0.072,0.34,0.38]),
-     gp([0.06,0.11,0.24,0.22],[0.03,0.06,0.14,0.80],[0.11,0.16,0.26,0.24],[0.46,0.56,0.72,0.34],[0.16,0.22,0.34,0.30],[0.040,0.072,0.34,0.38])],
-    [gp([0.18,0.24,0.33,0.12],[0.25,0.31,0.40,0.72],[0.38,0.44,0.52,0.54],[0.72,0.78,0.85,0.26],[0.76,0.83,0.91,0.16],[0.036,0.062,0.24,0.28]),
-     gp([0.18,0.24,0.33,0.18],[0.25,0.31,0.40,1.00],[0.14,0.18,0.25,0.54],[0.54,0.61,0.70,0.36],[0.76,0.83,0.91,0.16],[0.036,0.062,0.24,0.28])],
-    [gp([0.0;4],[0.0,0.0,0.0,0.07],[0.86,0.90,0.94,0.30],[0.93,0.94,0.95,0.09],[0.90,0.94,0.98,0.06],[0.0;4]),
-     gp([0.0;4],[0.0,0.0,0.0,0.09],[0.68,0.75,0.83,0.40],[0.79,0.82,0.85,0.14],[0.90,0.94,0.98,0.09],[0.0;4])],
-    [gp([0.0;4],[0.0;4],[0.28,0.37,0.48,0.24],[0.52,0.62,0.74,0.46],[0.88,0.94,1.00,0.18],[0.0,0.062,0.0,0.28]),
-     gp([0.0;4],[0.0;4],[0.11,0.17,0.26,0.24],[0.32,0.42,0.56,0.56],[0.76,0.87,1.00,0.24],[0.0,0.062,0.0,0.28])],
-    [gp([0.0;4],[0.0;4],[0.22,0.27,0.38,0.34],[0.44,0.49,0.62,0.46],[0.88,0.94,1.00,0.18],[0.0,0.095,0.0,0.28]),
-     gp([0.0;4],[0.0;4],[0.08,0.11,0.19,0.34],[0.26,0.31,0.46,0.56],[0.76,0.87,1.00,0.24],[0.0,0.095,0.0,0.28])],
-    [gp([0.68,0.82,0.96,0.12],[0.0;4],[0.90,0.96,1.00,0.22],[0.97,0.99,1.00,0.18],[0.86,0.95,1.00,0.10],[0.036,0.0,0.34,0.0]),
-     gp([0.36,0.54,0.74,0.12],[0.0;4],[0.80,0.92,1.00,0.28],[0.90,0.96,1.00,0.24],[0.86,0.95,1.00,0.14],[0.036,0.0,0.34,0.0])],
-    [gp([0.0;4],[0.0,0.0,0.0,0.07],[0.74,0.67,0.50,0.28],[0.94,0.79,0.52,0.14],[0.96,0.85,0.60,0.13],[0.0;4]),
-     gp([0.0;4],[0.0,0.0,0.0,0.09],[0.52,0.45,0.31,0.38],[0.86,0.68,0.40,0.18],[0.94,0.82,0.54,0.16],[0.0;4])],
-    [gp([0.0;4],[0.0,0.0,0.0,0.11],[0.82,0.55,0.26,0.40],[0.96,0.72,0.38,0.22],[1.00,0.82,0.50,0.18],[0.0;4]),
-     gp([0.0;4],[0.0,0.0,0.0,0.13],[0.64,0.38,0.16,0.48],[0.90,0.60,0.26,0.26],[0.98,0.76,0.42,0.22],[0.0;4])],
-    [gp([0.0;4],[0.0;4],[0.18,0.27,0.40,0.36],[0.40,0.52,0.66,0.54],[0.86,0.94,1.00,0.22],[0.0,0.098,0.0,0.22]),
-     gp([0.0;4],[0.0;4],[0.07,0.13,0.22,0.38],[0.24,0.36,0.52,0.62],[0.74,0.86,1.00,0.28],[0.0,0.098,0.0,0.22])],
-    [gp([0.52,0.70,0.86,0.12],[0.0;4],[0.76,0.87,0.96,0.20],[0.88,0.95,1.00,0.44],[0.84,0.94,1.00,0.16],[0.048,0.078,0.30,0.26]),
-     gp([0.24,0.40,0.58,0.14],[0.0;4],[0.64,0.78,0.92,0.24],[0.76,0.88,1.00,0.50],[0.76,0.90,1.00,0.20],[0.048,0.078,0.30,0.26])],
-    [gp([0.0;4],[0.0;4],[0.26,0.34,0.48,0.34],[0.66,0.78,0.94,0.56],[0.92,0.97,1.00,0.24],[0.0,0.105,0.0,0.24]),
-     gp([0.0;4],[0.0;4],[0.11,0.16,0.28,0.38],[0.48,0.62,0.82,0.64],[0.88,0.95,1.00,0.28],[0.0,0.105,0.0,0.24])],
-    [gp([0.58,0.76,0.94,0.14],[0.0;4],[0.90,0.96,1.00,0.24],[0.98,1.00,1.00,0.18],[0.88,0.96,1.00,0.12],[0.078,0.0,0.26,0.0]),
-     gp([0.28,0.48,0.72,0.15],[0.0;4],[0.78,0.90,1.00,0.26],[0.90,0.96,1.00,0.21],[0.86,0.95,1.00,0.14],[0.078,0.0,0.26,0.0])],
-    [gp([0.18,0.36,0.50,0.16],[0.36,0.54,0.66,0.82],[0.34,0.48,0.58,0.34],[0.78,0.89,0.95,0.36],[0.80,0.93,0.98,0.28],[0.22,0.36,0.26,0.30]),
-     gp([0.08,0.20,0.32,0.22],[0.14,0.28,0.40,0.98],[0.12,0.22,0.32,0.38],[0.52,0.68,0.80,0.44],[0.68,0.88,0.96,0.34],[0.22,0.36,0.26,0.30])],
+    [gp(0.66,[0.0;4],[0.0;4],[0.78,0.89,1.00,0.20],[0.0;4]),
+     gp(0.82,[0.0;4],[0.0;4],[0.78,0.89,1.00,0.26],[0.0;4])],
+    [gp(0.62,[0.0,0.0,0.0,0.14],[0.0;4],[0.32,0.48,0.88,0.26],[0.0;4]),
+     gp(0.82,[0.0,0.0,0.0,0.22],[0.0;4],[0.32,0.48,0.88,0.42],[0.0;4])],
+    [gp(0.78,[0.56,0.65,0.78,0.16],[0.99,1.00,1.00,0.24],[0.86,0.91,0.98,0.55],[0.048,0.088,0.36,0.42]),
+     gp(1.00,[0.32,0.42,0.58,0.20],[0.95,0.98,1.00,0.32],[0.68,0.78,0.92,0.55],[0.048,0.088,0.36,0.42])],
+    [gp(0.62,[0.28,0.35,0.48,0.18],[0.64,0.72,0.84,0.25],[0.36,0.43,0.56,0.18],[0.040,0.072,0.34,0.38]),
+     gp(0.80,[0.11,0.16,0.26,0.24],[0.46,0.56,0.72,0.34],[0.16,0.22,0.34,0.30],[0.040,0.072,0.34,0.38])],
+    [gp(0.72,[0.38,0.44,0.52,0.54],[0.72,0.78,0.85,0.26],[0.76,0.83,0.91,0.16],[0.036,0.062,0.24,0.28]),
+     gp(1.00,[0.14,0.18,0.25,0.54],[0.54,0.61,0.70,0.36],[0.76,0.83,0.91,0.16],[0.036,0.062,0.24,0.28])],
+    [gp(0.07,[0.86,0.90,0.94,0.30],[0.93,0.94,0.95,0.09],[0.90,0.94,0.98,0.06],[0.0;4]),
+     gp(0.09,[0.68,0.75,0.83,0.40],[0.79,0.82,0.85,0.14],[0.90,0.94,0.98,0.09],[0.0;4])],
+    [gp(0.0,[0.28,0.37,0.48,0.24],[0.52,0.62,0.74,0.46],[0.88,0.94,1.00,0.18],[0.0,0.062,0.0,0.28]),
+     gp(0.0,[0.11,0.17,0.26,0.24],[0.32,0.42,0.56,0.56],[0.76,0.87,1.00,0.24],[0.0,0.062,0.0,0.28])],
+    [gp(0.0,[0.22,0.27,0.38,0.34],[0.44,0.49,0.62,0.46],[0.88,0.94,1.00,0.18],[0.0,0.095,0.0,0.28]),
+     gp(0.0,[0.08,0.11,0.19,0.34],[0.26,0.31,0.46,0.56],[0.76,0.87,1.00,0.24],[0.0,0.095,0.0,0.28])],
+    [gp(0.0,[0.68,0.82,0.96,0.12],[0.97,0.99,1.00,0.18],[0.86,0.95,1.00,0.10],[0.036,0.0,0.34,0.0]),
+     gp(0.0,[0.36,0.54,0.74,0.12],[0.90,0.96,1.00,0.24],[0.86,0.95,1.00,0.14],[0.036,0.0,0.34,0.0])],
+    [gp(0.07,[0.74,0.67,0.50,0.28],[0.94,0.79,0.52,0.14],[0.96,0.85,0.60,0.13],[0.0;4]),
+     gp(0.09,[0.52,0.45,0.31,0.38],[0.86,0.68,0.40,0.18],[0.94,0.82,0.54,0.16],[0.0;4])],
+    [gp(0.11,[0.82,0.55,0.26,0.40],[0.96,0.72,0.38,0.22],[1.00,0.82,0.50,0.18],[0.0;4]),
+     gp(0.13,[0.64,0.38,0.16,0.48],[0.90,0.60,0.26,0.26],[0.98,0.76,0.42,0.22],[0.0;4])],
+    [gp(0.0,[0.18,0.27,0.40,0.36],[0.40,0.52,0.66,0.54],[0.86,0.94,1.00,0.22],[0.0,0.098,0.0,0.22]),
+     gp(0.0,[0.07,0.13,0.22,0.38],[0.24,0.36,0.52,0.62],[0.74,0.86,1.00,0.28],[0.0,0.098,0.0,0.22])],
+    [gp(0.0,[0.76,0.87,0.96,0.20],[0.88,0.95,1.00,0.44],[0.84,0.94,1.00,0.16],[0.048,0.078,0.30,0.26]),
+     gp(0.0,[0.64,0.78,0.92,0.24],[0.76,0.88,1.00,0.50],[0.76,0.90,1.00,0.20],[0.048,0.078,0.30,0.26])],
+    [gp(0.0,[0.26,0.34,0.48,0.34],[0.66,0.78,0.94,0.56],[0.92,0.97,1.00,0.24],[0.0,0.105,0.0,0.24]),
+     gp(0.0,[0.11,0.16,0.28,0.38],[0.48,0.62,0.82,0.64],[0.88,0.95,1.00,0.28],[0.0,0.105,0.0,0.24])],
+    [gp(0.0,[0.58,0.76,0.94,0.14],[0.98,1.00,1.00,0.18],[0.88,0.96,1.00,0.12],[0.078,0.0,0.26,0.0]),
+     gp(0.0,[0.28,0.48,0.72,0.15],[0.90,0.96,1.00,0.21],[0.86,0.95,1.00,0.14],[0.078,0.0,0.26,0.0])],
+    [gp(0.82,[0.34,0.48,0.58,0.34],[0.78,0.89,0.95,0.36],[0.80,0.93,0.98,0.28],[0.22,0.36,0.26,0.30]),
+     gp(0.98,[0.12,0.22,0.32,0.38],[0.52,0.68,0.80,0.44],[0.68,0.88,0.96,0.34],[0.22,0.36,0.26,0.30])],
 ];
 
 /// 16 場景物理地表目標與消散倍率（校準於 15 秒內演完）。
@@ -232,13 +232,29 @@ pub struct CelestialState {
 }
 impl CelestialState {
     pub fn compute(now_mins: f32, sunrise_mins: f32, sunset_mins: f32, moon_phase: f32) -> Self {
-        let (now, sr) = (now_mins.rem_euclid(1440.0), sunrise_mins.clamp(0.0, 1380.0));
-        let day_len = (sunset_mins.clamp(sr + 60.0, 1440.0) - sr).max(60.0);
-        let (u_sun, tw) = ((now - sr) / day_len, 24.0 / day_len);
-        let u_sc = u_sun.clamp(0.0, 1.0);
-        let elev_s = (u_sc * std::f32::consts::PI).sin().max(0.0);
-        let sun_vis = smoothstep(-tw, 0.04, u_sun) * (1.0 - smoothstep(0.96, 1.0 + tw, u_sun));
-        let sink_s = if u_sun < 0.0 { (-u_sun / tw).min(1.0) * 0.14 } else if u_sun > 1.0 { ((u_sun - 1.0) / tw).min(1.0) * 0.14 } else { 0.0 };
+        let now = now_mins.rem_euclid(1440.0);
+        let (sr_raw, ss_raw) = (sunrise_mins.clamp(0.0, 1440.0), sunset_mins.clamp(0.0, 1440.0));
+        let is_polar_night = (ss_raw - sr_raw).abs() < 1.0;
+        let is_polar_day = !is_polar_night && (ss_raw - sr_raw) >= 1439.0;
+        let (sr, day_len, u_sc, elev_s, sun_vis, sink_s) = if is_polar_night {
+            (720.0_f32, 0.0_f32, 0.5_f32, 0.0_f32, 0.0_f32, 0.14_f32)
+        } else if is_polar_day {
+            let u = (now / 1440.0).clamp(0.0, 1.0);
+            let elev = 0.22 + 0.78 * (0.5 - 0.5 * (u * std::f32::consts::TAU).cos());
+            (0.0_f32, 1440.0_f32, u, elev, 1.0_f32, 0.0_f32)
+        } else {
+            let sr = sr_raw.rem_euclid(1440.0);
+            let raw_len = if ss_raw < sr { ss_raw + 1440.0 - sr } else { ss_raw - sr };
+            let day_len = raw_len.clamp(60.0, 1439.0);
+            let mut elapsed = (now - sr).rem_euclid(1440.0);
+            if elapsed > day_len + (1440.0 - day_len) * 0.5 { elapsed -= 1440.0; }
+            let (u_sun, tw) = (elapsed / day_len, 24.0 / day_len);
+            let u_sc = u_sun.clamp(0.0, 1.0);
+            let elev_s = (u_sc * std::f32::consts::PI).sin().max(0.0);
+            let sun_vis = smoothstep(-tw, 0.04, u_sun) * (1.0 - smoothstep(0.96, 1.0 + tw, u_sun));
+            let sink_s = if u_sun < 0.0 { (-u_sun / tw).min(1.0) * 0.14 } else if u_sun > 1.0 { ((u_sun - 1.0) / tw).min(1.0) * 0.14 } else { 0.0 };
+            (sr, day_len, u_sc, elev_s, sun_vis, sink_s)
+        };
         let mp = moon_phase.rem_euclid(1.0);
         let moonrise = (sr + mp * 1440.0).rem_euclid(1440.0);
         let moon_dur = lerp(day_len, 1440.0 - day_len, 0.5 - 0.5 * (mp * std::f32::consts::TAU).cos()).clamp(480.0, 960.0);
@@ -362,9 +378,11 @@ pub fn blended_sky_backdrop(from: WeatherScene, to: WeatherScene, blend: f32, is
     let p = GPU_PALETTES[sc as usize][usize::from(is_dark)];
     if !is_non_clear_scene(sc) { return p; }
     GpuPalette {
-        sky_top: tint_gpu_rgba(p.sky_top, is_day, sun_warm, false, [0.96, 0.66, 0.40], 0.28), sky_bot: tint_gpu_rgba(p.sky_bot, is_day, sun_warm, false, [0.96, 0.66, 0.40], 0.28),
-        cloud_lo: tint_gpu_rgba(p.cloud_lo, is_day, sun_warm, false, [1.00, 0.78, 0.56], 0.22), cloud_hi: tint_gpu_rgba(p.cloud_hi, is_day, sun_warm, false, [1.00, 0.78, 0.56], 0.22),
-        accent: tint_gpu_rgba(p.accent, is_day, sun_warm, true, [1.00, 0.84, 0.62], 0.18), cloud_cfg: p.cloud_cfg,
+        cloud_lo: tint_gpu_rgba(p.cloud_lo, is_day, sun_warm, false, [1.00, 0.78, 0.56], 0.22),
+        cloud_hi: tint_gpu_rgba(p.cloud_hi, is_day, sun_warm, false, [1.00, 0.78, 0.56], 0.22),
+        accent: tint_gpu_rgba(p.accent, is_day, sun_warm, true, [1.00, 0.84, 0.62], 0.18),
+        cloud_cfg: p.cloud_cfg,
+        glow_scale: p.glow_scale,
     }
 }
 /// 解析雙層 GPU 色盤：雨族 3／雪族 5 同幾何連續插值（`fade_mod=1.0`，`cloud_cfg` 鎖定 `to`），其餘採中點 0.5 對稱淡化。
@@ -373,7 +391,7 @@ pub fn resolve_gpu_palette(from: WeatherScene, to: WeatherScene, blend: f32, is_
     if from == to { return (to, 1.0, scene_intensity_level(to), tinted_gpu_palette(to, is_dark, is_day, sun_warm)); }
     if is_continuous_gpu_transition(from, to) {
         let (pa, pb) = (tinted_gpu_palette(from, is_dark, is_day, sun_warm), tinted_gpu_palette(to, is_dark, is_day, sun_warm));
-        let pal = GpuPalette { sky_top: lerp4(pa.sky_top, pb.sky_top, b), sky_bot: lerp4(pa.sky_bot, pb.sky_bot, b), cloud_lo: lerp4(pa.cloud_lo, pb.cloud_lo, b), cloud_hi: lerp4(pa.cloud_hi, pb.cloud_hi, b), accent: lerp4(pa.accent, pb.accent, b), cloud_cfg: pb.cloud_cfg };
+        let pal = GpuPalette { cloud_lo: lerp4(pa.cloud_lo, pb.cloud_lo, b), cloud_hi: lerp4(pa.cloud_hi, pb.cloud_hi, b), accent: lerp4(pa.accent, pb.accent, b), cloud_cfg: pb.cloud_cfg, glow_scale: lerp(pa.glow_scale, pb.glow_scale, b) };
         return (to, 1.0, lerp(scene_intensity_level(from), scene_intensity_level(to), b), pal);
     }
     let (active, fade_mod) = if b < 0.5 { (from, (1.0 - b * 2.0).clamp(0.0, 1.0)) } else { (to, ((b - 0.5) * 2.0).clamp(0.0, 1.0)) };
@@ -443,7 +461,7 @@ mod tests {
         let (fe, toe, be, _) = tr.current_state();
         assert_eq!((fe, toe, be), (WeatherScene::Rain, WeatherScene::Rain, 1.0));
         let cb_sz = std::mem::size_of::<gpu::WeatherVfxConstants>();
-        assert!(cb_sz >= 208 && cb_sz % 16 == 0 && (moon_phase_from_unix_secs(947_182_440.0 + 29.530_588_67 * 43_200.0) - 0.50).abs() < 1e-4 && (0.0..1.0).contains(&current_moon_phase()));
+        assert!(cb_sz == 224 && cb_sz % 16 == 0 && (moon_phase_from_unix_secs(947_182_440.0 + 29.530_588_67 * 43_200.0) - 0.50).abs() < 1e-4 && (0.0..1.0).contains(&current_moon_phase()));
         let pill = Rect { x: 100.0, y: 12.0, w: 360.0, h: 140.0 };
         for style in WeatherExpandedStyle::ALL { for l in d2d::collect_ui_ledges(style, pill) { assert!(l.x1 >= pill.x && l.x2 <= pill.x + pill.w && l.x2 > l.x1 && l.y >= pill.y && l.y <= pill.y + pill.h); } }
         assert!((0..540).map(|i| storm_flash_pulse(i as f32 * 0.01)).fold(0.0_f32, f32::max) > 0.65 && (fold_anim_time(3605.5) - 5.5).abs() < 1e-4 && (fold_anim_time(-1.0) - (TIME_WRAP_SECS - 1.0)).abs() < 1e-4 && fold_anim_time(f32::NAN) == 0.0);
@@ -453,6 +471,13 @@ mod tests {
         let (wd, wn) = (noon.for_scene(WeatherScene::Windy), night.for_scene(WeatherScene::Windy));
         assert!(dawn.sun_x < noon.sun_x && noon.sun_x < dusk.sun_x && noon.sun_y < dawn.sun_y && noon.sun_y < dusk.sun_y && dawn.sun_warm > noon.sun_warm + 0.25 && dusk.sun_warm > noon.sun_warm + 0.25 && night.moon_vis > 0.8 && night.moon_y < 0.22);
         assert!((wd[2] - noon.sun_vis * 0.45).abs() < 1e-5 && wd[0] == noon.sun_x && (wn[2] - night.moon_vis * 0.45).abs() < 1e-5 && wn[0] == night.moon_x && wn[3] == 0.0);
+        // 極夜／極晝／跨午夜日落（高緯度或偏西時區）天體邊界測試
+        let polar_night_noon = CelestialState::compute(720.0, 720.0, 720.0, 0.5);
+        assert_eq!(polar_night_noon.sun_vis, 0.0);
+        let (polar_day_mid, polar_day_noon) = (CelestialState::compute(0.0, 0.0, 1440.0, 0.5), CelestialState::compute(720.0, 0.0, 1440.0, 0.5));
+        assert!(polar_day_mid.sun_vis == 1.0 && polar_day_noon.sun_vis == 1.0 && polar_day_noon.sun_y < polar_day_mid.sun_y);
+        let (wrap_noon, wrap_pre_set, wrap_night) = (CelestialState::compute(720.0, 175.0, 5.0, 0.5), CelestialState::compute(0.0, 175.0, 5.0, 0.5), CelestialState::compute(90.0, 175.0, 5.0, 0.5));
+        assert!(wrap_noon.sun_vis > 0.99 && wrap_pre_set.sun_vis > 0.2 && wrap_night.sun_vis == 0.0);
         let env_e = WeatherEnv::from_weather(&WeatherData { icon: WeatherIcon::Rain, condition: "中雨".into(), is_day: true, wind_kmh: 18.0, wind_dir: "东风".into(), wind_dir_deg: Some(90.0), temp_c: 20.0, ..Default::default() });
         let env_w = WeatherEnv::from_weather(&WeatherData { icon: WeatherIcon::Storm, condition: "雷阵雨夹冰雹".into(), is_day: false, wind_kmh: 48.0, wind_dir: "西南风".into(), wind_dir_deg: Some(225.0), temp_c: 12.0, ..Default::default() });
         let env_fb = WeatherEnv::from_weather(&WeatherData { icon: WeatherIcon::Cloudy, condition: "Thunderstorm".into(), is_day: true, wind_kmh: 0.0, wind_dir: "西北风".into(), wind_dir_deg: None, temp_c: 15.0, ..Default::default() });

@@ -2390,6 +2390,7 @@ impl IslandRenderer {
         side_shape: Option<SideShape>,
         side_geometry: Option<&ID2D1Geometry>,
         liquid_glass_prepass: bool,
+        motion_enabled: bool,
         weather_bg_hook: Option<&mut dyn FnMut(Rect) -> bool>,
     ) {
         self.sync_toast_bitmaps(dc, toast);
@@ -3077,6 +3078,7 @@ impl IslandRenderer {
                         panel_opacity,
                         weather_vfx_time,
                         skip_weather_sky_backdrop,
+                        motion_enabled,
                         clip_filter,
                         clip_cat_slider_pos,
                         clip_cat_slider_alpha,

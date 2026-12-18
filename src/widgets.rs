@@ -3201,6 +3201,7 @@ impl WidgetRenderer {
         alpha: f32,
         anim_time: f32,
         skip_weather_sky_backdrop: bool,
+        motion_enabled: bool,
         clip_filter: ClipboardFilter,
         clip_cat_slider_pos: f32,
         clip_cat_slider_alpha: f32,
@@ -3233,7 +3234,7 @@ impl WidgetRenderer {
         match kind {
             WidgetKind::Weather => self.draw_expanded_weather(
                 dc, brush, cfg, &snap.weather, pill, corner_r, is_dark, alpha, anim_time,
-                skip_weather_sky_backdrop, cfg.performance_mode,
+                skip_weather_sky_backdrop, motion_enabled, cfg.performance_mode,
             ),
             WidgetKind::Resource => {
                 self.draw_expanded_resource(gpu, dc, brush, cfg, snap, pill, is_dark, alpha);
@@ -8103,29 +8104,8 @@ impl WidgetRenderer {
     fn draw_expanded_weather(
         &self, dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush, cfg: &AppConfig,
         w: &WeatherData, pill: Rect, corner_r: f32, is_dark: bool, alpha: f32,
-        anim_time: f32, skip_sky_backdrop: bool, perf_mode: bool,
+        anim_time: f32, skip_sky_backdrop: bool, motion_enabled: bool, perf_mode: bool,
     ) {
-        // 讀取每幀單次推進快照；未初始化時防呆補一次，絕不於繪製內重複推進 transition
-        let (vfx_from, vfx_to, vfx_blend, vfx_surface, vfx_env) =
-            if let Some((f, to, b, s)) = self.weather_vfx_tr.get().active_state() {
-                (f, to, b, s, crate::weather_vfx::WeatherEnv::from_weather(w))
-            } else {
-                self.step_weather_vfx(w, 0.0)
-            };
-        if !skip_sky_backdrop {
-            let sun_warm = crate::weather_vfx::CelestialState::compute(
-                crate::weather_vfx::current_local_mins(w.utc_offset_secs),
-                w.sunrise_mins.unwrap_or(360.0), w.sunset_mins.unwrap_or(1080.0), 0.5,
-            ).sun_warm;
-            self.draw_weather_sky_backdrop(dc, vfx_from, vfx_to, vfx_blend, vfx_env.is_day, sun_warm, pill, corner_r, is_dark, alpha);
-        } else if self.weather_sky_brush.borrow().is_some() {
-            *self.weather_sky_brush.borrow_mut() = None;
-        }
-        crate::weather_vfx::d2d::draw_weather_background_vfx(
-            dc, brush, self.round_stroke.as_ref(), vfx_from, vfx_to, vfx_blend, vfx_surface,
-            vfx_env, pill, corner_r, is_dark, alpha, anim_time, perf_mode,
-        );
-
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
         let pad_x = 14.0;
@@ -8138,6 +8118,9 @@ impl WidgetRenderer {
         };
 
         if w.needs_key || !w.valid {
+            if self.weather_sky_brush.borrow().is_some() {
+                *self.weather_sky_brush.borrow_mut() = None;
+            }
             self.draw_direct_text(
                 dc,
                 if w.needs_key { "天气源需要 API Key" } else { "正在获取实时气象…" },
@@ -8155,6 +8138,29 @@ impl WidgetRenderer {
                 text_sec,
             );
             return;
+        }
+
+        // 讀取每幀單次推進快照；未初始化時防呆補一次，絕不於繪製內重複推進 transition
+        let (vfx_from, vfx_to, vfx_blend, vfx_surface, vfx_env) =
+            if let Some((f, to, b, s)) = self.weather_vfx_tr.get().active_state() {
+                (f, to, b, s, crate::weather_vfx::WeatherEnv::from_weather(w))
+            } else {
+                self.step_weather_vfx(w, 0.0)
+            };
+        if !skip_sky_backdrop {
+            let sun_warm = crate::weather_vfx::CelestialState::compute(
+                crate::weather_vfx::current_local_mins(w.utc_offset_secs),
+                w.sunrise_mins.unwrap_or(360.0), w.sunset_mins.unwrap_or(1080.0), 0.5,
+            ).sun_warm;
+            self.draw_weather_sky_backdrop(dc, vfx_from, vfx_to, vfx_blend, vfx_env.is_day, sun_warm, pill, corner_r, is_dark, alpha);
+        } else if self.weather_sky_brush.borrow().is_some() {
+            *self.weather_sky_brush.borrow_mut() = None;
+        }
+        if motion_enabled {
+            crate::weather_vfx::d2d::draw_weather_background_vfx(
+                dc, brush, self.round_stroke.as_ref(), vfx_from, vfx_to, vfx_blend, vfx_surface,
+                vfx_env, pill, corner_r, is_dark, alpha, anim_time, perf_mode,
+            );
         }
 
         let city = if w.city.is_empty() { "当前位置" } else { w.city.as_str() };
@@ -8576,10 +8582,12 @@ impl WidgetRenderer {
             }
         }
 
-        crate::weather_vfx::d2d::draw_weather_foreground_vfx(
-            dc, brush, self.round_stroke.as_ref(), vfx_from, vfx_to, vfx_blend, vfx_surface,
-            vfx_env, cfg.weather_expanded_style, pill, corner_r, is_dark, alpha, anim_time, perf_mode,
-        );
+        if motion_enabled {
+            crate::weather_vfx::d2d::draw_weather_foreground_vfx(
+                dc, brush, self.round_stroke.as_ref(), vfx_from, vfx_to, vfx_blend, vfx_surface,
+                vfx_env, cfg.weather_expanded_style, pill, corner_r, is_dark, alpha, anim_time, perf_mode,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

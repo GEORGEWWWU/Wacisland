@@ -1083,11 +1083,7 @@ fn fetch_open_meteo(
         visibility_km: None,
         hourly,
         daily,
-        status_note: if crate::i18n::is_english() {
-            format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(&cond), temp.round())
-        } else {
-            format!("已更新 · {} {} {:.0}°C", city, cond, temp.round())
-        },
+        status_note: format_updated_status_note(city, cond, temp),
         needs_key: false,
         sunrise_mins,
         sunset_mins,
@@ -1193,11 +1189,7 @@ fn fetch_qweather(
         visibility_km,
         hourly: Vec::new(),
         daily: Vec::new(),
-        status_note: if crate::i18n::is_english() {
-            format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(&text), temp.round())
-        } else {
-            format!("已更新 · {} {} {:.0}°C", city, text, temp.round())
-        },
+        status_note: format_updated_status_note(city, text, temp),
         needs_key: false,
         sunrise_mins,
         sunset_mins,
@@ -1276,10 +1268,11 @@ fn fetch_openweathermap(
     };
     let icon = zh_condition_to_icon(cond, is_day);
 
-    let utc_offset_secs = v.get("timezone").and_then(Value::as_i64).map(|x| x as i32);
-    let tz_sun = utc_offset_secs.unwrap_or_else(|| (lon / 15.0).round() as i32 * 3600);
+    let tz_sun = v.get("timezone").and_then(Value::as_i64).map(|x| x as i32)
+        .unwrap_or_else(|| (lon / 15.0).round() as i32 * 3600);
+    let utc_offset_secs = Some(tz_sun);
     let sm = |k: &str| v.get("sys")?.get(k)?.as_i64().map(|u| unix_to_local_mins(u, tz_sun));
-    let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, Some(tz_sun), sm("sunrise"), sm("sunset"));
+    let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, utc_offset_secs, sm("sunrise"), sm("sunset"));
 
     Ok(WeatherData {
         valid: true,
@@ -1300,17 +1293,21 @@ fn fetch_openweathermap(
         visibility_km,
         hourly: Vec::new(),
         daily: Vec::new(),
-        status_note: if crate::i18n::is_english() {
-            format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(&cond), temp.round())
-        } else {
-            format!("已更新 · {} {} {:.0}°C", city, cond, temp.round())
-        },
+        status_note: format_updated_status_note(city, cond, temp),
         needs_key: false,
         sunrise_mins,
         sunset_mins,
         utc_offset_secs,
         prev_hour_scene: None,
     })
+}
+
+fn format_updated_status_note(city: &str, cond: &str, temp_c: f32) -> String {
+    if crate::i18n::is_english() {
+        format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(cond), temp_c.round())
+    } else {
+        format!("已更新 · {} {} {:.0}°C", city, cond, temp_c.round())
+    }
 }
 
 fn weekday_label_from_ymd(ymd: &str) -> String {
@@ -1413,8 +1410,9 @@ fn parse_open_meteo_hourly(v: &Value, cur_time: &str, cur_scene: crate::weather_
             let (dy_a, wd_a) = (h.get("is_day").and_then(Value::as_array), h.get("wind_speed_10m").and_then(Value::as_array));
             for i in 0..ts_a.len().min(tp_a.len()).min(cd_a.len()) {
                 let Some(ts) = ts_a[i].as_str() else { continue };
+                let Some(code) = cd_a[i].as_u64() else { continue };
                 let hd = dy_a.and_then(|a| a.get(i)).and_then(Value::as_u64).unwrap_or(1) != 0;
-                let (hc, hi) = wmo_code_to_zh_and_icon(cd_a[i].as_u64().unwrap_or(0) as u32, hd);
+                let (hc, hi) = wmo_code_to_zh_and_icon(code as u32, hd);
                 if !cur_time.is_empty() && ts < cur_time {
                     let hw = wd_a.and_then(|a| a.get(i)).and_then(Value::as_f64).filter(|x| x.is_finite()).map(|x| x as f32).unwrap_or(0.0);
                     prev2 = prev1;
@@ -1577,5 +1575,10 @@ mod tests {
         assert_eq!((h1.len(), h1[0].hour_label.as_str()), (1, "11:00"));
         let v2: Value = serde_json::from_str(r#"{"hourly":{"time":["2026-12-17T09:00","2026-12-17T10:00"],"temperature_2m":[19.0,20.0],"weather_code":[0,0],"is_day":[1,1],"wind_speed_10m":[42.0,8.0]}}"#).unwrap();
         assert_eq!(parse_open_meteo_hourly(&v2, "2026-12-17T10:00", crate::weather_vfx::WeatherScene::ClearDay).1, Some(crate::weather_vfx::WeatherScene::Windy));
+        let v_null: Value = serde_json::from_str(r#"{"hourly":{"time":["2026-12-17T08:00","2026-12-17T09:00","2026-12-17T10:00"],"temperature_2m":[18.0,19.0,20.0],"weather_code":[61,null,61],"is_day":[1,1,1],"wind_speed_10m":[10.0,10.0,10.0]}}"#).unwrap();
+        assert_eq!(parse_open_meteo_hourly(&v_null, "2026-12-17T10:00", crate::weather_vfx::WeatherScene::Rain).1, None);
+        // 極地夏至／冬至估算日出日落（78°N）
+        assert_eq!(estimate_sun_times_mins_at(78.0, 15.0, Some(3600), 20_260 * 86_400), (0.0, 1440.0));
+        assert_eq!(estimate_sun_times_mins_at(78.0, 15.0, Some(3600), 20_443 * 86_400), (720.0, 720.0));
     }
 }

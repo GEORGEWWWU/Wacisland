@@ -438,7 +438,7 @@ unsafe fn draw_fg_impacts(c: &DrawCtx<'_>, ledges: &[UiLedge], sc: WeatherScene)
     let (is_snow, is_blizzard, is_hail, is_heavy) = (matches!(sc, WeatherScene::Snow | WeatherScene::Blizzard), sc == WeatherScene::Blizzard, sc == WeatherScene::Hail, matches!(sc, WeatherScene::Storm | WeatherScene::HeavyRain));
     let rgb = if is_snow || is_hail { [0.96, 0.99, 1.0] } else { c.rgb([0.92, 0.96, 1.0], [0.14, 0.42, 0.68]) };
     let (boost, base_slope) = match sc { WeatherScene::HeavyRain => (1.42, 0.26), WeatherScene::Storm => (1.24, 0.21), WeatherScene::Hail => (1.35, 0.24), WeatherScene::Sleet => (1.08, 0.20), _ => (1.0, 0.16) };
-    let (slope, mut ovals, mut segs) = ((base_slope * c.env.wind_vec).clamp(-0.55, 0.55), BucketBuf::<(f32, f32, f32, f32), 128, 6>::default(), BucketBuf::<(f32, f32, f32, f32, f32), 48, 3>::default());
+    let (slope, mut ovals, mut segs) = ((base_slope * c.env.wind_vec).clamp(-0.55, 0.55), BucketBuf::<(f32, f32, f32, f32), 160, 6>::default(), BucketBuf::<(f32, f32, f32, f32, f32), 48, 3>::default());
     let mut add_oval = |x, y, rx, ry, na: f32, hi: bool| if na > 0.03 { ovals.push((x, y, rx, ry), alpha_bucket(na.clamp(0.0, 1.0)) + if hi { 3 } else { 0 }); };
     let mut add_seg = |ax, ay, bx, by, w, na: f32| if na > 0.03 { segs.push((ax, ay, bx, by, w), alpha_bucket(na.clamp(0.0, 1.0))); };
     for (li, l) in ledges.iter().enumerate() {
