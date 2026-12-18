@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackInfo,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Storage::Streams::{Buffer, InputStreamOptions};
@@ -115,7 +116,7 @@ pub enum MediaCommand {
 
 pub struct SmtcController {
     state: Arc<Mutex<Arc<MediaSnapshot>>>,
-    selection: Arc<Mutex<(bool, Vec<String>, String)>>,
+    selection: Arc<Mutex<(bool, Vec<String>, String, u64)>>,
     cmd_tx: Sender<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
@@ -124,7 +125,7 @@ pub struct SmtcController {
 impl SmtcController {
     pub fn start(auto_select: bool, manual_source_ids: Vec<String>) -> Self {
         let state = Arc::new(Mutex::new(Arc::new(MediaSnapshot::default())));
-        let selection = Arc::new(Mutex::new((auto_select, manual_source_ids, String::new())));
+        let selection = Arc::new(Mutex::new((auto_select, manual_source_ids, String::new(), 0u64)));
         let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCommand>();
         let stop = Arc::new(AtomicBool::new(false));
         let notify_hwnd = Arc::new(Mutex::new(0isize));
@@ -153,7 +154,8 @@ impl SmtcController {
     pub fn set_selection(&self, auto: bool, manual_source_ids: Vec<String>) {
         let changed = if let Ok(mut guard) = self.selection.lock() {
             if guard.0 != auto || guard.1 != manual_source_ids || !guard.2.is_empty() {
-                *guard = (auto, manual_source_ids, String::new());
+                let next_gen = guard.3.wrapping_add(1);
+                *guard = (auto, manual_source_ids, String::new(), next_gen);
                 true
             } else {
                 false
@@ -180,6 +182,7 @@ impl SmtcController {
         };
         if let Ok(mut guard) = self.selection.lock() {
             guard.2 = entry.source_id.clone();
+            guard.3 = guard.3.wrapping_add(1);
         }
         logger::info(
             "SMTC",
@@ -280,9 +283,22 @@ impl SmtcLogState {
     }
 }
 
+fn clear_override_if_matching(
+    selection: &Mutex<(bool, Vec<String>, String, u64)>,
+    override_source_id: &str,
+) -> bool {
+    if let Ok(mut guard) = selection.lock() {
+        if guard.2.eq_ignore_ascii_case(override_source_id) {
+            guard.2.clear();
+            return true;
+        }
+    }
+    false
+}
+
 fn smtc_worker_loop(
     state: Arc<Mutex<Arc<MediaSnapshot>>>,
-    selection: Arc<Mutex<(bool, Vec<String>, String)>>,
+    selection: Arc<Mutex<(bool, Vec<String>, String, u64)>>,
     cmd_rx: Receiver<MediaCommand>,
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
@@ -297,6 +313,9 @@ fn smtc_worker_loop(
     }
 
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
+    let mut active_session: Option<GlobalSystemMediaTransportControlsSession> = None;
+    let mut active_sel_gen: u64 = u64::MAX;
+    let mut consecutive_session_errs: u32 = 0;
     let mut last_track_key = String::new();
     let mut last_active_app_id = String::new();
     let mut cover = CoverState::new();
@@ -305,6 +324,109 @@ fn smtc_worker_loop(
     let mut log_state = SmtcLogState::default();
 
     while !stop.load(Ordering::Relaxed) {
+        let poll_interval = if consecutive_session_errs > 0 {
+            Duration::from_secs(3)
+        } else if cover.is_waiting_for_new_art() {
+            Duration::from_millis(350)
+        } else {
+            let (playing, has_sess) = state
+                .lock()
+                .map(|s| (s.is_playing, s.has_session))
+                .unwrap_or((false, false));
+            if playing {
+                Duration::from_millis(650)
+            } else if has_sess {
+                Duration::from_millis(1200)
+            } else {
+                Duration::from_millis(3000)
+            }
+        };
+
+        let wait_time = poll_interval.saturating_sub(last_poll.elapsed());
+
+        match cmd_rx.recv_timeout(wait_time) {
+            Ok(MediaCommand::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(cmd) => {
+                let mut reset_mgr = false;
+                let cur_sel_gen = selection.lock().map(|g| g.3).unwrap_or(0);
+                if active_sel_gen != cur_sel_gen {
+                    active_session = None;
+                }
+                let mut handled = false;
+                if let Some(ref cached) = active_session {
+                    match execute_command(cached, cmd) {
+                        Ok(true) => handled = true,
+                        Ok(false) => {
+                            active_session = None;
+                            handled = true;
+                        }
+                        Err(_) => {
+                            active_session = None;
+                        }
+                    }
+                }
+                if !handled {
+                    if let Some(ref mgr) = manager {
+                        let (auto_select, manual_source_ids, override_source_id, sel_gen) = selection
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or((true, Vec::new(), String::new(), 0));
+                        let picked = pick_session_and_list(
+                            mgr,
+                            auto_select,
+                            &manual_source_ids,
+                            &override_source_id,
+                            &last_active_app_id,
+                        );
+                        if picked.sessions_err.is_some() {
+                            reset_mgr = true;
+                        } else {
+                            let (selected, _, _) =
+                                select_first_valid_candidate(&picked.candidates, |cand| {
+                                    match cand
+                                        .session
+                                        .TryGetMediaPropertiesAsync()
+                                        .and_then(|op| op.get())
+                                    {
+                                        Ok(props) => {
+                                            let title = props
+                                                .Title()
+                                                .map(|s| s.to_string())
+                                                .unwrap_or_default();
+                                            if is_empty_paused_session(&title, cand.is_playing) {
+                                                CandidateProbe::EmptyPaused
+                                            } else {
+                                                CandidateProbe::Valid(())
+                                            }
+                                        }
+                                        Err(_) => CandidateProbe::PropsError,
+                                    }
+                                });
+                            if let Some((idx, ())) = selected {
+                                let target = &picked.candidates[idx].session;
+                                if matches!(execute_command(target, cmd), Ok(true)) {
+                                    active_session = Some(target.clone());
+                                    active_sel_gen = sel_gen;
+                                }
+                            }
+                        }
+                    }
+                }
+                if reset_mgr {
+                    logger::warn("SMTC", "Dropping disconnected SessionManager after command failure");
+                    manager = None;
+                    active_session = None;
+                }
+                thread::sleep(Duration::from_millis(90));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        last_poll = Instant::now();
         if manager.is_none() {
             match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .and_then(|op| op.get())
@@ -324,98 +446,66 @@ fn smtc_worker_loop(
             }
         }
 
-        let poll_interval = {
-            let playing = state.lock().map(|s| s.is_playing).unwrap_or(false);
-            let has_sess = state.lock().map(|s| s.has_session).unwrap_or(false);
-            if cover.is_waiting_for_new_art() {
-                Duration::from_millis(350)
-            } else if playing {
-                Duration::from_millis(650)
-            } else if has_sess {
-                Duration::from_millis(1200)
-            } else {
-                Duration::from_millis(3000)
-            }
-        };
-
-        let wait_time = poll_interval.saturating_sub(last_poll.elapsed());
-        let force_refresh;
-
-        let (auto_select, manual_source_ids, override_source_id) = selection
+        let (auto_select, manual_source_ids, override_source_id, sel_gen) = selection
             .lock()
             .map(|g| g.clone())
-            .unwrap_or((true, Vec::new(), String::new()));
-
-        match cmd_rx.recv_timeout(wait_time) {
-            Ok(MediaCommand::Refresh) => force_refresh = true,
-            Ok(cmd) => {
-                let mut reset_mgr = false;
-                if let Some(ref mgr) = manager {
-                    let picked = pick_session_and_list(
-                        mgr,
-                        auto_select,
-                        &manual_source_ids,
-                        &override_source_id,
-                        &last_active_app_id,
-                    );
-                    if picked.sessions_err.is_some() {
-                        reset_mgr = true;
-                    } else if let Some(first) = picked.candidates.first() {
-                        execute_command(&first.session, cmd);
-                    }
-                }
-                if reset_mgr {
-                    logger::warn("SMTC", "Dropping disconnected SessionManager after command failure");
-                    manager = None;
-                }
-                thread::sleep(Duration::from_millis(90));
-                force_refresh = true;
+            .unwrap_or((true, Vec::new(), String::new(), 0));
+        let mut reset_mgr = false;
+        let mut session_err_this_poll = false;
+        if let Some(ref mgr) = manager {
+            let outcome = poll_smtc(
+                mgr,
+                &state,
+                &notify_hwnd,
+                &mut last_track_key,
+                &mut last_active_app_id,
+                &mut cover,
+                &mut track_rev,
+                auto_select,
+                &manual_source_ids,
+                &override_source_id,
+                &mut log_state,
+            );
+            if outcome.clear_override {
+                clear_override_if_matching(&selection, &override_source_id);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                force_refresh = true;
+            if outcome.reset_manager {
+                reset_mgr = true;
+                session_err_this_poll = true;
+            } else {
+                consecutive_session_errs = 0;
+                active_session = outcome.active_session;
+                active_sel_gen = sel_gen;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        } else {
+            session_err_this_poll = true;
         }
-
-        if stop.load(Ordering::Relaxed) {
-            break;
+        if reset_mgr {
+            logger::warn("SMTC", "Dropping disconnected SessionManager; will reacquire on next poll");
+            manager = None;
+            active_session = None;
         }
-
-        if force_refresh {
-            last_poll = Instant::now();
-            let (auto_select, manual_source_ids, override_source_id) = selection
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or((true, Vec::new(), String::new()));
-            let mut reset_mgr = false;
-            if let Some(ref mgr) = manager {
-                let outcome = poll_smtc(
-                    mgr,
-                    &state,
-                    &notify_hwnd,
-                    &mut last_track_key,
-                    &mut last_active_app_id,
-                    &mut cover,
-                    &mut track_rev,
-                    auto_select,
-                    &manual_source_ids,
-                    &override_source_id,
-                    &mut log_state,
+        if session_err_this_poll {
+            active_session = None;
+            consecutive_session_errs = consecutive_session_errs.saturating_add(1);
+            if consecutive_session_errs >= 3
+                && state
+                    .lock()
+                    .is_ok_and(|s| s.has_session || !s.available_sessions.is_empty())
+            {
+                logger::warn(
+                    "SMTC",
+                    "Clearing stale media snapshot after 3 consecutive SMTC session errors",
                 );
-                if outcome.clear_override {
-                    if let Ok(mut guard) = selection.lock() {
-                        guard.2.clear();
-                    }
-                }
-                reset_mgr = outcome.reset_manager;
-            }
-            if reset_mgr {
-                logger::warn("SMTC", "Dropping disconnected SessionManager; will reacquire on next poll");
-                manager = None;
+                log_state.log_session_cleared(0, auto_select, "sessions_error");
+                publish_media(&state, &notify_hwnd, MediaSnapshot::default());
+                last_track_key.clear();
+                cover = CoverState::new();
             }
         }
     }
 
+    drop(active_session);
     drop(manager);
     unsafe {
         CoUninitialize();
@@ -472,6 +562,9 @@ fn manual_session_score(order: usize, is_playing: bool, is_paused: bool) -> i32 
 
 struct CandidateSession {
     session: GlobalSystemMediaTransportControlsSession,
+    source_id: String,
+    is_playing: bool,
+    playback_info: Option<GlobalSystemMediaTransportControlsSessionPlaybackInfo>,
     score: i32,
     is_override: bool,
 }
@@ -479,13 +572,13 @@ struct CandidateSession {
 struct PickedSessions {
     candidates: Vec<CandidateSession>,
     available_sessions: Vec<SmtcSessionEntry>,
-    override_expired: bool,
     sessions_err: Option<String>,
 }
 
 struct PollOutcome {
     clear_override: bool,
     reset_manager: bool,
+    active_session: Option<GlobalSystemMediaTransportControlsSession>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,32 +590,20 @@ enum CandidateProbe<T> {
 
 fn select_first_valid_candidate<C, T>(
     candidates: &[C],
-    is_override: impl Fn(&C) -> bool,
     mut probe: impl FnMut(&C) -> CandidateProbe<T>,
-) -> (Option<(usize, T)>, bool, bool, bool) {
-    let mut override_invalid = false;
+) -> (Option<(usize, T)>, bool, bool) {
     let mut saw_empty_paused = false;
     let mut saw_props_error = false;
     for (idx, cand) in candidates.iter().enumerate() {
         match probe(cand) {
             CandidateProbe::Valid(val) => {
-                return (Some((idx, val)), override_invalid, saw_empty_paused, saw_props_error);
+                return (Some((idx, val)), saw_empty_paused, saw_props_error);
             }
-            CandidateProbe::EmptyPaused => {
-                saw_empty_paused = true;
-                if is_override(cand) {
-                    override_invalid = true;
-                }
-            }
-            CandidateProbe::PropsError => {
-                saw_props_error = true;
-                if is_override(cand) {
-                    override_invalid = true;
-                }
-            }
+            CandidateProbe::EmptyPaused => saw_empty_paused = true,
+            CandidateProbe::PropsError => saw_props_error = true,
         }
     }
-    (None, override_invalid, saw_empty_paused, saw_props_error)
+    (None, saw_empty_paused, saw_props_error)
 }
 
 fn pick_session_and_list(
@@ -533,13 +614,12 @@ fn pick_session_and_list(
     last_active_app_id: &str,
 ) -> PickedSessions {
     let mut entries: Vec<SmtcSessionEntry> = Vec::new();
-    let mut override_candidates: Vec<CandidateSession> = Vec::new();
-    let mut regular_candidates: Vec<CandidateSession> = Vec::new();
+    let mut candidates: Vec<CandidateSession> = Vec::new();
     let mut sessions_err: Option<String> = None;
 
-    let current_id = mgr
-        .GetCurrentSession()
-        .ok()
+    let current_session = mgr.GetCurrentSession().ok();
+    let current_id = current_session
+        .as_ref()
         .and_then(|s| s.SourceAppUserModelId().ok())
         .map(|s| s.to_string())
         .unwrap_or_default();
@@ -556,52 +636,37 @@ fn pick_session_and_list(
                 if source_id.is_empty() {
                     continue;
                 }
-                let status = s
-                    .GetPlaybackInfo()
-                    .ok()
+                let playback_info = s.GetPlaybackInfo().ok();
+                let status = playback_info
+                    .as_ref()
                     .and_then(|info| info.PlaybackStatus().ok());
                 let is_playing =
                     status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
                 let is_paused =
                     status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused);
 
-                if !entries.iter().any(|e| e.source_id.eq_ignore_ascii_case(&source_id)) {
+                if let Some(e) = entries
+                    .iter_mut()
+                    .find(|e| e.source_id.eq_ignore_ascii_case(&source_id))
+                {
+                    e.is_playing |= is_playing;
+                } else {
                     entries.push(SmtcSessionEntry {
                         display_name: friendly_app_name(&source_id),
                         source_id: source_id.clone(),
                         is_playing,
                     });
-                } else if is_playing {
-                    if let Some(e) = entries
-                        .iter_mut()
-                        .find(|e| e.source_id.eq_ignore_ascii_case(&source_id))
-                    {
-                        e.is_playing = true;
-                    }
                 }
 
-                if !override_source_id.is_empty()
-                    && source_id.eq_ignore_ascii_case(override_source_id)
-                {
-                    override_candidates.push(CandidateSession {
-                        session: s,
-                        score: session_state_rank(is_playing, is_paused),
-                        is_override: true,
-                    });
-                    continue;
-                }
-
-                if !auto_select {
-                    if let Some(order) = manual_source_ids
+                let is_override = !override_source_id.is_empty()
+                    && source_id.eq_ignore_ascii_case(override_source_id);
+                let score = if is_override {
+                    Some(session_state_rank(is_playing, is_paused))
+                } else if !auto_select {
+                    manual_source_ids
                         .iter()
                         .position(|id| id.eq_ignore_ascii_case(&source_id))
-                    {
-                        regular_candidates.push(CandidateSession {
-                            session: s,
-                            score: manual_session_score(order, is_playing, is_paused),
-                            is_override: false,
-                        });
-                    }
+                        .map(|order| manual_session_score(order, is_playing, is_paused))
                 } else {
                     let mut score: i32 = 0;
                     if is_playing {
@@ -623,10 +688,17 @@ fn pick_session_and_list(
                     {
                         score += 80;
                     }
-                    regular_candidates.push(CandidateSession {
+                    Some(score)
+                };
+
+                if let Some(score) = score {
+                    candidates.push(CandidateSession {
                         session: s,
+                        source_id,
+                        is_playing,
+                        playback_info,
                         score,
-                        is_override: false,
+                        is_override,
                     });
                 }
             }
@@ -642,16 +714,24 @@ fn pick_session_and_list(
             .then_with(|| a.display_name.cmp(&b.display_name))
     });
 
-    override_candidates.sort_by(|a, b| b.score.cmp(&a.score));
-    regular_candidates.sort_by(|a, b| b.score.cmp(&a.score));
+    candidates.sort_by(|a, b| {
+        b.is_override
+            .cmp(&a.is_override)
+            .then_with(|| b.score.cmp(&a.score))
+    });
 
-    let override_expired = !override_source_id.is_empty() && override_candidates.is_empty();
-    let mut candidates = override_candidates;
-    candidates.extend(regular_candidates);
     if auto_select && candidates.is_empty() && sessions_err.is_none() {
-        if let Ok(cur) = mgr.GetCurrentSession() {
+        if let Some(cur) = current_session {
+            let playback_info = cur.GetPlaybackInfo().ok();
+            let is_playing = playback_info
+                .as_ref()
+                .and_then(|info| info.PlaybackStatus().ok())
+                == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
             candidates.push(CandidateSession {
                 session: cur,
+                source_id: current_id,
+                is_playing,
+                playback_info,
                 score: 0,
                 is_override: false,
             });
@@ -661,35 +741,23 @@ fn pick_session_and_list(
     PickedSessions {
         candidates,
         available_sessions: entries,
-        override_expired,
         sessions_err,
     }
 }
 
-fn execute_command(session: &GlobalSystemMediaTransportControlsSession, cmd: MediaCommand) {
+fn execute_command(
+    session: &GlobalSystemMediaTransportControlsSession,
+    cmd: MediaCommand,
+) -> Result<bool, windows::core::Error> {
     match cmd {
-        MediaCommand::TogglePlayPause => {
-            if let Ok(op) = session.TryTogglePlayPauseAsync() {
-                let _ = op.get();
-            }
-        }
-        MediaCommand::Next => {
-            if let Ok(op) = session.TrySkipNextAsync() {
-                let _ = op.get();
-            }
-        }
-        MediaCommand::Previous => {
-            if let Ok(op) = session.TrySkipPreviousAsync() {
-                let _ = op.get();
-            }
-        }
+        MediaCommand::TogglePlayPause => session.TryTogglePlayPauseAsync()?.get(),
+        MediaCommand::Next => session.TrySkipNextAsync()?.get(),
+        MediaCommand::Previous => session.TrySkipPreviousAsync()?.get(),
         MediaCommand::SeekSeconds(secs) => {
             let ticks = (secs.max(0.0) * 10_000_000.0) as i64;
-            if let Ok(op) = session.TryChangePlaybackPositionAsync(ticks) {
-                let _ = op.get();
-            }
+            session.TryChangePlaybackPositionAsync(ticks)?.get()
         }
-        MediaCommand::Refresh => {}
+        MediaCommand::Refresh => Ok(true),
     }
 }
 
@@ -806,85 +874,57 @@ fn poll_smtc(
         return PollOutcome {
             clear_override: false,
             reset_manager: true,
+            active_session: None,
         };
     }
     log_state.last_get_sessions_err = None;
     log_state.log_sessions_if_changed(&available_sessions, auto_select);
 
     struct ProbedSession {
-        app_id: String,
-        source_app: String,
-        is_playing: bool,
-        can_seek: bool,
         title: String,
         artist: String,
         album: String,
         thumb_ref: Option<windows::Storage::Streams::IRandomAccessStreamReference>,
     }
 
-    let (selected, override_invalid, saw_empty_paused, saw_props_error) =
-        select_first_valid_candidate(
-            &picked.candidates,
-            |c| c.is_override,
-            |cand| {
-                let session = &cand.session;
-                let app_id = session
-                    .SourceAppUserModelId()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let source_app = friendly_app_name(&app_id);
-
-                let playback_info = session.GetPlaybackInfo().ok();
-                let is_playing = playback_info
-                    .as_ref()
-                    .and_then(|info| info.PlaybackStatus().ok())
-                    .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                    .unwrap_or(false);
-                let can_seek = playback_info
-                    .as_ref()
-                    .and_then(|info| info.Controls().ok())
-                    .and_then(|c| c.IsPlaybackPositionEnabled().ok())
-                    .unwrap_or(false);
-
-                let (title, artist, album, thumb_ref) = match session
-                    .TryGetMediaPropertiesAsync()
-                    .and_then(|op| op.get())
-                {
-                    Ok(props) => (
-                        props.Title().map(|s| s.to_string()).unwrap_or_default(),
-                        props.Artist().map(|s| s.to_string()).unwrap_or_default(),
-                        props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default(),
-                        props.Thumbnail().ok(),
-                    ),
-                    Err(err) => {
-                        let msg = format!("{source_app}: {err}");
-                        if log_state.last_props_err.as_deref() != Some(msg.as_str()) {
-                            logger::warn("SMTC", &format!("TryGetMediaPropertiesAsync failed ({msg})"));
-                            log_state.last_props_err = Some(msg);
-                        }
-                        return CandidateProbe::PropsError;
+    let (selected, saw_empty_paused, saw_props_error) =
+        select_first_valid_candidate(&picked.candidates, |cand| {
+            let (title, artist, album, thumb_ref) = match cand
+                .session
+                .TryGetMediaPropertiesAsync()
+                .and_then(|op| op.get())
+            {
+                Ok(props) => (
+                    props.Title().map(|s| s.to_string()).unwrap_or_default(),
+                    props.Artist().map(|s| s.to_string()).unwrap_or_default(),
+                    props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default(),
+                    props.Thumbnail().ok(),
+                ),
+                Err(err) => {
+                    let source_app = friendly_app_name(&cand.source_id);
+                    let msg = format!("{source_app}: {err}");
+                    if log_state.last_props_err.as_deref() != Some(msg.as_str()) {
+                        logger::warn("SMTC", &format!("TryGetMediaPropertiesAsync failed ({msg})"));
+                        log_state.last_props_err = Some(msg);
                     }
-                };
-
-                if is_empty_paused_session(&title, is_playing) {
-                    return CandidateProbe::EmptyPaused;
+                    return CandidateProbe::PropsError;
                 }
+            };
 
-                CandidateProbe::Valid(ProbedSession {
-                    app_id,
-                    source_app,
-                    is_playing,
-                    can_seek,
-                    title,
-                    artist,
-                    album,
-                    thumb_ref,
-                })
-            },
-        );
+            if is_empty_paused_session(&title, cand.is_playing) {
+                return CandidateProbe::EmptyPaused;
+            }
 
-    let clear_override = picked.override_expired || override_invalid;
+            CandidateProbe::Valid(ProbedSession {
+                title,
+                artist,
+                album,
+                thumb_ref,
+            })
+        });
+
     let Some((selected_idx, probed)) = selected else {
+        let clear_override = !override_source_id.is_empty();
         let reason = if saw_empty_paused {
             "empty_title_paused"
         } else if saw_props_error {
@@ -896,7 +936,7 @@ fn poll_smtc(
         } else {
             "none_selected"
         };
-        if override_invalid {
+        if clear_override {
             logger::info(
                 "SMTC",
                 &format!("Cleared stale session override ({override_source_id}, reason={reason})"),
@@ -913,17 +953,28 @@ fn poll_smtc(
         return PollOutcome {
             clear_override,
             reset_manager: false,
+            active_session: None,
         };
     };
 
-    let session = &picked.candidates[selected_idx].session;
-    let clear_override = clear_override && !picked.candidates[selected_idx].is_override;
-    if clear_override && override_invalid {
+    let cand = &picked.candidates[selected_idx];
+    let session = &cand.session;
+    let app_id = cand.source_id.clone();
+    let source_app = friendly_app_name(&app_id);
+    let is_playing = cand.is_playing;
+    let can_seek = cand
+        .playback_info
+        .as_ref()
+        .and_then(|info| info.Controls().ok())
+        .and_then(|c| c.IsPlaybackPositionEnabled().ok())
+        .unwrap_or(false);
+
+    let clear_override = !override_source_id.is_empty() && !cand.is_override;
+    if clear_override {
         logger::info(
             "SMTC",
             &format!(
-                "Cleared stale session override ({override_source_id}) -> fell back to {}",
-                probed.source_app
+                "Cleared stale session override ({override_source_id}) -> fell back to {source_app}",
             ),
         );
     }
@@ -932,10 +983,6 @@ fn poll_smtc(
     log_state.had_active_session = true;
 
     let ProbedSession {
-        app_id,
-        source_app,
-        is_playing,
-        can_seek,
         title,
         artist,
         album,
@@ -986,6 +1033,7 @@ fn poll_smtc(
     PollOutcome {
         clear_override,
         reset_manager: false,
+        active_session: Some(session.clone()),
     }
 }
 
@@ -1162,9 +1210,11 @@ pub(crate) fn friendly_app_name(aumid: &str) -> String {
 
 #[cfg(test)]
 mod manual_score_tests {
+    use std::sync::Mutex;
+
     use super::{
-        is_empty_paused_session, manual_session_score, select_first_valid_candidate,
-        session_state_rank, CandidateProbe,
+        clear_override_if_matching, is_empty_paused_session, manual_session_score,
+        select_first_valid_candidate, session_state_rank, CandidateProbe,
     };
 
     #[test]
@@ -1188,10 +1238,9 @@ mod manual_score_tests {
             ("msedge.exe", true, CandidateProbe::EmptyPaused),
             ("bilimusic-desktop.exe", false, CandidateProbe::Valid("旅行的意义")),
         ];
-        let (sel, ov_invalid, saw_empty, saw_err) =
-            select_first_valid_candidate(&cands, |c| c.1, |c| c.2);
+        let (sel, saw_empty, saw_err) = select_first_valid_candidate(&cands, |c| c.2);
         assert_eq!(sel, Some((1, "旅行的意义")));
-        assert!(ov_invalid);
+        assert!(!cands[sel.unwrap().0].1);
         assert!(saw_empty);
         assert!(!saw_err);
 
@@ -1199,10 +1248,9 @@ mod manual_score_tests {
             ("msedge.exe", true, CandidateProbe::PropsError),
             ("bilimusic-desktop.exe", false, CandidateProbe::Valid("清明雨上")),
         ];
-        let (sel2, ov_invalid2, saw_empty2, saw_err2) =
-            select_first_valid_candidate(&cands_err, |c| c.1, |c| c.2);
+        let (sel2, saw_empty2, saw_err2) = select_first_valid_candidate(&cands_err, |c| c.2);
         assert_eq!(sel2, Some((1, "清明雨上")));
-        assert!(ov_invalid2);
+        assert!(!cands_err[sel2.unwrap().0].1);
         assert!(!saw_empty2);
         assert!(saw_err2);
 
@@ -1210,10 +1258,20 @@ mod manual_score_tests {
             ("msedge.exe", true, CandidateProbe::EmptyPaused),
             ("msedge.exe", true, CandidateProbe::Valid("BiliMusic")),
         ];
-        let (sel3, ov_invalid3, _, _) =
-            select_first_valid_candidate(&same_app, |c| c.1, |c| c.2);
+        let (sel3, _, _) = select_first_valid_candidate(&same_app, |c| c.2);
         assert_eq!(sel3, Some((1, "BiliMusic")));
-        assert!(ov_invalid3);
         assert!(same_app[sel3.unwrap().0].1);
+    }
+
+    #[test]
+    fn clear_override_only_clears_matching_source_id() {
+        let sel = Mutex::new((true, Vec::new(), "new-player.exe".to_string(), 1u64));
+        assert!(!clear_override_if_matching(&sel, "stale-player.exe"));
+        assert_eq!(sel.lock().unwrap().2, "new-player.exe");
+        assert_eq!(sel.lock().unwrap().3, 1);
+
+        assert!(clear_override_if_matching(&sel, "NEW-PLAYER.EXE"));
+        assert!(sel.lock().unwrap().2.is_empty());
+        assert_eq!(sel.lock().unwrap().3, 1);
     }
 }
