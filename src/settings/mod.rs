@@ -10,6 +10,7 @@ use input::{
     text_selection_range, write_clipboard_unicode,
 };
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result, HSTRING};
@@ -1873,6 +1874,10 @@ impl SettingsWindow {
         self.monitor_choices = crate::display::monitor_dropdown_choices();
     }
 
+    pub fn invalidate_gpus(&mut self) {
+        self.gpu_choices.clear();
+    }
+
     fn refresh_gpus(&mut self) {
         self.gpu_choices = crate::widgets::gpu_dropdown_choices(&self.dxgi_factory);
     }
@@ -2250,35 +2255,24 @@ impl SettingsWindow {
                 self.apply_calendar_duration_preset(idx);
                 return SettingsAction::None;
             }
-            if kind == DropdownKind::TargetMonitor {
-                if let Some((mon_id, label)) = self.monitor_choices.get(idx) {
-                    if !cfg.target_monitor_id.eq_ignore_ascii_case(mon_id) {
-                        cfg.target_monitor_id = mon_id.clone();
+            if matches!(kind, DropdownKind::TargetMonitor | DropdownKind::ResourceGpu) {
+                let (choices, target_id, log_prefix, empty_tag) =
+                    if kind == DropdownKind::TargetMonitor {
+                        (&self.monitor_choices, &mut cfg.target_monitor_id, "Target monitor", "primary")
+                    } else {
+                        (&self.gpu_choices, &mut cfg.resource_gpu_id, "Resource GPU", "auto")
+                    };
+                if let Some((choice_id, label)) = choices.get(idx) {
+                    if !target_id.eq_ignore_ascii_case(choice_id) {
+                        *target_id = choice_id.clone();
 
                         logger::info(
                             "SETTINGS",
                             &format!(
-                                "Target monitor -> {} ({})",
+                                "{} -> {} ({})",
+                                log_prefix,
                                 label,
-                                if mon_id.is_empty() { "primary" } else { mon_id }
-                            ),
-                        );
-                        return SettingsAction::ConfigChanged;
-                    }
-                }
-                return SettingsAction::None;
-            }
-            if kind == DropdownKind::ResourceGpu {
-                if let Some((gpu_id, label)) = self.gpu_choices.get(idx) {
-                    if !cfg.resource_gpu_id.eq_ignore_ascii_case(gpu_id) {
-                        cfg.resource_gpu_id = gpu_id.clone();
-
-                        logger::info(
-                            "SETTINGS",
-                            &format!(
-                                "Resource GPU -> {} ({})",
-                                label,
-                                if gpu_id.is_empty() { "auto" } else { gpu_id }
+                                if choice_id.is_empty() { empty_tag } else { choice_id }
                             ),
                         );
                         return SettingsAction::ConfigChanged;
@@ -3618,35 +3612,30 @@ impl SettingsWindow {
                 } else {
                     Vec::new()
                 };
-                let dynamic_labels: Vec<String> = if kind == DropdownKind::SmtcSession {
-                    if self.smtc_session_choices.is_empty() {
-                        vec!["暂无活跃会话".to_string()]
-                    } else {
-                        display_order
-                            .iter()
-                            .map(|&i| self.smtc_session_choices[i].1.clone())
-                            .collect()
+                let dynamic_refs: Vec<&str> = match kind {
+                    DropdownKind::SmtcSession => {
+                        if self.smtc_session_choices.is_empty() {
+                            vec!["暂无活跃会话"]
+                        } else {
+                            display_order
+                                .iter()
+                                .map(|&i| self.smtc_session_choices[i].1.as_str())
+                                .collect()
+                        }
                     }
-                } else if kind == DropdownKind::TargetMonitor {
-                    if self.monitor_choices.is_empty() {
-                        vec!["跟随主显示器".to_string()]
-                    } else {
-                        self.monitor_choices
-                            .iter()
-                            .map(|(_, label)| label.clone())
-                            .collect()
+                    DropdownKind::TargetMonitor | DropdownKind::ResourceGpu => {
+                        let (choices, fallback) = if kind == DropdownKind::TargetMonitor {
+                            (&self.monitor_choices, "跟随主显示器")
+                        } else {
+                            (&self.gpu_choices, crate::widgets::GPU_AUTO_LABEL)
+                        };
+                        if choices.is_empty() {
+                            vec![fallback]
+                        } else {
+                            choices.iter().map(|(_, label)| label.as_str()).collect()
+                        }
                     }
-                } else if kind == DropdownKind::ResourceGpu {
-                    if self.gpu_choices.is_empty() {
-                        vec![crate::widgets::GPU_AUTO_LABEL.to_string()]
-                    } else {
-                        self.gpu_choices
-                            .iter()
-                            .map(|(_, label)| label.clone())
-                            .collect()
-                    }
-                } else {
-                    Vec::new()
+                    _ => Vec::new(),
                 };
                 let font_scroll = self.dropdown_scroll.min(self.font_choices.len().saturating_sub(12));
                 let mut font_refs = [""; 12];
@@ -3654,15 +3643,15 @@ impl SettingsWindow {
                 for (slot, name) in font_refs.iter_mut().zip(self.font_choices.iter().skip(font_scroll)) {
                     *slot = name;
                 }
-                let label_refs: Vec<&str> = dynamic_labels.iter().map(String::as_str).collect();
                 let options: &[&str] = if kind == DropdownKind::UiFont {
                     &font_refs[..font_count]
-                } else if kind == DropdownKind::SmtcSession
-                    || kind == DropdownKind::TargetMonitor
-                    || kind == DropdownKind::ResourceGpu
-                    || kind == DropdownKind::UiFont
-                {
-                    &label_refs
+                } else if matches!(
+                    kind,
+                    DropdownKind::SmtcSession
+                        | DropdownKind::TargetMonitor
+                        | DropdownKind::ResourceGpu
+                ) {
+                    &dynamic_refs
                 } else if kind == DropdownKind::LyricTransition {
                     if cfg.dual_line_lyrics {
                         &kind.options()[5..6]
@@ -3696,28 +3685,13 @@ impl SettingsWindow {
                         .unwrap_or(0)
                 } else if kind == DropdownKind::CalendarDuration {
                     self.cal_duration_index()
-                } else if kind == DropdownKind::TargetMonitor {
-                    if cfg.target_monitor_id.is_empty() {
-                        0
+                } else if matches!(kind, DropdownKind::TargetMonitor | DropdownKind::ResourceGpu) {
+                    let (choices, selected_id) = if kind == DropdownKind::TargetMonitor {
+                        (&self.monitor_choices, cfg.target_monitor_id.as_str())
                     } else {
-                        self.monitor_choices
-                            .iter()
-                            .position(|(id, _)| {
-                                !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id)
-                            })
-                            .unwrap_or(usize::MAX)
-                    }
-                } else if kind == DropdownKind::ResourceGpu {
-                    if cfg.resource_gpu_id.is_empty() {
-                        0
-                    } else {
-                        self.gpu_choices
-                            .iter()
-                            .position(|(id, _)| {
-                                !id.is_empty() && id.eq_ignore_ascii_case(&cfg.resource_gpu_id)
-                            })
-                            .unwrap_or(usize::MAX)
-                    }
+                        (&self.gpu_choices, cfg.resource_gpu_id.as_str())
+                    };
+                    dynamic_choice_selected_index(choices, selected_id)
                 } else if kind == DropdownKind::UiFont {
                     if cfg.ui_font_family.is_empty() {
                         0
@@ -4884,16 +4858,16 @@ impl SettingsWindow {
         };
         draw_card(&self.dc, card_mon, theme);
         let r_mon = Rect { x: card_mon.x, y: card_mon.y, w: card_mon.w, h: row_h };
-        let mon_match = if cfg.target_monitor_id.is_empty() {
-            Some("跟随主显示器")
+        let mon_match: Option<Cow<'static, str>> = if cfg.target_monitor_id.is_empty() {
+            Some(Cow::Borrowed("跟随主显示器"))
         } else {
             self.monitor_choices
                 .iter()
                 .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id))
-                .map(|(_, label)| label.as_str())
+                .map(|(_, label)| Cow::Owned(label.clone()))
         };
         let mon_disconnected = !cfg.target_monitor_id.is_empty() && mon_match.is_none();
-        let mon_label = mon_match.unwrap_or("原屏已断开，已切回主屏").to_string();
+        let mon_label = mon_match.unwrap_or(Cow::Borrowed("原屏已断开，已切回主屏"));
         let mon_sub = if mon_disconnected {
             "原选屏幕已断开，已暂切回主屏，重连后自动恢复"
         } else {
@@ -5513,30 +5487,30 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
-        let gpu_match = if cfg.resource_gpu_id.is_empty() {
-            Some(crate::widgets::GPU_AUTO_LABEL)
+        let gpu_match: Option<Cow<'static, str>> = if cfg.resource_gpu_id.is_empty() {
+            Some(Cow::Borrowed(crate::widgets::GPU_AUTO_LABEL))
         } else {
             self.gpu_choices
                 .iter()
                 .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&cfg.resource_gpu_id))
-                .map(|(_, label)| label.as_str())
+                .map(|(_, label)| Cow::Owned(label.clone()))
         };
         let gpu_missing = !cfg.resource_gpu_id.is_empty() && gpu_match.is_none();
-        let gpu_label = gpu_match.unwrap_or("原显卡不可用").to_string();
-        let gpu_sub = if gpu_missing {
-            "原选显卡不可用，已自动切回主力显卡".to_string()
+        let gpu_label = gpu_match.unwrap_or(Cow::Borrowed("原显卡不可用"));
+        let gpu_sub: Cow<'static, str> = if gpu_missing {
+            Cow::Borrowed("原选显卡不可用，已自动切回主力显卡")
         } else if cfg.resource_gpu_id.is_empty() {
             if let Some((_, default_name)) = self.gpu_choices.get(1) {
                 if crate::i18n::is_english() {
-                    format!("Auto-selected: {}", default_name)
+                    Cow::Owned(format!("Auto-selected: {}", default_name))
                 } else {
-                    format!("当前自动选中：{}", default_name)
+                    Cow::Owned(format!("当前自动选中：{}", default_name))
                 }
             } else {
-                "默认自动监控主力显卡，也可手动切换".to_string()
+                Cow::Borrowed("默认自动监控主力显卡，也可手动切换")
             }
         } else {
-            "已手动指定监控显卡，点击右侧重置可恢复自动".to_string()
+            Cow::Borrowed("已手动指定监控显卡，点击右侧重置可恢复自动")
         };
         self.draw_dropdown_row(
             gpu_row, IconKind::Gpu, "监控显卡", &gpu_sub,
@@ -8447,6 +8421,17 @@ fn format_lyric_offset(secs: f32) -> String {
     }
 }
 
+fn dynamic_choice_selected_index(choices: &[(String, String)], selected_id: &str) -> usize {
+    if selected_id.is_empty() {
+        0
+    } else {
+        choices
+            .iter()
+            .position(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(selected_id))
+            .unwrap_or(usize::MAX)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8676,5 +8661,27 @@ mod tests {
         assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::SidebarGrip(WidgetKind::Clock)), false, false), 2);
         assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::SearchInput), false, false), 3);
         assert_eq!(SettingsWindow::cursor_for_control(Some(ControlId::InputWeather(WeatherInputField::CityQuery)), false, false), 3);
+    }
+
+    #[test]
+    fn dynamic_choice_selected_index_handles_default_match_and_missing() {
+        let choices = vec![
+            (String::new(), "自动".to_string()),
+            ("10de:28e0:10000001:01#0".to_string(), "RTX 4060".to_string()),
+            ("8086:46a6:10000001:01#0".to_string(), "Iris Xe".to_string()),
+        ];
+        assert_eq!(dynamic_choice_selected_index(&choices, ""), 0);
+        assert_eq!(
+            dynamic_choice_selected_index(&choices, "10DE:28E0:10000001:01#0"),
+            1
+        );
+        assert_eq!(
+            dynamic_choice_selected_index(&choices, "8086:46a6:10000001:01#0"),
+            2
+        );
+        assert_eq!(
+            dynamic_choice_selected_index(&choices, "missing:id"),
+            usize::MAX
+        );
     }
 }
