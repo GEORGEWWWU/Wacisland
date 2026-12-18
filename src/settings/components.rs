@@ -214,6 +214,26 @@ pub fn draw_text_s(
     });
 }
 
+pub fn draw_text_layout_s(
+    dc: &ID2D1DeviceContext5,
+    layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+    origin: D2D_POINT_2F,
+    bounds: Rect,
+    color: D2D1_COLOR_F,
+) {
+    unsafe {
+        with_brush(dc, color, bounds, 1.0, |br| {
+            let rt: &ID2D1RenderTarget = dc;
+            rt.DrawTextLayout(
+                origin,
+                layout,
+                br,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        });
+    }
+}
+
 pub fn draw_card(dc: &ID2D1DeviceContext5, rect: Rect, theme: &Theme) {
     fill_rr(dc, rect, 8.0, theme.card_bg);
 }
