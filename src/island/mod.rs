@@ -1379,6 +1379,21 @@ impl IslandWindow {
         if blocked != self.fullscreen_blocked { self.fullscreen_blocked = blocked; self.dirty = true; }
         if game_active != self.game_mode_active {
             self.game_mode_active = game_active;
+            if game_active {
+                if self.dragging_seek {
+                    unsafe { let _ = ReleaseCapture(); }
+                    self.dragging_seek = false;
+                }
+                self.seek_preview = None;
+                self.hover_target = HitTarget::None;
+                self.pressed_target = HitTarget::None;
+                self.pointer_inside_pill = false;
+                self.hover_enter_at = None;
+                self.hover_leave_at = None;
+                self.expand_hover_bridge = None;
+                self.collapse_cursor_anchor = None;
+                self.set_expanded(false);
+            }
             let (exe, reason) = self.game_mode_detector.last_match();
             logger::info("ISLAND", &if game_active { format!("Game mode passthrough activated (exe={exe}, reason={reason})") } else { "Game mode passthrough deactivated".into() });
             self.dirty = true;

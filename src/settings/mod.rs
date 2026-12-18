@@ -210,7 +210,7 @@ impl DropdownKind {
             Self::IslandPosition => &["顶部", "底部", "屏幕左边", "屏幕右边"],
             Self::TargetMonitor => &["跟随主显示器"],
             Self::SmtcSession => &["暂无活跃会话"],
-            Self::FullscreenBehavior => &["关闭", "游戏模式", "全部隐藏"],
+            Self::FullscreenBehavior => &["不隐藏", "游戏模式", "全部隐藏"],
             Self::GameProcessPicker => &["暂无可用窗口"],
             Self::LyricSourceMode => &["自动选择", "手动选择"],
             Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB", "酷狗音乐", "酷我音乐"],
@@ -2256,9 +2256,13 @@ impl SettingsWindow {
             }
             if kind == DropdownKind::GameProcessPicker {
                 if let Some((exe, _)) = self.running_window_choices.get(idx) {
+                    let prev = cfg.game_mode_processes.clone();
                     let added = crate::config::toggle_game_process_in_list(&mut cfg.game_mode_processes, exe);
-                    logger::info("SETTINGS", &format!("Game mode process {} -> {exe}", if added { "added" } else { "removed" }));
-                    return SettingsAction::ConfigChanged;
+                    if cfg.game_mode_processes != prev {
+                        logger::info("SETTINGS", &format!("Game mode process {} -> {exe}", if added { "added" } else { "removed" }));
+                        return SettingsAction::ConfigChanged;
+                    }
+                    return SettingsAction::None;
                 }
                 self.open_dropdown = None; return SettingsAction::None;
             }
@@ -2340,7 +2344,7 @@ impl SettingsWindow {
                 } else if kind == DropdownKind::ResourceGpu {
                     self.refresh_gpus();
                 } else if kind == DropdownKind::GameProcessPicker {
-                    self.running_window_choices = crate::desktop::enumerate_running_window_processes();
+                    self.running_window_choices = crate::desktop::enumerate_running_window_processes(&cfg.game_mode_processes);
                 } else if kind == DropdownKind::UiFont {
                     if self.font_choices.is_empty() { self.refresh_fonts(cfg); }
                     let selected = if cfg.ui_font_family.is_empty() {
@@ -2579,7 +2583,16 @@ impl SettingsWindow {
             }
             ControlId::ResetParam(field) => {
                 if field.reset(cfg) {
-
+                    if field == ResetField::HideInFullscreen
+                        && cfg.fullscreen_behavior != FullscreenBehavior::GameMode
+                    {
+                        if self.focused_input == Some(WeatherInputField::GameModeProcesses) {
+                            self.focused_input = None;
+                        }
+                        if matches!(self.open_dropdown, Some((DropdownKind::GameProcessPicker, _))) {
+                            self.open_dropdown = None;
+                        }
+                    }
                     logger::info("SETTINGS", &format!("Reset parameter {:?}", field));
                     return SettingsAction::ConfigChanged;
                 }
@@ -3981,7 +3994,7 @@ impl SettingsWindow {
         for (i, (icon, title, description, control, reset, enabled)) in rows.into_iter().enumerate() {
             if i == 2 {
                 let fs_row = Rect { y: card.y + row_h * cur_row, h: row_h, ..card };
-                self.draw_dropdown_row(fs_row, IconKind::Fullscreen, "全屏时隐藏", "关闭、游戏模式自动忽略鼠标或全屏全部隐藏", DropdownKind::FullscreenBehavior, DropdownKind::FullscreenBehavior.options()[DropdownKind::FullscreenBehavior.selected_index(cfg)], Some(ResetField::HideInFullscreen), None, cfg, theme);
+                self.draw_dropdown_row(fs_row, IconKind::Fullscreen, "全屏时隐藏", "不隐藏、游戏模式自动忽略鼠标或全屏全部隐藏", DropdownKind::FullscreenBehavior, DropdownKind::FullscreenBehavior.options()[DropdownKind::FullscreenBehavior.selected_index(cfg)], Some(ResetField::HideInFullscreen), None, cfg, theme);
                 cur_row += 1.0;
                 if is_game_mode {
                     let proc_row = Rect { y: card.y + row_h * cur_row, h: row_h, ..card };

@@ -1,5 +1,6 @@
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::OnceLock;
 
 use windows::core::{s, Result, PCWSTR};
 use windows::Win32::Foundation::{
@@ -33,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSENDCHANGING, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
     WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
 };
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClipCursor, GetWindowTextW, IsZoomed, GWL_STYLE, WS_CAPTION, WS_THICKFRAME};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClipCursor, GetWindowTextW, IsZoomed, GWL_STYLE, GW_OWNER, WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME};
 
 pub const WM_APP_ZORDER_SYNC: u32 = 0x8000 + 206;
 
@@ -211,10 +212,10 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
 }
 
 #[derive(Default)]
-pub struct GameModeDetector { cached_hwnd: isize, cached_pid: u32, cached_exe: String, last_reason: &'static str }
+pub struct GameModeDetector { cached_hwnd: isize, cached_pid: u32, cached_exe: String, cached_non_game: bool, last_reason: &'static str }
 
 impl GameModeDetector {
-    pub fn clear_cache(&mut self) { self.cached_hwnd = 0; self.cached_pid = 0; self.cached_exe.clear(); self.last_reason = ""; }
+    pub fn clear_cache(&mut self) { self.cached_hwnd = 0; self.cached_pid = 0; self.cached_exe.clear(); self.cached_non_game = false; self.last_reason = ""; }
     pub fn last_match(&self) -> (&str, &'static str) { (&self.cached_exe, self.last_reason) }
 
     /// 兩層前景遊戲偵測：層 2 命中使用者名單即啟用；層 1 偵測獨佔 D3D 或非最大化無邊框全螢幕（排除常見非遊戲軟體）。
@@ -229,15 +230,16 @@ impl GameModeDetector {
             if self.cached_hwnd != fg.0 as isize || self.cached_pid != pid {
                 self.cached_hwnd = fg.0 as isize; self.cached_pid = pid; self.cached_exe.clear();
                 query_process_exe_basename(pid, &mut self.cached_exe, true);
+                self.cached_non_game = is_non_game_fullscreen_exe(&self.cached_exe);
             }
             let exe = self.cached_exe.as_str();
             if !exe.is_empty() && crate::config::matches_game_process_list(custom_processes, exe) { self.last_reason = "custom_list"; return true; }
             let (island_mon, fg_mon) = (MonitorFromWindow(island, MONITOR_DEFAULTTONULL), MonitorFromWindow(fg, MONITOR_DEFAULTTONULL));
             if island_mon.is_invalid() || island_mon != fg_mon || is_maximized_framed_style(IsZoomed(fg).as_bool(), GetWindowLongW(fg, GWL_STYLE) as u32) { return false; }
-            let non_game = is_non_game_fullscreen_exe(exe);
-            if SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) {
-                if !non_game { self.last_reason = "d3d_fullscreen"; return true; }
-                return false;
+            let non_game = self.cached_non_game;
+            if !non_game && SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) {
+                self.last_reason = "d3d_fullscreen";
+                return true;
             }
             let (mut info, mut frame) = (MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() }, RECT::default());
             let ok_frame = DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut frame as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_ok() || GetWindowRect(fg, &mut frame).is_ok();
@@ -260,23 +262,113 @@ unsafe fn is_shell_or_cloaked_window(hwnd: HWND) -> bool {
         || (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok() && cloaked != 0)
 }
 
-fn query_process_exe_basename(pid: u32, out: &mut String, lowercase: bool) {
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return; };
-        let (mut buf, mut len) = ([0u16; 260], 260u32);
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(h);
-        if !ok || len == 0 { return; }
-        let slice = &buf[..len as usize];
-        let start = slice.iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16).map_or(0, |i| i + 1);
-        for c in std::char::decode_utf16(slice[start..].iter().copied()).flatten() { out.push(if lowercase { c.to_ascii_lowercase() } else { c }); }
+#[repr(C)]
+struct NtUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: *mut core::ffi::c_void,
+    image_name: NtUnicodeString,
+}
+
+type NtQuerySystemInformationFn = unsafe extern "system" fn(
+    u32,
+    *mut core::ffi::c_void,
+    u32,
+    *mut u32,
+) -> i32;
+
+/// 透過 ntdll `NtQuerySystemInformation(SystemProcessIdInformation = 88)` 免開啟進程句柄取得映像路徑，
+/// 相容內核反作弊（EAC / Vanguard / BattlEye 等 PPL）保護的遊戲進程。
+unsafe fn query_process_image_via_ntdll(pid: u32, buf: &mut [u16]) -> usize {
+    const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
+    static NT_QUERY_FN: OnceLock<Option<NtQuerySystemInformationFn>> = OnceLock::new();
+    let Some(nt_query) = *NT_QUERY_FN.get_or_init(|| {
+        GetModuleHandleA(s!("ntdll.dll"))
+            .ok()
+            .and_then(|m| GetProcAddress(m, s!("NtQuerySystemInformation")))
+            .map(|f| std::mem::transmute::<_, NtQuerySystemInformationFn>(f))
+    }) else {
+        return 0;
+    };
+    let mut info = SystemProcessIdInformation {
+        process_id: pid as usize as *mut core::ffi::c_void,
+        image_name: NtUnicodeString {
+            length: 0,
+            maximum_length: (buf.len() * 2).min(u16::MAX as usize) as u16,
+            buffer: buf.as_mut_ptr(),
+        },
+    };
+    let mut ret_len = 0u32;
+    let status = nt_query(
+        SYSTEM_PROCESS_ID_INFORMATION,
+        (&mut info as *mut SystemProcessIdInformation).cast(),
+        std::mem::size_of::<SystemProcessIdInformation>() as u32,
+        &mut ret_len,
+    );
+    if status >= 0 && info.image_name.length > 0 {
+        ((info.image_name.length as usize) / 2).min(buf.len())
+    } else {
+        0
     }
 }
 
-pub fn enumerate_running_window_processes() -> Vec<(String, String)> {
+fn push_basename_from_utf16(slice: &[u16], out: &mut String, lowercase: bool) {
+    if slice.is_empty() { return; }
+    let start = slice.iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16).map_or(0, |i| i + 1);
+    for c in std::char::decode_utf16(slice[start..].iter().copied()).flatten() {
+        out.push(if lowercase { c.to_ascii_lowercase() } else { c });
+    }
+}
+
+fn query_process_exe_basename(pid: u32, out: &mut String, lowercase: bool) {
+    unsafe {
+        let mut buf = [0u16; 1024];
+        let mut len = 0usize;
+        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut qlen = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut qlen).is_ok();
+            let _ = CloseHandle(h);
+            if ok && qlen > 0 {
+                len = (qlen as usize).min(buf.len());
+            }
+        }
+        if len == 0 {
+            len = query_process_image_via_ntdll(pid, &mut buf);
+        }
+        if len > 0 {
+            push_basename_from_utf16(&buf[..len], out, lowercase);
+        }
+    }
+}
+
+fn sort_and_truncate_window_processes(items: &mut Vec<(String, String)>, custom_processes: &str) {
+    items.sort_by(|a, b| {
+        let a_in = crate::config::matches_game_process_list(custom_processes, &a.0);
+        let b_in = crate::config::matches_game_process_list(custom_processes, &b.0);
+        let a_lower = a.0.to_ascii_lowercase();
+        let b_lower = b.0.to_ascii_lowercase();
+        let a_non_game = is_non_game_fullscreen_exe(&a_lower);
+        let b_non_game = is_non_game_fullscreen_exe(&b_lower);
+        (!a_in, a_non_game, a_lower).cmp(&(!b_in, b_non_game, b_lower))
+    });
+    items.truncate(16);
+}
+
+pub fn enumerate_running_window_processes(custom_processes: &str) -> Vec<(String, String)> {
     const IGNORED: &[&str] = &["explorer.exe", "applicationframehost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "textinputhost.exe", "lockapp.exe", "systemsettings.exe"];
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if !IsWindowVisible(hwnd).as_bool() || is_shell_or_cloaked_window(hwnd) { return BOOL(1); }
+        if !IsWindowVisible(hwnd).as_bool()
+            || (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) != 0
+            || GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid())
+            || is_shell_or_cloaked_window(hwnd)
+        {
+            return BOOL(1);
+        }
         let (mut pid, mut tbuf) = (0u32, [0u16; 96]);
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let tlen = GetWindowTextW(hwnd, &mut tbuf);
@@ -294,8 +386,7 @@ pub fn enumerate_running_window_processes() -> Vec<(String, String)> {
     }
     let mut items: Vec<(String, String)> = Vec::new();
     unsafe { let _ = EnumWindows(Some(enum_proc), LPARAM((&mut items as *mut Vec<(String, String)>) as isize)); }
-    items.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-    items.truncate(16);
+    sort_and_truncate_window_processes(&mut items, custom_processes);
     items
 }
 
@@ -792,5 +883,38 @@ mod tests {
         assert!(is_maximized_framed_style(true, WS_CAPTION.0) && is_maximized_framed_style(true, WS_THICKFRAME.0) && !is_maximized_framed_style(false, WS_CAPTION.0 | WS_THICKFRAME.0) && !is_maximized_framed_style(true, 0x8000_0000) && !is_maximized_framed_style(true, 0x0080_0000));
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         assert!(!is_cursor_strictly_confined(mon, mon) && is_cursor_strictly_confined(RECT { left: 100, top: 100, right: 1820, bottom: 980 }, mon) && !is_cursor_strictly_confined(RECT { left: -1920, top: 0, right: 1920, bottom: 1080 }, mon));
+    }
+
+    #[test]
+    fn ntdll_process_image_and_window_priority_sort_work() {
+        let mut buf = [0u16; 1024];
+        let len = unsafe { query_process_image_via_ntdll(std::process::id(), &mut buf) };
+        let mut nt_exe = String::new();
+        push_basename_from_utf16(&buf[..len], &mut nt_exe, true);
+        assert!(nt_exe.ends_with(".exe"), "ntdll basename should end with .exe, got {nt_exe:?}");
+
+        let mut items: Vec<(String, String)> = (0..18)
+            .map(|i| {
+                let exe = match i {
+                    0 => "chrome.exe".to_string(),
+                    1 => "discord.exe".to_string(),
+                    2 => "code.exe".to_string(),
+                    3 => "steam.exe".to_string(),
+                    4 => "Valorant.exe".to_string(),
+                    5 => "ZzzGame.exe".to_string(),
+                    6 => "spotify.exe".to_string(),
+                    _ => format!("app{i:02}.exe"),
+                };
+                (exe.clone(), exe)
+            })
+            .collect();
+        sort_and_truncate_window_processes(&mut items, "chrome.exe");
+        assert_eq!(items.len(), 16);
+        assert_eq!(items[0].0, "chrome.exe");
+        assert!(items.iter().any(|(e, _)| e == "Valorant.exe"));
+        assert!(items.iter().any(|(e, _)| e == "ZzzGame.exe"));
+        let val_pos = items.iter().position(|(e, _)| e == "Valorant.exe").unwrap();
+        let disc_pos = items.iter().position(|(e, _)| e == "discord.exe").unwrap();
+        assert!(val_pos < disc_pos);
     }
 }

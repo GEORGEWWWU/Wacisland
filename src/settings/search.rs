@@ -11,7 +11,7 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "性能模式",
         "降低刷新率并关闭复杂特效，更省电省资源",
     ),
-    (SettingsTab::General, "全屏时隐藏", "关闭、游戏模式自动忽略鼠标或全屏全部隐藏"),
+    (SettingsTab::General, "全屏时隐藏", "不隐藏、游戏模式自动忽略鼠标或全屏全部隐藏"),
     (SettingsTab::General, "游戏进程名单", "全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加"),
     (
         SettingsTab::General,

@@ -86,6 +86,7 @@ const ZH_TW_PHRASES: &[(&str, &str)] = &[
     ("刷新", "更新"), ("链接", "連結"), ("游戏", "遊戲"), ("缓存", "快取"), ("支持", "支援"), ("交互", "互動"),
     ("程序", "程式"), ("源码", "原始碼"), ("实时", "即時"), ("当前", "目前"), ("后台", "背景"), ("搜索", "搜尋"),
     ("设备", "裝置"), ("组件", "元件"), ("菜单", "選單"), ("回车", "Enter"), ("保存", "儲存"), ("打开", "開啟"),
+    ("识别", "辨識"),
 ];
 
 fn to_zh_tw(s: &str) -> Cow<'_, str> {
@@ -332,6 +333,8 @@ const DICT: &[(&str, &str)] = &[
     ("上滑位移 + 逐字滑入滑出", "Slide + Word"),
     ("下班", "Off Work"),
     ("不交互", "Non-interactive"),
+    ("不隐藏", "Off"),
+    ("不隐藏、游戏模式自动忽略鼠标或全屏全部隐藏", "Off, Game Mode click-through, or Hide All"),
     ("专注", "Focus"),
     ("专注中", "Focusing"),
     ("专注完成", "Focus Complete"),
@@ -388,7 +391,6 @@ const DICT: &[(&str, &str)] = &[
     ("全部隐藏", "Hide All"),
     ("六", "Sa"),
     ("关闭", "Close"),
-    ("关闭、游戏模式自动忽略鼠标或全屏全部隐藏", "Off, Game Mode click-through, or Hide All"),
     ("关闭后悬停或点击只展开媒体或待机卡片", "Off = expand media/idle only"),
     ("关闭后拖出文件默认改为复制，保留原位置文件不动", "Off = copy instead of move"),
     ("其他设置", "Other Settings"),
@@ -1072,6 +1074,7 @@ mod tests {
         assert_eq!(tr("已断开电源"), "Unplugged");
         assert_eq!(tr("电量不足"), "Low battery");
         assert_eq!(tr("Wacisland 初始化失败："), "Wacisland failed to initialize:");
+        assert_eq!(tr("不隐藏"), "Off");
         assert_eq!(tr("ASCII unchanged"), "ASCII unchanged");
 
         set_language(AppLanguage::ZhTw);
@@ -1090,6 +1093,7 @@ mod tests {
         assert_eq!(to_zh_tw("在灵动岛上实时查看处理器、显卡和内存占用"), "在靈動島上即時查看處理器、顯示卡和記憶體占用");
         assert_eq!(to_zh_tw("关闭后拖出文件默认改为复制，展开可查看月历"), "關閉後拖出檔案預設改為複製，展開可查看月曆");
         assert_eq!(to_zh_tw("剪贴板点击自动粘贴 · 3 公里 · 周一"), "剪貼簿點擊自動貼上 · 3 公里 · 週一");
+        assert_eq!(to_zh_tw("全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加"), "全螢幕遊戲預設自動生效；僅在視窗化或辨識失效時再勾選添加");
         assert!(matches!(to_zh_tw("23° · 100%"), Cow::Borrowed(_)));
     }
 }

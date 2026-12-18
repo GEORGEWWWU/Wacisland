@@ -945,7 +945,14 @@ pub fn toggle_game_process_in_list(list: &mut String, exe_name: &str) -> bool {
     for e in list.split([',', '，', ';', '；', '\n', '\r']).map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()) {
         if exe_stem(e).eq_ignore_ascii_case(stem) { removed = true; } else { kept.push(e.to_string()); }
     }
-    if !removed { kept.push(target.to_string()); }
+    if !removed {
+        let current_chars: usize = kept.iter().map(|s| s.chars().count()).sum::<usize>() + kept.len().saturating_sub(1) * 2;
+        let added_chars = target.chars().count() + if kept.is_empty() { 0 } else { 2 };
+        if current_chars + added_chars > 512 {
+            return false;
+        }
+        kept.push(target.to_string());
+    }
     *list = kept.join(", ");
     !removed
 }
@@ -1221,6 +1228,9 @@ mod tests {
         assert!(parsed.fullscreen_behavior == FullscreenBehavior::GameMode && ["genshinimpact.exe", "League of Legends.exe", "hd-player.exe", "VALORANT.EXE"].iter().all(|e| matches_game_process_list(&parsed.game_mode_processes, e)) && !matches_game_process_list(&parsed.game_mode_processes, "chrome.exe"));
         let mut list = String::new();
         assert!(toggle_game_process_in_list(&mut list, "StarRail.exe") && toggle_game_process_in_list(&mut list, "HD-Player.exe") && list == "StarRail.exe, HD-Player.exe" && !toggle_game_process_in_list(&mut list, "starrail.exe") && list == "HD-Player.exe");
+        let mut long_list = "x".repeat(505);
+        assert!(!toggle_game_process_in_list(&mut long_list, "Valorant.exe"));
+        assert_eq!(long_list.chars().count(), 505);
         cfg.game_mode_processes = "a".repeat(600); cfg.sanitize(); assert_eq!(cfg.game_mode_processes.len(), 512);
     }
 
