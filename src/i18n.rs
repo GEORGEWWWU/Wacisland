@@ -86,6 +86,7 @@ const ZH_TW_PHRASES: &[(&str, &str)] = &[
     ("刷新", "更新"), ("链接", "連結"), ("游戏", "遊戲"), ("缓存", "快取"), ("支持", "支援"), ("交互", "互動"),
     ("程序", "程式"), ("源码", "原始碼"), ("实时", "即時"), ("当前", "目前"), ("后台", "背景"), ("搜索", "搜尋"),
     ("设备", "裝置"), ("组件", "元件"), ("菜单", "選單"), ("回车", "Enter"), ("保存", "儲存"), ("打开", "開啟"),
+    ("识别", "辨識"),
 ];
 
 fn to_zh_tw(s: &str) -> Cow<'_, str> {
@@ -332,6 +333,8 @@ const DICT: &[(&str, &str)] = &[
     ("上滑位移 + 逐字滑入滑出", "Slide + Word"),
     ("下班", "Off Work"),
     ("不交互", "Non-interactive"),
+    ("不隐藏", "Off"),
+    ("不隐藏、游戏模式自动忽略鼠标或全屏全部隐藏", "Off, Game Mode click-through, or Hide All"),
     ("专注", "Focus"),
     ("专注中", "Focusing"),
     ("专注完成", "Focus Complete"),
@@ -381,9 +384,11 @@ const DICT: &[(&str, &str)] = &[
     ("停止闹钟", "Stop Alarm"),
     ("全天", "All Day"),
     ("全屏时隐藏", "Hide in Fullscreen"),
+    ("全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加", "Auto for fullscreen; only add if windowed or undetected"),
     ("全屏看视频或玩游戏时自动隐藏，退出后恢复", "Hide during fullscreen apps"),
     ("全景波形", "Panoramic Graph"),
     ("全部", "All"),
+    ("全部隐藏", "Hide All"),
     ("六", "Sa"),
     ("关闭", "Close"),
     ("关闭后悬停或点击只展开媒体或待机卡片", "Off = expand media/idle only"),
@@ -523,6 +528,7 @@ const DICT: &[(&str, &str)] = &[
     ("天气源需要 API Key", "API Key Required"),
     ("天气监控", "Weather"),
     ("奥克兰", "Auckland"),
+    ("如 GenshinImpact.exe, hd-player.exe", "e.g. GenshinImpact.exe, hd-player.exe"),
     ("媒体与待机", "Media & Idle"),
     ("孟买", "Mumbai"),
     ("定位城市", "Location City"),
@@ -706,6 +712,7 @@ const DICT: &[(&str, &str)] = &[
     ("暂停或停止播放时自动隐藏，继续播放后恢复", "Hide when paused or stopped"),
     ("暂无世界时钟，点击右上角 + 城市 添加", "No clocks. Click + City above."),
     ("暂无分段记录", "No laps recorded"),
+    ("暂无可用窗口", "No available windows"),
     ("暂无固定条目", "No pinned items"),
     ("暂无图片记录", "No image items"),
     ("暂无密码 / 验证码记录", "No codes or passwords"),
@@ -797,6 +804,8 @@ const DICT: &[(&str, &str)] = &[
     ("清空", "Clear"),
     ("清脆", "Crisp"),
     ("温哥华", "Vancouver"),
+    ("游戏模式", "Game Mode"),
+    ("游戏进程名单", "Game Processes"),
     ("湿度", "Humidity"),
     ("湿度 + 风速", "Humidity + Wind"),
     ("源码仓库", "Source Repo"),
@@ -986,6 +995,7 @@ const DICT: &[(&str, &str)] = &[
     ("选择灵动岛停靠在屏幕顶部、底部或左右两侧", "Dock at top, bottom, left, or right"),
     ("选择灵动岛所在屏幕", "Choose display for the island"),
     ("选择灵动岛显示在哪一块屏幕上", "Pick which screen shows the island"),
+    ("选择窗口", "Pick App"),
     ("逐句轮播", "Line Carousel"),
     ("逐字歌词", "Word-by-Word"),
     ("逐时天气卡", "Hourly"),
@@ -1064,6 +1074,7 @@ mod tests {
         assert_eq!(tr("已断开电源"), "Unplugged");
         assert_eq!(tr("电量不足"), "Low battery");
         assert_eq!(tr("Wacisland 初始化失败："), "Wacisland failed to initialize:");
+        assert_eq!(tr("不隐藏"), "Off");
         assert_eq!(tr("ASCII unchanged"), "ASCII unchanged");
 
         set_language(AppLanguage::ZhTw);
@@ -1082,6 +1093,7 @@ mod tests {
         assert_eq!(to_zh_tw("在灵动岛上实时查看处理器、显卡和内存占用"), "在靈動島上即時查看處理器、顯示卡和記憶體占用");
         assert_eq!(to_zh_tw("关闭后拖出文件默认改为复制，展开可查看月历"), "關閉後拖出檔案預設改為複製，展開可查看月曆");
         assert_eq!(to_zh_tw("剪贴板点击自动粘贴 · 3 公里 · 周一"), "剪貼簿點擊自動貼上 · 3 公里 · 週一");
+        assert_eq!(to_zh_tw("全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加"), "全螢幕遊戲預設自動生效；僅在視窗化或辨識失效時再勾選添加");
         assert!(matches!(to_zh_tw("23° · 100%"), Cow::Borrowed(_)));
     }
 }
