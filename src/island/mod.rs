@@ -3639,6 +3639,16 @@ impl IslandWindow {
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
             && self.motion_enabled;
+        let on_battery_card = !side_mode
+            && self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Battery);
+        if !on_battery_card {
+            self.renderer.reset_battery_marquee();
+        }
+        let battery_marquee_active = on_battery_card
+            && self.motion_enabled
+            && self.renderer.battery_marquee_needed();
         let ambient_playing = (media.has_session
             && media.is_playing
             && (cfg.show_visualizer
@@ -3646,7 +3656,8 @@ impl IslandWindow {
                 || (self.expanded && media.has_timeline())))
             || self.xiaoyu.is_visible()
             || side_scroll_active
-            || weather_vfx_active;
+            || weather_vfx_active
+            || battery_marquee_active;
 
         let canvas_shrink_due = self
             .canvas_shrink_eligible_at

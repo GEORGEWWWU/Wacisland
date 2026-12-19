@@ -541,6 +541,17 @@ const DEVPKEY_DEVICE_CONTAINER_ID: DevPropKey = DevPropKey {
     pid: 2,
 };
 
+// DEVPKEY_Bluetooth_DeviceAddress = {2BD67D8B-8BEB-48D5-87E0-6CDA3428040A}, 1 (DEVPROP_TYPE_STRING)
+const DEVPKEY_BLUETOOTH_DEVICE_ADDRESS: DevPropKey = DevPropKey {
+    fmtid: Guid {
+        data1: 0x2BD6_7D8B,
+        data2: 0x8BEB,
+        data3: 0x48D5,
+        data4: [0x87, 0xE0, 0x6C, 0xDA, 0x34, 0x28, 0x04, 0x0A],
+    },
+    pid: 1,
+};
+
 #[link(name = "setupapi")]
 extern "system" {
     fn SetupDiGetClassDevsW(
@@ -638,6 +649,68 @@ fn is_valid_bt_container_id(g: &[u8; 16]) -> bool {
     *g != [0u8; 16] && *g != BASE_CONTAINER_ID
 }
 
+fn parse_bt_mac_utf16(wide: &[u16]) -> Option<[u8; 12]> {
+    let mut out = [0u8; 12];
+    let mut len = 0usize;
+    let mut any_nonzero = false;
+    for &wc in wide {
+        if wc == 0 {
+            break;
+        }
+        if wc <= 0x7F && (wc as u8).is_ascii_hexdigit() {
+            if len >= 12 {
+                return None;
+            }
+            let lc = (wc as u8).to_ascii_lowercase();
+            if lc != b'0' {
+                any_nonzero = true;
+            }
+            out[len] = lc;
+            len += 1;
+        }
+    }
+    (len == 12 && any_nonzero).then_some(out)
+}
+
+fn read_bt_mac_key(hdev: isize, info: &SpDevInfoData) -> Option<[u8; 12]> {
+    let mut prop_type = 0u32;
+    let mut buf = [0u16; 32];
+    let ok = unsafe {
+        SetupDiGetDevicePropertyW(
+            hdev,
+            info,
+            &DEVPKEY_BLUETOOTH_DEVICE_ADDRESS,
+            &mut prop_type,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 2) as u32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    parse_bt_mac_utf16(&buf)
+}
+
+/// 判斷藍牙電量候選節點是否在線：
+/// Windows 下 HFP 電量節點（Hands-Free AG/HF）在耳機或手機已連線時自身常回報
+/// DEVPKEY_Device_IsConnected=false，而同 ContainerId 或同 MAC 的主藍牙節點／音訊端點為 true；
+/// 僅當節點自身與同容器／同 MAC 全數未連線時，才視為離線歷史電量快取並過濾。
+fn resolve_bluetooth_online(
+    is_conn: Option<bool>,
+    cid_online: Option<bool>,
+    mac_online: Option<bool>,
+) -> bool {
+    if is_conn == Some(true) || cid_online == Some(true) || mac_online == Some(true) {
+        return true;
+    }
+    if is_conn == Some(false) || cid_online == Some(false) || mac_online == Some(false) {
+        return false;
+    }
+    true
+}
+
 fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     let mut out = Vec::new();
     let hdev = unsafe {
@@ -654,6 +727,7 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
 
     let mut candidates = Vec::new();
     let mut cid_connected: HashMap<[u8; 16], bool> = HashMap::new();
+    let mut mac_connected: HashMap<[u8; 12], bool> = HashMap::new();
 
     let mut idx = 0u32;
     loop {
@@ -669,14 +743,20 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
         idx += 1;
 
         let is_conn = read_dev_prop_bytes::<1>(hdev, &info, &DEVPKEY_DEVICE_IS_CONNECTED).map(|b| b[0] != 0);
-        let cid = is_conn.and_then(|conn| {
-            let g = read_dev_prop_bytes::<16>(hdev, &info, &DEVPKEY_DEVICE_CONTAINER_ID)?;
-            if !is_valid_bt_container_id(&g) {
-                return None;
+        let mut cid = None;
+        let mut mac = None;
+        if let Some(conn) = is_conn {
+            if let Some(g) = read_dev_prop_bytes::<16>(hdev, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
+                .filter(is_valid_bt_container_id)
+            {
+                cid_connected.entry(g).and_modify(|v| *v |= conn).or_insert(conn);
+                cid = Some(g);
             }
-            cid_connected.entry(g).and_modify(|v| *v |= conn).or_insert(conn);
-            Some(g)
-        });
+            if let Some(m) = read_bt_mac_key(hdev, &info) {
+                mac_connected.entry(m).and_modify(|v| *v |= conn).or_insert(conn);
+                mac = Some(m);
+            }
+        }
 
         if let Some([batt]) = read_dev_prop_bytes::<1>(hdev, &info, &DEVPKEY_BLUETOOTH_BATTERY) {
             if batt <= 100 {
@@ -684,10 +764,11 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
                     read_dev_prop_bytes::<16>(hdev, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
                         .filter(is_valid_bt_container_id)
                 });
+                let mac = mac.or_else(|| read_bt_mac_key(hdev, &info));
                 let raw_name = read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_FRIENDLYNAME)
                     .or_else(|| read_dev_prop_string(hdev, &info, &DEVPKEY_DEVICE_DESC))
                     .unwrap_or_else(|| "蓝牙设备".to_string());
-                candidates.push((info.dev_inst, raw_name, batt, is_conn, cid));
+                candidates.push((info.dev_inst, raw_name, batt, is_conn, cid, mac));
             }
         }
     }
@@ -696,12 +777,10 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
         let _ = SetupDiDestroyDeviceInfoList(hdev);
     }
 
-    for (dev_inst, raw_name, batt, is_conn, cid) in candidates {
-        let online = match is_conn {
-            Some(c) => c,
-            None => cid.and_then(|g| cid_connected.get(&g).copied()).unwrap_or(true),
-        };
-        if !online {
+    for (dev_inst, raw_name, batt, is_conn, cid, mac) in candidates {
+        let cid_online = cid.and_then(|g| cid_connected.get(&g).copied());
+        let mac_online = mac.and_then(|m| mac_connected.get(&m).copied());
+        if !resolve_bluetooth_online(is_conn, cid_online, mac_online) {
             continue;
         }
         let kind = infer_device_kind(&raw_name, 0, 0);
@@ -1929,6 +2008,22 @@ mod tests {
         assert!(!is_valid_bt_container_id(&[0u8; 16]));
         assert!(!is_valid_bt_container_id(&[0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]));
         assert!(is_valid_bt_container_id(&[1u8; 16]));
+        let mac_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0:A3:F2:F8:5C:C9")), Some(*b"b0a3f2f85cc9"));
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("882F92C2A67C")), Some(*b"882f92c2a67c"));
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("000000000000")), None);
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("bad")), None);
+
+        // HFP 子節點為 false 但同 ContainerId 或同 MAC 已有節點在線時，必須判定為在線
+        assert!(resolve_bluetooth_online(Some(false), Some(true), Some(false)));
+        assert!(resolve_bluetooth_online(Some(false), Some(false), Some(true)));
+        assert!(resolve_bluetooth_online(Some(true), Some(false), Some(false)));
+        // 整個裝置容器與 MAC 均未連線時，必須過濾離線電量快取
+        assert!(!resolve_bluetooth_online(Some(false), Some(false), Some(false)));
+        assert!(!resolve_bluetooth_online(Some(false), None, None));
+        assert!(!resolve_bluetooth_online(None, Some(false), None));
+        // 舊系統完全不提供 IsConnected 時保守顯示
+        assert!(resolve_bluetooth_online(None, None, None));
 
         let snap = BatterySnapshot {
             devices: vec![

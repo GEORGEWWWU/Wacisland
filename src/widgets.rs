@@ -2406,6 +2406,7 @@ pub struct WidgetRenderer {
     fmt_exp_hdr_bold: IDWriteTextFormat,
     fmt_exp_right_sub: IDWriteTextFormat,
     fmt_exp_tiny_center: IDWriteTextFormat,
+    fmt_exp_tiny_scroll: IDWriteTextFormat,
     fmt_exp_tiny_left: IDWriteTextFormat,
     fmt_exp_sub: IDWriteTextFormat,
     fmt_exp_center: IDWriteTextFormat,
@@ -2423,6 +2424,10 @@ pub struct WidgetRenderer {
     file_relay_icons: std::cell::RefCell<std::collections::HashMap<String, Option<ID2D1Bitmap1>>>,
     /// 天氣特效切換平滑插值狀態（0.45s smoothstep）。
     weather_vfx_tr: std::cell::Cell<crate::weather_vfx::WeatherTransition>,
+    /// 電量展開卡片名稱跑馬燈是否需要持續驅動幀定時器。
+    battery_marquee_needed: std::cell::Cell<bool>,
+    /// 電量展開卡片名稱跑馬燈起跑基準：(start_anim_time, scroll_offset, battery_revision)。
+    battery_marquee_origin: std::cell::Cell<Option<(f32, usize, u64)>>,
 
     ring_arcs: [CachedArc; 3],
     txt_res_val: [CachedText; 3],
@@ -2541,6 +2546,14 @@ impl WidgetRenderer {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true,
         )?;
+        let fmt_exp_tiny_scroll = gpu.create_text_format(
+            font,
+            10.2,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
         let fmt_exp_tiny_left = gpu.create_text_format(
             font,
             10.5,
@@ -2629,6 +2642,7 @@ impl WidgetRenderer {
             fmt_exp_hdr_bold,
             fmt_exp_right_sub,
             fmt_exp_tiny_center,
+            fmt_exp_tiny_scroll,
             fmt_exp_tiny_left,
             fmt_exp_sub,
             fmt_exp_center,
@@ -2680,6 +2694,8 @@ impl WidgetRenderer {
             clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
             file_relay_icons: std::cell::RefCell::new(std::collections::HashMap::new()),
             weather_vfx_tr: std::cell::Cell::new(crate::weather_vfx::WeatherTransition::new()),
+            battery_marquee_needed: std::cell::Cell::new(false),
+            battery_marquee_origin: std::cell::Cell::new(None),
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
             txt_res_lbl: Default::default(),
@@ -2692,6 +2708,15 @@ impl WidgetRenderer {
             cache_key: 0,
             compact_w_cache: [(0, 0.0); WidgetKind::COUNT],
         })
+    }
+
+    pub fn battery_marquee_needed(&self) -> bool {
+        self.battery_marquee_needed.get()
+    }
+
+    pub fn reset_battery_marquee(&self) {
+        self.battery_marquee_needed.set(false);
+        self.battery_marquee_origin.set(None);
     }
 
     pub fn measure_compact_widths(
@@ -3234,6 +3259,7 @@ impl WidgetRenderer {
                     is_dark,
                     alpha,
                     battery_scroll,
+                    anim_time,
                 );
             }
             WidgetKind::Calendar => {
@@ -5535,7 +5561,23 @@ impl WidgetRenderer {
         is_dark: bool,
         alpha: f32,
         scroll_offset: usize,
+        anim_time: f32,
     ) {
+        let marquee_origin = match self.battery_marquee_origin.get() {
+            Some((t0, s0, rev0))
+                if s0 == scroll_offset && rev0 == batt.revision && anim_time >= t0 =>
+            {
+                t0
+            }
+            _ => {
+                self.battery_marquee_origin
+                    .set(Some((anim_time, scroll_offset, batt.revision)));
+                anim_time
+            }
+        };
+        let marquee_elapsed = (anim_time - marquee_origin).max(0.0);
+        let mut any_marquee = false;
+
         let fg = primary_text_color(is_dark, alpha);
         let muted = secondary_text_color(is_dark, alpha);
         let pad_x = 14.0;
@@ -5594,6 +5636,7 @@ impl WidgetRenderer {
         };
 
         if batt.devices.is_empty() {
+            self.battery_marquee_needed.set(false);
             self.draw_direct_text(
                 dc,
                 "未检测到本机、蓝牙或 2.4G HID 电量设备",
@@ -5644,13 +5687,15 @@ impl WidgetRenderer {
                         brush,
                         fg,
                     );
-                    self.draw_direct_text(
+                    any_marquee |= self.draw_marquee_text(
                         dc,
                         &dev.name,
                         &self.fmt_exp_tiny_center,
+                        &self.fmt_exp_tiny_scroll,
                         Rect { x: cr.x + 4.0, y: cr.y + 67.0, w: cr.w - 8.0, h: 14.0 },
                         brush,
                         muted,
+                        marquee_elapsed,
                     );
                 }
             }
@@ -5677,13 +5722,15 @@ impl WidgetRenderer {
                     let badge_x = bar_x - badge_w - 6.0;
                     let name_w = (badge_x - (rr.x + 22.0) - 4.0).max(40.0);
 
-                    self.draw_direct_text(
+                    any_marquee |= self.draw_marquee_text(
                         dc,
                         &dev.name,
                         &self.fmt_clip_row,
+                        &self.fmt_single_lead,
                         Rect { x: rr.x + 22.0, y: rr.y - 0.5, w: name_w, h: rr.h },
                         brush,
                         fg,
+                        marquee_elapsed,
                     );
                     self.draw_direct_text(
                         dc,
@@ -5745,6 +5792,7 @@ impl WidgetRenderer {
             }
             BatteryExpandedStyle::HeroSplit => {
                 let Some(hero) = batt.primary_device() else {
+                    self.battery_marquee_needed.set(false);
                     return;
                 };
                 let left_w = inner_w * 0.46;
@@ -5782,13 +5830,15 @@ impl WidgetRenderer {
                     hero_accent,
                 );
                 self.draw_battery_device_glyph(dc, brush, hero.kind, lr.x + lr.w - 15.0, lr.y + 24.0, 5.4, fg);
-                self.draw_direct_text(
+                any_marquee |= self.draw_marquee_text(
                     dc,
                     &hero.name,
                     &self.fmt_clip_row,
+                    &self.fmt_single_lead,
                     Rect { x: lr.x, y: lr.y + lr.h - 32.0, w: lr.w, h: 16.0 },
                     brush,
                     fg,
+                    marquee_elapsed,
                 );
                 self.draw_direct_text(
                     dc,
@@ -5822,13 +5872,15 @@ impl WidgetRenderer {
                         let acc = battery_semantic_color(dev.percent, dev.charging, is_dark, alpha);
                         let cy = rr.y + rr.h * 0.5;
                         self.draw_battery_device_glyph(dc, brush, dev.kind, rr.x + 8.0, cy, 4.8, fg);
-                        self.draw_direct_text(
+                        any_marquee |= self.draw_marquee_text(
                             dc,
                             &dev.name,
                             &self.fmt_clip_row,
+                            &self.fmt_single_lead,
                             Rect { x: rr.x + 19.0, y: rr.y - 0.5, w: (rr.w - 56.0).max(32.0), h: rr.h },
                             brush,
                             fg,
+                            marquee_elapsed,
                         );
                         self.draw_direct_text(
                             dc,
@@ -5842,6 +5894,7 @@ impl WidgetRenderer {
                 }
             }
         }
+        self.battery_marquee_needed.set(any_marquee);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9660,6 +9713,53 @@ impl WidgetRenderer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_marquee_text(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        text: &str,
+        static_fmt: &IDWriteTextFormat,
+        scroll_fmt: &IDWriteTextFormat,
+        rect: Rect,
+        brush: &ID2D1SolidColorBrush,
+        color: D2D1_COLOR_F,
+        elapsed_secs: f32,
+    ) -> bool {
+        let full_w = self.measure_text_width(text, scroll_fmt, 2048.0);
+        let Some((offset, cycle)) = compute_marquee_offset(elapsed_secs, full_w, rect.w) else {
+            self.draw_direct_text(dc, text, static_fmt, rect, brush, color);
+            return false;
+        };
+        let draw_w = full_w + 4.0;
+        let x1 = rect.x - offset;
+        let x2 = x1 + cycle;
+        unsafe {
+            dc.PushAxisAlignedClip(&rect.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        self.draw_direct_text(
+            dc,
+            text,
+            scroll_fmt,
+            Rect { x: x1, y: rect.y, w: draw_w, h: rect.h },
+            brush,
+            color,
+        );
+        if x2 < rect.x + rect.w {
+            self.draw_direct_text(
+                dc,
+                text,
+                scroll_fmt,
+                Rect { x: x2, y: rect.y, w: draw_w, h: rect.h },
+                brush,
+                color,
+            );
+        }
+        unsafe {
+            dc.PopAxisAlignedClip();
+        }
+        true
+    }
+
     fn draw_direct_text(
         &self,
         dc: &ID2D1DeviceContext5,
@@ -10864,6 +10964,30 @@ fn ram_accent_color(pct: f32, is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
+fn compute_marquee_offset(elapsed_secs: f32, full_w: f32, box_w: f32) -> Option<(f32, f32)> {
+    if !full_w.is_finite() || !box_w.is_finite() || box_w <= 1.0 || full_w <= box_w + 0.5 {
+        return None;
+    }
+    const PAUSE_SECS: f32 = 1.2;
+    const SPEED_DIP_PER_SEC: f32 = 28.0;
+    const LOOP_GAP_DIP: f32 = 28.0;
+
+    let cycle = full_w + LOOP_GAP_DIP;
+    let scroll_dur = cycle / SPEED_DIP_PER_SEC;
+    let period = PAUSE_SECS + scroll_dur;
+    let t = if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
+        elapsed_secs.rem_euclid(period)
+    } else {
+        0.0
+    };
+    let offset = if t <= PAUSE_SECS {
+        0.0
+    } else {
+        (t - PAUSE_SECS) * SPEED_DIP_PER_SEC
+    };
+    Some((offset, cycle))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10958,6 +11082,23 @@ mod tests {
         let two_dev_w = wr.measure_compact_widths(&cfg, &snap)[WidgetKind::Battery.index()];
         assert!(one_dev_w < 65.0, "single device in DualRings must not reserve ghost second ring: {one_dev_w}");
         assert!(two_dev_w >= one_dev_w * 1.8, "two devices in DualRings should expand to dual rings: {one_dev_w} -> {two_dev_w}");
+    }
+
+    #[test]
+    fn battery_marquee_offset_pauses_then_loops_smoothly() {
+        assert_eq!(compute_marquee_offset(0.0, 60.0, 80.0), None);
+        assert_eq!(compute_marquee_offset(2.0, 80.4, 80.0), None);
+        let (off0, cycle) = compute_marquee_offset(0.0, 140.0, 80.0).unwrap();
+        assert_eq!(off0, 0.0);
+        assert!((cycle - 168.0).abs() < 0.01);
+        let (off_pause, _) = compute_marquee_offset(1.1, 140.0, 80.0).unwrap();
+        assert_eq!(off_pause, 0.0);
+        let (off_mid, _) = compute_marquee_offset(2.2, 140.0, 80.0).unwrap();
+        assert!((off_mid - 28.0).abs() < 0.01);
+        // 完整跑完一圈後應回到起點停頓段
+        let period = 1.2 + cycle / 28.0;
+        let (off_loop, _) = compute_marquee_offset(period + 0.3, 140.0, 80.0).unwrap();
+        assert_eq!(off_loop, 0.0);
     }
 
     #[test]

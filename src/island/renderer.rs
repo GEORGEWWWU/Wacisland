@@ -2290,6 +2290,14 @@ impl IslandRenderer {
         self.widget_renderer.release_file_relay_icons();
     }
 
+    pub fn battery_marquee_needed(&self) -> bool {
+        self.widget_renderer.battery_marquee_needed()
+    }
+
+    pub fn reset_battery_marquee(&self) {
+        self.widget_renderer.reset_battery_marquee();
+    }
+
     pub fn expire_blur_surface(&mut self) {
         if (self.offscreen_content.is_some() || self.blur_effect.is_some())
             && self.morph_blur_last_used_at.elapsed().as_millis() >= 1500
