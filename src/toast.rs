@@ -1216,8 +1216,10 @@ fn read_exact_up_to(reader: &mut impl Read, buf: &mut [u8]) -> usize {
     let mut n = 0;
     while n < buf.len() {
         match reader.read(&mut buf[n..]) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
     n
@@ -1261,9 +1263,45 @@ fn scan_start_menu_dir(dir: &Path, aumid: &str, buf: &mut [u8; 8192], depth: u8)
 }
 
 const CUSTOM_ACTIVATOR_CACHE_CAP: usize = 16;
-const REGDB_E_CLASSNOTREG: HRESULT = HRESULT(0x8004_0154u32 as i32);
 
-static CUSTOM_ACTIVATOR_CACHE: Mutex<Vec<(String, Option<GUID>)>> = Mutex::new(Vec::new());
+/// 仅缓存命中的 CustomActivator GUID（不缓存 None），避免新注册或修复后的应用永久失效
+struct CustomActivatorCache {
+    entries: Vec<(String, GUID)>,
+}
+
+impl CustomActivatorCache {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<GUID> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos);
+        let val = entry.1;
+        self.entries.push(entry);
+        Some(val)
+    }
+
+    fn put(&mut self, key: String, val: GUID) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= CUSTOM_ACTIVATOR_CACHE_CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, val));
+    }
+
+    fn invalidate(&mut self, key: &str) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            self.entries.remove(pos);
+        }
+    }
+}
+
+static CUSTOM_ACTIVATOR_CACHE: Mutex<CustomActivatorCache> =
+    Mutex::new(CustomActivatorCache::new());
 
 fn normalize_aumid_cache_key(aumid: &str) -> String {
     aumid
@@ -1279,29 +1317,10 @@ fn aumid_registry_candidates(t: &str) -> (Option<String>, Option<String>) {
     (fwd, back)
 }
 
-fn cache_get_custom_activator(cache: &mut Vec<(String, Option<GUID>)>, key: &str) -> Option<Option<GUID>> {
-    let pos = cache.iter().position(|(k, _)| k == key)?;
-    let entry = cache.remove(pos);
-    let val = entry.1;
-    cache.push(entry);
-    Some(val)
-}
-
-fn cache_put_custom_activator(cache: &mut Vec<(String, Option<GUID>)>, key: String, val: Option<GUID>) {
-    if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
-        cache.remove(pos);
-    } else if cache.len() >= CUSTOM_ACTIVATOR_CACHE_CAP {
-        cache.remove(0);
-    }
-    cache.push((key, val));
-}
-
 fn invalidate_custom_activator_cache(aumid: &str) {
     let key = normalize_aumid_cache_key(aumid);
     if let Ok(mut cache) = CUSTOM_ACTIVATOR_CACHE.lock() {
-        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
-            cache.remove(pos);
-        }
+        cache.invalidate(&key);
     }
 }
 
@@ -1325,15 +1344,15 @@ fn resolve_custom_activator_clsid(aumid: &str) -> Option<GUID> {
     if t.is_empty() { return None; }
     let key = normalize_aumid_cache_key(t);
     if let Ok(mut cache) = CUSTOM_ACTIVATOR_CACHE.lock() {
-        if let Some(hit) = cache_get_custom_activator(&mut cache, &key) {
-            return hit;
+        if let Some(hit) = cache.get(&key) {
+            return Some(hit);
         }
     }
-    let resolved = resolve_custom_activator_clsid_uncached(t);
+    let resolved = resolve_custom_activator_clsid_uncached(t)?;
     if let Ok(mut cache) = CUSTOM_ACTIVATOR_CACHE.lock() {
-        cache_put_custom_activator(&mut cache, key, resolved);
+        cache.put(key, resolved);
     }
-    resolved
+    Some(resolved)
 }
 
 #[inline]
@@ -1341,37 +1360,20 @@ fn should_try_custom_activator(aumid: &str, launch: &str, act_type: &str) -> boo
     !aumid.is_empty() && !launch.is_empty() && !act_type.eq_ignore_ascii_case("system")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CustomActivateOutcome {
-    Activated,
-    ClassNotReg,
-    Failed,
-}
-
-unsafe fn try_activate_custom_activator(clsid: &GUID, aumid: &str, launch: &str, app_name: &str) -> CustomActivateOutcome {
+unsafe fn try_activate_custom_activator(clsid: &GUID, aumid: &str, launch: &str, app_name: &str) -> bool {
     let _ = AllowSetForegroundWindow(ASFW_ANY);
-    let cb = match CoCreateInstance::<_, INotificationActivationCallback>(clsid, None, CLSCTX_LOCAL_SERVER) {
-        Ok(cb) => cb,
-        Err(err) => {
-            if err.code() == REGDB_E_CLASSNOTREG {
-                return CustomActivateOutcome::ClassNotReg;
-            }
-            return CustomActivateOutcome::Failed;
-        }
+    let Ok(cb) = CoCreateInstance::<_, INotificationActivationCallback>(clsid, None, CLSCTX_LOCAL_SERVER) else {
+        return false;
     };
     let (aumid_w, args_w) = (windows::core::HSTRING::from(aumid), windows::core::HSTRING::from(launch));
     let empty = NotificationUserInputData { key: PCWSTR::null(), value: PCWSTR::null() };
     let hr = cb.activate(PCWSTR(aumid_w.as_ptr()), PCWSTR(args_w.as_ptr()), &empty, 0);
     if hr.is_ok() {
         logger::info("TOAST", &format!("Activated CustomActivator {:?} for '{}'", clsid, app_name));
-        CustomActivateOutcome::Activated
+        true
     } else {
         logger::warn("TOAST", &format!("CustomActivator failed for '{}' ({:?}): 0x{:08X}", app_name, clsid, hr.0 as u32));
-        if hr == REGDB_E_CLASSNOTREG {
-            CustomActivateOutcome::ClassNotReg
-        } else {
-            CustomActivateOutcome::Failed
-        }
+        false
     }
 }
 
@@ -1428,19 +1430,15 @@ fn activate_aumid_sync(aumid: &str, launch: &str, activation_type: &str, app_nam
 
         if should_try_custom_activator(aumid, launch, act_type) {
             if let Some(clsid) = resolve_custom_activator_clsid(aumid) {
-                match try_activate_custom_activator(&clsid, aumid, launch, app_name) {
-                    CustomActivateOutcome::Activated => return,
-                    CustomActivateOutcome::ClassNotReg => {
-                        invalidate_custom_activator_cache(aumid);
-                        if let Some(fresh) = resolve_custom_activator_clsid(aumid).filter(|g| *g != clsid) {
-                            if try_activate_custom_activator(&fresh, aumid, launch, app_name)
-                                == CustomActivateOutcome::Activated
-                            {
-                                return;
-                            }
-                        }
+                if try_activate_custom_activator(&clsid, aumid, launch, app_name) {
+                    return;
+                }
+                // 任意失败均失效缓存并重查一次，仅在 CLSID 更新时重试
+                invalidate_custom_activator_cache(aumid);
+                if let Some(fresh) = resolve_custom_activator_clsid(aumid).filter(|g| *g != clsid) {
+                    if try_activate_custom_activator(&fresh, aumid, launch, app_name) {
+                        return;
                     }
-                    CustomActivateOutcome::Failed => {}
                 }
             }
         }
@@ -1628,8 +1626,59 @@ fn split_parenthesized_alias(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn is_zero_width_char(c: char) -> bool {
+    matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+}
+
+fn contains_ascii_word_phrase(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = hay.as_bytes();
+    for (idx, _) in hay.match_indices(needle) {
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let end = idx + needle.len();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_media_title_segments(title_norm: &str) -> Vec<&str> {
+    let mut segs = Vec::new();
+    let mut start = 0usize;
+    let mut iter = title_norm.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if matches!(ch, '|' | '｜' | '—') {
+            let s = title_norm[start..idx].trim();
+            if !s.is_empty() {
+                segs.push(s);
+            }
+            start = idx + ch.len_utf8();
+        } else if ch == ' ' && title_norm[idx..].starts_with(" - ") {
+            // 仅按带空格的 " - " 切分，避免把 "Lo-Fi"/"Re-Zero"/"In-Game" 词内连字符切碎
+            let s = title_norm[start..idx].trim();
+            if !s.is_empty() {
+                segs.push(s);
+            }
+            start = idx + 3;
+            iter.next();
+            iter.next();
+        }
+    }
+    let tail = title_norm[start..].trim();
+    if !tail.is_empty() {
+        segs.push(tail);
+    }
+    segs
+}
+
 fn normalize_media_match_text_with_audio(text: &str) -> (String, bool) {
-    let mut s = strip_leading_unread_count(text.trim()).to_ascii_lowercase();
+    // 过滤 Edge 等浏览器标题中的零宽空白字符，避免后缀剥除失效
+    let cleaned: String = text.chars().filter(|&c| !is_zero_width_char(c)).collect();
+    let mut s = strip_leading_unread_count(cleaned.trim()).to_ascii_lowercase();
     const SUFFIX_TOKENS: &[&str] = &[
         " - google chrome",
         " - microsoft edge",
@@ -1714,9 +1763,13 @@ impl MediaMatchQuery {
                 text_score += 150;
             } else {
                 let mut seg_hits = 0u32;
-                for seg in self.title_norm.split(['-', '|', '｜', '—']) {
-                    let seg_t = seg.trim();
-                    if seg_t.chars().count() >= 2 && cand_norm.contains(seg_t) {
+                for seg_t in split_media_title_segments(&self.title_norm) {
+                    let matched = if seg_t.is_ascii() {
+                        seg_t.len() >= 4 && contains_ascii_word_phrase(&cand_norm, seg_t)
+                    } else {
+                        seg_t.chars().count() >= 2 && cand_norm.contains(seg_t)
+                    };
+                    if matched {
                         text_score += if seg_hits == 0 { 110 } else { 20 };
                         seg_hits += 1;
                     }
@@ -1962,10 +2015,18 @@ unsafe fn find_best_tab_in_window(
     uia: &IUIAutomation,
     hwnd: HWND,
     query: &MediaMatchQuery,
+    total_deadline: Instant,
 ) -> (usize, Option<(IUIAutomationElement, String, u32)>) {
     const MAX_WALK_DEPTH: usize = 10;
     const MAX_VISITED_NODES: usize = 320;
+    const MAX_CHILDREN_PER_NODE: usize = 64;
     const WALK_TIME_BUDGET: Duration = Duration::from_millis(600);
+
+    let now = Instant::now();
+    if now >= total_deadline {
+        return (0, None);
+    }
+    let walk_deadline = (now + WALK_TIME_BUDGET).min(total_deadline);
 
     let Ok(root) = uia.ElementFromHandle(hwnd) else {
         return (0, None);
@@ -1993,10 +2054,9 @@ unsafe fn find_best_tab_in_window(
     queue.push_back((root, 0));
 
     let mut visited = 0usize;
-    let started = Instant::now();
 
     while let Some((node, depth)) = queue.pop_front() {
-        if visited >= MAX_VISITED_NODES || started.elapsed() >= WALK_TIME_BUDGET {
+        if visited >= MAX_VISITED_NODES || Instant::now() >= walk_deadline {
             break;
         }
         visited += 1;
@@ -2010,7 +2070,7 @@ unsafe fn find_best_tab_in_window(
                     if let Ok(items) = node.FindAll(TreeScope_Descendants, &tab_item_cond) {
                         let len = items.Length().unwrap_or(0).max(0);
                         for i in 0..len {
-                            if started.elapsed() >= WALK_TIME_BUDGET {
+                            if Instant::now() >= walk_deadline {
                                 break;
                             }
                             if let Ok(el) = items.GetElement(i) {
@@ -2038,12 +2098,17 @@ unsafe fn find_best_tab_in_window(
         }
 
         let mut child_opt = walker.GetFirstChildElement(&node).ok();
+        let mut enqueued_here = 0usize;
         while let Some(child) = child_opt {
-            if visited + queue.len() >= MAX_VISITED_NODES || started.elapsed() >= WALK_TIME_BUDGET {
+            if enqueued_here >= MAX_CHILDREN_PER_NODE
+                || visited + queue.len() >= MAX_VISITED_NODES
+                || Instant::now() >= walk_deadline
+            {
                 break;
             }
             let next = walker.GetNextSiblingElement(&child).ok();
             queue.push_back((child, depth + 1));
+            enqueued_here += 1;
             child_opt = next;
         }
     }
@@ -2051,17 +2116,24 @@ unsafe fn find_best_tab_in_window(
     (scanned, best)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TabFocusCtx<'a> {
+    action: &'a str,
+    source_app: &'a str,
+    win_count: usize,
+    total_tabs_scanned: usize,
+    tab_name: &'a str,
+    score: u32,
+}
+
+fn should_select_restored_tab(tab_score: u32, window_title_score: u32) -> bool {
+    tab_score >= TEXT_MATCH_MIN_SCORE || window_title_score < TEXT_MATCH_MIN_SCORE
+}
+
 unsafe fn focus_and_select_tab(
     hwnd: HWND,
     already_foreground: bool,
     tab_el: &IUIAutomationElement,
-    action: &str,
-    source_app: &str,
-    win_count: usize,
-    total_tabs_scanned: usize,
-    tab_name: &str,
-    score: u32,
+    ctx: TabFocusCtx<'_>,
 ) {
     if !already_foreground {
         bring_window_to_foreground(hwnd);
@@ -2070,7 +2142,8 @@ unsafe fn focus_and_select_tab(
     logger::info(
         "UI",
         &format!(
-            "{action} '{source_app}' (windows={win_count}, tabs_scanned={total_tabs_scanned}, method={method}, switched={switched}, score={score}, tab='{tab_name}')"
+            "{} '{}' (windows={}, tabs_scanned={}, method={}, switched={}, score={}, tab='{}')",
+            ctx.action, ctx.source_app, ctx.win_count, ctx.total_tabs_scanned, method, switched, ctx.score, ctx.tab_name
         ),
     );
 }
@@ -2080,10 +2153,11 @@ unsafe fn restore_and_find_tab(
     hwnd: HWND,
     query: &MediaMatchQuery,
     total_tabs_scanned: &mut usize,
+    total_deadline: Instant,
 ) -> Option<(IUIAutomationElement, String, u32)> {
     bring_window_to_foreground(hwnd);
     thread::sleep(Duration::from_millis(80));
-    let (scanned, tab_hit) = find_best_tab_in_window(uia, hwnd, query);
+    let (scanned, tab_hit) = find_best_tab_in_window(uia, hwnd, query, total_deadline);
     *total_tabs_scanned += scanned;
     tab_hit
 }
@@ -2097,6 +2171,9 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
     let Some(in_flight) = AtomicFlagGuard::try_acquire(&MEDIA_ACTIVATE_IN_FLIGHT) else {
         return;
     };
+
+    // 主线程 spawn 前先授予前台窗口权限，避免后台线程首次调用被系统拒绝
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
 
     let aumid = aumid.trim().to_string();
     let source_app = source_app.to_string();
@@ -2165,10 +2242,15 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     return;
                 };
 
+                let total_deadline = Instant::now() + Duration::from_millis(1500);
                 let mut total_tabs_scanned = 0usize;
                 let mut visible_best: Option<(HWND, IUIAutomationElement, String, u32)> = None;
                 for win in windows.iter().filter(|w| !w.is_iconic) {
-                    let (scanned, tab_hit) = find_best_tab_in_window(&uia, win.hwnd, &query);
+                    if Instant::now() >= total_deadline {
+                        break;
+                    }
+                    let (scanned, tab_hit) =
+                        find_best_tab_in_window(&uia, win.hwnd, &query, total_deadline);
                     total_tabs_scanned += scanned;
                     if let Some((tab_el, tab_name, score)) = tab_hit {
                         if visible_best.as_ref().is_none_or(|(_, _, _, bs)| score > *bs) {
@@ -2188,12 +2270,14 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                         *hwnd,
                         false,
                         tab_el,
-                        "Focused existing window & tab",
-                        &source_app,
-                        win_count,
-                        total_tabs_scanned,
-                        tab_name,
-                        *score,
+                        TabFocusCtx {
+                            action: "Focused existing window & tab",
+                            source_app: &source_app,
+                            win_count,
+                            total_tabs_scanned,
+                            tab_name,
+                            score: *score,
+                        },
                     );
                     return;
                 }
@@ -2206,19 +2290,27 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                         should_prefer_iconic_window(visible_best.as_ref().map(|(_, _, _, v)| *v), w.title_score)
                     })
                 {
-                    if let Some((tab_el, tab_name, score)) =
-                        restore_and_find_tab(&uia, iconic_win.hwnd, &query, &mut total_tabs_scanned)
+                    if let Some((tab_el, tab_name, score)) = restore_and_find_tab(
+                        &uia,
+                        iconic_win.hwnd,
+                        &query,
+                        &mut total_tabs_scanned,
+                        total_deadline,
+                    )
+                    .filter(|(_, _, s)| should_select_restored_tab(*s, iconic_win.title_score))
                     {
                         focus_and_select_tab(
                             iconic_win.hwnd,
                             true,
                             &tab_el,
-                            "Restored minimized & switched tab",
-                            &source_app,
-                            win_count,
-                            total_tabs_scanned,
-                            &tab_name,
-                            score,
+                            TabFocusCtx {
+                                action: "Restored minimized & switched tab",
+                                source_app: &source_app,
+                                win_count,
+                                total_tabs_scanned,
+                                tab_name: &tab_name,
+                                score,
+                            },
                         );
                     } else {
                         logger::info(
@@ -2237,12 +2329,14 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                         hwnd,
                         false,
                         &tab_el,
-                        "Focused audio-fallback tab",
-                        &source_app,
-                        win_count,
-                        total_tabs_scanned,
-                        &tab_name,
-                        score,
+                        TabFocusCtx {
+                            action: "Focused audio-fallback tab",
+                            source_app: &source_app,
+                            win_count,
+                            total_tabs_scanned,
+                            tab_name: &tab_name,
+                            score,
+                        },
                     );
                     return;
                 }
@@ -2252,19 +2346,27 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     .max_by_key(|w| (w.title_score, u32::from(!w.is_iconic)))
                 {
                     if best_win.is_iconic {
-                        if let Some((tab_el, tab_name, score)) =
-                            restore_and_find_tab(&uia, best_win.hwnd, &query, &mut total_tabs_scanned)
+                        if let Some((tab_el, tab_name, score)) = restore_and_find_tab(
+                            &uia,
+                            best_win.hwnd,
+                            &query,
+                            &mut total_tabs_scanned,
+                            total_deadline,
+                        )
+                        .filter(|(_, _, s)| should_select_restored_tab(*s, best_win.title_score))
                         {
                             focus_and_select_tab(
                                 best_win.hwnd,
                                 true,
                                 &tab_el,
-                                "Restored & switched tab",
-                                &source_app,
-                                win_count,
-                                total_tabs_scanned,
-                                &tab_name,
-                                score,
+                                TabFocusCtx {
+                                    action: "Restored & switched tab",
+                                    source_app: &source_app,
+                                    win_count,
+                                    total_tabs_scanned,
+                                    tab_name: &tab_name,
+                                    score,
+                                },
                             );
                             return;
                         }
@@ -2559,14 +2661,29 @@ mod toast_icon_tests {
             150
         );
 
-        // 验证保留独立 '-' 分隔符后，"Artist - Song (Official MV)" 按 '-' 分段匹配生效
+        // 验证仅按带空格的 " - " 切段，避免词内连字符误匹配无关标签页
         let mv_title = "Artist - Song (Official MV)";
         let s_seg_song = score_tab_or_title("Song (Official MV) [4K] - Bilibili", mv_title, "");
         let s_seg_artist = score_tab_or_title("Artist Live Concert - Arc", mv_title, "");
         let s_seg_zen = score_tab_or_title("Artist - Song (Official MV) - Zen Browser", mv_title, "");
-        assert_eq!(s_seg_song, 110, "expected exact '-' segment match for song");
-        assert_eq!(s_seg_artist, 110, "expected exact '-' segment match for artist");
+        assert_eq!(s_seg_song, 110, "expected exact ' - ' segment match for song");
+        assert_eq!(s_seg_artist, 110, "expected exact ' - ' segment match for artist");
         assert!(s_seg_zen >= 200, "expected full match after stripping Zen suffix, got {s_seg_zen}");
+
+        for hyphen_title in ["Lo-Fi Beats", "Re-Zero", "In-Game Music"] {
+            for bad_tab in ["Login - GitHub", "Discord", "Report"] {
+                assert_eq!(
+                    score_tab_or_title(bad_tab, hyphen_title, ""),
+                    0,
+                    "title '{hyphen_title}' must not false-match tab '{bad_tab}'"
+                );
+            }
+        }
+
+        // Edge 标题含零宽空白时仍应正确剥除浏览器后缀
+        let (edge_norm, _) =
+            normalize_media_match_text_with_audio("My Song\u{200b} - \u{200c}Microsoft\u{feff} Edge");
+        assert_eq!(edge_norm, "my song");
     }
 
     #[test]
@@ -2601,6 +2718,11 @@ mod toast_icon_tests {
         ));
         assert!(!should_prefer_iconic_window(Some(65), 200));
         assert!(!should_prefer_iconic_window(Some(AUDIO_ONLY_SCORE), 0));
+
+        // 还原的最小化窗口若自身标题已高分匹配，不得被 20 分纯音频标签页覆盖
+        assert!(!should_select_restored_tab(AUDIO_ONLY_SCORE, TEXT_MATCH_MIN_SCORE));
+        assert!(should_select_restored_tab(TEXT_MATCH_MIN_SCORE, 200));
+        assert!(should_select_restored_tab(AUDIO_ONLY_SCORE, 0));
     }
 
     #[test]
@@ -2659,13 +2781,15 @@ mod toast_icon_tests {
             aumid_registry_candidates("App\\Sub"),
             (Some("App/Sub".to_string()), None)
         );
-        let mut cache = Vec::new();
+        let mut cache = CustomActivatorCache::new();
         for i in 0..20 {
-            cache_put_custom_activator(&mut cache, format!("app/{i}"), Some(g));
+            cache.put(format!("app/{i}"), g);
         }
-        assert_eq!(cache.len(), CUSTOM_ACTIVATOR_CACHE_CAP);
-        assert_eq!(cache_get_custom_activator(&mut cache, "app/0"), None);
-        assert_eq!(cache_get_custom_activator(&mut cache, "app/19"), Some(Some(g)));
+        assert_eq!(cache.entries.len(), CUSTOM_ACTIVATOR_CACHE_CAP);
+        assert_eq!(cache.get("app/0"), None);
+        assert_eq!(cache.get("app/19"), Some(g));
+        cache.invalidate("app/19");
+        assert_eq!(cache.get("app/19"), None);
     }
 
     #[test]
