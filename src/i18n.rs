@@ -385,7 +385,6 @@ const DICT: &[(&str, &str)] = &[
     ("全天", "All Day"),
     ("全屏时隐藏", "Hide in Fullscreen"),
     ("全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加", "Auto for fullscreen; only add if windowed or undetected"),
-    ("全屏看视频或玩游戏时自动隐藏，退出后恢复", "Hide during fullscreen apps"),
     ("全景波形", "Panoramic Graph"),
     ("全部", "All"),
     ("全部隐藏", "Hide All"),

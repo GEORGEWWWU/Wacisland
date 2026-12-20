@@ -157,18 +157,9 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
             }
             return true;
         }
-        if foreground.is_invalid()
-            || foreground == GetDesktopWindow()
-            || foreground == GetShellWindow()
-            || IsIconic(foreground).as_bool()
-        {
+        let Some(_pid) = valid_foreground_pid(foreground) else {
             return false;
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(foreground, Some(&mut pid));
-        if pid == std::process::id() {
-            return false;
-        }
+        };
         let fg_class = ClassNameBuf::from_hwnd(foreground);
         if is_desktop_host_class_buf(&fg_class) {
             return false;
@@ -188,27 +179,43 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
         if island_monitor.is_invalid() || island_monitor != fg_monitor {
             return false;
         }
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(island_monitor, &mut info).as_bool() {
-            return false;
-        }
-        let mut frame = RECT::default();
-        if DwmGetWindowAttribute(
-            foreground,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut frame as *mut RECT).cast(),
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_err()
-            && GetWindowRect(foreground, &mut frame).is_err()
-        {
-            return false;
-        }
-        covers_monitor(frame, info.rcMonitor)
+        monitor_rect_if_covered(foreground, island_monitor).is_some()
     }
+}
+
+unsafe fn valid_foreground_pid(fg: HWND) -> Option<u32> {
+    if fg.is_invalid() || fg == GetDesktopWindow() || fg == GetShellWindow() || IsIconic(fg).as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(fg, Some(&mut pid));
+    (pid != 0 && pid != std::process::id()).then_some(pid)
+}
+
+unsafe fn monitor_rect_if_covered(
+    hwnd: HWND,
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return None;
+    }
+    let mut frame = RECT::default();
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut frame as *mut RECT).cast(),
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_err()
+        && GetWindowRect(hwnd, &mut frame).is_err()
+    {
+        return None;
+    }
+    covers_monitor(frame, info.rcMonitor).then_some(info.rcMonitor)
 }
 
 #[derive(Default)]
@@ -218,35 +225,34 @@ impl GameModeDetector {
     pub fn clear_cache(&mut self) { self.cached_hwnd = 0; self.cached_pid = 0; self.cached_exe.clear(); self.cached_non_game = false; self.last_reason = ""; }
     pub fn last_match(&self) -> (&str, &'static str) { (&self.cached_exe, self.last_reason) }
 
-    /// 兩層前景遊戲偵測：層 2 命中使用者名單即啟用；層 1 偵測獨佔 D3D 或非最大化無邊框全螢幕（排除常見非遊戲軟體）。
+    /// 两层前景游戏检测：先校验同屏幕后再匹配自定义名单，避免副屏窗口化游戏误触发主屏穿透；
+    /// 未命中名单时再检测独占 D3D 或非最大化无边框全屏（排除常见非游戏软件）。
     pub fn is_game_active(&mut self, island: HWND, custom_processes: &str) -> bool {
         self.last_reason = "";
         unsafe {
             let fg = GetForegroundWindow();
-            if fg.is_invalid() || fg == GetDesktopWindow() || fg == GetShellWindow() || IsIconic(fg).as_bool() { return false; }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(fg, Some(&mut pid));
-            if pid == 0 || pid == std::process::id() || is_shell_or_cloaked_window(fg) { return false; }
-            if self.cached_hwnd != fg.0 as isize || self.cached_pid != pid {
+            let Some(pid) = valid_foreground_pid(fg) else { return false; };
+            if is_shell_or_cloaked_window(fg) { return false; }
+            let (island_mon, fg_mon) = (MonitorFromWindow(island, MONITOR_DEFAULTTONULL), MonitorFromWindow(fg, MONITOR_DEFAULTTONULL));
+            if island_mon.is_invalid() || island_mon != fg_mon { return false; }
+            // cached_exe 为空时不锁死缓存，允许下次轮询重试进程名查询
+            if self.cached_hwnd != fg.0 as isize || self.cached_pid != pid || self.cached_exe.is_empty() {
                 self.cached_hwnd = fg.0 as isize; self.cached_pid = pid; self.cached_exe.clear();
                 query_process_exe_basename(pid, &mut self.cached_exe, true);
                 self.cached_non_game = is_non_game_fullscreen_exe(&self.cached_exe);
             }
             let exe = self.cached_exe.as_str();
             if !exe.is_empty() && crate::config::matches_game_process_list(custom_processes, exe) { self.last_reason = "custom_list"; return true; }
-            let (island_mon, fg_mon) = (MonitorFromWindow(island, MONITOR_DEFAULTTONULL), MonitorFromWindow(fg, MONITOR_DEFAULTTONULL));
-            if island_mon.is_invalid() || island_mon != fg_mon || is_maximized_framed_style(IsZoomed(fg).as_bool(), GetWindowLongW(fg, GWL_STYLE) as u32) { return false; }
+            if is_maximized_framed_style(IsZoomed(fg).as_bool(), GetWindowLongW(fg, GWL_STYLE) as u32) { return false; }
             let non_game = self.cached_non_game;
             if !non_game && SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) {
                 self.last_reason = "d3d_fullscreen";
                 return true;
             }
-            let (mut info, mut frame) = (MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() }, RECT::default());
-            let ok_frame = DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut frame as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_ok() || GetWindowRect(fg, &mut frame).is_ok();
-            if !GetMonitorInfoW(island_mon, &mut info).as_bool() || !ok_frame || !covers_monitor(frame, info.rcMonitor) { return false; }
+            let Some(mon_rect) = monitor_rect_if_covered(fg, island_mon) else { return false; };
             if non_game {
                 let mut clip = RECT::default();
-                if GetClipCursor(&mut clip).is_ok() && is_cursor_strictly_confined(clip, info.rcMonitor) { self.last_reason = "cursor_confined"; return true; }
+                if GetClipCursor(&mut clip).is_ok() && is_cursor_strictly_confined(clip, mon_rect) { self.last_reason = "cursor_confined"; return true; }
                 return false;
             }
             self.last_reason = "borderless_fullscreen";
@@ -347,16 +353,14 @@ fn query_process_exe_basename(pid: u32, out: &mut String, lowercase: bool) {
 }
 
 fn sort_and_truncate_window_processes(items: &mut Vec<(String, String)>, custom_processes: &str) {
-    items.sort_by(|a, b| {
-        let a_in = crate::config::matches_game_process_list(custom_processes, &a.0);
-        let b_in = crate::config::matches_game_process_list(custom_processes, &b.0);
-        let a_lower = a.0.to_ascii_lowercase();
-        let b_lower = b.0.to_ascii_lowercase();
-        let a_non_game = is_non_game_fullscreen_exe(&a_lower);
-        let b_non_game = is_non_game_fullscreen_exe(&b_lower);
-        (!a_in, a_non_game, a_lower).cmp(&(!b_in, b_non_game, b_lower))
+    items.sort_by_cached_key(|(exe, _)| {
+        let in_list = crate::config::matches_game_process_list(custom_processes, exe);
+        let lower = exe.to_ascii_lowercase();
+        let non_game = is_non_game_fullscreen_exe(&lower);
+        (!in_list, non_game, lower)
     });
-    items.truncate(16);
+    // 上限 12 条，避免下拉菜单高度超出下方可用区域而翻转遮挡顶部标题与按钮
+    items.truncate(12);
 }
 
 pub fn enumerate_running_window_processes(custom_processes: &str) -> Vec<(String, String)> {
@@ -909,12 +913,23 @@ mod tests {
             })
             .collect();
         sort_and_truncate_window_processes(&mut items, "chrome.exe");
-        assert_eq!(items.len(), 16);
+        // 截断测试：18 条应截为 12 条，自定义名单排第一，常见非游戏进程被截在末尾之外
+        assert_eq!(items.len(), 12);
         assert_eq!(items[0].0, "chrome.exe");
-        assert!(items.iter().any(|(e, _)| e == "Valorant.exe"));
-        assert!(items.iter().any(|(e, _)| e == "ZzzGame.exe"));
-        let val_pos = items.iter().position(|(e, _)| e == "Valorant.exe").unwrap();
-        let disc_pos = items.iter().position(|(e, _)| e == "discord.exe").unwrap();
-        assert!(val_pos < disc_pos);
+        assert!(!items.iter().any(|(e, _)| e == "discord.exe"));
+        assert!(!items.iter().any(|(e, _)| e == "steam.exe"));
+
+        // 排序优先级测试：自定义名单 > 游戏/未知进程 > 常见非游戏进程
+        let mut small = vec![
+            ("discord.exe".to_string(), "discord.exe".to_string()),
+            ("ZzzGame.exe".to_string(), "ZzzGame.exe".to_string()),
+            ("Valorant.exe".to_string(), "Valorant.exe".to_string()),
+            ("chrome.exe".to_string(), "chrome.exe".to_string()),
+        ];
+        sort_and_truncate_window_processes(&mut small, "chrome.exe");
+        assert_eq!(small[0].0, "chrome.exe");
+        assert_eq!(small[1].0, "Valorant.exe");
+        assert_eq!(small[2].0, "ZzzGame.exe");
+        assert_eq!(small[3].0, "discord.exe");
     }
 }

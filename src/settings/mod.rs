@@ -1920,6 +1920,13 @@ impl SettingsWindow {
         self.splash.is_some()
     }
 
+    fn close_dropdown(&mut self) {
+        self.open_dropdown = None;
+        if !self.running_window_choices.is_empty() {
+            self.running_window_choices = Vec::new();
+        }
+    }
+
     pub fn is_idle_for_trim(&self) -> bool {
         if unsafe { IsIconic(self.hwnd).as_bool() } {
             return true;
@@ -1954,7 +1961,7 @@ impl SettingsWindow {
         let next = (self.scroll_y + step).clamp(0.0, self.max_scroll_y);
         if (next - self.scroll_y).abs() > 0.1 {
             self.scroll_y = next;
-            self.open_dropdown = None;
+            self.close_dropdown();
             self.last_activity_at = Instant::now();
             true
         } else {
@@ -2180,7 +2187,7 @@ impl SettingsWindow {
         let lx = x_px as f32 / scale;
         let ly = y_px as f32 / scale;
         let Some(hit) = self.hit_test(lx, ly) else {
-            self.open_dropdown = None;
+            self.close_dropdown();
             self.reset_confirm_pending = false;
             self.focused_input = None;
             self.cal_delete_confirm = None;
@@ -2199,7 +2206,7 @@ impl SettingsWindow {
                 | ControlId::DropdownOption(_, _)
                 | ControlId::SmtcSessionMove(_, _)
         ) {
-            self.open_dropdown = None;
+            self.close_dropdown();
         }
 
         if let ControlId::SmtcSessionMove(idx, delta) = hit {
@@ -2251,7 +2258,7 @@ impl SettingsWindow {
 
                     return SettingsAction::ConfigChanged;
                 }
-                self.open_dropdown = None;
+                self.close_dropdown();
                 return SettingsAction::None;
             }
             if kind == DropdownKind::GameProcessPicker {
@@ -2264,9 +2271,9 @@ impl SettingsWindow {
                     }
                     return SettingsAction::None;
                 }
-                self.open_dropdown = None; return SettingsAction::None;
+                self.close_dropdown(); return SettingsAction::None;
             }
-            self.open_dropdown = None;
+            self.close_dropdown();
             if kind == DropdownKind::CalendarRepeat {
                 if let Some(&rep) = ScheduleRepeat::ALL.get(idx) {
                     self.cal_repeat_draft = rep;
@@ -2337,7 +2344,7 @@ impl SettingsWindow {
         }
         if let ControlId::Dropdown(kind) = hit {
             if matches!(self.open_dropdown, Some((k, _)) if k == kind) {
-                self.open_dropdown = None;
+                self.close_dropdown();
             } else if let Some(anchor) = self.slider_rect(hit) {
                 if kind == DropdownKind::TargetMonitor {
                     self.refresh_monitors();
@@ -2359,12 +2366,15 @@ impl SettingsWindow {
                         self.font_choices.len().saturating_sub(12),
                     );
                 }
+                if kind != DropdownKind::GameProcessPicker && !self.running_window_choices.is_empty() {
+                    self.running_window_choices = Vec::new();
+                }
                 self.open_dropdown = Some((kind, anchor));
             }
             return SettingsAction::None;
         }
         if self.open_dropdown.is_some() {
-            self.open_dropdown = None;
+            self.close_dropdown();
             return SettingsAction::None;
         }
 
@@ -2434,7 +2444,7 @@ impl SettingsWindow {
                 self.search_highlight = None;
                 self.search_text.clear();
                 self.search_focused = false;
-                self.open_dropdown = None;
+                self.close_dropdown();
                 self.active_tab = tab;
                 self.scroll_y = 0.0;
                 self.max_scroll_y = 0.0;
@@ -2590,7 +2600,7 @@ impl SettingsWindow {
                             self.focused_input = None;
                         }
                         if matches!(self.open_dropdown, Some((DropdownKind::GameProcessPicker, _))) {
-                            self.open_dropdown = None;
+                            self.close_dropdown();
                         }
                     }
                     logger::info("SETTINGS", &format!("Reset parameter {:?}", field));
@@ -2676,7 +2686,7 @@ impl SettingsWindow {
                 let next = !cfg.resource_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Resource, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
 
@@ -2710,7 +2720,7 @@ impl SettingsWindow {
                 let next = !cfg.network_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Network, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
 
@@ -2739,7 +2749,7 @@ impl SettingsWindow {
                 let next = !cfg.weather_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Weather, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.focused_input = None;
                     self.dragging_input = None;
                     self.scroll_y = 0.0;
@@ -2752,7 +2762,7 @@ impl SettingsWindow {
                 let next = !cfg.clipboard_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Clipboard, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
 
@@ -2770,7 +2780,7 @@ impl SettingsWindow {
                 let next = !cfg.battery_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Battery, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
                 logger::info("SETTINGS", &format!("Battery widget -> {}", next));
@@ -2787,7 +2797,7 @@ impl SettingsWindow {
                 let next = !cfg.calendar_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Calendar, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.focused_input = None;
                     self.dragging_input = None;
                     self.cal_composer_open = false;
@@ -2800,7 +2810,7 @@ impl SettingsWindow {
                 let next = !cfg.clock_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::Clock, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
                 logger::info("SETTINGS", &format!("Clock widget -> {}", next));
@@ -2818,7 +2828,7 @@ impl SettingsWindow {
                 let next = !cfg.ai_quota_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::AiQuota, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
                 logger::info("SETTINGS", &format!("AI Quota widget -> {}", next));
@@ -2828,7 +2838,7 @@ impl SettingsWindow {
                 let next = !cfg.file_relay_widget_enabled;
                 cfg.set_widget_enabled(WidgetKind::FileRelay, next);
                 if !next {
-                    self.open_dropdown = None;
+                    self.close_dropdown();
                     self.scroll_y = 0.0;
                 }
                 logger::info("SETTINGS", &format!("File Relay widget -> {}", next));
@@ -3776,7 +3786,7 @@ impl SettingsWindow {
                 } else {
                     28.0
                 };
-                let visible_count = if kind == DropdownKind::UiFont {
+                let visible_count = if kind == DropdownKind::UiFont || kind == DropdownKind::GameProcessPicker {
                     options.len().min(12)
                 } else {
                     options.len()
@@ -4245,7 +4255,7 @@ impl SettingsWindow {
         let is_solid = cfg.material == GlassMaterial::Solid;
         let border_opacity_kind = DropdownKind::AcrylicBorderOpacity;
         if !(is_acrylic || is_solid) && matches!(self.open_dropdown, Some((kind, _)) if kind == border_opacity_kind) {
-            self.open_dropdown = None;
+            self.close_dropdown();
         }
         let material_rows = match cfg.material {
             GlassMaterial::Acrylic => 3.0,

@@ -1363,6 +1363,22 @@ impl IslandWindow {
     fn effective_mouse_passthrough(&self, cfg: &AppConfig) -> bool { cfg.mouse_passthrough || self.game_mode_active }
     pub fn refresh_fullscreen_immediate(&mut self, cfg: &AppConfig) { self.fullscreen_last_checked = None; self.refresh_fullscreen(cfg); }
 
+    fn reset_pointer_interaction(&mut self) {
+        if self.dragging_seek {
+            unsafe { let _ = ReleaseCapture(); }
+            self.dragging_seek = false;
+        }
+        self.seek_preview = None;
+        self.hover_target = HitTarget::None;
+        self.pressed_target = HitTarget::None;
+        self.pointer_inside_pill = false;
+        self.hover_enter_at = None;
+        self.hover_leave_at = None;
+        self.expand_hover_bridge = None;
+        self.collapse_cursor_anchor = None;
+        self.set_expanded(false);
+    }
+
     pub fn refresh_fullscreen(&mut self, cfg: &AppConfig) {
         use crate::config::FullscreenBehavior as FB;
         let now = Instant::now();
@@ -1380,19 +1396,7 @@ impl IslandWindow {
         if game_active != self.game_mode_active {
             self.game_mode_active = game_active;
             if game_active {
-                if self.dragging_seek {
-                    unsafe { let _ = ReleaseCapture(); }
-                    self.dragging_seek = false;
-                }
-                self.seek_preview = None;
-                self.hover_target = HitTarget::None;
-                self.pressed_target = HitTarget::None;
-                self.pointer_inside_pill = false;
-                self.hover_enter_at = None;
-                self.hover_leave_at = None;
-                self.expand_hover_bridge = None;
-                self.collapse_cursor_anchor = None;
-                self.set_expanded(false);
+                self.reset_pointer_interaction();
             }
             let (exe, reason) = self.game_mode_detector.last_match();
             logger::info("ISLAND", &if game_active { format!("Game mode passthrough activated (exe={exe}, reason={reason})") } else { "Game mode passthrough deactivated".into() });
@@ -1454,21 +1458,7 @@ impl IslandWindow {
         }
         self.passthrough_ex_style_active = enabled;
         if enabled {
-            if self.dragging_seek {
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-            }
-            self.dragging_seek = false;
-            self.seek_preview = None;
-            self.hover_target = HitTarget::None;
-            self.pressed_target = HitTarget::None;
-            self.pointer_inside_pill = false;
-            self.hover_enter_at = None;
-            self.hover_leave_at = None;
-            self.expand_hover_bridge = None;
-            self.collapse_cursor_anchor = None;
-            self.set_expanded(false);
+            self.reset_pointer_interaction();
         } else {
             self.passthrough_hovered = false;
             self.passthrough_target = 1.0;
@@ -1517,23 +1507,11 @@ impl IslandWindow {
             self.is_visible = should_show;
             self.dirty = true;
             if !should_show {
-                if self.dragging_seek {
-                    unsafe { let _ = ReleaseCapture(); }
-                }
-                self.dragging_seek = false;
-                self.seek_preview = None;
-                self.hover_target = HitTarget::None;
-                self.pressed_target = HitTarget::None;
-                self.pointer_inside_pill = false;
+                self.reset_pointer_interaction();
                 self.passthrough_hovered = false;
                 self.passthrough_target = 1.0;
                 self.passthrough_fade = 1.0;
                 self.composition.set_root_opacity(1.0);
-                self.set_expanded(false);
-                self.hover_enter_at = None;
-                self.hover_leave_at = None;
-                self.expand_hover_bridge = None;
-                self.collapse_cursor_anchor = None;
                 self.last_cursor_screen = None;
                 self.renderer.release_hidden_surfaces();
                 self.liquid_glass.release_resources();

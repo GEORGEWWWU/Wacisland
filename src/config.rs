@@ -932,7 +932,7 @@ impl AppConfig {
 
 fn exe_stem(raw: &str) -> &str {
     let b = raw.trim().trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("").trim();
-    if b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(".exe") { &b[..b.len() - 4] } else { b }
+    if b.len() >= 4 && b.as_bytes()[b.len() - 4..].eq_ignore_ascii_case(b".exe") { &b[..b.len() - 4] } else { b }
 }
 pub fn matches_game_process_list(list: &str, exe_name: &str) -> bool {
     let t = exe_stem(exe_name);
@@ -1232,6 +1232,12 @@ mod tests {
         assert!(!toggle_game_process_in_list(&mut long_list, "Valorant.exe"));
         assert_eq!(long_list.chars().count(), 505);
         cfg.game_mode_processes = "a".repeat(600); cfg.sanitize(); assert_eq!(cfg.game_mode_processes.len(), 512);
+        // 验证中文进程名在按字节判断 .exe 后缀时不触发 UTF-8 边界 panic
+        let cn_list = "原神, 英雄联盟.exe";
+        assert!(matches_game_process_list(cn_list, "原神"));
+        assert!(matches_game_process_list(cn_list, "原神.exe"));
+        assert!(matches_game_process_list(cn_list, "英雄联盟"));
+        assert!(!matches_game_process_list(cn_list, "崩坏"));
     }
 
     #[test]
