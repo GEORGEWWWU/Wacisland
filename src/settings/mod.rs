@@ -1879,7 +1879,7 @@ impl SettingsWindow {
     }
 
     fn refresh_gpus(&mut self) {
-        self.gpu_choices = crate::widgets::gpu_dropdown_choices(&self.dxgi_factory);
+        self.gpu_choices = crate::widgets::gpu_dropdown_choices(&mut self.dxgi_factory);
     }
 
     fn refresh_fonts(&mut self, cfg: &AppConfig) {
@@ -4858,16 +4858,12 @@ impl SettingsWindow {
         };
         draw_card(&self.dc, card_mon, theme);
         let r_mon = Rect { x: card_mon.x, y: card_mon.y, w: card_mon.w, h: row_h };
-        let mon_match: Option<Cow<'static, str>> = if cfg.target_monitor_id.is_empty() {
-            Some(Cow::Borrowed("跟随主显示器"))
-        } else {
-            self.monitor_choices
-                .iter()
-                .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&cfg.target_monitor_id))
-                .map(|(_, label)| Cow::Owned(label.clone()))
-        };
-        let mon_disconnected = !cfg.target_monitor_id.is_empty() && mon_match.is_none();
-        let mon_label = mon_match.unwrap_or(Cow::Borrowed("原屏已断开，已切回主屏"));
+        let (mon_label, mon_disconnected) = resolve_dynamic_choice_label(
+            &self.monitor_choices,
+            &cfg.target_monitor_id,
+            "跟随主显示器",
+            "原屏已断开，已切回主屏",
+        );
         let mon_sub = if mon_disconnected {
             "原选屏幕已断开，已暂切回主屏，重连后自动恢复"
         } else {
@@ -5487,16 +5483,12 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
-        let gpu_match: Option<Cow<'static, str>> = if cfg.resource_gpu_id.is_empty() {
-            Some(Cow::Borrowed(crate::widgets::GPU_AUTO_LABEL))
-        } else {
-            self.gpu_choices
-                .iter()
-                .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(&cfg.resource_gpu_id))
-                .map(|(_, label)| Cow::Owned(label.clone()))
-        };
-        let gpu_missing = !cfg.resource_gpu_id.is_empty() && gpu_match.is_none();
-        let gpu_label = gpu_match.unwrap_or(Cow::Borrowed("原显卡不可用"));
+        let (gpu_label, gpu_missing) = resolve_dynamic_choice_label(
+            &self.gpu_choices,
+            &cfg.resource_gpu_id,
+            crate::widgets::GPU_AUTO_LABEL,
+            "原显卡不可用",
+        );
         let gpu_sub: Cow<'static, str> = if gpu_missing {
             Cow::Borrowed("原选显卡不可用，已自动切回主力显卡")
         } else if cfg.resource_gpu_id.is_empty() {
@@ -8418,6 +8410,25 @@ fn format_lyric_offset(secs: f32) -> String {
         format!("+{:.1}s", secs)
     } else {
         format!("{:.1}s", secs)
+    }
+}
+
+fn resolve_dynamic_choice_label(
+    choices: &[(String, String)],
+    selected_id: &str,
+    auto_label: &'static str,
+    missing_label: &'static str,
+) -> (Cow<'static, str>, bool) {
+    if selected_id.is_empty() {
+        return (Cow::Borrowed(auto_label), false);
+    }
+    if let Some((_, label)) = choices
+        .iter()
+        .find(|(id, _)| !id.is_empty() && id.eq_ignore_ascii_case(selected_id))
+    {
+        (Cow::Owned(label.clone()), false)
+    } else {
+        (Cow::Borrowed(missing_label), true)
     }
 }
 

@@ -1554,6 +1554,7 @@ impl IslandWindow {
     }
 
     pub fn on_display_change(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
+        self.widget_monitor.on_display_change();
         self.sync_target_monitor(gpu, cfg, true);
     }
 
