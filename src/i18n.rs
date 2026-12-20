@@ -17,12 +17,14 @@ const LANG_EN_US: u8 = 2;
 
 static ACTIVE_LANG: AtomicU8 = AtomicU8::new(LANG_ZH_CN);
 
-const ZH_TW_CACHE_CAP: usize = 96;
+const ZH_TW_CACHE_CAP: usize = 256;
 const ZH_TW_CACHE_MAX_KEY_BYTES: usize = 96;
-const ZH_TW_CACHE_MAX_TOTAL_BYTES: usize = 4096;
+const ZH_TW_CACHE_MAX_TOTAL_BYTES: usize = 16 * 1024;
 
 struct ZhTwCache {
-    entries: Vec<(Box<str>, Option<Arc<str>>)>,
+    // (简体键, 繁体值, clock 二次机会引用位)；只缓存确需转换的条目，避免 Borrowed 短串占用槽位
+    entries: Vec<(Box<str>, Arc<str>, bool)>,
+    hand: usize,
     total_bytes: usize,
 }
 
@@ -30,13 +32,44 @@ impl ZhTwCache {
     const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            hand: 0,
             total_bytes: 0,
         }
     }
 
     fn clear(&mut self) {
         self.entries = Vec::new();
+        self.hand = 0;
         self.total_bytes = 0;
+    }
+
+    fn evict_for(&mut self, entry_bytes: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= ZH_TW_CACHE_CAP
+                || self.total_bytes + entry_bytes > ZH_TW_CACHE_MAX_TOTAL_BYTES)
+        {
+            let len = self.entries.len();
+            if self.hand >= len {
+                self.hand = 0;
+            }
+            let idx = loop {
+                let i = self.hand;
+                if self.entries[i].2 {
+                    self.entries[i].2 = false;
+                    self.hand = (i + 1) % len;
+                } else {
+                    break i;
+                }
+            };
+            let (old_k, old_v, _) = self.entries.swap_remove(idx);
+            let removed = old_k.len() + old_v.len();
+            self.total_bytes = self.total_bytes.saturating_sub(removed);
+            if !self.entries.is_empty() {
+                self.hand = idx % self.entries.len();
+            } else {
+                self.hand = 0;
+            }
+        }
     }
 }
 
@@ -81,33 +114,25 @@ impl fmt::Display for TrText<'_> {
     }
 }
 
-impl PartialEq<str> for TrText<'_> {
-    #[inline]
-    fn eq(&self, other: &str) -> bool {
-        &**self == other
-    }
+macro_rules! impl_tr_text_eq {
+    ($($rhs:ty => |$other:ident| $expr:expr),+ $(,)?) => {
+        $(
+            impl PartialEq<$rhs> for TrText<'_> {
+                #[inline]
+                fn eq(&self, $other: &$rhs) -> bool {
+                    &**self == $expr
+                }
+            }
+        )+
+    };
 }
 
-impl PartialEq<&str> for TrText<'_> {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        &**self == *other
-    }
-}
-
-impl PartialEq<String> for TrText<'_> {
-    #[inline]
-    fn eq(&self, other: &String) -> bool {
-        &**self == other.as_str()
-    }
-}
-
-impl PartialEq for TrText<'_> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        &**self == &**other
-    }
-}
+impl_tr_text_eq!(
+    str => |other| other,
+    &str => |other| *other,
+    String => |other| other.as_str(),
+    TrText<'_> => |other| &**other,
+);
 
 impl Eq for TrText<'_> {}
 
@@ -155,22 +180,41 @@ pub fn pick<'a>(zh: &'a str, en: &'a str) -> &'a str {
 }
 
 #[inline]
-pub fn tr(text: &str) -> TrText<'_> {
+fn tr_fast_borrowed(text: &str) -> Option<&str> {
     let code = lang_code();
     if code == LANG_ZH_CN || text.is_ascii() {
-        return TrText::Borrowed(text);
+        return Some(text);
     }
     if code == LANG_EN_US {
-        return TrText::Borrowed(
+        return Some(
             DICT.binary_search_by_key(&text, |(k, _)| *k)
                 .map(|i| DICT[i].1)
                 .unwrap_or(text),
         );
     }
     if text == "简体中文" || text == "繁體中文" {
-        return TrText::Borrowed(text);
+        return Some(text);
+    }
+    None
+}
+
+#[inline]
+pub fn tr(text: &str) -> TrText<'_> {
+    if let Some(s) = tr_fast_borrowed(text) {
+        return TrText::Borrowed(s);
     }
     tr_zh_tw_cached(text)
+}
+
+#[inline]
+pub fn tr_uncached(text: &str) -> TrText<'_> {
+    if let Some(s) = tr_fast_borrowed(text) {
+        return TrText::Borrowed(s);
+    }
+    match to_zh_tw(text) {
+        Cow::Borrowed(s) => TrText::Borrowed(s),
+        Cow::Owned(s) => TrText::Owned(s),
+    }
 }
 
 fn tr_zh_tw_cached(text: &str) -> TrText<'_> {
@@ -181,45 +225,27 @@ fn tr_zh_tw_cached(text: &str) -> TrText<'_> {
         };
     }
     if let Ok(mut cache) = ZH_TW_CACHE.lock() {
-        if let Some(pos) = cache.entries.iter().rposition(|(k, _)| &**k == text) {
-            let last = cache.entries.len() - 1;
-            if pos != last {
-                let entry = cache.entries.remove(pos);
-                cache.entries.push(entry);
-            }
-            return match &cache.entries[last].1 {
-                Some(arc) => TrText::Cached(Arc::clone(arc)),
-                None => TrText::Borrowed(text),
-            };
+        if let Some(entry) = cache.entries.iter_mut().find(|(k, _, _)| &**k == text) {
+            entry.2 = true;
+            return TrText::Cached(Arc::clone(&entry.1));
         }
     }
 
-    let converted = to_zh_tw(text);
-    let (val_opt, ret) = match converted {
-        Cow::Borrowed(s) => (None, TrText::Borrowed(s)),
-        Cow::Owned(s) => {
-            let arc: Arc<str> = Arc::from(s);
-            let out = TrText::Cached(Arc::clone(&arc));
-            (Some(arc), out)
-        }
+    let arc: Arc<str> = match to_zh_tw(text) {
+        // 无需转换的短串不进缓存，避免占用热路径槽位与额外 Box 分配
+        Cow::Borrowed(s) => return TrText::Borrowed(s),
+        Cow::Owned(s) => Arc::from(s),
     };
+    let ret = TrText::Cached(Arc::clone(&arc));
 
-    if lang_code() == LANG_ZH_TW {
-        let entry_bytes = text.len() + val_opt.as_ref().map_or(0, |v| v.len());
-        if entry_bytes <= ZH_TW_CACHE_MAX_TOTAL_BYTES {
-            if let Ok(mut cache) = ZH_TW_CACHE.lock() {
-                if cache.entries.iter().all(|(k, _)| &**k != text) {
-                    while !cache.entries.is_empty()
-                        && (cache.entries.len() >= ZH_TW_CACHE_CAP
-                            || cache.total_bytes + entry_bytes > ZH_TW_CACHE_MAX_TOTAL_BYTES)
-                    {
-                        let (old_k, old_v) = cache.entries.remove(0);
-                        let removed = old_k.len() + old_v.as_ref().map_or(0, |v| v.len());
-                        cache.total_bytes = cache.total_bytes.saturating_sub(removed);
-                    }
-                    cache.total_bytes += entry_bytes;
-                    cache.entries.push((Box::from(text), val_opt));
-                }
+    let entry_bytes = text.len() + arc.len();
+    if entry_bytes <= ZH_TW_CACHE_MAX_TOTAL_BYTES {
+        if let Ok(mut cache) = ZH_TW_CACHE.lock() {
+            // 将语言检查放进互斥锁内，防止与 set_language/clear_zh_tw_cache 产生 TOCTOU 竞态
+            if lang_code() == LANG_ZH_TW && cache.entries.iter().all(|(k, _, _)| &**k != text) {
+                cache.evict_for(entry_bytes);
+                cache.total_bytes += entry_bytes;
+                cache.entries.push((Box::from(text), arc, true));
             }
         }
     }
@@ -429,7 +455,8 @@ const SIMP_TRAD: &[(u16, u16)] = &[
 #[inline]
 fn simp_to_trad_char(c: char) -> char {
     let code = c as u32;
-    if code <= u16::MAX as u32 {
+    // 简体字表仅覆盖 0x4E07..=0x9F9F，全角标点与符号直接 O(1) 返回
+    if (0x4E07..=0x9F9F).contains(&code) {
         let key = code as u16;
         if let Ok(idx) = SIMP_TRAD.binary_search_by_key(&key, |&(k, _)| k) {
             return char::from_u32(SIMP_TRAD[idx].1 as u32).unwrap_or(c);
@@ -1316,6 +1343,9 @@ mod tests {
             out
         };
 
+        for &(src, dst) in REF_PHRASES {
+            assert_eq!(to_zh_tw(src).as_ref(), dst, "mismatch for REF_PHRASES entry {src:?}");
+        }
         for &(zh, _) in DICT {
             assert_eq!(to_zh_tw(zh).as_ref(), ref_to_zh_tw(zh), "mismatch for DICT entry {zh:?}");
         }
@@ -1328,6 +1358,17 @@ mod tests {
         set_language(AppLanguage::ZhTw);
         clear_zh_tw_cache();
 
+        // 无需转换的短串不应写入缓存，也不应占用槽位
+        let untouched = tr("23° · 100%");
+        assert!(matches!(untouched, TrText::Borrowed(_)));
+        assert!(ZH_TW_CACHE.lock().unwrap().entries.is_empty());
+
+        // tr_uncached 应返回正确结果但不污染缓存
+        let uncached = tr_uncached("通用设置");
+        assert_eq!(uncached, "通用設定");
+        assert!(matches!(uncached, TrText::Owned(_)));
+        assert!(ZH_TW_CACHE.lock().unwrap().entries.is_empty());
+
         for &(zh, _) in DICT {
             let got = tr(zh);
             if zh != "简体中文" && zh != "繁體中文" && !zh.is_ascii() {
@@ -1339,7 +1380,7 @@ mod tests {
         assert!(matches!(hit, TrText::Cached(_)));
         {
             let cache = ZH_TW_CACHE.lock().unwrap();
-            assert!(cache.entries.len() > 0 && cache.entries.len() <= ZH_TW_CACHE_CAP);
+            assert!(!cache.entries.is_empty() && cache.entries.len() <= ZH_TW_CACHE_CAP);
             assert!(cache.total_bytes <= ZH_TW_CACHE_MAX_TOTAL_BYTES);
         }
 
