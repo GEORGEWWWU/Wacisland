@@ -1318,6 +1318,8 @@ fn looks_like_version_or_collab_bracket_simp(simp: &str) -> bool {
     const COLLAB_OR_VERSION_TAGS: &[&str] = &[
         "feat", "ft.", "ft ", "with ", "remaster", "version", "ver.", "edit", "demo", "extended",
         "explicit", "prod.", "ncs release", "ost",
+        // 保留不易误判长词的连写括号匹配，短词（如 live/cover）继续走严格词边界
+        "remix", "acoustic", "instrumental", "karaoke", "nightcore",
     ];
     COLLAB_OR_VERSION_TAGS.iter().any(|k| simp.contains(k))
         || VERSION_MARKERS.iter().any(|m| contains_marker(simp, m))
@@ -2385,6 +2387,8 @@ mod tests {
         assert_eq!(q_remix.clean_artist, "Alan Walker");
         assert!(looks_like_stream_date_or_tag("2028 錄播"));
         assert!(looks_like_version_or_collab_bracket("feat. Drake"));
+        assert!(looks_like_version_or_collab_bracket("DJRemix"));
+        assert!(!looks_like_version_or_collab_bracket("Alive"));
 
         let q_short = build_track_query("爱", "小虎队", "", 220.0);
         let unrelated = CandidateMeta {

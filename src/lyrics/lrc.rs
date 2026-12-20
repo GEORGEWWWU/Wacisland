@@ -234,20 +234,20 @@ pub(crate) fn clean_lyric_body(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if !trimmed.contains(['\r', '\n', '\t']) {
+    if !trimmed.contains(['\r', '\n', '\t', '\u{3000}']) && !trimmed.contains("  ") {
         return trimmed.to_string();
     }
     let mut out = String::with_capacity(trimmed.len());
     let mut last_space = false;
     for ch in trimmed.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') {
+        if matches!(ch, '\r' | '\n' | '\t' | '\u{3000}' | ' ') {
             if !last_space {
                 out.push(' ');
                 last_space = true;
             }
         } else {
             out.push(ch);
-            last_space = ch == ' ';
+            last_space = false;
         }
     }
     out.trim().to_string()
@@ -516,5 +516,12 @@ mod tests {
         assert!(has_word_by_word_data(&ne_lines));
         assert_eq!(ne_lines[0].text, "十年之前");
         assert_eq!(ne_lines[0].words.len(), 4);
+    }
+
+    #[test]
+    fn clean_lyric_body_collapses_repeated_ascii_and_fullwidth_spaces() {
+        assert_eq!(clean_lyric_body("hello   world"), "hello world");
+        assert_eq!(clean_lyric_body("你好\u{3000}\u{3000}世界"), "你好 世界");
+        assert_eq!(clean_lyric_body("a\t\r\n  \u{3000}b"), "a b");
     }
 }

@@ -31,15 +31,11 @@ pub struct SourceMatch {
 // ---------------------------------------------------------------------------
 
 macro_rules! ignore_other_json {
-    ($empty:expr $(, $skip:ident)*) => {
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok($empty) }
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok($empty) }
-        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok($empty) }
+    (@skip map, $empty:expr) => {
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
             Ok($empty)
         }
-        $(ignore_other_json!(@skip $skip, $empty);)*
     };
     (@skip seq, $empty:expr) => {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -55,6 +51,20 @@ macro_rules! ignore_other_json {
     (@skip str, $empty:expr) => {
         fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok($empty) }
     };
+    ($empty:expr $(, $skip:ident)*) => {
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok($empty) }
+        $(ignore_other_json!(@skip $skip, $empty);)*
+    };
+}
+
+fn strip_utf8_bom_bytes(body: &[u8]) -> &[u8] {
+    body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)
+}
+
+fn parse_json<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Option<T> {
+    serde_json::from_slice(strip_utf8_bom_bytes(body)).ok()
 }
 
 #[derive(Default)]
@@ -83,7 +93,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
             fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
                 Ok(OptStr(Some(Cow::Owned(v))))
             }
-            ignore_other_json!(OptStr(None), seq, num);
+            ignore_other_json!(OptStr(None), map, seq, num);
         }
         d.deserialize_any(V)
     }
@@ -103,12 +113,19 @@ impl<'de> Deserialize<'de> for OptI64 {
                 Ok(OptI64(i64::try_from(v).ok()))
             }
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                Ok(OptI64((v.is_finite() && v.fract() == 0.0).then_some(v as i64)))
+                // 防止 1e30 等超大浮点直接 as i64 饱和成 i64::MAX
+                const I64_MIN_F64: f64 = i64::MIN as f64;
+                const I64_UPPER_EXCL_F64: f64 = 9_223_372_036_854_775_808.0;
+                let valid = v.is_finite()
+                    && v.fract() == 0.0
+                    && v >= I64_MIN_F64
+                    && v < I64_UPPER_EXCL_F64;
+                Ok(OptI64(valid.then_some(v as i64)))
             }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(OptI64(v.trim().parse::<i64>().ok()))
             }
-            ignore_other_json!(OptI64(None), seq);
+            ignore_other_json!(OptI64(None), map, seq);
         }
         d.deserialize_any(V)
     }
@@ -131,7 +148,7 @@ impl<'de> Deserialize<'de> for OptF64 {
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(OptF64(v.trim().parse::<f64>().ok().filter(|n| n.is_finite())))
             }
-            ignore_other_json!(OptF64(None), seq);
+            ignore_other_json!(OptF64(None), map, seq);
         }
         d.deserialize_any(V)
     }
@@ -152,9 +169,12 @@ impl<'de> Deserialize<'de> for OptInterval {
             fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(OptInterval(Some(v as f64))) }
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(OptInterval(Some(v as f64))) }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OptInterval(parse_cn_interval_secs(v).or_else(|| v.trim().parse::<f64>().ok())))
+                Ok(OptInterval(
+                    parse_cn_interval_secs(v)
+                        .or_else(|| v.trim().parse::<f64>().ok().filter(|n| n.is_finite())),
+                ))
             }
-            ignore_other_json!(OptInterval(None), seq);
+            ignore_other_json!(OptInterval(None), map, seq);
         }
         d.deserialize_any(V)
     }
@@ -174,12 +194,15 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for LossyVec<T> {
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("opt seq") }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(32));
-                while let Some(elem) = seq.next_element::<T>()? {
-                    out.push(elem);
+                // 逐项使用 LossyObj 静默跳过单笔 null 或异常非对象元素
+                while let Some(elem) = seq.next_element::<LossyObj<T>>()? {
+                    if let Some(v) = elem.0 {
+                        out.push(v);
+                    }
                 }
                 Ok(LossyVec(out))
             }
-            ignore_other_json!(LossyVec(Vec::new()), num, str);
+            ignore_other_json!(LossyVec(Vec::new()), map, num, str);
         }
         d.deserialize_any(V(std::marker::PhantomData))
     }
@@ -200,17 +223,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for LossyObj<T> {
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 T::deserialize(de::value::MapAccessDeserializer::new(map)).map(|v| LossyObj(Some(v)))
             }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LossyObj(None)) }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LossyObj(None)) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(LossyObj(None)) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(LossyObj(None)) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(LossyObj(None)) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(LossyObj(None)) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(LossyObj(None)) }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(LossyObj(None))
-            }
+            ignore_other_json!(LossyObj(None), seq, num, str);
         }
         d.deserialize_any(V(std::marker::PhantomData))
     }
@@ -237,11 +250,11 @@ struct VkeysSong<'a> {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct QqSmartboxResp<'a> { #[serde(borrow)] data: Option<QqSmartboxData<'a>> }
+struct QqSmartboxResp<'a> { #[serde(borrow)] data: LossyObj<QqSmartboxData<'a>> }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct QqSmartboxData<'a> { #[serde(borrow)] song: Option<QqSmartboxSong<'a>> }
+struct QqSmartboxData<'a> { #[serde(borrow)] song: LossyObj<QqSmartboxSong<'a>> }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -258,7 +271,7 @@ struct QqSmartboxItem<'a> {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct VkeysLyricResp<'a> { #[serde(borrow)] data: Option<VkeysLyricData<'a>> }
+struct VkeysLyricResp<'a> { #[serde(borrow)] data: LossyObj<VkeysLyricData<'a>> }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -275,7 +288,7 @@ struct QqDirectLyricResp<'a> { #[serde(borrow)] lyric: OptStr<'a>, #[serde(borro
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct NeSearchResp<'a> { #[serde(borrow)] result: Option<NeSearchResult<'a>> }
+struct NeSearchResp<'a> { #[serde(borrow)] result: LossyObj<NeSearchResult<'a>> }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -322,7 +335,7 @@ struct LrcLibItem<'a> {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct KugouSearchResp<'a> { #[serde(borrow)] data: Option<KugouSearchData<'a>> }
+struct KugouSearchResp<'a> { #[serde(borrow)] data: LossyObj<KugouSearchData<'a>> }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -367,7 +380,7 @@ struct KuwoSong<'a> {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct KuwoLyricResp<'a> { #[serde(borrow)] data: Option<KuwoLyricData<'a>> }
+struct KuwoLyricResp<'a> { #[serde(borrow)] data: LossyObj<KuwoLyricData<'a>> }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -616,7 +629,7 @@ fn fetch_qq_music(
 
         let vkeys_path = format!("/v2/music/tencent/search/song?word={word}");
         if let Some((200, body)) = http_get("api.vkeys.cn", &vkeys_path, "", cancel, deadline) {
-            if let Ok(resp) = serde_json::from_slice::<VkeysSearchResp>(&body) {
+            if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
                 for item in resp.data.0.into_iter().take(12) {
                     let meta = CandidateMeta {
                         title: item.song.into_string(),
@@ -637,8 +650,8 @@ fn fetch_qq_music(
         if picks.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
             let smart_path = format!("/splcloud/fcgi-bin/smartbox_new.fcg?key={word}&format=json&utf8=1");
             if let Some((200, body)) = http_get("c.y.qq.com", &smart_path, "Referer: https://y.qq.com/\r\n", cancel, deadline) {
-                if let Ok(resp) = serde_json::from_slice::<QqSmartboxResp>(&body) {
-                    if let Some(items) = resp.data.and_then(|d| d.song).map(|s| s.itemlist.0) {
+                if let Some(resp) = parse_json::<QqSmartboxResp>(&body) {
+                    if let Some(items) = resp.data.0.and_then(|d| d.song.0).map(|s| s.itemlist.0) {
                         for item in items {
                             let meta = CandidateMeta {
                                 title: item.name.into_string(),
@@ -686,7 +699,7 @@ fn fetch_qq_music(
                     .or_else(|| picked.id.map(|id| format!("/v2/music/tencent/lyric?id={id}")));
                 if let Some(path) = vkeys_path {
                     if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
-                        if let Ok(VkeysLyricResp { data: Some(data) }) = serde_json::from_slice::<VkeysLyricResp>(&body) {
+                        if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
                             if let Some(res) = try_finish_yrc_or_lrc(
                                 LyricSource::QqMusic, picked.score, &picked.meta, true,
                                 data.yrc.as_deref(), parse_qq_yrc, data.lrc.as_deref(), data.trans.as_deref(),
@@ -701,7 +714,7 @@ fn fetch_qq_music(
             if let Some(ref mid) = picked.mid {
                 let lrc_path = format!("/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1", url_encode(mid));
                 if let Some((200, body)) = http_get("c.y.qq.com", &lrc_path, "Referer: https://y.qq.com/\r\n", cancel, deadline) {
-                    if let Ok(resp) = serde_json::from_slice::<QqDirectLyricResp>(&body) {
+                    if let Some(resp) = parse_json::<QqDirectLyricResp>(&body) {
                         if let Some(res) = try_finish_yrc_or_lrc(
                             LyricSource::QqMusic, picked.score, &picked.meta, false,
                             None, parse_qq_yrc, resp.lyric.as_deref(), resp.trans.as_deref(),
@@ -717,7 +730,7 @@ fn fetch_qq_music(
                     if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
                         let path = format!("/v2/music/tencent/lyric?id={id}");
                         if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
-                            if let Ok(VkeysLyricResp { data: Some(data) }) = serde_json::from_slice::<VkeysLyricResp>(&body) {
+                            if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
                                 if let Some(res) = try_finish_yrc_or_lrc(
                                     LyricSource::QqMusic, picked.score, &picked.meta, false,
                                     None, parse_qq_yrc, data.lrc.as_deref(), data.trans.as_deref(),
@@ -760,7 +773,7 @@ fn fetch_netease(
         let form = format!("s={word}&type=1&limit=15&offset=0");
 
         if let Some((200, body)) = http_post("music.163.com", "/api/search/get/web", &headers, form.as_bytes(), cancel, deadline) {
-            if let Ok(NeSearchResp { result: Some(res) }) = serde_json::from_slice::<NeSearchResp>(&body) {
+            if let Some(NeSearchResp { result: LossyObj(Some(res)) }) = parse_json::<NeSearchResp>(&body) {
                 for song in res.songs.0 {
                     let Some(id) = song.id.0 else { continue };
                     let artist_list = if !song.artists.0.is_empty() { &song.artists.0 } else { &song.ar.0 };
@@ -778,7 +791,7 @@ fn fetch_netease(
         if picks.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
             let path = format!("/v2/music/netease?word={word}");
             if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
-                if let Ok(resp) = serde_json::from_slice::<VkeysSearchResp>(&body) {
+                if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
                     for item in resp.data.0.into_iter().take(12) {
                         let Some(id) = item.id.0 else { continue };
                         let meta = CandidateMeta {
@@ -810,7 +823,7 @@ fn fetch_netease(
                 format!("/api/song/lyric?id={}&lv=-1&kv=-1&tv=-1", picked.id)
             };
             if let Some((200, body)) = http_get("music.163.com", &lyric_path, &lyric_headers, cancel, deadline) {
-                if let Ok(resp) = serde_json::from_slice::<NeLyricResp>(&body) {
+                if let Some(resp) = parse_json::<NeLyricResp>(&body) {
                     if let Some(res) = try_finish_yrc_or_lrc(
                         LyricSource::Netease, picked.score, &picked.meta, want_wbw,
                         resp.yrc.0.as_ref().and_then(|f| f.lyric.as_deref()),
@@ -826,7 +839,7 @@ fn fetch_netease(
             if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
                 let path = format!("/v2/music/netease/lyric?id={}", picked.id);
                 if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
-                    if let Ok(VkeysLyricResp { data: Some(data) }) = serde_json::from_slice::<VkeysLyricResp>(&body) {
+                    if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
                         let raw_lrc = data.lrc.as_deref().filter(|s| !s.is_empty()).or(data.rc.as_deref());
                         if let Some(res) = try_finish_yrc_or_lrc(
                             LyricSource::Netease, picked.score, &picked.meta, want_wbw,
@@ -918,7 +931,7 @@ fn fetch_lrclib(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> O
 
 fn query_lrclib_path(path: &str, query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Option<SourceMatch> {
     let (200, body) = http_get("lrclib.net", path, "", cancel, deadline)? else { return None };
-    let items = serde_json::from_slice::<Vec<LrcLibItem>>(&body).ok()?;
+    let items = parse_json::<LossyVec<LrcLibItem>>(&body)?.0;
 
     let mut best: Option<SourceMatch> = None;
     for item in items.into_iter().take(20) {
@@ -951,7 +964,7 @@ fn fetch_kugou(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Op
         }
         let search_path = format!("/song_search_v2?keyword={}&page=1&pagesize=10&platform=WebFilter", url_encode(&kw));
         let Some((200, body)) = http_get("songsearch.kugou.com", &search_path, "", cancel, deadline) else { continue };
-        let Ok(KugouSearchResp { data: Some(data) }) = serde_json::from_slice::<KugouSearchResp>(&body) else { continue };
+        let Some(KugouSearchResp { data: LossyObj(Some(data)) }) = parse_json::<KugouSearchResp>(&body) else { continue };
 
         let mut ranked: Vec<(i32, String, Option<f64>, String, String)> = Vec::new();
         for item in data.lists.0.into_iter().take(10) {
@@ -974,13 +987,13 @@ fn fetch_kugou(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Op
             let dur_ms = duration_secs.map(|d| (d * 1000.0).round() as u64).unwrap_or(0);
             let cand_path = format!("/search?ver=1&man=yes&client=pc&hash={}&duration={dur_ms}", url_encode(&hash));
             let Some((200, cand_body)) = http_get("lyrics.kugou.com", &cand_path, "", cancel, deadline) else { continue };
-            let Ok(cand_resp) = serde_json::from_slice::<KugouCandResp>(&cand_body) else { continue };
+            let Some(cand_resp) = parse_json::<KugouCandResp>(&cand_body) else { continue };
             let Some(first_cand) = cand_resp.candidates.0.first() else { continue };
             let (id, accesskey) = (first_cand.id.as_deref().unwrap_or(""), first_cand.accesskey.as_deref().unwrap_or(""));
             if id.is_empty() || accesskey.is_empty() { continue; }
             let dl_path = format!("/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8", url_encode(id), url_encode(accesskey));
             let Some((200, dl_body)) = http_get("lyrics.kugou.com", &dl_path, "", cancel, deadline) else { continue };
-            let Ok(KugouDlResp { content }) = serde_json::from_slice::<KugouDlResp>(&dl_body) else { continue };
+            let Some(KugouDlResp { content }) = parse_json::<KugouDlResp>(&dl_body) else { continue };
             let Some(raw_lrc) = content.as_deref().and_then(decode_base64_utf8) else { continue };
             if let Some(matched) = finish_match(LyricSource::Kugou, meta_score, &raw_lrc, duration_secs, title, artist) {
                 return Some(matched);
@@ -1002,7 +1015,7 @@ fn fetch_kuwo(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Opt
             url_encode(&kw)
         );
         let Some((200, body)) = http_get("search.kuwo.cn", &search_path, "", cancel, deadline) else { continue };
-        let normalized = normalize_single_quoted_json(&String::from_utf8_lossy(&body));
+        let normalized = normalize_single_quoted_json(&String::from_utf8_lossy(strip_utf8_bom_bytes(&body)));
         let Ok(resp) = serde_json::from_str::<KuwoSearchResp>(&normalized) else { continue };
 
         let mut ranked: Vec<(i32, String, Option<f64>, String, String)> = Vec::new();
@@ -1026,7 +1039,7 @@ fn fetch_kuwo(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Opt
             }
             let lrc_path = format!("/newh5/singles/songinfoandlrc?musicId={rid}&httpsStatus=1");
             let Some((200, lrc_body)) = http_get("m.kuwo.cn", &lrc_path, "", cancel, deadline) else { continue };
-            let Ok(KuwoLyricResp { data: Some(data) }) = serde_json::from_slice::<KuwoLyricResp>(&lrc_body) else { continue };
+            let Some(KuwoLyricResp { data: LossyObj(Some(data)) }) = parse_json::<KuwoLyricResp>(&lrc_body) else { continue };
             if data.lrclist.0.is_empty() { continue; }
             let raw_entries: Vec<(f64, String)> = data
                 .lrclist
@@ -1205,8 +1218,8 @@ mod tests {
         assert!(matches!(resp.data.0[0].song.0, Some(Cow::Borrowed("晴天"))));
 
         let vkeys_lrc = r#"{"data":{"lrc":"[00:10.00]Hello world\n[00:15.00]Second line\n[00:20.00]Third line","trans":"[00:10.00]你好世界\n[00:15.00]第二行"}}"#.as_bytes();
-        let lrc_resp: VkeysLyricResp = serde_json::from_slice(vkeys_lrc).unwrap();
-        let data = lrc_resp.data.unwrap();
+        let lrc_resp: VkeysLyricResp = parse_json(vkeys_lrc).unwrap();
+        let data = lrc_resp.data.0.unwrap();
         let meta = CandidateMeta { title: "Hello".into(), artist: "Singer".into(), album: String::new(), duration_secs: Some(180.0) };
         let matched = try_finish_yrc_or_lrc(
             LyricSource::QqMusic, 80, &meta, false, None, parse_qq_yrc, data.lrc.as_deref(), data.trans.as_deref(),
@@ -1225,6 +1238,28 @@ mod tests {
         assert!(ne_mixed.yrc.0.is_none());
         assert_eq!(ne_mixed.lrc.0.unwrap().lyric.as_deref(), Some("[00:10.00]Line"));
         assert!(ne_mixed.tlyric.0.is_none());
+
+        // 单笔 null 或异常元素应被 LossyVec 静默跳过而非整包失败
+        let lrclib_mixed = br#"[null, "bad", {"trackName":"Ok","artistName":"Artist","syncedLyrics":"[00:10.00]Hi"}]"#;
+        let lrclib: LossyVec<LrcLibItem> = parse_json(lrclib_mixed).unwrap();
+        assert_eq!(lrclib.0.len(), 1);
+        assert_eq!(lrclib.0[0].track_name.as_deref(), Some("Ok"));
+
+        // 带 UTF-8 BOM 的顶层 JSON 与非对象字段应安全解析
+        let bom_resp = b"\xEF\xBB\xBF{\"data\":[]}";
+        assert!(parse_json::<VkeysLyricResp>(bom_resp).unwrap().data.0.is_none());
+
+        // OptInterval 应拦截 "inf"/"NaN"，OptI64 应拦截超大浮点防止饱和为 i64::MAX
+        let bad_nums = br#"{"id":1e30,"interval":"inf"}"#;
+        let song: VkeysSong = parse_json(bad_nums).unwrap();
+        assert_eq!(song.id.0, None);
+        assert_eq!(song.interval.0, None);
+        let neg_overflow: VkeysSong = parse_json(br#"{"id":-1e30,"interval":"NaN"}"#).unwrap();
+        assert_eq!(neg_overflow.id.0, None);
+        assert_eq!(neg_overflow.interval.0, None);
+        let ok_float: VkeysSong = parse_json(br#"{"id":-42.0,"interval":"123.5"}"#).unwrap();
+        assert_eq!(ok_float.id.0, Some(-42));
+        assert_eq!(ok_float.interval.0, Some(123.5));
     }
 
     #[test]
