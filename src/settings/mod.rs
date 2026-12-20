@@ -69,8 +69,9 @@ use crate::physics::clamp01;
 use crate::settings::components::{
     draw_action_button, draw_card, draw_danger_button, draw_dropdown, draw_dropdown_disabled,
     draw_dropdown_popup, draw_feature_tag, draw_material_card, draw_reset_icon_btn,
-    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_layout_s, draw_text_s,
-    draw_toggle, draw_toggle_disabled, fill_rr, stroke_rr, Theme, DROPDOWN_ITEM_GAP,
+    draw_setting_row_header, draw_slider, draw_stepper_button, draw_text_layout_s,
+    draw_text_raw_s, draw_text_s, draw_toggle, draw_toggle_disabled, fill_rr, stroke_rr, Theme,
+    DROPDOWN_ITEM_GAP,
 };
 use crate::smtc::MediaSnapshot;
 use crate::weather::{
@@ -6336,34 +6337,29 @@ impl SettingsWindow {
         if text.is_empty() || local_x <= 0.0 {
             return 0;
         }
-        crate::gfx::with_utf16(text, |wide| unsafe {
-            let Ok(layout) = self
-                .dwrite_factory
-                .CreateTextLayout(wide, &self.fmt_input, Self::INPUT_LAYOUT_MAX_W, 26.0)
-            else {
-                return text.chars().count();
-            };
-            let mut is_trailing = windows::Win32::Foundation::BOOL(0);
-            let mut is_inside = windows::Win32::Foundation::BOOL(0);
-            let mut metrics =
-                windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-            if layout
-                .HitTestPoint(local_x, 12.0, &mut is_trailing, &mut is_inside, &mut metrics)
-                .is_err()
-            {
-                return text.chars().count();
+        let Some(layout) = self.create_input_text_layout(text, 26.0) else {
+            return text.chars().count();
+        };
+        let mut is_trailing = windows::Win32::Foundation::BOOL(0);
+        let mut is_inside = windows::Win32::Foundation::BOOL(0);
+        let mut metrics =
+            windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+        if unsafe {
+            layout.HitTestPoint(local_x, 12.0, &mut is_trailing, &mut is_inside, &mut metrics)
+        }
+        .is_err()
+        {
+            return text.chars().count();
+        }
+        let target_u16 = metrics.textPosition as usize + usize::from(is_trailing.as_bool());
+        let mut u16_acc = 0usize;
+        for (ci, ch) in text.chars().enumerate() {
+            if u16_acc >= target_u16 {
+                return ci;
             }
-            let target_u16 =
-                metrics.textPosition as usize + usize::from(is_trailing.as_bool());
-            let mut u16_acc = 0usize;
-            for (ci, ch) in text.chars().enumerate() {
-                if u16_acc >= target_u16 {
-                    return ci;
-                }
-                u16_acc += ch.len_utf16();
-            }
-            text.chars().count()
-        })
+            u16_acc += ch.len_utf16();
+        }
+        text.chars().count()
     }
 
     fn compute_input_scroll_x(&self, text: &str, caret: usize, inner_w: f32) -> f32 {
@@ -6438,12 +6434,13 @@ impl SettingsWindow {
                 self.ime_anchor_dip = Some((caret_r.x, box_r.y + box_r.h + 2.0));
             }
         } else if !focused {
-            let disp = if mask {
-                mask_secret_display(val)
+            let disp: std::borrow::Cow<'_, str> = if mask {
+                std::borrow::Cow::Owned(mask_secret_display(val))
             } else {
-                val.to_string()
+                std::borrow::Cow::Borrowed(val)
             };
-            draw_text_s(
+            // 未聚焦输入框跳过 i18n::tr 与搜索索引追踪，避免密码/URL 泄漏或误译
+            draw_text_raw_s(
                 &self.dc,
                 &disp,
                 &self.fmt_input,
@@ -6497,7 +6494,7 @@ impl SettingsWindow {
                     theme.text_primary,
                 );
             } else {
-                draw_text_s(
+                draw_text_raw_s(
                     &self.dc,
                     val,
                     &self.fmt_input,

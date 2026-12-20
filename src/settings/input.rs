@@ -29,18 +29,18 @@ pub(super) fn read_clipboard_unicode() -> Option<String> {
         let handle = GetClipboardData(CF_UNICODETEXT);
         let text = if !handle.is_null() {
             let max_units = (GlobalSize(handle) / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_READ_UTF16);
+            if max_units == 0 {
+                let _ = CloseClipboard();
+                return None;
+            }
             let ptr = GlobalLock(handle);
             if !ptr.is_null() {
-                let out = if max_units > 0 {
-                    let mut len = 0usize;
-                    while len < max_units && *ptr.add(len) != 0 {
-                        len += 1;
-                    }
-                    let slice = std::slice::from_raw_parts(ptr, len);
-                    Some(String::from_utf16_lossy(slice))
-                } else {
-                    None
-                };
+                let mut len = 0usize;
+                while len < max_units && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let out = Some(String::from_utf16_lossy(slice));
                 let _ = GlobalUnlock(handle);
                 out
             } else {

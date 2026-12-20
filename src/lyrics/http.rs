@@ -270,6 +270,7 @@ fn http_request(
         }
         let mut bytes = Vec::new();
         if status == 200 {
+            const MAX_INITIAL_PREALLOC_BYTES: usize = 128 * 1024;
             let mut cl_buf = [0u16; 32];
             let mut cl_bytes = (cl_buf.len() * std::mem::size_of::<u16>()) as u32;
             let expected_len = if WinHttpQueryHeaders(
@@ -291,7 +292,8 @@ fn http_request(
                 if len > max_response_bytes {
                     return None;
                 }
-                bytes = Vec::with_capacity(len);
+                // 预分配封顶 128KB，防止服务端虚报超大 Content-Length 触发瞬间内存峰值
+                bytes = Vec::with_capacity(len.min(MAX_INITIAL_PREALLOC_BYTES));
             }
             loop {
                 if !pending(WinHttpReadData(
@@ -320,14 +322,12 @@ fn http_request(
 }
 
 fn parse_content_length_utf16(units: &[u16]) -> Option<usize> {
+    let is_trim = |u: &u16| *u == 0 || matches!(*u, 0x20 | 0x09 | 0x0D | 0x0A);
+    let start = units.iter().position(|u| !is_trim(u))?;
+    let end = units.iter().rposition(|u| !is_trim(u))?;
     let mut parsed = 0usize;
-    let mut any = false;
-    for &u in units {
-        if u == 0 || matches!(u, 0x20 | 0x09 | 0x0D | 0x0A) {
-            continue;
-        }
+    for &u in &units[start..=end] {
         if (b'0' as u16..=b'9' as u16).contains(&u) {
-            any = true;
             parsed = parsed
                 .checked_mul(10)
                 .and_then(|v| v.checked_add((u - b'0' as u16) as usize))
@@ -336,7 +336,7 @@ fn parse_content_length_utf16(units: &[u16]) -> Option<usize> {
             return None;
         }
     }
-    any.then_some(parsed)
+    Some(parsed)
 }
 
 pub fn url_encode(input: &str) -> String {
@@ -373,5 +373,7 @@ mod tests {
         assert_eq!(parse_content_length_utf16(&to_u16("99999999999999999999999999")), Some(usize::MAX));
         assert_eq!(parse_content_length_utf16(&to_u16("")), None);
         assert_eq!(parse_content_length_utf16(&to_u16("12ab")), None);
+        assert_eq!(parse_content_length_utf16(&to_u16("100 200")), None);
+        assert_eq!(parse_content_length_utf16(&to_u16("10\t20")), None);
     }
 }
