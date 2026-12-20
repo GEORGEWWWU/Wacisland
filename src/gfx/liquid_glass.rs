@@ -38,6 +38,16 @@ const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liquid_glas
 const PS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/liquid_glass_ps.cso"));
 
 const DDA_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+const DDA_NO_OUTPUT_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+
+fn adapter_miss_backoff(step: u32) -> Duration {
+    let idx = (step as usize).min(DDA_NO_OUTPUT_BACKOFFS.len() - 1);
+    DDA_NO_OUTPUT_BACKOFFS[idx]
+}
 
 const SDR_WHITE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -283,6 +293,8 @@ pub struct LiquidGlassEngine {
     backbuffer_rtv: Option<ID3D11RenderTargetView>,
     duplicator: Option<OutputDuplicator>,
     retry_after: Option<Instant>,
+    no_output_backoff_step: u32,
+    src_box_retried: bool,
     logged_unavailable: bool,
     bg_tex: Option<ID3D11Texture2D>,
     bg_srv: Option<ID3D11ShaderResourceView>,
@@ -305,6 +317,8 @@ impl LiquidGlassEngine {
             backbuffer_rtv: None,
             duplicator: None,
             retry_after: None,
+            no_output_backoff_step: 0,
+            src_box_retried: false,
             logged_unavailable: false,
             bg_tex: None,
             bg_srv: None,
@@ -331,20 +345,33 @@ impl LiquidGlassEngine {
         self.backbuffer_rtv = None;
     }
 
-    pub fn release_resources(&mut self) {
-        self.backbuffer_rtv = None;
-        self.duplicator = None;
-        self.bg_srv = None;
-        self.bg_tex = None;
-        self.bg_tex_size = (0, 0);
-        self.bg_format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        self.bg_sdr_white_scale = 1.0;
-        self.bg_valid_size = (0, 0);
+    fn clear_duplicator_state(&mut self, release_bg: bool) -> bool {
+        let mut released = self.duplicator.take().is_some();
         self.has_valid_bg = false;
         self.last_capture_rect = None;
+        self.bg_sdr_white_scale = 1.0;
+        if release_bg {
+            if self.bg_srv.take().is_some() {
+                released = true;
+            }
+            if self.bg_tex.take().is_some() {
+                released = true;
+            }
+            self.bg_tex_size = (0, 0);
+            self.bg_valid_size = (0, 0);
+            self.bg_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        }
+        released
+    }
+
+    pub fn release_resources(&mut self) {
+        self.backbuffer_rtv = None;
+        self.clear_duplicator_state(true);
         self.pipeline = None;
         self.d3d_ctx = None;
         self.retry_after = None;
+        self.no_output_backoff_step = 0;
+        self.src_box_retried = false;
         self.logged_unavailable = false;
         self.dirty_buf.clear();
         self.dirty_buf.shrink_to_fit();
@@ -395,13 +422,31 @@ impl LiquidGlassEngine {
         self.last_capture_rect = None;
     }
 
-    pub fn reset_duplicator(&mut self) {
-        self.duplicator = None;
-        self.has_valid_bg = false;
-        self.last_capture_rect = None;
-        self.bg_sdr_white_scale = 1.0;
+    pub fn reset_retry_backoff(&mut self) {
         self.retry_after = None;
+        self.no_output_backoff_step = 0;
+        self.src_box_retried = false;
         self.logged_unavailable = false;
+    }
+
+    pub fn reset_duplicator(&mut self, gpu: &GpuContext) {
+        // 切换显示器/显示拓扑时一并释放背景纹理，避免异质副卡场景下 4K HDR 显存残留
+        let released = self.clear_duplicator_state(true);
+        self.reset_retry_backoff();
+        if released {
+            gpu.trim_gpu_memory();
+        }
+    }
+
+    fn record_src_box_oob(&mut self, now: Instant) -> bool {
+        if !self.src_box_retried {
+            self.src_box_retried = true;
+            self.retry_after = None;
+            false
+        } else {
+            self.retry_after = Some(now + DDA_RETRY_BACKOFF);
+            true
+        }
     }
 
     pub fn poll_desktop_backdrop(
@@ -548,24 +593,25 @@ impl LiquidGlassEngine {
                         src_box_within_surface(local_cap, src_desc.Width, src_desc.Height)
                     else {
                         drop(guard);
-                        self.has_valid_bg = false;
-                        self.last_capture_rect = None;
-                        self.bg_sdr_white_scale = 1.0;
-                        self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
+                        // 越界首次允许立即重连 1 次（常见于分辨率瞬态变化），连续失败再释放背景并退避
+                        let should_release_bg = self.record_src_box_oob(Instant::now());
+                        if self.clear_duplicator_state(should_release_bg) && should_release_bg {
+                            gpu.trim_gpu_memory();
+                        }
                         return (BackdropUpdate::Unavailable, false);
                     };
                     let valid_w = (cap_rect.right - cap_rect.left) as u32;
                     let valid_h = (cap_rect.bottom - cap_rect.top) as u32;
                     if !self.ensure_bg_texture(gpu, valid_w, valid_h, src_desc.Format) {
+                        self.has_valid_bg = false;
+                        self.last_capture_rect = None;
+                        self.bg_valid_size = (0, 0);
                         return (BackdropUpdate::Unavailable, true);
                     }
-                    if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                        dup.sdr_white.refresh(&dup.device_name);
-                        self.bg_sdr_white_scale = dup.sdr_white.sdr_white_scale;
-                    } else {
-                        self.bg_sdr_white_scale = 1.0;
-                    }
                     let Some(bg_tex) = self.bg_tex.as_ref() else {
+                        self.has_valid_bg = false;
+                        self.last_capture_rect = None;
+                        self.bg_valid_size = (0, 0);
                         return (BackdropUpdate::Unavailable, true);
                     };
                     unsafe {
@@ -580,10 +626,19 @@ impl LiquidGlassEngine {
                             Some(&src_box),
                         );
                     }
+                    drop(guard);
+                    if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                        dup.refresh_sdr_white();
+                        self.bg_sdr_white_scale = dup.sdr_white.sdr_white_scale;
+                    } else {
+                        dup.sdr_white = SdrWhiteState::new();
+                        self.bg_sdr_white_scale = 1.0;
+                    }
                     self.bg_origin = (cap_rect.left, cap_rect.top);
                     self.bg_valid_size = (valid_w, valid_h);
                     self.has_valid_bg = true;
                     self.last_capture_rect = Some(cap_rect);
+                    self.src_box_retried = false;
                     return (BackdropUpdate::Updated, true);
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -622,10 +677,10 @@ impl LiquidGlassEngine {
             if point_in_rect(center_x, center_y, dup.desktop_rect) {
                 return true;
             }
-            self.duplicator = None;
-            self.has_valid_bg = false;
-            self.last_capture_rect = None;
-            self.bg_sdr_white_scale = 1.0;
+            if self.clear_duplicator_state(true) {
+                gpu.trim_gpu_memory();
+            }
+            self.reset_retry_backoff();
         }
         if let Some(retry_at) = self.retry_after {
             if Instant::now() < retry_at {
@@ -663,6 +718,9 @@ impl LiquidGlassEngine {
         }
 
         let Some((output_index, output1, desktop_rect, device_name)) = chosen else {
+            if self.clear_duplicator_state(true) {
+                gpu.trim_gpu_memory();
+            }
             if !self.logged_unavailable {
                 logger::warn(
                     "GFX",
@@ -670,7 +728,9 @@ impl LiquidGlassEngine {
                 );
                 self.logged_unavailable = true;
             }
-            self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
+            let wait = adapter_miss_backoff(self.no_output_backoff_step);
+            self.no_output_backoff_step = self.no_output_backoff_step.saturating_add(1).min(2);
+            self.retry_after = Some(Instant::now() + wait);
             return false;
         };
 
@@ -706,10 +766,14 @@ impl LiquidGlassEngine {
                     sdr_white: SdrWhiteState::new(),
                 });
                 self.retry_after = None;
+                self.no_output_backoff_step = 0;
                 self.logged_unavailable = false;
                 true
             }
             Err(err) => {
+                if self.clear_duplicator_state(true) {
+                    gpu.trim_gpu_memory();
+                }
                 if !self.logged_unavailable {
                     logger::warn(
                         "GFX",
@@ -835,7 +899,7 @@ impl LiquidGlassEngine {
             return false;
         };
 
-        let scale = (dpi / 96.0).max(0.5);
+        let scale = (dpi / 96.0).max(1.0);
         let pill_x = pill_dip.x * scale;
         let pill_y = pill_dip.y * scale;
         let pill_w = (pill_dip.w * scale).max(2.0);
@@ -1885,5 +1949,37 @@ mod tests {
         assert!(bg_texture_fits(896, 384, 700, 300, 768, 320));
         // 容納不下新尺寸必須擴容
         assert!(!bg_texture_fits(768, 320, 800, 320, 896, 320));
+    }
+
+    #[test]
+    fn duplicator_backoff_and_bg_release_behave_as_expected() {
+        assert_eq!(adapter_miss_backoff(0), Duration::from_millis(500));
+        assert_eq!(adapter_miss_backoff(1), Duration::from_secs(2));
+        assert_eq!(adapter_miss_backoff(2), Duration::from_secs(5));
+        assert_eq!(adapter_miss_backoff(99), Duration::from_secs(5));
+
+        let mut engine = LiquidGlassEngine::new();
+        let now = Instant::now();
+        // 首次越界允许立即重连，不设退避且不释放背景纹理
+        assert!(!engine.record_src_box_oob(now));
+        assert!(engine.retry_after.is_none());
+        // 连续第二次越界才进入退避并触发释放背景纹理
+        assert!(engine.record_src_box_oob(now));
+        assert_eq!(engine.retry_after, Some(now + DDA_RETRY_BACKOFF));
+
+        // 模拟存在背景纹理状态时，clear_duplicator_state(true) 必须清空尺寸/格式/有效标记
+        engine.bg_tex_size = (1536, 640);
+        engine.bg_valid_size = (1536, 640);
+        engine.bg_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        engine.bg_sdr_white_scale = 3.0;
+        engine.has_valid_bg = true;
+        engine.last_capture_rect = Some(RECT { left: 0, top: 0, right: 1536, bottom: 640 });
+        engine.clear_duplicator_state(true);
+        assert_eq!(engine.bg_tex_size, (0, 0));
+        assert_eq!(engine.bg_valid_size, (0, 0));
+        assert_eq!(engine.bg_format, DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(engine.bg_sdr_white_scale, 1.0);
+        assert!(!engine.has_valid_bg);
+        assert!(engine.last_capture_rect.is_none());
     }
 }

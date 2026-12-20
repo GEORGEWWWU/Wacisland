@@ -473,7 +473,7 @@ pub struct IslandWindow {
     renderer: IslandRenderer,
     font_gen: u32,
     liquid_glass: LiquidGlassEngine,
-    liquid_glass_tick_cache: Option<(Instant, RECT, Rect, f32)>,
+    liquid_glass_tick_cache: Option<(Instant, RECT, Rect, f32, f32)>,
     toast_comet: ToastCometRenderer,
     weather_vfx: WeatherVfxEngine,
     capture_excluded: bool,
@@ -1489,8 +1489,13 @@ impl IslandWindow {
         {
             self.dirty = true;
         }
-        self.liquid_glass_tick_cache =
-            Some((Instant::now(), win_rect, pill, style.refraction_strength));
+        self.liquid_glass_tick_cache = Some((
+            Instant::now(),
+            win_rect,
+            pill,
+            style.refraction_strength,
+            self.dpi,
+        ));
     }
 
     fn apply_config_visibility(&mut self, cfg: &AppConfig, media: &MediaSnapshot) {
@@ -1569,7 +1574,7 @@ impl IslandWindow {
 
     pub fn on_display_change(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         self.liquid_glass_tick_cache = None;
-        self.liquid_glass.reset_duplicator();
+        self.liquid_glass.reset_duplicator(gpu);
         self.sync_target_monitor(gpu, cfg, true);
     }
 
@@ -1626,6 +1631,7 @@ impl IslandWindow {
 
     fn reposition_on_active_monitor(&mut self) {
         self.liquid_glass_tick_cache = None;
+        self.liquid_glass.reset_retry_backoff();
         self.monitor_w_px = self.active_monitor.width();
         self.dirty = true;
         let scale = self.dpi / 96.0;
@@ -3860,15 +3866,17 @@ impl IslandWindow {
                 let cached = self
                     .liquid_glass_tick_cache
                     .take()
-                    .filter(|(at, _, _, _)| at.elapsed() < Duration::from_millis(2));
-                let win_rect = if let Some((_, wr, cached_pill, cached_refract)) = cached {
-                    let same_pill = (cached_pill.x - pill.x).abs() < 0.01
-                        && (cached_pill.y - pill.y).abs() < 0.01
-                        && (cached_pill.w - pill.w).abs() < 0.01
-                        && (cached_pill.h - pill.h).abs() < 0.01;
-                    let same_refract =
-                        (cached_refract - style.refraction_strength).abs() < 1e-4;
-                    if !same_pill || !same_refract {
+                    .filter(|(at, _, _, _, _)| at.elapsed() < Duration::from_millis(2));
+                let win_rect =
+                    if let Some((_, wr, cached_pill, cached_refract, cached_dpi)) = cached {
+                        let same_pill = (cached_pill.x - pill.x).abs() < 0.01
+                            && (cached_pill.y - pill.y).abs() < 0.01
+                            && (cached_pill.w - pill.w).abs() < 0.01
+                            && (cached_pill.h - pill.h).abs() < 0.01;
+                        let same_refract =
+                            (cached_refract - style.refraction_strength).abs() < 1e-4;
+                        let same_dpi = (cached_dpi - self.dpi).abs() < 0.01;
+                        if !same_pill || !same_refract || !same_dpi {
                         let _ = self.liquid_glass.poll_desktop_backdrop(
                             gpu,
                             wr,
