@@ -2391,7 +2391,7 @@ impl CachedText {
     }
 }
 
-type WeatherSkyBrushKey = ([u8; 4], [u8; 4], bool, u8, i32, i32);
+type WeatherSkyBrushKey = ([u8; 4], [u8; 4]);
 
 pub struct WidgetRenderer {
     weather_svg: std::cell::RefCell<crate::gfx::svg::SvgIconCache>,
@@ -8140,13 +8140,15 @@ impl WidgetRenderer {
             return;
         }
 
-        // 讀取每幀單次推進快照；未初始化時防呆補一次，絕不於繪製內重複推進 transition
-        let (vfx_from, vfx_to, vfx_blend, vfx_surface, vfx_env) =
-            if let Some((f, to, b, s)) = self.weather_vfx_tr.get().active_state() {
-                (f, to, b, s, crate::weather_vfx::WeatherEnv::from_weather(w))
-            } else {
-                self.step_weather_vfx(w, 0.0)
-            };
+        // 禁用动效时跳过过渡状态，直接绘制最新静态天空渐变避免冻结在旧时段
+        let (vfx_from, vfx_to, vfx_blend, vfx_surface, vfx_env) = if !motion_enabled {
+            let target = crate::weather_vfx::WeatherScene::from_weather_data(w.icon, &w.condition, w.is_day, w.wind_kmh);
+            (target, target, 1.0, crate::weather_vfx::WeatherSurfaceState::ZERO, crate::weather_vfx::WeatherEnv::from_weather(w))
+        } else if let Some((f, to, b, s)) = self.weather_vfx_tr.get().active_state() {
+            (f, to, b, s, crate::weather_vfx::WeatherEnv::from_weather(w))
+        } else {
+            self.step_weather_vfx(w, 0.0)
+        };
         if !skip_sky_backdrop {
             let sun_warm = crate::weather_vfx::CelestialState::compute(
                 crate::weather_vfx::current_local_mins(w.utc_offset_secs),
@@ -8601,7 +8603,6 @@ impl WidgetRenderer {
         let key: WeatherSkyBrushKey = (
             [q(sky.top[0]), q(sky.top[1]), q(sky.top[2]), q(top_a)],
             [q(sky.bot[0]), q(sky.bot[1]), q(sky.bot[2]), q(bot_a)],
-            is_dark, q(alpha), (pill.w * 2.0).round() as i32, (pill.h * 2.0).round() as i32,
         );
         let (start_pt, end_pt) = (D2D_POINT_2F { x: pill.x, y: pill.y }, D2D_POINT_2F { x: pill.x + pill.w * 0.6, y: pill.y + pill.h });
         let mut cache = self.weather_sky_brush.borrow_mut();

@@ -279,6 +279,8 @@ struct WeatherShared {
     in_flight: bool,
     last_fetched_at: Option<Instant>,
     last_failed_at: Option<Instant>,
+    /// 记录 prev_hour_scene 实际切换的时刻，避免 30 分钟定期刷新无限续命旧场景
+    prev_scene_recorded_at: Option<Instant>,
 }
 
 pub struct WeatherService {
@@ -296,6 +298,7 @@ impl WeatherService {
                 in_flight: false,
                 last_fetched_at: None,
                 last_failed_at: None,
+                prev_scene_recorded_at: None,
             })),
             last_config_sig: 0,
             last_seen_revision: 0,
@@ -373,18 +376,13 @@ impl WeatherService {
                         guard.in_flight = false;
                         match result {
                             Ok(mut data) => {
-                                data.fetched_at = Some(Instant::now());
-                                if data.prev_hour_scene.is_none() && guard.data.valid && guard.data.city == data.city {
-                                    let sc = |d: &WeatherData| crate::weather_vfx::WeatherScene::from_weather_data(d.icon, &d.condition, d.is_day, d.wind_kmh);
-                                    let old_sc = sc(&guard.data);
-                                    if old_sc != sc(&data) {
-                                        data.prev_hour_scene = Some(old_sc);
-                                    } else if guard.last_fetched_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2700)) {
-                                        data.prev_hour_scene = guard.data.prev_hour_scene;
-                                    }
-                                }
+                                let now = Instant::now();
+                                data.fetched_at = Some(now);
+                                let mut recorded_at = guard.prev_scene_recorded_at;
+                                apply_prev_hour_scene(&guard.data, &mut data, &mut recorded_at, now);
+                                guard.prev_scene_recorded_at = recorded_at;
                                 guard.data = data;
-                                guard.last_fetched_at = Some(Instant::now());
+                                guard.last_fetched_at = Some(now);
                                 guard.last_failed_at = None;
                                 guard.revision = guard.revision.wrapping_add(1);
                             }
@@ -407,6 +405,36 @@ impl WeatherService {
         } else {
             false
         }
+    }
+}
+
+fn apply_prev_hour_scene(
+    prev_data: &WeatherData,
+    new_data: &mut WeatherData,
+    prev_recorded_at: &mut Option<Instant>,
+    now: Instant,
+) {
+    let sc = |d: &WeatherData| {
+        crate::weather_vfx::WeatherScene::from_weather_data(d.icon, &d.condition, d.is_day, d.wind_kmh)
+    };
+    if new_data.prev_hour_scene.is_some() {
+        *prev_recorded_at = Some(now);
+        return;
+    }
+    if prev_data.valid && prev_data.city == new_data.city {
+        let old_sc = sc(prev_data);
+        if old_sc != sc(new_data) {
+            new_data.prev_hour_scene = Some(old_sc);
+            *prev_recorded_at = Some(now);
+        } else if prev_recorded_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2700))
+        {
+            new_data.prev_hour_scene = prev_data.prev_hour_scene;
+        } else {
+            *prev_recorded_at = None;
+        }
+    } else {
+        *prev_recorded_at = None;
     }
 }
 
@@ -1017,7 +1045,14 @@ fn fetch_open_meteo(
 
     let utc_offset_secs = v.get("utc_offset_seconds").and_then(Value::as_i64).map(|x| x as i32);
     let dm = |k: &str| v.get("daily")?.get(k)?.as_array()?.first()?.as_str().and_then(parse_iso_local_mins);
-    let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, utc_offset_secs, dm("sunrise"), dm("sunset"));
+    let (mut raw_sr, mut raw_ss) = (dm("sunrise"), dm("sunset"));
+    if let (Some(a), Some(b)) = (raw_sr, raw_ss) {
+        if (a - b).abs() < 0.5 {
+            raw_sr = None;
+            raw_ss = None;
+        }
+    }
+    let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, utc_offset_secs, raw_sr, raw_ss);
 
     let cur_time = cur.get("time").and_then(Value::as_str).unwrap_or("");
     let cur_scene = crate::weather_vfx::WeatherScene::from_weather_data(icon, cond, is_day, wind);
@@ -1271,7 +1306,7 @@ fn fetch_openweathermap(
     let tz_sun = v.get("timezone").and_then(Value::as_i64).map(|x| x as i32)
         .unwrap_or_else(|| (lon / 15.0).round() as i32 * 3600);
     let utc_offset_secs = Some(tz_sun);
-    let sm = |k: &str| v.get("sys")?.get(k)?.as_i64().map(|u| unix_to_local_mins(u, tz_sun));
+    let sm = |k: &str| v.get("sys")?.get(k)?.as_i64().filter(|&u| u > 0).map(|u| unix_to_local_mins(u, tz_sun));
     let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, utc_offset_secs, sm("sunrise"), sm("sunset"));
 
     Ok(WeatherData {
@@ -1432,7 +1467,9 @@ fn parse_open_meteo_hourly(v: &Value, cur_time: &str, cur_scene: crate::weather_
 
 fn parse_iso_local_mins(iso: &str) -> Option<f32> {
     let mut p = iso.split('T').nth(1)?.split(':');
-    Some((p.next()?.parse::<f32>().ok()? * 60.0 + p.next()?.get(..2).unwrap_or("0").parse::<f32>().ok()?).clamp(0.0, 1440.0))
+    let hh = p.next()?.parse::<u32>().ok()?;
+    let mm = p.next()?.get(..2).unwrap_or("0").parse::<u32>().ok()?;
+    (hh < 24 && mm < 60).then_some((hh * 60 + mm) as f32)
 }
 
 /// 解析 ISO-8601 時間尾端時區偏移（如 `+08:00`、`+05:30`、`-04:00`、`Z`、`+0900`）為秒數。
@@ -1555,6 +1592,9 @@ mod tests {
     fn parses_sun_tz_doy_and_open_meteo_hourly_wind() {
         assert_eq!(parse_iso_local_mins("2026-12-17T06:34"), Some(394.0));
         assert_eq!(parse_iso_local_mins("2026-12-17T17:12"), Some(1032.0));
+        assert_eq!(parse_iso_local_mins("2026-12-17T24:00"), None);
+        assert_eq!(parse_iso_local_mins("2026-12-17T12:60"), None);
+        assert_eq!(parse_iso_local_mins("2026-12-17TNaN:00"), None);
         assert!((unix_to_local_mins(1734388440, 8 * 3600) - 394.0).abs() < 1.0);
         let (sr, ss) = estimate_sun_times_mins(24.80, 120.97, Some(8 * 3600));
         assert!((290.0..440.0).contains(&sr) && (1010.0..1160.0).contains(&ss) && ss > sr + 540.0);
@@ -1577,8 +1617,49 @@ mod tests {
         assert_eq!(parse_open_meteo_hourly(&v2, "2026-12-17T10:00", crate::weather_vfx::WeatherScene::ClearDay).1, Some(crate::weather_vfx::WeatherScene::Windy));
         let v_null: Value = serde_json::from_str(r#"{"hourly":{"time":["2026-12-17T08:00","2026-12-17T09:00","2026-12-17T10:00"],"temperature_2m":[18.0,19.0,20.0],"weather_code":[61,null,61],"is_day":[1,1,1],"wind_speed_10m":[10.0,10.0,10.0]}}"#).unwrap();
         assert_eq!(parse_open_meteo_hourly(&v_null, "2026-12-17T10:00", crate::weather_vfx::WeatherScene::Rain).1, None);
-        // 極地夏至／冬至估算日出日落（78°N）
+        // 极地夏至／冬至估算日出日落（78°N）
         assert_eq!(estimate_sun_times_mins_at(78.0, 15.0, Some(3600), 20_260 * 86_400), (0.0, 1440.0));
         assert_eq!(estimate_sun_times_mins_at(78.0, 15.0, Some(3600), 20_443 * 86_400), (720.0, 720.0));
+    }
+
+    #[test]
+    fn prev_hour_scene_expires_instead_of_refreshing_forever() {
+        let t0 = Instant::now();
+        let mut recorded_at = None;
+        let rain = WeatherData {
+            valid: true,
+            city: "上海".into(),
+            icon: WeatherIcon::Rain,
+            condition: "小雨".into(),
+            is_day: true,
+            ..Default::default()
+        };
+        let mut sunny1 = WeatherData {
+            valid: true,
+            city: "上海".into(),
+            icon: WeatherIcon::ClearDay,
+            condition: "晴".into(),
+            is_day: true,
+            ..Default::default()
+        };
+        apply_prev_hour_scene(&rain, &mut sunny1, &mut recorded_at, t0);
+        assert_eq!(sunny1.prev_hour_scene, Some(crate::weather_vfx::WeatherScene::Rain));
+        assert_eq!(recorded_at, Some(t0));
+
+        // 30 分钟后场景未变：仍在 45 分钟窗口内保留，但不得刷新 recorded_at
+        let t1 = t0 + Duration::from_secs(1800);
+        let mut sunny2 = sunny1.clone();
+        sunny2.prev_hour_scene = None;
+        apply_prev_hour_scene(&sunny1, &mut sunny2, &mut recorded_at, t1);
+        assert_eq!(sunny2.prev_hour_scene, Some(crate::weather_vfx::WeatherScene::Rain));
+        assert_eq!(recorded_at, Some(t0));
+
+        // 再过 30 分钟（累计 60 分钟 >= 45 分钟）：旧场景必须过期归零
+        let t2 = t0 + Duration::from_secs(3600);
+        let mut sunny3 = sunny2.clone();
+        sunny3.prev_hour_scene = None;
+        apply_prev_hour_scene(&sunny2, &mut sunny3, &mut recorded_at, t2);
+        assert_eq!(sunny3.prev_hour_scene, None);
+        assert_eq!(recorded_at, None);
     }
 }

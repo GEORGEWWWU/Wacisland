@@ -58,10 +58,10 @@ pub(crate) fn is_windy_condition(c: &str) -> bool {
 }
 #[inline] pub const fn ps_group(sc: WeatherScene) -> usize { [0, 0, 1, 1, 1, 6, 3, 3, 5, 6, 6, 3, 3, 4, 5, 2][sc as usize] }
 
-/// 供 GPU 與 D2D 共用之即時氣象物理環境快照（零堆配置）。
+/// 供 GPU 与 D2D 共用之实时气象物理环境快照（零堆分配）。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WeatherEnv { pub is_day: bool, pub wind_kmh: f32, pub wind_vec: f32, pub temp_c: f32, pub has_thunder: bool }
-impl Default for WeatherEnv { fn default() -> Self { Self { is_day: true, wind_kmh: 12.0, wind_vec: -0.844, temp_c: 18.0, has_thunder: false } } }
+pub struct WeatherEnv { pub is_day: bool, pub wind_vec: f32, pub temp_c: f32, pub has_thunder: bool }
+impl Default for WeatherEnv { fn default() -> Self { Self { is_day: true, wind_vec: -0.844, temp_c: 18.0, has_thunder: false } } }
 impl WeatherEnv {
     pub fn from_weather(w: &WeatherData) -> Self {
         let (is_day, wind_kmh, temp_c) = (resolve_weather_is_day(w.is_day, w.icon), if w.wind_kmh.is_finite() { w.wind_kmh.max(0.0) } else { 0.0 }, if w.temp_c.is_finite() { w.temp_c } else { 18.0 });
@@ -70,7 +70,7 @@ impl WeatherEnv {
             else if w.wind_dir.contains('东') || w.wind_dir.contains('東') || has_ascii_ci(&w.wind_dir, "east") { -1.0 }
             else if w.wind_dir.contains('西') || w.wind_dir.contains('南') || has_ascii_ci(&w.wind_dir, "west") || has_ascii_ci(&w.wind_dir, "south") { 1.0 } else { -1.0 };
         let amp = (0.45 + (wind_kmh / 18.0).powf(0.82) * 0.55).clamp(0.45, 1.80);
-        Self { is_day, wind_kmh, wind_vec: dir * amp, temp_c, has_thunder: w.icon == WeatherIcon::Storm || w.condition.contains('雷') || has_ascii_ci(&w.condition, "thunder") }
+        Self { is_day, wind_vec: dir * amp, temp_c, has_thunder: w.icon == WeatherIcon::Storm || w.condition.contains('雷') || has_ascii_ci(&w.condition, "thunder") }
     }
 }
 
@@ -230,12 +230,34 @@ pub struct CelestialState {
     pub sun_x: f32, pub sun_y: f32, pub sun_vis: f32, pub sun_warm: f32,
     pub moon_x: f32, pub moon_y: f32, pub moon_vis: f32,
 }
+/// 统一计算日／月天体弧线位置、仰角、可见度与地平线下沉量，避免跨 1440->0 跳变。
+fn eval_celestial_arc(now: f32, rise: f32, duration: f32) -> (f32, f32, f32, f32) {
+    let mut elapsed = (now - rise).rem_euclid(1440.0);
+    if elapsed > duration + (1440.0 - duration) * 0.5 {
+        elapsed -= 1440.0;
+    }
+    let (u, tw) = (elapsed / duration, 24.0 / duration);
+    let u_c = u.clamp(0.0, 1.0);
+    let elev = (u_c * std::f32::consts::PI).sin().max(0.0);
+    let vis = smoothstep(-tw, 0.04, u) * (1.0 - smoothstep(0.96, 1.0 + tw, u));
+    let sink = if u < 0.0 {
+        (-u / tw).min(1.0) * 0.14
+    } else if u > 1.0 {
+        ((u - 1.0) / tw).min(1.0) * 0.14
+    } else {
+        0.0
+    };
+    (u_c, elev, vis, sink)
+}
+
 impl CelestialState {
     pub fn compute(now_mins: f32, sunrise_mins: f32, sunset_mins: f32, moon_phase: f32) -> Self {
         let now = now_mins.rem_euclid(1440.0);
         let (sr_raw, ss_raw) = (sunrise_mins.clamp(0.0, 1440.0), sunset_mins.clamp(0.0, 1440.0));
-        let is_polar_night = (ss_raw - sr_raw).abs() < 1.0;
-        let is_polar_day = !is_polar_night && (ss_raw - sr_raw) >= 1439.0;
+        // 仅在 ss >= sr 且差值小于 1 分钟时判为极夜，避免近极昼跨午夜（sr > ss）被误判
+        let is_polar_night = ss_raw >= sr_raw && ss_raw - sr_raw < 1.0;
+        let is_polar_day = !is_polar_night
+            && (ss_raw - sr_raw >= 1439.0 || (sr_raw > ss_raw && sr_raw - ss_raw < 1.0));
         let (sr, day_len, u_sc, elev_s, sun_vis, sink_s) = if is_polar_night {
             (720.0_f32, 0.0_f32, 0.5_f32, 0.0_f32, 0.0_f32, 0.14_f32)
         } else if is_polar_day {
@@ -246,31 +268,21 @@ impl CelestialState {
             let sr = sr_raw.rem_euclid(1440.0);
             let raw_len = if ss_raw < sr { ss_raw + 1440.0 - sr } else { ss_raw - sr };
             let day_len = raw_len.clamp(60.0, 1439.0);
-            let mut elapsed = (now - sr).rem_euclid(1440.0);
-            if elapsed > day_len + (1440.0 - day_len) * 0.5 { elapsed -= 1440.0; }
-            let (u_sun, tw) = (elapsed / day_len, 24.0 / day_len);
-            let u_sc = u_sun.clamp(0.0, 1.0);
-            let elev_s = (u_sc * std::f32::consts::PI).sin().max(0.0);
-            let sun_vis = smoothstep(-tw, 0.04, u_sun) * (1.0 - smoothstep(0.96, 1.0 + tw, u_sun));
-            let sink_s = if u_sun < 0.0 { (-u_sun / tw).min(1.0) * 0.14 } else if u_sun > 1.0 { ((u_sun - 1.0) / tw).min(1.0) * 0.14 } else { 0.0 };
+            let (u_sc, elev_s, sun_vis, sink_s) = eval_celestial_arc(now, sr, day_len);
             (sr, day_len, u_sc, elev_s, sun_vis, sink_s)
         };
         let mp = moon_phase.rem_euclid(1.0);
         let moonrise = (sr + mp * 1440.0).rem_euclid(1440.0);
         let moon_dur = lerp(day_len, 1440.0 - day_len, 0.5 - 0.5 * (mp * std::f32::consts::TAU).cos()).clamp(480.0, 960.0);
-        let elapsed_m = (now - moonrise).rem_euclid(1440.0);
-        let (u_moon, moon_vis, sink_m) = if elapsed_m <= moon_dur + 24.0 {
-            let (um, mw) = (elapsed_m / moon_dur, 24.0 / moon_dur);
-            (um.clamp(0.0, 1.0), smoothstep(0.0, 0.04, um) * (1.0 - smoothstep(0.96, 1.0 + mw, um)), if um > 1.0 { ((um - 1.0) / mw).min(1.0) * 0.14 } else { 0.0 })
-        } else if elapsed_m >= 1416.0 {
-            let pre = (1440.0 - elapsed_m) / 24.0;
-            (0.0, (1.0 - pre).clamp(0.0, 1.0) * 0.45, pre * 0.14)
-        } else { (0.5, 0.0, 0.18) };
-        let elev_m = (u_moon * std::f32::consts::PI).sin().max(0.0);
+        let (u_moon, elev_m, moon_vis, sink_m) = eval_celestial_arc(now, moonrise, moon_dur);
         Self {
-            sun_x: lerp(0.14, 0.86, u_sc), sun_y: lerp(0.54, 0.09, elev_s.powf(0.80)) + sink_s,
-            sun_vis, sun_warm: (1.0 - elev_s.powf(0.65)).clamp(0.08, 0.96),
-            moon_x: lerp(0.16, 0.84, u_moon), moon_y: lerp(0.54, 0.14, elev_m.powf(0.82)) + sink_m, moon_vis,
+            sun_x: lerp(0.14, 0.86, u_sc),
+            sun_y: lerp(0.54, 0.09, elev_s.powf(0.80)) + sink_s,
+            sun_vis,
+            sun_warm: (1.0 - elev_s.powf(0.65)).clamp(0.08, 0.96),
+            moon_x: lerp(0.16, 0.84, u_moon),
+            moon_y: lerp(0.54, 0.14, elev_m.powf(0.82)) + sink_m,
+            moon_vis,
         }
     }
     pub fn for_scene(self, sc: WeatherScene) -> [f32; 4] {
@@ -471,13 +483,26 @@ mod tests {
         let (wd, wn) = (noon.for_scene(WeatherScene::Windy), night.for_scene(WeatherScene::Windy));
         assert!(dawn.sun_x < noon.sun_x && noon.sun_x < dusk.sun_x && noon.sun_y < dawn.sun_y && noon.sun_y < dusk.sun_y && dawn.sun_warm > noon.sun_warm + 0.25 && dusk.sun_warm > noon.sun_warm + 0.25 && night.moon_vis > 0.8 && night.moon_y < 0.22);
         assert!((wd[2] - noon.sun_vis * 0.45).abs() < 1e-5 && wd[0] == noon.sun_x && (wn[2] - night.moon_vis * 0.45).abs() < 1e-5 && wn[0] == night.moon_x && wn[3] == 0.0);
-        // 極夜／極晝／跨午夜日落（高緯度或偏西時區）天體邊界測試
+        // 极夜／极昼／近极昼跨午夜／跨午夜日落与月出连续性测试
         let polar_night_noon = CelestialState::compute(720.0, 720.0, 720.0, 0.5);
         assert_eq!(polar_night_noon.sun_vis, 0.0);
-        let (polar_day_mid, polar_day_noon) = (CelestialState::compute(0.0, 0.0, 1440.0, 0.5), CelestialState::compute(720.0, 0.0, 1440.0, 0.5));
-        assert!(polar_day_mid.sun_vis == 1.0 && polar_day_noon.sun_vis == 1.0 && polar_day_noon.sun_y < polar_day_mid.sun_y);
-        let (wrap_noon, wrap_pre_set, wrap_night) = (CelestialState::compute(720.0, 175.0, 5.0, 0.5), CelestialState::compute(0.0, 175.0, 5.0, 0.5), CelestialState::compute(90.0, 175.0, 5.0, 0.5));
-        assert!(wrap_noon.sun_vis > 0.99 && wrap_pre_set.sun_vis > 0.2 && wrap_night.sun_vis == 0.0);
+        let polar_day_mid = CelestialState::compute(0.0, 0.0, 1440.0, 0.5);
+        let polar_day_noon = CelestialState::compute(720.0, 0.0, 1440.0, 0.5);
+        assert_eq!(polar_day_mid.sun_vis, 1.0);
+        assert_eq!(polar_day_noon.sun_vis, 1.0);
+        assert!(polar_day_noon.sun_y < polar_day_mid.sun_y);
+        let near_polar_day = CelestialState::compute(720.0, 5.0, 4.5, 0.5);
+        assert_eq!(near_polar_day.sun_vis, 1.0);
+        let wrap_noon = CelestialState::compute(720.0, 175.0, 5.0, 0.5);
+        let wrap_pre_set = CelestialState::compute(0.0, 175.0, 5.0, 0.5);
+        let wrap_night = CelestialState::compute(90.0, 175.0, 5.0, 0.5);
+        assert!(wrap_noon.sun_vis > 0.99);
+        assert!(wrap_pre_set.sun_vis > 0.2);
+        assert_eq!(wrap_night.sun_vis, 0.0);
+        // 月出跨 1440 -> 0（moonrise = 1080.0）时可见度应连续平滑无跳变
+        let m_before = CelestialState::compute(1079.9, 360.0, 1080.0, 0.5);
+        let m_after = CelestialState::compute(1080.1, 360.0, 1080.0, 0.5);
+        assert!((m_before.moon_vis - m_after.moon_vis).abs() < 0.02);
         let env_e = WeatherEnv::from_weather(&WeatherData { icon: WeatherIcon::Rain, condition: "中雨".into(), is_day: true, wind_kmh: 18.0, wind_dir: "东风".into(), wind_dir_deg: Some(90.0), temp_c: 20.0, ..Default::default() });
         let env_w = WeatherEnv::from_weather(&WeatherData { icon: WeatherIcon::Storm, condition: "雷阵雨夹冰雹".into(), is_day: false, wind_kmh: 48.0, wind_dir: "西南风".into(), wind_dir_deg: Some(225.0), temp_c: 12.0, ..Default::default() });
         let env_fb = WeatherEnv::from_weather(&WeatherData { icon: WeatherIcon::Cloudy, condition: "Thunderstorm".into(), is_day: true, wind_kmh: 0.0, wind_dir: "西北风".into(), wind_dir_deg: None, temp_c: 15.0, ..Default::default() });

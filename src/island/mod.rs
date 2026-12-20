@@ -1721,6 +1721,7 @@ impl IslandWindow {
 
     pub fn release_cold_caches(&mut self) {
         self.renderer.release_cold_caches();
+        self.weather_vfx.release_resources();
     }
     fn is_morph_active(&self) -> bool {
         self.width_spring.is_active(0.05)
@@ -3643,7 +3644,10 @@ impl IslandWindow {
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
             && weather_ready
-            && self.motion_enabled;
+            && self.motion_enabled
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && !(self.passthrough_fade <= 0.01 && self.passthrough_target <= 0.01);
         let non_weather_ambient = (media.has_session
             && media.is_playing
             && (cfg.show_visualizer
@@ -3931,15 +3935,32 @@ impl IslandWindow {
         let use_weather_gpu_bg = weather_vfx_intensity > 0.01 && !cfg.performance_mode;
         let weather_target_px = if use_weather_gpu_bg { unsafe { self.target_bitmap.GetPixelSize() } } else { Default::default() };
         let is_dark_eff = cfg.is_dark_effective();
+        let weather_pass_params = weather_vfx_state.map(|(f, to, b, s, env)| {
+            crate::weather_vfx::gpu::WeatherPassParams {
+                canvas_w: weather_target_px.width,
+                canvas_h: weather_target_px.height,
+                dpi: self.dpi,
+                pill_dip: pill,
+                corner_r_dip: corner_r,
+                anim_time,
+                intensity: weather_vfx_intensity,
+                is_dark: is_dark_eff,
+                from: f,
+                to,
+                blend: b,
+                surface: s,
+                env,
+                sunrise_mins: weather_sr_mins,
+                sunset_mins: weather_ss_mins,
+                utc_offset_secs: weather_utc_off,
+            }
+        });
         {
-            let (dpi, swap_chain, weather_vfx) = (self.dpi, &self.swap_chain, &mut self.weather_vfx);
+            let (swap_chain, weather_vfx) = (&self.swap_chain, &mut self.weather_vfx);
             let mut bg_fn = |bg_pill: Rect| -> bool {
-                weather_vfx_state.is_some_and(|(f, to, b, s, env)| {
-                    weather_vfx.render_background_to_swap_chain(
-                        gpu, swap_chain, weather_target_px.width, weather_target_px.height, dpi,
-                        bg_pill, corner_r, anim_time, weather_vfx_intensity, is_dark_eff,
-                        f, to, b, s, env, weather_sr_mins, weather_ss_mins, weather_utc_off,
-                    )
+                weather_pass_params.is_some_and(|mut params| {
+                    params.pill_dip = bg_pill;
+                    weather_vfx.render_background_to_swap_chain(gpu, swap_chain, &params)
                 })
             };
             let weather_bg_hook: Option<&mut dyn FnMut(Rect) -> bool> = if use_weather_gpu_bg { Some(&mut bg_fn) } else { None };
@@ -4036,21 +4057,20 @@ impl IslandWindow {
         }
 
         if use_weather_gpu_bg {
-            if let Some((f, to, b, s, env)) = weather_vfx_state {
-                if crate::weather_vfx::needs_refraction_postpass(f, to, b, s) {
+            if let Some(params) = weather_pass_params.as_ref() {
+                if crate::weather_vfx::needs_refraction_postpass(params.from, params.to, params.blend, params.surface) {
                     unsafe { self.dc.SetTarget(None) };
-                    let _ = self.weather_vfx.render_foreground_refraction_to_swap_chain(
-                        gpu, &self.swap_chain, weather_target_px.width, weather_target_px.height, self.dpi,
-                        pill, corner_r, anim_time, weather_vfx_intensity, is_dark_eff,
-                        f, to, b, s, env, weather_sr_mins, weather_ss_mins, weather_utc_off,
-                    );
+                    let _ = self.weather_vfx.render_foreground_refraction_to_swap_chain(gpu, &self.swap_chain, params);
                     unsafe { self.dc.SetTarget(&self.target_bitmap) };
-                } else {
-                    self.weather_vfx.release_refraction_copy();
+                } else if self.weather_vfx.release_refraction_copy() {
+                    gpu.trim_gpu_memory();
                 }
             }
         } else {
-            if self.weather_vfx.has_transient_targets() { self.weather_vfx.release_transient_targets(); }
+            if self.weather_vfx.has_transient_targets() {
+                self.weather_vfx.release_transient_targets();
+                gpu.trim_gpu_memory();
+            }
             if !on_weather_card { self.renderer.reset_weather_vfx_transition(); }
         }
         if let Some(wr) = {
@@ -4165,8 +4185,19 @@ impl IslandWindow {
     }
 
     fn trim_if_idle(&mut self, gpu: &GpuContext) {
+        let mut need_trim = false;
         if self.trim_after.is_some_and(|deadline| Instant::now() >= deadline) {
             self.trim_after = None;
+            need_trim = true;
+        }
+        let on_weather = self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather);
+        if !on_weather && self.weather_vfx.is_active() {
+            self.weather_vfx.release_resources();
+            need_trim = true;
+        }
+        if need_trim {
             gpu.trim_gpu_memory();
         }
     }

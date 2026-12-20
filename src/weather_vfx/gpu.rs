@@ -97,6 +97,27 @@ impl WeatherVfxPipeline {
     }
 }
 
+/// 天气 GPU 渲染通道共用参数，消除多处 18 参数签名重复。
+#[derive(Clone, Copy)]
+pub struct WeatherPassParams {
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub dpi: f32,
+    pub pill_dip: Rect,
+    pub corner_r_dip: f32,
+    pub anim_time: f32,
+    pub intensity: f32,
+    pub is_dark: bool,
+    pub from: WeatherScene,
+    pub to: WeatherScene,
+    pub blend: f32,
+    pub surface: WeatherSurfaceState,
+    pub env: WeatherEnv,
+    pub sunrise_mins: f32,
+    pub sunset_mins: f32,
+    pub utc_offset_secs: Option<i32>,
+}
+
 /// 延遲初始化之雙層 GPU 天氣渲染引擎（背景零拷貝大氣合成＋前景按需玻璃折射）。
 pub struct WeatherVfxEngine {
     d3d_ctx: Option<ID3D11DeviceContext>, pipeline: Option<WeatherVfxPipeline>,
@@ -110,11 +131,14 @@ impl WeatherVfxEngine {
     pub fn new() -> Self {
         Self { d3d_ctx: None, pipeline: None, backbuffer_rtv: None, copy_tex: None, copy_srv: None, copy_tex_size: (0, 0), moon_phase_cache: None, celestial_cache: None, frame_cb_cache: None }
     }
-    #[allow(dead_code)]
     pub fn is_active(&self) -> bool { self.pipeline.is_some() || self.copy_tex.is_some() || self.backbuffer_rtv.is_some() }
     pub fn has_transient_targets(&self) -> bool { self.copy_tex.is_some() || self.backbuffer_rtv.is_some() }
     pub fn release_swap_chain_target(&mut self) { self.backbuffer_rtv = None; self.frame_cb_cache = None; }
-    pub fn release_refraction_copy(&mut self) { self.copy_srv = None; self.copy_tex = None; self.copy_tex_size = (0, 0); }
+    pub fn release_refraction_copy(&mut self) -> bool {
+        let had = self.copy_tex.is_some() || self.copy_srv.is_some();
+        self.copy_srv = None; self.copy_tex = None; self.copy_tex_size = (0, 0);
+        had
+    }
     /// 僅釋放瞬態顯存紋理與 RTV，保留輕量管線與裝置上下文以消除重複展開重建首幀頓挫。
     pub fn release_transient_targets(&mut self) { self.backbuffer_rtv = None; self.frame_cb_cache = None; self.release_refraction_copy(); }
     /// 全量釋放含管線在內之所有 GPU 資源（供視窗隱藏或裝置遺失重建用）。
@@ -145,27 +169,22 @@ impl WeatherVfxEngine {
         self.copy_tex = Some(tex); self.copy_srv = Some(srv); self.copy_tex_size = (tw, th); true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_pass(
-        &mut self, gpu: &GpuContext, swap_chain: &IDXGISwapChain1, fg: bool,
-        canvas_w: u32, canvas_h: u32, dpi: f32, pill_dip: Rect, corner_r_dip: f32,
-        anim_time: f32, intensity: f32, is_dark: bool, from: WeatherScene, to: WeatherScene, blend: f32,
-        surface: WeatherSurfaceState, env: WeatherEnv, sunrise_mins: f32, sunset_mins: f32, utc_offset_secs: Option<i32>,
-    ) -> bool {
-        if intensity <= 0.01 || canvas_w == 0 || canvas_h == 0 || pill_dip.w < 120.0 || pill_dip.h < 60.0 || (fg && !needs_refraction_postpass(from, to, blend, surface)) {
-            if fg { self.release_refraction_copy(); } return false;
+    fn render_pass(&mut self, gpu: &GpuContext, swap_chain: &IDXGISwapChain1, fg: bool, p: &WeatherPassParams) -> bool {
+        if p.intensity <= 0.01 || p.canvas_w == 0 || p.canvas_h == 0 || p.pill_dip.w < 120.0 || p.pill_dip.h < 60.0 || (fg && !needs_refraction_postpass(p.from, p.to, p.blend, p.surface)) {
+            if fg { self.release_refraction_copy(); }
+            return false;
         }
-        let scale = (dpi / 96.0).max(0.5);
-        let (px, py, pw, ph) = (pill_dip.x * scale, pill_dip.y * scale, (pill_dip.w * scale).max(2.0), (pill_dip.h * scale).max(2.0));
+        let scale = (p.dpi / 96.0).max(0.5);
+        let (px, py, pw, ph) = (p.pill_dip.x * scale, p.pill_dip.y * scale, (p.pill_dip.w * scale).max(2.0), (p.pill_dip.h * scale).max(2.0));
         let sc = RECT {
-            left: (px.floor() as i32 - 2).clamp(0, canvas_w as i32), top: (py.floor() as i32 - 2).clamp(0, canvas_h as i32),
-            right: ((px + pw).ceil() as i32 + 2).clamp(0, canvas_w as i32), bottom: ((py + ph).ceil() as i32 + 2).clamp(0, canvas_h as i32),
+            left: (px.floor() as i32 - 2).clamp(0, p.canvas_w as i32), top: (py.floor() as i32 - 2).clamp(0, p.canvas_h as i32),
+            right: ((px + pw).ceil() as i32 + 2).clamp(0, p.canvas_w as i32), bottom: ((py + ph).ceil() as i32 + 2).clamp(0, p.canvas_h as i32),
         };
         if sc.right <= sc.left || sc.bottom <= sc.top { if fg { self.release_refraction_copy(); } return false; }
 
         if self.pipeline.is_none() {
             match WeatherVfxPipeline::new(&gpu.d3d_device) {
-                Ok(p) => self.pipeline = Some(p),
+                Ok(pipe) => self.pipeline = Some(pipe),
                 Err(e) => { logger::error("GFX", &format!("Weather VFX shader init failed: {e}")); return false; }
             }
         }
@@ -185,23 +204,23 @@ impl WeatherVfxEngine {
         } else { [0.0; 4] };
 
         let pill_rect = [px, py, pw, ph];
-        let copy_bounds = [(sc.right - sc.left) as f32, (sc.bottom - sc.top) as f32, (corner_r_dip * scale).min(pw * 0.5).min(ph * 0.5).max(0.0), scale];
+        let copy_bounds = [(sc.right - sc.left) as f32, (sc.bottom - sc.top) as f32, (p.corner_r_dip * scale).min(pw * 0.5).min(ph * 0.5).max(0.0), scale];
         let (c, ps_grp) = if fg {
             if let Some((ct, cf, cto, cb, mut cached)) = self.frame_cb_cache {
-                if ct == anim_time && cf == from && cto == to && cb == blend && cached.pill_rect == pill_rect {
+                if ct == p.anim_time && cf == p.from && cto == p.to && cb == p.blend && cached.pill_rect == pill_rect {
                     cached.copy_rect = copy_rect;
                     cached.copy_bounds = copy_bounds;
                     (cached, 0)
                 } else {
-                    self.build_constants(pill_rect, copy_rect, copy_bounds, anim_time, intensity, is_dark, from, to, blend, surface, env, sunrise_mins, sunset_mins, utc_offset_secs)
+                    self.build_constants(pill_rect, copy_rect, copy_bounds, p)
                 }
             } else {
-                self.build_constants(pill_rect, copy_rect, copy_bounds, anim_time, intensity, is_dark, from, to, blend, surface, env, sunrise_mins, sunset_mins, utc_offset_secs)
+                self.build_constants(pill_rect, copy_rect, copy_bounds, p)
             }
         } else {
-            let (c, g) = self.build_constants(pill_rect, copy_rect, copy_bounds, anim_time, intensity, is_dark, from, to, blend, surface, env, sunrise_mins, sunset_mins, utc_offset_secs);
-            self.frame_cb_cache = Some((anim_time, from, to, blend, c));
-            (c, g)
+            // 先清空旧缓存，仅在背景 pass 成功提交后再写入，避免失败早退残留过期常量
+            self.frame_cb_cache = None;
+            self.build_constants(pill_rect, copy_rect, copy_bounds, p)
         };
 
         let (Some(rtv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.pipeline.as_mut()) else { return false; };
@@ -211,50 +230,44 @@ impl WeatherVfxEngine {
             let Some(ps) = pipe.fg_ps.as_ref() else { return false; };
             let src_box = D3D11_BOX { left: sc.left as u32, top: sc.top as u32, front: 0, right: sc.right as u32, bottom: sc.bottom as u32, back: 1 };
             unsafe { ctx.CopySubresourceRegion(copy_tex, 0, 0, 0, 0, bb, 0, Some(&src_box)); }
-            pipe.draw_pass(&ctx, rtv, &pipe.fg_blend, ps, &c, canvas_w, canvas_h, sc, Some(copy_srv));
+            pipe.draw_pass(&ctx, rtv, &pipe.fg_blend, ps, &c, p.canvas_w, p.canvas_h, sc, Some(copy_srv));
         } else {
             if pipe.ensure_bg_ps(gpu, bg_ps_index(ps_grp)).is_err() { return false; }
             let Some((_, ps)) = pipe.bg_ps.as_ref() else { return false; };
-            pipe.draw_pass(&ctx, rtv, &pipe.bg_blend, ps, &c, canvas_w, canvas_h, sc, None);
+            pipe.draw_pass(&ctx, rtv, &pipe.bg_blend, ps, &c, p.canvas_w, p.canvas_h, sc, None);
+            self.frame_cb_cache = Some((p.anim_time, p.from, p.to, p.blend, c));
         }
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_constants(
-        &mut self, pill_rect: [f32; 4], copy_rect: [f32; 4], copy_bounds: [f32; 4],
-        anim_time: f32, intensity: f32, is_dark: bool, from: WeatherScene, to: WeatherScene, blend: f32,
-        surface: WeatherSurfaceState, env: WeatherEnv, sunrise_mins: f32, sunset_mins: f32, utc_offset_secs: Option<i32>,
-    ) -> (WeatherVfxConstants, usize) {
-        let t = fold_anim_time(anim_time);
+    fn build_constants(&mut self, pill_rect: [f32; 4], copy_rect: [f32; 4], copy_bounds: [f32; 4], p: &WeatherPassParams) -> (WeatherVfxConstants, usize) {
+        let t = fold_anim_time(p.anim_time);
         let moon = self.cached_moon_phase(t);
-        let cel_st = self.cached_celestial(t, sunrise_mins, sunset_mins, utc_offset_secs, moon);
-        let (active, fade_mod, inten_b, pal) = resolve_gpu_palette(from, to, blend, is_dark, env.is_day, cel_st.sun_warm);
-        let bd = blended_sky_backdrop(from, to, blend, is_dark, env.is_day, cel_st.sun_warm);
-        let (cel, ps_grp, from_grp) = (cel_st.for_scene(active), ps_group(active), ps_group(from));
-        let handoff = |g: usize| if from != to && blend >= 0.5 && from_grp == g { fade_mod.clamp(0.0, 1.0) } else { 1.0 };
+        let cel_st = self.cached_celestial(t, p.sunrise_mins, p.sunset_mins, p.utc_offset_secs, moon);
+        let (active, fade_mod, inten_b, pal) = resolve_gpu_palette(p.from, p.to, p.blend, p.is_dark, p.env.is_day, cel_st.sun_warm);
+        let bd = blended_sky_backdrop(p.from, p.to, p.blend, p.is_dark, p.env.is_day, cel_st.sun_warm);
+        let (cel, ps_grp, from_grp) = (cel_st.for_scene(active), ps_group(active), ps_group(p.from));
+        let handoff = |g: usize| if p.from != p.to && p.blend >= 0.5 && from_grp == g { fade_mod.clamp(0.0, 1.0) } else { 1.0 };
         let sun_cov = if active == WeatherScene::PartlyCloudyDay { eval_sun_cloud_cover_cpu(cel, (pill_rect[2] / pill_rect[3]).max(0.25), t, pal.cloud_cfg[1]) } else { 0.0 };
-        let (from_th, to_th) = (if from == WeatherScene::Storm { 1.0 } else { 0.0 }, if to == WeatherScene::Storm || env.has_thunder { 1.0 } else { 0.0 });
-        let thunder = if from == to { to_th } else if from_grp == 3 && ps_group(to) == 3 { from_th + (to_th - from_th) * blend.clamp(0.0, 1.0) } else if active == to { to_th } else { from_th };
+        let (from_th, to_th) = (if p.from == WeatherScene::Storm { 1.0 } else { 0.0 }, if p.to == WeatherScene::Storm || p.env.has_thunder { 1.0 } else { 0.0 });
+        let thunder = if p.from == p.to { to_th } else if from_grp == 3 && ps_group(p.to) == 3 { from_th + (to_th - from_th) * p.blend.clamp(0.0, 1.0) } else if active == p.to { to_th } else { from_th };
         (WeatherVfxConstants {
             pill_rect, copy_rect, copy_bounds,
-            anim_params: [t, intensity.clamp(0.0, 1.0), if is_dark { 1.0 } else { 0.0 }, active as u32 as f32],
+            anim_params: [t, p.intensity.clamp(0.0, 1.0), if p.is_dark { 1.0 } else { 0.0 }, active as u32 as f32],
             extra_params: [if active.needs_moon() { moon } else { 0.0 }, fade_mod.clamp(0.0, 1.0), inten_b.clamp(0.0, 1.0), pal.glow_scale],
             cloud_lo: pal.cloud_lo, cloud_hi: pal.cloud_hi, accent_col: pal.accent, cloud_cfg: pal.cloud_cfg, celestial: cel,
-            surface: [surface.wetness(), surface.snow_cover(), surface.mist_linger() * handoff(6), surface.dust_cover() * handoff(6)],
+            surface: [p.surface.wetness(), p.surface.snow_cover(), p.surface.mist_linger() * handoff(6), p.surface.dust_cover() * handoff(6)],
             backdrop_top: [bd.top[0], bd.top[1], bd.top[2], bd.top_a], backdrop_bot: [bd.bot[0], bd.bot[1], bd.bot[2], bd.bot_a],
-            env_params: [env.wind_vec, env.temp_c, thunder, sun_cov],
+            env_params: [p.env.wind_vec, p.env.temp_c, thunder, sun_cov],
         }, ps_grp)
     }
 
-    /// 零拷貝背景 GPU 渲染層（底殼繪製後、D2D 文字前執行，Premultiplied Source-Over 合成）。
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_background_to_swap_chain(&mut self, gpu: &GpuContext, swap_chain: &IDXGISwapChain1, canvas_w: u32, canvas_h: u32, dpi: f32, pill_dip: Rect, corner_r_dip: f32, anim_time: f32, intensity: f32, is_dark: bool, from: WeatherScene, to: WeatherScene, blend: f32, surface: WeatherSurfaceState, env: WeatherEnv, sunrise_mins: f32, sunset_mins: f32, utc_offset_secs: Option<i32>) -> bool {
-        self.render_pass(gpu, swap_chain, false, canvas_w, canvas_h, dpi, pill_dip, corner_r_dip, anim_time, intensity, is_dark, from, to, blend, surface, env, sunrise_mins, sunset_mins, utc_offset_secs)
+    /// 零拷贝背景 GPU 渲染层（底壳绘制后、D2D 文字前执行，Premultiplied Source-Over 合成）。
+    pub fn render_background_to_swap_chain(&mut self, gpu: &GpuContext, swap_chain: &IDXGISwapChain1, params: &WeatherPassParams) -> bool {
+        self.render_pass(gpu, swap_chain, false, params)
     }
-    /// 按需前景折射 GPU 渲染層（D2D 文字後執行；非折射場景即刻釋放拷貝紋理確保顯存歸零）。
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_foreground_refraction_to_swap_chain(&mut self, gpu: &GpuContext, swap_chain: &IDXGISwapChain1, canvas_w: u32, canvas_h: u32, dpi: f32, pill_dip: Rect, corner_r_dip: f32, anim_time: f32, intensity: f32, is_dark: bool, from: WeatherScene, to: WeatherScene, blend: f32, surface: WeatherSurfaceState, env: WeatherEnv, sunrise_mins: f32, sunset_mins: f32, utc_offset_secs: Option<i32>) -> bool {
-        self.render_pass(gpu, swap_chain, true, canvas_w, canvas_h, dpi, pill_dip, corner_r_dip, anim_time, intensity, is_dark, from, to, blend, surface, env, sunrise_mins, sunset_mins, utc_offset_secs)
+    /// 按需前景折射 GPU 渲染层（D2D 文字后执行；非折射场景即刻释放拷贝纹理确保显存归零）。
+    pub fn render_foreground_refraction_to_swap_chain(&mut self, gpu: &GpuContext, swap_chain: &IDXGISwapChain1, params: &WeatherPassParams) -> bool {
+        self.render_pass(gpu, swap_chain, true, params)
     }
 }
