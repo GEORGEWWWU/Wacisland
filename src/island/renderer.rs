@@ -2294,6 +2294,10 @@ impl IslandRenderer {
         self.widget_renderer.battery_marquee_needed()
     }
 
+    pub fn battery_max_scroll(&self) -> usize {
+        self.widget_renderer.battery_max_scroll()
+    }
+
     pub fn set_battery_marquee_enabled(&self, enabled: bool) {
         self.widget_renderer.set_battery_marquee_enabled(enabled);
     }

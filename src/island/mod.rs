@@ -1191,12 +1191,12 @@ impl IslandWindow {
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Battery)
         {
-            let dev_count = self.widget_monitor.snapshot().battery.devices.len();
-            let max_s = dev_count.saturating_sub(4);
+            let max_s = self.renderer.battery_max_scroll();
+            let cur = self.battery_scroll.min(max_s);
             let next = if delta < 0 {
-                (self.battery_scroll + 1).min(max_s)
+                (cur + 1).min(max_s)
             } else {
-                self.battery_scroll.saturating_sub(1)
+                cur.saturating_sub(1)
             };
             if next != self.battery_scroll {
                 self.battery_scroll = next;
