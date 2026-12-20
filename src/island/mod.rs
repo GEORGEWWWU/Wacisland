@@ -3642,10 +3642,15 @@ impl IslandWindow {
         let on_battery_card = !side_mode
             && self.expanded
             && self.expanded_target
-                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Battery);
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Battery)
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && passthrough_opacity > 0.01;
         if !on_battery_card {
             self.renderer.reset_battery_marquee();
         }
+        self.renderer
+            .set_battery_marquee_enabled(on_battery_card && self.motion_enabled);
         let battery_marquee_active = on_battery_card
             && self.motion_enabled
             && self.renderer.battery_marquee_needed();
@@ -4145,8 +4150,13 @@ impl IslandWindow {
             }
         }
 
+        // 绘制结束后重读跑马灯需求，避免静态卡片新连长名设备/切样式/翻页时用旧值错误休眠。
+        let post_battery_marquee_active = on_battery_card
+            && self.motion_enabled
+            && self.renderer.battery_marquee_needed();
+        let keep_ambient = ambient_playing || post_battery_marquee_active;
         let ambient_ms = (1000 / self.active_monitor.refresh_hz.clamp(24, 60)).max(16);
-        let timer_ms = match (cfg.performance_mode, fast_animating, ambient_playing) {
+        let timer_ms = match (cfg.performance_mode, fast_animating, keep_ambient) {
             (true, true, _) | (true, _, true) => 33,
             (false, false, true) => ambient_ms,
             _ => 0,

@@ -575,6 +575,13 @@ extern "system" {
         required_size: *mut u32,
         flags: u32,
     ) -> i32;
+    fn SetupDiGetDeviceInstanceIdW(
+        dev_info_set: isize,
+        dev_info_data: *const SpDevInfoData,
+        instance_id: *mut u16,
+        instance_id_size: u32,
+        required_size: *mut u32,
+    ) -> i32;
     fn SetupDiDestroyDeviceInfoList(dev_info_set: isize) -> i32;
     fn SetupDiEnumDeviceInterfaces(
         dev_info_set: isize,
@@ -649,6 +656,63 @@ fn is_valid_bt_container_id(g: &[u8; 16]) -> bool {
     *g != [0u8; 16] && *g != BASE_CONTAINER_ID
 }
 
+const DEVPROP_TYPE_STRING: u32 = 18;
+
+fn is_bt_class_guid(g: &Guid) -> bool {
+    // 标准蓝牙类别：{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}
+    const BT_CLASS: Guid = Guid {
+        data1: 0xE0CB_F06C,
+        data2: 0xCD8B,
+        data3: 0x4647,
+        data4: [0xBB, 0x8A, 0x26, 0x3B, 0x43, 0xF0, 0xF9, 0x74],
+    };
+    // 蓝牙 LE 设备类别：{781AEE18-7733-4CE4-ADD0-91F41C67B592}
+    const BT_LE_CLASS: Guid = Guid {
+        data1: 0x781A_EE18,
+        data2: 0x7733,
+        data3: 0x4CE4,
+        data4: [0xAD, 0xD0, 0x91, 0xF4, 0x1C, 0x67, 0xB5, 0x92],
+    };
+    (g.data1 == BT_CLASS.data1
+        && g.data2 == BT_CLASS.data2
+        && g.data3 == BT_CLASS.data3
+        && g.data4 == BT_CLASS.data4)
+        || (g.data1 == BT_LE_CLASS.data1
+            && g.data2 == BT_LE_CLASS.data2
+            && g.data3 == BT_LE_CLASS.data3
+            && g.data4 == BT_LE_CLASS.data4)
+}
+
+fn is_bt_instance_id_utf16(wide: &[u16]) -> bool {
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let s = &wide[..len];
+    let has_prefix = |pfx: &[u8]| {
+        s.len() >= pfx.len()
+            && pfx
+                .iter()
+                .zip(s.iter())
+                .all(|(&p, &wc)| wc <= 0x7F && (wc as u8).to_ascii_uppercase() == p)
+    };
+    has_prefix(b"BTHENUM\\")
+        || has_prefix(b"BTHLE\\")
+        || has_prefix(b"BTHLEDEVICE\\")
+        || has_prefix(b"BTH\\")
+}
+
+fn is_bt_instance_id(hdev: isize, info: &SpDevInfoData) -> bool {
+    let mut buf = [0u16; 256];
+    let ok = unsafe {
+        SetupDiGetDeviceInstanceIdW(
+            hdev,
+            info,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    ok != 0 && is_bt_instance_id_utf16(&buf)
+}
+
 fn parse_bt_mac_utf16(wide: &[u16]) -> Option<[u8; 12]> {
     let mut out = [0u8; 12];
     let mut len = 0usize;
@@ -657,16 +721,24 @@ fn parse_bt_mac_utf16(wide: &[u16]) -> Option<[u8; 12]> {
         if wc == 0 {
             break;
         }
-        if wc <= 0x7F && (wc as u8).is_ascii_hexdigit() {
+        if wc > 0x7F {
+            return None;
+        }
+        let b = wc as u8;
+        if b.is_ascii_hexdigit() {
             if len >= 12 {
                 return None;
             }
-            let lc = (wc as u8).to_ascii_lowercase();
+            let lc = b.to_ascii_lowercase();
             if lc != b'0' {
                 any_nonzero = true;
             }
             out[len] = lc;
             len += 1;
+        } else if matches!(b, b':' | b'-' | b' ' | b'\t') {
+            continue;
+        } else {
+            return None;
         }
     }
     (len == 12 && any_nonzero).then_some(out)
@@ -687,16 +759,16 @@ fn read_bt_mac_key(hdev: isize, info: &SpDevInfoData) -> Option<[u8; 12]> {
             0,
         )
     };
-    if ok == 0 {
+    if ok == 0 || prop_type != DEVPROP_TYPE_STRING {
         return None;
     }
     parse_bt_mac_utf16(&buf)
 }
 
-/// 判斷藍牙電量候選節點是否在線：
-/// Windows 下 HFP 電量節點（Hands-Free AG/HF）在耳機或手機已連線時自身常回報
-/// DEVPKEY_Device_IsConnected=false，而同 ContainerId 或同 MAC 的主藍牙節點／音訊端點為 true；
-/// 僅當節點自身與同容器／同 MAC 全數未連線時，才視為離線歷史電量快取並過濾。
+/// 判断蓝牙电量候选节点是否在线：
+/// Windows 下 HFP 电量节点（Hands-Free AG/HF）在耳机或手机已连接时自身常回报
+/// DEVPKEY_Device_IsConnected=false，而同 ContainerId 或同 MAC 的主蓝牙节点／音频端点为 true；
+/// 仅当节点自身与同容器／同 MAC 全数未连接时，才视为离线历史电量缓存并过滤。
 fn resolve_bluetooth_online(
     is_conn: Option<bool>,
     cid_online: Option<bool>,
@@ -742,6 +814,11 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
         }
         idx += 1;
 
+        // 仅纳管蓝牙类别或 BTHENUM/BTHLE/BTH 实例节点，避免 USB 有线同容器污染并减少非蓝牙 SetupAPI 查询。
+        if !is_bt_class_guid(&info.class_guid) && !is_bt_instance_id(hdev, &info) {
+            continue;
+        }
+
         let is_conn = read_dev_prop_bytes::<1>(hdev, &info, &DEVPKEY_DEVICE_IS_CONNECTED).map(|b| b[0] != 0);
         let mut cid = None;
         let mut mac = None;
@@ -776,6 +853,9 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     unsafe {
         let _ = SetupDiDestroyDeviceInfoList(hdev);
     }
+
+    // 优先处理明确在线的电量节点，避免同设备的过期离线节点抢占 seen_names。
+    candidates.sort_by_key(|c| c.3 != Some(true));
 
     for (dev_inst, raw_name, batt, is_conn, cid, mac) in candidates {
         let cid_online = cid.and_then(|g| cid_connected.get(&g).copied());
@@ -2010,19 +2090,29 @@ mod tests {
         assert!(is_valid_bt_container_id(&[1u8; 16]));
         let mac_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
         assert_eq!(parse_bt_mac_utf16(&mac_u16("B0:A3:F2:F8:5C:C9")), Some(*b"b0a3f2f85cc9"));
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0-A3-F2-F8-5C-C9")), Some(*b"b0a3f2f85cc9"));
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0 A3 F2 F8 5C C9")), Some(*b"b0a3f2f85cc9"));
         assert_eq!(parse_bt_mac_utf16(&mac_u16("882F92C2A67C")), Some(*b"882f92c2a67c"));
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0:A3:F2:F8:5C:ZZ")), None);
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0/A3/F2/F8/5C/C9")), None);
+        assert_eq!(parse_bt_mac_utf16(&mac_u16("B0:A3:F2:F8:5C:C9x")), None);
         assert_eq!(parse_bt_mac_utf16(&mac_u16("000000000000")), None);
         assert_eq!(parse_bt_mac_utf16(&mac_u16("bad")), None);
+        assert!(is_bt_instance_id_utf16(&mac_u16("BTHENUM\\Dev_B0A3F2F85CC9\\7&1234")));
+        assert!(is_bt_instance_id_utf16(&mac_u16("bthledevice\\{0000180f}\\abc")));
+        assert!(is_bt_instance_id_utf16(&mac_u16("BTHLE\\Dev_112233445566\\abc")));
+        assert!(!is_bt_instance_id_utf16(&mac_u16("USB\\VID_046D&PID_C547\\abc")));
+        assert!(!is_bt_instance_id_utf16(&mac_u16("PCI\\VEN_8086&DEV_1234\\abc")));
 
-        // HFP 子節點為 false 但同 ContainerId 或同 MAC 已有節點在線時，必須判定為在線
+        // HFP 子节点为 false 但同 ContainerId 或同 MAC 已有节点在线时，必须判定为在线
         assert!(resolve_bluetooth_online(Some(false), Some(true), Some(false)));
         assert!(resolve_bluetooth_online(Some(false), Some(false), Some(true)));
         assert!(resolve_bluetooth_online(Some(true), Some(false), Some(false)));
-        // 整個裝置容器與 MAC 均未連線時，必須過濾離線電量快取
+        // 整个设备容器与 MAC 均未连接时，必须过滤离线电量缓存
         assert!(!resolve_bluetooth_online(Some(false), Some(false), Some(false)));
         assert!(!resolve_bluetooth_online(Some(false), None, None));
         assert!(!resolve_bluetooth_online(None, Some(false), None));
-        // 舊系統完全不提供 IsConnected 時保守顯示
+        // 旧系统完全不提供 IsConnected 时保守显示
         assert!(resolve_bluetooth_online(None, None, None));
 
         let snap = BatterySnapshot {

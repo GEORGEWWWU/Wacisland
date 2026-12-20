@@ -2294,6 +2294,10 @@ impl IslandRenderer {
         self.widget_renderer.battery_marquee_needed()
     }
 
+    pub fn set_battery_marquee_enabled(&self, enabled: bool) {
+        self.widget_renderer.set_battery_marquee_enabled(enabled);
+    }
+
     pub fn reset_battery_marquee(&self) {
         self.widget_renderer.reset_battery_marquee();
     }
@@ -2317,6 +2321,7 @@ impl IslandRenderer {
     pub fn release_hidden_surfaces(&mut self) {
         self.release_transient_blur_surfaces();
         self.release_xiaoyu_resources();
+        self.widget_renderer.reset_battery_marquee();
         self.wave_out_cache = CachedWaveLayout::default();
         self.wave_in_cache = CachedWaveLayout::default();
         self.cached_clip_geo = None;

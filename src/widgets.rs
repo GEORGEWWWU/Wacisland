@@ -2424,10 +2424,14 @@ pub struct WidgetRenderer {
     file_relay_icons: std::cell::RefCell<std::collections::HashMap<String, Option<ID2D1Bitmap1>>>,
     /// 天氣特效切換平滑插值狀態（0.45s smoothstep）。
     weather_vfx_tr: std::cell::Cell<crate::weather_vfx::WeatherTransition>,
-    /// 電量展開卡片名稱跑馬燈是否需要持續驅動幀定時器。
+    /// 电量展开卡片名称跑马灯是否启用动效。
+    battery_marquee_enabled: std::cell::Cell<bool>,
+    /// 电量展开卡片名称跑马灯是否需要持续驱动帧定时器。
     battery_marquee_needed: std::cell::Cell<bool>,
-    /// 電量展開卡片名稱跑馬燈起跑基準：(start_anim_time, scroll_offset, battery_revision)。
-    battery_marquee_origin: std::cell::Cell<Option<(f32, usize, u64)>>,
+    /// 电量展开卡片名称跑马灯起跑基准：(start_anim_time, visible_state_hash)。
+    battery_marquee_origin: std::cell::Cell<Option<(f32, u64)>>,
+    /// 电量展开卡片名称 DirectWrite Layout 槽位缓存（最多 4 格，滚动期零重建）。
+    battery_marquee_layouts: std::cell::RefCell<BatteryMarqueeCache>,
 
     ring_arcs: [CachedArc; 3],
     txt_res_val: [CachedText; 3],
@@ -2694,8 +2698,10 @@ impl WidgetRenderer {
             clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
             file_relay_icons: std::cell::RefCell::new(std::collections::HashMap::new()),
             weather_vfx_tr: std::cell::Cell::new(crate::weather_vfx::WeatherTransition::new()),
+            battery_marquee_enabled: std::cell::Cell::new(true),
             battery_marquee_needed: std::cell::Cell::new(false),
             battery_marquee_origin: std::cell::Cell::new(None),
+            battery_marquee_layouts: std::cell::RefCell::new(BatteryMarqueeCache::default()),
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
             txt_res_lbl: Default::default(),
@@ -2714,9 +2720,18 @@ impl WidgetRenderer {
         self.battery_marquee_needed.get()
     }
 
+    pub fn set_battery_marquee_enabled(&self, enabled: bool) {
+        self.battery_marquee_enabled.set(enabled);
+        if !enabled {
+            self.battery_marquee_needed.set(false);
+            self.battery_marquee_origin.set(None);
+        }
+    }
+
     pub fn reset_battery_marquee(&self) {
         self.battery_marquee_needed.set(false);
         self.battery_marquee_origin.set(None);
+        self.battery_marquee_layouts.borrow_mut().clear();
     }
 
     pub fn measure_compact_widths(
@@ -3041,6 +3056,7 @@ impl WidgetRenderer {
         self.cache_key = 0;
         self.weather_svg.borrow_mut().clear();
         self.clip_thumbs.borrow_mut().clear();
+        self.battery_marquee_layouts.borrow_mut().clear();
         for arc in &mut self.ring_arcs {
             arc.geo = None;
             arc.key = (0, 0);
@@ -5563,19 +5579,7 @@ impl WidgetRenderer {
         scroll_offset: usize,
         anim_time: f32,
     ) {
-        let marquee_origin = match self.battery_marquee_origin.get() {
-            Some((t0, s0, rev0))
-                if s0 == scroll_offset && rev0 == batt.revision && anim_time >= t0 =>
-            {
-                t0
-            }
-            _ => {
-                self.battery_marquee_origin
-                    .set(Some((anim_time, scroll_offset, batt.revision)));
-                anim_time
-            }
-        };
-        let marquee_elapsed = (anim_time - marquee_origin).max(0.0);
+        let motion_on = self.battery_marquee_enabled.get();
         let mut any_marquee = false;
 
         let fg = primary_text_color(is_dark, alpha);
@@ -5637,6 +5641,7 @@ impl WidgetRenderer {
 
         if batt.devices.is_empty() {
             self.battery_marquee_needed.set(false);
+            self.battery_marquee_origin.set(None);
             self.draw_direct_text(
                 dc,
                 "未检测到本机、蓝牙或 2.4G HID 电量设备",
@@ -5660,6 +5665,13 @@ impl WidgetRenderer {
                 let start = scroll_offset.min(max_s);
                 let shown: Vec<&BatteryDevice> =
                     batt.devices.iter().skip(start).take(visible).collect();
+                let marquee_elapsed = self.resolve_marquee_elapsed(
+                    motion_on,
+                    anim_time,
+                    0,
+                    start,
+                    shown.iter().map(|d| d.name.as_str()),
+                );
                 let cols = shown.len().clamp(1, 4);
                 let cw = inner_w / (cols as f32);
 
@@ -5692,6 +5704,7 @@ impl WidgetRenderer {
                         &dev.name,
                         &self.fmt_exp_tiny_center,
                         &self.fmt_exp_tiny_scroll,
+                        0,
                         Rect { x: cr.x + 4.0, y: cr.y + 67.0, w: cr.w - 8.0, h: 14.0 },
                         brush,
                         muted,
@@ -5703,8 +5716,17 @@ impl WidgetRenderer {
                 let visible = 3usize;
                 let max_s = batt.devices.len().saturating_sub(visible);
                 let start = scroll_offset.min(max_s);
+                let shown: Vec<&BatteryDevice> =
+                    batt.devices.iter().skip(start).take(visible).collect();
+                let marquee_elapsed = self.resolve_marquee_elapsed(
+                    motion_on,
+                    anim_time,
+                    1,
+                    start,
+                    shown.iter().map(|d| d.name.as_str()),
+                );
                 let row_h = (body_h / 3.0).clamp(24.0, 30.0);
-                for (i, dev) in batt.devices.iter().skip(start).take(visible).enumerate() {
+                for (i, dev) in shown.iter().enumerate() {
                     let rr = Rect {
                         x: pill.x + pad_x,
                         y: body_top + (i as f32) * row_h,
@@ -5727,6 +5749,7 @@ impl WidgetRenderer {
                         &dev.name,
                         &self.fmt_clip_row,
                         &self.fmt_single_lead,
+                        1,
                         Rect { x: rr.x + 22.0, y: rr.y - 0.5, w: name_w, h: rr.h },
                         brush,
                         fg,
@@ -5793,8 +5816,18 @@ impl WidgetRenderer {
             BatteryExpandedStyle::HeroSplit => {
                 let Some(hero) = batt.primary_device() else {
                     self.battery_marquee_needed.set(false);
+                    self.battery_marquee_origin.set(None);
                     return;
                 };
+                let others: Vec<&BatteryDevice> =
+                    batt.devices.iter().filter(|d| d.id != hero.id).take(3).collect();
+                let marquee_elapsed = self.resolve_marquee_elapsed(
+                    motion_on,
+                    anim_time,
+                    2,
+                    0,
+                    std::iter::once(hero.name.as_str()).chain(others.iter().map(|d| d.name.as_str())),
+                );
                 let left_w = inner_w * 0.46;
                 let right_x = pill.x + pad_x + left_w + 10.0;
                 let right_w = (pill.x + pill.w - pad_x - right_x).max(80.0);
@@ -5835,6 +5868,7 @@ impl WidgetRenderer {
                     &hero.name,
                     &self.fmt_clip_row,
                     &self.fmt_single_lead,
+                    1,
                     Rect { x: lr.x, y: lr.y + lr.h - 32.0, w: lr.w, h: 16.0 },
                     brush,
                     fg,
@@ -5849,8 +5883,6 @@ impl WidgetRenderer {
                     muted,
                 );
 
-                let others: Vec<&BatteryDevice> =
-                    batt.devices.iter().filter(|d| d.id != hero.id).take(3).collect();
                 if others.is_empty() {
                     self.draw_direct_text(
                         dc,
@@ -5877,7 +5909,8 @@ impl WidgetRenderer {
                             &dev.name,
                             &self.fmt_clip_row,
                             &self.fmt_single_lead,
-                            Rect { x: rr.x + 19.0, y: rr.y - 0.5, w: (rr.w - 56.0).max(32.0), h: rr.h },
+                            1,
+                            Rect { x: rr.x + 19.0, y: rr.y - 0.5, w: (rr.w - 60.0).max(32.0), h: rr.h },
                             brush,
                             fg,
                             marquee_elapsed,
@@ -9713,6 +9746,29 @@ impl WidgetRenderer {
         })
     }
 
+    fn resolve_marquee_elapsed<'a>(
+        &self,
+        motion_enabled: bool,
+        anim_time: f32,
+        style_tag: u8,
+        scroll_offset: usize,
+        names: impl Iterator<Item = &'a str>,
+    ) -> f32 {
+        if !motion_enabled {
+            self.battery_marquee_origin.set(None);
+            return 0.0;
+        }
+        let key_hash = hash_marquee_visible_state(style_tag, scroll_offset, names);
+        let origin = match self.battery_marquee_origin.get() {
+            Some((t0, h0)) if h0 == key_hash && anim_time >= t0 => t0,
+            _ => {
+                self.battery_marquee_origin.set(Some((anim_time, key_hash)));
+                anim_time
+            }
+        };
+        (anim_time - origin).max(0.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_marquee_text(
         &self,
@@ -9720,44 +9776,117 @@ impl WidgetRenderer {
         text: &str,
         static_fmt: &IDWriteTextFormat,
         scroll_fmt: &IDWriteTextFormat,
+        fmt_tag: u8,
         rect: Rect,
         brush: &ID2D1SolidColorBrush,
         color: D2D1_COLOR_F,
         elapsed_secs: f32,
     ) -> bool {
-        let full_w = self.measure_text_width(text, scroll_fmt, 2048.0);
+        if !self.battery_marquee_enabled.get() {
+            self.draw_direct_text(dc, text, static_fmt, rect, brush, color);
+            return false;
+        }
+        let (full_w, cached_layout) = self.get_or_create_marquee_layout(text, scroll_fmt, fmt_tag);
         let Some((offset, cycle)) = compute_marquee_offset(elapsed_secs, full_w, rect.w) else {
             self.draw_direct_text(dc, text, static_fmt, rect, brush, color);
             return false;
         };
-        let draw_w = full_w + 4.0;
+        let Some(layout) = cached_layout else {
+            self.draw_direct_text(dc, text, static_fmt, rect, brush, color);
+            return false;
+        };
+        // 左右精准裁切，上下外扩 2dip 避免裁切 g/p/q/y 下缘。
+        let clip_rect = D2D_RECT_F {
+            left: rect.x,
+            top: rect.y - 2.0,
+            right: rect.x + rect.w,
+            bottom: rect.y + rect.h + 2.0,
+        };
         let x1 = rect.x - offset;
         let x2 = x1 + cycle;
+        let draw_y = rect.y + (rect.h - MARQUEE_LAYOUT_MAX_H) * 0.5;
         unsafe {
-            dc.PushAxisAlignedClip(&rect.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        }
-        self.draw_direct_text(
-            dc,
-            text,
-            scroll_fmt,
-            Rect { x: x1, y: rect.y, w: draw_w, h: rect.h },
-            brush,
-            color,
-        );
-        if x2 < rect.x + rect.w {
-            self.draw_direct_text(
+            brush.SetColor(&color);
+            dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawTextLayout(
                 dc,
-                text,
-                scroll_fmt,
-                Rect { x: x2, y: rect.y, w: draw_w, h: rect.h },
+                D2D_POINT_2F { x: x1, y: draw_y },
+                &layout,
                 brush,
-                color,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
-        }
-        unsafe {
+            if x2 < rect.x + rect.w {
+                windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawTextLayout(
+                    dc,
+                    D2D_POINT_2F { x: x2, y: draw_y },
+                    &layout,
+                    brush,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
             dc.PopAxisAlignedClip();
         }
         true
+    }
+
+    fn get_or_create_marquee_layout(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        fmt_tag: u8,
+    ) -> (f32, Option<IDWriteTextLayout>) {
+        let lang = crate::i18n::lang_code();
+        let mut cache = self.battery_marquee_layouts.borrow_mut();
+        cache.tick = cache.tick.wrapping_add(1);
+        let now_tick = cache.tick;
+        for slot in cache.slots.iter_mut().flatten() {
+            if slot.fmt_tag == fmt_tag && slot.lang_code == lang && slot.name == text {
+                slot.last_used = now_tick;
+                return (slot.full_w, slot.layout.clone());
+            }
+        }
+        let translated = crate::i18n::tr(text);
+        if translated.is_empty() {
+            return (0.0, None);
+        }
+        let (full_w, layout) = crate::gfx::with_utf16(&translated, |wide| unsafe {
+            let Ok(lo) = self
+                .dwrite_factory
+                .CreateTextLayout(wide, fmt, 2048.0, MARQUEE_LAYOUT_MAX_H)
+            else {
+                return (estimate_calendar_text_width(&translated), None);
+            };
+            let mut metrics =
+                windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            let w = if lo.GetMetrics(&mut metrics).is_ok() {
+                metrics.widthIncludingTrailingWhitespace.max(metrics.width)
+            } else {
+                estimate_calendar_text_width(&translated)
+            };
+            (w, Some(lo))
+        });
+        let replace_idx = cache
+            .slots
+            .iter()
+            .position(|s| s.is_none())
+            .unwrap_or_else(|| {
+                cache
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.as_ref().map(|e| e.last_used).unwrap_or(0))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
+        cache.slots[replace_idx] = Some(MarqueeLayoutEntry {
+            name: text.to_string(),
+            fmt_tag,
+            lang_code: lang,
+            full_w,
+            layout: layout.clone(),
+            last_used: now_tick,
+        });
+        (full_w, layout)
     }
 
     fn draw_direct_text(
@@ -10964,6 +11093,45 @@ fn ram_accent_color(pct: f32, is_dark: bool, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
+const MARQUEE_LAYOUT_MAX_H: f32 = 64.0;
+
+struct MarqueeLayoutEntry {
+    name: String,
+    fmt_tag: u8,
+    lang_code: u8,
+    full_w: f32,
+    layout: Option<IDWriteTextLayout>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct BatteryMarqueeCache {
+    tick: u64,
+    slots: [Option<MarqueeLayoutEntry>; 4],
+}
+
+impl BatteryMarqueeCache {
+    fn clear(&mut self) {
+        self.slots = Default::default();
+        self.tick = 0;
+    }
+}
+
+fn hash_marquee_visible_state<'a>(
+    style_tag: u8,
+    scroll_offset: usize,
+    names: impl Iterator<Item = &'a str>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    style_tag.hash(&mut hasher);
+    scroll_offset.hash(&mut hasher);
+    for name in names {
+        name.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn compute_marquee_offset(elapsed_secs: f32, full_w: f32, box_w: f32) -> Option<(f32, f32)> {
     if !full_w.is_finite() || !box_w.is_finite() || box_w <= 1.0 || full_w <= box_w + 0.5 {
         return None;
@@ -11095,10 +11263,20 @@ mod tests {
         assert_eq!(off_pause, 0.0);
         let (off_mid, _) = compute_marquee_offset(2.2, 140.0, 80.0).unwrap();
         assert!((off_mid - 28.0).abs() < 0.01);
-        // 完整跑完一圈後應回到起點停頓段
+        // 完整跑完一圈后应回到起点停顿段
         let period = 1.2 + cycle / 28.0;
         let (off_loop, _) = compute_marquee_offset(period + 0.3, 140.0, 80.0).unwrap();
         assert_eq!(off_loop, 0.0);
+        // 相同样式/滚动偏移/可见名称集合应得到稳定哈希，不随电量百分比变化闪烁重置
+        let h1 = hash_marquee_visible_state(0, 0, ["AirPods Pro", "GPW 2"].into_iter());
+        let h2 = hash_marquee_visible_state(0, 0, ["AirPods Pro", "GPW 2"].into_iter());
+        let h3 = hash_marquee_visible_state(1, 0, ["AirPods Pro", "GPW 2"].into_iter());
+        let h4 = hash_marquee_visible_state(0, 1, ["AirPods Pro", "GPW 2"].into_iter());
+        let h5 = hash_marquee_visible_state(0, 0, ["AirPods Pro", "Keychron"].into_iter());
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_ne!(h1, h4);
+        assert_ne!(h1, h5);
     }
 
     #[test]
