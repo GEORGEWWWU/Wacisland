@@ -162,6 +162,16 @@ where
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FullscreenBehavior { Off, GameMode, HideAll }
+
+fn deserialize_fullscreen_behavior<'de, D: Deserializer<'de>>(d: D) -> Result<FullscreenBehavior, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value { Behavior(FullscreenBehavior), Legacy(bool) }
+    Ok(match Value::deserialize(d)? { Value::Behavior(b) => b, Value::Legacy(true) => FullscreenBehavior::HideAll, Value::Legacy(false) => FullscreenBehavior::Off })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
     Auto,
     Dark,
@@ -342,7 +352,9 @@ pub struct AppConfig {
     pub spring_bounce: u32,
     pub theme_mode: ThemeMode,
     pub hidden: bool,
-    pub hide_in_fullscreen: bool,
+    #[serde(alias = "hide_in_fullscreen", deserialize_with = "deserialize_fullscreen_behavior")]
+    pub fullscreen_behavior: FullscreenBehavior,
+    pub game_mode_processes: String,
     pub hide_from_capture: bool,
     pub auto_check_updates: bool,
     pub toast_enabled: bool,
@@ -500,7 +512,8 @@ impl Default for AppConfig {
             spring_bounce: 34,
             theme_mode: ThemeMode::Auto,
             hidden: false,
-            hide_in_fullscreen: false,
+            fullscreen_behavior: FullscreenBehavior::Off,
+            game_mode_processes: String::new(),
             hide_from_capture: false,
             auto_check_updates: true,
             toast_enabled: true,
@@ -791,6 +804,7 @@ impl AppConfig {
             0.0
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
+        if self.game_mode_processes.chars().count() > 512 { self.game_mode_processes = self.game_mode_processes.chars().take(512).collect(); }
         self.clock_pomo_focus_min = self.clock_pomo_focus_min.clamp(5, 90);
         self.clock_pomo_short_break_min = self.clock_pomo_short_break_min.clamp(1, 30);
         self.clock_pomo_long_break_min = self.clock_pomo_long_break_min.clamp(5, 60);
@@ -914,6 +928,33 @@ impl AppConfig {
             false
         }
     }
+}
+
+fn exe_stem(raw: &str) -> &str {
+    let b = raw.trim().trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("").trim();
+    if b.len() >= 4 && b.as_bytes()[b.len() - 4..].eq_ignore_ascii_case(b".exe") { &b[..b.len() - 4] } else { b }
+}
+pub fn matches_game_process_list(list: &str, exe_name: &str) -> bool {
+    let t = exe_stem(exe_name);
+    !t.is_empty() && list.split([',', '，', ';', '；', '\n', '\r']).any(|e| { let s = exe_stem(e); !s.is_empty() && s.eq_ignore_ascii_case(t) })
+}
+pub fn toggle_game_process_in_list(list: &mut String, exe_name: &str) -> bool {
+    let (target, stem) = (exe_name.trim().trim_matches('"'), exe_stem(exe_name));
+    if stem.is_empty() { return false; }
+    let (mut kept, mut removed) = (Vec::new(), false);
+    for e in list.split([',', '，', ';', '；', '\n', '\r']).map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()) {
+        if exe_stem(e).eq_ignore_ascii_case(stem) { removed = true; } else { kept.push(e.to_string()); }
+    }
+    if !removed {
+        let current_chars: usize = kept.iter().map(|s| s.chars().count()).sum::<usize>() + kept.len().saturating_sub(1) * 2;
+        let added_chars = target.chars().count() + if kept.is_empty() { 0 } else { 2 };
+        if current_chars + added_chars > 512 {
+            return false;
+        }
+        kept.push(target.to_string());
+    }
+    *list = kept.join(", ");
+    !removed
 }
 
 #[cfg(test)]
@@ -1175,6 +1216,28 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize mouse_passthrough");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize mouse_passthrough");
         assert!(parsed.mouse_passthrough);
+    }
+
+    #[test]
+    fn game_mode_defaults_off_and_matches_process_list() {
+        assert_eq!(serde_json::from_str::<AppConfig>("{}").unwrap().fullscreen_behavior, FullscreenBehavior::Off);
+        assert_eq!(serde_json::from_str::<AppConfig>(r#"{"hide_in_fullscreen":true}"#).unwrap().fullscreen_behavior, FullscreenBehavior::HideAll);
+        assert_eq!(serde_json::from_str::<AppConfig>(r#"{"hide_in_fullscreen":false}"#).unwrap().fullscreen_behavior, FullscreenBehavior::Off);
+        let mut cfg = AppConfig { fullscreen_behavior: FullscreenBehavior::GameMode, game_mode_processes: "GenshinImpact.exe, League of Legends; C:\\Games\\HD-Player.exe，valorant".into(), ..Default::default() };
+        let parsed: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(parsed.fullscreen_behavior == FullscreenBehavior::GameMode && ["genshinimpact.exe", "League of Legends.exe", "hd-player.exe", "VALORANT.EXE"].iter().all(|e| matches_game_process_list(&parsed.game_mode_processes, e)) && !matches_game_process_list(&parsed.game_mode_processes, "chrome.exe"));
+        let mut list = String::new();
+        assert!(toggle_game_process_in_list(&mut list, "StarRail.exe") && toggle_game_process_in_list(&mut list, "HD-Player.exe") && list == "StarRail.exe, HD-Player.exe" && !toggle_game_process_in_list(&mut list, "starrail.exe") && list == "HD-Player.exe");
+        let mut long_list = "x".repeat(505);
+        assert!(!toggle_game_process_in_list(&mut long_list, "Valorant.exe"));
+        assert_eq!(long_list.chars().count(), 505);
+        cfg.game_mode_processes = "a".repeat(600); cfg.sanitize(); assert_eq!(cfg.game_mode_processes.len(), 512);
+        // 验证中文进程名在按字节判断 .exe 后缀时不触发 UTF-8 边界 panic
+        let cn_list = "原神, 英雄联盟.exe";
+        assert!(matches_game_process_list(cn_list, "原神"));
+        assert!(matches_game_process_list(cn_list, "原神.exe"));
+        assert!(matches_game_process_list(cn_list, "英雄联盟"));
+        assert!(!matches_game_process_list(cn_list, "崩坏"));
     }
 
     #[test]

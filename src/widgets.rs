@@ -8,8 +8,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext5, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    ID2D1Bitmap1, ID2D1DeviceContext5, ID2D1Factory, ID2D1LinearGradientBrush, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
@@ -705,8 +706,10 @@ impl WidgetMonitor {
             let is_batt_exp = expanded_widget == Some(WidgetKind::Battery);
             self.battery_service
                 .poll_if_due(is_batt_exp && self.snapshot.battery.devices.is_empty(), is_batt_exp);
-            let next_batt = self.battery_service.snapshot();
-            if next_batt.revision != self.snapshot.battery.revision {
+            if let Some(next_batt) = self
+                .battery_service
+                .snapshot_if_changed(self.snapshot.battery.revision)
+            {
                 self.snapshot.battery = next_batt;
                 true
             } else {
@@ -2512,6 +2515,8 @@ impl CachedText {
     }
 }
 
+type WeatherSkyBrushKey = ([u8; 4], [u8; 4]);
+
 pub struct WidgetRenderer {
     weather_svg: std::cell::RefCell<crate::gfx::svg::SvgIconCache>,
     d2d_factory: Option<ID2D1Factory>,
@@ -2543,8 +2548,10 @@ pub struct WidgetRenderer {
     round_stroke: Option<ID2D1StrokeStyle>,
     clip_thumbs: std::cell::RefCell<std::collections::HashMap<u64, ID2D1Bitmap1>>,
     file_relay_icons: std::cell::RefCell<std::collections::HashMap<String, Option<ID2D1Bitmap1>>>,
-    /// 天氣特效切換平滑插值狀態（0.45s smoothstep）。
+    /// 天氣特效平滑過渡與物理地表狀態機（積水／積雪／融化／蒸散／風勢慣性）。
     weather_vfx_tr: std::cell::Cell<crate::weather_vfx::WeatherTransition>,
+    /// D2D 天氣天空漸層快取（僅在無 GPU 背景層／省電模式下啟用，穩態 0 COM 重建）。
+    weather_sky_brush: std::cell::RefCell<Option<(WeatherSkyBrushKey, ID2D1LinearGradientBrush)>>,
 
     ring_arcs: [CachedArc; 3],
     txt_res_val: [CachedText; 3],
@@ -2802,6 +2809,7 @@ impl WidgetRenderer {
             clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
             file_relay_icons: std::cell::RefCell::new(std::collections::HashMap::new()),
             weather_vfx_tr: std::cell::Cell::new(crate::weather_vfx::WeatherTransition::new()),
+            weather_sky_brush: std::cell::RefCell::new(None),
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
             txt_res_lbl: Default::default(),
@@ -2814,6 +2822,30 @@ impl WidgetRenderer {
             cache_key: 0,
             compact_w_cache: [(0, 0.0); WidgetKind::COUNT],
         })
+    }
+
+    /// 每幀單次推進天氣轉場與地表物理狀態，確保 GPU 背景、D2D 與 GPU 前景讀取同幀快照。
+    pub fn step_weather_vfx(&self, w: &WeatherData, dt: f32) -> (
+        crate::weather_vfx::WeatherScene, crate::weather_vfx::WeatherScene, f32,
+        crate::weather_vfx::WeatherSurfaceState, crate::weather_vfx::WeatherEnv,
+    ) {
+        let target = crate::weather_vfx::WeatherScene::from_weather_data(w.icon, &w.condition, w.is_day, w.wind_kmh);
+        let mut tr = self.weather_vfx_tr.get();
+        let (f, to, b, s) = tr.update_with_dt(target, dt, w.prev_hour_scene, w.temp_c);
+        self.weather_vfx_tr.set(tr);
+        (f, to, b, s, crate::weather_vfx::WeatherEnv::from_weather(w))
+    }
+
+    pub fn weather_vfx_needs_high_fps(&self, w: &WeatherData) -> bool {
+        let target = crate::weather_vfx::WeatherScene::from_weather_data(w.icon, &w.condition, w.is_day, w.wind_kmh);
+        self.weather_vfx_tr.get().needs_high_fps(target)
+    }
+
+    pub fn reset_weather_vfx_transition(&self) {
+        let mut tr = self.weather_vfx_tr.get();
+        tr.reset_for_expand();
+        self.weather_vfx_tr.set(tr);
+        *self.weather_sky_brush.borrow_mut() = None;
     }
 
     pub fn measure_compact_widths(
@@ -3137,6 +3169,7 @@ impl WidgetRenderer {
         self.cache_dip_size = (0.0, 0.0);
         self.cache_key = 0;
         self.weather_svg.borrow_mut().clear();
+        *self.weather_sky_brush.borrow_mut() = None;
         self.clip_thumbs.borrow_mut().clear();
         for arc in &mut self.ring_arcs {
             arc.geo = None;
@@ -3288,8 +3321,11 @@ impl WidgetRenderer {
         kind: WidgetKind,
         snap: &WidgetSnapshot,
         pill: Rect,
+        corner_r: f32,
         alpha: f32,
         anim_time: f32,
+        skip_weather_sky_backdrop: bool,
+        motion_enabled: bool,
         clip_filter: ClipboardFilter,
         clip_cat_slider_pos: f32,
         clip_cat_slider_alpha: f32,
@@ -3320,9 +3356,10 @@ impl WidgetRenderer {
         }
         let is_dark = cfg.is_dark_effective();
         match kind {
-            WidgetKind::Weather => {
-                self.draw_expanded_weather(dc, brush, cfg, &snap.weather, pill, is_dark, alpha, anim_time);
-            }
+            WidgetKind::Weather => self.draw_expanded_weather(
+                dc, brush, cfg, &snap.weather, pill, corner_r, is_dark, alpha, anim_time,
+                skip_weather_sky_backdrop, motion_enabled, cfg.performance_mode,
+            ),
             WidgetKind::Resource => {
                 self.draw_expanded_resource(gpu, dc, brush, cfg, snap, pill, is_dark, alpha);
             }
@@ -8189,39 +8226,10 @@ impl WidgetRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_expanded_weather(
-        &self,
-        dc: &ID2D1DeviceContext5,
-        brush: &ID2D1SolidColorBrush,
-        cfg: &AppConfig,
-        w: &WeatherData,
-        pill: Rect,
-        is_dark: bool,
-        alpha: f32,
-        anim_time: f32,
+        &self, dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush, cfg: &AppConfig,
+        w: &WeatherData, pill: Rect, corner_r: f32, is_dark: bool, alpha: f32,
+        anim_time: f32, skip_sky_backdrop: bool, motion_enabled: bool, perf_mode: bool,
     ) {
-        let vfx_target = crate::weather_vfx::WeatherScene::from_weather_data(
-            w.icon,
-            &w.condition,
-            w.is_day,
-            w.wind_kmh,
-        );
-        let mut vfx_tr = self.weather_vfx_tr.get();
-        let (vfx_from, vfx_to, vfx_blend) = vfx_tr.update(vfx_target, anim_time);
-        self.weather_vfx_tr.set(vfx_tr);
-        self.draw_weather_sky_backdrop(dc, vfx_from, vfx_to, vfx_blend, pill, is_dark, alpha);
-        crate::weather_vfx::d2d::draw_weather_background_vfx(
-            dc,
-            brush,
-            self.round_stroke.as_ref(),
-            vfx_from,
-            vfx_to,
-            vfx_blend,
-            pill,
-            is_dark,
-            alpha,
-            anim_time,
-        );
-
         let text_pri = primary_text_color(is_dark, alpha);
         let text_sec = secondary_text_color(is_dark, alpha);
         let pad_x = 14.0;
@@ -8234,6 +8242,9 @@ impl WidgetRenderer {
         };
 
         if w.needs_key || !w.valid {
+            if self.weather_sky_brush.borrow().is_some() {
+                *self.weather_sky_brush.borrow_mut() = None;
+            }
             self.draw_direct_text(
                 dc,
                 if w.needs_key { "天气源需要 API Key" } else { "正在获取实时气象…" },
@@ -8251,6 +8262,31 @@ impl WidgetRenderer {
                 text_sec,
             );
             return;
+        }
+
+        // 禁用动效时跳过过渡状态，直接绘制最新静态天空渐变避免冻结在旧时段
+        let (vfx_from, vfx_to, vfx_blend, vfx_surface, vfx_env) = if !motion_enabled {
+            let target = crate::weather_vfx::WeatherScene::from_weather_data(w.icon, &w.condition, w.is_day, w.wind_kmh);
+            (target, target, 1.0, crate::weather_vfx::WeatherSurfaceState::ZERO, crate::weather_vfx::WeatherEnv::from_weather(w))
+        } else if let Some((f, to, b, s)) = self.weather_vfx_tr.get().active_state() {
+            (f, to, b, s, crate::weather_vfx::WeatherEnv::from_weather(w))
+        } else {
+            self.step_weather_vfx(w, 0.0)
+        };
+        if !skip_sky_backdrop {
+            let sun_warm = crate::weather_vfx::CelestialState::compute(
+                crate::weather_vfx::current_local_mins(w.utc_offset_secs),
+                w.sunrise_mins.unwrap_or(360.0), w.sunset_mins.unwrap_or(1080.0), 0.5,
+            ).sun_warm;
+            self.draw_weather_sky_backdrop(dc, vfx_from, vfx_to, vfx_blend, vfx_env.is_day, sun_warm, pill, corner_r, is_dark, alpha);
+        } else if self.weather_sky_brush.borrow().is_some() {
+            *self.weather_sky_brush.borrow_mut() = None;
+        }
+        if motion_enabled {
+            crate::weather_vfx::d2d::draw_weather_background_vfx(
+                dc, brush, self.round_stroke.as_ref(), vfx_from, vfx_to, vfx_blend, vfx_surface,
+                vfx_env, pill, corner_r, is_dark, alpha, anim_time, perf_mode,
+            );
         }
 
         let city = if w.city.is_empty() { "当前位置" } else { w.city.as_str() };
@@ -8279,6 +8315,8 @@ impl WidgetRenderer {
             format!("{:.0}°", w.feels_like_c.round())
         };
 
+        let (_, div_y, detail_mid_y) =
+            crate::weather_vfx::d2d::weather_card_ledge_ys(cfg.weather_expanded_style, pill);
         match cfg.weather_expanded_style {
             WeatherExpandedStyle::Atmosphere => {
                 self.draw_location_pin(dc, brush, pill.x + pad_x + 4.0, pill.y + 20.0, text_pri);
@@ -8329,7 +8367,6 @@ impl WidgetRenderer {
                     text_sec,
                 );
 
-                let div_y = pill.y + 72.0;
                 unsafe {
                     brush.SetColor(&div_col);
                     dc.DrawLine(
@@ -8433,7 +8470,6 @@ impl WidgetRenderer {
                     text_sec,
                 );
 
-                let div_y = pill.y + 44.5;
                 unsafe {
                     brush.SetColor(&div_col);
                     dc.DrawLine(
@@ -8577,7 +8613,6 @@ impl WidgetRenderer {
                     text_pri,
                 );
 
-                let div_y = pill.y + 41.0;
                 unsafe {
                     brush.SetColor(&div_col);
                     dc.DrawLine(
@@ -8634,8 +8669,8 @@ impl WidgetRenderer {
                         None,
                     );
                     dc.DrawLine(
-                        D2D_POINT_2F { x: grid_x, y: grid_y + ch },
-                        D2D_POINT_2F { x: grid_x + grid_w, y: grid_y + ch },
+                        D2D_POINT_2F { x: grid_x, y: detail_mid_y },
+                        D2D_POINT_2F { x: grid_x + grid_w, y: detail_mid_y },
                         brush,
                         0.75,
                         None,
@@ -8673,64 +8708,46 @@ impl WidgetRenderer {
             }
         }
 
-        crate::weather_vfx::d2d::draw_weather_foreground_vfx(
-            dc,
-            brush,
-            self.round_stroke.as_ref(),
-            vfx_from,
-            vfx_to,
-            vfx_blend,
-            cfg.weather_expanded_style,
-            pill,
-            is_dark,
-            alpha,
-            anim_time,
-        );
+        if motion_enabled {
+            crate::weather_vfx::d2d::draw_weather_foreground_vfx(
+                dc, brush, self.round_stroke.as_ref(), vfx_from, vfx_to, vfx_blend, vfx_surface,
+                vfx_env, cfg.weather_expanded_style, pill, corner_r, is_dark, alpha, anim_time, perf_mode,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_weather_sky_backdrop(
-        &self,
-        dc: &ID2D1DeviceContext5,
-        from: crate::weather_vfx::WeatherScene,
-        to: crate::weather_vfx::WeatherScene,
-        blend: f32,
-        pill: Rect,
-        is_dark: bool,
-        alpha: f32,
+        &self, dc: &ID2D1DeviceContext5, from: crate::weather_vfx::WeatherScene,
+        to: crate::weather_vfx::WeatherScene, blend: f32, is_day: bool, sun_warm: f32,
+        pill: Rect, corner_r: f32, is_dark: bool, alpha: f32,
     ) {
-        let sky = crate::weather_vfx::blended_sky_backdrop(from, to, blend, is_dark);
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: rgba(sky.top[0], sky.top[1], sky.top[2], sky.top_a * alpha),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: rgba(sky.bot[0], sky.bot[1], sky.bot[2], sky.bot_a * alpha),
-            },
-        ];
-        unsafe {
-            if let Ok(stop_col) = ID2D1RenderTarget::CreateGradientStopCollection(
-                dc,
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: D2D_POINT_2F { x: pill.x, y: pill.y },
-                    endPoint: D2D_POINT_2F { x: pill.x + pill.w * 0.6, y: pill.y + pill.h },
-                };
-                if let Ok(lg) = dc.CreateLinearGradientBrush(&props, None, &stop_col) {
-                    dc.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: pill.d2d(),
-                            radiusX: 28.0,
-                            radiusY: 28.0,
-                        },
-                        &lg,
-                    );
-                }
+        let sky = crate::weather_vfx::blended_sky_backdrop(from, to, blend, is_dark, is_day, sun_warm);
+        let (q, top_a, bot_a) = (|v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8, sky.top_a * alpha, sky.bot_a * alpha);
+        let key: WeatherSkyBrushKey = (
+            [q(sky.top[0]), q(sky.top[1]), q(sky.top[2]), q(top_a)],
+            [q(sky.bot[0]), q(sky.bot[1]), q(sky.bot[2]), q(bot_a)],
+        );
+        let (start_pt, end_pt) = (D2D_POINT_2F { x: pill.x, y: pill.y }, D2D_POINT_2F { x: pill.x + pill.w * 0.6, y: pill.y + pill.h });
+        let mut cache = self.weather_sky_brush.borrow_mut();
+        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(sky.top[0], sky.top[1], sky.top[2], top_a) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(sky.bot[0], sky.bot[1], sky.bot[2], bot_a) },
+            ];
+            *cache = unsafe {
+                ID2D1RenderTarget::CreateGradientStopCollection(dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                    .ok()
+                    .and_then(|sc| dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: start_pt, endPoint: end_pt }, None, &sc).ok())
+                    .map(|lg| (key, lg))
+            };
+        }
+        if let Some((_, lg)) = cache.as_ref() {
+            let r = corner_r.max(0.0).min(pill.w * 0.5).min(pill.h * 0.5);
+            unsafe {
+                lg.SetStartPoint(start_pt);
+                lg.SetEndPoint(end_pt);
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pill.d2d(), radiusX: r, radiusY: r }, lg);
             }
         }
     }

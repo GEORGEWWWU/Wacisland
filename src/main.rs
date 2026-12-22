@@ -843,6 +843,7 @@ unsafe extern "system" fn island_wndproc(
 
         match msg {
             WM_APP_ZORDER_SYNC => {
+                app.island.refresh_fullscreen_immediate(&app.cfg);
                 let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
                 app.island.ensure_topmost_if_needed(own_overlay);
                 handled = true;

@@ -188,16 +188,14 @@ pub fn stroke_rr(dc: &ID2D1DeviceContext5, rect: Rect, r: f32, width: f32, color
     }
 }
 
-pub fn draw_text_s(
+pub fn draw_text_raw_s(
     dc: &ID2D1DeviceContext5,
     text: &str,
     fmt: &IDWriteTextFormat,
     rect: Rect,
     color: D2D1_COLOR_F,
 ) {
-    trace_search_row(text, rect);
-    let text = crate::i18n::tr(text);
-    crate::gfx::with_utf16(&text, |wide| {
+    crate::gfx::with_utf16(text, |wide| {
         unsafe {
             with_brush(dc, color, rect, 1.0, |br| {
                 let rt: &ID2D1RenderTarget = dc;
@@ -212,6 +210,38 @@ pub fn draw_text_s(
             });
         }
     });
+}
+
+pub fn draw_text_s(
+    dc: &ID2D1DeviceContext5,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    rect: Rect,
+    color: D2D1_COLOR_F,
+) {
+    trace_search_row(text, rect);
+    let text = crate::i18n::tr(text);
+    draw_text_raw_s(dc, &text, fmt, rect, color);
+}
+
+pub fn draw_text_layout_s(
+    dc: &ID2D1DeviceContext5,
+    layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+    origin: D2D_POINT_2F,
+    bounds: Rect,
+    color: D2D1_COLOR_F,
+) {
+    unsafe {
+        with_brush(dc, color, bounds, 1.0, |br| {
+            let rt: &ID2D1RenderTarget = dc;
+            rt.DrawTextLayout(
+                origin,
+                layout,
+                br,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        });
+    }
 }
 
 pub fn draw_card(dc: &ID2D1DeviceContext5, rect: Rect, theme: &Theme) {
