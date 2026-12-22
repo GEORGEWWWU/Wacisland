@@ -1,5 +1,5 @@
 use std::f32::consts::FRAC_PI_2;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows::core::Interface;
 use windows::Win32::Foundation::{FILETIME, LUID};
@@ -21,9 +21,9 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, IDWriteTextLayout, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory2, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-    DXGI_QUERY_VIDEO_MEMORY_INFO,
+    IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory2, IDXGIFactory4, IDXGIFactory6,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -566,10 +566,13 @@ pub struct WidgetMonitor {
     dxgi_factory: IDXGIFactory2,
     active_gpu_id: String,
     gpu_probed: bool,
+    gpu_retry_after: Option<Instant>,
+    gpu_fail_streak: u8,
     gpu_luid: Option<(LUID, u32)>,
     gpu_adapter3: Option<IDXGIAdapter3>,
     prev_gpu_nodes: [i64; 64],
     prev_gpu_nodes_len: usize,
+    prev_gpu_valid_mask: u64,
     prev_gpu_at: Option<Instant>,
     prev_net: Option<(u64, u64, Instant)>,
     weather_service: WeatherService,
@@ -592,10 +595,13 @@ impl WidgetMonitor {
             dxgi_factory: dxgi_factory.clone(),
             active_gpu_id: String::new(),
             gpu_probed: false,
+            gpu_retry_after: None,
+            gpu_fail_streak: 0,
             gpu_luid: None,
             gpu_adapter3: None,
             prev_gpu_nodes: [0; 64],
             prev_gpu_nodes_len: 0,
+            prev_gpu_valid_mask: 0,
             prev_gpu_at: None,
             prev_net: None,
             weather_service: WeatherService::new(),
@@ -659,6 +665,12 @@ impl WidgetMonitor {
 
     pub fn set_file_relay_snapshot(&mut self, relay: FileRelaySnapshot) {
         self.snapshot.file_relay = relay;
+    }
+
+    pub fn on_display_change(&mut self) {
+        self.gpu_probed = false;
+        self.gpu_retry_after = None;
+        self.gpu_fail_streak = 0;
     }
 
     pub fn trigger_battery_refresh(&mut self) {
@@ -760,26 +772,33 @@ impl WidgetMonitor {
             self.last_sample_at = None;
             self.prev_cpu = None;
             self.prev_cores_len = 0;
-            self.prev_gpu_nodes_len = 0;
-            self.prev_gpu_at = None;
+            self.clear_gpu_runtime(None);
             self.prev_net = None;
             self.primed = false;
             return weather_changed || battery_changed || calendar_changed || clock_changed || ai_changed;
         }
 
-        if want_gpu && (!self.gpu_probed || !self.active_gpu_id.eq_ignore_ascii_case(&cfg.resource_gpu_id)) {
-            if let Some(resolved) = probe_gpu_target(&self.dxgi_factory, &cfg.resource_gpu_id) {
+        let gpu_id_changed = !self.active_gpu_id.eq_ignore_ascii_case(&cfg.resource_gpu_id);
+        let gpu_reprobe_due =
+            !self.gpu_probed && self.gpu_retry_after.is_none_or(|t| Instant::now() >= t);
+        if want_gpu && (gpu_id_changed || gpu_reprobe_due) {
+            if let Some(resolved) = probe_gpu_target(&mut self.dxgi_factory, &cfg.resource_gpu_id) {
                 self.gpu_luid = Some((resolved.luid, resolved.node_count));
                 self.gpu_adapter3 = resolved.adapter3;
                 self.snapshot.gpu_short_name = resolved.short_name;
+                self.gpu_probed = true;
+                self.gpu_retry_after = None;
             } else {
                 self.gpu_luid = None;
                 self.gpu_adapter3 = None;
                 self.snapshot.gpu_short_name.clear();
+                self.gpu_probed = false;
+                self.gpu_retry_after = Some(Instant::now() + GPU_REPROBE_BACKOFF);
             }
-            self.gpu_probed = true;
+            self.gpu_fail_streak = 0;
             self.active_gpu_id = cfg.resource_gpu_id.clone();
             self.prev_gpu_nodes_len = 0;
+            self.prev_gpu_valid_mask = 0;
             self.prev_gpu_at = None;
             self.snapshot.gpu_percent = 0.0;
             self.snapshot.gpu_peak_percent = 0.0;
@@ -811,6 +830,7 @@ impl WidgetMonitor {
         let prev_ul_k = speed_cache_key(self.snapshot.tx_bps);
         let prev_hist_len = self.snapshot.cpu_history_len;
 
+        let mut sampled_cpu = false;
         if want_cpu {
             if let Some((idle, kernel, user)) = read_system_times() {
                 if let Some((pi, pk, pu)) = self.prev_cpu {
@@ -825,7 +845,7 @@ impl WidgetMonitor {
                         if raw > self.snapshot.cpu_peak_percent {
                             self.snapshot.cpu_peak_percent = raw;
                         }
-                        self.push_cpu_history(raw / 100.0);
+                        sampled_cpu = true;
                     }
                 }
                 self.prev_cpu = Some((idle, kernel, user));
@@ -840,8 +860,8 @@ impl WidgetMonitor {
             self.prev_cores_len = 0;
         }
 
-        if want_gpu {
-            self.sample_gpu_utilization(now);
+        let sampled_gpu = if want_gpu {
+            let updated = self.sample_gpu_utilization(now);
             if self.snapshot.gpu_percent > self.snapshot.gpu_peak_percent {
                 self.snapshot.gpu_peak_percent = self.snapshot.gpu_percent;
             }
@@ -856,14 +876,19 @@ impl WidgetMonitor {
                         const GB: f64 = 1024.0 * 1024.0 * 1024.0;
                         self.snapshot.vram_used_gb = (info.CurrentUsage as f64 / GB) as f32;
                         self.snapshot.vram_total_gb = (info.Budget as f64 / GB) as f32;
+                    } else {
+                        self.snapshot.vram_used_gb = 0.0;
+                        self.snapshot.vram_total_gb = 0.0;
                     }
                 }
             }
+            updated
         } else {
-            self.prev_gpu_nodes_len = 0;
-            self.prev_gpu_at = None;
-        }
+            self.clear_gpu_runtime(None);
+            false
+        };
 
+        let mut sampled_ram = false;
         if want_ram {
             if let Some((pct, used_gb, total_gb)) = read_memory_details() {
                 self.snapshot.ram_percent = pct;
@@ -872,7 +897,12 @@ impl WidgetMonitor {
                 }
                 self.snapshot.ram_used_gb = used_gb;
                 self.snapshot.ram_total_gb = total_gb;
+                sampled_ram = true;
             }
+        }
+
+        if sampled_cpu || sampled_gpu || (sampled_ram && ((!want_cpu && !want_gpu) || self.primed)) {
+            self.push_resource_history(self.snapshot.cpu_percent / 100.0);
         }
 
         if want_net {
@@ -924,7 +954,7 @@ impl WidgetMonitor {
             || prev_hist_len != self.snapshot.cpu_history_len
     }
 
-    fn push_cpu_history(&mut self, frac: f32) {
+    fn push_resource_history(&mut self, frac: f32) {
         let v = frac.clamp(0.0, 1.0);
         let g = (self.snapshot.gpu_percent / 100.0).clamp(0.0, 1.0);
         let r = (self.snapshot.ram_percent / 100.0).clamp(0.0, 1.0);
@@ -1002,32 +1032,59 @@ impl WidgetMonitor {
         self.prev_cores_len = n;
     }
 
-    fn sample_gpu_utilization(&mut self, now: Instant) {
+    fn clear_gpu_runtime(&mut self, retry_after: Option<Instant>) {
+        self.gpu_adapter3 = None;
+        self.gpu_luid = None;
+        self.gpu_probed = false;
+        self.gpu_retry_after = retry_after;
+        self.gpu_fail_streak = 0;
+        self.prev_gpu_nodes_len = 0;
+        self.prev_gpu_valid_mask = 0;
+        self.prev_gpu_at = None;
+        if retry_after.is_some() {
+            // 退避重试期间清空过期读数，避免界面残留旧 GPU/VRAM 数值
+            self.snapshot.gpu_percent = 0.0;
+            self.snapshot.vram_used_gb = 0.0;
+            self.snapshot.vram_total_gb = 0.0;
+        }
+    }
+
+    fn sample_gpu_utilization(&mut self, now: Instant) -> bool {
         let Some((luid, node_count)) = self.gpu_luid else {
-            return;
+            return false;
         };
         let mut cur_nodes = [0i64; 64];
-        let count = read_gpu_node_running_times(luid, node_count, &mut cur_nodes);
-        if count == 0 {
-            return;
+        let (count, valid_mask) = read_gpu_node_running_times(luid, node_count, &mut cur_nodes);
+        if count == 0 || valid_mask == 0 {
+            self.gpu_fail_streak = self.gpu_fail_streak.saturating_add(1);
+            if self.gpu_fail_streak >= 3 {
+                self.clear_gpu_runtime(Some(now + GPU_REPROBE_BACKOFF));
+            }
+            return false;
         }
+        self.gpu_fail_streak = 0;
+        let mut updated = false;
         if let Some(prev_at) = self.prev_gpu_at {
             let dt_100ns = now.duration_since(prev_at).as_secs_f64() * 10_000_000.0;
-            if dt_100ns > 500_000.0 && self.prev_gpu_nodes_len == count {
-                let mut max_util = 0.0f64;
-                for i in 0..count {
-                    let delta = cur_nodes[i].wrapping_sub(self.prev_gpu_nodes[i]).max(0) as f64;
-                    let util = (delta / dt_100ns) * 100.0;
-                    if util > max_util {
-                        max_util = util;
-                    }
+            if self.prev_gpu_nodes_len == count {
+                if let Some(util) = compute_gpu_utilization(
+                    &self.prev_gpu_nodes,
+                    self.prev_gpu_valid_mask,
+                    &cur_nodes,
+                    valid_mask,
+                    count,
+                    dt_100ns,
+                ) {
+                    self.snapshot.gpu_percent = util;
+                    updated = true;
                 }
-                self.snapshot.gpu_percent = max_util.clamp(0.0, 100.0) as f32;
             }
         }
         self.prev_gpu_nodes[..count].copy_from_slice(&cur_nodes[..count]);
         self.prev_gpu_nodes_len = count;
+        self.prev_gpu_valid_mask = valid_mask;
         self.prev_gpu_at = Some(now);
+        updated
     }
 }
 
@@ -1209,6 +1266,44 @@ fn query_wddm_adapter_type(luid: LUID) -> Option<WddmAdapterType> {
 }
 
 pub const GPU_AUTO_LABEL: &str = "自动（最高性能显卡）";
+const GPU_REPROBE_BACKOFF: Duration = Duration::from_secs(5);
+
+fn compute_gpu_utilization(
+    prev_nodes: &[i64; 64],
+    prev_valid_mask: u64,
+    cur_nodes: &[i64; 64],
+    cur_valid_mask: u64,
+    count: usize,
+    dt_100ns: f64,
+) -> Option<f32> {
+    if dt_100ns <= 500_000.0 {
+        return None;
+    }
+    let both_valid = prev_valid_mask & cur_valid_mask;
+    if both_valid == 0 {
+        return None;
+    }
+    let mut max_util = 0.0f64;
+    for i in 0..count.min(64) {
+        if (both_valid & (1u64 << i)) == 0 {
+            continue;
+        }
+        let delta = cur_nodes[i].wrapping_sub(prev_nodes[i]).max(0) as f64;
+        let util = (delta / dt_100ns) * 100.0;
+        if util > max_util {
+            max_util = util;
+        }
+    }
+    Some(max_util.clamp(0.0, 100.0) as f32)
+}
+
+fn clamp_wddm_node_count(node_count: u32) -> Option<u32> {
+    if node_count > 0 && node_count <= 512 {
+        Some(node_count.min(64))
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone)]
 struct RawGpuAdapter {
@@ -1257,12 +1352,12 @@ fn gpu_perf_sort_key(gpu: &GpuAdapterInfo) -> (bool, bool, bool, u32, usize, u32
     )
 }
 
-fn build_sorted_gpu_adapters(raw: Vec<RawGpuAdapter>) -> Vec<GpuAdapterInfo> {
+fn build_sorted_gpu_adapters(raw: impl IntoIterator<Item = RawGpuAdapter>) -> Vec<GpuAdapterInfo> {
+    let iter = raw.into_iter();
     let mut sig_counts: Vec<((u32, u32, u32, u32), usize)> = Vec::new();
-    let mut name_totals: Vec<(String, usize)> = Vec::new();
-    let mut out: Vec<GpuAdapterInfo> = Vec::with_capacity(raw.len());
+    let mut out: Vec<GpuAdapterInfo> = Vec::with_capacity(iter.size_hint().0);
 
-    for item in raw {
+    for item in iter {
         let sig = (item.vendor_id, item.device_id, item.subsys_id, item.revision);
         let ordinal = if let Some((_, count)) = sig_counts.iter_mut().find(|(k, _)| *k == sig) {
             let cur = *count;
@@ -1280,15 +1375,12 @@ fn build_sorted_gpu_adapters(raw: Vec<RawGpuAdapter>) -> Vec<GpuAdapterInfo> {
             let trimmed = item.description.trim();
             if trimmed.is_empty() {
                 format!("GPU {:04X}:{:04X}", item.vendor_id, item.device_id)
+            } else if trimmed.len() == item.description.len() {
+                item.description
             } else {
                 trimmed.to_string()
             }
         };
-        if let Some((_, count)) = name_totals.iter_mut().find(|(n, _)| *n == base_name) {
-            *count += 1;
-        } else {
-            name_totals.push((base_name.clone(), 1));
-        }
         out.push(GpuAdapterInfo {
             id,
             name: base_name,
@@ -1303,21 +1395,33 @@ fn build_sorted_gpu_adapters(raw: Vec<RawGpuAdapter>) -> Vec<GpuAdapterInfo> {
 
     out.sort_by_key(gpu_perf_sort_key);
 
-    let mut name_seen: Vec<(String, usize)> = Vec::new();
-    for gpu in &mut out {
-        let total = name_totals
-            .iter()
-            .find(|(n, _)| *n == gpu.name)
-            .map_or(1, |(_, c)| *c);
-        if total > 1 {
-            let idx = if let Some((_, seen)) = name_seen.iter_mut().find(|(n, _)| *n == gpu.name) {
-                *seen += 1;
-                *seen
-            } else {
-                name_seen.push((gpu.name.clone(), 1));
-                1
-            };
-            gpu.name = format!("{} ({})", gpu.name, idx);
+    // 对同名显卡做单次分组编号，并避开与既有原始名称（如 "GPU (1)"）发生碰撞
+    let mut handled = vec![false; out.len()];
+    for i in 0..out.len() {
+        if handled[i] {
+            continue;
+        }
+        let mut group = vec![i];
+        handled[i] = true;
+        for j in (i + 1)..out.len() {
+            if !handled[j] && out[j].name == out[i].name {
+                group.push(j);
+                handled[j] = true;
+            }
+        }
+        if group.len() > 1 {
+            let base = out[i].name.clone();
+            let mut next_seq = 1usize;
+            for idx in group {
+                loop {
+                    let candidate = format!("{base} ({next_seq})");
+                    next_seq += 1;
+                    if !out.iter().enumerate().any(|(k, g)| k != idx && g.name == candidate) {
+                        out[idx].name = candidate;
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -1362,21 +1466,12 @@ fn query_wddm_adapter_node_count(luid: LUID) -> Option<u32> {
         stats.query_result[6],
         stats.query_result[7],
     ]);
-    if node_count > 0 && node_count <= 64 {
-        Some(node_count)
-    } else {
-        None
-    }
+    clamp_wddm_node_count(node_count)
 }
 
 fn is_software_or_basic_adapter(vendor_id: u32, device_id: u32, flags: u32) -> bool {
     (flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
         || (vendor_id == 0x1414 && device_id == 0x008C)
-}
-
-fn utf16_null_terminated_to_string(buf: &[u16]) -> String {
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..end])
 }
 
 fn shorten_gpu_name(raw: &str) -> String {
@@ -1396,7 +1491,7 @@ fn shorten_gpu_name(raw: &str) -> String {
     }
 }
 
-fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec<((i32, u32), IDXGIAdapter3)>) {
+fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> Vec<GpuAdapterInfo> {
     let mut high_perf_ranks: Vec<((i32, u32), u32)> = Vec::new();
     if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
         unsafe {
@@ -1424,9 +1519,7 @@ fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec
         }
     }
 
-    let mut seen_luids: Vec<(i32, u32)> = Vec::new();
     let mut raw: Vec<(RawGpuAdapter, bool)> = Vec::new();
-    let mut adapter3_map: Vec<((i32, u32), IDXGIAdapter3)> = Vec::new();
     unsafe {
         let mut idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
@@ -1438,7 +1531,10 @@ fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec
                 continue;
             }
             let key = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
-            if seen_luids.contains(&key) {
+            if raw
+                .iter()
+                .any(|(a, _)| (a.luid.HighPart, a.luid.LowPart) == key)
+            {
                 continue;
             }
             let adapter_type = query_wddm_adapter_type(desc.AdapterLuid);
@@ -1448,10 +1544,6 @@ fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec
             let Some(node_count) = query_wddm_adapter_node_count(desc.AdapterLuid) else {
                 continue;
             };
-            seen_luids.push(key);
-            if let Ok(a3) = adapter.cast::<IDXGIAdapter3>() {
-                adapter3_map.push((key, a3));
-            }
             let high_perf_rank = high_perf_ranks
                 .iter()
                 .find(|(k, _)| *k == key)
@@ -1463,7 +1555,7 @@ fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec
                     device_id: desc.DeviceId,
                     subsys_id: desc.SubSysId,
                     revision: desc.Revision,
-                    description: utf16_null_terminated_to_string(&desc.Description),
+                    description: crate::gfx::utf16_z_to_string(&desc.Description),
                     luid: desc.AdapterLuid,
                     dedicated_video_memory: desc.DedicatedVideoMemory,
                     node_count,
@@ -1476,23 +1568,51 @@ fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> (Vec<GpuAdapterInfo>, Vec
         }
     }
 
-    let has_physical = raw.iter().any(|(_, pv)| !*pv);
-    let filtered: Vec<RawGpuAdapter> = raw
-        .into_iter()
-        .filter(|(_, pv)| !has_physical || !*pv)
-        .map(|(item, _)| item)
-        .collect();
-    (build_sorted_gpu_adapters(filtered), adapter3_map)
+    if raw.iter().any(|(_, pv)| !*pv) {
+        raw.retain(|(_, pv)| !*pv);
+    }
+    build_sorted_gpu_adapters(raw.into_iter().map(|(item, _)| item))
 }
 
-fn probe_gpu_target(factory: &IDXGIFactory2, selected_id: &str) -> Option<ResolvedGpu> {
-    let (gpus, adapter3_map) = enumerate_hardware_gpus(factory);
+pub(crate) fn ensure_current_dxgi_factory(factory: &mut IDXGIFactory2) -> bool {
+    if unsafe { factory.IsCurrent() }.as_bool() {
+        return false;
+    }
+    if let Ok(fresh) = unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory2>() } {
+        *factory = fresh;
+        return true;
+    }
+    false
+}
+
+fn find_adapter3_by_luid(factory: &IDXGIFactory2, luid: LUID) -> Option<IDXGIAdapter3> {
+    if let Ok(f4) = factory.cast::<IDXGIFactory4>() {
+        if let Ok(a3) = unsafe { f4.EnumAdapterByLuid::<IDXGIAdapter3>(luid) } {
+            return Some(a3);
+        }
+    }
+    // IDXGIFactory4 不可用时退回 EnumAdapters1 按 LUID 匹配
+    unsafe {
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            if let Ok(desc) = adapter.GetDesc1() {
+                if desc.AdapterLuid.HighPart == luid.HighPart
+                    && desc.AdapterLuid.LowPart == luid.LowPart
+                {
+                    return adapter.cast::<IDXGIAdapter3>().ok();
+                }
+            }
+        }
+    }
+    None
+}
+
+fn probe_gpu_target(factory: &mut IDXGIFactory2, selected_id: &str) -> Option<ResolvedGpu> {
+    ensure_current_dxgi_factory(factory);
+    let gpus = enumerate_hardware_gpus(factory);
     let target = resolve_gpu_target(&gpus, selected_id)?;
-    let key = (target.luid.HighPart, target.luid.LowPart);
-    let adapter3 = adapter3_map
-        .into_iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, a3)| a3);
+    let adapter3 = find_adapter3_by_luid(factory, target.luid);
     Some(ResolvedGpu {
         luid: target.luid,
         node_count: target.node_count,
@@ -1501,16 +1621,18 @@ fn probe_gpu_target(factory: &IDXGIFactory2, selected_id: &str) -> Option<Resolv
     })
 }
 
-pub fn gpu_dropdown_choices(factory: &IDXGIFactory2) -> Vec<(String, String)> {
-    let (gpus, _) = enumerate_hardware_gpus(factory);
+pub fn gpu_dropdown_choices(factory: &mut IDXGIFactory2) -> Vec<(String, String)> {
+    ensure_current_dxgi_factory(factory);
+    let gpus = enumerate_hardware_gpus(factory);
     format_gpu_dropdown_choices(&gpus)
 }
 
-fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64]) -> usize {
+fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64]) -> (usize, u64) {
     const D3DKMT_QUERYSTATISTICS_NODE: u32 = 5;
     let count = node_count.min(64) as usize;
-    let mut ok_nodes = 0usize;
+    let mut valid_mask = 0u64;
     for node_id in 0..count {
+        // 每节点独立零初始化，避免休眠或异常节点残留前一节点的 RunningTime
         let mut stats = D3dkmtQueryStatistics {
             query_type: D3DKMT_QUERYSTATISTICS_NODE,
             adapter_luid: luid,
@@ -1519,7 +1641,7 @@ fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64])
         stats.query_param[0] = node_id as u32;
         let status = unsafe { D3DKMTQueryStatistics(&mut stats) };
         if status == 0 {
-            ok_nodes += 1;
+            valid_mask |= 1u64 << node_id;
             out[node_id] = i64::from_ne_bytes([
                 stats.query_result[0],
                 stats.query_result[1],
@@ -1534,10 +1656,10 @@ fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64])
             out[node_id] = 0;
         }
     }
-    if ok_nodes == 0 {
-        0
+    if valid_mask == 0 {
+        (0, 0)
     } else {
-        count
+        (count, valid_mask)
     }
 }
 
@@ -11019,19 +11141,19 @@ mod tests {
         assert_eq!(param_off, 800);
         assert_eq!(std::mem::size_of::<D3dkmtQueryAdapterInfo>(), 24);
 
-        if let Ok(factory) = unsafe {
+        if let Ok(mut factory) = unsafe {
             windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory2>()
         } {
-            let choices = gpu_dropdown_choices(&factory);
+            let choices = gpu_dropdown_choices(&mut factory);
             assert!(!choices.is_empty());
             assert_eq!(choices[0], (String::new(), GPU_AUTO_LABEL.to_string()));
 
-            if let Some(resolved) = probe_gpu_target(&factory, "") {
+            if let Some(resolved) = probe_gpu_target(&mut factory, "") {
                 let mut nodes = [0i64; 64];
-                let ok_count =
+                let (ok_count, valid_mask) =
                     read_gpu_node_running_times(resolved.luid, resolved.node_count, &mut nodes);
                 assert!(
-                    ok_count > 0,
+                    ok_count > 0 && valid_mask != 0,
                     "D3DKMTQueryStatistics NODE query failed for all {} nodes",
                     resolved.node_count
                 );
@@ -11126,6 +11248,54 @@ mod tests {
         assert_eq!(choices[0], (String::new(), GPU_AUTO_LABEL.to_string()));
         assert_eq!(choices[1].1, "NVIDIA GeForce RTX 4060 Laptop GPU");
         assert_eq!(choices[2].1, "Intel(R) Iris(R) Xe Graphics");
+    }
+
+    #[test]
+    fn gpu_valid_mask_prevents_false_100_percent_spike_and_clamps_node_count() {
+        let mut prev = [0i64; 64];
+        let mut cur = [0i64; 64];
+        // 模擬節點 0 上拍查詢失敗寫 0（valid_mask 未置位），節點 1 兩拍皆有效且負載為 25%
+        prev[0] = 0;
+        prev[1] = 1_000_000_000;
+        cur[0] = 9_999_999_999; // 若未靠 valid_mask 過濾會造成假 100% 尖峰
+        cur[1] = 1_002_500_000; // delta = 2_500_000 / 10_000_000 = 25%
+        let util = compute_gpu_utilization(&prev, 0b10, &cur, 0b11, 2, 10_000_000.0)
+            .expect("node 1 is valid in both ticks");
+        assert!((util - 25.0).abs() < 0.01, "expected 25%, got {util}");
+
+        // 兩拍無任何共同有效節點時應回 None，不可誤寫 0% 或 100%
+        assert!(compute_gpu_utilization(&prev, 0b01, &cur, 0b10, 2, 10_000_000.0).is_none());
+
+        // WDDM 節點數上限放寬至 512 並安全夾限於 64
+        assert_eq!(clamp_wddm_node_count(0), None);
+        assert_eq!(clamp_wddm_node_count(16), Some(16));
+        assert_eq!(clamp_wddm_node_count(128), Some(64));
+        assert_eq!(clamp_wddm_node_count(512), Some(64));
+        assert_eq!(clamp_wddm_node_count(513), None);
+    }
+
+    #[test]
+    fn duplicate_gpu_names_avoid_collisions_with_pre_numbered_names() {
+        let make = |desc: &str, luid_low: u32| RawGpuAdapter {
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            subsys_id: 0,
+            revision: 0,
+            description: desc.to_string(),
+            luid: LUID { LowPart: luid_low, HighPart: 0 },
+            dedicated_video_memory: 8 * 1024 * 1024 * 1024,
+            node_count: 8,
+            high_perf_rank: Some(luid_low),
+            hybrid_discrete: true,
+            hybrid_integrated: false,
+        };
+        let gpus = build_sorted_gpu_adapters([
+            make("GPU", 0),
+            make("GPU (1)", 1),
+            make("GPU", 2),
+        ]);
+        let names: Vec<&str> = gpus.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["GPU (2)", "GPU (1)", "GPU (3)"]);
     }
 
     #[test]

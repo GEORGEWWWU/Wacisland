@@ -1581,6 +1581,7 @@ impl IslandWindow {
     pub fn on_display_change(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         self.liquid_glass_tick_cache = None;
         self.liquid_glass.reset_duplicator(gpu);
+        self.widget_monitor.on_display_change();
         self.sync_target_monitor(gpu, cfg, true);
     }
 
