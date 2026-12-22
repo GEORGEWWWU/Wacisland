@@ -1,6 +1,7 @@
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::core::{s, Result, PCWSTR};
 use windows::Win32::Foundation::{
@@ -32,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_SWITCHEND, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST,
     SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW,
     SWP_NOSENDCHANGING, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
+    WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClipCursor, GetWindowTextW, IsZoomed, GWL_STYLE, GW_OWNER, WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME};
 
@@ -485,6 +486,31 @@ pub enum TopmostCheckResult {
     ResetStuckBit,
 }
 
+#[derive(Default)]
+struct OverlayRaiseBackoff { last_hwnd: isize, window_start_ms: u64, attempts: u32, until_ms: u64, shift: u8 }
+
+impl OverlayRaiseBackoff {
+    fn should_skip(&self, hwnd: isize, now_ms: u64) -> bool { hwnd != 0 && self.last_hwnd == hwnd && now_ms < self.until_ms }
+    fn record(&mut self, hwnd: isize, now_ms: u64, still_covered: bool) {
+        if hwnd == 0 { return; }
+        if self.last_hwnd != hwnd || now_ms.saturating_sub(self.until_ms.max(self.window_start_ms)) > 15_000 { self.shift = 0; }
+        if still_covered {
+            let wait = (10_000u64 << self.shift.min(3)).min(60_000);
+            *self = Self { last_hwnd: hwnd, until_ms: now_ms.saturating_add(wait), shift: (self.shift + 1).min(4), ..Default::default() };
+            return;
+        }
+        if self.last_hwnd != hwnd || now_ms.saturating_sub(self.window_start_ms) > 3_000 {
+            self.last_hwnd = hwnd; self.window_start_ms = now_ms; self.attempts = 1; self.until_ms = 0;
+        } else if { self.attempts += 1; self.attempts >= 4 } {
+            let wait = (5_000u64 << self.shift.min(4)).min(60_000);
+            self.attempts = 0; self.until_ms = now_ms.saturating_add(wait); self.shift = (self.shift + 1).min(4);
+        }
+    }
+}
+
+static OVERLAY_BACKOFF: Mutex<OverlayRaiseBackoff> = Mutex::new(OverlayRaiseBackoff { last_hwnd: 0, window_start_ms: 0, attempts: 0, until_ms: 0, shift: 0 });
+fn monotonic_now_ms() -> u64 { static START: OnceLock<Instant> = OnceLock::new(); START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1 }
+
 pub fn ensure_window_topmost_if_needed(
     island: HWND,
     own_overlay: Option<HWND>,
@@ -493,9 +519,8 @@ pub fn ensure_window_topmost_if_needed(
         if island.is_invalid() || !IsWindow(island).as_bool() {
             return TopmostCheckResult::AlreadyTopmost;
         }
-        if fullscreen_on_island_monitor(island) {
-            return TopmostCheckResult::YieldedFullscreen;
-        }
+        let is_fullscreen = fullscreen_on_island_monitor(island);
+        if is_fullscreen && SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE) { return TopmostCheckResult::YieldedFullscreen; }
 
         let ex_style = GetWindowLongW(island, GWL_EXSTYLE) as u32;
         let has_topmost = (ex_style & WS_EX_TOPMOST.0) != 0;
@@ -518,20 +543,22 @@ pub fn ensure_window_topmost_if_needed(
         } else {
             None
         };
-        let (covered_by_fg, mut covered_by_taskbar) =
+        let (covered_by_fg, mut covered_by_taskbar, mut covered_by_overlay) =
             scan_covering_windows(island, island_monitor, fg_to_check, own_overlay);
 
-        if let Some(tb) = covered_by_taskbar {
+        // 无边框全屏下：前景已压过或无有效 NV 性能监测遮挡（含被 band/退避过滤）则继续退让。
+        if is_fullscreen && covered_by_fg { return TopmostCheckResult::YieldedFullscreen; }
+        if is_fullscreen { covered_by_taskbar = None; }
+        if covered_by_taskbar.is_some() || covered_by_overlay.is_some() {
             let island_band = query_window_band(island).unwrap_or(ZBID_DESKTOP);
-            let tb_band = query_window_band(tb).unwrap_or(ZBID_DESKTOP);
-            if tb_band > island_band {
-                covered_by_taskbar = None;
-            }
+            let higher = |h| query_window_band(h).unwrap_or(ZBID_DESKTOP) > island_band;
+            if covered_by_taskbar.is_some_and(higher) { covered_by_taskbar = None; }
+            if covered_by_overlay.is_some_and(higher) { covered_by_overlay = None; }
         }
-
-        if has_topmost && !covered_by_fg && covered_by_taskbar.is_none() {
-            return TopmostCheckResult::AlreadyTopmost;
-        }
+        let now_ms = if covered_by_overlay.is_some() { monotonic_now_ms() } else { 0 };
+        if covered_by_overlay.is_some_and(|ov| OVERLAY_BACKOFF.lock().is_ok_and(|b| b.should_skip(ov.0 as isize, now_ms))) { covered_by_overlay = None; }
+        if is_fullscreen && covered_by_overlay.is_none() { return TopmostCheckResult::YieldedFullscreen; }
+        if has_topmost && !covered_by_fg && covered_by_taskbar.is_none() && covered_by_overlay.is_none() { return TopmostCheckResult::AlreadyTopmost; }
 
         let gentle_flags = SWP_NOMOVE
             | SWP_NOSIZE
@@ -547,8 +574,9 @@ pub fn ensure_window_topmost_if_needed(
         };
         let need_taskbar_reset =
             covered_by_taskbar.is_some_and(|tb| is_window_above(tb, island));
-
-        if need_fg_reset || need_taskbar_reset {
+        let need_overlay_reset = covered_by_overlay.is_some_and(|ov| is_window_above(ov, island));
+        let did_reset = need_fg_reset || need_taskbar_reset || need_overlay_reset;
+        if did_reset {
             let _ = SetWindowPos(
                 island,
                 HWND_NOTOPMOST,
@@ -559,10 +587,12 @@ pub fn ensure_window_topmost_if_needed(
                 gentle_flags | SWP_NOREDRAW,
             );
             let _ = SetWindowPos(island, HWND_TOPMOST, 0, 0, 0, 0, gentle_flags);
-            return TopmostCheckResult::ResetStuckBit;
         }
-
-        TopmostCheckResult::Restored
+        if let Some(ov) = covered_by_overlay {
+            let still = if did_reset { is_window_above(ov, island) } else { need_overlay_reset };
+            if let Ok(mut b) = OVERLAY_BACKOFF.lock() { b.record(ov.0 as isize, now_ms, still); }
+        }
+        if did_reset { TopmostCheckResult::ResetStuckBit } else { TopmostCheckResult::Restored }
     }
 }
 
@@ -661,9 +691,10 @@ fn scan_covering_windows(
     island_monitor: windows::Win32::Graphics::Gdi::HMONITOR,
     fg: Option<HWND>,
     own_overlay: Option<HWND>,
-) -> (bool, Option<HWND>) {
+) -> (bool, Option<HWND>, Option<HWND>) {
     let mut covered_by_fg = false;
     let mut covered_by_taskbar: Option<HWND> = None;
+    let mut covered_by_overlay: Option<HWND> = None;
     unsafe {
         let mut cur = island;
         for _ in 0..256 {
@@ -676,25 +707,40 @@ fn scan_covering_windows(
             if fg == Some(prev) {
                 covered_by_fg = true;
             }
-            if covered_by_taskbar.is_none()
+            if (covered_by_taskbar.is_none() || covered_by_overlay.is_none())
                 && own_overlay != Some(prev)
                 && IsWindowVisible(prev).as_bool()
             {
                 let cls = ClassNameBuf::from_hwnd(prev);
-                if is_taskbar_class_buf(&cls)
-                    && (island_monitor.is_invalid()
-                        || MonitorFromWindow(prev, MONITOR_DEFAULTTONULL) == island_monitor)
-                {
-                    covered_by_taskbar = Some(prev);
-                }
+                let same_mon = || island_monitor.is_invalid() || MonitorFromWindow(prev, MONITOR_DEFAULTTONULL) == island_monitor;
+                if covered_by_taskbar.is_none() && is_taskbar_class_buf(&cls) && same_mon() { covered_by_taskbar = Some(prev); }
+                else if covered_by_overlay.is_none() && cls.eq_ascii("CEF-OSC-WIDGET") && is_nv_perf_overlay_window(prev) && same_mon() { covered_by_overlay = Some(prev); }
             }
-            if (fg.is_none() || covered_by_fg) && covered_by_taskbar.is_some() {
-                break;
-            }
+            if (fg.is_none() || covered_by_fg) && covered_by_taskbar.is_some() && covered_by_overlay.is_some() { break; }
             cur = prev;
         }
     }
-    (covered_by_fg, covered_by_taskbar)
+    (covered_by_fg, covered_by_taskbar, covered_by_overlay)
+}
+
+/// 识别点击穿透的 NVIDIA 性能监测 HUD（排除 Alt+Z 交互设置菜单）。
+unsafe fn is_nv_perf_overlay_window(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0) == 0
+        || (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok() && cloaked != 0)
+    { return false; }
+    let mut tbuf = [0u16; 64];
+    let tlen = GetWindowTextW(hwnd, &mut tbuf);
+    tlen > 0 && is_nv_perf_overlay_title_utf16(&tbuf[..(tlen as usize).min(tbuf.len())])
+}
+
+fn eq_ascii_ignore_case_utf16(slice: &[u16], expected: &str) -> bool {
+    let bytes = expected.as_bytes();
+    slice.len() == bytes.len() && slice.iter().zip(bytes).all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
+}
+
+fn is_nv_perf_overlay_title_utf16(title: &[u16]) -> bool {
+    eq_ascii_ignore_case_utf16(title, "NVIDIA GeForce Overlay DT") || eq_ascii_ignore_case_utf16(title, "NVIDIA Overlay DT")
 }
 
 struct ClassNameBuf {
@@ -731,14 +777,7 @@ impl ClassNameBuf {
     }
 
     fn eq_ascii_ignore_case(&self, expected: &str) -> bool {
-        let bytes = expected.as_bytes();
-        if self.len != bytes.len() {
-            return false;
-        }
-        self.buf[..self.len]
-            .iter()
-            .zip(bytes.iter())
-            .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
+        eq_ascii_ignore_case_utf16(&self.buf[..self.len], expected)
     }
 }
 
@@ -888,5 +927,25 @@ mod tests {
         sort_and_truncate_window_processes(&mut small, "chrome.exe");
         let order: Vec<&str> = small.iter().map(|(e, _)| e.as_str()).collect();
         assert_eq!(order, ["chrome.exe", "Valorant.exe", "ZzzGame.exe", "discord.exe"]);
+    }
+
+    #[test]
+    fn nv_perf_overlay_classification_and_backoff_work() {
+        let hit = |s: &str| is_nv_perf_overlay_title_utf16(&s.encode_utf16().collect::<Vec<_>>());
+        assert!(["NVIDIA GeForce Overlay DT", "nvidia geforce overlay dt", "NVIDIA Overlay DT"].iter().all(|s| hit(s)));
+        assert!(["NVIDIA GeForce Overlay", "Discord Overlay", ""].iter().all(|s| !hit(s)));
+        let mut b = OverlayRaiseBackoff::default();
+        b.record(100, 1_000, false); assert!(!b.should_skip(100, 1_250));
+        // 连续互抢按 5s -> 10s -> 60s 封顶指数退避，稳定超 15s 自动重置
+        for (start, expected_wait) in [(5_000u64, 5_000u64), (11_500, 10_000), (23_000, 20_000), (44_500, 40_000), (86_000, 60_000)] {
+            for i in 0..4 { b.record(100, start + i * 500, false); }
+            let end = start + 1_500 + expected_wait;
+            assert!(b.should_skip(100, end - 1) && !b.should_skip(100, end) && !b.should_skip(200, end - 1));
+        }
+        // 稳定 >15s 后退避阶数重置回 5s
+        for i in 0..4 { b.record(100, 170_000 + i * 500, false); }
+        assert!(b.should_skip(100, 176_499) && !b.should_skip(100, 176_500));
+        b.record(200, 20_000, true);
+        assert!(b.should_skip(200, 29_999) && !b.should_skip(200, 30_000));
     }
 }
