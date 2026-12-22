@@ -1197,12 +1197,12 @@ impl IslandWindow {
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Battery)
         {
-            let dev_count = self.widget_monitor.snapshot().battery.devices.len();
-            let max_s = dev_count.saturating_sub(4);
+            let max_s = self.renderer.battery_max_scroll();
+            let cur = self.battery_scroll.min(max_s);
             let next = if delta < 0 {
-                (self.battery_scroll + 1).min(max_s)
+                (cur + 1).min(max_s)
             } else {
-                self.battery_scroll.saturating_sub(1)
+                cur.saturating_sub(1)
             };
             if next != self.battery_scroll {
                 self.battery_scroll = next;
@@ -3680,13 +3680,29 @@ impl IslandWindow {
             && self.active_toast.is_none()
             && self.active_banner.is_none()
             && !(self.passthrough_fade <= 0.01 && self.passthrough_target <= 0.01);
+        let on_battery_card = !side_mode
+            && self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Battery)
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && passthrough_opacity > 0.01;
+        if !on_battery_card {
+            self.renderer.reset_battery_marquee();
+        }
+        self.renderer
+            .set_battery_marquee_enabled(on_battery_card && self.motion_enabled);
+        let battery_marquee_active = on_battery_card
+            && self.motion_enabled
+            && self.renderer.battery_marquee_needed();
         let non_weather_ambient = (media.has_session
             && media.is_playing
             && (cfg.show_visualizer
                 || (lyric_lane_visible && self.lyric_karaoke_scan.is_some())
                 || (self.expanded && media.has_timeline())))
             || self.xiaoyu.is_visible()
-            || side_scroll_active;
+            || side_scroll_active
+            || battery_marquee_active;
         let ambient_playing = non_weather_ambient || weather_vfx_active;
 
         let canvas_shrink_due = self
@@ -4241,11 +4257,20 @@ impl IslandWindow {
             }
         }
 
+        // 绘制结束后重读跑马灯需求，避免静态卡片新连长名设备/切样式/翻页时用旧值错误休眠。
+        let post_battery_marquee_active = on_battery_card
+            && self.motion_enabled
+            && self.renderer.battery_marquee_needed();
+        let keep_ambient = ambient_playing || post_battery_marquee_active;
         let weather_high_fps = weather_vfx_active && !cfg.performance_mode
             && self.renderer.weather_vfx_needs_high_fps(&self.widget_monitor.snapshot().weather);
-        let weather_only_steady = weather_vfx_active && !fast_animating && !non_weather_ambient && !weather_high_fps;
+        let weather_only_steady = weather_vfx_active
+            && !fast_animating
+            && !non_weather_ambient
+            && !post_battery_marquee_active
+            && !weather_high_fps;
         let ambient_ms = (1000 / self.active_monitor.refresh_hz.clamp(24, 60)).max(16);
-        let timer_ms = match (cfg.performance_mode, fast_animating, ambient_playing) {
+        let timer_ms = match (cfg.performance_mode, fast_animating, keep_ambient) {
             (true, false, true) if weather_only_steady => 50,
             (true, true, _) | (true, _, true) => 33,
             (false, false, true) if weather_only_steady => 40,
