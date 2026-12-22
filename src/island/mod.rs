@@ -1675,7 +1675,7 @@ impl IslandWindow {
     }
 
     pub fn ensure_topmost_if_needed(&self, own_overlay: Option<HWND>) {
-        if !self.is_visible {
+        if !self.is_visible || self.fullscreen_blocked {
             return;
         }
         match crate::desktop::ensure_window_topmost_if_needed(self.hwnd, own_overlay) {
