@@ -492,6 +492,8 @@ pub struct IslandWindow {
     pub is_visible: bool,
     fullscreen_blocked: bool,
     fullscreen_last_checked: Option<Instant>,
+    game_mode_active: bool,
+    game_mode_detector: crate::desktop::GameModeDetector,
     topmost_last_checked: Option<Instant>,
     passthrough_ex_style_active: bool,
     passthrough_hovered: bool,
@@ -783,6 +785,8 @@ impl IslandWindow {
                 is_visible: false,
                 fullscreen_blocked: false,
                 fullscreen_last_checked: None,
+                game_mode_active: false,
+                game_mode_detector: crate::desktop::GameModeDetector::default(),
                 topmost_last_checked: None,
                 passthrough_ex_style_active: cfg.mouse_passthrough,
                 passthrough_hovered: false,
@@ -1356,21 +1360,49 @@ impl IslandWindow {
         }
     }
 
+    fn effective_mouse_passthrough(&self, cfg: &AppConfig) -> bool { cfg.mouse_passthrough || self.game_mode_active }
+    pub fn refresh_fullscreen_immediate(&mut self, cfg: &AppConfig) { self.fullscreen_last_checked = None; self.refresh_fullscreen(cfg); }
+
+    fn reset_pointer_interaction(&mut self) {
+        if self.dragging_seek {
+            unsafe { let _ = ReleaseCapture(); }
+            self.dragging_seek = false;
+        }
+        self.seek_preview = None;
+        self.hover_target = HitTarget::None;
+        self.pressed_target = HitTarget::None;
+        self.pointer_inside_pill = false;
+        self.hover_enter_at = None;
+        self.hover_leave_at = None;
+        self.expand_hover_bridge = None;
+        self.collapse_cursor_anchor = None;
+        self.set_expanded(false);
+    }
+
     pub fn refresh_fullscreen(&mut self, cfg: &AppConfig) {
+        use crate::config::FullscreenBehavior as FB;
         let now = Instant::now();
-        let blocked = if !cfg.hide_in_fullscreen {
-            self.fullscreen_last_checked = None;
-            false
+        let (blocked, game_active) = if cfg.fullscreen_behavior == FB::Off {
+            self.fullscreen_last_checked = None; self.game_mode_detector.clear_cache(); (false, false)
         } else if self.fullscreen_last_checked.is_none_or(|last| now - last >= Duration::from_millis(200)) {
             self.fullscreen_last_checked = Some(now);
-            crate::desktop::fullscreen_on_island_monitor(self.hwnd)
-        } else {
-            return;
-        };
-        if blocked != self.fullscreen_blocked {
-            self.fullscreen_blocked = blocked;
+            match cfg.fullscreen_behavior {
+                FB::HideAll => { self.game_mode_detector.clear_cache(); (crate::desktop::fullscreen_on_island_monitor(self.hwnd), false) }
+                FB::GameMode => (false, self.game_mode_detector.is_game_active(self.hwnd, &cfg.game_mode_processes)),
+                FB::Off => (false, false),
+            }
+        } else { return; };
+        if blocked != self.fullscreen_blocked { self.fullscreen_blocked = blocked; self.dirty = true; }
+        if game_active != self.game_mode_active {
+            self.game_mode_active = game_active;
+            if game_active {
+                self.reset_pointer_interaction();
+            }
+            let (exe, reason) = self.game_mode_detector.last_match();
+            logger::info("ISLAND", &if game_active { format!("Game mode passthrough activated (exe={exe}, reason={reason})") } else { "Game mode passthrough deactivated".into() });
             self.dirty = true;
         }
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
     }
 
     pub fn wants_audio(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
@@ -1426,21 +1458,7 @@ impl IslandWindow {
         }
         self.passthrough_ex_style_active = enabled;
         if enabled {
-            if self.dragging_seek {
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-            }
-            self.dragging_seek = false;
-            self.seek_preview = None;
-            self.hover_target = HitTarget::None;
-            self.pressed_target = HitTarget::None;
-            self.pointer_inside_pill = false;
-            self.hover_enter_at = None;
-            self.hover_leave_at = None;
-            self.expand_hover_bridge = None;
-            self.collapse_cursor_anchor = None;
-            self.set_expanded(false);
+            self.reset_pointer_interaction();
         } else {
             self.passthrough_hovered = false;
             self.passthrough_target = 1.0;
@@ -1489,23 +1507,11 @@ impl IslandWindow {
             self.is_visible = should_show;
             self.dirty = true;
             if !should_show {
-                if self.dragging_seek {
-                    unsafe { let _ = ReleaseCapture(); }
-                }
-                self.dragging_seek = false;
-                self.seek_preview = None;
-                self.hover_target = HitTarget::None;
-                self.pressed_target = HitTarget::None;
-                self.pointer_inside_pill = false;
+                self.reset_pointer_interaction();
                 self.passthrough_hovered = false;
                 self.passthrough_target = 1.0;
                 self.passthrough_fade = 1.0;
                 self.composition.set_root_opacity(1.0);
-                self.set_expanded(false);
-                self.hover_enter_at = None;
-                self.hover_leave_at = None;
-                self.expand_hover_bridge = None;
-                self.collapse_cursor_anchor = None;
                 self.last_cursor_screen = None;
                 self.renderer.release_hidden_surfaces();
                 self.liquid_glass.release_resources();
@@ -1885,7 +1891,7 @@ impl IslandWindow {
     }
 
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         if !self.is_visible {
             return;
         }
@@ -1970,6 +1976,7 @@ impl IslandWindow {
             self.passthrough_target = 1.0;
             self.dirty = true;
         }
+        if self.game_mode_active { return; }
 
         if self.active_banner.is_some() {
             self.hover_enter_at = None;
@@ -3013,7 +3020,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.refresh_fullscreen(cfg);
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         self.apply_scale(gpu, cfg);
         if self.needs_gpu_recovery {
             return;
