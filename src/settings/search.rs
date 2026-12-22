@@ -551,8 +551,8 @@ pub(super) fn normalize(text: &str) -> String {
 }
 
 pub(super) fn matches(query: &str, title: &str, description: &str) -> bool {
-    let tr_title = crate::i18n::tr(title);
-    let tr_desc = crate::i18n::tr(description);
+    let tr_title = crate::i18n::tr_uncached(title);
+    let tr_desc = crate::i18n::tr_uncached(description);
     let text = format!("{title} {description} {tr_title} {tr_desc}").to_lowercase();
     query.split_whitespace().all(|word| text.contains(word))
 }

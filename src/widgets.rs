@@ -7824,7 +7824,7 @@ impl WidgetRenderer {
                     let lbl_r = Rect { x: rx, y: body_y + 38.0, w: rw, h: 26.0 };
                     fill_pill(lbl_r, 8.0, if hover == ClockHit::AlarmEdNextLabel { row_hover } else { row_bg });
                     let lbl_txt = if crate::i18n::is_english() {
-            let l = if ed.label.is_empty() { std::borrow::Cow::Borrowed("Alarm") } else { crate::i18n::tr(ed.label.as_str()) };
+            let l = if ed.label.is_empty() { crate::i18n::tr("Alarm") } else { crate::i18n::tr(ed.label.as_str()) };
             format!("Label: {l}  (Tap to cycle)")
         } else {
             format!("标签：{}   点击切换", if ed.label.is_empty() { "闹钟" } else { ed.label.as_str() })
