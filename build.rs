@@ -46,13 +46,12 @@ fn main() {
         &out_dir.join("weather_vfx_vs.cso"),
     );
     for (entry, out_name) in [
-        ("ps_clear", "weather_vfx_ps_clear.cso"),
-        ("ps_clouds", "weather_vfx_ps_clouds.cso"),
-        ("ps_windy", "weather_vfx_ps_windy.cso"),
-        ("ps_rain", "weather_vfx_ps_rain.cso"),
-        ("ps_hail", "weather_vfx_ps_hail.cso"),
-        ("ps_snow", "weather_vfx_ps_snow.cso"),
-        ("ps_atmos", "weather_vfx_ps_atmos.cso"),
+        ("ps_bg_clear", "weather_vfx_ps_bg_clear.cso"),
+        ("ps_bg_clouds", "weather_vfx_ps_bg_clouds.cso"),
+        ("ps_bg_windy", "weather_vfx_ps_bg_windy.cso"),
+        ("ps_bg_precip", "weather_vfx_ps_bg_precip.cso"),
+        ("ps_bg_atmos", "weather_vfx_ps_bg_atmos.cso"),
+        ("ps_fg_refract", "weather_vfx_ps_fg_refract.cso"),
     ] {
         compile_hlsl_shader(
             Path::new("src/weather_vfx/weather_vfx.hlsl"),

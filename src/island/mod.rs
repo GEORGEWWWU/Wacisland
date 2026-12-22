@@ -1727,6 +1727,7 @@ impl IslandWindow {
 
     pub fn release_cold_caches(&mut self) {
         self.renderer.release_cold_caches();
+        self.weather_vfx.release_resources();
     }
     fn is_morph_active(&self) -> bool {
         self.width_spring.is_active(0.05)
@@ -3641,19 +3642,27 @@ impl IslandWindow {
             || self.dragging_seek
             || toast_comet_active
             || clock_realtime_active;
+        let weather_ready = {
+            let ws = &self.widget_monitor.snapshot().weather;
+            ws.valid && !ws.needs_key
+        };
         let weather_vfx_active = !side_mode
             && self.expanded
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
-            && self.motion_enabled;
-        let ambient_playing = (media.has_session
+            && weather_ready
+            && self.motion_enabled
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && !(self.passthrough_fade <= 0.01 && self.passthrough_target <= 0.01);
+        let non_weather_ambient = (media.has_session
             && media.is_playing
             && (cfg.show_visualizer
                 || (lyric_lane_visible && self.lyric_karaoke_scan.is_some())
                 || (self.expanded && media.has_timeline())))
             || self.xiaoyu.is_visible()
-            || side_scroll_active
-            || weather_vfx_active;
+            || side_scroll_active;
+        let ambient_playing = non_weather_ambient || weather_vfx_active;
 
         let canvas_shrink_due = self
             .canvas_shrink_eligible_at
@@ -3914,71 +3923,123 @@ impl IslandWindow {
             None
         };
 
-        self.renderer.render(
-            gpu,
-            &self.dc,
-            &self.target_bitmap,
-            if side_mode {
-                self.composition.clips_side_outline()
-            } else {
-                self.composition.clips_pill()
-            },
-            self.composition.acrylic_available(),
-            cfg,
-            displayed_media,
-            spectrum_levels,
-            pill,
-            corner_r,
-            morph_t,
-            widget_base_w,
-            self.widget_monitor.snapshot(),
-            widget_anim_frame,
-            standalone_widgets,
-            displayed_target,
-            if self.active_toast.is_none() && self.active_banner.is_none() {
-                expanded_page_nav(
-                    cfg,
-                    displayed_media,
-                    side_mode,
-                    standalone_widgets,
-                    displayed_target,
-                )
-            } else {
-                (false, false)
-            },
-            self.clipboard_filter,
-            self.clipboard_cat_pos.value,
-            self.clipboard_cat_alpha.value,
-            self.clipboard_scroll,
-            self.battery_scroll,
-            self.calendar_view_mode,
-            self.calendar_view_ym,
-            self.calendar_selected_ymd,
-            self.calendar_scroll,
-            self.clock_tab,
-            self.clock_scroll,
-            self.clock_city_picker,
-            self.clock_alarm_editor.as_ref(),
-            self.file_relay_scroll,
-            self.created_at.elapsed().as_secs_f32(),
-            self.cover_transition,
-            self.track_blur_pulse,
-            allow_blur,
-            self.hover_target,
-            self.pressed_target,
-            self.seek_preview,
-            self.active_toast.as_ref(),
-            self.active_banner.as_ref(),
-            self.pager.slide_spring.value,
-            self.pager.opacity * self.banner_opacity,
-            self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0-self.banner_opacity } else { 0.0 }),
-            lyric_render,
-            xiaoyu_frame.as_ref(),
-            expanded_width,
-            side_shape,
-            self.side_outline.as_ref().map(|(_, geometry)| geometry),
-            liquid_glass_prepass,
-        );
+        let on_weather_card = !side_mode && self.active_toast.is_none() && self.active_banner.is_none()
+            && morph_t > 0.42
+            && displayed_target == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
+            && weather_ready;
+        let weather_card_visible = on_weather_card && passthrough_opacity > 0.01;
+        let weather_vfx_intensity = if weather_card_visible && self.motion_enabled {
+            let mf = ((morph_t - 0.42) / 0.48).clamp(0.0, 1.0);
+            (mf * mf * (3.0 - 2.0 * mf) * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
+        } else { 0.0 };
+        let anim_time = self.created_at.elapsed().as_secs_f32();
+        let weather_vfx_state = (weather_card_visible && self.motion_enabled)
+            .then(|| self.renderer.step_weather_vfx(&self.widget_monitor.snapshot().weather, dt));
+        let (weather_sr_mins, weather_ss_mins, weather_utc_off) = {
+            let ws = &self.widget_monitor.snapshot().weather;
+            (ws.sunrise_mins.unwrap_or(360.0), ws.sunset_mins.unwrap_or(1080.0), ws.utc_offset_secs)
+        };
+        let use_weather_gpu_bg = weather_vfx_intensity > 0.01 && !cfg.performance_mode;
+        let weather_target_px = if use_weather_gpu_bg { unsafe { self.target_bitmap.GetPixelSize() } } else { Default::default() };
+        let is_dark_eff = cfg.is_dark_effective();
+        let weather_pass_params = weather_vfx_state.map(|(f, to, b, s, env)| {
+            crate::weather_vfx::gpu::WeatherPassParams {
+                canvas_w: weather_target_px.width,
+                canvas_h: weather_target_px.height,
+                dpi: self.dpi,
+                pill_dip: pill,
+                corner_r_dip: corner_r,
+                anim_time,
+                intensity: weather_vfx_intensity,
+                is_dark: is_dark_eff,
+                from: f,
+                to,
+                blend: b,
+                surface: s,
+                env,
+                sunrise_mins: weather_sr_mins,
+                sunset_mins: weather_ss_mins,
+                utc_offset_secs: weather_utc_off,
+            }
+        });
+        {
+            let (swap_chain, weather_vfx) = (&self.swap_chain, &mut self.weather_vfx);
+            let mut bg_fn = |bg_pill: Rect| -> bool {
+                weather_pass_params.is_some_and(|mut params| {
+                    params.pill_dip = bg_pill;
+                    weather_vfx.render_background_to_swap_chain(gpu, swap_chain, &params)
+                })
+            };
+            let weather_bg_hook: Option<&mut dyn FnMut(Rect) -> bool> = if use_weather_gpu_bg { Some(&mut bg_fn) } else { None };
+
+            self.renderer.render(
+                gpu,
+                &self.dc,
+                &self.target_bitmap,
+                if side_mode {
+                    self.composition.clips_side_outline()
+                } else {
+                    self.composition.clips_pill()
+                },
+                self.composition.acrylic_available(),
+                cfg,
+                displayed_media,
+                spectrum_levels,
+                pill,
+                corner_r,
+                morph_t,
+                widget_base_w,
+                self.widget_monitor.snapshot(),
+                widget_anim_frame,
+                standalone_widgets,
+                displayed_target,
+                if self.active_toast.is_none() && self.active_banner.is_none() {
+                    expanded_page_nav(
+                        cfg,
+                        displayed_media,
+                        side_mode,
+                        standalone_widgets,
+                        displayed_target,
+                    )
+                } else {
+                    (false, false)
+                },
+                self.clipboard_filter,
+                self.clipboard_cat_pos.value,
+                self.clipboard_cat_alpha.value,
+                self.clipboard_scroll,
+                self.battery_scroll,
+                self.calendar_view_mode,
+                self.calendar_view_ym,
+                self.calendar_selected_ymd,
+                self.calendar_scroll,
+                self.clock_tab,
+                self.clock_scroll,
+                self.clock_city_picker,
+                self.clock_alarm_editor.as_ref(),
+                self.file_relay_scroll,
+                anim_time,
+                self.cover_transition,
+                self.track_blur_pulse,
+                allow_blur,
+                self.hover_target,
+                self.pressed_target,
+                self.seek_preview,
+                self.active_toast.as_ref(),
+                self.active_banner.as_ref(),
+                self.pager.slide_spring.value,
+                self.pager.opacity * self.banner_opacity,
+                self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0 - self.banner_opacity } else { 0.0 }),
+                lyric_render,
+                xiaoyu_frame.as_ref(),
+                expanded_width,
+                side_shape,
+                self.side_outline.as_ref().map(|(_, geometry)| geometry),
+                liquid_glass_prepass,
+                self.motion_enabled,
+                weather_bg_hook,
+            );
+        }
 
         if !side_mode && passthrough_opacity > 0.001 {
             if let Some(progress) = toast_comet_progress {
@@ -3994,55 +4055,30 @@ impl IslandWindow {
                         pill,
                         corner_r,
                         progress,
-                        cfg.is_dark_effective(),
-                        self.created_at.elapsed().as_secs_f32(),
+                        is_dark_eff,
+                        anim_time,
                     );
                     unsafe { self.dc.SetTarget(&self.target_bitmap) };
                 }
             }
         }
 
-        let weather_vfx_intensity = if !side_mode
-            && self.motion_enabled
-            && self.active_toast.is_none()
-            && self.active_banner.is_none()
-            && passthrough_opacity > 0.01
-            && displayed_target
-                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
-            && morph_t > 0.25
-        {
-            let mf = ((morph_t - 0.25) / 0.55).clamp(0.0, 1.0);
-            let smooth_mf = mf * mf * (3.0 - 2.0 * mf);
-            (smooth_mf * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
+        if use_weather_gpu_bg {
+            if let Some(params) = weather_pass_params.as_ref() {
+                if crate::weather_vfx::needs_refraction_postpass(params.from, params.to, params.blend, params.surface) {
+                    unsafe { self.dc.SetTarget(None) };
+                    let _ = self.weather_vfx.render_foreground_refraction_to_swap_chain(gpu, &self.swap_chain, params);
+                    unsafe { self.dc.SetTarget(&self.target_bitmap) };
+                } else if self.weather_vfx.release_refraction_copy() {
+                    gpu.trim_gpu_memory();
+                }
+            }
         } else {
-            0.0
-        };
-        if weather_vfx_intensity > 0.01 {
-            let weather_snap = &self.widget_monitor.snapshot().weather;
-            let vfx_scene = crate::weather_vfx::WeatherScene::from_weather_data(
-                weather_snap.icon,
-                &weather_snap.condition,
-                weather_snap.is_day,
-                weather_snap.wind_kmh,
-            );
-            let target_px = unsafe { self.target_bitmap.GetPixelSize() };
-            unsafe { self.dc.SetTarget(None) };
-            let _ = self.weather_vfx.apply_to_swap_chain(
-                gpu,
-                &self.swap_chain,
-                target_px.width,
-                target_px.height,
-                self.dpi,
-                pill,
-                corner_r,
-                self.created_at.elapsed().as_secs_f32(),
-                weather_vfx_intensity,
-                cfg.is_dark_effective(),
-                vfx_scene,
-            );
-            unsafe { self.dc.SetTarget(&self.target_bitmap) };
-        } else if self.weather_vfx.is_active() {
-            self.weather_vfx.release_resources();
+            if self.weather_vfx.has_transient_targets() {
+                self.weather_vfx.release_transient_targets();
+                gpu.trim_gpu_memory();
+            }
+            if !on_weather_card { self.renderer.reset_weather_vfx_transition(); }
         }
         if let Some(wr) = {
             let mut r = RECT::default();
@@ -4141,9 +4177,14 @@ impl IslandWindow {
             }
         }
 
+        let weather_high_fps = weather_vfx_active && !cfg.performance_mode
+            && self.renderer.weather_vfx_needs_high_fps(&self.widget_monitor.snapshot().weather);
+        let weather_only_steady = weather_vfx_active && !fast_animating && !non_weather_ambient && !weather_high_fps;
         let ambient_ms = (1000 / self.active_monitor.refresh_hz.clamp(24, 60)).max(16);
         let timer_ms = match (cfg.performance_mode, fast_animating, ambient_playing) {
+            (true, false, true) if weather_only_steady => 50,
             (true, true, _) | (true, _, true) => 33,
+            (false, false, true) if weather_only_steady => 40,
             (false, false, true) => ambient_ms,
             _ => 0,
         };
@@ -4151,8 +4192,19 @@ impl IslandWindow {
     }
 
     fn trim_if_idle(&mut self, gpu: &GpuContext) {
+        let mut need_trim = false;
         if self.trim_after.is_some_and(|deadline| Instant::now() >= deadline) {
             self.trim_after = None;
+            need_trim = true;
+        }
+        let on_weather = self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather);
+        if !on_weather && self.weather_vfx.is_active() {
+            self.weather_vfx.release_resources();
+            need_trim = true;
+        }
+        if need_trim {
             gpu.trim_gpu_memory();
         }
     }
