@@ -41,9 +41,10 @@ impl WeatherScene {
         }
         Self::from_weather(icon, live_is_day)
     }
+    #[inline] pub fn from_data(w: &WeatherData) -> Self { Self::from_weather_data(w.icon, &w.condition, w.is_day, w.wind_kmh) }
     #[inline] pub const fn needs_moon(self) -> bool { matches!(self, Self::ClearNight | Self::PartlyCloudyNight) }
-    #[inline] pub const fn is_precipitating_rain(self) -> bool { matches!(self, Self::Rain | Self::Storm | Self::HeavyRain | Self::Sleet) }
-    #[inline] pub const fn is_precipitating_snow(self) -> bool { matches!(self, Self::Snow | Self::Blizzard) }
+    #[inline] pub const fn is_precipitating_rain(self) -> bool { ps_group(self) == 3 }
+    #[inline] pub const fn is_precipitating_snow(self) -> bool { ps_group(self) == 5 }
 }
 
 fn has_ascii_ci(haystack: &str, needle: &str) -> bool {
@@ -347,7 +348,7 @@ impl WeatherTransition {
     }
     /// 強動態降水／風沙場景或過渡未收斂時回傳 `true`；晴／多雲／陰／霧／霾穩態回傳 `false`。
     pub fn needs_high_fps(&self, active: WeatherScene) -> bool {
-        matches!(active, WeatherScene::Rain | WeatherScene::Storm | WeatherScene::HeavyRain | WeatherScene::Sleet | WeatherScene::Hail | WeatherScene::Snow | WeatherScene::Blizzard | WeatherScene::Windy | WeatherScene::Sandstorm)
+        matches!(ps_group(active), 2..=5) || active == WeatherScene::Sandstorm
             || (self.init && (self.from != self.to || self.to != active || !self.surface.is_settled_for(active)))
     }
 }
@@ -412,8 +413,8 @@ pub fn resolve_gpu_palette(from: WeatherScene, to: WeatherScene, blend: f32, is_
 /// 僅雨／雪／霧霾沙塵活躍或非冰雹場景存在殘留濕／雪時啟用前景折射；晴／多雲／陰／大風／冰雹穩態零拷貝。
 pub fn needs_refraction_postpass(from: WeatherScene, to: WeatherScene, blend: f32, surface: WeatherSurfaceState) -> bool {
     let active = if is_continuous_gpu_transition(from, to) || blend >= 0.5 { to } else { from };
-    matches!(active, WeatherScene::Rain | WeatherScene::Storm | WeatherScene::HeavyRain | WeatherScene::Sleet | WeatherScene::Snow | WeatherScene::Blizzard | WeatherScene::Fog | WeatherScene::Haze | WeatherScene::Sandstorm)
-        || (active != WeatherScene::Hail && (surface.wetness() > 0.015 || surface.snow_cover() > 0.015))
+    let g = ps_group(active);
+    matches!(g, 3 | 5 | 6) || (g != 4 && (surface.wetness() > 0.015 || surface.snow_cover() > 0.015))
 }
 /// 以與 HLSL `FBM_ROT`/`fbm2`/`dr` 一致的 2D value-noise 在 CPU 預計算太陽中心雲遮蔽係數（`0..=1`）。
 pub fn eval_sun_cloud_cover_cpu(cel: [f32; 4], aspect: f32, t: f32, cloud_spd: f32) -> f32 {
@@ -452,6 +453,13 @@ mod tests {
     use crate::island::renderer::Rect;
     use crate::weather::WeatherExpandedStyle;
 
+    const ALL_SCENES: [WeatherScene; WeatherScene::COUNT] = [
+        WeatherScene::ClearDay, WeatherScene::ClearNight, WeatherScene::PartlyCloudyDay, WeatherScene::PartlyCloudyNight,
+        WeatherScene::Cloudy, WeatherScene::Fog, WeatherScene::Rain, WeatherScene::Storm, WeatherScene::Snow,
+        WeatherScene::Haze, WeatherScene::Sandstorm, WeatherScene::HeavyRain, WeatherScene::Sleet,
+        WeatherScene::Hail, WeatherScene::Blizzard, WeatherScene::Windy,
+    ];
+
     #[test]
     fn weather_vfx_scenes_transition_cbuffer_and_ledges() {
         for (ic, d, exp) in [(WeatherIcon::PartlyCloudy, true, WeatherScene::PartlyCloudyDay), (WeatherIcon::PartlyCloudy, false, WeatherScene::PartlyCloudyNight), (WeatherIcon::ClearDay, false, WeatherScene::ClearDay), (WeatherIcon::ClearNight, true, WeatherScene::ClearNight)] {
@@ -484,24 +492,20 @@ mod tests {
         assert!(dawn.sun_x < noon.sun_x && noon.sun_x < dusk.sun_x && noon.sun_y < dawn.sun_y && noon.sun_y < dusk.sun_y && dawn.sun_warm > noon.sun_warm + 0.25 && dusk.sun_warm > noon.sun_warm + 0.25 && night.moon_vis > 0.8 && night.moon_y < 0.22);
         assert!((wd[2] - noon.sun_vis * 0.45).abs() < 1e-5 && wd[0] == noon.sun_x && (wn[2] - night.moon_vis * 0.45).abs() < 1e-5 && wn[0] == night.moon_x && wn[3] == 0.0);
         // 极夜／极昼／近极昼跨午夜／跨午夜日落与月出连续性测试
-        let polar_night_noon = CelestialState::compute(720.0, 720.0, 720.0, 0.5);
-        assert_eq!(polar_night_noon.sun_vis, 0.0);
-        let polar_day_mid = CelestialState::compute(0.0, 0.0, 1440.0, 0.5);
-        let polar_day_noon = CelestialState::compute(720.0, 0.0, 1440.0, 0.5);
-        assert_eq!(polar_day_mid.sun_vis, 1.0);
-        assert_eq!(polar_day_noon.sun_vis, 1.0);
-        assert!(polar_day_noon.sun_y < polar_day_mid.sun_y);
-        let near_polar_day = CelestialState::compute(720.0, 5.0, 4.5, 0.5);
-        assert_eq!(near_polar_day.sun_vis, 1.0);
-        let wrap_noon = CelestialState::compute(720.0, 175.0, 5.0, 0.5);
-        let wrap_pre_set = CelestialState::compute(0.0, 175.0, 5.0, 0.5);
-        let wrap_night = CelestialState::compute(90.0, 175.0, 5.0, 0.5);
-        assert!(wrap_noon.sun_vis > 0.99);
-        assert!(wrap_pre_set.sun_vis > 0.2);
-        assert_eq!(wrap_night.sun_vis, 0.0);
+        for (now, sr, ss, exp_vis) in [
+            (720.0, 720.0, 720.0, 0.0),
+            (0.0, 0.0, 1440.0, 1.0),
+            (720.0, 0.0, 1440.0, 1.0),
+            (720.0, 5.0, 4.5, 1.0),
+            (90.0, 175.0, 5.0, 0.0),
+        ] {
+            assert_eq!(CelestialState::compute(now, sr, ss, 0.5).sun_vis, exp_vis);
+        }
+        assert!(CelestialState::compute(720.0, 0.0, 1440.0, 0.5).sun_y < CelestialState::compute(0.0, 0.0, 1440.0, 0.5).sun_y);
+        assert!(CelestialState::compute(720.0, 175.0, 5.0, 0.5).sun_vis > 0.99);
+        assert!(CelestialState::compute(0.0, 175.0, 5.0, 0.5).sun_vis > 0.2);
         // 月出跨 1440 -> 0（moonrise = 1080.0）时可见度应连续平滑无跳变
-        let m_before = CelestialState::compute(1079.9, 360.0, 1080.0, 0.5);
-        let m_after = CelestialState::compute(1080.1, 360.0, 1080.0, 0.5);
+        let (m_before, m_after) = (CelestialState::compute(1079.9, 360.0, 1080.0, 0.5), CelestialState::compute(1080.1, 360.0, 1080.0, 0.5));
         assert!((m_before.moon_vis - m_after.moon_vis).abs() < 0.02);
         let env_e = WeatherEnv::from_weather(&WeatherData { icon: WeatherIcon::Rain, condition: "中雨".into(), is_day: true, wind_kmh: 18.0, wind_dir: "东风".into(), wind_dir_deg: Some(90.0), temp_c: 20.0, ..Default::default() });
         let env_w = WeatherEnv::from_weather(&WeatherData { icon: WeatherIcon::Storm, condition: "雷阵雨夹冰雹".into(), is_day: false, wind_kmh: 48.0, wind_dir: "西南风".into(), wind_dir_deg: Some(225.0), temp_c: 12.0, ..Default::default() });
@@ -552,7 +556,7 @@ mod tests {
         for _ in 0..50 { s_wd.step(WeatherScene::Windy, 0.1, 18.0); s_cd.step(WeatherScene::Cloudy, 0.1, 18.0); }
         assert!(s_wd.wetness() < s_cd.wetness());
         let mut st = WeatherSurfaceState::ZERO;
-        for sc in [WeatherScene::ClearDay, WeatherScene::ClearNight, WeatherScene::PartlyCloudyDay, WeatherScene::PartlyCloudyNight, WeatherScene::Cloudy, WeatherScene::Fog, WeatherScene::Rain, WeatherScene::Storm, WeatherScene::Snow, WeatherScene::Haze, WeatherScene::Sandstorm, WeatherScene::HeavyRain, WeatherScene::Sleet, WeatherScene::Hail, WeatherScene::Blizzard, WeatherScene::Windy] {
+        for sc in ALL_SCENES {
             for _ in 0..10 { st.step(sc, 0.1, 15.0); }
             for v in [st.wetness(), st.snow_cover(), st.ice_cover(), st.dust_cover(), st.mist_linger(), st.wind_energy(), st.melt_drip, st.evap_shimmer] { assert!(v.is_finite() && (0.0..=1.0).contains(&v)); }
         }

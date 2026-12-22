@@ -319,21 +319,17 @@ float sliding_drop(float2 p, float t, float2 cell, float spd, float sc, float cu
     }
     return max(md, tr);
 }
-float static_bead(float2 p, float t, float cs, float cut, float sd) {
+float bead_layer(float2 p, float t, float cs, float cut, float soft_w, float scale_a, float sd) {
     float2 rnd; float2 d = cell_delta(p, float2(cs, cs), 0.52, float2(sd * 19.3, sd * 31.7), rnd);
-    return rnd.x < cut ? 0.0 : smoothstep(1.0, 0.12, length(float2(d.x, d.y * 0.88)) / ((1.15 + 1.35 * rnd.y) * (0.86 + 0.14 * sin(t * (0.55 + rnd.y * 0.7) + rnd.x * 18.0)))) * 0.62;
-}
-float residual_bead(float2 p, float t, float cs, float cut_dry, float cut_wet, float wet, float sd) {
-    float2 rnd; float2 d = cell_delta(p, float2(cs, cs), 0.52, float2(sd * 19.3, sd * 31.7), rnd);
-    float thr = lerp(cut_dry, cut_wet, wet), life = smoothstep(thr, thr + 0.16, rnd.x) * saturate(wet * 1.4);
+    float life = (soft_w > 0.0 ? smoothstep(cut, cut + soft_w, rnd.x) : step(cut, rnd.x)) * scale_a;
     if (life <= 0.005) return 0.0;
-    float rad = (1.15 + 1.35 * rnd.y) * (0.45 + 0.55 * life) * (0.86 + 0.14 * sin(t * (0.55 + rnd.y * 0.7) + rnd.x * 18.0));
+    float rad = (1.15 + 1.35 * rnd.y) * (soft_w > 0.0 ? (0.45 + 0.55 * life) : 1.0) * (0.86 + 0.14 * sin(t * (0.55 + rnd.y * 0.7) + rnd.x * 18.0));
     return smoothstep(1.0, 0.12, length(float2(d.x, d.y * 0.88)) / max(rad, 0.35)) * 0.62 * life;
 }
 float rain_h(float2 p, float2 sz, float t, float st) {
     float spd = lerp(1.0, 1.28, st);
     float h = max(max(sliding_drop(p, t, float2(34, 118), 0.30 * spd, 1.0, lerp(0.42, 0.32, st), 1.0), sliding_drop(p + float2(17, 52), t, float2(26, 92), 0.22 * spd, 0.74, lerp(0.48, 0.36, st), 5.0) * 0.86),
-                  max(static_bead(p, t, 22.0, lerp(0.54, 0.46, st), 11.0), static_bead(p + float2(9.5, 11), t, 14.0, 0.68, 23.0) * 0.72));
+                  max(bead_layer(p, t, 22.0, lerp(0.54, 0.46, st), 0.0, 1.0, 11.0), bead_layer(p + float2(9.5, 11), t, 14.0, 0.68, 0.0, 1.0, 23.0) * 0.72));
     if (p.y <= 16.0 && p.x >= 16.0 && p.x <= sz.x - 16.0) {
         float sid = floor(p.x / 18.0), r1 = hash12(float2(sid, 41.3));
         if (r1 >= 0.35) {
@@ -416,7 +412,7 @@ float4 ps_fg_refract(float4 pos : SV_Position) : SV_Target {
     [branch] if (surface.x > 0.015 && res_w > 0.002) {
         float wet = saturate(surface.x), edge_w = smoothstep(0.32, 0.92, uv_n.y) * 0.72 + exp(-d_in * 0.12) * 0.65;
         if (edge_w > 0.02) {
-            float b = max(residual_bead(dip_pos, t * 0.6, 24.0, 0.88, 0.50, wet, 11.0), residual_bead(dip_pos + float2(9.5, 11.0), t * 0.5, 16.0, 0.92, 0.64, wet, 23.0) * 0.70);
+            float b = max(bead_layer(dip_pos, t * 0.6, 24.0, lerp(0.88, 0.50, wet), 0.16, saturate(wet * 1.4), 11.0), bead_layer(dip_pos + float2(9.5, 11.0), t * 0.5, 16.0, lerp(0.92, 0.64, wet), 0.16, saturate(wet * 1.4), 23.0) * 0.70);
             if (b > 0.015) col = add_pm(col, float3(0.92, 0.97, 1.0) * (smoothstep(0.04, 0.52, b) * saturate(edge_w) * res_w * lerp(0.24, 1.0, cur_safe) * 0.28), out_a);
         }
     }

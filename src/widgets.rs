@@ -34,8 +34,7 @@ use crate::ai_monitor::{
     AiQuotaBucket, AiQuotaSnapshot, AiQuotaTone,
 };
 use crate::battery::{
-    BatteryDevice, BatteryDeviceKind, BatteryExpandedStyle, BatteryService, BatterySnapshot,
-    BatteryWidgetStyle,
+    BatteryDeviceKind, BatteryExpandedStyle, BatteryService, BatterySnapshot, BatteryWidgetStyle,
 };
 use crate::calendar::{CalendarService, CalendarSnapshot, CalendarViewMode};
 use crate::clipboard::{
@@ -778,28 +777,22 @@ impl WidgetMonitor {
             return weather_changed || battery_changed || calendar_changed || clock_changed || ai_changed;
         }
 
+        let now = Instant::now();
         let gpu_id_changed = !self.active_gpu_id.eq_ignore_ascii_case(&cfg.resource_gpu_id);
         let gpu_reprobe_due =
-            !self.gpu_probed && self.gpu_retry_after.is_none_or(|t| Instant::now() >= t);
+            !self.gpu_probed && self.gpu_retry_after.is_none_or(|t| now >= t);
         if want_gpu && (gpu_id_changed || gpu_reprobe_due) {
+            self.clear_gpu_runtime(None);
             if let Some(resolved) = probe_gpu_target(&mut self.dxgi_factory, &cfg.resource_gpu_id) {
                 self.gpu_luid = Some((resolved.luid, resolved.node_count));
                 self.gpu_adapter3 = resolved.adapter3;
                 self.snapshot.gpu_short_name = resolved.short_name;
                 self.gpu_probed = true;
-                self.gpu_retry_after = None;
             } else {
-                self.gpu_luid = None;
-                self.gpu_adapter3 = None;
                 self.snapshot.gpu_short_name.clear();
-                self.gpu_probed = false;
-                self.gpu_retry_after = Some(Instant::now() + GPU_REPROBE_BACKOFF);
+                self.gpu_retry_after = Some(now + GPU_REPROBE_BACKOFF);
             }
-            self.gpu_fail_streak = 0;
-            self.active_gpu_id = cfg.resource_gpu_id.clone();
-            self.prev_gpu_nodes_len = 0;
-            self.prev_gpu_valid_mask = 0;
-            self.prev_gpu_at = None;
+            self.active_gpu_id.clone_from(&cfg.resource_gpu_id);
             self.snapshot.gpu_percent = 0.0;
             self.snapshot.gpu_peak_percent = 0.0;
             self.snapshot.gpu_history = [0.0; CPU_PULSE_POINTS];
@@ -809,7 +802,6 @@ impl WidgetMonitor {
             self.primed = false;
         }
 
-        let now = Instant::now();
         let interval_ms = if self.primed { 1000 } else { 250 };
         if let Some(last) = self.last_sample_at {
             if now.duration_since(last).as_millis() < interval_ms {
@@ -1395,31 +1387,23 @@ fn build_sorted_gpu_adapters(raw: impl IntoIterator<Item = RawGpuAdapter>) -> Ve
 
     out.sort_by_key(gpu_perf_sort_key);
 
-    // 对同名显卡做单次分组编号，并避开与既有原始名称（如 "GPU (1)"）发生碰撞
-    let mut handled = vec![false; out.len()];
+    // 对同名显卡做原地补发编号（仅在检测到重名时才分配），并避开与既有原始名称（如 "GPU (1)"）发生碰撞
     for i in 0..out.len() {
-        if handled[i] {
+        if !out[(i + 1)..].iter().any(|g| g.name == out[i].name) {
             continue;
         }
-        let mut group = vec![i];
-        handled[i] = true;
-        for j in (i + 1)..out.len() {
-            if !handled[j] && out[j].name == out[i].name {
-                group.push(j);
-                handled[j] = true;
+        let base = out[i].name.clone();
+        let mut next_seq = 1usize;
+        for idx in i..out.len() {
+            if out[idx].name != base {
+                continue;
             }
-        }
-        if group.len() > 1 {
-            let base = out[i].name.clone();
-            let mut next_seq = 1usize;
-            for idx in group {
-                loop {
-                    let candidate = format!("{base} ({next_seq})");
-                    next_seq += 1;
-                    if !out.iter().enumerate().any(|(k, g)| k != idx && g.name == candidate) {
-                        out[idx].name = candidate;
-                        break;
-                    }
+            loop {
+                let candidate = format!("{base} ({next_seq})");
+                next_seq += 1;
+                if !out.iter().enumerate().any(|(k, g)| k != idx && g.name == candidate) {
+                    out[idx].name = candidate;
+                    break;
                 }
             }
         }
@@ -1460,12 +1444,7 @@ fn query_wddm_adapter_node_count(luid: LUID) -> Option<u32> {
     if status != 0 {
         return None;
     }
-    let node_count = u32::from_ne_bytes([
-        stats.query_result[4],
-        stats.query_result[5],
-        stats.query_result[6],
-        stats.query_result[7],
-    ]);
+    let node_count = u32::from_ne_bytes(stats.query_result[4..8].try_into().unwrap());
     clamp_wddm_node_count(node_count)
 }
 
@@ -1491,7 +1470,12 @@ fn shorten_gpu_name(raw: &str) -> String {
     }
 }
 
-fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> Vec<GpuAdapterInfo> {
+fn enumerate_hardware_gpus(factory: &mut IDXGIFactory2) -> Vec<GpuAdapterInfo> {
+    if !unsafe { factory.IsCurrent() }.as_bool() {
+        if let Ok(fresh) = unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory2>() } {
+            *factory = fresh;
+        }
+    }
     let mut high_perf_ranks: Vec<((i32, u32), u32)> = Vec::new();
     if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
         unsafe {
@@ -1574,17 +1558,6 @@ fn enumerate_hardware_gpus(factory: &IDXGIFactory2) -> Vec<GpuAdapterInfo> {
     build_sorted_gpu_adapters(raw.into_iter().map(|(item, _)| item))
 }
 
-pub(crate) fn ensure_current_dxgi_factory(factory: &mut IDXGIFactory2) -> bool {
-    if unsafe { factory.IsCurrent() }.as_bool() {
-        return false;
-    }
-    if let Ok(fresh) = unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory2>() } {
-        *factory = fresh;
-        return true;
-    }
-    false
-}
-
 fn find_adapter3_by_luid(factory: &IDXGIFactory2, luid: LUID) -> Option<IDXGIAdapter3> {
     if let Ok(f4) = factory.cast::<IDXGIFactory4>() {
         if let Ok(a3) = unsafe { f4.EnumAdapterByLuid::<IDXGIAdapter3>(luid) } {
@@ -1609,7 +1582,6 @@ fn find_adapter3_by_luid(factory: &IDXGIFactory2, luid: LUID) -> Option<IDXGIAda
 }
 
 fn probe_gpu_target(factory: &mut IDXGIFactory2, selected_id: &str) -> Option<ResolvedGpu> {
-    ensure_current_dxgi_factory(factory);
     let gpus = enumerate_hardware_gpus(factory);
     let target = resolve_gpu_target(&gpus, selected_id)?;
     let adapter3 = find_adapter3_by_luid(factory, target.luid);
@@ -1622,7 +1594,6 @@ fn probe_gpu_target(factory: &mut IDXGIFactory2, selected_id: &str) -> Option<Re
 }
 
 pub fn gpu_dropdown_choices(factory: &mut IDXGIFactory2) -> Vec<(String, String)> {
-    ensure_current_dxgi_factory(factory);
     let gpus = enumerate_hardware_gpus(factory);
     format_gpu_dropdown_choices(&gpus)
 }
@@ -1642,16 +1613,7 @@ fn read_gpu_node_running_times(luid: LUID, node_count: u32, out: &mut [i64; 64])
         let status = unsafe { D3DKMTQueryStatistics(&mut stats) };
         if status == 0 {
             valid_mask |= 1u64 << node_id;
-            out[node_id] = i64::from_ne_bytes([
-                stats.query_result[0],
-                stats.query_result[1],
-                stats.query_result[2],
-                stats.query_result[3],
-                stats.query_result[4],
-                stats.query_result[5],
-                stats.query_result[6],
-                stats.query_result[7],
-            ]);
+            out[node_id] = i64::from_ne_bytes(stats.query_result[0..8].try_into().unwrap());
         } else {
             out[node_id] = 0;
         }
@@ -2551,18 +2513,12 @@ pub struct WidgetRenderer {
     file_relay_icons: std::cell::RefCell<std::collections::HashMap<String, Option<ID2D1Bitmap1>>>,
     /// 天氣特效平滑過渡與物理地表狀態機（積水／積雪／融化／蒸散／風勢慣性）。
     weather_vfx_tr: std::cell::Cell<crate::weather_vfx::WeatherTransition>,
-    /// 电量展开卡片名称跑马灯是否启用动效。
-    battery_marquee_enabled: std::cell::Cell<bool>,
-    /// 电量展开卡片名称跑马灯是否需要持续驱动帧定时器。
-    battery_marquee_needed: std::cell::Cell<bool>,
-    /// 电量展开卡片名称跑马灯起跑基准：(start_anim_time, visible_state_hash)。
-    battery_marquee_origin: std::cell::Cell<Option<(f32, u64)>>,
-    /// 电量展开卡片名称 DirectWrite Layout 槽位缓存（最多 4 格，滚动期零重建）。
-    battery_marquee_layouts: std::cell::RefCell<BatteryMarqueeCache>,
-    /// 电量展开卡片当前样式可滚动的最大偏移量。
-    battery_max_scroll: std::cell::Cell<usize>,
+    /// 电量展开卡片滚动与跑马灯状态缓存（单次借用、单行内释放避免重入）。
+    battery_card: std::cell::RefCell<BatteryCardState>,
     /// D2D 天氣天空漸層快取（僅在無 GPU 背景層／省電模式下啟用，穩態 0 COM 重建）。
     weather_sky_brush: std::cell::RefCell<Option<(WeatherSkyBrushKey, ID2D1LinearGradientBrush)>>,
+    /// 省電模式天空漸層色溫快取：(min_bucket, sr_min, ss_min, tz_key, sun_warm)。
+    weather_sun_warm: std::cell::Cell<(i32, Option<u16>, Option<u16>, i32, f32)>,
 
     ring_arcs: [CachedArc; 3],
     txt_res_val: [CachedText; 3],
@@ -2829,12 +2785,9 @@ impl WidgetRenderer {
             clip_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
             file_relay_icons: std::cell::RefCell::new(std::collections::HashMap::new()),
             weather_vfx_tr: std::cell::Cell::new(crate::weather_vfx::WeatherTransition::new()),
-            battery_marquee_enabled: std::cell::Cell::new(true),
-            battery_marquee_needed: std::cell::Cell::new(false),
-            battery_marquee_origin: std::cell::Cell::new(None),
-            battery_marquee_layouts: std::cell::RefCell::new(BatteryMarqueeCache::default()),
-            battery_max_scroll: std::cell::Cell::new(0),
+            battery_card: std::cell::RefCell::new(BatteryCardState::default()),
             weather_sky_brush: std::cell::RefCell::new(None),
+            weather_sun_warm: std::cell::Cell::new((i32::MIN, None, None, i32::MIN, 0.0)),
             ring_arcs: Default::default(),
             txt_res_val: Default::default(),
             txt_res_lbl: Default::default(),
@@ -2850,26 +2803,23 @@ impl WidgetRenderer {
     }
 
     pub fn battery_marquee_needed(&self) -> bool {
-        self.battery_marquee_needed.get()
-    }
-
-    pub fn set_battery_marquee_enabled(&self, enabled: bool) {
-        self.battery_marquee_enabled.set(enabled);
-        if !enabled {
-            self.battery_marquee_needed.set(false);
-            self.battery_marquee_origin.set(None);
-        }
+        self.battery_card.borrow().marquee_needed
     }
 
     pub fn battery_max_scroll(&self) -> usize {
-        self.battery_max_scroll.get()
+        self.battery_card.borrow().max_scroll
     }
 
-    pub fn reset_battery_marquee(&self) {
-        self.battery_marquee_needed.set(false);
-        self.battery_marquee_origin.set(None);
-        self.battery_marquee_layouts.borrow_mut().clear();
-        self.battery_max_scroll.set(0);
+    pub fn sync_battery_card_marquee(&self, on_card: bool, motion_enabled: bool) {
+        let mut st = self.battery_card.borrow_mut();
+        if !on_card {
+            st.reset();
+        }
+        st.marquee_enabled = on_card && motion_enabled;
+        if !st.marquee_enabled {
+            st.marquee_needed = false;
+            st.marquee_origin = None;
+        }
     }
 
     /// 每幀單次推進天氣轉場與地表物理狀態，確保 GPU 背景、D2D 與 GPU 前景讀取同幀快照。
@@ -2877,7 +2827,7 @@ impl WidgetRenderer {
         crate::weather_vfx::WeatherScene, crate::weather_vfx::WeatherScene, f32,
         crate::weather_vfx::WeatherSurfaceState, crate::weather_vfx::WeatherEnv,
     ) {
-        let target = crate::weather_vfx::WeatherScene::from_weather_data(w.icon, &w.condition, w.is_day, w.wind_kmh);
+        let target = crate::weather_vfx::WeatherScene::from_data(w);
         let mut tr = self.weather_vfx_tr.get();
         let (f, to, b, s) = tr.update_with_dt(target, dt, w.prev_hour_scene, w.temp_c);
         self.weather_vfx_tr.set(tr);
@@ -2885,8 +2835,7 @@ impl WidgetRenderer {
     }
 
     pub fn weather_vfx_needs_high_fps(&self, w: &WeatherData) -> bool {
-        let target = crate::weather_vfx::WeatherScene::from_weather_data(w.icon, &w.condition, w.is_day, w.wind_kmh);
-        self.weather_vfx_tr.get().needs_high_fps(target)
+        self.weather_vfx_tr.get().needs_high_fps(crate::weather_vfx::WeatherScene::from_data(w))
     }
 
     pub fn reset_weather_vfx_transition(&self) {
@@ -3219,7 +3168,9 @@ impl WidgetRenderer {
         self.weather_svg.borrow_mut().clear();
         *self.weather_sky_brush.borrow_mut() = None;
         self.clip_thumbs.borrow_mut().clear();
-        self.battery_marquee_layouts.borrow_mut().clear();
+        let bc = self.battery_card.get_mut();
+        bc.slots = Default::default();
+        bc.tick = 0;
         for arc in &mut self.ring_arcs {
             arc.geo = None;
             arc.key = (0, 0);
@@ -5746,7 +5697,7 @@ impl WidgetRenderer {
         scroll_offset: usize,
         anim_time: f32,
     ) {
-        let motion_on = self.battery_marquee_enabled.get();
+        let motion_on = self.battery_card.borrow().marquee_enabled;
         let mut any_marquee = false;
 
         let fg = primary_text_color(is_dark, alpha);
@@ -5807,9 +5758,12 @@ impl WidgetRenderer {
         };
 
         if batt.devices.is_empty() {
-            self.battery_marquee_needed.set(false);
-            self.battery_marquee_origin.set(None);
-            self.battery_max_scroll.set(0);
+            {
+                let mut st = self.battery_card.borrow_mut();
+                st.marquee_needed = false;
+                st.marquee_origin = None;
+                st.max_scroll = 0;
+            }
             self.draw_direct_text(
                 dc,
                 "未检测到本机、蓝牙或 2.4G HID 电量设备",
@@ -5826,15 +5780,39 @@ impl WidgetRenderer {
             return;
         }
 
+        let hero = matches!(cfg.battery_expanded_style, BatteryExpandedStyle::HeroSplit)
+            .then(|| batt.primary_device())
+            .flatten();
+        let (visible, max_s, others_total) = match cfg.battery_expanded_style {
+            BatteryExpandedStyle::QuadRings => (
+                4usize,
+                battery_expanded_max_scroll(BatteryExpandedStyle::QuadRings, batt.devices.len()),
+                batt.devices.len(),
+            ),
+            BatteryExpandedStyle::DetailList => (
+                3usize,
+                battery_expanded_max_scroll(BatteryExpandedStyle::DetailList, batt.devices.len()),
+                batt.devices.len(),
+            ),
+            BatteryExpandedStyle::HeroSplit => {
+                let total = hero
+                    .map(|h| batt.devices.iter().filter(|d| d.id != h.id).count())
+                    .unwrap_or(0);
+                (3usize, total.saturating_sub(3), total)
+            }
+        };
+        self.battery_card.borrow_mut().max_scroll = max_s;
+        let start = scroll_offset.min(max_s);
+        let vert_track = |rh: f32| Rect {
+            x: pill.x + pill.w - pad_x - 2.2,
+            y: body_top + 2.0,
+            w: 2.2,
+            h: (rh * 3.0 - 4.0).max(24.0),
+        };
+
         match cfg.battery_expanded_style {
             BatteryExpandedStyle::QuadRings => {
-                let visible = 4usize;
-                let max_s =
-                    battery_expanded_max_scroll(BatteryExpandedStyle::QuadRings, batt.devices.len());
-                self.battery_max_scroll.set(max_s);
-                let start = scroll_offset.min(max_s);
-                let shown: Vec<&BatteryDevice> =
-                    batt.devices.iter().skip(start).take(visible).collect();
+                let shown = &batt.devices[start..(start + visible).min(batt.devices.len())];
                 let marquee_elapsed = self.resolve_marquee_elapsed(
                     motion_on,
                     anim_time,
@@ -5881,31 +5859,19 @@ impl WidgetRenderer {
                         marquee_elapsed,
                     );
                 }
-                if max_s > 0 {
-                    draw_battery_scroll_indicator(
-                        dc,
-                        brush,
-                        Rect { x: pill.x + pad_x, y: body_top + body_h + 3.5, w: inner_w, h: 2.2 },
-                        start,
-                        max_s,
-                        visible,
-                        batt.devices.len(),
-                        true,
-                        is_dark,
-                        alpha,
-                    );
-                }
+                draw_battery_scroll_indicator(
+                    dc,
+                    brush,
+                    Rect { x: pill.x + pad_x, y: body_top + body_h + 3.5, w: inner_w, h: 2.2 },
+                    start,
+                    visible,
+                    batt.devices.len(),
+                    is_dark,
+                    alpha,
+                );
             }
             BatteryExpandedStyle::DetailList => {
-                let visible = 3usize;
-                let max_s = battery_expanded_max_scroll(
-                    BatteryExpandedStyle::DetailList,
-                    batt.devices.len(),
-                );
-                self.battery_max_scroll.set(max_s);
-                let start = scroll_offset.min(max_s);
-                let shown: Vec<&BatteryDevice> =
-                    batt.devices.iter().skip(start).take(visible).collect();
+                let shown = &batt.devices[start..(start + visible).min(batt.devices.len())];
                 let marquee_elapsed = self.resolve_marquee_elapsed(
                     motion_on,
                     anim_time,
@@ -5954,92 +5920,24 @@ impl WidgetRenderer {
                     );
                     let bar_h = 4.5;
                     let bar_y = cy - bar_h * 0.5;
-                    unsafe {
-                        brush.SetColor(&track);
-                        dc.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: bar_x,
-                                    top: bar_y,
-                                    right: bar_x + bar_w,
-                                    bottom: bar_y + bar_h,
-                                },
-                                radiusX: 2.25,
-                                radiusY: 2.25,
-                            },
-                            brush,
-                        );
-                        if dev.percent > 0 {
-                            let fw = (bar_w * (dev.percent as f32 / 100.0)).max(4.5);
-                            brush.SetColor(&accent);
-                            dc.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: D2D_RECT_F {
-                                        left: bar_x,
-                                        top: bar_y,
-                                        right: bar_x + fw,
-                                        bottom: bar_y + bar_h,
-                                    },
-                                    radiusX: 2.25,
-                                    radiusY: 2.25,
-                                },
-                                brush,
-                            );
-                        }
+                    fill_rounded_pill(dc, brush, Rect { x: bar_x, y: bar_y, w: bar_w, h: bar_h }, 2.25, track);
+                    if dev.percent > 0 {
+                        let fw = (bar_w * (dev.percent as f32 / 100.0)).max(4.5);
+                        fill_rounded_pill(dc, brush, Rect { x: bar_x, y: bar_y, w: fw, h: bar_h }, 2.25, accent);
                     }
-                    let pct_s = if dev.charging {
-                        format!("⚡{}%", dev.percent)
-                    } else {
-                        format!("{}%", dev.percent)
-                    };
-                    self.draw_direct_text(
-                        dc,
-                        &pct_s,
-                        &self.fmt_single_trail,
-                        Rect { x: pct_x, y: rr.y - 0.5, w: pct_w, h: rr.h },
-                        brush,
-                        fg,
-                    );
+                    let pct_s = if dev.charging { format!("⚡{}%", dev.percent) } else { format!("{}%", dev.percent) };
+                    self.draw_direct_text(dc, &pct_s, &self.fmt_single_trail, Rect { x: pct_x, y: rr.y - 0.5, w: pct_w, h: rr.h }, brush, fg);
                 }
-                if max_s > 0 {
-                    draw_battery_scroll_indicator(
-                        dc,
-                        brush,
-                        Rect {
-                            x: pill.x + pill.w - pad_x - 2.2,
-                            y: body_top + 2.0,
-                            w: 2.2,
-                            h: (row_h * 3.0 - 4.0).max(24.0),
-                        },
-                        start,
-                        max_s,
-                        visible,
-                        batt.devices.len(),
-                        false,
-                        is_dark,
-                        alpha,
-                    );
-                }
+                draw_battery_scroll_indicator(dc, brush, vert_track(row_h), start, visible, batt.devices.len(), is_dark, alpha);
             }
             BatteryExpandedStyle::HeroSplit => {
-                let Some(hero) = batt.primary_device() else {
-                    self.battery_marquee_needed.set(false);
-                    self.battery_marquee_origin.set(None);
-                    self.battery_max_scroll.set(0);
-                    return;
-                };
-                let visible = 3usize;
-                let others_total = batt.devices.iter().filter(|d| d.id != hero.id).count();
-                let max_s = others_total.saturating_sub(visible);
-                self.battery_max_scroll.set(max_s);
-                let start = scroll_offset.min(max_s);
-                let others: Vec<&BatteryDevice> = batt
-                    .devices
-                    .iter()
-                    .filter(|d| d.id != hero.id)
-                    .skip(start)
-                    .take(visible)
-                    .collect();
+                let Some(hero) = hero else { return; };
+                let (mut others_buf, mut others_len) = ([hero; 3], 0usize);
+                for d in batt.devices.iter().filter(|d| d.id != hero.id).skip(start).take(visible) {
+                    others_buf[others_len] = d;
+                    others_len += 1;
+                }
+                let others = &others_buf[..others_len];
                 let marquee_elapsed = self.resolve_marquee_elapsed(
                     motion_on,
                     anim_time,
@@ -6144,29 +6042,20 @@ impl WidgetRenderer {
                             acc,
                         );
                     }
-                    if max_s > 0 {
-                        draw_battery_scroll_indicator(
-                            dc,
-                            brush,
-                            Rect {
-                                x: pill.x + pill.w - pad_x - 2.2,
-                                y: body_top + 2.0,
-                                w: 2.2,
-                                h: (rh * 3.0 - 4.0).max(24.0),
-                            },
-                            start,
-                            max_s,
-                            visible,
-                            others_total,
-                            false,
-                            is_dark,
-                            alpha,
-                        );
-                    }
+                    draw_battery_scroll_indicator(
+                        dc,
+                        brush,
+                        vert_track(rh),
+                        start,
+                        visible,
+                        others_total,
+                        is_dark,
+                        alpha,
+                    );
                 }
             }
         }
-        self.battery_marquee_needed.set(any_marquee);
+        self.battery_card.borrow_mut().marquee_needed = any_marquee;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8440,10 +8329,27 @@ impl WidgetRenderer {
             self.step_weather_vfx(w, 0.0)
         };
         if !skip_sky_backdrop {
-            let sun_warm = crate::weather_vfx::CelestialState::compute(
-                crate::weather_vfx::current_local_mins(w.utc_offset_secs),
-                w.sunrise_mins.unwrap_or(360.0), w.sunset_mins.unwrap_or(1080.0), 0.5,
-            ).sun_warm;
+            let sr = w.sunrise_mins.unwrap_or(360.0);
+            let ss = w.sunset_mins.unwrap_or(1080.0);
+            let key_bucket = if anim_time.is_finite() && anim_time >= 0.0 {
+                (anim_time / 60.0) as i32
+            } else {
+                0
+            };
+            let sr_k = w.sunrise_mins.map(|v| v.round().clamp(0.0, 1440.0) as u16);
+            let ss_k = w.sunset_mins.map(|v| v.round().clamp(0.0, 1440.0) as u16);
+            let tz_k = w.utc_offset_secs.unwrap_or(i32::MIN);
+            let cached = self.weather_sun_warm.get();
+            let sun_warm = if cached.0 == key_bucket && cached.1 == sr_k && cached.2 == ss_k && cached.3 == tz_k {
+                cached.4
+            } else {
+                let v = crate::weather_vfx::CelestialState::compute(
+                    crate::weather_vfx::current_local_mins(w.utc_offset_secs),
+                    sr, ss, 0.5,
+                ).sun_warm;
+                self.weather_sun_warm.set((key_bucket, sr_k, ss_k, tz_k, v));
+                v
+            };
             self.draw_weather_sky_backdrop(dc, vfx_from, vfx_to, vfx_blend, vfx_env.is_day, sun_warm, pill, corner_r, is_dark, alpha);
         } else if self.weather_sky_brush.borrow().is_some() {
             *self.weather_sky_brush.borrow_mut() = None;
@@ -9972,20 +9878,21 @@ impl WidgetRenderer {
         style_tag: u8,
         scroll_offset: usize,
         names: impl Iterator<Item = &'a str>,
-    ) -> f32 {
+    ) -> Option<f32> {
         if !motion_enabled {
-            self.battery_marquee_origin.set(None);
-            return 0.0;
+            self.battery_card.borrow_mut().marquee_origin = None;
+            return None;
         }
         let key_hash = hash_marquee_visible_state(style_tag, scroll_offset, names);
-        let origin = match self.battery_marquee_origin.get() {
+        let mut st = self.battery_card.borrow_mut();
+        let origin = match st.marquee_origin {
             Some((t0, h0)) if h0 == key_hash && anim_time >= t0 => t0,
             _ => {
-                self.battery_marquee_origin.set(Some((anim_time, key_hash)));
+                st.marquee_origin = Some((anim_time, key_hash));
                 anim_time
             }
         };
-        (anim_time - origin).max(0.0)
+        Some((anim_time - origin).max(0.0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9999,18 +9906,13 @@ impl WidgetRenderer {
         rect: Rect,
         brush: &ID2D1SolidColorBrush,
         color: D2D1_COLOR_F,
-        elapsed_secs: f32,
+        elapsed_secs: Option<f32>,
     ) -> bool {
-        if !self.battery_marquee_enabled.get() {
-            self.draw_direct_text(dc, text, static_fmt, rect, brush, color);
-            return false;
-        }
-        let (full_w, cached_layout) = self.get_or_create_marquee_layout(text, scroll_fmt, fmt_tag);
-        let Some((offset, cycle)) = compute_marquee_offset(elapsed_secs, full_w, rect.w) else {
-            self.draw_direct_text(dc, text, static_fmt, rect, brush, color);
-            return false;
-        };
-        let Some(layout) = cached_layout else {
+        let Some(((offset, cycle), layout)) = elapsed_secs.and_then(|elapsed| {
+            let (full_w, cached_layout) = self.get_or_create_marquee_layout(text, scroll_fmt, fmt_tag);
+            let motion = compute_marquee_offset(elapsed, full_w, rect.w)?;
+            Some((motion, cached_layout?))
+        }) else {
             self.draw_direct_text(dc, text, static_fmt, rect, brush, color);
             return false;
         };
@@ -10027,17 +9929,13 @@ impl WidgetRenderer {
         unsafe {
             brush.SetColor(&color);
             dc.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawTextLayout(
-                dc,
-                D2D_POINT_2F { x: x1, y: draw_y },
-                &layout,
-                brush,
-                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
-            if x2 < rect.x + rect.w {
+            for x in [Some(x1), (x2 < rect.x + rect.w).then_some(x2)]
+                .into_iter()
+                .flatten()
+            {
                 windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::DrawTextLayout(
                     dc,
-                    D2D_POINT_2F { x: x2, y: draw_y },
+                    D2D_POINT_2F { x, y: draw_y },
                     &layout,
                     brush,
                     windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
@@ -10055,10 +9953,10 @@ impl WidgetRenderer {
         fmt_tag: u8,
     ) -> (f32, Option<IDWriteTextLayout>) {
         let lang = crate::i18n::lang_code();
-        let mut cache = self.battery_marquee_layouts.borrow_mut();
-        cache.tick = cache.tick.wrapping_add(1);
-        let now_tick = cache.tick;
-        for slot in cache.slots.iter_mut().flatten() {
+        let mut st = self.battery_card.borrow_mut();
+        st.tick = st.tick.wrapping_add(1);
+        let now_tick = st.tick;
+        for slot in st.slots.iter_mut().flatten() {
             if slot.fmt_tag == fmt_tag && slot.lang_code == lang && slot.name == text {
                 slot.last_used = now_tick;
                 return (slot.full_w, slot.layout.clone());
@@ -10084,20 +9982,14 @@ impl WidgetRenderer {
             };
             (w, Some(lo))
         });
-        let replace_idx = cache
+        let replace_idx = st
             .slots
             .iter()
-            .position(|s| s.is_none())
-            .unwrap_or_else(|| {
-                cache
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, s)| s.as_ref().map(|e| e.last_used).unwrap_or(0))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0)
-            });
-        cache.slots[replace_idx] = Some(MarqueeLayoutEntry {
+            .enumerate()
+            .min_by_key(|(_, s)| s.as_ref().map_or((0u8, 0), |e| (1u8, e.last_used)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        st.slots[replace_idx] = Some(MarqueeLayoutEntry {
             name: text.to_string(),
             fmt_tag,
             lang_code: lang,
@@ -11323,16 +11215,40 @@ struct MarqueeLayoutEntry {
     last_used: u64,
 }
 
-#[derive(Default)]
-struct BatteryMarqueeCache {
+struct BatteryCardState {
+    marquee_enabled: bool,
+    marquee_needed: bool,
+    marquee_origin: Option<(f32, u64)>,
+    max_scroll: usize,
     tick: u64,
     slots: [Option<MarqueeLayoutEntry>; 4],
 }
 
-impl BatteryMarqueeCache {
-    fn clear(&mut self) {
+impl Default for BatteryCardState {
+    fn default() -> Self {
+        Self { marquee_enabled: true, marquee_needed: false, marquee_origin: None, max_scroll: 0, tick: 0, slots: Default::default() }
+    }
+}
+
+impl BatteryCardState {
+    fn reset(&mut self) {
+        self.marquee_needed = false;
+        self.marquee_origin = None;
+        self.max_scroll = 0;
         self.slots = Default::default();
         self.tick = 0;
+    }
+}
+
+fn fill_rounded_pill(dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush, r: Rect, radius: f32, color: D2D1_COLOR_F) {
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    unsafe {
+        brush.SetColor(&color);
+        dc.FillRoundedRectangle(&rr, brush);
     }
 }
 
@@ -11353,10 +11269,9 @@ fn hash_marquee_visible_state<'a>(
 
 fn battery_expanded_max_scroll(style: BatteryExpandedStyle, total_devices: usize) -> usize {
     match style {
-        BatteryExpandedStyle::QuadRings => total_devices.saturating_sub(4),
+        // QuadRings 每页 4 台；HeroSplit 左侧固定 1 台主设备 + 右侧最多 3 台其余设备。
+        BatteryExpandedStyle::QuadRings | BatteryExpandedStyle::HeroSplit => total_devices.saturating_sub(4),
         BatteryExpandedStyle::DetailList => total_devices.saturating_sub(3),
-        // 主副双栏左侧固定 1 台主设备，右侧列表最多同时展示 3 台其余设备。
-        BatteryExpandedStyle::HeroSplit => total_devices.saturating_sub(4),
     }
 }
 
@@ -11366,36 +11281,24 @@ fn draw_battery_scroll_indicator(
     brush: &ID2D1SolidColorBrush,
     track: Rect,
     start: usize,
-    max_s: usize,
     visible: usize,
     total: usize,
-    horizontal: bool,
     is_dark: bool,
     alpha: f32,
 ) {
-    if max_s == 0 || total <= visible {
-        return;
-    }
+    let max_s = total.saturating_sub(visible);
+    if max_s == 0 { return; }
     let ratio = (visible as f32 / total as f32).clamp(0.18, 1.0);
     let frac = (start.min(max_s) as f32) / (max_s as f32);
-    let col = if is_dark {
-        rgba(1.0, 1.0, 1.0, 0.28 * alpha)
+    let col = if is_dark { rgba(1.0, 1.0, 1.0, 0.28 * alpha) } else { rgba(0.0, 0.0, 0.0, 0.25 * alpha) };
+    let (pill, r) = if track.w > track.h {
+        let tw = (track.w * ratio).max(24.0).min(track.w);
+        (Rect { x: track.x + (track.w - tw) * frac, y: track.y, w: tw, h: track.h }, track.h * 0.5)
     } else {
-        rgba(0.0, 0.0, 0.0, 0.25 * alpha)
+        let th = (track.h * ratio).max(16.0).min(track.h);
+        (Rect { x: track.x, y: track.y + (track.h - th) * frac, w: track.w, h: th }, track.w * 0.5)
     };
-    let (rect, r) = if horizontal {
-        let thumb_w = (track.w * ratio).max(24.0).min(track.w);
-        let x = track.x + (track.w - thumb_w) * frac;
-        (D2D_RECT_F { left: x, top: track.y, right: x + thumb_w, bottom: track.y + track.h }, track.h * 0.5)
-    } else {
-        let thumb_h = (track.h * ratio).max(16.0).min(track.h);
-        let y = track.y + (track.h - thumb_h) * frac;
-        (D2D_RECT_F { left: track.x, top: y, right: track.x + track.w, bottom: y + thumb_h }, track.w * 0.5)
-    };
-    unsafe {
-        brush.SetColor(&col);
-        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, brush);
-    }
+    fill_rounded_pill(dc, brush, pill, r, col);
 }
 
 fn compute_marquee_offset(elapsed_secs: f32, full_w: f32, box_w: f32) -> Option<(f32, f32)> {
@@ -11682,13 +11585,21 @@ mod tests {
         ]);
         assert_eq!(resolve_gpu_target(&igpu_only, "").unwrap().luid.LowPart, 30);
 
-        let dual_same = build_sorted_gpu_adapters(vec![
+        let dual_same = build_sorted_gpu_adapters([
             mk(0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", 40, 24576, 12, Some(0), true, false),
             mk(0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", 41, 24576, 12, Some(1), true, false),
         ]);
         assert_eq!(dual_same[0].name, "NVIDIA GeForce RTX 4090 (1)");
         assert_eq!(dual_same[1].name, "NVIDIA GeForce RTX 4090 (2)");
         assert_ne!(dual_same[0].id, dual_same[1].id);
+
+        let pre_numbered = build_sorted_gpu_adapters([
+            mk(0x10DE, 0x2684, "GPU", 50, 8192, 8, Some(0), true, false),
+            mk(0x10DE, 0x2684, "GPU (1)", 51, 8192, 8, Some(1), true, false),
+            mk(0x10DE, 0x2684, "GPU", 52, 8192, 8, Some(2), true, false),
+        ]);
+        let pre_numbered_names: Vec<&str> = pre_numbered.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(pre_numbered_names, vec!["GPU (2)", "GPU (1)", "GPU (3)"]);
 
         let igpu_id = hybrid[1].id.clone();
         assert_eq!(resolve_gpu_target(&hybrid, &igpu_id).unwrap().luid.LowPart, 10);
@@ -11729,30 +11640,6 @@ mod tests {
         assert_eq!(clamp_wddm_node_count(128), Some(64));
         assert_eq!(clamp_wddm_node_count(512), Some(64));
         assert_eq!(clamp_wddm_node_count(513), None);
-    }
-
-    #[test]
-    fn duplicate_gpu_names_avoid_collisions_with_pre_numbered_names() {
-        let make = |desc: &str, luid_low: u32| RawGpuAdapter {
-            vendor_id: 0x10DE,
-            device_id: 0x2684,
-            subsys_id: 0,
-            revision: 0,
-            description: desc.to_string(),
-            luid: LUID { LowPart: luid_low, HighPart: 0 },
-            dedicated_video_memory: 8 * 1024 * 1024 * 1024,
-            node_count: 8,
-            high_perf_rank: Some(luid_low),
-            hybrid_discrete: true,
-            hybrid_integrated: false,
-        };
-        let gpus = build_sorted_gpu_adapters([
-            make("GPU", 0),
-            make("GPU (1)", 1),
-            make("GPU", 2),
-        ]);
-        let names: Vec<&str> = gpus.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(names, vec!["GPU (2)", "GPU (1)", "GPU (3)"]);
     }
 
     #[test]

@@ -380,16 +380,10 @@ fn coalesce_media_commands(
 fn classify_command_false(
     playback_info_ok: bool,
     is_closed: bool,
-    cmd_supported: Option<bool>,
+    _cmd_supported: Option<bool>,
     probe_valid: bool,
 ) -> bool {
-    if !playback_info_ok || is_closed {
-        return false;
-    }
-    if cmd_supported == Some(false) {
-        return probe_valid;
-    }
-    probe_valid
+    playback_info_ok && !is_closed && probe_valid
 }
 
 /// 判断覆盖会话失败时是否应清除 override（消失立即清；仍在列表则需连续失败达到宽限次数）
@@ -468,6 +462,13 @@ fn is_session_healthy_after_false(
         MediaCommand::SeekSeconds(_) => controls.IsPlaybackPositionEnabled().ok(),
         MediaCommand::Refresh => Some(true),
     });
+    // 直播等健康会话不支援 Next/Seek 时仍应保留缓存，提前返回省去一次 TryGetMediaPropertiesAsync IPC
+    if !matches!(cmd, MediaCommand::TogglePlayPause)
+        && cmd_supported == Some(false)
+        && !is_closed
+    {
+        return true;
+    }
     let probe_valid = match session.TryGetMediaPropertiesAsync().and_then(|op| op.get()) {
         Ok(props) => {
             let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
@@ -475,11 +476,7 @@ fn is_session_healthy_after_false(
         }
         Err(_) => false,
     };
-    // 直播等健康会话不支援 Next/Seek 时仍应保留缓存，仅在确实失效或空标题暂停时回退
-    let keep_on_unsupported = !matches!(cmd, MediaCommand::TogglePlayPause)
-        && cmd_supported == Some(false)
-        && !is_closed;
-    keep_on_unsupported || classify_command_false(true, is_closed, cmd_supported, probe_valid)
+    classify_command_false(true, is_closed, cmd_supported, probe_valid)
 }
 
 struct SmtcWorkerState {
@@ -638,28 +635,22 @@ impl SmtcWorkerState {
         }
     }
 
+    fn clear_active_snapshot(&mut self, available_sessions: Vec<SmtcSessionEntry>) {
+        let empty = MediaSnapshot {
+            available_sessions,
+            ..MediaSnapshot::default()
+        };
+        publish_media(&self.state, &self.notify_hwnd, empty);
+        self.last_track_key.clear();
+        self.cover = CoverState::new();
+    }
+
     fn poll_once(&mut self) {
         self.ensure_manager();
 
         let sel = self.current_selection();
-        let mut reset_mgr = false;
-        let mut session_err_this_poll = false;
-        if self.manager.is_some() {
-            let outcome = self.poll_smtc(&sel);
-            if outcome.clear_override {
-                clear_override_if_matching(&self.selection, &sel.override_source_id);
-            }
-            if outcome.reset_manager {
-                reset_mgr = true;
-                session_err_this_poll = true;
-            } else {
-                self.consecutive_session_errs = 0;
-                self.active_session = outcome.active_session;
-                self.active_sel_gen = sel.generation;
-            }
-        } else {
-            session_err_this_poll = true;
-        }
+        let reset_mgr = self.manager.is_some() && self.poll_smtc(&sel);
+        let session_err_this_poll = self.manager.is_none() || reset_mgr;
         if reset_mgr {
             logger::warn("SMTC", "Dropping disconnected SessionManager; will reacquire on next poll");
             self.manager = None;
@@ -680,9 +671,7 @@ impl SmtcWorkerState {
                 );
                 self.log_state
                     .log_session_cleared(0, sel.auto_select, "sessions_error");
-                publish_media(&self.state, &self.notify_hwnd, MediaSnapshot::default());
-                self.last_track_key.clear();
-                self.cover = CoverState::new();
+                self.clear_active_snapshot(Vec::new());
             }
         }
     }
@@ -714,18 +703,8 @@ fn smtc_worker_loop(
         } else if worker.cover.is_waiting_for_new_art() {
             Duration::from_millis(350)
         } else {
-            let (playing, has_sess) = worker
-                .state
-                .lock()
-                .map(|s| (s.is_playing, s.has_session))
-                .unwrap_or((false, false));
-            if playing {
-                Duration::from_millis(650)
-            } else if has_sess {
-                Duration::from_millis(1200)
-            } else {
-                Duration::from_millis(3000)
-            }
+            let (playing, has_sess) = worker.state.lock().map(|s| (s.is_playing, s.has_session)).unwrap_or((false, false));
+            Duration::from_millis(if playing { 650 } else if has_sess { 1200 } else { 3000 })
         };
 
         let wait_time = poll_interval.saturating_sub(last_poll.elapsed());
@@ -755,42 +734,17 @@ fn smtc_worker_loop(
 }
 
 fn is_dedicated_music_player(aumid: &str) -> bool {
+    const PLAYERS: &[&str] = &[
+        "cloudmusic", "qqmusic", "kugou", "kuwo", "spotify", "applemusic", "foobar", "musicbee", "potplayer",
+        "lx-music", "yesplaymusic", "saltplayer", "aimp", "itunes", "tidal", "groove", "zune", "soda", "qishui", "汽水",
+    ];
     let lower = aumid.to_ascii_lowercase();
-    [
-        "cloudmusic",
-        "qqmusic",
-        "kugou",
-        "kuwo",
-        "spotify",
-        "applemusic",
-        "foobar",
-        "musicbee",
-        "potplayer",
-        "lx-music",
-        "yesplaymusic",
-        "saltplayer",
-        "aimp",
-        "itunes",
-        "tidal",
-        "groove",
-        "zune",
-        "soda",
-        "qishui",
-        "汽水",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
+    PLAYERS.iter().any(|k| lower.contains(k))
 }
 
 #[inline]
 fn session_state_rank(is_playing: bool, is_paused: bool) -> i32 {
-    if is_playing {
-        2
-    } else if is_paused {
-        1
-    } else {
-        0
-    }
+    if is_playing { 2 } else { i32::from(is_paused) }
 }
 
 #[inline]
@@ -815,12 +769,6 @@ struct PickedSessions {
     candidates: Vec<CandidateSession>,
     available_sessions: Vec<SmtcSessionEntry>,
     sessions_err: Option<String>,
-}
-
-struct PollOutcome {
-    clear_override: bool,
-    reset_manager: bool,
-    active_session: Option<GlobalSystemMediaTransportControlsSession>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1087,13 +1035,10 @@ impl CoverState {
 }
 
 impl SmtcWorkerState {
-    fn poll_smtc(&mut self, sel: &SessionSelection) -> PollOutcome {
+    /// 执行一次 SMTC 轮询；返回 true 表示 SessionManager 已断开需重建
+    fn poll_smtc(&mut self, sel: &SessionSelection) -> bool {
         let Some(ref mgr) = self.manager else {
-            return PollOutcome {
-                clear_override: false,
-                reset_manager: true,
-                active_session: None,
-            };
+            return true;
         };
         let auto_select = sel.auto_select;
         let manual_source_ids = &sel.manual_source_ids;
@@ -1112,11 +1057,7 @@ impl SmtcWorkerState {
                 logger::warn("SMTC", &format!("GetSessions() failed: {err}"));
                 self.log_state.last_get_sessions_err = Some(err);
             }
-            return PollOutcome {
-                clear_override: false,
-                reset_manager: true,
-                active_session: None,
-            };
+            return true;
         }
         self.log_state.last_get_sessions_err = None;
         self.log_state.log_sessions_if_changed(&available_sessions, auto_select);
@@ -1131,37 +1072,25 @@ impl SmtcWorkerState {
 
         let Some((selected_idx, probed)) = selected else {
             let clear_override = self.record_override_failure(override_source_id, override_present);
-            let reason = if saw_empty_paused {
-                "empty_title_paused"
-            } else if saw_props_error {
-                "props_error"
-            } else if available_sessions.is_empty() {
-                "no_sessions"
-            } else if !auto_select {
-                "manual_unmatched"
-            } else {
-                "none_selected"
-            };
+            let reason = if saw_empty_paused { "empty_title_paused" }
+                else if saw_props_error { "props_error" }
+                else if available_sessions.is_empty() { "no_sessions" }
+                else if !auto_select { "manual_unmatched" }
+                else { "none_selected" };
             if clear_override {
                 logger::info(
                     "SMTC",
                     &format!("Cleared stale session override ({override_source_id}, reason={reason})"),
                 );
+                clear_override_if_matching(&self.selection, override_source_id);
             }
             self.log_state
                 .log_session_cleared(available_sessions.len(), auto_select, reason);
-            let empty = MediaSnapshot {
-                available_sessions,
-                ..MediaSnapshot::default()
-            };
-            publish_media(&self.state, &self.notify_hwnd, empty);
-            self.last_track_key.clear();
-            self.cover = CoverState::new();
-            return PollOutcome {
-                clear_override,
-                reset_manager: false,
-                active_session: None,
-            };
+            self.clear_active_snapshot(available_sessions);
+            self.consecutive_session_errs = 0;
+            self.active_session = None;
+            self.active_sel_gen = sel.generation;
+            return false;
         };
 
         let cand = &picked.candidates[selected_idx];
@@ -1176,21 +1105,19 @@ impl SmtcWorkerState {
             .and_then(|c| c.IsPlaybackPositionEnabled().ok())
             .unwrap_or(false);
 
-        let clear_override = if !override_source_id.is_empty() && !cand.is_override {
-            let should_clear = self.record_override_failure(override_source_id, override_present);
-            if should_clear {
+        if !override_source_id.is_empty() && !cand.is_override {
+            if self.record_override_failure(override_source_id, override_present) {
                 logger::info(
                     "SMTC",
                     &format!(
                         "Cleared stale session override ({override_source_id}) -> fell back to {source_app}",
                     ),
                 );
+                clear_override_if_matching(&self.selection, override_source_id);
             }
-            should_clear
         } else {
             self.reset_override_grace();
-            false
-        };
+        }
 
         self.log_state.last_props_err = None;
         self.log_state.had_active_session = true;
@@ -1244,11 +1171,10 @@ impl SmtcWorkerState {
         snapshot.art_revision = self.cover.revision;
         snapshot.art = self.cover.art.clone();
         publish_media(&self.state, &self.notify_hwnd, snapshot);
-        PollOutcome {
-            clear_override,
-            reset_manager: false,
-            active_session: Some(session.clone()),
-        }
+        self.consecutive_session_errs = 0;
+        self.active_session = Some(session.clone());
+        self.active_sel_gen = sel.generation;
+        false
     }
 }
 
@@ -1377,50 +1303,19 @@ fn with_thumbnail_bytes<R>(
 }
 
 pub(crate) fn friendly_app_name(aumid: &str) -> String {
+    const MAP: &[(&[&str], &str)] = &[
+        (&["cloudmusic", "netease", "163"], "网易云音乐"), (&["qqmusic"], "QQ 音乐"), (&["kugou"], "酷狗音乐"),
+        (&["kuwo"], "酷我音乐"), (&["soda", "qishui", "汽水"], "汽水音乐"), (&["spotify"], "Spotify"),
+        (&["applemusic", "itunes"], "Apple Music"), (&["yesplay"], "YesPlayMusic"), (&["lx-music"], "LX Music"),
+        (&["foobar"], "foobar2000"), (&["potplayer"], "PotPlayer"), (&["msedge"], "Edge"),
+        (&["chrome"], "Chrome"), (&["firefox"], "Firefox"), (&["bilibili"], "哔哩哔哩"),
+    ];
     let lower = aumid.to_lowercase();
-    if lower.contains("cloudmusic") || lower.contains("netease") || lower.contains("163") {
-        "网易云音乐".into()
-    } else if lower.contains("qqmusic") {
-        "QQ 音乐".into()
-    } else if lower.contains("kugou") {
-        "酷狗音乐".into()
-    } else if lower.contains("kuwo") {
-        "酷我音乐".into()
-    } else if lower.contains("soda") || lower.contains("qishui") || lower.contains("汽水") {
-        "汽水音乐".into()
-    } else if lower.contains("spotify") {
-        "Spotify".into()
-    } else if lower.contains("applemusic") || lower.contains("itunes") {
-        "Apple Music".into()
-    } else if lower.contains("yesplay") {
-        "YesPlayMusic".into()
-    } else if lower.contains("lx-music") {
-        "LX Music".into()
-    } else if lower.contains("foobar") {
-        "foobar2000".into()
-    } else if lower.contains("potplayer") {
-        "PotPlayer".into()
-    } else if lower.contains("msedge") {
-        "Edge".into()
-    } else if lower.contains("chrome") {
-        "Chrome".into()
-    } else if lower.contains("firefox") {
-        "Firefox".into()
-    } else if lower.contains("bilibili") {
-        "哔哩哔哩".into()
-    } else {
-        let base = aumid
-            .rsplit(['\\', '/', '!'])
-            .next()
-            .unwrap_or(aumid)
-            .trim_end_matches(".exe")
-            .trim_end_matches(".EXE");
-        if base.is_empty() {
-            "系统媒体".into()
-        } else {
-            base.to_string()
-        }
+    if let Some(&(_, name)) = MAP.iter().find(|&&(keys, _)| keys.iter().any(|k| lower.contains(k))) {
+        return name.into();
     }
+    let base = aumid.rsplit(['\\', '/', '!']).next().unwrap_or(aumid).trim_end_matches(".exe").trim_end_matches(".EXE");
+    if base.is_empty() { "系统媒体".into() } else { base.to_string() }
 }
 
 #[cfg(test)]
@@ -1451,33 +1346,43 @@ mod manual_score_tests {
         assert!(!is_empty_paused_session("", true));
         assert!(!is_empty_paused_session("旅行的意义", false));
 
-        let cands = [
-            ("msedge.exe", true, CandidateProbe::EmptyPaused),
-            ("bilimusic-desktop.exe", false, CandidateProbe::Valid("旅行的意义")),
-        ];
-        let (sel, saw_empty, saw_err) = select_first_valid_candidate(&cands, |c| c.2);
-        assert_eq!(sel, Some((1, "旅行的意义")));
-        assert!(!cands[sel.unwrap().0].1);
-        assert!(saw_empty);
-        assert!(!saw_err);
-
-        let cands_err = [
-            ("msedge.exe", true, CandidateProbe::PropsError),
-            ("bilimusic-desktop.exe", false, CandidateProbe::Valid("清明雨上")),
-        ];
-        let (sel2, saw_empty2, saw_err2) = select_first_valid_candidate(&cands_err, |c| c.2);
-        assert_eq!(sel2, Some((1, "清明雨上")));
-        assert!(!cands_err[sel2.unwrap().0].1);
-        assert!(!saw_empty2);
-        assert!(saw_err2);
-
-        let same_app = [
-            ("msedge.exe", true, CandidateProbe::EmptyPaused),
-            ("msedge.exe", true, CandidateProbe::Valid("BiliMusic")),
-        ];
-        let (sel3, _, _) = select_first_valid_candidate(&same_app, |c| c.2);
-        assert_eq!(sel3, Some((1, "BiliMusic")));
-        assert!(same_app[sel3.unwrap().0].1);
+        for (cands, expected_title, expected_playing, exp_empty, exp_err) in [
+            (
+                [
+                    ("msedge.exe", true, CandidateProbe::EmptyPaused),
+                    ("bilimusic-desktop.exe", false, CandidateProbe::Valid("旅行的意义")),
+                ],
+                "旅行的意义",
+                false,
+                true,
+                false,
+            ),
+            (
+                [
+                    ("msedge.exe", true, CandidateProbe::PropsError),
+                    ("bilimusic-desktop.exe", false, CandidateProbe::Valid("清明雨上")),
+                ],
+                "清明雨上",
+                false,
+                false,
+                true,
+            ),
+            (
+                [
+                    ("msedge.exe", true, CandidateProbe::EmptyPaused),
+                    ("msedge.exe", true, CandidateProbe::Valid("BiliMusic")),
+                ],
+                "BiliMusic",
+                true,
+                true,
+                false,
+            ),
+        ] {
+            let (sel, saw_empty, saw_err) = select_first_valid_candidate(&cands, |c| c.2);
+            assert_eq!(sel, Some((1, expected_title)));
+            assert_eq!(cands[sel.unwrap().0].1, expected_playing);
+            assert_eq!((saw_empty, saw_err), (exp_empty, exp_err));
+        }
     }
 
     #[test]

@@ -157,26 +157,9 @@ pub fn fullscreen_on_island_monitor(island: HWND) -> bool {
             }
             return true;
         }
-        let Some(_pid) = valid_foreground_pid(foreground) else {
-            return false;
-        };
+        let Some(_pid) = valid_foreground_pid(foreground) else { return false; };
         let fg_class = ClassNameBuf::from_hwnd(foreground);
-        if is_desktop_host_class_buf(&fg_class) {
-            return false;
-        }
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(
-            foreground,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            4,
-        )
-        .is_ok()
-            && cloaked != 0
-        {
-            return false;
-        }
-        if island_monitor.is_invalid() || island_monitor != fg_monitor {
+        if is_desktop_host_class_buf(&fg_class) || is_window_cloaked(foreground) || island_monitor.is_invalid() || island_monitor != fg_monitor {
             return false;
         }
         monitor_rect_if_covered(foreground, island_monitor).is_some()
@@ -261,53 +244,41 @@ impl GameModeDetector {
     }
 }
 
+unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok()
+        && cloaked != 0
+}
+
 unsafe fn is_shell_or_cloaked_window(hwnd: HWND) -> bool {
     let cls = ClassNameBuf::from_hwnd(hwnd);
-    let mut cloaked = 0u32;
-    is_desktop_host_class_buf(&cls) || is_taskbar_class_buf(&cls) || is_shell_flyout_class_buf(&cls)
-        || (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).is_ok() && cloaked != 0)
+    is_desktop_host_class_buf(&cls)
+        || is_taskbar_class_buf(&cls)
+        || is_shell_flyout_class_buf(&cls)
+        || is_window_cloaked(hwnd)
 }
 
 #[repr(C)]
-struct NtUnicodeString {
-    length: u16,
-    maximum_length: u16,
-    buffer: *mut u16,
-}
+struct NtUnicodeString { length: u16, maximum_length: u16, buffer: *mut u16 }
 
 #[repr(C)]
-struct SystemProcessIdInformation {
-    process_id: *mut core::ffi::c_void,
-    image_name: NtUnicodeString,
-}
+struct SystemProcessIdInformation { process_id: *mut core::ffi::c_void, image_name: NtUnicodeString }
 
-type NtQuerySystemInformationFn = unsafe extern "system" fn(
-    u32,
-    *mut core::ffi::c_void,
-    u32,
-    *mut u32,
-) -> i32;
+type NtQuerySystemInformationFn = unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
 
-/// 透過 ntdll `NtQuerySystemInformation(SystemProcessIdInformation = 88)` 免開啟進程句柄取得映像路徑，
-/// 相容內核反作弊（EAC / Vanguard / BattlEye 等 PPL）保護的遊戲進程。
+/// 通过 ntdll `NtQuerySystemInformation(SystemProcessIdInformation = 88)` 免开启进程句柄取得映像路径，
+/// 兼容内核反作弊（EAC / Vanguard / BattlEye 等 PPL）保护的游戏进程。
 unsafe fn query_process_image_via_ntdll(pid: u32, buf: &mut [u16]) -> usize {
     const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
     static NT_QUERY_FN: OnceLock<Option<NtQuerySystemInformationFn>> = OnceLock::new();
     let Some(nt_query) = *NT_QUERY_FN.get_or_init(|| {
-        GetModuleHandleA(s!("ntdll.dll"))
-            .ok()
+        GetModuleHandleA(s!("ntdll.dll")).ok()
             .and_then(|m| GetProcAddress(m, s!("NtQuerySystemInformation")))
             .map(|f| std::mem::transmute::<_, NtQuerySystemInformationFn>(f))
-    }) else {
-        return 0;
-    };
+    }) else { return 0; };
     let mut info = SystemProcessIdInformation {
         process_id: pid as usize as *mut core::ffi::c_void,
-        image_name: NtUnicodeString {
-            length: 0,
-            maximum_length: (buf.len() * 2).min(u16::MAX as usize) as u16,
-            buffer: buf.as_mut_ptr(),
-        },
+        image_name: NtUnicodeString { length: 0, maximum_length: (buf.len() * 2).min(u16::MAX as usize) as u16, buffer: buf.as_mut_ptr() },
     };
     let mut ret_len = 0u32;
     let status = nt_query(
@@ -316,11 +287,7 @@ unsafe fn query_process_image_via_ntdll(pid: u32, buf: &mut [u16]) -> usize {
         std::mem::size_of::<SystemProcessIdInformation>() as u32,
         &mut ret_len,
     );
-    if status >= 0 && info.image_name.length > 0 {
-        ((info.image_name.length as usize) / 2).min(buf.len())
-    } else {
-        0
-    }
+    if status >= 0 && info.image_name.length > 0 { ((info.image_name.length as usize) / 2).min(buf.len()) } else { 0 }
 }
 
 fn push_basename_from_utf16(slice: &[u16], out: &mut String, lowercase: bool) {
@@ -897,39 +864,29 @@ mod tests {
         push_basename_from_utf16(&buf[..len], &mut nt_exe, true);
         assert!(nt_exe.ends_with(".exe"), "ntdll basename should end with .exe, got {nt_exe:?}");
 
-        let mut items: Vec<(String, String)> = (0..18)
-            .map(|i| {
-                let exe = match i {
-                    0 => "chrome.exe".to_string(),
-                    1 => "discord.exe".to_string(),
-                    2 => "code.exe".to_string(),
-                    3 => "steam.exe".to_string(),
-                    4 => "Valorant.exe".to_string(),
-                    5 => "ZzzGame.exe".to_string(),
-                    6 => "spotify.exe".to_string(),
-                    _ => format!("app{i:02}.exe"),
-                };
-                (exe.clone(), exe)
-            })
+        const SEED: [&str; 7] = [
+            "chrome.exe", "discord.exe", "code.exe", "steam.exe", "Valorant.exe", "ZzzGame.exe",
+            "spotify.exe",
+        ];
+        let mut items: Vec<(String, String)> = SEED
+            .into_iter()
+            .map(str::to_string)
+            .chain((SEED.len()..18).map(|i| format!("app{i:02}.exe")))
+            .map(|exe| (exe.clone(), exe))
             .collect();
         sort_and_truncate_window_processes(&mut items, "chrome.exe");
         // 截断测试：18 条应截为 12 条，自定义名单排第一，常见非游戏进程被截在末尾之外
         assert_eq!(items.len(), 12);
         assert_eq!(items[0].0, "chrome.exe");
-        assert!(!items.iter().any(|(e, _)| e == "discord.exe"));
-        assert!(!items.iter().any(|(e, _)| e == "steam.exe"));
+        assert!(!items.iter().any(|(e, _)| matches!(e.as_str(), "discord.exe" | "steam.exe")));
 
         // 排序优先级测试：自定义名单 > 游戏/未知进程 > 常见非游戏进程
-        let mut small = vec![
-            ("discord.exe".to_string(), "discord.exe".to_string()),
-            ("ZzzGame.exe".to_string(), "ZzzGame.exe".to_string()),
-            ("Valorant.exe".to_string(), "Valorant.exe".to_string()),
-            ("chrome.exe".to_string(), "chrome.exe".to_string()),
-        ];
+        let mut small: Vec<(String, String)> = ["discord.exe", "ZzzGame.exe", "Valorant.exe", "chrome.exe"]
+            .into_iter()
+            .map(|e| (e.to_string(), e.to_string()))
+            .collect();
         sort_and_truncate_window_processes(&mut small, "chrome.exe");
-        assert_eq!(small[0].0, "chrome.exe");
-        assert_eq!(small[1].0, "Valorant.exe");
-        assert_eq!(small[2].0, "ZzzGame.exe");
-        assert_eq!(small[3].0, "discord.exe");
+        let order: Vec<&str> = small.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(order, ["chrome.exe", "Valorant.exe", "ZzzGame.exe", "discord.exe"]);
     }
 }

@@ -1652,6 +1652,9 @@ pub struct SettingsWindow {
     splash: Option<splash::SettingsSplash>,
 }
 
+#[inline]
+fn scroll_x_for_caret(cx: f32, inner_w: f32) -> f32 { (cx - (inner_w - 6.0)).max(0.0) }
+
 impl SettingsWindow {
     pub fn create(
         gpu: &GpuContext,
@@ -1930,6 +1933,13 @@ impl SettingsWindow {
         self.open_dropdown = None;
         if !self.running_window_choices.is_empty() {
             self.running_window_choices = Vec::new();
+        }
+    }
+
+    fn clear_game_mode_ui_if_inactive(&mut self, cfg: &AppConfig) {
+        if cfg.fullscreen_behavior != FullscreenBehavior::GameMode {
+            if self.focused_input == Some(WeatherInputField::GameModeProcesses) { self.focused_input = None; }
+            if matches!(self.open_dropdown, Some((DropdownKind::GameProcessPicker, _))) { self.close_dropdown(); }
         }
     }
 
@@ -2269,9 +2279,7 @@ impl SettingsWindow {
             }
             if kind == DropdownKind::GameProcessPicker {
                 if let Some((exe, _)) = self.running_window_choices.get(idx) {
-                    let prev = cfg.game_mode_processes.clone();
-                    let added = crate::config::toggle_game_process_in_list(&mut cfg.game_mode_processes, exe);
-                    if cfg.game_mode_processes != prev {
+                    if let Some(added) = crate::config::toggle_game_process_in_list(&mut cfg.game_mode_processes, exe) {
                         logger::info("SETTINGS", &format!("Game mode process {} -> {exe}", if added { "added" } else { "removed" }));
                         return SettingsAction::ConfigChanged;
                     }
@@ -2327,7 +2335,9 @@ impl SettingsWindow {
                 return SettingsAction::None;
             }
             if kind.apply_index(idx, cfg) {
-                if kind == DropdownKind::FullscreenBehavior && cfg.fullscreen_behavior != FullscreenBehavior::GameMode && self.focused_input == Some(WeatherInputField::GameModeProcesses) { self.focused_input = None; }
+                if kind == DropdownKind::FullscreenBehavior {
+                    self.clear_game_mode_ui_if_inactive(cfg);
+                }
 
                 logger::info(
                     "SETTINGS",
@@ -2341,6 +2351,7 @@ impl SettingsWindow {
             if matches!(self.open_dropdown, Some((k, _)) if k == kind) {
                 self.close_dropdown();
             } else if let Some(anchor) = self.slider_rect(hit) {
+                self.close_dropdown();
                 if kind == DropdownKind::TargetMonitor {
                     self.refresh_monitors();
                 } else if kind == DropdownKind::ResourceGpu {
@@ -2360,9 +2371,6 @@ impl SettingsWindow {
                     self.dropdown_scroll = selected.saturating_sub(11).min(
                         self.font_choices.len().saturating_sub(12),
                     );
-                }
-                if kind != DropdownKind::GameProcessPicker && !self.running_window_choices.is_empty() {
-                    self.running_window_choices = Vec::new();
                 }
                 self.open_dropdown = Some((kind, anchor));
             }
@@ -2588,15 +2596,8 @@ impl SettingsWindow {
             }
             ControlId::ResetParam(field) => {
                 if field.reset(cfg) {
-                    if field == ResetField::HideInFullscreen
-                        && cfg.fullscreen_behavior != FullscreenBehavior::GameMode
-                    {
-                        if self.focused_input == Some(WeatherInputField::GameModeProcesses) {
-                            self.focused_input = None;
-                        }
-                        if matches!(self.open_dropdown, Some((DropdownKind::GameProcessPicker, _))) {
-                            self.close_dropdown();
-                        }
+                    if field == ResetField::HideInFullscreen {
+                        self.clear_game_mode_ui_if_inactive(cfg);
                     }
                     logger::info("SETTINGS", &format!("Reset parameter {:?}", field));
                     return SettingsAction::ConfigChanged;
@@ -3668,26 +3669,18 @@ impl SettingsWindow {
                                 .collect()
                         }
                     }
-                    DropdownKind::TargetMonitor | DropdownKind::ResourceGpu => {
-                        let (choices, fallback) = if kind == DropdownKind::TargetMonitor {
-                            (&self.monitor_choices, "跟随主显示器")
-                        } else {
-                            (&self.gpu_choices, crate::widgets::GPU_AUTO_LABEL)
+                    DropdownKind::TargetMonitor
+                    | DropdownKind::ResourceGpu
+                    | DropdownKind::GameProcessPicker => {
+                        let (choices, fallback) = match kind {
+                            DropdownKind::TargetMonitor => (&self.monitor_choices, "跟随主显示器"),
+                            DropdownKind::ResourceGpu => (&self.gpu_choices, crate::widgets::GPU_AUTO_LABEL),
+                            _ => (&self.running_window_choices, "暂无可用窗口"),
                         };
                         if choices.is_empty() {
                             vec![fallback]
                         } else {
                             choices.iter().map(|(_, label)| label.as_str()).collect()
-                        }
-                    }
-                    DropdownKind::GameProcessPicker => {
-                        if self.running_window_choices.is_empty() {
-                            vec!["暂无可用窗口"]
-                        } else {
-                            self.running_window_choices
-                                .iter()
-                                .map(|(_, l)| l.as_str())
-                                .collect()
                         }
                     }
                     _ => Vec::new(),
@@ -6406,13 +6399,7 @@ impl SettingsWindow {
     }
 
     fn compute_input_scroll_x(&self, text: &str, caret: usize, inner_w: f32) -> f32 {
-        let cx = self.caret_x_for_index(text, caret);
-        let pad = 6.0;
-        if cx > inner_w - pad {
-            (cx - (inner_w - pad)).max(0.0)
-        } else {
-            0.0
-        }
+        scroll_x_for_caret(self.caret_x_for_index(text, caret), inner_w)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6457,8 +6444,8 @@ impl SettingsWindow {
                 .PushAxisAlignedClip(&inner_r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
-        if val.is_empty() {
-            if !focused {
+        if !focused {
+            if val.is_empty() {
                 draw_text_s(
                     &self.dc,
                     placeholder,
@@ -6467,92 +6454,82 @@ impl SettingsWindow {
                     theme.text_muted,
                 );
             } else {
-                let caret_r = Rect {
-                    x: inner_r.x + 0.5,
-                    y: inner_r.y + (inner_r.h - 15.0) * 0.5,
-                    w: 1.4,
-                    h: 15.0,
+                let disp: std::borrow::Cow<'_, str> = if mask {
+                    std::borrow::Cow::Owned(mask_secret_display(val))
+                } else {
+                    std::borrow::Cow::Borrowed(val)
                 };
-                fill_rr(&self.dc, caret_r, 0.7, theme.text_primary);
-                self.ime_anchor_dip = Some((caret_r.x, box_r.y + box_r.h + 2.0));
-            }
-        } else if !focused {
-            let disp: std::borrow::Cow<'_, str> = if mask {
-                std::borrow::Cow::Owned(mask_secret_display(val))
-            } else {
-                std::borrow::Cow::Borrowed(val)
-            };
-            // 未聚焦输入框跳过 i18n::tr 与搜索索引追踪，避免密码/URL 泄漏或误译
-            draw_text_raw_s(
-                &self.dc,
-                &disp,
-                &self.fmt_input,
-                Rect { w: Self::INPUT_LAYOUT_MAX_W, ..inner_r },
-                theme.text_primary,
-            );
-        } else {
-            let char_len = val.chars().count();
-            let caret = self.input_caret.min(char_len);
-            let anchor = self.input_anchor.min(char_len);
-            let (sel_s, sel_e) = text_selection_range(caret, anchor, char_len);
-            let layout = self.create_input_text_layout(val, inner_r.h);
-            let caret_raw_x = layout
-                .as_ref()
-                .map_or(0.0, |l| Self::layout_caret_x(l, val, caret));
-            let pad = 6.0;
-            let scroll_x = if caret_raw_x > inner_r.w - pad {
-                (caret_raw_x - (inner_r.w - pad)).max(0.0)
-            } else {
-                0.0
-            };
-            if sel_s < sel_e {
-                if let Some(l) = layout.as_ref() {
-                    let x0 = Self::layout_caret_x(l, val, sel_s) - scroll_x;
-                    let x1 = Self::layout_caret_x(l, val, sel_e) - scroll_x;
-                    if x1 > x0 {
-                        let sel_r = Rect {
-                            x: inner_r.x + x0,
-                            y: inner_r.y + (inner_r.h - 16.0) * 0.5,
-                            w: (x1 - x0).max(2.0),
-                            h: 16.0,
-                        };
-                        fill_rr(
-                            &self.dc,
-                            sel_r,
-                            2.5,
-                            rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.34),
-                        );
-                    }
-                }
-            }
-            if let Some(l) = layout.as_ref() {
-                draw_text_layout_s(
-                    &self.dc,
-                    l,
-                    windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
-                        x: inner_r.x - scroll_x,
-                        y: inner_r.y,
-                    },
-                    inner_r,
-                    theme.text_primary,
-                );
-            } else {
+                // 未聚焦输入框跳过 i18n::tr 与搜索索引追踪，避免密码/URL 泄漏或误译
                 draw_text_raw_s(
                     &self.dc,
-                    val,
+                    &disp,
                     &self.fmt_input,
-                    Rect {
-                        x: inner_r.x - scroll_x,
-                        y: inner_r.y,
-                        w: Self::INPUT_LAYOUT_MAX_W,
-                        h: inner_r.h,
-                    },
+                    Rect { w: Self::INPUT_LAYOUT_MAX_W, ..inner_r },
                     theme.text_primary,
                 );
             }
-            let cx = caret_raw_x - scroll_x;
+        } else {
+            let caret_offset_x = if val.is_empty() {
+                0.5
+            } else {
+                let char_len = val.chars().count();
+                let caret = self.input_caret.min(char_len);
+                let anchor = self.input_anchor.min(char_len);
+                let (sel_s, sel_e) = text_selection_range(caret, anchor, char_len);
+                let layout = self.create_input_text_layout(val, inner_r.h);
+                let caret_raw_x = layout
+                    .as_ref()
+                    .map_or(0.0, |l| Self::layout_caret_x(l, val, caret));
+                let scroll_x = scroll_x_for_caret(caret_raw_x, inner_r.w);
+                if sel_s < sel_e {
+                    if let Some(l) = layout.as_ref() {
+                        let x0 = Self::layout_caret_x(l, val, sel_s) - scroll_x;
+                        let x1 = Self::layout_caret_x(l, val, sel_e) - scroll_x;
+                        if x1 > x0 {
+                            let sel_r = Rect {
+                                x: inner_r.x + x0,
+                                y: inner_r.y + (inner_r.h - 16.0) * 0.5,
+                                w: (x1 - x0).max(2.0),
+                                h: 16.0,
+                            };
+                            fill_rr(
+                                &self.dc,
+                                sel_r,
+                                2.5,
+                                rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.34),
+                            );
+                        }
+                    }
+                }
+                if let Some(l) = layout.as_ref() {
+                    draw_text_layout_s(
+                        &self.dc,
+                        l,
+                        windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
+                            x: inner_r.x - scroll_x,
+                            y: inner_r.y,
+                        },
+                        inner_r,
+                        theme.text_primary,
+                    );
+                } else {
+                    draw_text_raw_s(
+                        &self.dc,
+                        val,
+                        &self.fmt_input,
+                        Rect {
+                            x: inner_r.x - scroll_x,
+                            y: inner_r.y,
+                            w: Self::INPUT_LAYOUT_MAX_W,
+                            h: inner_r.h,
+                        },
+                        theme.text_primary,
+                    );
+                }
+                caret_raw_x - scroll_x
+            };
             let caret_r = Rect {
-                x: inner_r.x + cx,
+                x: inner_r.x + caret_offset_x,
                 y: inner_r.y + (inner_r.h - 15.0) * 0.5,
                 w: 1.4,
                 h: 15.0,

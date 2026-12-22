@@ -205,23 +205,16 @@ impl WeatherVfxEngine {
 
         let pill_rect = [px, py, pw, ph];
         let copy_bounds = [(sc.right - sc.left) as f32, (sc.bottom - sc.top) as f32, (p.corner_r_dip * scale).min(pw * 0.5).min(ph * 0.5).max(0.0), scale];
-        let (c, ps_grp) = if fg {
-            if let Some((ct, cf, cto, cb, mut cached)) = self.frame_cb_cache {
-                if ct == p.anim_time && cf == p.from && cto == p.to && cb == p.blend && cached.pill_rect == pill_rect {
-                    cached.copy_rect = copy_rect;
-                    cached.copy_bounds = copy_bounds;
-                    (cached, 0)
-                } else {
-                    self.build_constants(pill_rect, copy_rect, copy_bounds, p)
-                }
-            } else {
-                self.build_constants(pill_rect, copy_rect, copy_bounds, p)
-            }
-        } else {
-            // 先清空旧缓存，仅在背景 pass 成功提交后再写入，避免失败早退残留过期常量
-            self.frame_cb_cache = None;
-            self.build_constants(pill_rect, copy_rect, copy_bounds, p)
-        };
+        // 背景 pass 先清空旧缓存，仅在提交成功后再写入，避免失败早退残留过期常量
+        if !fg { self.frame_cb_cache = None; }
+        let (c, ps_grp) = self.frame_cb_cache
+            .filter(|&(ct, cf, cto, cb, cached)| fg && ct == p.anim_time && cf == p.from && cto == p.to && cb == p.blend && cached.pill_rect == pill_rect)
+            .map(|(_, _, _, _, mut cached)| {
+                cached.copy_rect = copy_rect;
+                cached.copy_bounds = copy_bounds;
+                (cached, 0)
+            })
+            .unwrap_or_else(|| self.build_constants(pill_rect, copy_rect, copy_bounds, p));
 
         let (Some(rtv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.pipeline.as_mut()) else { return false; };
         if fg {

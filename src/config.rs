@@ -930,31 +930,31 @@ impl AppConfig {
     }
 }
 
+const GAME_LIST_SEPS: [char; 6] = [',', '，', ';', '；', '\n', '\r'];
+
 fn exe_stem(raw: &str) -> &str {
     let b = raw.trim().trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("").trim();
     if b.len() >= 4 && b.as_bytes()[b.len() - 4..].eq_ignore_ascii_case(b".exe") { &b[..b.len() - 4] } else { b }
 }
 pub fn matches_game_process_list(list: &str, exe_name: &str) -> bool {
     let t = exe_stem(exe_name);
-    !t.is_empty() && list.split([',', '，', ';', '；', '\n', '\r']).any(|e| { let s = exe_stem(e); !s.is_empty() && s.eq_ignore_ascii_case(t) })
+    !t.is_empty() && list.split(GAME_LIST_SEPS).any(|e| { let s = exe_stem(e); !s.is_empty() && s.eq_ignore_ascii_case(t) })
 }
-pub fn toggle_game_process_in_list(list: &mut String, exe_name: &str) -> bool {
+pub fn toggle_game_process_in_list(list: &mut String, exe_name: &str) -> Option<bool> {
     let (target, stem) = (exe_name.trim().trim_matches('"'), exe_stem(exe_name));
-    if stem.is_empty() { return false; }
+    if stem.is_empty() { return None; }
     let (mut kept, mut removed) = (Vec::new(), false);
-    for e in list.split([',', '，', ';', '；', '\n', '\r']).map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()) {
-        if exe_stem(e).eq_ignore_ascii_case(stem) { removed = true; } else { kept.push(e.to_string()); }
+    for e in list.split(GAME_LIST_SEPS).map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()) {
+        if exe_stem(e).eq_ignore_ascii_case(stem) { removed = true; } else { kept.push(e); }
     }
     if !removed {
-        let current_chars: usize = kept.iter().map(|s| s.chars().count()).sum::<usize>() + kept.len().saturating_sub(1) * 2;
-        let added_chars = target.chars().count() + if kept.is_empty() { 0 } else { 2 };
-        if current_chars + added_chars > 512 {
-            return false;
-        }
-        kept.push(target.to_string());
+        let next_chars = kept.iter().map(|s| s.chars().count()).sum::<usize>() + target.chars().count() + kept.len() * 2;
+        if next_chars > 512 { return None; }
+        kept.push(target);
     }
-    *list = kept.join(", ");
-    !removed
+    let next = kept.join(", ");
+    *list = next;
+    Some(!removed)
 }
 
 #[cfg(test)]
@@ -1227,9 +1227,13 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(parsed.fullscreen_behavior == FullscreenBehavior::GameMode && ["genshinimpact.exe", "League of Legends.exe", "hd-player.exe", "VALORANT.EXE"].iter().all(|e| matches_game_process_list(&parsed.game_mode_processes, e)) && !matches_game_process_list(&parsed.game_mode_processes, "chrome.exe"));
         let mut list = String::new();
-        assert!(toggle_game_process_in_list(&mut list, "StarRail.exe") && toggle_game_process_in_list(&mut list, "HD-Player.exe") && list == "StarRail.exe, HD-Player.exe" && !toggle_game_process_in_list(&mut list, "starrail.exe") && list == "HD-Player.exe");
+        assert_eq!(toggle_game_process_in_list(&mut list, "StarRail.exe"), Some(true));
+        assert_eq!(toggle_game_process_in_list(&mut list, "HD-Player.exe"), Some(true));
+        assert_eq!(list, "StarRail.exe, HD-Player.exe");
+        assert_eq!(toggle_game_process_in_list(&mut list, "starrail.exe"), Some(false));
+        assert_eq!(list, "HD-Player.exe");
         let mut long_list = "x".repeat(505);
-        assert!(!toggle_game_process_in_list(&mut long_list, "Valorant.exe"));
+        assert_eq!(toggle_game_process_in_list(&mut long_list, "Valorant.exe"), None);
         assert_eq!(long_list.chars().count(), 505);
         cfg.game_mode_processes = "a".repeat(600); cfg.sanitize(); assert_eq!(cfg.game_mode_processes.len(), 512);
         // 验证中文进程名在按字节判断 .exe 后缀时不触发 UTF-8 边界 panic
