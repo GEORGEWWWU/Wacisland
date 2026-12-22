@@ -301,6 +301,7 @@ fn zh_tw_phrase_candidates(first: char) -> &'static [(&'static str, &'static str
         '菜' => &[("菜单", "選單")],
         '视' => &[("视频", "影片")],
         '设' => &[("设置", "設定"), ("设备", "裝置")],
+        '识' => &[("识别", "辨識")],
         '软' => &[("软件", "軟體")],
         '重' => &[("重复", "重複")],
         '鉴' => &[("鉴权", "驗證")],
@@ -538,6 +539,8 @@ const DICT: &[(&str, &str)] = &[
     ("上滑位移 + 逐字滑入滑出", "Slide + Word"),
     ("下班", "Off Work"),
     ("不交互", "Non-interactive"),
+    ("不隐藏", "Off"),
+    ("不隐藏、游戏模式自动忽略鼠标或全屏全部隐藏", "Off, Game Mode click-through, or Hide All"),
     ("专注", "Focus"),
     ("专注中", "Focusing"),
     ("专注完成", "Focus Complete"),
@@ -587,9 +590,10 @@ const DICT: &[(&str, &str)] = &[
     ("停止闹钟", "Stop Alarm"),
     ("全天", "All Day"),
     ("全屏时隐藏", "Hide in Fullscreen"),
-    ("全屏看视频或玩游戏时自动隐藏，退出后恢复", "Hide during fullscreen apps"),
+    ("全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加", "Auto for fullscreen; only add if windowed or undetected"),
     ("全景波形", "Panoramic Graph"),
     ("全部", "All"),
+    ("全部隐藏", "Hide All"),
     ("六", "Sa"),
     ("关闭", "Close"),
     ("关闭后悬停或点击只展开媒体或待机卡片", "Off = expand media/idle only"),
@@ -729,6 +733,7 @@ const DICT: &[(&str, &str)] = &[
     ("天气源需要 API Key", "API Key Required"),
     ("天气监控", "Weather"),
     ("奥克兰", "Auckland"),
+    ("如 GenshinImpact.exe, hd-player.exe", "e.g. GenshinImpact.exe, hd-player.exe"),
     ("媒体与待机", "Media & Idle"),
     ("孟买", "Mumbai"),
     ("定位城市", "Location City"),
@@ -912,6 +917,7 @@ const DICT: &[(&str, &str)] = &[
     ("暂停或停止播放时自动隐藏，继续播放后恢复", "Hide when paused or stopped"),
     ("暂无世界时钟，点击右上角 + 城市 添加", "No clocks. Click + City above."),
     ("暂无分段记录", "No laps recorded"),
+    ("暂无可用窗口", "No available windows"),
     ("暂无固定条目", "No pinned items"),
     ("暂无图片记录", "No image items"),
     ("暂无密码 / 验证码记录", "No codes or passwords"),
@@ -1003,6 +1009,8 @@ const DICT: &[(&str, &str)] = &[
     ("清空", "Clear"),
     ("清脆", "Crisp"),
     ("温哥华", "Vancouver"),
+    ("游戏模式", "Game Mode"),
+    ("游戏进程名单", "Game Processes"),
     ("湿度", "Humidity"),
     ("湿度 + 风速", "Humidity + Wind"),
     ("源码仓库", "Source Repo"),
@@ -1192,6 +1200,7 @@ const DICT: &[(&str, &str)] = &[
     ("选择灵动岛停靠在屏幕顶部、底部或左右两侧", "Dock at top, bottom, left, or right"),
     ("选择灵动岛所在屏幕", "Choose display for the island"),
     ("选择灵动岛显示在哪一块屏幕上", "Pick which screen shows the island"),
+    ("选择窗口", "Pick App"),
     ("逐句轮播", "Line Carousel"),
     ("逐字歌词", "Word-by-Word"),
     ("逐时天气卡", "Hourly"),
@@ -1252,9 +1261,32 @@ mod tests {
         }
     }
 
+    // 串行化修改全局 ACTIVE_LANG 的单测并在退出/panic 时恢复原值，避免并发互踩污染其他模块单测
+    static LANG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LangTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: u8,
+    }
+
+    impl LangTestGuard {
+        fn acquire() -> Self {
+            let lock = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = lang_code();
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for LangTestGuard {
+        fn drop(&mut self) {
+            ACTIVE_LANG.store(self.prev, Ordering::Relaxed);
+            clear_zh_tw_cache();
+        }
+    }
+
     #[test]
     fn language_switch_translates_ui_strings() {
-        let prev = lang_code();
+        let _guard = LangTestGuard::acquire();
         set_language(AppLanguage::ZhCn);
         assert!(!is_english());
         assert_eq!(tr("通用设置"), "通用设置");
@@ -1270,11 +1302,19 @@ mod tests {
         assert_eq!(tr("已断开电源"), "Unplugged");
         assert_eq!(tr("电量不足"), "Low battery");
         assert_eq!(tr("Wacisland 初始化失败："), "Wacisland failed to initialize:");
+        assert_eq!(tr("不隐藏"), "Off");
         assert_eq!(tr("ASCII unchanged"), "ASCII unchanged");
 
         set_language(AppLanguage::ZhTw);
+        clear_zh_tw_cache();
         assert!(!is_english());
+        // 无需转换的短串与 tr_uncached 不应写入缓存
+        assert!(matches!(tr("23° · 100%"), TrText::Borrowed("23° · 100%")));
+        assert!(matches!(tr_uncached("通用设置"), TrText::Owned(ref s) if s == "通用設定"));
+        assert!(ZH_TW_CACHE.lock().unwrap().entries.is_empty());
+
         assert_eq!(tr("通用设置"), "通用設定");
+        assert!(matches!(tr("通用设置"), TrText::Cached(_)));
         assert_eq!(tr("界面语言"), "介面語言");
         assert_eq!(tr("等待媒体播放"), "等待媒體播放");
         assert_eq!(tr("正在充电"), "正在充電");
@@ -1283,11 +1323,19 @@ mod tests {
         assert_eq!(tr("简体中文"), "简体中文");
         assert_eq!(tr("繁體中文"), "繁體中文");
 
-        ACTIVE_LANG.store(prev, Ordering::Relaxed);
+        set_language(AppLanguage::ZhCn);
+        {
+            let cache = ZH_TW_CACHE.lock().unwrap();
+            assert!(cache.entries.is_empty());
+            assert_eq!(cache.total_bytes, 0);
+        }
+
+        drop(_guard);
 
         assert_eq!(to_zh_tw("在灵动岛上实时查看处理器、显卡和内存占用"), "在靈動島上即時查看處理器、顯示卡和記憶體占用");
         assert_eq!(to_zh_tw("关闭后拖出文件默认改为复制，展开可查看月历"), "關閉後拖出檔案預設改為複製，展開可查看月曆");
         assert_eq!(to_zh_tw("剪贴板点击自动粘贴 · 3 公里 · 周一"), "剪貼簿點擊自動貼上 · 3 公里 · 週一");
+        assert_eq!(to_zh_tw("全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加"), "全螢幕遊戲預設自動生效；僅在視窗化或辨識失效時再勾選添加");
         assert!(matches!(to_zh_tw("23° · 100%"), Cow::Borrowed(_)));
     }
 
@@ -1309,7 +1357,7 @@ mod tests {
             assert_eq!(simp_to_trad_char(kc), vc);
         }
 
-        // 用完整 66 词组线性扫描基线逐条核对 DICT 全部词条转繁 100% 等价
+        // 用完整 67 词组线性扫描基线逐条核对 DICT 全部词条转繁 100% 等价
         const REF_PHRASES: &[(&str, &str)] = &[
             ("公里", "公里"), ("日历", "日曆"), ("月历", "月曆"), ("日程", "行程"), ("松开", "放開"), ("脉冲", "脈衝"),
             ("复制", "複製"), ("恢复", "恢復"), ("复位", "重設"), ("复杂", "複雜"), ("重复", "重複"), ("鉴权", "驗證"),
@@ -1322,6 +1370,7 @@ mod tests {
             ("刷新", "更新"), ("链接", "連結"), ("游戏", "遊戲"), ("缓存", "快取"), ("支持", "支援"), ("交互", "互動"),
             ("程序", "程式"), ("源码", "原始碼"), ("实时", "即時"), ("当前", "目前"), ("后台", "背景"), ("搜索", "搜尋"),
             ("设备", "裝置"), ("组件", "元件"), ("菜单", "選單"), ("回车", "Enter"), ("保存", "儲存"), ("打开", "開啟"),
+            ("识别", "辨識"),
         ];
         let ref_to_zh_tw = |s: &str| -> String {
             let mut out = String::with_capacity(s.len());
@@ -1354,43 +1403,29 @@ mod tests {
 
     #[test]
     fn zh_tw_cache_is_bounded_and_clears_on_language_switch() {
-        let prev = lang_code();
-        set_language(AppLanguage::ZhTw);
-        clear_zh_tw_cache();
-
-        // 无需转换的短串不应写入缓存，也不应占用槽位
-        let untouched = tr("23° · 100%");
-        assert!(matches!(untouched, TrText::Borrowed(_)));
-        assert!(ZH_TW_CACHE.lock().unwrap().entries.is_empty());
-
-        // tr_uncached 应返回正确结果但不污染缓存
-        let uncached = tr_uncached("通用设置");
-        assert_eq!(uncached, "通用設定");
-        assert!(matches!(uncached, TrText::Owned(_)));
-        assert!(ZH_TW_CACHE.lock().unwrap().entries.is_empty());
-
+        // 使用独立本地缓存实例验证容量上限与 clock 淘汰，避免长时间切换全局 ACTIVE_LANG 干扰并发单测
+        let mut cache = ZhTwCache::new();
         for &(zh, _) in DICT {
-            let got = tr(zh);
-            if zh != "简体中文" && zh != "繁體中文" && !zh.is_ascii() {
-                assert_eq!(got.as_ref(), to_zh_tw(zh).as_ref());
+            if zh == "简体中文" || zh == "繁體中文" || zh.len() > ZH_TW_CACHE_MAX_KEY_BYTES {
+                continue;
+            }
+            if let Cow::Owned(tw) = to_zh_tw(zh) {
+                let arc: Arc<str> = Arc::from(tw);
+                let entry_bytes = zh.len() + arc.len();
+                if entry_bytes <= ZH_TW_CACHE_MAX_TOTAL_BYTES
+                    && cache.entries.iter().all(|(k, _, _)| &**k != zh)
+                {
+                    cache.evict_for(entry_bytes);
+                    cache.total_bytes += entry_bytes;
+                    cache.entries.push((Box::from(zh), arc, true));
+                }
             }
         }
-        let hit = tr("通用设置");
-        assert_eq!(hit, "通用設定");
-        assert!(matches!(hit, TrText::Cached(_)));
-        {
-            let cache = ZH_TW_CACHE.lock().unwrap();
-            assert!(!cache.entries.is_empty() && cache.entries.len() <= ZH_TW_CACHE_CAP);
-            assert!(cache.total_bytes <= ZH_TW_CACHE_MAX_TOTAL_BYTES);
-        }
+        assert!(!cache.entries.is_empty() && cache.entries.len() <= ZH_TW_CACHE_CAP);
+        assert!(cache.total_bytes <= ZH_TW_CACHE_MAX_TOTAL_BYTES);
 
-        set_language(AppLanguage::ZhCn);
-        {
-            let cache = ZH_TW_CACHE.lock().unwrap();
-            assert!(cache.entries.is_empty());
-            assert_eq!(cache.total_bytes, 0);
-        }
-
-        ACTIVE_LANG.store(prev, Ordering::Relaxed);
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.total_bytes, 0);
     }
 }

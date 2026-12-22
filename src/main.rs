@@ -843,6 +843,7 @@ unsafe extern "system" fn island_wndproc(
 
         match msg {
             WM_APP_ZORDER_SYNC => {
+                app.island.refresh_fullscreen_immediate(&app.cfg);
                 let own_overlay = app.tray_menu.as_ref().map(|m| m.hwnd);
                 app.island.ensure_topmost_if_needed(own_overlay);
                 handled = true;
@@ -1138,6 +1139,7 @@ unsafe extern "system" fn island_wndproc(
                 app.island.on_display_change(&app.gpu, &app.cfg);
                 if let Some(ref mut sw) = app.settings {
                     sw.refresh_monitors();
+                    sw.invalidate_gpus();
                     let snap = app.smtc.snapshot();
                     sw.render(&app.gpu, &app.cfg, &snap, app.island.current_fps);
                 }

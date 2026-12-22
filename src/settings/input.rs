@@ -1,19 +1,27 @@
 
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 0x0002;
+const MAX_CLIPBOARD_READ_UTF16: usize = 4096;
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn CloseClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
+    fn SetClipboardData(format: u32, hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+    fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
+    fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+    fn GlobalSize(hmem: *mut std::ffi::c_void) -> usize;
+    fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
 pub(super) fn read_clipboard_unicode() -> Option<String> {
-    const CF_UNICODETEXT: u32 = 13;
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
-        fn CloseClipboard() -> i32;
-        fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
-    }
-    const MAX_CLIPBOARD_READ_UTF16: usize = 4096;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
-        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
-        fn GlobalSize(hmem: *mut std::ffi::c_void) -> usize;
-    }
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             return None;
@@ -21,19 +29,23 @@ pub(super) fn read_clipboard_unicode() -> Option<String> {
         let handle = GetClipboardData(CF_UNICODETEXT);
         let text = if !handle.is_null() {
             let max_units = (GlobalSize(handle) / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_READ_UTF16);
+            if max_units == 0 {
+                let _ = CloseClipboard();
+                return None;
+            }
             let ptr = GlobalLock(handle);
-            let out = if !ptr.is_null() && max_units > 0 {
+            if !ptr.is_null() {
                 let mut len = 0usize;
                 while len < max_units && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);
-                Some(String::from_utf16_lossy(slice))
+                let out = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(handle);
+                out
             } else {
                 None
-            };
-            let _ = GlobalUnlock(handle);
-            out
+            }
         } else {
             None
         };
@@ -43,22 +55,6 @@ pub(super) fn read_clipboard_unicode() -> Option<String> {
 }
 
 pub(super) fn write_clipboard_unicode(text: &str) {
-    const CF_UNICODETEXT: u32 = 13;
-    const GMEM_MOVEABLE: u32 = 0x0002;
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
-        fn EmptyClipboard() -> i32;
-        fn CloseClipboard() -> i32;
-        fn SetClipboardData(format: u32, hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
-        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
-        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
-        fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
     let bytes = wide.len() * std::mem::size_of::<u16>();
@@ -116,6 +112,17 @@ pub(super) fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(b, _)| b)
         .unwrap_or(s.len())
+}
+
+pub(super) fn mask_secret_display(val: &str) -> String {
+    let char_count = val.chars().count();
+    if char_count > 6 {
+        let head = &val[..char_to_byte(val, 3)];
+        let tail = &val[char_to_byte(val, char_count - 3)..];
+        format!("{head}••••{tail}")
+    } else {
+        val.to_string()
+    }
 }
 
 pub(super) fn text_selection_range(caret: usize, anchor: usize, len: usize) -> (usize, usize) {
@@ -284,5 +291,14 @@ mod tests {
 
         let local_path = "  C:\\Users\\My Name\\日程.ics\r\n";
         assert_eq!(sanitize_paste_text(local_path, true), "C:\\Users\\My Name\\日程.ics");
+    }
+
+    #[test]
+    fn mask_secret_display_handles_ascii_and_cjk_without_utf8_panic() {
+        assert_eq!(mask_secret_display("123456"), "123456");
+        assert_eq!(mask_secret_display("abcdef123"), "abc••••123");
+        assert_eq!(mask_secret_display("中文密钥测试"), "中文密钥测试");
+        assert_eq!(mask_secret_display("这是中文密钥测试值"), "这是中••••测试值");
+        assert_eq!(mask_secret_display("a中b文c密d钥"), "a中b••••密d钥");
     }
 }

@@ -473,6 +473,7 @@ pub struct IslandWindow {
     renderer: IslandRenderer,
     font_gen: u32,
     liquid_glass: LiquidGlassEngine,
+    liquid_glass_tick_cache: Option<(Instant, RECT, Rect, f32, f32)>,
     toast_comet: ToastCometRenderer,
     weather_vfx: WeatherVfxEngine,
     capture_excluded: bool,
@@ -492,6 +493,8 @@ pub struct IslandWindow {
     pub is_visible: bool,
     fullscreen_blocked: bool,
     fullscreen_last_checked: Option<Instant>,
+    game_mode_active: bool,
+    game_mode_detector: crate::desktop::GameModeDetector,
     topmost_last_checked: Option<Instant>,
     passthrough_ex_style_active: bool,
     passthrough_hovered: bool,
@@ -766,6 +769,7 @@ impl IslandWindow {
                 renderer,
                 font_gen: crate::gfx::ui_font_generation(),
                 liquid_glass: LiquidGlassEngine::new(),
+                liquid_glass_tick_cache: None,
                 toast_comet: ToastCometRenderer::new(),
                 weather_vfx: WeatherVfxEngine::new(),
                 capture_excluded,
@@ -783,6 +787,8 @@ impl IslandWindow {
                 is_visible: false,
                 fullscreen_blocked: false,
                 fullscreen_last_checked: None,
+                game_mode_active: false,
+                game_mode_detector: crate::desktop::GameModeDetector::default(),
                 topmost_last_checked: None,
                 passthrough_ex_style_active: cfg.mouse_passthrough,
                 passthrough_hovered: false,
@@ -1356,21 +1362,49 @@ impl IslandWindow {
         }
     }
 
+    fn effective_mouse_passthrough(&self, cfg: &AppConfig) -> bool { cfg.mouse_passthrough || self.game_mode_active }
+    pub fn refresh_fullscreen_immediate(&mut self, cfg: &AppConfig) { self.fullscreen_last_checked = None; self.refresh_fullscreen(cfg); }
+
+    fn reset_pointer_interaction(&mut self) {
+        if self.dragging_seek {
+            unsafe { let _ = ReleaseCapture(); }
+            self.dragging_seek = false;
+        }
+        self.seek_preview = None;
+        self.hover_target = HitTarget::None;
+        self.pressed_target = HitTarget::None;
+        self.pointer_inside_pill = false;
+        self.hover_enter_at = None;
+        self.hover_leave_at = None;
+        self.expand_hover_bridge = None;
+        self.collapse_cursor_anchor = None;
+        self.set_expanded(false);
+    }
+
     pub fn refresh_fullscreen(&mut self, cfg: &AppConfig) {
+        use crate::config::FullscreenBehavior as FB;
         let now = Instant::now();
-        let blocked = if !cfg.hide_in_fullscreen {
-            self.fullscreen_last_checked = None;
-            false
+        let (blocked, game_active) = if cfg.fullscreen_behavior == FB::Off {
+            self.fullscreen_last_checked = None; self.game_mode_detector.clear_cache(); (false, false)
         } else if self.fullscreen_last_checked.is_none_or(|last| now - last >= Duration::from_millis(200)) {
             self.fullscreen_last_checked = Some(now);
-            crate::desktop::fullscreen_on_island_monitor(self.hwnd)
-        } else {
-            return;
-        };
-        if blocked != self.fullscreen_blocked {
-            self.fullscreen_blocked = blocked;
+            match cfg.fullscreen_behavior {
+                FB::HideAll => { self.game_mode_detector.clear_cache(); (crate::desktop::fullscreen_on_island_monitor(self.hwnd), false) }
+                FB::GameMode => (false, self.game_mode_detector.is_game_active(self.hwnd, &cfg.game_mode_processes)),
+                FB::Off => (false, false),
+            }
+        } else { return; };
+        if blocked != self.fullscreen_blocked { self.fullscreen_blocked = blocked; self.dirty = true; }
+        if game_active != self.game_mode_active {
+            self.game_mode_active = game_active;
+            if game_active {
+                self.reset_pointer_interaction();
+            }
+            let (exe, reason) = self.game_mode_detector.last_match();
+            logger::info("ISLAND", &if game_active { format!("Game mode passthrough activated (exe={exe}, reason={reason})") } else { "Game mode passthrough deactivated".into() });
             self.dirty = true;
         }
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
     }
 
     pub fn wants_audio(&self, cfg: &AppConfig, media: &MediaSnapshot) -> bool {
@@ -1426,21 +1460,7 @@ impl IslandWindow {
         }
         self.passthrough_ex_style_active = enabled;
         if enabled {
-            if self.dragging_seek {
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-            }
-            self.dragging_seek = false;
-            self.seek_preview = None;
-            self.hover_target = HitTarget::None;
-            self.pressed_target = HitTarget::None;
-            self.pointer_inside_pill = false;
-            self.hover_enter_at = None;
-            self.hover_leave_at = None;
-            self.expand_hover_bridge = None;
-            self.collapse_cursor_anchor = None;
-            self.set_expanded(false);
+            self.reset_pointer_interaction();
         } else {
             self.passthrough_hovered = false;
             self.passthrough_target = 1.0;
@@ -1459,6 +1479,7 @@ impl IslandWindow {
     pub fn poll_liquid_glass(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         self.sync_capture_exclusion(cfg);
         if cfg.material != GlassMaterial::LiquidGlass || !self.is_visible {
+            self.liquid_glass_tick_cache = None;
             if self.liquid_glass.is_active() {
                 self.liquid_glass.release_resources();
                 gpu.trim_gpu_memory();
@@ -1466,17 +1487,33 @@ impl IslandWindow {
             return;
         }
         if self.passthrough_fade <= 0.001 && self.passthrough_target <= 0.001 {
+            self.liquid_glass_tick_cache = None;
             return;
         }
+        let mut win_rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut win_rect) }.is_err() {
+            self.liquid_glass_tick_cache = None;
+            return;
+        }
+        let style = LiquidGlassStyle::from_config(cfg);
+        let pill = self.renderer.layout.pill;
         if self.liquid_glass.poll_desktop_backdrop(
             gpu,
-            self.hwnd,
+            win_rect,
             self.dpi,
-            self.renderer.layout.pill,
+            pill,
+            style.refraction_strength,
         ) == BackdropUpdate::Updated
         {
             self.dirty = true;
         }
+        self.liquid_glass_tick_cache = Some((
+            Instant::now(),
+            win_rect,
+            pill,
+            style.refraction_strength,
+            self.dpi,
+        ));
     }
 
     fn apply_config_visibility(&mut self, cfg: &AppConfig, media: &MediaSnapshot) {
@@ -1489,23 +1526,11 @@ impl IslandWindow {
             self.is_visible = should_show;
             self.dirty = true;
             if !should_show {
-                if self.dragging_seek {
-                    unsafe { let _ = ReleaseCapture(); }
-                }
-                self.dragging_seek = false;
-                self.seek_preview = None;
-                self.hover_target = HitTarget::None;
-                self.pressed_target = HitTarget::None;
-                self.pointer_inside_pill = false;
+                self.reset_pointer_interaction();
                 self.passthrough_hovered = false;
                 self.passthrough_target = 1.0;
                 self.passthrough_fade = 1.0;
                 self.composition.set_root_opacity(1.0);
-                self.set_expanded(false);
-                self.hover_enter_at = None;
-                self.hover_leave_at = None;
-                self.expand_hover_bridge = None;
-                self.collapse_cursor_anchor = None;
                 self.last_cursor_screen = None;
                 self.renderer.release_hidden_surfaces();
                 self.liquid_glass.release_resources();
@@ -1554,6 +1579,9 @@ impl IslandWindow {
     }
 
     pub fn on_display_change(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
+        self.liquid_glass_tick_cache = None;
+        self.liquid_glass.reset_duplicator(gpu);
+        self.widget_monitor.on_display_change();
         self.sync_target_monitor(gpu, cfg, true);
     }
 
@@ -1609,6 +1637,8 @@ impl IslandWindow {
     }
 
     fn reposition_on_active_monitor(&mut self) {
+        self.liquid_glass_tick_cache = None;
+        self.liquid_glass.reset_retry_backoff();
         self.monitor_w_px = self.active_monitor.width();
         self.dirty = true;
         let scale = self.dpi / 96.0;
@@ -1721,6 +1751,7 @@ impl IslandWindow {
 
     pub fn release_cold_caches(&mut self) {
         self.renderer.release_cold_caches();
+        self.weather_vfx.release_resources();
     }
     fn is_morph_active(&self) -> bool {
         self.width_spring.is_active(0.05)
@@ -1797,6 +1828,7 @@ impl IslandWindow {
                 return;
             };
             self.renderer.release_transient_blur_surfaces();
+            self.liquid_glass_tick_cache = None;
             self.liquid_glass.release_swap_chain_target();
             self.toast_comet.release_swap_chain_target();
             self.weather_vfx.release_swap_chain_target();
@@ -1885,7 +1917,7 @@ impl IslandWindow {
     }
 
     pub fn poll_cursor(&mut self, cfg: &AppConfig) {
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         if !self.is_visible {
             return;
         }
@@ -1970,6 +2002,7 @@ impl IslandWindow {
             self.passthrough_target = 1.0;
             self.dirty = true;
         }
+        if self.game_mode_active { return; }
 
         if self.active_banner.is_some() {
             self.hover_enter_at = None;
@@ -3013,7 +3046,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         self.refresh_fullscreen(cfg);
-        self.sync_mouse_passthrough_style(cfg.mouse_passthrough);
+        self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         self.apply_scale(gpu, cfg);
         if self.needs_gpu_recovery {
             return;
@@ -3634,19 +3667,27 @@ impl IslandWindow {
             || self.dragging_seek
             || toast_comet_active
             || clock_realtime_active;
+        let weather_ready = {
+            let ws = &self.widget_monitor.snapshot().weather;
+            ws.valid && !ws.needs_key
+        };
         let weather_vfx_active = !side_mode
             && self.expanded
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
-            && self.motion_enabled;
-        let ambient_playing = (media.has_session
+            && weather_ready
+            && self.motion_enabled
+            && self.active_toast.is_none()
+            && self.active_banner.is_none()
+            && !(self.passthrough_fade <= 0.01 && self.passthrough_target <= 0.01);
+        let non_weather_ambient = (media.has_session
             && media.is_playing
             && (cfg.show_visualizer
                 || (lyric_lane_visible && self.lyric_karaoke_scan.is_some())
                 || (self.expanded && media.has_timeline())))
             || self.xiaoyu.is_visible()
-            || side_scroll_active
-            || weather_vfx_active;
+            || side_scroll_active;
+        let ambient_playing = non_weather_ambient || weather_vfx_active;
 
         let canvas_shrink_due = self
             .canvas_shrink_eligible_at
@@ -3835,28 +3876,67 @@ impl IslandWindow {
         self.sync_capture_exclusion(cfg);
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
             if passthrough_opacity <= 0.001 {
+                self.liquid_glass_tick_cache = None;
                 false
             } else {
-                let _ = self
-                    .liquid_glass
-                    .poll_desktop_backdrop(gpu, self.hwnd, self.dpi, pill);
+                let style = LiquidGlassStyle::from_config(cfg);
+                let cached = self
+                    .liquid_glass_tick_cache
+                    .take()
+                    .filter(|(at, _, _, _, _)| at.elapsed() < Duration::from_millis(2));
+                let win_rect =
+                    if let Some((_, wr, cached_pill, cached_refract, cached_dpi)) = cached {
+                        let same_pill = (cached_pill.x - pill.x).abs() < 0.01
+                            && (cached_pill.y - pill.y).abs() < 0.01
+                            && (cached_pill.w - pill.w).abs() < 0.01
+                            && (cached_pill.h - pill.h).abs() < 0.01;
+                        let same_refract =
+                            (cached_refract - style.refraction_strength).abs() < 1e-4;
+                        let same_dpi = (cached_dpi - self.dpi).abs() < 0.01;
+                        if !same_pill || !same_refract || !same_dpi {
+                        let _ = self.liquid_glass.poll_desktop_backdrop(
+                            gpu,
+                            wr,
+                            self.dpi,
+                            pill,
+                            style.refraction_strength,
+                        );
+                    }
+                    Some(wr)
+                } else {
+                    let mut wr = RECT::default();
+                    if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
+                        let _ = self.liquid_glass.poll_desktop_backdrop(
+                            gpu,
+                            wr,
+                            self.dpi,
+                            pill,
+                            style.refraction_strength,
+                        );
+                        Some(wr)
+                    } else {
+                        None
+                    }
+                };
+                let win_origin = win_rect.map(|r| (r.left, r.top)).unwrap_or((0, 0));
                 let target_px = unsafe { self.target_bitmap.GetPixelSize() };
                 unsafe { self.dc.SetTarget(None) };
                 let drew = self.liquid_glass.render_to_swap_chain(
                     gpu,
                     &self.swap_chain,
-                    self.hwnd,
+                    win_origin,
                     target_px.width,
                     target_px.height,
                     self.dpi,
                     pill,
                     corner_r,
-                    LiquidGlassStyle::from_config(cfg),
+                    style,
                 );
                 unsafe { self.dc.SetTarget(&self.target_bitmap) };
                 drew
             }
         } else {
+            self.liquid_glass_tick_cache = None;
             if self.liquid_glass.is_active() {
                 self.liquid_glass.release_resources();
                 gpu.trim_gpu_memory();
@@ -3907,71 +3987,123 @@ impl IslandWindow {
             None
         };
 
-        self.renderer.render(
-            gpu,
-            &self.dc,
-            &self.target_bitmap,
-            if side_mode {
-                self.composition.clips_side_outline()
-            } else {
-                self.composition.clips_pill()
-            },
-            self.composition.acrylic_available(),
-            cfg,
-            displayed_media,
-            spectrum_levels,
-            pill,
-            corner_r,
-            morph_t,
-            widget_base_w,
-            self.widget_monitor.snapshot(),
-            widget_anim_frame,
-            standalone_widgets,
-            displayed_target,
-            if self.active_toast.is_none() && self.active_banner.is_none() {
-                expanded_page_nav(
-                    cfg,
-                    displayed_media,
-                    side_mode,
-                    standalone_widgets,
-                    displayed_target,
-                )
-            } else {
-                (false, false)
-            },
-            self.clipboard_filter,
-            self.clipboard_cat_pos.value,
-            self.clipboard_cat_alpha.value,
-            self.clipboard_scroll,
-            self.battery_scroll,
-            self.calendar_view_mode,
-            self.calendar_view_ym,
-            self.calendar_selected_ymd,
-            self.calendar_scroll,
-            self.clock_tab,
-            self.clock_scroll,
-            self.clock_city_picker,
-            self.clock_alarm_editor.as_ref(),
-            self.file_relay_scroll,
-            self.created_at.elapsed().as_secs_f32(),
-            self.cover_transition,
-            self.track_blur_pulse,
-            allow_blur,
-            self.hover_target,
-            self.pressed_target,
-            self.seek_preview,
-            self.active_toast.as_ref(),
-            self.active_banner.as_ref(),
-            self.pager.slide_spring.value,
-            self.pager.opacity * self.banner_opacity,
-            self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0-self.banner_opacity } else { 0.0 }),
-            lyric_render,
-            xiaoyu_frame.as_ref(),
-            expanded_width,
-            side_shape,
-            self.side_outline.as_ref().map(|(_, geometry)| geometry),
-            liquid_glass_prepass,
-        );
+        let on_weather_card = !side_mode && self.active_toast.is_none() && self.active_banner.is_none()
+            && morph_t > 0.42
+            && displayed_target == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
+            && weather_ready;
+        let weather_card_visible = on_weather_card && passthrough_opacity > 0.01;
+        let weather_vfx_intensity = if weather_card_visible && self.motion_enabled {
+            let mf = ((morph_t - 0.42) / 0.48).clamp(0.0, 1.0);
+            (mf * mf * (3.0 - 2.0 * mf) * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
+        } else { 0.0 };
+        let anim_time = self.created_at.elapsed().as_secs_f32();
+        let weather_vfx_state = (weather_card_visible && self.motion_enabled)
+            .then(|| self.renderer.step_weather_vfx(&self.widget_monitor.snapshot().weather, dt));
+        let (weather_sr_mins, weather_ss_mins, weather_utc_off) = {
+            let ws = &self.widget_monitor.snapshot().weather;
+            (ws.sunrise_mins.unwrap_or(360.0), ws.sunset_mins.unwrap_or(1080.0), ws.utc_offset_secs)
+        };
+        let use_weather_gpu_bg = weather_vfx_intensity > 0.01 && !cfg.performance_mode;
+        let weather_target_px = if use_weather_gpu_bg { unsafe { self.target_bitmap.GetPixelSize() } } else { Default::default() };
+        let is_dark_eff = cfg.is_dark_effective();
+        let weather_pass_params = weather_vfx_state.map(|(f, to, b, s, env)| {
+            crate::weather_vfx::gpu::WeatherPassParams {
+                canvas_w: weather_target_px.width,
+                canvas_h: weather_target_px.height,
+                dpi: self.dpi,
+                pill_dip: pill,
+                corner_r_dip: corner_r,
+                anim_time,
+                intensity: weather_vfx_intensity,
+                is_dark: is_dark_eff,
+                from: f,
+                to,
+                blend: b,
+                surface: s,
+                env,
+                sunrise_mins: weather_sr_mins,
+                sunset_mins: weather_ss_mins,
+                utc_offset_secs: weather_utc_off,
+            }
+        });
+        {
+            let (swap_chain, weather_vfx) = (&self.swap_chain, &mut self.weather_vfx);
+            let mut bg_fn = |bg_pill: Rect| -> bool {
+                weather_pass_params.is_some_and(|mut params| {
+                    params.pill_dip = bg_pill;
+                    weather_vfx.render_background_to_swap_chain(gpu, swap_chain, &params)
+                })
+            };
+            let weather_bg_hook: Option<&mut dyn FnMut(Rect) -> bool> = if use_weather_gpu_bg { Some(&mut bg_fn) } else { None };
+
+            self.renderer.render(
+                gpu,
+                &self.dc,
+                &self.target_bitmap,
+                if side_mode {
+                    self.composition.clips_side_outline()
+                } else {
+                    self.composition.clips_pill()
+                },
+                self.composition.acrylic_available(),
+                cfg,
+                displayed_media,
+                spectrum_levels,
+                pill,
+                corner_r,
+                morph_t,
+                widget_base_w,
+                self.widget_monitor.snapshot(),
+                widget_anim_frame,
+                standalone_widgets,
+                displayed_target,
+                if self.active_toast.is_none() && self.active_banner.is_none() {
+                    expanded_page_nav(
+                        cfg,
+                        displayed_media,
+                        side_mode,
+                        standalone_widgets,
+                        displayed_target,
+                    )
+                } else {
+                    (false, false)
+                },
+                self.clipboard_filter,
+                self.clipboard_cat_pos.value,
+                self.clipboard_cat_alpha.value,
+                self.clipboard_scroll,
+                self.battery_scroll,
+                self.calendar_view_mode,
+                self.calendar_view_ym,
+                self.calendar_selected_ymd,
+                self.calendar_scroll,
+                self.clock_tab,
+                self.clock_scroll,
+                self.clock_city_picker,
+                self.clock_alarm_editor.as_ref(),
+                self.file_relay_scroll,
+                anim_time,
+                self.cover_transition,
+                self.track_blur_pulse,
+                allow_blur,
+                self.hover_target,
+                self.pressed_target,
+                self.seek_preview,
+                self.active_toast.as_ref(),
+                self.active_banner.as_ref(),
+                self.pager.slide_spring.value,
+                self.pager.opacity * self.banner_opacity,
+                self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0 - self.banner_opacity } else { 0.0 }),
+                lyric_render,
+                xiaoyu_frame.as_ref(),
+                expanded_width,
+                side_shape,
+                self.side_outline.as_ref().map(|(_, geometry)| geometry),
+                liquid_glass_prepass,
+                self.motion_enabled,
+                weather_bg_hook,
+            );
+        }
 
         if !side_mode && passthrough_opacity > 0.001 {
             if let Some(progress) = toast_comet_progress {
@@ -3987,55 +4119,30 @@ impl IslandWindow {
                         pill,
                         corner_r,
                         progress,
-                        cfg.is_dark_effective(),
-                        self.created_at.elapsed().as_secs_f32(),
+                        is_dark_eff,
+                        anim_time,
                     );
                     unsafe { self.dc.SetTarget(&self.target_bitmap) };
                 }
             }
         }
 
-        let weather_vfx_intensity = if !side_mode
-            && self.motion_enabled
-            && self.active_toast.is_none()
-            && self.active_banner.is_none()
-            && passthrough_opacity > 0.01
-            && displayed_target
-                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
-            && morph_t > 0.25
-        {
-            let mf = ((morph_t - 0.25) / 0.55).clamp(0.0, 1.0);
-            let smooth_mf = mf * mf * (3.0 - 2.0 * mf);
-            (smooth_mf * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
+        if use_weather_gpu_bg {
+            if let Some(params) = weather_pass_params.as_ref() {
+                if crate::weather_vfx::needs_refraction_postpass(params.from, params.to, params.blend, params.surface) {
+                    unsafe { self.dc.SetTarget(None) };
+                    let _ = self.weather_vfx.render_foreground_refraction_to_swap_chain(gpu, &self.swap_chain, params);
+                    unsafe { self.dc.SetTarget(&self.target_bitmap) };
+                } else if self.weather_vfx.release_refraction_copy() {
+                    gpu.trim_gpu_memory();
+                }
+            }
         } else {
-            0.0
-        };
-        if weather_vfx_intensity > 0.01 {
-            let weather_snap = &self.widget_monitor.snapshot().weather;
-            let vfx_scene = crate::weather_vfx::WeatherScene::from_weather_data(
-                weather_snap.icon,
-                &weather_snap.condition,
-                weather_snap.is_day,
-                weather_snap.wind_kmh,
-            );
-            let target_px = unsafe { self.target_bitmap.GetPixelSize() };
-            unsafe { self.dc.SetTarget(None) };
-            let _ = self.weather_vfx.apply_to_swap_chain(
-                gpu,
-                &self.swap_chain,
-                target_px.width,
-                target_px.height,
-                self.dpi,
-                pill,
-                corner_r,
-                self.created_at.elapsed().as_secs_f32(),
-                weather_vfx_intensity,
-                cfg.is_dark_effective(),
-                vfx_scene,
-            );
-            unsafe { self.dc.SetTarget(&self.target_bitmap) };
-        } else if self.weather_vfx.is_active() {
-            self.weather_vfx.release_resources();
+            if self.weather_vfx.has_transient_targets() {
+                self.weather_vfx.release_transient_targets();
+                gpu.trim_gpu_memory();
+            }
+            if !on_weather_card { self.renderer.reset_weather_vfx_transition(); }
         }
         if let Some(wr) = {
             let mut r = RECT::default();
@@ -4134,9 +4241,14 @@ impl IslandWindow {
             }
         }
 
+        let weather_high_fps = weather_vfx_active && !cfg.performance_mode
+            && self.renderer.weather_vfx_needs_high_fps(&self.widget_monitor.snapshot().weather);
+        let weather_only_steady = weather_vfx_active && !fast_animating && !non_weather_ambient && !weather_high_fps;
         let ambient_ms = (1000 / self.active_monitor.refresh_hz.clamp(24, 60)).max(16);
         let timer_ms = match (cfg.performance_mode, fast_animating, ambient_playing) {
+            (true, false, true) if weather_only_steady => 50,
             (true, true, _) | (true, _, true) => 33,
+            (false, false, true) if weather_only_steady => 40,
             (false, false, true) => ambient_ms,
             _ => 0,
         };
@@ -4144,8 +4256,19 @@ impl IslandWindow {
     }
 
     fn trim_if_idle(&mut self, gpu: &GpuContext) {
+        let mut need_trim = false;
         if self.trim_after.is_some_and(|deadline| Instant::now() >= deadline) {
             self.trim_after = None;
+            need_trim = true;
+        }
+        let on_weather = self.expanded
+            && self.expanded_target
+                == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather);
+        if !on_weather && self.weather_vfx.is_active() {
+            self.weather_vfx.release_resources();
+            need_trim = true;
+        }
+        if need_trim {
             gpu.trim_gpu_memory();
         }
     }

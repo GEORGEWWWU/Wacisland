@@ -71,28 +71,6 @@ float blend_lum(float3 c) {
     return dot(c, float3(0.3, 0.59, 0.11));
 }
 
-float3 set_lum(float3 c, float l) {
-    float3 x = c + (l - blend_lum(c));
-    float lx = blend_lum(x);
-    float lo = min(min(x.r, x.g), x.b);
-    float hi = max(max(x.r, x.g), x.b);
-    if (lo < 0.0) {
-        x = lx + (x - lx) * lx / max(lx - lo, 1e-5);
-    }
-    if (hi > 1.0) {
-        x = lx + (x - lx) * (1.0 - lx) / max(hi - lx, 1e-5);
-    }
-    return x;
-}
-
-float3 tone(float3 c, float4 a, float4 b) {
-    float3 x = min(c + a.x, float3(1.0, 1.0, 1.0));
-    x = lerp(x, set_lum(x, a.y), a.z);
-    x = lerp(x, float3(1.0, 1.0, 1.0), a.w);
-    x = lerp(x, min(x, float3(b.x, b.x, b.x)), b.y);
-    return x;
-}
-
 // Squircle bevel h(t) = (1 - (1 - t)^4)^(1/4): Apple's soft flat-to-curve profile.
 float bevel_slope(float t) {
     float u = 1.0 - t;
@@ -188,7 +166,7 @@ float4 fs_glass(float4 pos : SV_Position) : SV_Target {
 
     // HDR scRGB (linear, 1.0 = 80 nits): normalize once after dispersion merge, preserve hue
     // on true HDR highlights (> 1.0), then encode to sRGB for our SDR swap chain.
-    if (has_backdrop > 0.5 && light_offset.y > 0.0) {
+    if (light_offset.y > 0.0) {
         float3 lin = max(col, 0.0) * light_offset.y;
         lin /= max(max(lin.r, max(lin.g, lin.b)), 1.0);
         float3 lo = lin * 12.92;

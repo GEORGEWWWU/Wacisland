@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
 
 use crate::config::LyricSource;
 
@@ -19,9 +19,9 @@ extern "system" {
     ) -> i32;
 }
 
-pub fn to_simplified_chinese(s: &str) -> String {
+pub fn to_simplified_chinese(s: &str) -> Cow<'_, str> {
     if !s.chars().any(is_cjk_ideograph) {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     const LOCALE_ZH_CN: [u16; 6] = [b'z' as u16, b'h' as u16, b'-' as u16, b'C' as u16, b'N' as u16, 0];
     const STACK_CAP: usize = 128;
@@ -35,21 +35,25 @@ pub fn to_simplified_chinese(s: &str) -> String {
         if n > 0 {
             let w = map(&src_buf[..n], &mut dst_buf);
             if w > 0 && (w as usize) <= STACK_CAP {
-                return String::from_utf16_lossy(&dst_buf[..w as usize]);
+                return Cow::Owned(String::from_utf16_lossy(&dst_buf[..w as usize]));
             }
         }
     }
     let src: Vec<u16> = s.encode_utf16().collect();
     if src.is_empty() || src.len() > i32::MAX as usize {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     let needed = map(&src, &mut []);
     if needed <= 0 {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     let mut dst = vec![0u16; needed as usize];
     let w = map(&src, &mut dst);
-    if w <= 0 || (w as usize) > dst.len() { s.to_string() } else { String::from_utf16_lossy(&dst[..w as usize]) }
+    if w <= 0 || (w as usize) > dst.len() {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(String::from_utf16_lossy(&dst[..w as usize]))
+    }
 }
 
 fn is_cjk_ideograph(c: char) -> bool {
@@ -79,13 +83,13 @@ pub(crate) struct CachedPairQuery {
     pub mixed_cjk_latin: bool,
     pub is_chinese_title: bool,
     pub version_title_lower: String,
-    pub artist_tokens: HashSet<String>,
+    pub artist_tokens: Vec<String>,
 }
 
 impl CachedPairQuery {
     fn build(title: &str, artist: &str) -> Self {
-        let simplified_title = to_simplified_chinese(title);
-        let simplified_artist = to_simplified_chinese(artist);
+        let simplified_title = to_simplified_chinese(title).into_owned();
+        let simplified_artist = to_simplified_chinese(artist).into_owned();
         let norm_title = normalize_simplified_token(&simplified_title);
         let stripped_simp = strip_parenthetical(&simplified_title);
         let norm_stripped_title = normalize_simplified_token(&stripped_simp);
@@ -158,285 +162,83 @@ pub struct CandidateMeta {
     pub duration_secs: Option<f64>,
 }
 
+const EXACT_PLACEHOLDER_ARTISTS: &[&str] = &[
+    "edge", "chrome", "firefox", "microsoft edge", "google chrome", "mozilla firefox",
+];
+
 const PLACEHOLDER_ARTISTS: &[&str] = &[
-    "edge",
-    "chrome",
-    "firefox",
-    "potplayer",
-    "bilibili",
-    "哔哩哔哩",
-    "网易云",
-    "云音乐",
-    "qq音乐",
-    "qq 音乐",
-    "qqmusic",
-    "酷狗",
-    "kugou",
-    "酷我",
-    "kuwo",
-    "虾米",
-    "咪咕",
-    "汽水音乐",
-    "spotify",
-    "apple music",
-    "itunes",
-    "youtube music",
-    "soundcloud",
-    "系统媒体",
+    "potplayer", "bilibili", "哔哩哔哩", "网易云", "云音乐", "qq音乐", "qq 音乐", "qqmusic",
+    "酷狗", "kugou", "酷我", "kuwo", "虾米", "咪咕", "汽水音乐", "spotify", "apple music",
+    "itunes", "youtube music", "soundcloud", "系统媒体",
 ];
 
 const BROWSER_VIDEO_SUFFIXES: &[&str] = &[
-    "-稍后再看-哔哩哔哩视频",
-    "- 稍后再看 - 哔哩哔哩视频",
-    "-哔哩哔哩视频",
-    "- 哔哩哔哩视频",
-    "_哔哩哔哩bilibili",
-    "_哔哩哔哩_bilibili",
-    "_bilibili",
-    "- YouTube Music",
-    "- YouTube",
-    "- 哔哩哔哩",
-    "-哔哩哔哩",
-    "-电视剧-高清完整正版视频在线观看-优酷",
-    "-电影-高清完整正版视频在线观看-优酷",
-    "-综艺-高清完整正版视频在线观看-优酷",
-    "-动漫-高清完整正版视频在线观看-优酷",
+    "-稍后再看-哔哩哔哩视频", "- 稍后再看 - 哔哩哔哩视频", "-哔哩哔哩视频", "- 哔哩哔哩视频",
+    "_哔哩哔哩bilibili", "_哔哩哔哩_bilibili", "_bilibili", "- YouTube Music", "- YouTube",
+    "- 哔哩哔哩", "-哔哩哔哩",
+    "-电视剧-高清完整正版视频在线观看-优酷", "-电影-高清完整正版视频在线观看-优酷",
+    "-综艺-高清完整正版视频在线观看-优酷", "-动漫-高清完整正版视频在线观看-优酷",
 ];
 
 const VERSION_MARKERS: &[&str] = &[
-    "live",
-    "现场",
-    "演唱会",
-    "音乐会",
-    "remix",
-    "混音",
-    "伴奏",
-    "纯音乐",
-    "instrumental",
-    "karaoke",
-    "钢琴曲",
-    "吉他曲",
-    "弹唱",
-    "翻唱",
-    "cover",
-    "原唱",
-    "独唱",
-    "合唱",
-    "片段",
-    "慢摇",
-    "0.8x",
-    "1.2x",
-    "dj",
-    "钢琴版",
-    "吉他版",
-    "纯音乐版",
-    "伴奏版",
-    "dj版",
-    "慢摇版",
-    "翻唱版",
-    "女声版",
-    "男声版",
-    "童声版",
-    "加速版",
-    "降调版",
-    "升调版",
-    "消音版",
-    "铃声版",
-    "live版",
-    "现场版",
-    "弹唱版",
-    "戏腔版",
-    "唢呐版",
-    "二胡版",
-    "古筝版",
-    "八音盒",
-    "music box",
-    "sped up",
-    "slowed",
-    "nightcore",
-    "acoustic",
+    "live", "现场", "演唱会", "音乐会", "remix", "混音", "伴奏", "纯音乐", "instrumental",
+    "karaoke", "钢琴曲", "吉他曲", "弹唱", "翻唱", "cover", "原唱", "独唱", "合唱", "片段",
+    "慢摇", "0.8x", "1.2x", "dj", "钢琴版", "吉他版", "女声版", "男声版", "童声版",
+    "加速版", "降调版", "升调版", "消音版", "铃声版", "戏腔版", "唢呐版", "二胡版",
+    "古筝版", "八音盒", "music box", "sped up", "slowed", "nightcore", "acoustic",
 ];
 
 const MUSIC_PLAYER_ALLOWLIST: &[&str] = &[
-    "cloudmusic",
-    "netease",
-    "163music",
-    "qqmusic",
-    "kugou",
-    "kuwo",
-    "soda",
-    "qishui",
-    "汽水",
-    "migu",
-    "spotify",
-    "applemusic",
-    "apple.music",
-    "itunes",
-    "cider",
-    "youtubemusic",
-    "youtube music",
-    "ytmusic",
-    "lx-music",
-    "lxmusic",
-    "yesplaymusic",
-    "saltplayer",
-    "musicfree",
-    "listen1",
-    "alger",
-    "moekoe",
-    "foobar",
-    "musicbee",
-    "aimp",
-    "winamp",
-    "dopamine",
-    "mediamonkey",
-    "tidal",
-    "deezer",
-    "qobuz",
-    "amazonmusic",
-    "soundcloud",
-    "groove",
-    "zunemusic",
-    "roon",
+    "cloudmusic", "netease", "163music", "qqmusic", "kugou", "kuwo", "soda", "qishui", "汽水",
+    "migu", "spotify", "applemusic", "apple.music", "itunes", "cider", "youtubemusic",
+    "youtube music", "ytmusic", "lx-music", "lxmusic", "yesplaymusic", "saltplayer", "musicfree",
+    "listen1", "alger", "moekoe", "foobar", "musicbee", "aimp", "winamp", "dopamine",
+    "mediamonkey", "tidal", "deezer", "qobuz", "amazonmusic", "soundcloud", "groove",
+    "zunemusic", "roon",
 ];
 
 const BROWSER_EXE_STEMS: &[&str] = &[
-    "chrome",
-    "chromium",
-    "msedge",
-    "edge",
-    "firefox",
-    "brave",
-    "vivaldi",
-    "opera",
-    "opera_gx",
-    "operagx",
-    "arc",
-    "zen",
-    "zen_browser",
-    "waterfox",
-    "floorp",
-    "librewolf",
-    "thorium",
-    "360chrome",
-    "qqbrowser",
-];
-
-const BROWSER_EXE_PREFIXES: &[&str] = &[
-    "chrome",
-    "chromium",
-    "msedge",
-    "firefox",
-    "brave",
-    "vivaldi",
-    "opera",
+    "chrome", "chromium", "msedge", "firefox", "brave", "vivaldi", "opera",
+    "edge", "opera_gx", "operagx", "arc", "zen", "zen_browser", "waterfox", "floorp",
+    "librewolf", "thorium", "360chrome", "qqbrowser",
 ];
 
 const BROWSER_AUMID_FRAGMENTS: &[&str] = &[
-    "msedge",
-    "microsoftedge",
-    "google.chrome",
-    "mozilla.firefox",
-    "bravesoftware",
-    "operasoftware",
-    "operagx",
-    "operastable",
-    "thebrowsercompany.arc",
-    "zen_browser",
-    "zenbrowser",
-    "zen-browser",
-];
-
-const BROWSER_AUMID_EXACT_TOKENS: &[&str] = &[
-    "chrome",
-    "chromium",
-    "msedge",
-    "firefox",
-    "brave",
-    "vivaldi",
+    "msedge", "microsoftedge", "google.chrome", "mozilla.firefox", "bravesoftware",
+    "operasoftware", "operagx", "operastable", "thebrowsercompany.arc", "zen_browser",
+    "zenbrowser", "zen-browser",
 ];
 
 const MEDIA_CHANNEL_KEYWORDS: &[&str] = &[
-    "频道",
-    "唱片",
-    "音乐",
-    "music",
-    "records",
-    "entertainment",
-    "studio",
-    "tv",
-    "media",
-    "vevo",
-    "娱乐",
-    "影音",
-    "传媒",
-    "电台",
-    "歌会",
-    "first take",
-    "字幕",
-    "翻译",
-    "搬运",
-    "clips",
-    "channel",
-    "iqiyi",
-    "爱奇艺",
-    "潮综艺",
-    "综艺",
-    "精选",
-    "卫视",
-    "芒果tv",
-    "腾讯视频",
-    "优酷",
-    "哔哩哔哩",
-    "get the",
-    "官方频道",
-    "音乐现场",
-    "音乐台",
-    "歌单",
-    "晚会",
-    "variety",
+    "频道", "唱片", "音乐", "music", "records", "entertainment", "studio", "tv", "media",
+    "vevo", "娱乐", "影音", "传媒", "电台", "歌会", "first take", "字幕", "翻译", "搬运",
+    "clips", "channel", "iqiyi", "爱奇艺", "潮综艺", "综艺", "精选", "卫视", "芒果tv",
+    "腾讯视频", "优酷", "哔哩哔哩", "get the", "官方频道", "音乐现场", "音乐台", "歌单",
+    "晚会", "variety",
 ];
 
-const BROWSER_NOISE_PAREN_TAGS: &[&str] = &[
-    "official music video",
-    "official mv",
-    "official video",
-    "official audio",
-    "official lyric video",
-    "lyric video",
-    "lyrics",
-    "music video",
-    "mv",
-    "m/v",
-    "4k",
-    "4k珍藏",
-    "4k修复",
-    "4k60fps",
-    "1080p",
+const CONCERT_STAGE_KEYWORDS: &[&str] = &["演唱会", "音乐会", "音乐节", "演奏会", "歌会", "舞台"];
+
+const SHOW_EVENT_KEYWORDS: &[&str] = &["晚会", "春晚", "歌会", "音乐节", "演唱会", "巡演", "综艺"];
+
+const BROWSER_TRAILING_NOISE: &[&str] = &[
+    "official music video", "official lyric video", "official video", "official audio",
+    "official mv", "music video", "lyric video", "m/v", "mv", "clip",
+];
+
+const BROWSER_NOISE_EXTRA_TAGS: &[&str] = &[
+    "lyrics", "4k", "4k珍藏", "4k修复", "4k60fps", "1080p",
     "hd", "hi-res", "hires", "hi res", "flac", "mp3", "hq",
     "完整版", "动态歌词", "歌词版", "歌词", "纯享", "纯享版",
     "官方mv", "官方版", "无损", "无损音质", "高音质", "母带", "杜比",
     "高清修复", "高码率", "人声", "纯人声", "熟肉", "歌切", "歌回",
-    "歌回切片", "歌曲切片", "clip", "shorts", "visualizer", "audio", "pv",
+    "歌回切片", "歌曲切片", "shorts", "visualizer", "audio", "pv",
 ];
 
 const NON_SONG_SLICE_KEYWORDS: &[&str] = &[
     "杂谈", "聊天", "切片", "破防", "攻略", "开箱", "测评", "评测", "吐槽",
     "回放", "录播", "实况", "日常", "vlog", "吃播", "搞笑", "名场面", "整活",
     "联机", "通关", "速通", "教程", "教学", "科普", "解说",
-];
-
-const BROWSER_TRAILING_NOISE: &[&str] = &[
-    "official music video",
-    "official lyric video",
-    "official video",
-    "official audio",
-    "official mv",
-    "music video",
-    "lyric video",
-    "m/v",
-    "mv",
-    "clip",
 ];
 
 pub fn is_browser_app(app_id: &str) -> bool {
@@ -450,7 +252,7 @@ pub fn is_browser_app(app_id: &str) -> bool {
         if BROWSER_EXE_STEMS.contains(&stem) {
             return true;
         }
-        return BROWSER_EXE_PREFIXES.iter().any(|&prefix| {
+        return BROWSER_EXE_STEMS[..7].iter().any(|&prefix| {
             stem.strip_prefix(prefix).is_some_and(|rest| {
                 !rest.is_empty()
                     && (rest.starts_with('-')
@@ -471,60 +273,32 @@ pub fn is_browser_app(app_id: &str) -> bool {
 
     lower
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| !tok.is_empty() && BROWSER_AUMID_EXACT_TOKENS.contains(&tok))
+        .any(|tok| !tok.is_empty() && BROWSER_EXE_STEMS[..6].contains(&tok))
 }
 
-pub fn is_browser_non_song_duration(app_id: &str, duration_secs: f64) -> bool {
-    is_browser_app(app_id)
-        && duration_secs.is_finite()
+pub(crate) fn is_non_song_duration(duration_secs: f64) -> bool {
+    duration_secs.is_finite()
         && duration_secs > 1.0
         && (duration_secs < 40.0 || duration_secs > 900.0)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn is_browser_non_song_duration(app_id: &str, duration_secs: f64) -> bool {
+    is_browser_app(app_id) && is_non_song_duration(duration_secs)
+}
+
 const NON_MUSIC_APP_BLACKLIST: &[&str] = &[
-    "bilibili",
-    "potplayer",
-    "vlc",
-    "mpv",
-    "mpc-hc",
-    "mpc-be",
-    "kmplayer",
-    "gomplayer",
-    "kodi",
-    "douyin",
-    "iqiyi",
-    "youku",
-    "qqlive",
-    "tencentvideo",
-    "mango",
-    "mgtv",
-    "netflix",
-    "primevideo",
-    "disney",
-    "riot",
-    "steam",
-    "epicgames",
-    "battle.net",
-    "wegame",
-    "obs64",
-    "obs32",
-    "jianying",
-    "capcut",
-    "premiere",
-    "davinci",
-    "discord",
-    "wechat",
-    "telegram",
-    "zoom",
-    "teams",
-    "dingtalk",
-    "feishu",
-    "lark",
-    "slack",
+    "bilibili", "potplayer", "vlc", "mpv", "mpc-hc", "mpc-be", "kmplayer", "gomplayer", "kodi",
+    "douyin", "iqiyi", "youku", "qqlive", "tencentvideo", "mango", "mgtv", "netflix",
+    "primevideo", "disney", "riot", "steam", "epicgames", "battle.net", "wegame", "obs64",
+    "obs32", "jianying", "capcut", "premiere", "davinci", "discord", "wechat", "telegram",
+    "zoom", "teams", "dingtalk", "feishu", "lark", "slack",
 ];
 
-pub fn is_eligible_for_lyrics_with_duration(
+pub(crate) fn is_eligible_for_lyrics_inner(
     app_id: &str,
+    is_browser: bool,
     title: &str,
     artist: &str,
     duration_secs: f64,
@@ -540,13 +314,23 @@ pub fn is_eligible_for_lyrics_with_duration(
     if MUSIC_PLAYER_ALLOWLIST.iter().any(|k| app_lower.contains(k)) {
         return true;
     }
-    if is_browser_app(&app_lower) {
-        if is_browser_non_song_duration(&app_lower, duration_secs) {
+    if is_browser {
+        if is_non_song_duration(duration_secs) {
             return false;
         }
         return !is_likely_non_music_browser_item(t, artist.trim(), duration_secs);
     }
     !NON_MUSIC_APP_BLACKLIST.iter().any(|k| app_lower.contains(k))
+}
+
+#[cfg(test)]
+pub fn is_eligible_for_lyrics_with_duration(
+    app_id: &str,
+    title: &str,
+    artist: &str,
+    duration_secs: f64,
+) -> bool {
+    is_eligible_for_lyrics_inner(app_id, is_browser_app(app_id), title, artist, duration_secs)
 }
 
 #[cfg(test)]
@@ -641,22 +425,10 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
                 return true;
             }
         }
-        let has_concert_context = [
-            "演唱会",
-            "音乐会",
-            "音乐节",
-            "演奏会",
-            "歌会",
-            "舞台",
-            "现场版",
-            "live版",
-            "unplugged",
-            "concert",
-            "session",
-            "ryman",
-        ]
-        .iter()
-        .any(|k| t_simp.contains(k));
+        let has_concert_context = CONCERT_STAGE_KEYWORDS.iter().any(|k| t_simp.contains(k))
+            || ["现场版", "live版", "unplugged", "concert", "session", "ryman"]
+                .iter()
+                .any(|k| t_simp.contains(k));
         if !has_music_signal && !has_concert_context {
             let trimmed_t = t_simp.trim();
             let starts_with_live_tag = [
@@ -675,14 +447,7 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
     }
 
     for marker in [
-        "!dc",
-        "!魔储",
-        "!giveaway",
-        "!gearup",
-        "24/7 rerun",
-        "#shorts",
-        "开台",
-        "直播中",
+        "!dc", "!魔储", "!giveaway", "!gearup", "24/7 rerun", "#shorts", "开台", "直播中",
     ] {
         if t_simp.contains(marker) || a_simp.contains(marker) {
             return true;
@@ -690,22 +455,10 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
     }
 
     if t_simp.contains("实况") || a_simp.contains("实况") {
-        let is_music_performance = [
-            "演唱会",
-            "音乐会",
-            "音乐节",
-            "演奏会",
-            "歌会",
-            "舞台",
-            "交响",
-            "live",
-            "mv",
-            "music",
-            "《",
-            "〈",
-        ]
-        .iter()
-        .any(|k| t_simp.contains(k) || a_simp.contains(k));
+        let is_music_performance = CONCERT_STAGE_KEYWORDS
+            .iter()
+            .chain(["交响", "live", "mv", "music", "《", "〈"].iter())
+            .any(|k| t_simp.contains(k) || a_simp.contains(k));
         if !is_music_performance {
             return true;
         }
@@ -724,10 +477,9 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
 
     if !has_music_signal && !has_quote_brackets {
         if let Some((tag_inner, _)) = strip_leading_square_bracket(t_simp.trim()) {
-            const NON_MUSIC_LEADING_TAGS: &[&str] = &[
-                "杂谈", "搞笑", "搞笑切片", "切片", "游戏", "攻略", "测评", "开箱", "日常", "vlog",
-            ];
-            if NON_MUSIC_LEADING_TAGS.contains(&tag_inner) {
+            if matches!(tag_inner, "游戏" | "搞笑切片")
+                || NON_SONG_SLICE_KEYWORDS.contains(&tag_inner)
+            {
                 return true;
             }
         }
@@ -738,9 +490,10 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
 
 #[cfg(test)]
 pub fn build_track_query(title: &str, artist: &str, album: &str, duration_secs: f64) -> TrackQuery {
-    build_track_query_for_app("", title, artist, album, duration_secs)
+    build_track_query_inner(false, title, artist, album, duration_secs)
 }
 
+#[cfg(test)]
 pub fn build_track_query_for_app(
     app_id: &str,
     title: &str,
@@ -748,7 +501,16 @@ pub fn build_track_query_for_app(
     album: &str,
     duration_secs: f64,
 ) -> TrackQuery {
-    let is_browser = is_browser_app(app_id);
+    build_track_query_inner(is_browser_app(app_id), title, artist, album, duration_secs)
+}
+
+pub(crate) fn build_track_query_inner(
+    is_browser: bool,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+) -> TrackQuery {
     let mut raw_title = title.trim();
     for prefix in ["正在播放: ", "正在播放：", "Now Playing: ", "Playing: "] {
         if let Some(stripped) = raw_title.strip_prefix(prefix) {
@@ -1078,7 +840,7 @@ fn is_browser_noise_tag_simp(simp_lower: &str) -> bool {
     if simp_lower.is_empty() {
         return true;
     }
-    if BROWSER_NOISE_PAREN_TAGS.iter().any(|t| simp_lower == *t) {
+    if BROWSER_TRAILING_NOISE.contains(&simp_lower) || BROWSER_NOISE_EXTRA_TAGS.contains(&simp_lower) {
         return true;
     }
     let has_version_keep = ["live", "remix", "feat", "ft.", "acoustic", "现场", "翻唱"]
@@ -1179,55 +941,14 @@ fn looks_like_descriptive_prefix_simp(raw: &str, simp: &str) -> bool {
         return true;
     }
     const DESCRIPTIVE_PHRASES: &[&str] = &[
-        "时候",
-        "听听",
-        "路上",
-        "单曲循环",
-        "这首",
-        "一首",
-        "运镜",
-        "百万",
-        "开口跪",
-        "燃爆",
-        "全场",
-        "头皮发麻",
-        "泪目",
-        "神级",
-        "宝藏",
-        "推荐",
-        "必听",
-        "太好听",
-        "好听到",
-        "循环",
-        "翻唱",
-        "弹唱",
-        "纯享",
-        "合集",
-        "盘点",
-        "剪辑",
-        "混剪",
-        "卡点",
-        "踩点",
-        "高燃",
-        "治愈",
-        "伤感",
-        "催泪",
-        "怀旧",
-        "经典老歌",
-        "下班",
-        "深夜",
-        "晚安",
-        "开车",
-        "车载",
-        "晚会",
-        "春晚",
-        "歌会",
-        "音乐节",
-        "演唱会",
-        "巡演",
-        "综艺",
+        "时候", "听听", "路上", "单曲循环", "这首", "一首", "运镜", "百万", "开口跪", "燃爆",
+        "全场", "头皮发麻", "泪目", "神级", "宝藏", "推荐", "必听", "太好听", "好听到", "循环",
+        "翻唱", "弹唱", "纯享", "合集", "盘点", "剪辑", "混剪", "卡点", "踩点", "高燃", "治愈",
+        "伤感", "催泪", "怀旧", "经典老歌", "下班", "深夜", "晚安", "开车", "车载",
     ];
-    if DESCRIPTIVE_PHRASES.iter().any(|p| simp.contains(p)) {
+    if DESCRIPTIVE_PHRASES.iter().any(|p| simp.contains(p))
+        || SHOW_EVENT_KEYWORDS.iter().any(|p| simp.contains(p))
+    {
         return true;
     }
     if !has_collab_separator(raw) {
@@ -1475,9 +1196,9 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
         for sep in seps {
             let pos = if ascii_ci { rfind_ascii_ignore_case(title, sep) } else { title.rfind(sep) };
             if let Some(p) = pos {
-                let (l, r) = (title[..p].trim(), title[p + sep.len()..].trim());
-                if !l.is_empty() && (1..=25).contains(&r.chars().count()) {
-                    return Some((l.len(), r));
+                let (l_end, r) = (title[..p].trim_end(), title[p + sep.len()..].trim());
+                if !l_end.trim_start().is_empty() && (1..=25).contains(&r.chars().count()) {
+                    return Some((l_end.len(), r));
                 }
             }
         }
@@ -1499,16 +1220,20 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
         title.truncate(new_len);
     }
     if ends_with_ascii_ignore_case(title, " cover") || ends_with_ascii_ignore_case(title, "/cover") {
-        let l = title[..title.len() - 6].trim();
-        if !l.is_empty() {
+        let l_end = title[..title.len() - 6].trim_end();
+        if !l_end.trim_start().is_empty() {
             ann.is_cover = true;
-            let new_len = l.len();
+            let new_len = l_end.len();
             title.truncate(new_len);
         }
-    } else if let Some(l) = title.strip_suffix(" 翻唱").or_else(|| title.strip_suffix("/翻唱")).map(str::trim) {
-        if !l.is_empty() {
+    } else if let Some(l_end) = title
+        .strip_suffix(" 翻唱")
+        .or_else(|| title.strip_suffix("/翻唱"))
+        .map(str::trim_end)
+    {
+        if !l_end.trim_start().is_empty() {
             ann.is_cover = true;
-            let new_len = l.len();
+            let new_len = l_end.len();
             title.truncate(new_len);
         }
     }
@@ -1591,36 +1316,13 @@ fn looks_like_version_or_collab_bracket_simp(simp: &str) -> bool {
         return true;
     }
     const COLLAB_OR_VERSION_TAGS: &[&str] = &[
-        "feat",
-        "ft.",
-        "ft ",
-        "with ",
-        "remix",
-        "remaster",
-        "version",
-        "ver.",
-        "acoustic",
-        "instrumental",
-        "karaoke",
-        "cover",
-        "live",
-        "edit",
-        "demo",
-        "extended",
-        "sped up",
-        "slowed",
-        "nightcore",
-        "explicit",
-        "prod.",
-        "ncs release",
-        "ost",
+        "feat", "ft.", "ft ", "with ", "remaster", "version", "ver.", "edit", "demo", "extended",
+        "explicit", "prod.", "ncs release", "ost",
+        // 保留不易误判长词的连写括号匹配，短词（如 live/cover）继续走严格词边界
+        "remix", "acoustic", "instrumental", "karaoke", "nightcore",
     ];
-    if COLLAB_OR_VERSION_TAGS.iter().any(|k| simp.contains(k)) {
-        return true;
-    }
-    VERSION_MARKERS
-        .iter()
-        .any(|m| contains_marker(&simp, m))
+    COLLAB_OR_VERSION_TAGS.iter().any(|k| simp.contains(k))
+        || VERSION_MARKERS.iter().any(|m| contains_marker(simp, m))
 }
 
 fn contains_four_digit_year(s: &str) -> bool {
@@ -1655,28 +1357,28 @@ fn looks_like_stream_date_or_tag(s: &str) -> bool {
             && (s.as_bytes()[2].is_ascii_digit() || s.as_bytes()[2] == b' '))
 }
 
-fn has_collab_separator(s: &str) -> bool {
-    if s.contains(['/', '、', '&', '×', '+']) {
-        return true;
-    }
-    if !s.contains(['X', 'x']) {
+fn is_collab_x_at(s: &str, byte_idx: usize) -> bool {
+    let b = s.as_bytes()[byte_idx];
+    if b != b'X' && b != b'x' {
         return false;
     }
-    let chars: Vec<char> = s.chars().collect();
-    for (idx, &ch) in chars.iter().enumerate() {
-        if (ch == 'X' || ch == 'x') && idx > 0 && idx + 1 < chars.len() {
-            let prev = chars[idx - 1];
-            let next = chars[idx + 1];
-            if (prev.is_whitespace() && next.is_whitespace())
-                || (is_cjk_ideograph(prev) && is_cjk_ideograph(next))
-                || (ch == 'X' && idx >= 2 && is_cjk_ideograph(next))
-                || (ch == 'X' && is_cjk_ideograph(prev) && next.is_ascii_uppercase())
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let Some(prev) = s[..byte_idx].chars().next_back() else {
+        return false;
+    };
+    let Some(next) = s[byte_idx + 1..].chars().next() else {
+        return false;
+    };
+    (prev.is_whitespace() && next.is_whitespace())
+        || (is_cjk_ideograph(prev) && is_cjk_ideograph(next))
+        || (b == b'X' && s[..byte_idx].chars().nth_back(1).is_some() && is_cjk_ideograph(next))
+        || (b == b'X' && is_cjk_ideograph(prev) && next.is_ascii_uppercase())
+}
+
+fn has_collab_separator(s: &str) -> bool {
+    s.contains(['/', '、', '&', '×', '+'])
+        || s.bytes()
+            .enumerate()
+            .any(|(i, b)| (b == b'X' || b == b'x') && is_collab_x_at(s, i))
 }
 
 fn looks_like_event_or_show_segment(s: &str) -> bool {
@@ -1684,32 +1386,14 @@ fn looks_like_event_or_show_segment(s: &str) -> bool {
 }
 
 fn looks_like_event_or_show_segment_simp(simp: &str) -> bool {
-    if contains_four_digit_year(simp) {
-        return true;
-    }
-    [
-        "晚会",
-        "春晚",
-        "歌会",
-        "音乐节",
-        "演唱会",
-        "巡演",
-        "综艺",
-        "卫视",
-        "跨年",
-        "中秋",
-        "盛典",
-        "声生不息",
-        "好声音",
-        "新说唱",
-        "全开麦",
-        "直拍",
-        "纯享",
-        "精选",
-        "完整版",
-    ]
-    .iter()
-    .any(|k| simp.contains(k))
+    contains_four_digit_year(simp)
+        || SHOW_EVENT_KEYWORDS.iter().any(|k| simp.contains(k))
+        || [
+            "卫视", "跨年", "中秋", "盛典", "声生不息", "好声音", "新说唱", "全开麦", "直拍",
+            "纯享", "精选", "完整版",
+        ]
+        .iter()
+        .any(|k| simp.contains(k))
 }
 
 fn strip_segment_trailing_noise(seg: &str) -> String {
@@ -1719,21 +1403,8 @@ fn strip_segment_trailing_noise(seg: &str) -> String {
     loop {
         let mut changed = false;
         for suffix in [
-            "官方mv",
-            "官方完整版",
-            "完整版",
-            "纯享版",
-            "纯享",
-            "动态歌词",
-            "歌词版",
-            "高音质",
-            "4k修复",
-            "4k珍藏",
-            "4k",
-            "无损",
-            "高清",
-            "official mv",
-            "mv",
+            "官方mv", "官方完整版", "完整版", "纯享版", "纯享", "动态歌词", "歌词版", "高音质",
+            "4k修复", "4k珍藏", "4k", "无损", "高清", "official mv", "mv",
         ] {
             let suffix_chars = suffix.chars().count();
             if simp_lower.ends_with(suffix) && cur_chars > suffix_chars {
@@ -1741,7 +1412,9 @@ fn strip_segment_trailing_noise(seg: &str) -> String {
                     let prefix = &cur[..byte_idx];
                     if prefix.chars().next_back().is_some_and(char::is_whitespace) {
                         cur = prefix.trim_end();
-                        simp_lower = to_simplified_chinese(cur).to_lowercase();
+                        let simp_cut = simp_lower.len() - suffix.len();
+                        let new_simp_len = simp_lower[..simp_cut].trim_end().len();
+                        simp_lower.truncate(new_simp_len);
                         cur_chars = cur.chars().count();
                         changed = true;
                         break;
@@ -1761,15 +1434,30 @@ fn extract_artist_from_event_segment(seg: &str) -> Option<String> {
     if tokens.len() < 2 {
         return None;
     }
-    let kept: Vec<&str> = tokens
-        .into_iter()
-        .filter(|tok| {
-            let tok_simp = to_simplified_chinese(tok).to_lowercase();
-            !looks_like_event_or_show_segment_simp(&tok_simp)
-                && !is_browser_noise_tag_simp(&tok_simp)
-                && !is_likely_media_channel_simp(&tok_simp)
-        })
-        .collect();
+    let seg_simp = to_simplified_chinese(seg).to_lowercase();
+    let simp_tokens: Vec<&str> = seg_simp.split_whitespace().collect();
+    let kept: Vec<&str> = if simp_tokens.len() == tokens.len() {
+        tokens
+            .into_iter()
+            .zip(simp_tokens)
+            .filter(|(_, tok_simp)| {
+                !looks_like_event_or_show_segment_simp(tok_simp)
+                    && !is_browser_noise_tag_simp(tok_simp)
+                    && !is_likely_media_channel_simp(tok_simp)
+            })
+            .map(|(tok, _)| tok)
+            .collect()
+    } else {
+        tokens
+            .into_iter()
+            .filter(|tok| {
+                let tok_simp = to_simplified_chinese(tok).to_lowercase();
+                !looks_like_event_or_show_segment_simp(&tok_simp)
+                    && !is_browser_noise_tag_simp(&tok_simp)
+                    && !is_likely_media_channel_simp(&tok_simp)
+            })
+            .collect()
+    };
     if kept.is_empty() {
         return None;
     }
@@ -1844,7 +1532,11 @@ fn split_browser_pipe_title(
         }
     }
 
-    if looks_like_event_or_show_segment(&seg1) && !looks_like_event_or_show_segment(&seg0) {
+    let (e0, e1) = (
+        looks_like_event_or_show_segment(&seg0),
+        looks_like_event_or_show_segment(&seg1),
+    );
+    if e1 && !e0 {
         *clean_title = seg0.clone();
         if let Some(extracted_artist) = extract_artist_from_event_segment(&seg1) {
             if clean_artist.is_empty() || *artist_is_channel {
@@ -1861,7 +1553,7 @@ fn split_browser_pipe_title(
         return true;
     }
 
-    if looks_like_event_or_show_segment(&seg0) && !looks_like_event_or_show_segment(&seg1) {
+    if e0 && !e1 {
         *clean_title = seg1.clone();
         if let Some(seg2) = segs.get(2).filter(|s| !looks_like_event_or_show_segment(s) && !is_likely_media_channel(s)) {
             *clean_artist = clean_artist_or_keep(seg2);
@@ -1973,9 +1665,10 @@ pub fn clean_artist(artist: &str) -> String {
         return String::new();
     }
     let lower = trimmed.to_lowercase();
-    if PLACEHOLDER_ARTISTS
-        .iter()
-        .any(|p| lower == *p || (lower.len() <= 16 && lower.contains(*p)))
+    if EXACT_PLACEHOLDER_ARTISTS.contains(&lower.as_str())
+        || PLACEHOLDER_ARTISTS
+            .iter()
+            .any(|p| lower == *p || (lower.len() <= 16 && lower.contains(*p)))
     {
         return String::new();
     }
@@ -2022,7 +1715,7 @@ struct PreparedCandidate<'a> {
     norm_title: &'a str,
     norm_stripped_title: &'a str,
     version_title_lower: &'a str,
-    artist_tokens: &'a HashSet<String>,
+    artist_tokens: &'a [String],
     norm_album: &'a str,
     duration_secs: Option<f64>,
 }
@@ -2095,7 +1788,7 @@ fn score_candidate_pair(
         4
     } else if want_artists.is_empty() || cand_artists.is_empty() {
         10
-    } else if !want_artists.is_disjoint(cand_artists) {
+    } else if want_artists.iter().any(|w| cand_artists.iter().any(|c| c == w)) {
         28
     } else if has_partial_artist_overlap(want_artists, cand_artists) {
         20
@@ -2240,25 +1933,15 @@ pub fn normalize_token(s: &str) -> String {
 }
 
 fn split_collab_x_segments(part: &str) -> Vec<&str> {
-    let indices: Vec<(usize, char)> = part.char_indices().collect();
     let mut result = Vec::new();
     let mut start = 0usize;
-    for i in 0..indices.len() {
-        let (byte_idx, ch) = indices[i];
-        if (ch == 'X' || ch == 'x') && i > 0 && i + 1 < indices.len() {
-            let prev = indices[i - 1].1;
-            let next = indices[i + 1].1;
-            let is_collab_x = (prev.is_whitespace() && next.is_whitespace())
-                || (is_cjk_ideograph(prev) && is_cjk_ideograph(next))
-                || (ch == 'X' && i >= 2 && is_cjk_ideograph(next))
-                || (ch == 'X' && is_cjk_ideograph(prev) && next.is_ascii_uppercase());
-            if is_collab_x {
-                let seg = part[start..byte_idx].trim();
-                if !seg.is_empty() {
-                    result.push(seg);
-                }
-                start = byte_idx + ch.len_utf8();
+    for (byte_idx, b) in part.bytes().enumerate() {
+        if (b == b'X' || b == b'x') && is_collab_x_at(part, byte_idx) {
+            let seg = part[start..byte_idx].trim();
+            if !seg.is_empty() {
+                result.push(seg);
             }
+            start = byte_idx + 1;
         }
     }
     let tail = part[start..].trim();
@@ -2268,30 +1951,35 @@ fn split_collab_x_segments(part: &str) -> Vec<&str> {
     result
 }
 
-fn split_simplified_artists(simp: &str) -> HashSet<String> {
-    let mut set = HashSet::new();
+fn split_simplified_artists(simp: &str) -> Vec<String> {
+    fn push_unique(out: &mut Vec<String>, val: String) {
+        if !out.iter().any(|e| e == &val) {
+            out.push(val);
+        }
+    }
+    let mut out = Vec::new();
     for raw_part in simp.split(['/', '、', ',', '，', '&', '×', ';', '；', '|', '｜', '+']) {
         for part in split_collab_x_segments(raw_part) {
             let n = normalize_simplified_token(part);
             if !n.is_empty() {
-                set.insert(n);
+                push_unique(&mut out, n);
             }
             if has_mixed_cjk_and_latin(part) {
                 let cjk: String = part.chars().filter(|&c| is_cjk_ideograph(c)).collect();
                 if cjk.chars().count() >= 2 {
-                    set.insert(cjk);
+                    push_unique(&mut out, cjk);
                 }
                 let latin = extract_latin_only_token(part);
                 if latin.len() >= 2 {
-                    set.insert(latin);
+                    push_unique(&mut out, latin);
                 }
             }
         }
     }
-    set
+    out
 }
 
-fn has_partial_artist_overlap(a: &HashSet<String>, b: &HashSet<String>) -> bool {
+fn has_partial_artist_overlap(a: &[String], b: &[String]) -> bool {
     for x in a {
         if x.chars().count() < 2 {
             continue;
@@ -2319,34 +2007,41 @@ fn strip_parenthetical(s: &str) -> String {
     out
 }
 
-fn strip_collaboration_tags(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let close = match c {
-            '(' => Some(')'),
-            '（' => Some('）'),
-            '[' => Some(']'),
-            '【' => Some('】'),
-            '〖' => Some('〗'),
-            _ => None,
-        };
-        if let Some(close_ch) = close {
-            if let Some(rel) = chars[i + 1..].iter().position(|&x| x == close_ch) {
-                let end = i + 1 + rel;
-                let inner: String = chars[i + 1..end].iter().collect::<String>().to_lowercase();
-                if inner.contains("feat") || inner.contains("ft.") || inner.contains("with ") {
-                    i = end + 1;
+fn strip_collaboration_tags(s: &str) -> Cow<'_, str> {
+    if !s.contains(['(', '（', '[', '【', '〖']) {
+        return Cow::Borrowed(s);
+    }
+    let mut out: Option<String> = None;
+    let mut i = 0usize;
+    while let Some(c) = s[i..].chars().next() {
+        let next_i = i + c.len_utf8();
+        if let Some(close_ch) = closing_bracket(c) {
+            if let Some(rel) = s[next_i..].find(close_ch) {
+                let end = next_i + rel;
+                let inner = &s[next_i..end];
+                if contains_ascii_ignore_case(inner, "feat")
+                    || contains_ascii_ignore_case(inner, "ft.")
+                    || contains_ascii_ignore_case(inner, "with ")
+                {
+                    out.get_or_insert_with(|| {
+                        let mut buf = String::with_capacity(s.len());
+                        buf.push_str(&s[..i]);
+                        buf
+                    });
+                    i = end + close_ch.len_utf8();
                     continue;
                 }
             }
         }
-        out.push(c);
-        i += 1;
+        if let Some(ref mut buf) = out {
+            buf.push(c);
+        }
+        i = next_i;
     }
-    out
+    match out {
+        Some(buf) => Cow::Owned(buf),
+        None => Cow::Borrowed(s),
+    }
 }
 
 fn has_extra_version_marker_prepared(want_lower: &str, cand_lower: &str) -> bool {
@@ -2692,6 +2387,8 @@ mod tests {
         assert_eq!(q_remix.clean_artist, "Alan Walker");
         assert!(looks_like_stream_date_or_tag("2028 錄播"));
         assert!(looks_like_version_or_collab_bracket("feat. Drake"));
+        assert!(looks_like_version_or_collab_bracket("DJRemix"));
+        assert!(!looks_like_version_or_collab_bracket("Alive"));
 
         let q_short = build_track_query("爱", "小虎队", "", 220.0);
         let unrelated = CandidateMeta {
@@ -2916,5 +2613,31 @@ mod tests {
         let q_hollow = build_track_query_for_app("chrome.exe", "周旋（Hi-Res）〖折原露露〗", "折原露露", "", 220.0);
         assert!(score_candidate(&q_hollow, &cov_zx).unwrap_or(0) >= 85);
         assert!(score_candidate(&q_hollow, &bad_zx).is_none());
+    }
+
+    #[test]
+    fn fixes_leading_space_utf8_truncate_panic_and_clean_artist_false_positives() {
+        for (input, exp_title, exp_orig, exp_cov) in [
+            (" 晴天 / 原唱：周杰伦", " 晴天", Some("周杰伦"), None),
+            ("  周旋 / 翻唱：折原露露", "  周旋", None, Some("折原露露")),
+            (" 晴天 cover", " 晴天", None, None),
+            (" 晴天 翻唱", " 晴天", None, None),
+        ] {
+            let mut title = input.to_string();
+            let ann = extract_cover_and_original_annotations(&mut title);
+            assert_eq!(title, exp_title, "input={input}");
+            assert_eq!(ann.original_artist.as_deref(), exp_orig, "input={input}");
+            assert_eq!(ann.cover_artist.as_deref(), exp_cov, "input={input}");
+        }
+
+        assert_eq!(clean_artist("The Edge"), "The Edge");
+        assert_eq!(clean_artist("Chromeo"), "Chromeo");
+        assert_eq!(clean_artist("Firefox"), "");
+        assert_eq!(clean_artist("Edge"), "");
+        assert_eq!(clean_artist("Microsoft Edge"), "");
+        assert_eq!(clean_artist("Google Chrome"), "");
+
+        assert!(matches!(to_simplified_chinese("Midnight City"), Cow::Borrowed("Midnight City")));
+        assert_eq!(to_simplified_chinese("周杰倫"), "周杰伦");
     }
 }
