@@ -577,7 +577,6 @@ pub struct CalendarService {
     last_url: String,
     last_ics_fetch: Option<Instant>,
     last_revision: u64,
-    last_compact: String,
     last_minute_key: (i32, u8, u8, u16),
     last_ics_gen: u64,
     last_local_hash: u64,
@@ -604,7 +603,6 @@ impl CalendarService {
             last_url: String::new(),
             last_ics_fetch: None,
             last_revision: 0,
-            last_compact: String::new(),
             last_minute_key: (0, 0, 0, 0),
             last_ics_gen: 0,
             last_local_hash: 0,
@@ -663,18 +661,8 @@ impl CalendarService {
 
         let (compact_label, compact_suffix, has_upcoming) =
             compute_compact_status_indexed(&self.cached_index, y, m, d, now_min);
-        let compact_key = format!("{}|{}", compact_label, compact_suffix);
-
-        let changed = data_changed
-            || minute_key != self.last_minute_key
-            || compact_key != self.last_compact
-            || lang_en != self.last_lang_en;
         self.last_lang_en = lang_en;
-        if !changed {
-            return None;
-        }
         self.last_minute_key = minute_key;
-        self.last_compact = compact_key;
         self.last_revision = self.last_revision.wrapping_add(1).max(1);
 
         Some(CalendarSnapshot {
@@ -968,18 +956,13 @@ fn short_title(title: &str, max_chars: usize) -> String {
 fn insert_unique_ymd(v: &mut Vec<(i32, u8, u8)>, d: (i32, u8, u8)) { let i = v.partition_point(|x| x < &d); if v.get(i) != Some(&d) { v.insert(i, d); } }
 
 fn is_ics_kept_field_line(line: &str) -> bool {
+    const KEPT_KEYS: &[&str] = &[
+        "BEGIN", "END", "UID", "SUMMARY", "DTSTART", "DTEND",
+        "RECURRENCE-ID", "STATUS", "EXDATE", "RRULE",
+    ];
     let key_part = line.split_once(':').map_or(line, |(k, _)| k);
     let key = key_part.split(';').next().unwrap_or(key_part).trim();
-    key.eq_ignore_ascii_case("BEGIN")
-        || key.eq_ignore_ascii_case("END")
-        || key.eq_ignore_ascii_case("UID")
-        || key.eq_ignore_ascii_case("SUMMARY")
-        || key.eq_ignore_ascii_case("DTSTART")
-        || key.eq_ignore_ascii_case("DTEND")
-        || key.eq_ignore_ascii_case("RECURRENCE-ID")
-        || key.eq_ignore_ascii_case("STATUS")
-        || key.eq_ignore_ascii_case("EXDATE")
-        || key.eq_ignore_ascii_case("RRULE")
+    KEPT_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
 }
 
 fn push_capped_utf8(dst: &mut String, src: &str, max_bytes: usize) {
@@ -1149,7 +1132,7 @@ pub fn prune_ics_events(events: Vec<IcsEvent>, today: (i32, u8, u8)) -> Vec<IcsE
     let (today_days, cutoff) = (ymd_to_days(today.0, today.1, today.2), ymd_to_days(today.0, today.1, today.2) - ICS_PAST_RETENTION_DAYS);
     let mut active: Vec<(u64, IcsEvent)> = events.into_iter().filter_map(|ev| {
         let start = ymd_to_days(ev.year, ev.month, ev.day);
-        let max_end = estimate_ics_max_end_days(&ev, start);
+        let max_end = estimate_max_end_days(start, ev.span_days, ev.recurrence);
         if max_end.is_some_and(|e| e < cutoff) { return None; }
         let open_rec = ev.recurrence.is_some() && max_end.is_none_or(|d| d >= today_days);
         let dist = if open_rec { 0 } else if today_days < start { start - today_days } else { (today_days - max_end.unwrap_or(start)).max(0) };
@@ -1160,10 +1143,6 @@ pub fn prune_ics_events(events: Vec<IcsEvent>, today: (i32, u8, u8)) -> Vec<IcsE
         active.truncate(MAX_ICS_EVENTS);
     }
     active.into_iter().map(|(_, ev)| ev).collect()
-}
-
-fn estimate_ics_max_end_days(ev: &IcsEvent, start_days: i32) -> Option<i32> {
-    estimate_max_end_days(start_days, ev.span_days, ev.recurrence)
 }
 
 fn estimate_max_end_days(
@@ -1213,19 +1192,10 @@ fn parse_ics_dtstart(val: &str) -> Option<(i32, u8, u8, Option<u16>)> {
         let (mut ay, mut am, mut ad) = (y, m, d);
         if val.ends_with(['Z', 'z']) {
             total_min += local_tz_offset_minutes();
-            while total_min >= 1440 {
-                total_min -= 1440;
-                let next = add_days(ay, am, ad, 1);
-                ay = next.0;
-                am = next.1;
-                ad = next.2;
-            }
-            while total_min < 0 {
-                total_min += 1440;
-                let prev = add_days(ay, am, ad, -1);
-                ay = prev.0;
-                am = prev.1;
-                ad = prev.2;
+            let day_delta = total_min.div_euclid(1440);
+            total_min = total_min.rem_euclid(1440);
+            if day_delta != 0 {
+                (ay, am, ad) = add_days(ay, am, ad, day_delta);
             }
         }
         return Some((ay, am, ad, Some(total_min as u16)));

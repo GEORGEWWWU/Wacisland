@@ -1219,23 +1219,8 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
         ann.is_cover = true;
         title.truncate(new_len);
     }
-    if ends_with_ascii_ignore_case(title, " cover") || ends_with_ascii_ignore_case(title, "/cover") {
-        let l_end = title[..title.len() - 6].trim_end();
-        if !l_end.trim_start().is_empty() {
-            ann.is_cover = true;
-            let new_len = l_end.len();
-            title.truncate(new_len);
-        }
-    } else if let Some(l_end) = title
-        .strip_suffix(" 翻唱")
-        .or_else(|| title.strip_suffix("/翻唱"))
-        .map(str::trim_end)
-    {
-        if !l_end.trim_start().is_empty() {
-            ann.is_cover = true;
-            let new_len = l_end.len();
-            title.truncate(new_len);
-        }
+    if strip_cover_suffix(title) {
+        ann.is_cover = true;
     }
 
     if !ann.is_cover
@@ -1429,6 +1414,48 @@ fn strip_segment_trailing_noise(seg: &str) -> String {
     cur.to_string()
 }
 
+fn strip_cover_suffix(title: &mut String) -> bool {
+    let rest = if ends_with_ascii_ignore_case(title, " cover")
+        || ends_with_ascii_ignore_case(title, "/cover")
+    {
+        &title[..title.len() - 6]
+    } else if let Some(s) = title.strip_suffix(" 翻唱").or_else(|| title.strip_suffix("/翻唱")) {
+        s
+    } else {
+        return false;
+    };
+    let l_end = rest.trim_end();
+    if l_end.trim_start().is_empty() {
+        return false;
+    }
+    let new_len = l_end.len();
+    title.truncate(new_len);
+    true
+}
+
+/// 检查 (a, b) 哪一侧匹配已知艺人；返回 Some(true) 表示 a 为艺人（取 b 为歌名），Some(false) 表示 b 为艺人（取 a 为歌名）
+fn match_existing_artist_pair(
+    a: &str,
+    b: &str,
+    clean_artist: &str,
+    smtc_artist_norm: &str,
+) -> Option<bool> {
+    let owned_want_a;
+    let want_a = if !smtc_artist_norm.is_empty() {
+        smtc_artist_norm
+    } else {
+        owned_want_a = normalize_token(clean_artist);
+        owned_want_a.as_str()
+    };
+    if artist_norm_matches(&normalize_token(a), want_a) {
+        Some(true)
+    } else if artist_norm_matches(&normalize_token(b), want_a) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn extract_artist_from_event_segment(seg: &str) -> Option<String> {
     let tokens: Vec<&str> = seg.split_whitespace().collect();
     if tokens.len() < 2 {
@@ -1436,26 +1463,22 @@ fn extract_artist_from_event_segment(seg: &str) -> Option<String> {
     }
     let seg_simp = to_simplified_chinese(seg).to_lowercase();
     let simp_tokens: Vec<&str> = seg_simp.split_whitespace().collect();
+    let keep_token = |tok_simp: &str| {
+        !looks_like_event_or_show_segment_simp(tok_simp)
+            && !is_browser_noise_tag_simp(tok_simp)
+            && !is_likely_media_channel_simp(tok_simp)
+    };
     let kept: Vec<&str> = if simp_tokens.len() == tokens.len() {
         tokens
             .into_iter()
             .zip(simp_tokens)
-            .filter(|(_, tok_simp)| {
-                !looks_like_event_or_show_segment_simp(tok_simp)
-                    && !is_browser_noise_tag_simp(tok_simp)
-                    && !is_likely_media_channel_simp(tok_simp)
-            })
+            .filter(|(_, tok_simp)| keep_token(tok_simp))
             .map(|(tok, _)| tok)
             .collect()
     } else {
         tokens
             .into_iter()
-            .filter(|tok| {
-                let tok_simp = to_simplified_chinese(tok).to_lowercase();
-                !looks_like_event_or_show_segment_simp(&tok_simp)
-                    && !is_browser_noise_tag_simp(&tok_simp)
-                    && !is_likely_media_channel_simp(&tok_simp)
-            })
+            .filter(|tok| keep_token(&to_simplified_chinese(tok).to_lowercase()))
             .collect()
     };
     if kept.is_empty() {
@@ -1515,19 +1538,10 @@ fn split_browser_pipe_title(
     let seg1 = segs[1].clone();
 
     if !clean_artist.is_empty() && !*artist_is_channel {
-        let owned_want_a;
-        let want_a = if !smtc_artist_norm.is_empty() {
-            smtc_artist_norm
-        } else {
-            owned_want_a = normalize_token(clean_artist);
-            owned_want_a.as_str()
-        };
-        if artist_norm_matches(&normalize_token(&seg0), want_a) {
-            *clean_title = seg1;
-            return true;
-        }
-        if artist_norm_matches(&normalize_token(&seg1), want_a) {
-            *clean_title = seg0;
+        if let Some(a_is_artist) =
+            match_existing_artist_pair(&seg0, &seg1, clean_artist, smtc_artist_norm)
+        {
+            *clean_title = if a_is_artist { seg1 } else { seg0 };
             return true;
         }
     }
@@ -1623,17 +1637,10 @@ fn split_title_with_separators(
     let (l, r) = (l_raw.to_string(), r_raw.to_string());
 
     if !clean_artist.is_empty() && !*artist_is_channel {
-        let owned_want_a;
-        let want_a = if !smtc_artist_norm.is_empty() {
-            smtc_artist_norm
-        } else {
-            owned_want_a = normalize_token(clean_artist);
-            owned_want_a.as_str()
-        };
-        if artist_norm_matches(&normalize_token(&l), want_a) {
-            *clean_title = r;
-        } else if artist_norm_matches(&normalize_token(&r), want_a) {
-            *clean_title = l;
+        if let Some(a_is_artist) =
+            match_existing_artist_pair(&l, &r, clean_artist, smtc_artist_norm)
+        {
+            *clean_title = if a_is_artist { r } else { l };
         }
         return;
     }
@@ -2404,127 +2411,103 @@ mod tests {
 
     #[test]
     fn handles_real_world_iqiyi_up_prefix_and_fullwidth_pipe_titles() {
-        let q_iqiyi1 = build_track_query_for_app(
-            "chrome.exe",
-            "纯享：黄旭/杨和苏KeyNG《冠军相》| 2025新说唱",
-            "iQIYI 潮综艺 - Get the iQIYI APP",
-            "",
-            210.0,
-        );
-        assert_eq!(q_iqiyi1.clean_title, "冠军相");
-        assert_eq!(q_iqiyi1.clean_artist, "黄旭/杨和苏KeyNG");
-        let cand_iqiyi1 = CandidateMeta {
-            title: "冠军相".into(),
-            artist: "黄旭 / 杨和苏KeyNG".into(),
-            album: "".into(),
-            duration_secs: Some(210.0),
-        };
-        assert!(score_candidate(&q_iqiyi1, &cand_iqiyi1).unwrap_or(0) >= 85);
-
-        let q_iqiyi2 = build_track_query_for_app(
-            "chrome.exe",
-            "纯享丨TizzyT《Going Go 2022》",
-            "iQIYI 潮综艺 - Get the iQIYI APP",
-            "",
-            195.0,
-        );
-        assert_eq!(q_iqiyi2.clean_title, "Going Go 2022");
-        assert_eq!(q_iqiyi2.clean_artist, "TizzyT");
-
-        let q_up1 = build_track_query_for_app("chrome.exe", "乐哥百万运镜版《周旋》", "乐哥", "", 220.0);
-        assert_eq!(q_up1.clean_title, "周旋");
-        assert!(q_up1.clean_artist.is_empty());
-
-        let q_up2 = build_track_query_for_app(
-            "chrome.exe",
-            "下班路上是时候听听《没那么简单》",
-            "治愈歌单精选",
-            "",
-            308.0,
-        );
-        assert_eq!(q_up2.clean_title, "没那么简单");
-        let cand_simple = CandidateMeta {
-            title: "没那么简单".into(),
-            artist: "黄小琥".into(),
-            album: "".into(),
-            duration_secs: Some(308.0),
-        };
-        assert!(score_candidate(&q_up2, &cand_simple).unwrap_or(0) >= 65);
-
-        let q_up3 = build_track_query_for_app("chrome.exe", "思诺《画心》绝美翻唱片段", "思诺", "", 240.0);
-        assert_eq!(q_up3.clean_title, "画心");
-        assert_eq!(q_up3.alt_pairs, vec![("画心".into(), String::new())]);
-        let cand_huaxin = CandidateMeta {
-            title: "画心".into(),
-            artist: "张靓颖".into(),
-            album: "".into(),
-            duration_secs: Some(242.0),
-        };
-        assert!(score_candidate(&q_up3, &cand_huaxin).unwrap_or(0) >= 60);
-
-        let q_pipe1 = build_track_query_for_app(
-            "chrome.exe",
-            "若月亮没来｜宝石GemX王宇宙X杨宗纬｜2024中秋晚会",
-            "CCTV音乐频道",
-            "",
-            235.0,
-        );
-        assert_eq!(q_pipe1.clean_title, "若月亮没来");
-        let cand_moon = CandidateMeta {
-            title: "若月亮没来".into(),
-            artist: "王宇宙Leto / 乔浚丞".into(),
-            album: "".into(),
-            duration_secs: Some(235.0),
-        };
-        assert!(score_candidate(&q_pipe1, &cand_moon).unwrap_or(0) >= 80);
-
-        let q_pipe2 = build_track_query_for_app(
-            "chrome.exe",
-            "我们的歌 ｜2024湾区升明月晚会 王力宏",
-            "CCTV",
-            "",
-            245.0,
-        );
-        assert_eq!(q_pipe2.clean_title, "我们的歌");
-        assert_eq!(q_pipe2.clean_artist, "王力宏");
-        let cand_leehom = CandidateMeta {
-            title: "我们的歌".into(),
-            artist: "王力宏".into(),
-            album: "".into(),
-            duration_secs: Some(245.0),
-        };
-        assert!(score_candidate(&q_pipe2, &cand_leehom).unwrap_or(0) >= 85);
-
-        let q_pipe3 = build_track_query_for_app(
-            "chrome.exe",
-            "一生所爱｜李泉X古巨基｜声生不息",
-            "芒果TV音乐频道",
-            "",
-            270.0,
-        );
-        assert_eq!(q_pipe3.clean_title, "一生所爱");
-        let cand_love = CandidateMeta {
-            title: "一生所爱".into(),
-            artist: "古巨基 / 李泉".into(),
-            album: "".into(),
-            duration_secs: Some(270.0),
-        };
-        assert!(score_candidate(&q_pipe3, &cand_love).unwrap_or(0) >= 85);
-
-        let q_pipe4 = build_track_query_for_app(
-            "chrome.exe",
-            "薛之谦｜租购 官方MV",
-            "海蝶音乐",
-            "",
-            258.0,
-        );
-        let cand_joker = CandidateMeta {
-            title: "租购".into(),
-            artist: "薛之谦".into(),
-            album: "".into(),
-            duration_secs: Some(258.0),
-        };
-        assert!(score_candidate(&q_pipe4, &cand_joker).unwrap_or(0) >= 85);
+        for (raw_title, raw_artist, dur, exp_title, exp_artist, exp_alt, score_case) in [
+            (
+                "纯享：黄旭/杨和苏KeyNG《冠军相》| 2025新说唱",
+                "iQIYI 潮综艺 - Get the iQIYI APP",
+                210.0,
+                Some("冠军相"),
+                Some("黄旭/杨和苏KeyNG"),
+                None,
+                Some((cand("冠军相", "黄旭 / 杨和苏KeyNG", 210.0), 85)),
+            ),
+            (
+                "纯享丨TizzyT《Going Go 2022》",
+                "iQIYI 潮综艺 - Get the iQIYI APP",
+                195.0,
+                Some("Going Go 2022"),
+                Some("TizzyT"),
+                None,
+                None,
+            ),
+            (
+                "乐哥百万运镜版《周旋》",
+                "乐哥",
+                220.0,
+                Some("周旋"),
+                Some(""),
+                None,
+                None,
+            ),
+            (
+                "下班路上是时候听听《没那么简单》",
+                "治愈歌单精选",
+                308.0,
+                Some("没那么简单"),
+                None,
+                None,
+                Some((cand("没那么简单", "黄小琥", 308.0), 65)),
+            ),
+            (
+                "思诺《画心》绝美翻唱片段",
+                "思诺",
+                240.0,
+                Some("画心"),
+                None,
+                Some(("画心", "")),
+                Some((cand("画心", "张靓颖", 242.0), 60)),
+            ),
+            (
+                "若月亮没来｜宝石GemX王宇宙X杨宗纬｜2024中秋晚会",
+                "CCTV音乐频道",
+                235.0,
+                Some("若月亮没来"),
+                None,
+                None,
+                Some((cand("若月亮没来", "王宇宙Leto / 乔浚丞", 235.0), 80)),
+            ),
+            (
+                "我们的歌 ｜2024湾区升明月晚会 王力宏",
+                "CCTV",
+                245.0,
+                Some("我们的歌"),
+                Some("王力宏"),
+                None,
+                Some((cand("我们的歌", "王力宏", 245.0), 85)),
+            ),
+            (
+                "一生所爱｜李泉X古巨基｜声生不息",
+                "芒果TV音乐频道",
+                270.0,
+                Some("一生所爱"),
+                None,
+                None,
+                Some((cand("一生所爱", "古巨基 / 李泉", 270.0), 85)),
+            ),
+            (
+                "薛之谦｜租购 官方MV",
+                "海蝶音乐",
+                258.0,
+                None,
+                None,
+                None,
+                Some((cand("租购", "薛之谦", 258.0), 85)),
+            ),
+        ] {
+            let q = build_track_query_for_app("chrome.exe", raw_title, raw_artist, "", dur);
+            if let Some(t) = exp_title {
+                assert_eq!(q.clean_title, t, "{raw_title}");
+            }
+            if let Some(a) = exp_artist {
+                assert_eq!(q.clean_artist, a, "{raw_title}");
+            }
+            if let Some((at, aa)) = exp_alt {
+                assert_eq!(q.alt_pairs, vec![(at.into(), aa.into())], "{raw_title}");
+            }
+            if let Some((c, min_score)) = score_case {
+                assert!(score_candidate(&q, &c).unwrap_or(0) >= min_score, "{raw_title}");
+            }
+        }
     }
 
     fn cand(title: &str, artist: &str, dur: f64) -> CandidateMeta {

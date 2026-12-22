@@ -414,9 +414,7 @@ fn apply_prev_hour_scene(
     prev_recorded_at: &mut Option<Instant>,
     now: Instant,
 ) {
-    let sc = |d: &WeatherData| {
-        crate::weather_vfx::WeatherScene::from_weather_data(d.icon, &d.condition, d.is_day, d.wind_kmh)
-    };
+    let sc = crate::weather_vfx::WeatherScene::from_data;
     if new_data.prev_hour_scene.is_some() {
         *prev_recorded_at = Some(now);
         return;
@@ -1101,7 +1099,6 @@ fn fetch_open_meteo(
     );
     Ok(WeatherData {
         valid: true,
-        fetched_at: None,
         city: city.to_string(),
         condition: cond.to_string(),
         icon,
@@ -1115,15 +1112,14 @@ fn fetch_open_meteo(
         temp_max_c,
         temp_min_c,
         pressure_hpa,
-        visibility_km: None,
         hourly,
         daily,
         status_note: format_updated_status_note(city, cond, temp),
-        needs_key: false,
         sunrise_mins,
         sunset_mins,
         utc_offset_secs,
         prev_hour_scene: resolved_prev_scene,
+        ..Default::default()
     })
 }
 
@@ -1202,12 +1198,11 @@ fn fetch_qweather(
     // 優先自和風 obsTime / updateTime 解析真實時區偏移，失敗才退回經度估算
     let utc_offset_secs = [now.get("obsTime"), v.get("updateTime")].into_iter().flatten()
         .filter_map(Value::as_str).find_map(parse_iso_tz_offset_secs)
-        .or_else(|| Some((lon / 15.0).round() as i32 * 3600));
+        .or_else(|| Some(lon_to_tz_secs(lon)));
     let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, utc_offset_secs, None, None);
 
     Ok(WeatherData {
         valid: true,
-        fetched_at: None,
         city: city.to_string(),
         condition: text.to_string(),
         icon,
@@ -1218,18 +1213,13 @@ fn fetch_qweather(
         wind_kmh: wind,
         wind_dir,
         wind_dir_deg,
-        temp_max_c: None,
-        temp_min_c: None,
         pressure_hpa,
         visibility_km,
-        hourly: Vec::new(),
-        daily: Vec::new(),
         status_note: format_updated_status_note(city, text, temp),
-        needs_key: false,
         sunrise_mins,
         sunset_mins,
         utc_offset_secs,
-        prev_hour_scene: None,
+        ..Default::default()
     })
 }
 
@@ -1304,14 +1294,13 @@ fn fetch_openweathermap(
     let icon = zh_condition_to_icon(cond, is_day);
 
     let tz_sun = v.get("timezone").and_then(Value::as_i64).map(|x| x as i32)
-        .unwrap_or_else(|| (lon / 15.0).round() as i32 * 3600);
+        .unwrap_or_else(|| lon_to_tz_secs(lon));
     let utc_offset_secs = Some(tz_sun);
     let sm = |k: &str| v.get("sys")?.get(k)?.as_i64().filter(|&u| u > 0).map(|u| unix_to_local_mins(u, tz_sun));
     let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, utc_offset_secs, sm("sunrise"), sm("sunset"));
 
     Ok(WeatherData {
         valid: true,
-        fetched_at: None,
         city: city.to_string(),
         condition: cond.to_string(),
         icon,
@@ -1326,14 +1315,11 @@ fn fetch_openweathermap(
         temp_min_c,
         pressure_hpa,
         visibility_km,
-        hourly: Vec::new(),
-        daily: Vec::new(),
         status_note: format_updated_status_note(city, cond, temp),
-        needs_key: false,
         sunrise_mins,
         sunset_mins,
         utc_offset_secs,
-        prev_hour_scene: None,
+        ..Default::default()
     })
 }
 
@@ -1486,6 +1472,7 @@ fn parse_iso_tz_offset_secs(iso: &str) -> Option<i32> {
     (hh <= 14 && mm < 60 && total <= 14 * 3600).then_some(if tp.as_bytes()[idx] == b'-' { -total } else { total })
 }
 
+#[inline] fn lon_to_tz_secs(lon: f64) -> i32 { (lon / 15.0).round() as i32 * 3600 }
 #[inline] fn unix_to_local_mins(unix_secs: i64, tz_offset_secs: i32) -> f32 { ((unix_secs + tz_offset_secs as i64).rem_euclid(86_400) as f32) / 60.0 }
 
 fn resolve_sun_times(lat: f64, lon: f64, tz: Option<i32>, sr: Option<f32>, ss: Option<f32>) -> (Option<f32>, Option<f32>) {
@@ -1505,7 +1492,7 @@ fn doy_from_unix_days(days: i64) -> u16 {
 
 fn estimate_sun_times_mins_at(lat_deg: f64, lon_deg: f64, utc_offset_secs: Option<i32>, unix_secs: i64) -> (f32, f32) {
     if lat_deg.abs() < 1e-4 && lon_deg.abs() < 1e-4 { return (360.0, 1080.0); }
-    let tz_secs = utc_offset_secs.unwrap_or_else(|| (lon_deg / 15.0).round() as i32 * 3600);
+    let tz_secs = utc_offset_secs.unwrap_or_else(|| lon_to_tz_secs(lon_deg));
     let doy = doy_from_unix_days((unix_secs + tz_secs as i64).div_euclid(86_400)) as f64;
     let g = (2.0 * std::f64::consts::PI / 365.0) * (doy - 1.0);
     let eq = 229.18 * (0.000075 + 0.001868 * g.cos() - 0.032077 * g.sin() - 0.014615 * (2.0 * g).cos() - 0.040849 * (2.0 * g).sin());
@@ -1626,22 +1613,11 @@ mod tests {
     fn prev_hour_scene_expires_instead_of_refreshing_forever() {
         let t0 = Instant::now();
         let mut recorded_at = None;
-        let rain = WeatherData {
-            valid: true,
-            city: "上海".into(),
-            icon: WeatherIcon::Rain,
-            condition: "小雨".into(),
-            is_day: true,
-            ..Default::default()
+        let mk = |icon, cond: &str| WeatherData {
+            valid: true, city: "上海".into(), icon, condition: cond.into(), is_day: true, ..Default::default()
         };
-        let mut sunny1 = WeatherData {
-            valid: true,
-            city: "上海".into(),
-            icon: WeatherIcon::ClearDay,
-            condition: "晴".into(),
-            is_day: true,
-            ..Default::default()
-        };
+        let rain = mk(WeatherIcon::Rain, "小雨");
+        let mut sunny1 = mk(WeatherIcon::ClearDay, "晴");
         apply_prev_hour_scene(&rain, &mut sunny1, &mut recorded_at, t0);
         assert_eq!(sunny1.prev_hour_scene, Some(crate::weather_vfx::WeatherScene::Rain));
         assert_eq!(recorded_at, Some(t0));

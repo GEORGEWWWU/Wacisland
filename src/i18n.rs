@@ -43,6 +43,23 @@ impl ZhTwCache {
         self.total_bytes = 0;
     }
 
+    fn get(&mut self, key: &str) -> Option<Arc<str>> {
+        let entry = self.entries.iter_mut().find(|(k, _, _)| &**k == key)?;
+        entry.2 = true;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert(&mut self, key: &str, val: Arc<str>) {
+        let entry_bytes = key.len() + val.len();
+        if entry_bytes <= ZH_TW_CACHE_MAX_TOTAL_BYTES
+            && self.entries.iter().all(|(k, _, _)| &**k != key)
+        {
+            self.evict_for(entry_bytes);
+            self.total_bytes += entry_bytes;
+            self.entries.push((Box::from(key), val, true));
+        }
+    }
+
     fn evict_for(&mut self, entry_bytes: usize) {
         while !self.entries.is_empty()
             && (self.entries.len() >= ZH_TW_CACHE_CAP
@@ -62,13 +79,8 @@ impl ZhTwCache {
                 }
             };
             let (old_k, old_v, _) = self.entries.swap_remove(idx);
-            let removed = old_k.len() + old_v.len();
-            self.total_bytes = self.total_bytes.saturating_sub(removed);
-            if !self.entries.is_empty() {
-                self.hand = idx % self.entries.len();
-            } else {
-                self.hand = 0;
-            }
+            self.total_bytes = self.total_bytes.saturating_sub(old_k.len() + old_v.len());
+            self.hand = if self.entries.is_empty() { 0 } else { idx % self.entries.len() };
         }
     }
 }
@@ -114,27 +126,22 @@ impl fmt::Display for TrText<'_> {
     }
 }
 
-macro_rules! impl_tr_text_eq {
-    ($($rhs:ty => |$other:ident| $expr:expr),+ $(,)?) => {
-        $(
-            impl PartialEq<$rhs> for TrText<'_> {
-                #[inline]
-                fn eq(&self, $other: &$rhs) -> bool {
-                    &**self == $expr
-                }
-            }
-        )+
-    };
+impl<'a> From<Cow<'a, str>> for TrText<'a> {
+    #[inline]
+    fn from(c: Cow<'a, str>) -> Self {
+        match c {
+            Cow::Borrowed(s) => Self::Borrowed(s),
+            Cow::Owned(s) => Self::Owned(s),
+        }
+    }
 }
 
-impl_tr_text_eq!(
-    str => |other| other,
-    &str => |other| *other,
-    String => |other| other.as_str(),
-    TrText<'_> => |other| &**other,
-);
-
-impl Eq for TrText<'_> {}
+impl PartialEq<&str> for TrText<'_> {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        &**self == *other
+    }
+}
 
 pub fn system_language() -> u8 {
     let lang_id = unsafe { GetUserDefaultUILanguage() };
@@ -211,23 +218,16 @@ pub fn tr_uncached(text: &str) -> TrText<'_> {
     if let Some(s) = tr_fast_borrowed(text) {
         return TrText::Borrowed(s);
     }
-    match to_zh_tw(text) {
-        Cow::Borrowed(s) => TrText::Borrowed(s),
-        Cow::Owned(s) => TrText::Owned(s),
-    }
+    to_zh_tw(text).into()
 }
 
 fn tr_zh_tw_cached(text: &str) -> TrText<'_> {
     if text.len() > ZH_TW_CACHE_MAX_KEY_BYTES {
-        return match to_zh_tw(text) {
-            Cow::Borrowed(s) => TrText::Borrowed(s),
-            Cow::Owned(s) => TrText::Owned(s),
-        };
+        return to_zh_tw(text).into();
     }
     if let Ok(mut cache) = ZH_TW_CACHE.lock() {
-        if let Some(entry) = cache.entries.iter_mut().find(|(k, _, _)| &**k == text) {
-            entry.2 = true;
-            return TrText::Cached(Arc::clone(&entry.1));
+        if let Some(arc) = cache.get(text) {
+            return TrText::Cached(arc);
         }
     }
 
@@ -238,84 +238,55 @@ fn tr_zh_tw_cached(text: &str) -> TrText<'_> {
     };
     let ret = TrText::Cached(Arc::clone(&arc));
 
-    let entry_bytes = text.len() + arc.len();
-    if entry_bytes <= ZH_TW_CACHE_MAX_TOTAL_BYTES {
+    if text.len() + arc.len() <= ZH_TW_CACHE_MAX_TOTAL_BYTES {
         if let Ok(mut cache) = ZH_TW_CACHE.lock() {
             // 将语言检查放进互斥锁内，防止与 set_language/clear_zh_tw_cache 产生 TOCTOU 竞态
-            if lang_code() == LANG_ZH_TW && cache.entries.iter().all(|(k, _, _)| &**k != text) {
-                cache.evict_for(entry_bytes);
-                cache.total_bytes += entry_bytes;
-                cache.entries.push((Box::from(text), arc, true));
+            if lang_code() == LANG_ZH_TW {
+                cache.insert(text, arc);
             }
         }
     }
     ret
 }
 
-// 長詞與一對多字消歧義優先，按首字 O(1) 分派，非首字中文字直接跳過（台灣在地化用語）
+// 长词与一对多字消歧义优先，按首字 O(1) 分派，非首字中文字直接跳过（台湾在地化用语）
+macro_rules! phrase_dispatch {
+    ($first:expr; single: [$(($ch:literal, $a:literal, $b:literal)),* $(,)?]; multi: [$($mch:literal => $mslice:expr),* $(,)?]) => {
+        match $first { $($ch => &[($a, $b)],)* $($mch => $mslice,)* _ => &[] }
+    };
+}
+
 #[inline]
 fn zh_tw_phrase_candidates(first: char) -> &'static [(&'static str, &'static str)] {
-    match first {
-        '交' => &[("交互", "互動")],
-        '保' => &[("保存", "儲存")],
-        '信' => &[("信息", "資訊")],
-        '全' => &[("全屏", "全螢幕")],
-        '公' => &[("公里", "公里")],
-        '内' => &[("内存", "記憶體")],
-        '刷' => &[("刷新率", "更新率"), ("刷新", "更新")],
-        '剪' => &[("剪贴板", "剪貼簿")],
-        '后' => &[("后台", "背景")],
-        '周' => &[("周一", "週一"), ("周二", "週二"), ("周三", "週三"), ("周四", "週四"), ("周五", "週五"), ("周六", "週六"), ("周日", "週日"), ("周X", "週X")],
-        '回' => &[("回车", "Enter")],
-        '图' => &[("图标", "圖示")],
-        '复' => &[("复制", "複製"), ("复位", "重設"), ("复杂", "複雜")],
-        '实' => &[("实时", "即時")],
-        '屏' => &[("屏幕", "螢幕")],
-        '当' => &[("当前", "目前")],
-        '录' => &[("录屏", "錄影")],
-        '恢' => &[("恢复", "恢復")],
-        '打' => &[("打开", "開啟")],
-        '搜' => &[("搜索", "搜尋")],
-        '支' => &[("支持", "支援")],
-        '数' => &[("数据", "資料")],
-        '文' => &[("文件夹", "資料夾"), ("文件", "檔案")],
-        '日' => &[("日历", "日曆"), ("日程", "行程")],
-        '显' => &[("显卡", "顯示卡")],
-        '月' => &[("月历", "月曆")],
-        '松' => &[("松开", "放開")],
-        '每' => &[("每周", "每週")],
-        '消' => &[("消息", "訊息")],
-        '游' => &[("游戏", "遊戲")],
-        '源' => &[("源码", "原始碼")],
-        '界' => &[("界面", "介面")],
-        '登' => &[("登录", "登入")],
-        '硬' => &[("硬件", "硬體")],
-        '程' => &[("程序", "程式")],
-        '窗' => &[("窗口", "視窗")],
-        '粘' => &[("粘贴", "貼上")],
-        '组' => &[("组件", "元件")],
-        '缓' => &[("缓存", "快取")],
-        '网' => &[("网络", "網路")],
-        '脉' => &[("脉冲", "脈衝")],
-        '自' => &[("自定义", "自訂")],
-        '菜' => &[("菜单", "選單")],
-        '视' => &[("视频", "影片")],
-        '设' => &[("设置", "設定"), ("设备", "裝置")],
-        '识' => &[("识别", "辨識")],
-        '软' => &[("软件", "軟體")],
-        '重' => &[("重复", "重複")],
-        '鉴' => &[("鉴权", "驗證")],
-        '链' => &[("链接", "連結")],
-        '音' => &[("音频", "音訊")],
-        '驱' => &[("驱动器", "磁碟機")],
-        '默' => &[("默认", "預設")],
-        '鼠' => &[("鼠标", "滑鼠")],
-        _ => &[],
-    }
+    phrase_dispatch!(first;
+        single: [
+            ('交', "交互", "互動"), ('保', "保存", "儲存"), ('信', "信息", "資訊"), ('全', "全屏", "全螢幕"),
+            ('公', "公里", "公里"), ('内', "内存", "記憶體"), ('剪', "剪贴板", "剪貼簿"), ('后', "后台", "背景"),
+            ('回', "回车", "Enter"), ('图', "图标", "圖示"), ('实', "实时", "即時"), ('屏', "屏幕", "螢幕"),
+            ('当', "当前", "目前"), ('录', "录屏", "錄影"), ('恢', "恢复", "恢復"), ('打', "打开", "開啟"),
+            ('搜', "搜索", "搜尋"), ('支', "支持", "支援"), ('数', "数据", "資料"), ('显', "显卡", "顯示卡"),
+            ('月', "月历", "月曆"), ('松', "松开", "放開"), ('每', "每周", "每週"), ('消', "消息", "訊息"),
+            ('游', "游戏", "遊戲"), ('源', "源码", "原始碼"), ('界', "界面", "介面"), ('登', "登录", "登入"),
+            ('硬', "硬件", "硬體"), ('程', "程序", "程式"), ('窗', "窗口", "視窗"), ('粘', "粘贴", "貼上"),
+            ('组', "组件", "元件"), ('缓', "缓存", "快取"), ('网', "网络", "網路"), ('脉', "脉冲", "脈衝"),
+            ('自', "自定义", "自訂"), ('菜', "菜单", "選單"), ('视', "视频", "影片"), ('识', "识别", "辨識"),
+            ('软', "软件", "軟體"), ('重', "重复", "重複"), ('鉴', "鉴权", "驗證"), ('链', "链接", "連結"),
+            ('音', "音频", "音訊"), ('驱', "驱动器", "磁碟機"), ('默', "默认", "預設"), ('鼠', "鼠标", "滑鼠"),
+        ];
+        multi: [
+            '刷' => &[("刷新率", "更新率"), ("刷新", "更新")],
+            '周' => &[("周一", "週一"), ("周二", "週二"), ("周三", "週三"), ("周四", "週四"), ("周五", "週五"), ("周六", "週六"), ("周日", "週日"), ("周X", "週X")],
+            '复' => &[("复制", "複製"), ("复位", "重設"), ("复杂", "複雜")],
+            '文' => &[("文件夹", "資料夾"), ("文件", "檔案")],
+            '日' => &[("日历", "日曆"), ("日程", "行程")],
+            '设' => &[("设置", "設定"), ("设备", "裝置")],
+        ]
+    )
 }
 
 fn to_zh_tw(s: &str) -> Cow<'_, str> {
     let (mut out, mut i): (Option<String>, usize) = (None, 0);
+    let mut ch_buf = [0u8; 4];
     while i < s.len() {
         let rest = &s[i..];
         let ch = rest.chars().next().unwrap();
@@ -328,13 +299,8 @@ fn to_zh_tw(s: &str) -> Cow<'_, str> {
             (src.len(), (src != dst).then_some(dst))
         } else {
             let mapped = simp_to_trad_char(ch);
-            if mapped != ch {
-                let buf = out.get_or_insert_with(|| { let mut b = String::with_capacity(s.len()); b.push_str(&s[..i]); b });
-                buf.push(mapped);
-                i += ch.len_utf8();
-                continue;
-            }
-            (ch.len_utf8(), None)
+            let repl = (mapped != ch).then(|| &*mapped.encode_utf8(&mut ch_buf));
+            (ch.len_utf8(), repl)
         };
         if let Some(dst) = repl {
             let buf = out.get_or_insert_with(|| { let mut b = String::with_capacity(s.len()); b.push_str(&s[..i]); b });
@@ -456,8 +422,8 @@ const SIMP_TRAD: &[(u16, u16)] = &[
 #[inline]
 fn simp_to_trad_char(c: char) -> char {
     let code = c as u32;
-    // 简体字表仅覆盖 0x4E07..=0x9F9F，全角标点与符号直接 O(1) 返回
-    if (0x4E07..=0x9F9F).contains(&code) {
+    // 简体字表覆盖范围由表头与表尾推导，全角标点与符号直接 O(1) 返回
+    if (SIMP_TRAD[0].0 as u32..=SIMP_TRAD[SIMP_TRAD.len() - 1].0 as u32).contains(&code) {
         let key = code as u16;
         if let Ok(idx) = SIMP_TRAD.binary_search_by_key(&key, |&(k, _)| k) {
             return char::from_u32(SIMP_TRAD[idx].1 as u32).unwrap_or(c);
@@ -1410,15 +1376,7 @@ mod tests {
                 continue;
             }
             if let Cow::Owned(tw) = to_zh_tw(zh) {
-                let arc: Arc<str> = Arc::from(tw);
-                let entry_bytes = zh.len() + arc.len();
-                if entry_bytes <= ZH_TW_CACHE_MAX_TOTAL_BYTES
-                    && cache.entries.iter().all(|(k, _, _)| &**k != zh)
-                {
-                    cache.evict_for(entry_bytes);
-                    cache.total_bytes += entry_bytes;
-                    cache.entries.push((Box::from(zh), arc, true));
-                }
+                cache.insert(zh, Arc::from(tw));
             }
         }
         assert!(!cache.entries.is_empty() && cache.entries.len() <= ZH_TW_CACHE_CAP);

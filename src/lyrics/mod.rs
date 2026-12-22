@@ -157,6 +157,20 @@ impl LyricTrack {
             .unwrap_or(0);
         let cur_idx = self.line_index_at(effective_secs);
 
+        let make_line = |i: usize| {
+            let (secondary, secondary_is_translation) = self.resolve_secondary(i, allow_dual);
+            LyricDisplayCue::Line {
+                text: self.lines[i].text.as_str(),
+                karaoke_scan: if allow_wbw {
+                    self.lines[i].karaoke_scan_at(effective_secs)
+                } else {
+                    None
+                },
+                secondary,
+                secondary_is_translation,
+            }
+        };
+
         if cur_idx.is_none_or(|i| i < first_vocal_idx) {
             let vocal_time = self.lines[first_vocal_idx].time_secs;
             let rem = vocal_time - effective_secs;
@@ -165,22 +179,7 @@ impl LyricTrack {
                     remaining_secs: rem as f32,
                 };
             }
-            return cur_idx
-                .map(|i| {
-                    let (secondary, secondary_is_translation) =
-                        self.resolve_secondary(i, allow_dual);
-                    LyricDisplayCue::Line {
-                        text: self.lines[i].text.as_str(),
-                        karaoke_scan: if allow_wbw {
-                            self.lines[i].karaoke_scan_at(effective_secs)
-                        } else {
-                            None
-                        },
-                        secondary,
-                        secondary_is_translation,
-                    }
-                })
-                .unwrap_or(LyricDisplayCue::None);
+            return cur_idx.map(make_line).unwrap_or(LyricDisplayCue::None);
         }
 
         let i = cur_idx.unwrap();
@@ -207,17 +206,7 @@ impl LyricTrack {
             }
         }
 
-        let (secondary, secondary_is_translation) = self.resolve_secondary(i, allow_dual);
-        LyricDisplayCue::Line {
-            text: self.lines[i].text.as_str(),
-            karaoke_scan: if allow_wbw {
-                self.lines[i].karaoke_scan_at(effective_secs)
-            } else {
-                None
-            },
-            secondary,
-            secondary_is_translation,
-        }
+        make_line(i)
     }
 }
 
@@ -543,11 +532,7 @@ impl LyricController {
         if let Some(retagged) =
             lookup_cached_track(&self.cache, &cache_key, media.track_revision, &track_key)
         {
-            if let Ok(mut cur) = self.current.lock() {
-                if self.generation.load(Ordering::SeqCst) == next_gen {
-                    *cur = Some(retagged);
-                }
-            }
+            commit_if_current(&self.current, &self.generation, next_gen, Some(retagged));
             return;
         }
 
@@ -579,6 +564,27 @@ impl Drop for LyricController {
         }
         let _ = self.cmd_tx.send(WorkerMsg::Stop);
     }
+}
+
+#[inline]
+fn is_job_stale(job: &FetchJob, generation: &AtomicU64) -> bool {
+    job.cancel.load(Ordering::Relaxed) || generation.load(Ordering::SeqCst) != job.generation
+}
+
+fn commit_if_current(
+    current: &Mutex<Option<Arc<LyricTrack>>>,
+    generation: &AtomicU64,
+    expected_gen: u64,
+    value: Option<Arc<LyricTrack>>,
+) -> bool {
+    current.lock().is_ok_and(|mut cur| {
+        if generation.load(Ordering::SeqCst) == expected_gen {
+            *cur = value;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn post_lyrics_updated(notify_hwnd: &Arc<Mutex<isize>>) {
@@ -642,9 +648,7 @@ fn lyrics_worker_loop(
             }
         }
 
-        if pending_job.cancel.load(Ordering::Relaxed)
-            || generation.load(Ordering::SeqCst) != pending_job.generation
-        {
+        if is_job_stale(&pending_job, &generation) {
             continue;
         }
 
@@ -656,15 +660,7 @@ fn lyrics_worker_loop(
             pending_job.track_revision,
             &pending_job.track_key,
         ) {
-            let committed = current.lock().is_ok_and(|mut cur| {
-                if generation.load(Ordering::SeqCst) == pending_job.generation {
-                    *cur = Some(retagged);
-                    true
-                } else {
-                    false
-                }
-            });
-            if committed {
+            if commit_if_current(&current, &generation, pending_job.generation, Some(retagged)) {
                 post_lyrics_updated(&notify_hwnd);
             }
             continue;
@@ -680,29 +676,22 @@ fn lyrics_worker_loop(
         let mut fetched = run_fetch_once(&pending_job);
         if fetched.is_none()
             && !pending_job.query.is_browser
-            && !pending_job.cancel.load(Ordering::Relaxed)
-            && generation.load(Ordering::SeqCst) == pending_job.generation
+            && !is_job_stale(&pending_job, &generation)
         {
             let retry_at = Instant::now() + Duration::from_millis(750);
             while Instant::now() < retry_at {
-                if pending_job.cancel.load(Ordering::Relaxed)
-                    || generation.load(Ordering::SeqCst) != pending_job.generation
-                {
+                if is_job_stale(&pending_job, &generation) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            if !pending_job.cancel.load(Ordering::Relaxed)
-                && generation.load(Ordering::SeqCst) == pending_job.generation
-            {
+            if !is_job_stale(&pending_job, &generation) {
                 fetched = run_fetch_once(&pending_job);
             }
         }
         let elapsed_ms = t0.elapsed().as_millis();
 
-        if pending_job.cancel.load(Ordering::Relaxed)
-            || generation.load(Ordering::SeqCst) != pending_job.generation
-        {
+        if is_job_stale(&pending_job, &generation) {
             continue;
         }
 
@@ -794,17 +783,7 @@ fn lyrics_worker_loop(
             negative_cache_insert(&mut neg, cache_key, Instant::now());
         }
 
-        let committed = if let Ok(mut cur) = current.lock() {
-            if generation.load(Ordering::SeqCst) == pending_job.generation {
-                *cur = result_arc;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if committed {
+        if commit_if_current(&current, &generation, pending_job.generation, result_arc) {
             post_lyrics_updated(&notify_hwnd);
         }
     }
@@ -1208,14 +1187,21 @@ mod tests {
     use super::*;
     use crate::lyrics::scoring::build_track_query;
 
+    fn line(time_secs: f64, text: &str) -> LyricLine {
+        LyricLine {
+            time_secs,
+            text: text.into(),
+            explicit_interlude_after: false,
+            words: Vec::new(),
+            translation: None,
+        }
+    }
+
     fn sample_track(source: LyricSource, score: i32) -> SourceMatch {
         SourceMatch {
             source,
             score,
-            lines: vec![
-                LyricLine { time_secs: 1.0, text: "line 1".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 5.0, text: "line 2".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-            ],
+            lines: vec![line(1.0, "line 1"), line(5.0, "line 2")],
             duration_secs: Some(200.0),
             matched_title: "Song".into(),
             matched_artist: "Artist".into(),
@@ -1298,12 +1284,7 @@ mod tests {
             track_key: make_track_key("qqmusic.exe", "Song", "Artist"),
             source: LyricSource::QqMusic,
             score: 90,
-            lines: vec![
-                LyricLine { time_secs: 10.0, text: "A".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 20.0, text: "B".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 30.0, text: "C".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-            ]
-            .into(),
+            lines: vec![line(10.0, "A"), line(20.0, "B"), line(30.0, "C")].into(),
             duration_secs: Some(200.0),
         };
         assert_eq!(track.line_index_at(9.5), None);
@@ -1320,10 +1301,10 @@ mod tests {
             source: LyricSource::QqMusic,
             score: 100,
             lines: vec![
-                LyricLine { time_secs: 0.0, text: "晴天 - 周杰伦".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 28.0, text: "故事的小黄花".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 33.0, text: "从出生那年就飘着".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 50.0, text: "刮风这天我试过握着你手".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
+                line(0.0, "晴天 - 周杰伦"),
+                line(28.0, "故事的小黄花"),
+                line(33.0, "从出生那年就飘着"),
+                line(50.0, "刮风这天我试过握着你手"),
             ]
             .into(),
             duration_secs: Some(269.0),
@@ -1345,11 +1326,7 @@ mod tests {
             track_key: make_track_key("qqmusic.exe", "Test", "Artist"),
             source: LyricSource::QqMusic,
             score: 100,
-            lines: vec![
-                LyricLine { time_secs: 0.0, text: "起唱第一句".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-                LyricLine { time_secs: 180.0, text: "最後一句歌詞".into(), explicit_interlude_after: false, words: Vec::new(), translation: None },
-            ]
-            .into(),
+            lines: vec![line(0.0, "起唱第一句"), line(180.0, "最後一句歌詞")].into(),
             duration_secs: Some(200.0),
         };
 

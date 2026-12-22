@@ -132,51 +132,37 @@ impl<'de> Deserialize<'de> for OptI64 {
 }
 
 #[derive(Default)]
-struct OptF64(Option<f64>);
+struct OptF64<const ALLOW_CN_INTERVAL: bool = false>(Option<f64>);
 
-impl<'de> Deserialize<'de> for OptF64 {
+impl<'de, const ALLOW_CN_INTERVAL: bool> Deserialize<'de> for OptF64<ALLOW_CN_INTERVAL> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = OptF64;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("opt f64") }
+        struct V<const ALLOW_CN_INTERVAL: bool>;
+        impl<'de, const ALLOW_CN_INTERVAL: bool> Visitor<'de> for V<ALLOW_CN_INTERVAL> {
+            type Value = OptF64<ALLOW_CN_INTERVAL>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(if ALLOW_CN_INTERVAL { "opt interval" } else { "opt f64" })
+            }
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
                 Ok(OptF64(v.is_finite().then_some(v)))
             }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(OptF64(Some(v as f64))) }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(OptF64(Some(v as f64))) }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptF64(Some(v as f64)))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptF64(Some(v as f64)))
+            }
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OptF64(v.trim().parse::<f64>().ok().filter(|n| n.is_finite())))
+                let parsed = if ALLOW_CN_INTERVAL {
+                    parse_cn_interval_secs(v)
+                } else {
+                    None
+                }
+                .or_else(|| v.trim().parse::<f64>().ok().filter(|n| n.is_finite()));
+                Ok(OptF64(parsed))
             }
             ignore_other_json!(OptF64(None), map, seq);
         }
-        d.deserialize_any(V)
-    }
-}
-
-#[derive(Default)]
-struct OptInterval(Option<f64>);
-
-impl<'de> Deserialize<'de> for OptInterval {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = OptInterval;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("opt interval") }
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                Ok(OptInterval(v.is_finite().then_some(v)))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(OptInterval(Some(v as f64))) }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(OptInterval(Some(v as f64))) }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OptInterval(
-                    parse_cn_interval_secs(v)
-                        .or_else(|| v.trim().parse::<f64>().ok().filter(|n| n.is_finite())),
-                ))
-            }
-            ignore_other_json!(OptInterval(None), map, seq);
-        }
-        d.deserialize_any(V)
+        d.deserialize_any(V::<ALLOW_CN_INTERVAL>)
     }
 }
 
@@ -233,176 +219,83 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for LossyObj<T> {
 // 各音源精简类型化 API 响应结构
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct VkeysSearchResp<'a> { #[serde(borrow)] data: LossyVec<VkeysSong<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct VkeysSong<'a> {
-    id: OptI64,
-    #[serde(borrow)] mid: OptStr<'a>,
-    #[serde(borrow)] song: OptStr<'a>,
-    #[serde(borrow)] singer: OptStr<'a>,
-    #[serde(borrow)] album: OptStr<'a>,
-    interval: OptInterval,
+macro_rules! api_structs {
+    ($(
+        $(#[serde($($smeta:tt)*)])?
+        struct $name:ident $(<$lt:lifetime>)? {
+            $($(#[serde($($fmeta:tt)*)])? $field:ident : $ty:ty),* $(,)?
+        }
+    )*) => {
+        $(
+            #[derive(Deserialize, Default)]
+            #[serde(default $(, $($smeta)*)?)]
+            struct $name $(<$lt>)? { $($(#[serde($($fmeta)*)])? $field: $ty,)* }
+        )*
+    };
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct QqSmartboxResp<'a> { #[serde(borrow)] data: LossyObj<QqSmartboxData<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct QqSmartboxData<'a> { #[serde(borrow)] song: LossyObj<QqSmartboxSong<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct QqSmartboxSong<'a> { #[serde(borrow)] itemlist: LossyVec<QqSmartboxItem<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct QqSmartboxItem<'a> {
-    id: OptI64,
-    #[serde(borrow)] mid: OptStr<'a>,
-    #[serde(borrow)] name: OptStr<'a>,
-    #[serde(borrow)] singer: OptStr<'a>,
+api_structs! {
+    struct VkeysSearchResp<'a> { #[serde(borrow)] data: LossyVec<VkeysSong<'a>> }
+    struct VkeysSong<'a> {
+        id: OptI64, #[serde(borrow)] mid: OptStr<'a>, #[serde(borrow)] song: OptStr<'a>,
+        #[serde(borrow)] singer: OptStr<'a>, #[serde(borrow)] album: OptStr<'a>, interval: OptF64<true>,
+    }
+    struct QqSmartboxResp<'a> { #[serde(borrow)] data: LossyObj<QqSmartboxData<'a>> }
+    struct QqSmartboxData<'a> { #[serde(borrow)] song: LossyObj<QqSmartboxSong<'a>> }
+    struct QqSmartboxSong<'a> { #[serde(borrow)] itemlist: LossyVec<QqSmartboxItem<'a>> }
+    struct QqSmartboxItem<'a> {
+        id: OptI64, #[serde(borrow)] mid: OptStr<'a>, #[serde(borrow)] name: OptStr<'a>, #[serde(borrow)] singer: OptStr<'a>,
+    }
+    struct VkeysLyricResp<'a> { #[serde(borrow)] data: LossyObj<VkeysLyricData<'a>> }
+    struct VkeysLyricData<'a> {
+        #[serde(borrow)] yrc: OptStr<'a>, #[serde(borrow)] lrc: OptStr<'a>, #[serde(borrow)] rc: OptStr<'a>, #[serde(borrow)] trans: OptStr<'a>,
+    }
+    struct QqDirectLyricResp<'a> { #[serde(borrow)] lyric: OptStr<'a>, #[serde(borrow)] trans: OptStr<'a> }
+    struct NeSearchResp<'a> { #[serde(borrow)] result: LossyObj<NeSearchResult<'a>> }
+    struct NeSearchResult<'a> { #[serde(borrow)] songs: LossyVec<NeSong<'a>> }
+    struct NeNamed<'a> { #[serde(borrow)] name: OptStr<'a> }
+    struct NeSong<'a> {
+        id: OptI64, #[serde(borrow)] name: OptStr<'a>, #[serde(borrow)] artists: LossyVec<NeNamed<'a>>,
+        #[serde(borrow)] ar: LossyVec<NeNamed<'a>>, #[serde(borrow)] album: LossyObj<NeNamed<'a>>,
+        #[serde(borrow)] al: LossyObj<NeNamed<'a>>, duration: OptF64, dt: OptF64,
+    }
+    struct NeLyricField<'a> { #[serde(borrow)] lyric: OptStr<'a> }
+    struct NeLyricResp<'a> { #[serde(borrow)] yrc: LossyObj<NeLyricField<'a>>, #[serde(borrow)] lrc: LossyObj<NeLyricField<'a>>, #[serde(borrow)] tlyric: LossyObj<NeLyricField<'a>> }
+    #[serde(rename_all = "camelCase")]
+    struct LrcLibItem<'a> {
+        #[serde(borrow)] synced_lyrics: OptStr<'a>, #[serde(borrow)] track_name: OptStr<'a>,
+        #[serde(borrow)] artist_name: OptStr<'a>, #[serde(borrow)] album_name: OptStr<'a>, duration: OptF64,
+    }
+    struct KugouSearchResp<'a> { #[serde(borrow)] data: LossyObj<KugouSearchData<'a>> }
+    struct KugouSearchData<'a> { #[serde(borrow)] lists: LossyVec<KugouSong<'a>> }
+    #[serde(rename_all = "PascalCase")]
+    struct KugouSong<'a> {
+        #[serde(borrow)] file_hash: OptStr<'a>, #[serde(borrow)] song_name: OptStr<'a>,
+        #[serde(borrow)] singer_name: OptStr<'a>, #[serde(borrow)] album_name: OptStr<'a>, duration: OptF64,
+    }
+    struct KugouCandResp<'a> { #[serde(borrow)] candidates: LossyVec<KugouCand<'a>> }
+    struct KugouCand<'a> { #[serde(borrow)] id: OptStr<'a>, #[serde(borrow)] accesskey: OptStr<'a> }
+    struct KugouDlResp<'a> { #[serde(borrow)] content: OptStr<'a> }
+    struct KuwoSearchResp<'a> { #[serde(borrow)] abslist: LossyVec<KuwoSong<'a>> }
+    #[serde(rename_all = "UPPERCASE")]
+    struct KuwoSong<'a> {
+        #[serde(borrow)] musicrid: OptStr<'a>, #[serde(borrow)] songname: OptStr<'a>, #[serde(borrow)] name: OptStr<'a>,
+        #[serde(borrow)] artist: OptStr<'a>, #[serde(borrow)] album: OptStr<'a>, duration: OptF64,
+    }
+    struct KuwoLyricResp<'a> { #[serde(borrow)] data: LossyObj<KuwoLyricData<'a>> }
+    struct KuwoLyricData<'a> { #[serde(borrow)] lrclist: LossyVec<KuwoLyricRow<'a>>, songinfo: LossyObj<KuwoSongInfo> }
+    struct KuwoLyricRow<'a> { time: OptF64, #[serde(borrow, rename = "lineLyric")] line_lyric: OptStr<'a> }
+    struct KuwoSongInfo { duration: OptF64 }
 }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct VkeysLyricResp<'a> { #[serde(borrow)] data: LossyObj<VkeysLyricData<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct VkeysLyricData<'a> {
-    #[serde(borrow)] yrc: OptStr<'a>,
-    #[serde(borrow)] lrc: OptStr<'a>,
-    #[serde(borrow)] rc: OptStr<'a>,
-    #[serde(borrow)] trans: OptStr<'a>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct QqDirectLyricResp<'a> { #[serde(borrow)] lyric: OptStr<'a>, #[serde(borrow)] trans: OptStr<'a> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct NeSearchResp<'a> { #[serde(borrow)] result: LossyObj<NeSearchResult<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct NeSearchResult<'a> { #[serde(borrow)] songs: LossyVec<NeSong<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct NeNamed<'a> { #[serde(borrow)] name: OptStr<'a> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct NeSong<'a> {
-    id: OptI64,
-    #[serde(borrow)] name: OptStr<'a>,
-    #[serde(borrow)] artists: LossyVec<NeNamed<'a>>,
-    #[serde(borrow)] ar: LossyVec<NeNamed<'a>>,
-    #[serde(borrow)] album: LossyObj<NeNamed<'a>>,
-    #[serde(borrow)] al: LossyObj<NeNamed<'a>>,
-    duration: OptF64,
-    dt: OptF64,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct NeLyricField<'a> { #[serde(borrow)] lyric: OptStr<'a> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct NeLyricResp<'a> {
-    #[serde(borrow)] yrc: LossyObj<NeLyricField<'a>>,
-    #[serde(borrow)] lrc: LossyObj<NeLyricField<'a>>,
-    #[serde(borrow)] tlyric: LossyObj<NeLyricField<'a>>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct LrcLibItem<'a> {
-    #[serde(borrow)] synced_lyrics: OptStr<'a>,
-    #[serde(borrow)] track_name: OptStr<'a>,
-    #[serde(borrow)] artist_name: OptStr<'a>,
-    #[serde(borrow)] album_name: OptStr<'a>,
-    duration: OptF64,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KugouSearchResp<'a> { #[serde(borrow)] data: LossyObj<KugouSearchData<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KugouSearchData<'a> { #[serde(borrow)] lists: LossyVec<KugouSong<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "PascalCase")]
-struct KugouSong<'a> {
-    #[serde(borrow)] file_hash: OptStr<'a>,
-    #[serde(borrow)] song_name: OptStr<'a>,
-    #[serde(borrow)] singer_name: OptStr<'a>,
-    #[serde(borrow)] album_name: OptStr<'a>,
-    duration: OptF64,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KugouCandResp<'a> { #[serde(borrow)] candidates: LossyVec<KugouCand<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KugouCand<'a> { #[serde(borrow)] id: OptStr<'a>, #[serde(borrow)] accesskey: OptStr<'a> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KugouDlResp<'a> { #[serde(borrow)] content: OptStr<'a> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KuwoSearchResp<'a> { #[serde(borrow)] abslist: LossyVec<KuwoSong<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "UPPERCASE")]
-struct KuwoSong<'a> {
-    #[serde(borrow)] musicrid: OptStr<'a>,
-    #[serde(borrow)] songname: OptStr<'a>,
-    #[serde(borrow)] name: OptStr<'a>,
-    #[serde(borrow)] artist: OptStr<'a>,
-    #[serde(borrow)] album: OptStr<'a>,
-    duration: OptF64,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KuwoLyricResp<'a> { #[serde(borrow)] data: LossyObj<KuwoLyricData<'a>> }
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KuwoLyricData<'a> {
-    #[serde(borrow)] lrclist: LossyVec<KuwoLyricRow<'a>>,
-    songinfo: LossyObj<KuwoSongInfo>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KuwoLyricRow<'a> {
-    time: OptF64,
-    #[serde(borrow, rename = "lineLyric")] line_lyric: OptStr<'a>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct KuwoSongInfo { duration: OptF64 }
 
 // ---------------------------------------------------------------------------
 // 主入口与共用辅助
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn is_expired(cancel: &AtomicBool, deadline: Instant) -> bool {
+    cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
+}
 
 pub fn fetch_from_source(
     source: LyricSource,
@@ -411,7 +304,7 @@ pub fn fetch_from_source(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<SourceMatch> {
-    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+    if is_expired(cancel, deadline) {
         return None;
     }
     match source {
@@ -608,6 +501,32 @@ fn try_finish_yrc_or_lrc(
 // 各音源实现
 // ---------------------------------------------------------------------------
 
+fn try_vkeys_qq_lyric(
+    path: &str,
+    score: i32,
+    meta: &CandidateMeta,
+    want_wbw: bool,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<SourceMatch> {
+    let (200, body) = http_get("api.vkeys.cn", path, "", cancel, deadline)? else {
+        return None;
+    };
+    let VkeysLyricResp { data: LossyObj(Some(data)) } = parse_json::<VkeysLyricResp>(&body)? else {
+        return None;
+    };
+    try_finish_yrc_or_lrc(
+        LyricSource::QqMusic,
+        score,
+        meta,
+        want_wbw,
+        if want_wbw { data.yrc.as_deref() } else { None },
+        parse_qq_yrc,
+        data.lrc.as_deref(),
+        data.trans.as_deref(),
+    )
+}
+
 fn fetch_qq_music(
     query: &TrackQuery,
     want_wbw: bool,
@@ -621,7 +540,7 @@ fn fetch_qq_music(
     let mut tried_ids: HashSet<i64> = HashSet::new();
 
     for kw in &keywords {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
         let mut picks: Vec<QqPick> = Vec::new();
@@ -647,7 +566,7 @@ fn fetch_qq_music(
             }
         }
 
-        if picks.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+        if picks.is_empty() && !is_expired(cancel, deadline) {
             let smart_path = format!("/splcloud/fcgi-bin/smartbox_new.fcg?key={word}&format=json&utf8=1");
             if let Some((200, body)) = http_get("c.y.qq.com", &smart_path, "Referer: https://y.qq.com/\r\n", cancel, deadline) {
                 if let Some(resp) = parse_json::<QqSmartboxResp>(&body) {
@@ -687,7 +606,7 @@ fn fetch_qq_music(
         });
 
         for picked in deduped {
-            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if is_expired(cancel, deadline) {
                 return None;
             }
 
@@ -698,15 +617,8 @@ fn fetch_qq_music(
                     .map(|mid| format!("/v2/music/tencent/lyric?mid={}", url_encode(mid)))
                     .or_else(|| picked.id.map(|id| format!("/v2/music/tencent/lyric?id={id}")));
                 if let Some(path) = vkeys_path {
-                    if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
-                        if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
-                            if let Some(res) = try_finish_yrc_or_lrc(
-                                LyricSource::QqMusic, picked.score, &picked.meta, true,
-                                data.yrc.as_deref(), parse_qq_yrc, data.lrc.as_deref(), data.trans.as_deref(),
-                            ) {
-                                return Some(res);
-                            }
-                        }
+                    if let Some(res) = try_vkeys_qq_lyric(&path, picked.score, &picked.meta, true, cancel, deadline) {
+                        return Some(res);
                     }
                 }
             }
@@ -727,17 +639,10 @@ fn fetch_qq_music(
 
             if !want_wbw {
                 if let Some(id) = picked.id {
-                    if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    if !is_expired(cancel, deadline) {
                         let path = format!("/v2/music/tencent/lyric?id={id}");
-                        if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
-                            if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
-                                if let Some(res) = try_finish_yrc_or_lrc(
-                                    LyricSource::QqMusic, picked.score, &picked.meta, false,
-                                    None, parse_qq_yrc, data.lrc.as_deref(), data.trans.as_deref(),
-                                ) {
-                                    return Some(res);
-                                }
-                            }
+                        if let Some(res) = try_vkeys_qq_lyric(&path, picked.score, &picked.meta, false, cancel, deadline) {
+                            return Some(res);
                         }
                     }
                 }
@@ -765,7 +670,7 @@ fn fetch_netease(
     let mut tried_ids: HashSet<i64> = HashSet::new();
 
     for kw in &keywords {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
         let mut picks: Vec<NePick> = Vec::new();
@@ -788,7 +693,7 @@ fn fetch_netease(
             }
         }
 
-        if picks.is_empty() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+        if picks.is_empty() && !is_expired(cancel, deadline) {
             let path = format!("/v2/music/netease?word={word}");
             if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
                 if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
@@ -813,7 +718,7 @@ fn fetch_netease(
 
         let deduped = take_top_n_dedup(picks, 3, |p| p.score, |p| tried_ids.insert(p.id));
         for picked in deduped {
-            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if is_expired(cancel, deadline) {
                 return None;
             }
 
@@ -836,7 +741,7 @@ fn fetch_netease(
                 }
             }
 
-            if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+            if !is_expired(cancel, deadline) {
                 let path = format!("/v2/music/netease/lyric?id={}", picked.id);
                 if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
                     if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
@@ -919,7 +824,7 @@ fn build_lrclib_search_paths(query: &TrackQuery) -> Vec<String> {
 
 fn fetch_lrclib(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Option<SourceMatch> {
     for path in build_lrclib_search_paths(query) {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
         if let Some(hit) = query_lrclib_path(&path, query, cancel, deadline) {
@@ -959,7 +864,7 @@ fn fetch_kugou(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Op
     let mut tried_hashes: HashSet<String> = HashSet::new();
 
     for kw in search_keywords_cn(query) {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
         let search_path = format!("/song_search_v2?keyword={}&page=1&pagesize=10&platform=WebFilter", url_encode(&kw));
@@ -981,7 +886,7 @@ fn fetch_kugou(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Op
 
         let top = take_top_n_dedup(ranked, 3, |r| r.0, |r| tried_hashes.insert(r.1.clone()));
         for (meta_score, hash, duration_secs, title, artist) in top {
-            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if is_expired(cancel, deadline) {
                 return None;
             }
             let dur_ms = duration_secs.map(|d| (d * 1000.0).round() as u64).unwrap_or(0);
@@ -1007,7 +912,7 @@ fn fetch_kuwo(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Opt
     let mut tried_rids: HashSet<String> = HashSet::new();
 
     for kw in search_keywords_cn(query) {
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if is_expired(cancel, deadline) {
             break;
         }
         let search_path = format!(
@@ -1034,7 +939,7 @@ fn fetch_kuwo(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Opt
 
         let top = take_top_n_dedup(ranked, 3, |r| r.0, |r| tried_rids.insert(r.1.clone()));
         for (meta_score, rid, duration_secs, title, artist) in top {
-            if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if is_expired(cancel, deadline) {
                 return None;
             }
             let lrc_path = format!("/newh5/singles/songinfoandlrc?musicId={rid}&httpsStatus=1");
@@ -1099,49 +1004,36 @@ fn decode_kuwo_artist(raw: &str) -> String {
 
 fn normalize_single_quoted_json(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 64);
-    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
+    let (mut quote, mut escaped) = (None::<char>, false);
     for ch in raw.chars() {
-        if in_single {
+        if let Some(q) = quote {
             if escaped {
-                match ch {
-                    '\'' => out.push('\''),
-                    '"' => out.push_str("\\\""),
-                    '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u' => { out.push('\\'); out.push(ch); }
-                    other => out.push(other),
+                if q == '\'' {
+                    match ch {
+                        '\'' => out.push('\''),
+                        '"' => out.push_str("\\\""),
+                        '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u' => { out.push('\\'); out.push(ch); }
+                        other => out.push(other),
+                    }
+                } else {
+                    out.push('\\');
+                    out.push(ch);
                 }
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
-            } else if ch == '\'' {
-                in_single = false;
+            } else if ch == q {
+                quote = None;
                 out.push('"');
-            } else if ch == '"' {
+            } else if q == '\'' && ch == '"' {
                 out.push_str("\\\"");
             } else if (ch as u32) < 0x20 {
                 out.push(' ');
             } else {
                 out.push(ch);
             }
-        } else if in_double {
-            if escaped {
-                out.push('\\');
-                out.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-                out.push('"');
-            } else if (ch as u32) < 0x20 {
-                out.push(' ');
-            } else {
-                out.push(ch);
-            }
-        } else if ch == '\'' {
-            in_single = true;
-            out.push('"');
-        } else if ch == '"' {
-            in_double = true;
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
             out.push('"');
         } else {
             out.push(ch);

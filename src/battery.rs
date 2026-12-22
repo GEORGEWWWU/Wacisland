@@ -472,7 +472,7 @@ fn probe_system_battery() -> Option<BatteryDevice> {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Guid {
     data1: u32,
     data2: u16,
@@ -609,9 +609,13 @@ extern "system" {
     ) -> i32;
 }
 
-fn read_dev_prop_string(hdev: isize, info: &SpDevInfoData, key: &DevPropKey) -> Option<String> {
+fn read_dev_prop_wide<const N: usize>(
+    hdev: isize,
+    info: &SpDevInfoData,
+    key: &DevPropKey,
+) -> Option<([u16; N], u32)> {
     let mut prop_type = 0u32;
-    let mut buf = [0u16; 256];
+    let mut buf = [0u16; N];
     let ok = unsafe {
         SetupDiGetDevicePropertyW(
             hdev,
@@ -624,16 +628,14 @@ fn read_dev_prop_string(hdev: isize, info: &SpDevInfoData, key: &DevPropKey) -> 
             0,
         )
     };
-    if ok == 0 {
-        return None;
-    }
+    (ok != 0).then_some((buf, prop_type))
+}
+
+fn read_dev_prop_string(hdev: isize, info: &SpDevInfoData, key: &DevPropKey) -> Option<String> {
+    let (buf, _) = read_dev_prop_wide::<256>(hdev, info, key)?;
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    (!s.is_empty()).then_some(s)
 }
 
 fn read_dev_prop_bytes<const N: usize>(
@@ -682,14 +684,7 @@ fn is_bt_class_guid(g: &Guid) -> bool {
         data3: 0x4CE4,
         data4: [0xAD, 0xD0, 0x91, 0xF4, 0x1C, 0x67, 0xB5, 0x92],
     };
-    (g.data1 == BT_CLASS.data1
-        && g.data2 == BT_CLASS.data2
-        && g.data3 == BT_CLASS.data3
-        && g.data4 == BT_CLASS.data4)
-        || (g.data1 == BT_LE_CLASS.data1
-            && g.data2 == BT_LE_CLASS.data2
-            && g.data3 == BT_LE_CLASS.data3
-            && g.data4 == BT_LE_CLASS.data4)
+    *g == BT_CLASS || *g == BT_LE_CLASS
 }
 
 fn is_bt_instance_id_utf16(wide: &[u16]) -> bool {
@@ -754,21 +749,8 @@ fn parse_bt_mac_utf16(wide: &[u16]) -> Option<[u8; 12]> {
 }
 
 fn read_bt_mac_key(hdev: isize, info: &SpDevInfoData) -> Option<[u8; 12]> {
-    let mut prop_type = 0u32;
-    let mut buf = [0u16; 32];
-    let ok = unsafe {
-        SetupDiGetDevicePropertyW(
-            hdev,
-            info,
-            &DEVPKEY_BLUETOOTH_DEVICE_ADDRESS,
-            &mut prop_type,
-            buf.as_mut_ptr().cast(),
-            (buf.len() * 2) as u32,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if ok == 0 || prop_type != DEVPROP_TYPE_STRING {
+    let (buf, prop_type) = read_dev_prop_wide::<32>(hdev, info, &DEVPKEY_BLUETOOTH_DEVICE_ADDRESS)?;
+    if prop_type != DEVPROP_TYPE_STRING {
         return None;
     }
     parse_bt_mac_utf16(&buf)
@@ -783,25 +765,22 @@ fn resolve_bluetooth_online(
     cid_online: Option<bool>,
     mac_online: Option<bool>,
 ) -> bool {
-    if is_conn == Some(true) || cid_online == Some(true) || mac_online == Some(true) {
-        return true;
-    }
-    if is_conn == Some(false) || cid_online == Some(false) || mac_online == Some(false) {
-        return false;
-    }
-    true
+    let s = [is_conn, cid_online, mac_online];
+    s.contains(&Some(true)) || !s.contains(&Some(false))
 }
 
-struct SetupDiInfoSet(isize);
-impl Drop for SetupDiInfoSet {
-    fn drop(&mut self) {
-        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                let _ = SetupDiDestroyDeviceInfoList(self.0);
+macro_rules! win_drop_guard {
+    ($name:ident($ty:ty), $valid:expr, $free:ident) => {
+        struct $name($ty);
+        impl Drop for $name {
+            fn drop(&mut self) {
+                if ($valid)(self.0) { unsafe { let _ = $free(self.0); } }
             }
         }
-    }
+    };
 }
+
+win_drop_guard!(SetupDiInfoSet(isize), |h| h != 0 && h != INVALID_HANDLE_VALUE, SetupDiDestroyDeviceInfoList);
 
 fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     let mut out = Vec::new();
@@ -1078,68 +1057,22 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 
-struct HidHandle(isize);
-impl Drop for HidHandle {
-    fn drop(&mut self) {
-        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-struct HidPreparsedData(*mut c_void);
-impl Drop for HidPreparsedData {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = HidD_FreePreparsedData(self.0);
-            }
-        }
-    }
-}
+win_drop_guard!(HidHandle(isize), |h| h != 0 && h != INVALID_HANDLE_VALUE, CloseHandle);
+win_drop_guard!(HidPreparsedData(*mut c_void), |p: *mut c_void| !p.is_null(), HidD_FreePreparsedData);
 
 fn open_hid(path_wide: &[u16], rw: bool) -> Option<HidHandle> {
     let access = if rw { GENERIC_READ | GENERIC_WRITE } else { 0 };
     let h = unsafe {
-        CreateFileW(
-            path_wide.as_ptr(),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            0,
-        )
+        CreateFileW(path_wide.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0)
     };
-    if h == INVALID_HANDLE_VALUE || h == 0 {
-        None
-    } else {
-        Some(HidHandle(h))
-    }
+    (h != INVALID_HANDLE_VALUE && h != 0).then_some(HidHandle(h))
 }
 
-struct HidIoCtx {
-    handle: isize,
-    evt: isize,
-    handle_closed: bool,
-    evt_poisoned: bool,
-}
+struct HidIoCtx { handle: isize, evt: isize, poisoned: bool }
 
 impl HidIoCtx {
-    fn new(handle: isize, evt: isize) -> Self {
-        Self {
-            handle,
-            evt,
-            handle_closed: false,
-            evt_poisoned: false,
-        }
-    }
-
-    fn is_usable(&self) -> bool {
-        !self.handle_closed && !self.evt_poisoned && self.handle != 0 && self.evt != 0
-    }
+    fn new(handle: isize, evt: isize) -> Self { Self { handle, evt, poisoned: false } }
+    fn is_usable(&self) -> bool { !self.poisoned && self.handle != 0 && self.evt != 0 }
 }
 
 struct PendingHidIo {
@@ -1220,8 +1153,7 @@ fn hid_overlapped_io(
                     let err = GetLastError();
                     if err == WAIT_TIMEOUT || err == ERROR_IO_INCOMPLETE {
                         let _ = CloseHandle(io.handle);
-                        io.handle_closed = true;
-                        io.evt_poisoned = true;
+                        io.poisoned = true;
                         std::mem::forget(pending);
                     }
                 }
@@ -1420,23 +1352,13 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                     0x5253 | 0x3837 | 0x41E4 => {
                         probe_mchose_realtek_hid(&mut io, has_rw, &caps, &raw_name, vid, pid)
                     }
-                    0x046D | 0x1038 | 0x0B05 | 0x1B1C | 0x24AE | 0x054C => {
-                        if !has_rw {
-                            Vec::new()
-                        } else {
-                            match vid {
-                                0x046D => probe_logitech_hidpp(&mut io, &caps, &raw_name, pid),
-                                0x1038 => probe_steelseries_hid(&mut io, &caps, &raw_name, pid),
-                                0x0B05 => {
-                                    probe_asus_rog_hid(&mut io, preparsed.0, &caps, &raw_name, pid)
-                                }
-                                0x1B1C => probe_corsair_hid(&mut io, &caps, &raw_name, pid),
-                                0x24AE => probe_rapoo_hid(&mut io, &caps, &raw_name, pid),
-                                0x054C => probe_sony_dualsense_hid(&mut io, &caps, &raw_name, pid),
-                                _ => Vec::new(),
-                            }
-                        }
-                    }
+                    0x046D | 0x1038 | 0x0B05 | 0x1B1C | 0x24AE | 0x054C if !has_rw => Vec::new(),
+                    0x046D => probe_logitech_hidpp(&mut io, &caps, &raw_name, pid),
+                    0x1038 => probe_steelseries_hid(&mut io, &caps, &raw_name, pid),
+                    0x0B05 => probe_asus_rog_hid(&mut io, preparsed.0, &caps, &raw_name, pid),
+                    0x1B1C => probe_corsair_hid(&mut io, &caps, &raw_name, pid),
+                    0x24AE => probe_rapoo_hid(&mut io, &caps, &raw_name, pid),
+                    0x054C => probe_sony_dualsense_hid(&mut io, &caps, &raw_name, pid),
                     0x373B | 0x3554 | 0x248A | 0x3710 | 0x1D57 | 0x093A | 0x25A7 | 0x3151
                     | 0x3434 | 0x3537 | 0x2F68 | 0x1EA7 | 0x320F | 0x361D | 0x372E | 0x19F5
                     | 0x260D | 0x3540 => {
@@ -1459,13 +1381,11 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                         r
                     }
                 };
-                if io.evt_poisoned {
+                if io.poisoned {
                     // 失控 IRP 可能在未来置位旧事件，隔离泄漏旧句柄避免后续设备收到幽灵信号。
                     if let Some(old_evt) = shared_evt.take() {
                         std::mem::forget(old_evt);
                     }
-                }
-                if io.handle_closed {
                     // 句柄已在超时隔离分支关闭，避免 HidHandle::drop 重复 CloseHandle。
                     std::mem::forget(dev);
                 }
@@ -2313,15 +2233,11 @@ mod tests {
     fn hid_io_ctx_blocks_closed_or_poisoned_handles() {
         let mut ctx = HidIoCtx::new(1, 2);
         assert!(ctx.is_usable());
-        ctx.handle_closed = true;
+        ctx.poisoned = true;
         assert!(!ctx.is_usable());
         let mut buf = [0u8; 8];
         assert!(hid_read_only(&mut ctx, &mut buf, 10).is_none());
-
-        let mut poisoned = HidIoCtx::new(1, 2);
-        poisoned.evt_poisoned = true;
-        assert!(!poisoned.is_usable());
-        assert!(hid_write_read(&mut poisoned, &[1, 2], &mut buf, 10).is_none());
+        assert!(hid_write_read(&mut ctx, &[1, 2], &mut buf, 10).is_none());
 
         let mut empty = HidIoCtx::new(0, 0);
         assert!(!empty.is_usable());

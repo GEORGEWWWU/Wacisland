@@ -1131,14 +1131,10 @@ fn toast_worker_loop(
 
 fn looks_like_protocol_uri(s: &str) -> bool {
     let t = s.trim();
-    if t.contains("://") {
-        return true;
-    }
-    let lower = t.to_ascii_lowercase();
-    lower.starts_with("ms-settings:")
-        || lower.starts_with("ms-windows-store:")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("tel:")
+    t.contains("://")
+        || ["ms-settings:", "ms-windows-store:", "mailto:", "tel:"]
+            .iter()
+            .any(|p| t.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)))
 }
 
 #[repr(C)]
@@ -1270,12 +1266,7 @@ struct CustomActivatorCache {
 }
 
 impl CustomActivatorCache {
-    const fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-
+    const fn new() -> Self { Self { entries: Vec::new() } }
     fn get(&mut self, key: &str) -> Option<GUID> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(pos);
@@ -1283,20 +1274,13 @@ impl CustomActivatorCache {
         self.entries.push(entry);
         Some(val)
     }
-
     fn put(&mut self, key: String, val: GUID) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
-            self.entries.remove(pos);
-        } else if self.entries.len() >= CUSTOM_ACTIVATOR_CACHE_CAP {
-            self.entries.remove(0);
-        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) { self.entries.remove(pos); }
+        else if self.entries.len() >= CUSTOM_ACTIVATOR_CACHE_CAP { self.entries.remove(0); }
         self.entries.push((key, val));
     }
-
     fn invalidate(&mut self, key: &str) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
-            self.entries.remove(pos);
-        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) { self.entries.remove(pos); }
     }
 }
 
@@ -1646,33 +1630,13 @@ fn contains_ascii_word_phrase(hay: &str, needle: &str) -> bool {
     false
 }
 
-fn split_media_title_segments(title_norm: &str) -> Vec<&str> {
-    let mut segs = Vec::new();
-    let mut start = 0usize;
-    let mut iter = title_norm.char_indices().peekable();
-    while let Some((idx, ch)) = iter.next() {
-        if matches!(ch, '|' | '｜' | '—') {
-            let s = title_norm[start..idx].trim();
-            if !s.is_empty() {
-                segs.push(s);
-            }
-            start = idx + ch.len_utf8();
-        } else if ch == ' ' && title_norm[idx..].starts_with(" - ") {
-            // 仅按带空格的 " - " 切分，避免把 "Lo-Fi"/"Re-Zero"/"In-Game" 词内连字符切碎
-            let s = title_norm[start..idx].trim();
-            if !s.is_empty() {
-                segs.push(s);
-            }
-            start = idx + 3;
-            iter.next();
-            iter.next();
-        }
-    }
-    let tail = title_norm[start..].trim();
-    if !tail.is_empty() {
-        segs.push(tail);
-    }
-    segs
+// 仅按带空格的 " - " 切分，避免把 "Lo-Fi"/"Re-Zero"/"In-Game" 词内连字符切碎
+fn split_media_title_segments(title_norm: &str) -> impl Iterator<Item = &str> {
+    title_norm
+        .split(['|', '｜', '—'])
+        .flat_map(|p| p.split(" - "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn normalize_media_match_text_with_audio(text: &str) -> (String, bool) {
@@ -1975,10 +1939,10 @@ unsafe fn evaluate_tab_element(
     query: &MediaMatchQuery,
     scanned: &mut usize,
     best: &mut Option<(IUIAutomationElement, String, u32)>,
-) {
+) -> bool {
     *scanned += 1;
     let Ok(bname) = el.CurrentName() else {
-        return;
+        return false;
     };
     let name = bname.to_string();
     let mut score = query.score(&name);
@@ -1994,6 +1958,7 @@ unsafe fn evaluate_tab_element(
             *best = Some((el, name, score));
         }
     }
+    best.as_ref().is_some_and(|(_, _, s)| *s >= SATISFACTORY_TAB_SCORE)
 }
 
 unsafe fn create_uia_client() -> Option<IUIAutomation> {
@@ -2074,8 +2039,7 @@ unsafe fn find_best_tab_in_window(
                                 break;
                             }
                             if let Ok(el) = items.GetElement(i) {
-                                evaluate_tab_element(el, win_top, top_band_px, query, &mut scanned, &mut best);
-                                if best.as_ref().is_some_and(|(_, _, s)| *s >= SATISFACTORY_TAB_SCORE) {
+                                if evaluate_tab_element(el, win_top, top_band_px, query, &mut scanned, &mut best) {
                                     return (scanned, best);
                                 }
                             }
@@ -2084,8 +2048,7 @@ unsafe fn find_best_tab_in_window(
                     continue;
                 }
                 if ctrl_type == UIA_TabItemControlTypeId {
-                    evaluate_tab_element(node, win_top, top_band_px, query, &mut scanned, &mut best);
-                    if best.as_ref().is_some_and(|(_, _, s)| *s >= SATISFACTORY_TAB_SCORE) {
+                    if evaluate_tab_element(node, win_top, top_band_px, query, &mut scanned, &mut best) {
                         return (scanned, best);
                     }
                     continue;
@@ -2262,112 +2225,46 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
                     }
                 }
 
-                if let Some((hwnd, tab_el, tab_name, score)) = visible_best
-                    .as_ref()
-                    .filter(|(_, _, _, s)| *s >= TEXT_MATCH_MIN_SCORE)
-                {
-                    focus_and_select_tab(
-                        *hwnd,
-                        false,
-                        tab_el,
-                        TabFocusCtx {
-                            action: "Focused existing window & tab",
-                            source_app: &source_app,
-                            win_count,
-                            total_tabs_scanned,
-                            tab_name,
-                            score: *score,
-                        },
-                    );
+                let focus_tab = |hwnd: HWND, already_foreground: bool, tab_el: &IUIAutomationElement, action: &str, tab_name: &str, score: u32, scanned: usize| {
+                    focus_and_select_tab(hwnd, already_foreground, tab_el, TabFocusCtx {
+                        action, source_app: &source_app, win_count, total_tabs_scanned: scanned, tab_name, score,
+                    });
+                };
+                let try_restore_tab = |hwnd: HWND, title_score: u32, action: &str, scanned: &mut usize| -> bool {
+                    if let Some((tab_el, tab_name, score)) = restore_and_find_tab(&uia, hwnd, &query, scanned, total_deadline)
+                        .filter(|(_, _, s)| should_select_restored_tab(*s, title_score))
+                    {
+                        focus_tab(hwnd, true, &tab_el, action, &tab_name, score, *scanned);
+                        return true;
+                    }
+                    false
+                };
+
+                if let Some((hwnd, tab_el, tab_name, score)) = visible_best.as_ref().filter(|(_, _, _, s)| *s >= TEXT_MATCH_MIN_SCORE) {
+                    focus_tab(*hwnd, false, tab_el, "Focused existing window & tab", tab_name, *score, total_tabs_scanned);
                     return;
                 }
 
-                if let Some(iconic_win) = windows
-                    .iter()
-                    .filter(|w| w.is_iconic)
-                    .max_by_key(|w| w.title_score)
-                    .filter(|w| {
-                        should_prefer_iconic_window(visible_best.as_ref().map(|(_, _, _, v)| *v), w.title_score)
-                    })
+                if let Some(iconic_win) = windows.iter().filter(|w| w.is_iconic).max_by_key(|w| w.title_score)
+                    .filter(|w| should_prefer_iconic_window(visible_best.as_ref().map(|(_, _, _, v)| *v), w.title_score))
                 {
-                    if let Some((tab_el, tab_name, score)) = restore_and_find_tab(
-                        &uia,
-                        iconic_win.hwnd,
-                        &query,
-                        &mut total_tabs_scanned,
-                        total_deadline,
-                    )
-                    .filter(|(_, _, s)| should_select_restored_tab(*s, iconic_win.title_score))
-                    {
-                        focus_and_select_tab(
-                            iconic_win.hwnd,
-                            true,
-                            &tab_el,
-                            TabFocusCtx {
-                                action: "Restored minimized & switched tab",
-                                source_app: &source_app,
-                                win_count,
-                                total_tabs_scanned,
-                                tab_name: &tab_name,
-                                score,
-                            },
-                        );
-                    } else {
-                        logger::info(
-                            "UI",
-                            &format!(
-                                "Restored minimized '{}' window ('{}', windows={}, tabs_scanned={}, title_score={})",
-                                source_app, iconic_win.title, win_count, total_tabs_scanned, iconic_win.title_score
-                            ),
-                        );
+                    if !try_restore_tab(iconic_win.hwnd, iconic_win.title_score, "Restored minimized & switched tab", &mut total_tabs_scanned) {
+                        logger::info("UI", &format!(
+                            "Restored minimized '{}' window ('{}', windows={}, tabs_scanned={}, title_score={})",
+                            source_app, iconic_win.title, win_count, total_tabs_scanned, iconic_win.title_score
+                        ));
                     }
                     return;
                 }
 
                 if let Some((hwnd, tab_el, tab_name, score)) = visible_best {
-                    focus_and_select_tab(
-                        hwnd,
-                        false,
-                        &tab_el,
-                        TabFocusCtx {
-                            action: "Focused audio-fallback tab",
-                            source_app: &source_app,
-                            win_count,
-                            total_tabs_scanned,
-                            tab_name: &tab_name,
-                            score,
-                        },
-                    );
+                    focus_tab(hwnd, false, &tab_el, "Focused audio-fallback tab", &tab_name, score, total_tabs_scanned);
                     return;
                 }
 
-                if let Some(best_win) = windows
-                    .iter()
-                    .max_by_key(|w| (w.title_score, u32::from(!w.is_iconic)))
-                {
+                if let Some(best_win) = windows.iter().max_by_key(|w| (w.title_score, u32::from(!w.is_iconic))) {
                     if best_win.is_iconic {
-                        if let Some((tab_el, tab_name, score)) = restore_and_find_tab(
-                            &uia,
-                            best_win.hwnd,
-                            &query,
-                            &mut total_tabs_scanned,
-                            total_deadline,
-                        )
-                        .filter(|(_, _, s)| should_select_restored_tab(*s, best_win.title_score))
-                        {
-                            focus_and_select_tab(
-                                best_win.hwnd,
-                                true,
-                                &tab_el,
-                                TabFocusCtx {
-                                    action: "Restored & switched tab",
-                                    source_app: &source_app,
-                                    win_count,
-                                    total_tabs_scanned,
-                                    tab_name: &tab_name,
-                                    score,
-                                },
-                            );
+                        if try_restore_tab(best_win.hwnd, best_win.title_score, "Restored & switched tab", &mut total_tabs_scanned) {
                             return;
                         }
                     } else {
@@ -2593,23 +2490,23 @@ mod toast_icon_tests {
 
     #[test]
     fn browser_media_source_resolution_and_tab_scoring() {
-        assert_eq!(resolve_browser_exe("Chrome", "Chrome"), Some("chrome.exe"));
-        assert_eq!(resolve_browser_exe("msedge", "Microsoft Edge"), Some("msedge.exe"));
-        assert_eq!(resolve_browser_exe("Edge", "Edge"), Some("msedge.exe"));
-        assert_eq!(resolve_browser_exe("cloudmusic.exe", "网易云音乐"), None);
-
-        assert_eq!(resolve_browser_exe("Arc.exe", "Arc"), Some("arc.exe"));
-        assert_eq!(
-            resolve_browser_exe("TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc", "Arc"),
-            Some("arc.exe")
-        );
-        assert_eq!(resolve_browser_exe("zen.exe", "Zen Browser"), Some("zen.exe"));
-        assert_eq!(resolve_browser_exe("StarCraft.exe", "StarCraft II"), None);
-        assert_eq!(resolve_browser_exe("SearchHost.exe", "Windows Search"), None);
-        assert_eq!(resolve_browser_exe("ArchivePlayer.exe", "Archive"), None);
-        assert_eq!(resolve_browser_exe("ZenlessZoneZero.exe", "ZenlessZoneZero"), None);
-        assert_eq!(resolve_browser_exe("FrozenPlayer.exe", "Frozen"), None);
-        assert_eq!(resolve_browser_exe("RyzenMaster.exe", "AMD Ryzen"), None);
+        for (aumid, source_app, expected) in [
+            ("Chrome", "Chrome", Some("chrome.exe")),
+            ("msedge", "Microsoft Edge", Some("msedge.exe")),
+            ("Edge", "Edge", Some("msedge.exe")),
+            ("cloudmusic.exe", "网易云音乐", None),
+            ("Arc.exe", "Arc", Some("arc.exe")),
+            ("TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc", "Arc", Some("arc.exe")),
+            ("zen.exe", "Zen Browser", Some("zen.exe")),
+            ("StarCraft.exe", "StarCraft II", None),
+            ("SearchHost.exe", "Windows Search", None),
+            ("ArchivePlayer.exe", "Archive", None),
+            ("ZenlessZoneZero.exe", "ZenlessZoneZero", None),
+            ("FrozenPlayer.exe", "Frozen", None),
+            ("RyzenMaster.exe", "AMD Ryzen", None),
+        ] {
+            assert_eq!(resolve_browser_exe(aumid, source_app), expected, "{aumid}/{source_app}");
+        }
 
         let title = "【老皮】歐齁";
         let artist = "老皮 (mobilmobil)";
@@ -2688,29 +2585,17 @@ mod toast_icon_tests {
 
     #[test]
     fn top_tab_rect_dpi_scaling_and_iconic_preference() {
-        assert_eq!(top_tab_band_px_for_dpi(96), 140);
-        assert_eq!(top_tab_band_px_for_dpi(144), 210);
-        assert_eq!(top_tab_band_px_for_dpi(192), 280);
-        assert!(!is_valid_top_tab_rect(
-            RECT { left: 0, top: 0, right: 0, bottom: 0 },
-            0,
-            140
-        ));
-        assert!(!is_valid_top_tab_rect(
-            RECT { left: 100, top: 20, right: 100, bottom: 50 },
-            0,
-            140
-        ));
-        assert!(is_valid_top_tab_rect(
-            RECT { left: 10, top: 200, right: 200, bottom: 232 },
-            0,
-            top_tab_band_px_for_dpi(192)
-        ));
-        assert!(!is_valid_top_tab_rect(
-            RECT { left: 10, top: 200, right: 200, bottom: 232 },
-            0,
-            top_tab_band_px_for_dpi(96)
-        ));
+        for (dpi, expected) in [(96, 140), (144, 210), (192, 280)] {
+            assert_eq!(top_tab_band_px_for_dpi(dpi), expected, "dpi={dpi}");
+        }
+        for (rect, win_top, band_px, expected) in [
+            (RECT { left: 0, top: 0, right: 0, bottom: 0 }, 0, 140, false),
+            (RECT { left: 100, top: 20, right: 100, bottom: 50 }, 0, 140, false),
+            (RECT { left: 10, top: 200, right: 200, bottom: 232 }, 0, top_tab_band_px_for_dpi(192), true),
+            (RECT { left: 10, top: 200, right: 200, bottom: 232 }, 0, top_tab_band_px_for_dpi(96), false),
+        ] {
+            assert_eq!(is_valid_top_tab_rect(rect, win_top, band_px), expected);
+        }
 
         assert!(should_prefer_iconic_window(
             Some(AUDIO_ONLY_SCORE + TOP_TAB_STRIP_BONUS),

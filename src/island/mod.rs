@@ -3687,11 +3687,8 @@ impl IslandWindow {
             && self.active_toast.is_none()
             && self.active_banner.is_none()
             && passthrough_opacity > 0.01;
-        if !on_battery_card {
-            self.renderer.reset_battery_marquee();
-        }
         self.renderer
-            .set_battery_marquee_enabled(on_battery_card && self.motion_enabled);
+            .sync_battery_card_marquee(on_battery_card, self.motion_enabled);
         let battery_marquee_active = on_battery_card
             && self.motion_enabled
             && self.renderer.battery_marquee_needed();
@@ -3900,7 +3897,7 @@ impl IslandWindow {
                     .liquid_glass_tick_cache
                     .take()
                     .filter(|(at, _, _, _, _)| at.elapsed() < Duration::from_millis(2));
-                let win_rect =
+                let (win_rect, need_poll) =
                     if let Some((_, wr, cached_pill, cached_refract, cached_dpi)) = cached {
                         let same_pill = (cached_pill.x - pill.x).abs() < 0.01
                             && (cached_pill.y - pill.y).abs() < 0.01
@@ -3909,31 +3906,26 @@ impl IslandWindow {
                         let same_refract =
                             (cached_refract - style.refraction_strength).abs() < 1e-4;
                         let same_dpi = (cached_dpi - self.dpi).abs() < 0.01;
-                        if !same_pill || !same_refract || !same_dpi {
-                        let _ = self.liquid_glass.poll_desktop_backdrop(
-                            gpu,
-                            wr,
-                            self.dpi,
-                            pill,
-                            style.refraction_strength,
-                        );
-                    }
-                    Some(wr)
-                } else {
-                    let mut wr = RECT::default();
-                    if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
-                        let _ = self.liquid_glass.poll_desktop_backdrop(
-                            gpu,
-                            wr,
-                            self.dpi,
-                            pill,
-                            style.refraction_strength,
-                        );
-                        Some(wr)
+                        (Some(wr), !same_pill || !same_refract || !same_dpi)
                     } else {
-                        None
+                        let mut wr = RECT::default();
+                        if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
+                            (Some(wr), true)
+                        } else {
+                            (None, false)
+                        }
+                    };
+                if need_poll {
+                    if let Some(wr) = win_rect {
+                        let _ = self.liquid_glass.poll_desktop_backdrop(
+                            gpu,
+                            wr,
+                            self.dpi,
+                            pill,
+                            style.refraction_strength,
+                        );
                     }
-                };
+                }
                 let win_origin = win_rect.map(|r| (r.left, r.top)).unwrap_or((0, 0));
                 let target_px = unsafe { self.target_bitmap.GetPixelSize() };
                 unsafe { self.dc.SetTarget(None) };
@@ -4015,33 +4007,33 @@ impl IslandWindow {
         let anim_time = self.created_at.elapsed().as_secs_f32();
         let weather_vfx_state = (weather_card_visible && self.motion_enabled)
             .then(|| self.renderer.step_weather_vfx(&self.widget_monitor.snapshot().weather, dt));
-        let (weather_sr_mins, weather_ss_mins, weather_utc_off) = {
-            let ws = &self.widget_monitor.snapshot().weather;
-            (ws.sunrise_mins.unwrap_or(360.0), ws.sunset_mins.unwrap_or(1080.0), ws.utc_offset_secs)
-        };
         let use_weather_gpu_bg = weather_vfx_intensity > 0.01 && !cfg.performance_mode;
-        let weather_target_px = if use_weather_gpu_bg { unsafe { self.target_bitmap.GetPixelSize() } } else { Default::default() };
         let is_dark_eff = cfg.is_dark_effective();
-        let weather_pass_params = weather_vfx_state.map(|(f, to, b, s, env)| {
-            crate::weather_vfx::gpu::WeatherPassParams {
-                canvas_w: weather_target_px.width,
-                canvas_h: weather_target_px.height,
-                dpi: self.dpi,
-                pill_dip: pill,
-                corner_r_dip: corner_r,
-                anim_time,
-                intensity: weather_vfx_intensity,
-                is_dark: is_dark_eff,
-                from: f,
-                to,
-                blend: b,
-                surface: s,
-                env,
-                sunrise_mins: weather_sr_mins,
-                sunset_mins: weather_ss_mins,
-                utc_offset_secs: weather_utc_off,
-            }
-        });
+        let weather_pass_params = use_weather_gpu_bg
+            .then(|| {
+                let (f, to, b, s, env) = weather_vfx_state?;
+                let ws = &self.widget_monitor.snapshot().weather;
+                let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+                Some(crate::weather_vfx::gpu::WeatherPassParams {
+                    canvas_w: target_px.width,
+                    canvas_h: target_px.height,
+                    dpi: self.dpi,
+                    pill_dip: pill,
+                    corner_r_dip: corner_r,
+                    anim_time,
+                    intensity: weather_vfx_intensity,
+                    is_dark: is_dark_eff,
+                    from: f,
+                    to,
+                    blend: b,
+                    surface: s,
+                    env,
+                    sunrise_mins: ws.sunrise_mins.unwrap_or(360.0),
+                    sunset_mins: ws.sunset_mins.unwrap_or(1080.0),
+                    utc_offset_secs: ws.utc_offset_secs,
+                })
+            })
+            .flatten();
         {
             let (swap_chain, weather_vfx) = (&self.swap_chain, &mut self.weather_vfx);
             let mut bg_fn = |bg_pill: Rect| -> bool {
@@ -4143,17 +4135,15 @@ impl IslandWindow {
             }
         }
 
-        if use_weather_gpu_bg {
-            if let Some(params) = weather_pass_params.as_ref() {
-                if crate::weather_vfx::needs_refraction_postpass(params.from, params.to, params.blend, params.surface) {
-                    unsafe { self.dc.SetTarget(None) };
-                    let _ = self.weather_vfx.render_foreground_refraction_to_swap_chain(gpu, &self.swap_chain, params);
-                    unsafe { self.dc.SetTarget(&self.target_bitmap) };
-                } else if self.weather_vfx.release_refraction_copy() {
-                    gpu.trim_gpu_memory();
-                }
+        if let Some(params) = weather_pass_params.as_ref() {
+            if crate::weather_vfx::needs_refraction_postpass(params.from, params.to, params.blend, params.surface) {
+                unsafe { self.dc.SetTarget(None) };
+                let _ = self.weather_vfx.render_foreground_refraction_to_swap_chain(gpu, &self.swap_chain, params);
+                unsafe { self.dc.SetTarget(&self.target_bitmap) };
+            } else if self.weather_vfx.release_refraction_copy() {
+                gpu.trim_gpu_memory();
             }
-        } else {
+        } else if !use_weather_gpu_bg {
             if self.weather_vfx.has_transient_targets() {
                 self.weather_vfx.release_transient_targets();
                 gpu.trim_gpu_memory();

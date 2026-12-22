@@ -4,7 +4,7 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::{E_ACCESSDENIED, LUID, RECT};
+use windows::Win32::Foundation::{LUID, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
@@ -20,9 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
-    IDXGISwapChain1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
-    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_MOVE_RECT,
+    IDXGISwapChain1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
 };
 
 use crate::config::{
@@ -429,13 +427,23 @@ impl LiquidGlassEngine {
         self.logged_unavailable = false;
     }
 
-    pub fn reset_duplicator(&mut self, gpu: &GpuContext) {
-        // 切换显示器/显示拓扑时一并释放背景纹理，避免异质副卡场景下 4K HDR 显存残留
-        let released = self.clear_duplicator_state(true);
-        self.reset_retry_backoff();
-        if released {
+    fn clear_duplicator_and_trim(&mut self, gpu: &GpuContext) {
+        if self.clear_duplicator_state(true) {
             gpu.trim_gpu_memory();
         }
+    }
+
+    fn warn_unavailable_once(&mut self, msg: impl FnOnce() -> String) {
+        if !self.logged_unavailable {
+            logger::warn("GFX", &msg());
+            self.logged_unavailable = true;
+        }
+    }
+
+    pub fn reset_duplicator(&mut self, gpu: &GpuContext) {
+        // 切换显示器/显示拓扑时一并释放背景纹理，避免异质副卡场景下 4K HDR 显存残留
+        self.clear_duplicator_and_trim(gpu);
+        self.reset_retry_backoff();
     }
 
     fn record_src_box_oob(&mut self, now: Instant) -> bool {
@@ -602,13 +610,7 @@ impl LiquidGlassEngine {
                     };
                     let valid_w = (cap_rect.right - cap_rect.left) as u32;
                     let valid_h = (cap_rect.bottom - cap_rect.top) as u32;
-                    if !self.ensure_bg_texture(gpu, valid_w, valid_h, src_desc.Format) {
-                        self.has_valid_bg = false;
-                        self.last_capture_rect = None;
-                        self.bg_valid_size = (0, 0);
-                        return (BackdropUpdate::Unavailable, true);
-                    }
-                    let Some(bg_tex) = self.bg_tex.as_ref() else {
+                    let Some(bg_tex) = self.ensure_bg_texture(gpu, valid_w, valid_h, src_desc.Format) else {
                         self.has_valid_bg = false;
                         self.last_capture_rect = None;
                         self.bg_valid_size = (0, 0);
@@ -644,26 +646,8 @@ impl LiquidGlassEngine {
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     return (unchanged, true);
                 }
-                Err(err)
-                    if err.code() == DXGI_ERROR_ACCESS_LOST
-                        || err.code() == DXGI_ERROR_SESSION_DISCONNECTED
-                        || err.code() == E_ACCESSDENIED =>
-                {
-                    if !self.logged_unavailable {
-                        logger::warn(
-                            "GFX",
-                            &format!("Liquid glass DXGI duplication lost ({err}); retrying shortly"),
-                        );
-                        self.logged_unavailable = true;
-                    }
-                    self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
-                    return (BackdropUpdate::Unavailable, false);
-                }
                 Err(err) => {
-                    if !self.logged_unavailable {
-                        logger::warn("GFX", &format!("Liquid glass AcquireNextFrame failed: {err}"));
-                        self.logged_unavailable = true;
-                    }
+                    self.warn_unavailable_once(|| format!("Liquid glass AcquireNextFrame failed: {err}"));
                     self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
                     return (BackdropUpdate::Unavailable, false);
                 }
@@ -677,9 +661,7 @@ impl LiquidGlassEngine {
             if point_in_rect(center_x, center_y, dup.desktop_rect) {
                 return true;
             }
-            if self.clear_duplicator_state(true) {
-                gpu.trim_gpu_memory();
-            }
+            self.clear_duplicator_and_trim(gpu);
             self.reset_retry_backoff();
         }
         if let Some(retry_at) = self.retry_after {
@@ -697,12 +679,7 @@ impl LiquidGlassEngine {
 
         let mut chosen: Option<(u32, IDXGIOutput1, RECT, [u16; 32])> = None;
         let mut idx = 0u32;
-        loop {
-            let output = match unsafe { adapter.EnumOutputs(idx) } {
-                Ok(o) => o,
-                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(_) => break,
-            };
+        while let Ok(output) = unsafe { adapter.EnumOutputs(idx) } {
             if let Ok(desc) = unsafe { output.GetDesc() } {
                 if desc.AttachedToDesktop.as_bool() {
                     if let Ok(out1) = output.cast::<IDXGIOutput1>() {
@@ -718,16 +695,10 @@ impl LiquidGlassEngine {
         }
 
         let Some((output_index, output1, desktop_rect, device_name)) = chosen else {
-            if self.clear_duplicator_state(true) {
-                gpu.trim_gpu_memory();
-            }
-            if !self.logged_unavailable {
-                logger::warn(
-                    "GFX",
-                    "Liquid glass DXGI output not found on D3D adapter; using translucent fallback",
-                );
-                self.logged_unavailable = true;
-            }
+            self.clear_duplicator_and_trim(gpu);
+            self.warn_unavailable_once(|| {
+                "Liquid glass DXGI output not found on D3D adapter; using translucent fallback".to_string()
+            });
             let wait = adapter_miss_backoff(self.no_output_backoff_step);
             self.no_output_backoff_step = self.no_output_backoff_step.saturating_add(1).min(2);
             self.retry_after = Some(Instant::now() + wait);
@@ -771,16 +742,10 @@ impl LiquidGlassEngine {
                 true
             }
             Err(err) => {
-                if self.clear_duplicator_state(true) {
-                    gpu.trim_gpu_memory();
-                }
-                if !self.logged_unavailable {
-                    logger::warn(
-                        "GFX",
-                        &format!("Liquid glass DuplicateOutput failed ({err}); using translucent fallback"),
-                    );
-                    self.logged_unavailable = true;
-                }
+                self.clear_duplicator_and_trim(gpu);
+                self.warn_unavailable_once(|| {
+                    format!("Liquid glass DuplicateOutput failed ({err}); using translucent fallback")
+                });
                 self.retry_after = Some(Instant::now() + DDA_RETRY_BACKOFF);
                 false
             }
@@ -793,7 +758,7 @@ impl LiquidGlassEngine {
         min_w: u32,
         min_h: u32,
         format: DXGI_FORMAT,
-    ) -> bool {
+    ) -> Option<&ID3D11Texture2D> {
         let target_w = bucket_align(min_w.max(1), 128);
         let target_h = bucket_align(min_h.max(1), 64);
         let (cur_w, cur_h) = self.bg_tex_size;
@@ -801,7 +766,7 @@ impl LiquidGlassEngine {
             && self.bg_format == format
             && bg_texture_fits(cur_w, cur_h, min_w, min_h, target_w, target_h);
         if fits {
-            return true;
+            return self.bg_tex.as_ref();
         }
 
         let desc = D3D11_TEXTURE2D_DESC {
@@ -825,22 +790,22 @@ impl LiquidGlassEngine {
                 .CreateTexture2D(&desc, None, Some(&mut tex))
                 .is_err()
             {
-                return false;
+                return None;
             }
-            let tex = tex.unwrap();
+            let tex = tex?;
             let mut srv: Option<ID3D11ShaderResourceView> = None;
             if gpu
                 .d3d_device
                 .CreateShaderResourceView(&tex, None, Some(&mut srv))
                 .is_err()
             {
-                return false;
+                return None;
             }
             self.bg_tex = Some(tex);
             self.bg_srv = srv;
             self.bg_tex_size = (target_w, target_h);
             self.bg_format = format;
-            true
+            self.bg_tex.as_ref()
         }
     }
 
@@ -1200,12 +1165,7 @@ fn bucket_align(v: u32, align: u32) -> u32 {
 }
 
 fn capture_reach_dip(refraction_strength: f32) -> f32 {
-    let s = refraction_strength.clamp(0.0, 1.0);
-    if s <= 0.0 {
-        4.0
-    } else {
-        4.0 + (CAPTURE_REACH_DIP - 4.0) * s
-    }
+    4.0 + (CAPTURE_REACH_DIP - 4.0) * refraction_strength.clamp(0.0, 1.0)
 }
 
 fn bg_texture_fits(
@@ -1692,7 +1652,7 @@ mod tests {
         let (ws0, priv0) = get_process_memory_mb();
         let mut engine = LiquidGlassEngine::new();
         let m_bg = {
-            assert!(engine.ensure_bg_texture(&gpu, 384, 128, DXGI_FORMAT_B8G8R8A8_UNORM));
+            assert!(engine.ensure_bg_texture(&gpu, 384, 128, DXGI_FORMAT_B8G8R8A8_UNORM).is_some());
             let src_box = D3D11_BOX {
                 left: 0,
                 top: 0,
