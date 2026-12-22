@@ -473,6 +473,7 @@ pub struct IslandWindow {
     renderer: IslandRenderer,
     font_gen: u32,
     liquid_glass: LiquidGlassEngine,
+    liquid_glass_tick_cache: Option<(Instant, RECT, Rect, f32, f32)>,
     toast_comet: ToastCometRenderer,
     weather_vfx: WeatherVfxEngine,
     capture_excluded: bool,
@@ -768,6 +769,7 @@ impl IslandWindow {
                 renderer,
                 font_gen: crate::gfx::ui_font_generation(),
                 liquid_glass: LiquidGlassEngine::new(),
+                liquid_glass_tick_cache: None,
                 toast_comet: ToastCometRenderer::new(),
                 weather_vfx: WeatherVfxEngine::new(),
                 capture_excluded,
@@ -1477,6 +1479,7 @@ impl IslandWindow {
     pub fn poll_liquid_glass(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         self.sync_capture_exclusion(cfg);
         if cfg.material != GlassMaterial::LiquidGlass || !self.is_visible {
+            self.liquid_glass_tick_cache = None;
             if self.liquid_glass.is_active() {
                 self.liquid_glass.release_resources();
                 gpu.trim_gpu_memory();
@@ -1484,17 +1487,33 @@ impl IslandWindow {
             return;
         }
         if self.passthrough_fade <= 0.001 && self.passthrough_target <= 0.001 {
+            self.liquid_glass_tick_cache = None;
             return;
         }
+        let mut win_rect = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut win_rect) }.is_err() {
+            self.liquid_glass_tick_cache = None;
+            return;
+        }
+        let style = LiquidGlassStyle::from_config(cfg);
+        let pill = self.renderer.layout.pill;
         if self.liquid_glass.poll_desktop_backdrop(
             gpu,
-            self.hwnd,
+            win_rect,
             self.dpi,
-            self.renderer.layout.pill,
+            pill,
+            style.refraction_strength,
         ) == BackdropUpdate::Updated
         {
             self.dirty = true;
         }
+        self.liquid_glass_tick_cache = Some((
+            Instant::now(),
+            win_rect,
+            pill,
+            style.refraction_strength,
+            self.dpi,
+        ));
     }
 
     fn apply_config_visibility(&mut self, cfg: &AppConfig, media: &MediaSnapshot) {
@@ -1560,6 +1579,8 @@ impl IslandWindow {
     }
 
     pub fn on_display_change(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
+        self.liquid_glass_tick_cache = None;
+        self.liquid_glass.reset_duplicator(gpu);
         self.sync_target_monitor(gpu, cfg, true);
     }
 
@@ -1615,6 +1636,8 @@ impl IslandWindow {
     }
 
     fn reposition_on_active_monitor(&mut self) {
+        self.liquid_glass_tick_cache = None;
+        self.liquid_glass.reset_retry_backoff();
         self.monitor_w_px = self.active_monitor.width();
         self.dirty = true;
         let scale = self.dpi / 96.0;
@@ -1804,6 +1827,7 @@ impl IslandWindow {
                 return;
             };
             self.renderer.release_transient_blur_surfaces();
+            self.liquid_glass_tick_cache = None;
             self.liquid_glass.release_swap_chain_target();
             self.toast_comet.release_swap_chain_target();
             self.weather_vfx.release_swap_chain_target();
@@ -3851,28 +3875,67 @@ impl IslandWindow {
         self.sync_capture_exclusion(cfg);
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
             if passthrough_opacity <= 0.001 {
+                self.liquid_glass_tick_cache = None;
                 false
             } else {
-                let _ = self
-                    .liquid_glass
-                    .poll_desktop_backdrop(gpu, self.hwnd, self.dpi, pill);
+                let style = LiquidGlassStyle::from_config(cfg);
+                let cached = self
+                    .liquid_glass_tick_cache
+                    .take()
+                    .filter(|(at, _, _, _, _)| at.elapsed() < Duration::from_millis(2));
+                let win_rect =
+                    if let Some((_, wr, cached_pill, cached_refract, cached_dpi)) = cached {
+                        let same_pill = (cached_pill.x - pill.x).abs() < 0.01
+                            && (cached_pill.y - pill.y).abs() < 0.01
+                            && (cached_pill.w - pill.w).abs() < 0.01
+                            && (cached_pill.h - pill.h).abs() < 0.01;
+                        let same_refract =
+                            (cached_refract - style.refraction_strength).abs() < 1e-4;
+                        let same_dpi = (cached_dpi - self.dpi).abs() < 0.01;
+                        if !same_pill || !same_refract || !same_dpi {
+                        let _ = self.liquid_glass.poll_desktop_backdrop(
+                            gpu,
+                            wr,
+                            self.dpi,
+                            pill,
+                            style.refraction_strength,
+                        );
+                    }
+                    Some(wr)
+                } else {
+                    let mut wr = RECT::default();
+                    if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
+                        let _ = self.liquid_glass.poll_desktop_backdrop(
+                            gpu,
+                            wr,
+                            self.dpi,
+                            pill,
+                            style.refraction_strength,
+                        );
+                        Some(wr)
+                    } else {
+                        None
+                    }
+                };
+                let win_origin = win_rect.map(|r| (r.left, r.top)).unwrap_or((0, 0));
                 let target_px = unsafe { self.target_bitmap.GetPixelSize() };
                 unsafe { self.dc.SetTarget(None) };
                 let drew = self.liquid_glass.render_to_swap_chain(
                     gpu,
                     &self.swap_chain,
-                    self.hwnd,
+                    win_origin,
                     target_px.width,
                     target_px.height,
                     self.dpi,
                     pill,
                     corner_r,
-                    LiquidGlassStyle::from_config(cfg),
+                    style,
                 );
                 unsafe { self.dc.SetTarget(&self.target_bitmap) };
                 drew
             }
         } else {
+            self.liquid_glass_tick_cache = None;
             if self.liquid_glass.is_active() {
                 self.liquid_glass.release_resources();
                 gpu.trim_gpu_memory();
