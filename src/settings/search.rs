@@ -11,11 +11,8 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "性能模式",
         "降低刷新率并关闭复杂特效，更省电省资源",
     ),
-    (
-        SettingsTab::General,
-        "全屏时隐藏",
-        "全屏看视频或玩游戏时自动隐藏，退出后恢复",
-    ),
+    (SettingsTab::General, "全屏时隐藏", "不隐藏、游戏模式自动忽略鼠标或全屏全部隐藏"),
+    (SettingsTab::General, "游戏进程名单", "全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加"),
     (
         SettingsTab::General,
         "截图时隐藏",
@@ -479,9 +476,10 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
 ];
 
 pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &str) -> bool {
-    use crate::config::{GlassMaterial, IdleContent, IslandPosition, LyricSourceMode, ToastSound};
+    use crate::config::{FullscreenBehavior, GlassMaterial, IdleContent, IslandPosition, LyricSourceMode, ToastSound};
     use crate::weather::WeatherProvider;
     match (tab, title) {
+        (SettingsTab::General, "游戏进程名单") => cfg.fullscreen_behavior == FullscreenBehavior::GameMode,
         (SettingsTab::General, "通知提示音" | "流光边框特效") => cfg.toast_enabled,
         (SettingsTab::General, "提示音音量") => {
             cfg.toast_enabled && cfg.toast_sound != ToastSound::Mute
@@ -553,8 +551,8 @@ pub(super) fn normalize(text: &str) -> String {
 }
 
 pub(super) fn matches(query: &str, title: &str, description: &str) -> bool {
-    let tr_title = crate::i18n::tr(title);
-    let tr_desc = crate::i18n::tr(description);
+    let tr_title = crate::i18n::tr_uncached(title);
+    let tr_desc = crate::i18n::tr_uncached(description);
     let text = format!("{title} {description} {tr_title} {tr_desc}").to_lowercase();
     query.split_whitespace().all(|word| text.contains(word))
 }
@@ -687,5 +685,9 @@ mod visibility_tests {
         assert!(!visible(&cfg, SettingsTab::WidgetWeather, "组件排序"));
         cfg.weather_widget_enabled = true;
         assert!(visible(&cfg, SettingsTab::WidgetWeather, "组件排序"));
+        cfg.fullscreen_behavior = crate::config::FullscreenBehavior::Off;
+        assert!(visible(&cfg, SettingsTab::General, "全屏时隐藏") && !visible(&cfg, SettingsTab::General, "游戏进程名单"));
+        cfg.fullscreen_behavior = crate::config::FullscreenBehavior::GameMode;
+        assert!(visible(&cfg, SettingsTab::General, "游戏进程名单"));
     }
 }

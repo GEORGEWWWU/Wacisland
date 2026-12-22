@@ -165,6 +165,7 @@ pub struct WeatherData {
     pub humidity: u8,
     pub wind_kmh: f32,
     pub wind_dir: String,
+    pub wind_dir_deg: Option<f32>, // 風向角度 0..360°（供物理風向量使用）
     pub temp_max_c: Option<f32>,
     pub temp_min_c: Option<f32>,
     pub pressure_hpa: Option<f32>,
@@ -173,6 +174,10 @@ pub struct WeatherData {
     pub daily: Vec<DailyForecast>,
     pub status_note: String,
     pub needs_key: bool,
+    pub sunrise_mins: Option<f32>,
+    pub sunset_mins: Option<f32>,
+    pub utc_offset_secs: Option<i32>,
+    pub prev_hour_scene: Option<crate::weather_vfx::WeatherScene>,
 }
 
 impl Default for WeatherData {
@@ -189,6 +194,7 @@ impl Default for WeatherData {
             humidity: 0,
             wind_kmh: 0.0,
             wind_dir: String::new(),
+            wind_dir_deg: None,
             temp_max_c: None,
             temp_min_c: None,
             pressure_hpa: None,
@@ -197,6 +203,10 @@ impl Default for WeatherData {
             daily: Vec::new(),
             status_note: "等待获取天气…".to_string(),
             needs_key: false,
+            sunrise_mins: None,
+            sunset_mins: None,
+            utc_offset_secs: None,
+            prev_hour_scene: None,
         }
     }
 }
@@ -269,6 +279,8 @@ struct WeatherShared {
     in_flight: bool,
     last_fetched_at: Option<Instant>,
     last_failed_at: Option<Instant>,
+    /// 记录 prev_hour_scene 实际切换的时刻，避免 30 分钟定期刷新无限续命旧场景
+    prev_scene_recorded_at: Option<Instant>,
 }
 
 pub struct WeatherService {
@@ -286,6 +298,7 @@ impl WeatherService {
                 in_flight: false,
                 last_fetched_at: None,
                 last_failed_at: None,
+                prev_scene_recorded_at: None,
             })),
             last_config_sig: 0,
             last_seen_revision: 0,
@@ -363,9 +376,13 @@ impl WeatherService {
                         guard.in_flight = false;
                         match result {
                             Ok(mut data) => {
-                                data.fetched_at=Some(Instant::now());
+                                let now = Instant::now();
+                                data.fetched_at = Some(now);
+                                let mut recorded_at = guard.prev_scene_recorded_at;
+                                apply_prev_hour_scene(&guard.data, &mut data, &mut recorded_at, now);
+                                guard.prev_scene_recorded_at = recorded_at;
                                 guard.data = data;
-                                guard.last_fetched_at = Some(Instant::now());
+                                guard.last_fetched_at = Some(now);
                                 guard.last_failed_at = None;
                                 guard.revision = guard.revision.wrapping_add(1);
                             }
@@ -388,6 +405,36 @@ impl WeatherService {
         } else {
             false
         }
+    }
+}
+
+fn apply_prev_hour_scene(
+    prev_data: &WeatherData,
+    new_data: &mut WeatherData,
+    prev_recorded_at: &mut Option<Instant>,
+    now: Instant,
+) {
+    let sc = |d: &WeatherData| {
+        crate::weather_vfx::WeatherScene::from_weather_data(d.icon, &d.condition, d.is_day, d.wind_kmh)
+    };
+    if new_data.prev_hour_scene.is_some() {
+        *prev_recorded_at = Some(now);
+        return;
+    }
+    if prev_data.valid && prev_data.city == new_data.city {
+        let old_sc = sc(prev_data);
+        if old_sc != sc(new_data) {
+            new_data.prev_hour_scene = Some(old_sc);
+            *prev_recorded_at = Some(now);
+        } else if prev_recorded_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2700))
+        {
+            new_data.prev_hour_scene = prev_data.prev_hour_scene;
+        } else {
+            *prev_recorded_at = None;
+        }
+    } else {
+        *prev_recorded_at = None;
     }
 }
 
@@ -940,7 +987,7 @@ fn fetch_open_meteo(
     deadline: Instant,
 ) -> Result<WeatherData, String> {
     let path = format!(
-        "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=5&timezone=auto",
+        "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure&hourly=temperature_2m,weather_code,is_day,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset&past_hours=2&forecast_days=5&timezone=auto",
         lat, lon
     );
     let headers = format!("User-Agent: {USER_AGENT}\r\nAccept: application/json\r\n");
@@ -971,11 +1018,8 @@ fn fetch_open_meteo(
         .get("wind_speed_10m")
         .and_then(Value::as_f64)
         .unwrap_or(0.0) as f32;
-    let wind_dir = cur
-        .get("wind_direction_10m")
-        .and_then(Value::as_f64)
-        .map(|deg| degrees_to_wind_dir_zh(deg as f32).to_string())
-        .unwrap_or_default();
+    let wind_dir_deg = parse_wind_deg(cur.get("wind_direction_10m"), false);
+    let wind_dir = wind_dir_deg.map(|d| degrees_to_wind_dir_zh(d).to_string()).unwrap_or_default();
     let pressure_hpa = cur
         .get("surface_pressure")
         .and_then(Value::as_f64)
@@ -999,45 +1043,20 @@ fn fetch_open_meteo(
         .and_then(Value::as_f64)
         .map(|x| x as f32);
 
-    let cur_time = cur.get("time").and_then(Value::as_str).unwrap_or("");
-    let mut hourly = Vec::with_capacity(5);
-    if let Some(h_obj) = v.get("hourly") {
-        if let (Some(times), Some(temps), Some(codes)) = (
-            h_obj.get("time").and_then(Value::as_array),
-            h_obj.get("temperature_2m").and_then(Value::as_array),
-            h_obj.get("weather_code").and_then(Value::as_array),
-        ) {
-            let days = h_obj.get("is_day").and_then(Value::as_array);
-            for i in 0..times.len().min(temps.len()).min(codes.len()) {
-                let Some(ts) = times[i].as_str() else { continue };
-                if !cur_time.is_empty() && ts <= cur_time {
-                    continue;
-                }
-                let Some(ht) = temps[i].as_f64() else { continue };
-                let hc = codes[i].as_u64().unwrap_or(0) as u32;
-                let hd = days
-                    .and_then(|a| a.get(i))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1)
-                    != 0;
-                let (_, h_icon) = wmo_code_to_zh_and_icon(hc, hd);
-                let hour_label = ts
-                    .split('T')
-                    .nth(1)
-                    .and_then(|t| t.split(':').next())
-                    .map(|hh| format!("{}:00", hh))
-                    .unwrap_or_else(|| ts.to_string());
-                hourly.push(HourlyForecast {
-                    hour_label,
-                    temp_c: ht as f32,
-                    icon: h_icon,
-                });
-                if hourly.len() >= 5 {
-                    break;
-                }
-            }
+    let utc_offset_secs = v.get("utc_offset_seconds").and_then(Value::as_i64).map(|x| x as i32);
+    let dm = |k: &str| v.get("daily")?.get(k)?.as_array()?.first()?.as_str().and_then(parse_iso_local_mins);
+    let (mut raw_sr, mut raw_ss) = (dm("sunrise"), dm("sunset"));
+    if let (Some(a), Some(b)) = (raw_sr, raw_ss) {
+        if (a - b).abs() < 0.5 {
+            raw_sr = None;
+            raw_ss = None;
         }
     }
+    let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, utc_offset_secs, raw_sr, raw_ss);
+
+    let cur_time = cur.get("time").and_then(Value::as_str).unwrap_or("");
+    let cur_scene = crate::weather_vfx::WeatherScene::from_weather_data(icon, cond, is_day, wind);
+    let (hourly, resolved_prev_scene) = parse_open_meteo_hourly(&v, cur_time, cur_scene);
 
     let mut daily = Vec::with_capacity(5);
     if let Some(d_obj) = v.get("daily") {
@@ -1092,18 +1111,19 @@ fn fetch_open_meteo(
         humidity,
         wind_kmh: wind,
         wind_dir,
+        wind_dir_deg,
         temp_max_c,
         temp_min_c,
         pressure_hpa,
         visibility_km: None,
         hourly,
         daily,
-        status_note: if crate::i18n::is_english() {
-            format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(&cond), temp.round())
-        } else {
-            format!("已更新 · {} {} {:.0}°C", city, cond, temp.round())
-        },
+        status_note: format_updated_status_note(city, cond, temp),
         needs_key: false,
+        sunrise_mins,
+        sunset_mins,
+        utc_offset_secs,
+        prev_hour_scene: resolved_prev_scene,
     })
 }
 
@@ -1162,11 +1182,8 @@ fn fetch_qweather(
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(0.0);
     let text = now.get("text").and_then(Value::as_str).unwrap_or("晴");
-    let wind_dir = now
-        .get("windDir")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let wind_dir = now.get("windDir").and_then(Value::as_str).unwrap_or("").to_string();
+    let wind_dir_deg = parse_wind_deg(now.get("wind360"), true);
     let pressure_hpa = now
         .get("pressure")
         .and_then(Value::as_str)
@@ -1182,6 +1199,12 @@ fn fetch_qweather(
     };
     let icon = zh_condition_to_icon(text, is_day);
 
+    // 優先自和風 obsTime / updateTime 解析真實時區偏移，失敗才退回經度估算
+    let utc_offset_secs = [now.get("obsTime"), v.get("updateTime")].into_iter().flatten()
+        .filter_map(Value::as_str).find_map(parse_iso_tz_offset_secs)
+        .or_else(|| Some((lon / 15.0).round() as i32 * 3600));
+    let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, utc_offset_secs, None, None);
+
     Ok(WeatherData {
         valid: true,
         fetched_at: None,
@@ -1194,18 +1217,19 @@ fn fetch_qweather(
         humidity,
         wind_kmh: wind,
         wind_dir,
+        wind_dir_deg,
         temp_max_c: None,
         temp_min_c: None,
         pressure_hpa,
         visibility_km,
         hourly: Vec::new(),
         daily: Vec::new(),
-        status_note: if crate::i18n::is_english() {
-            format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(&text), temp.round())
-        } else {
-            format!("已更新 · {} {} {:.0}°C", city, text, temp.round())
-        },
+        status_note: format_updated_status_note(city, text, temp),
         needs_key: false,
+        sunrise_mins,
+        sunset_mins,
+        utc_offset_secs,
+        prev_hour_scene: None,
     })
 }
 
@@ -1250,12 +1274,8 @@ fn fetch_openweathermap(
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         * 3.6) as f32;
-    let wind_dir = v
-        .get("wind")
-        .and_then(|w| w.get("deg"))
-        .and_then(Value::as_f64)
-        .map(|d| degrees_to_wind_dir_zh(d as f32).to_string())
-        .unwrap_or_default();
+    let wind_dir_deg = parse_wind_deg(v.get("wind").and_then(|w| w.get("deg")), false);
+    let wind_dir = wind_dir_deg.map(|d| degrees_to_wind_dir_zh(d).to_string()).unwrap_or_default();
     let temp_max_c = main.get("temp_max").and_then(Value::as_f64).map(|x| x as f32);
     let temp_min_c = main.get("temp_min").and_then(Value::as_f64).map(|x| x as f32);
     let pressure_hpa = main.get("pressure").and_then(Value::as_f64).map(|x| x as f32);
@@ -1283,6 +1303,12 @@ fn fetch_openweathermap(
     };
     let icon = zh_condition_to_icon(cond, is_day);
 
+    let tz_sun = v.get("timezone").and_then(Value::as_i64).map(|x| x as i32)
+        .unwrap_or_else(|| (lon / 15.0).round() as i32 * 3600);
+    let utc_offset_secs = Some(tz_sun);
+    let sm = |k: &str| v.get("sys")?.get(k)?.as_i64().filter(|&u| u > 0).map(|u| unix_to_local_mins(u, tz_sun));
+    let (sunrise_mins, sunset_mins) = resolve_sun_times(lat, lon, utc_offset_secs, sm("sunrise"), sm("sunset"));
+
     Ok(WeatherData {
         valid: true,
         fetched_at: None,
@@ -1295,19 +1321,28 @@ fn fetch_openweathermap(
         humidity,
         wind_kmh: wind,
         wind_dir,
+        wind_dir_deg,
         temp_max_c,
         temp_min_c,
         pressure_hpa,
         visibility_km,
         hourly: Vec::new(),
         daily: Vec::new(),
-        status_note: if crate::i18n::is_english() {
-            format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(&cond), temp.round())
-        } else {
-            format!("已更新 · {} {} {:.0}°C", city, cond, temp.round())
-        },
+        status_note: format_updated_status_note(city, cond, temp),
         needs_key: false,
+        sunrise_mins,
+        sunset_mins,
+        utc_offset_secs,
+        prev_hour_scene: None,
     })
+}
+
+fn format_updated_status_note(city: &str, cond: &str, temp_c: f32) -> String {
+    if crate::i18n::is_english() {
+        format!("Updated · {} {} {:.0}°C", city, crate::i18n::tr(cond), temp_c.round())
+    } else {
+        format!("已更新 · {} {} {:.0}°C", city, cond, temp_c.round())
+    }
 }
 
 fn weekday_label_from_ymd(ymd: &str) -> String {
@@ -1397,6 +1432,98 @@ fn zh_condition_to_icon(text: &str, is_day: bool) -> WeatherIcon {
     }
 }
 
+fn parse_wind_deg(val: Option<&Value>, bounded: bool) -> Option<f32> {
+    let d = val.and_then(|v| v.as_f64().map(|x| x as f32).or_else(|| v.as_str()?.trim().parse::<f32>().ok()))?;
+    (d.is_finite() && (!bounded || (0.0..=360.0).contains(&d))).then(|| d.rem_euclid(360.0))
+}
+
+/// 解析 Open-Meteo `hourly`：產出未來 5 筆逐時預報並以各小時真實風速推算前一時段天氣場景。
+fn parse_open_meteo_hourly(v: &Value, cur_time: &str, cur_scene: crate::weather_vfx::WeatherScene) -> (Vec<HourlyForecast>, Option<crate::weather_vfx::WeatherScene>) {
+    let (mut prev1, mut prev2, mut hourly) = (None, None, Vec::with_capacity(5));
+    if let Some(h) = v.get("hourly") {
+        if let (Some(ts_a), Some(tp_a), Some(cd_a)) = (h.get("time").and_then(Value::as_array), h.get("temperature_2m").and_then(Value::as_array), h.get("weather_code").and_then(Value::as_array)) {
+            let (dy_a, wd_a) = (h.get("is_day").and_then(Value::as_array), h.get("wind_speed_10m").and_then(Value::as_array));
+            for i in 0..ts_a.len().min(tp_a.len()).min(cd_a.len()) {
+                let Some(ts) = ts_a[i].as_str() else { continue };
+                let Some(code) = cd_a[i].as_u64() else { continue };
+                let hd = dy_a.and_then(|a| a.get(i)).and_then(Value::as_u64).unwrap_or(1) != 0;
+                let (hc, hi) = wmo_code_to_zh_and_icon(code as u32, hd);
+                if !cur_time.is_empty() && ts < cur_time {
+                    let hw = wd_a.and_then(|a| a.get(i)).and_then(Value::as_f64).filter(|x| x.is_finite()).map(|x| x as f32).unwrap_or(0.0);
+                    prev2 = prev1;
+                    prev1 = Some(crate::weather_vfx::WeatherScene::from_weather_data(hi, hc, hd, hw));
+                    continue;
+                }
+                if !cur_time.is_empty() && ts <= cur_time { continue; }
+                let Some(ht) = tp_a[i].as_f64() else { continue };
+                let hour_label = ts.split('T').nth(1).and_then(|t| t.split(':').next()).map(|hh| format!("{hh}:00")).unwrap_or_else(|| ts.to_string());
+                hourly.push(HourlyForecast { hour_label, temp_c: ht as f32, icon: hi });
+                if hourly.len() >= 5 { break; }
+            }
+        }
+    }
+    (hourly, prev1.filter(|&s| s != cur_scene).or_else(|| prev2.filter(|&s| s != cur_scene)))
+}
+
+fn parse_iso_local_mins(iso: &str) -> Option<f32> {
+    let mut p = iso.split('T').nth(1)?.split(':');
+    let hh = p.next()?.parse::<u32>().ok()?;
+    let mm = p.next()?.get(..2).unwrap_or("0").parse::<u32>().ok()?;
+    (hh < 24 && mm < 60).then_some((hh * 60 + mm) as f32)
+}
+
+/// 解析 ISO-8601 時間尾端時區偏移（如 `+08:00`、`+05:30`、`-04:00`、`Z`、`+0900`）為秒數。
+fn parse_iso_tz_offset_secs(iso: &str) -> Option<i32> {
+    let tp = iso.split(['T', 't']).nth(1)?.trim();
+    if tp.ends_with(['Z', 'z']) { return Some(0); }
+    let idx = tp.rfind(['+', '-'])?;
+    let rest = &tp[idx + 1..];
+    if !rest.is_ascii() { return None; }
+    let (hs, ms) = rest.split_once(':').or_else(|| match rest.len() { 4 => Some((&rest[..2], &rest[2..4])), 2 => Some((rest, "00")), _ => None })?;
+    if hs.is_empty() || hs.len() > 2 || ms.len() != 2 { return None; }
+    let (hh, mm): (i32, i32) = (hs.parse().ok()?, ms.parse().ok()?);
+    let total = hh * 3600 + mm * 60;
+    (hh <= 14 && mm < 60 && total <= 14 * 3600).then_some(if tp.as_bytes()[idx] == b'-' { -total } else { total })
+}
+
+#[inline] fn unix_to_local_mins(unix_secs: i64, tz_offset_secs: i32) -> f32 { ((unix_secs + tz_offset_secs as i64).rem_euclid(86_400) as f32) / 60.0 }
+
+fn resolve_sun_times(lat: f64, lon: f64, tz: Option<i32>, sr: Option<f32>, ss: Option<f32>) -> (Option<f32>, Option<f32>) {
+    if sr.is_some() && ss.is_some() { return (sr, ss); }
+    let (esr, ess) = estimate_sun_times_mins(lat, lon, tz);
+    (sr.or(Some(esr)), ss.or(Some(ess)))
+}
+
+/// 由 Unix 天數（1970-01-01 = 0）以純整數演算法推算該公曆日之年積日（1..=366）。
+fn doy_from_unix_days(days: i64) -> u16 {
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let (y, dm) = (yoe + era * 400, doe - (365 * yoe + yoe / 4 - yoe / 100));
+    if dm >= 306 { (dm - 305) as u16 } else { (dm + 60 + i64::from(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))) as u16 }
+}
+
+fn estimate_sun_times_mins_at(lat_deg: f64, lon_deg: f64, utc_offset_secs: Option<i32>, unix_secs: i64) -> (f32, f32) {
+    if lat_deg.abs() < 1e-4 && lon_deg.abs() < 1e-4 { return (360.0, 1080.0); }
+    let tz_secs = utc_offset_secs.unwrap_or_else(|| (lon_deg / 15.0).round() as i32 * 3600);
+    let doy = doy_from_unix_days((unix_secs + tz_secs as i64).div_euclid(86_400)) as f64;
+    let g = (2.0 * std::f64::consts::PI / 365.0) * (doy - 1.0);
+    let eq = 229.18 * (0.000075 + 0.001868 * g.cos() - 0.032077 * g.sin() - 0.014615 * (2.0 * g).cos() - 0.040849 * (2.0 * g).sin());
+    let decl = 0.006918 - 0.399912 * g.cos() + 0.070257 * g.sin() - 0.006758 * (2.0 * g).cos() + 0.000907 * (2.0 * g).sin() - 0.002697 * (3.0 * g).cos() + 0.00148 * (3.0 * g).sin();
+    let lat = lat_deg.clamp(-89.0, 89.0).to_radians();
+    let cos_ha = (90.833_f64.to_radians().cos() / (lat.cos() * decl.cos())) - lat.tan() * decl.tan();
+    if cos_ha <= -1.0 { return (0.0, 1440.0); }
+    if cos_ha >= 1.0 { return (720.0, 720.0); }
+    let (ha, noon) = (cos_ha.acos().to_degrees(), 720.0 - 4.0 * lon_deg - eq + tz_secs as f64 / 60.0);
+    ((noon - 4.0 * ha).rem_euclid(1440.0) as f32, (noon + 4.0 * ha).rem_euclid(1440.0) as f32)
+}
+
+/// 依經緯度與目標城市當地年積日以 NOAA 簡化公式估算日出／日落當地分鐘數（零外部依賴）。
+pub fn estimate_sun_times_mins(lat_deg: f64, lon_deg: f64, utc_offset_secs: Option<i32>) -> (f32, f32) {
+    let unix_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    estimate_sun_times_mins_at(lat_deg, lon_deg, utc_offset_secs, unix_secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1405,7 +1532,7 @@ mod tests {
     fn formats_weather_combinations_cleanly() {
         let data = WeatherData {
             valid: true,
-        fetched_at: None,
+            fetched_at: None,
             city: "上海".to_string(),
             condition: "晴".to_string(),
             icon: WeatherIcon::ClearDay,
@@ -1415,6 +1542,7 @@ mod tests {
             wind_kmh: 12.2,
             ..Default::default()
         };
+        assert_eq!(data.wind_dir_deg, None);
         assert_eq!(
             data.format_island_text(WeatherPrimaryLayout::IconTemp, WeatherExtraMetric::None),
             "23°"
@@ -1458,5 +1586,80 @@ mod tests {
         assert_eq!(list[0].name, "海口市");
         assert_eq!(list[0].subtitle, "海南省 · 中国");
         assert_eq!(list[1].name, "海口镇");
+    }
+
+    #[test]
+    fn parses_sun_tz_doy_and_open_meteo_hourly_wind() {
+        assert_eq!(parse_iso_local_mins("2026-12-17T06:34"), Some(394.0));
+        assert_eq!(parse_iso_local_mins("2026-12-17T17:12"), Some(1032.0));
+        assert_eq!(parse_iso_local_mins("2026-12-17T24:00"), None);
+        assert_eq!(parse_iso_local_mins("2026-12-17T12:60"), None);
+        assert_eq!(parse_iso_local_mins("2026-12-17TNaN:00"), None);
+        assert!((unix_to_local_mins(1734388440, 8 * 3600) - 394.0).abs() < 1.0);
+        let (sr, ss) = estimate_sun_times_mins(24.80, 120.97, Some(8 * 3600));
+        assert!((290.0..440.0).contains(&sr) && (1010.0..1160.0).contains(&ss) && ss > sr + 540.0);
+        for (s, exp) in [
+            ("2026-12-17T14:35+08:00", Some(8 * 3600)), ("2026-12-17T14:35+05:30", Some(5 * 3600 + 1800)),
+            ("2026-12-17T02:35-04:00", Some(-4 * 3600)), ("2026-12-17T06:35:10Z", Some(0)),
+            ("2026-12-17T14:35+0900", Some(9 * 3600)), ("2026-12-17T14:35", None), ("2026-12-17T14:35+25:00", None),
+        ] { assert_eq!(parse_iso_tz_offset_secs(s), exp); }
+        for (d, exp) in [(0, 1), (59, 60), (364, 365), (19_782, 60), (19_783, 61), (20_088, 366)] { assert_eq!(doy_from_unix_days(d), exp); }
+        let utc_ts: i64 = 20_532 * 86_400 + 22 * 3600;
+        assert_eq!(doy_from_unix_days((utc_ts + 12 * 3600).div_euclid(86_400)), doy_from_unix_days((utc_ts - 10 * 3600).div_euclid(86_400)) + 1);
+        let ((sr0, _), (sr3, _)) = (estimate_sun_times_mins_at(50.0, 0.0, Some(0), utc_ts), estimate_sun_times_mins_at(50.0, 0.0, Some(3 * 3600), utc_ts));
+        assert!(((sr3 - 180.0) - sr0).abs() > 0.5);
+
+        let v1: Value = serde_json::from_str(r#"{"hourly":{"time":["2026-12-17T08:00","2026-12-17T09:00","2026-12-17T10:00","2026-12-17T11:00"],"temperature_2m":[18.0,19.0,20.0,21.0],"weather_code":[0,0,0,1],"is_day":[1,1,1,1],"wind_speed_10m":[44.0,6.5,48.0,20.0]}}"#).unwrap();
+        let (h1, p1) = parse_open_meteo_hourly(&v1, "2026-12-17T10:00", crate::weather_vfx::WeatherScene::Windy);
+        assert_eq!(p1, Some(crate::weather_vfx::WeatherScene::ClearDay));
+        assert_eq!((h1.len(), h1[0].hour_label.as_str()), (1, "11:00"));
+        let v2: Value = serde_json::from_str(r#"{"hourly":{"time":["2026-12-17T09:00","2026-12-17T10:00"],"temperature_2m":[19.0,20.0],"weather_code":[0,0],"is_day":[1,1],"wind_speed_10m":[42.0,8.0]}}"#).unwrap();
+        assert_eq!(parse_open_meteo_hourly(&v2, "2026-12-17T10:00", crate::weather_vfx::WeatherScene::ClearDay).1, Some(crate::weather_vfx::WeatherScene::Windy));
+        let v_null: Value = serde_json::from_str(r#"{"hourly":{"time":["2026-12-17T08:00","2026-12-17T09:00","2026-12-17T10:00"],"temperature_2m":[18.0,19.0,20.0],"weather_code":[61,null,61],"is_day":[1,1,1],"wind_speed_10m":[10.0,10.0,10.0]}}"#).unwrap();
+        assert_eq!(parse_open_meteo_hourly(&v_null, "2026-12-17T10:00", crate::weather_vfx::WeatherScene::Rain).1, None);
+        // 极地夏至／冬至估算日出日落（78°N）
+        assert_eq!(estimate_sun_times_mins_at(78.0, 15.0, Some(3600), 20_260 * 86_400), (0.0, 1440.0));
+        assert_eq!(estimate_sun_times_mins_at(78.0, 15.0, Some(3600), 20_443 * 86_400), (720.0, 720.0));
+    }
+
+    #[test]
+    fn prev_hour_scene_expires_instead_of_refreshing_forever() {
+        let t0 = Instant::now();
+        let mut recorded_at = None;
+        let rain = WeatherData {
+            valid: true,
+            city: "上海".into(),
+            icon: WeatherIcon::Rain,
+            condition: "小雨".into(),
+            is_day: true,
+            ..Default::default()
+        };
+        let mut sunny1 = WeatherData {
+            valid: true,
+            city: "上海".into(),
+            icon: WeatherIcon::ClearDay,
+            condition: "晴".into(),
+            is_day: true,
+            ..Default::default()
+        };
+        apply_prev_hour_scene(&rain, &mut sunny1, &mut recorded_at, t0);
+        assert_eq!(sunny1.prev_hour_scene, Some(crate::weather_vfx::WeatherScene::Rain));
+        assert_eq!(recorded_at, Some(t0));
+
+        // 30 分钟后场景未变：仍在 45 分钟窗口内保留，但不得刷新 recorded_at
+        let t1 = t0 + Duration::from_secs(1800);
+        let mut sunny2 = sunny1.clone();
+        sunny2.prev_hour_scene = None;
+        apply_prev_hour_scene(&sunny1, &mut sunny2, &mut recorded_at, t1);
+        assert_eq!(sunny2.prev_hour_scene, Some(crate::weather_vfx::WeatherScene::Rain));
+        assert_eq!(recorded_at, Some(t0));
+
+        // 再过 30 分钟（累计 60 分钟 >= 45 分钟）：旧场景必须过期归零
+        let t2 = t0 + Duration::from_secs(3600);
+        let mut sunny3 = sunny2.clone();
+        sunny3.prev_hour_scene = None;
+        apply_prev_hour_scene(&sunny2, &mut sunny3, &mut recorded_at, t2);
+        assert_eq!(sunny3.prev_hour_scene, None);
+        assert_eq!(recorded_at, None);
     }
 }

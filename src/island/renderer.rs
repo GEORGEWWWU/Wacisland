@@ -1280,6 +1280,17 @@ impl IslandRenderer {
         self.release_transient_blur_surfaces();
     }
 
+    pub fn step_weather_vfx(&self, w: &crate::weather::WeatherData, dt: f32) -> (
+        crate::weather_vfx::WeatherScene, crate::weather_vfx::WeatherScene, f32,
+        crate::weather_vfx::WeatherSurfaceState, crate::weather_vfx::WeatherEnv,
+    ) {
+        self.widget_renderer.step_weather_vfx(w, dt)
+    }
+    pub fn weather_vfx_needs_high_fps(&self, w: &crate::weather::WeatherData) -> bool {
+        self.widget_renderer.weather_vfx_needs_high_fps(w)
+    }
+    pub fn reset_weather_vfx_transition(&self) { self.widget_renderer.reset_weather_vfx_transition(); }
+
     fn measure_text_width_with_format(
         gpu: &GpuContext,
         fmt: &IDWriteTextFormat,
@@ -2396,6 +2407,8 @@ impl IslandRenderer {
         side_shape: Option<SideShape>,
         side_geometry: Option<&ID2D1Geometry>,
         liquid_glass_prepass: bool,
+        motion_enabled: bool,
+        weather_bg_hook: Option<&mut dyn FnMut(Rect) -> bool>,
     ) {
         self.sync_toast_bitmaps(dc, toast);
         self.cover_glow_transition = cover_transition;
@@ -2946,7 +2959,7 @@ impl IslandRenderer {
             show_widgets && widget_alpha > 0.01,
         );
 
-        let paint_content = |renderer: &mut Self| {
+        let paint_content = |renderer: &mut Self, skip_weather_sky_backdrop: bool| {
             if let Some(banner) = power_banner {
                 match banner {
                     Banner::Power(power) => {
@@ -3078,8 +3091,11 @@ impl IslandRenderer {
                         wkind,
                         widget_snapshot,
                         slide_pill,
+                        corner_r,
                         panel_opacity,
                         weather_vfx_time,
+                        skip_weather_sky_backdrop,
+                        motion_enabled,
                         clip_filter,
                         clip_cat_slider_pos,
                         clip_cat_slider_alpha,
@@ -3151,6 +3167,47 @@ impl IslandRenderer {
         };
 
         unsafe {
+            let padding = 2.0 * 96.0 / self.dpi;
+            let ob = self.layout.outline_bounds();
+            let fill = D2D_RECT_F { left: ob.x - padding, top: ob.y - padding, right: ob.x + ob.w + padding, bottom: ob.y + ob.h + padding };
+            let eff_mat = effective_material(cfg.material, acrylic_available);
+            let has_shell_media = media.has_session && !suppress_base_for_widget && toast.is_none() && power_banner.is_none();
+            let cover_ctr = side_header.as_ref().map(|h| D2D_POINT_2F { x: h.art.x + h.art.w * 0.5, y: h.art.y + h.art.h * 0.5 });
+            let clip_geo: Option<ID2D1Geometry> = if !compositor_clips_pill {
+                let key = (pill.x.to_bits(), pill.y.to_bits(), pill.w.to_bits(), pill.h.to_bits(), corner_r.to_bits());
+                if side_mode {
+                    side_geometry.cloned()
+                } else {
+                    if key != self.cached_clip_key || self.cached_clip_geo.is_none() {
+                        self.cached_clip_geo = build_rounded_rect_geometry(dc, pill, corner_r).ok();
+                        self.cached_clip_key = key;
+                    }
+                    self.cached_clip_geo.clone().map(Into::into)
+                }
+            } else { None };
+
+            // 雙層天氣 GPU 背景：Pass 1 畫底殼 → SetTarget(None) 執行零拷貝 GPU 背景(傳本體 pill 防滑動溢界) → Pass 2 不 Clear 畫前景；非天氣頁維持原單段
+            let (shell_already_drawn, skip_weather_sky_backdrop) = if let Some(bg_hook) = weather_bg_hook {
+                let shell_has_glow = has_shell_media && cfg.accent_from_cover && !cfg.performance_mode;
+                if !(liquid_glass_prepass && eff_mat == GlassMaterial::LiquidGlass && !shell_has_glow) {
+                    dc.SetTarget(main_target);
+                    dc.BeginDraw();
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+                    if !liquid_glass_prepass { dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0))); }
+                    let mut p1_clip = clip_geo.clone().map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
+                    self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, p1_clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr);
+                    if let Some(mut p) = p1_clip.take() { dc.PopLayer(); std::mem::ManuallyDrop::drop(&mut p.geometricMask); }
+                    let _ = dc.EndDraw(None, None);
+                } else {
+                    self.background_glow = None;
+                }
+                dc.SetTarget(None);
+                let drew_gpu_bg = bg_hook(pill);
+                dc.SetTarget(main_target);
+                (true, drew_gpu_bg)
+            } else { (false, false) };
+
             let mut blurred_source: Option<(ID2D1Bitmap1, f32, f32, f32, f32)> = None;
             if sigma > 0.0
                 && (power_banner.is_some() || media.has_session
@@ -3211,7 +3268,7 @@ impl IslandRenderer {
                         dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
                         let shift = Matrix3x2::translation(-origin_x, -origin_y);
                         dc.SetTransform(&shift);
-                        paint_content(self);
+                        paint_content(self, skip_weather_sky_backdrop);
                         dc.SetTransform(&Matrix3x2::identity());
                         if dc.EndDraw(None, None).is_ok() {
                             blurred_source =
@@ -3225,61 +3282,14 @@ impl IslandRenderer {
             dc.BeginDraw();
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
-            if !liquid_glass_prepass {
+            if !shell_already_drawn && !liquid_glass_prepass {
                 dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
             }
 
-            let padding = 2.0 * 96.0 / self.dpi;
-            let outline_bounds = self.layout.outline_bounds();
-            let fill = D2D_RECT_F {
-                left: outline_bounds.x - padding,
-                top: outline_bounds.y - padding,
-                right: outline_bounds.x + outline_bounds.w + padding,
-                bottom: outline_bounds.y + outline_bounds.h + padding,
-            };
-            let mut clip = None;
-            if !compositor_clips_pill {
-                let key = (
-                    pill.x.to_bits(),
-                    pill.y.to_bits(),
-                    pill.w.to_bits(),
-                    pill.h.to_bits(),
-                    corner_r.to_bits(),
-                );
-                let geometry = if side_mode {
-                    side_geometry.cloned()
-                } else {
-                    if key != self.cached_clip_key || self.cached_clip_geo.is_none() {
-                        self.cached_clip_geo = build_rounded_rect_geometry(dc, pill, corner_r).ok();
-                        self.cached_clip_key = key;
-                    }
-                    self.cached_clip_geo.clone().map(Into::into)
-                };
-                if let Some(geometry) = geometry {
-                    let params = geometry_clip(fill, geometry, 1.0);
-                    dc.PushLayer(&params, None);
-                    clip = Some(params);
-                }
+            let clip = clip_geo.map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
+            if !shell_already_drawn {
+                self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr);
             }
-
-            self.draw_pill_shell(
-                dc,
-                cfg,
-                effective_material(cfg.material, acrylic_available),
-                pill,
-                corner_r,
-                fill,
-                clip.is_some() || compositor_clips_pill,
-                liquid_glass_prepass,
-                media.has_session
-                    && !suppress_base_for_widget
-                    && toast.is_none()
-                    && power_banner.is_none(),
-                side_header.as_ref().map(|header| D2D_POINT_2F {
-                    x: header.art.x + header.art.w * 0.5,
-                    y: header.art.y + header.art.h * 0.5,
-                }),
-            );
 
             if page_opacity > 0.005 {
                 let pushed_opacity = page_opacity < 0.995;
@@ -3297,7 +3307,7 @@ impl IslandRenderer {
                     },
                 );
                 if !drew_blur {
-                    paint_content(self);
+                    paint_content(self, skip_weather_sky_backdrop);
                 }
                 if pushed_opacity {
                     dc.PopLayer();
@@ -3313,7 +3323,6 @@ impl IslandRenderer {
                 }
             }
 
-            let eff_mat = effective_material(cfg.material, acrylic_available);
             let (border_on, border_pct) = match eff_mat {
                 GlassMaterial::Acrylic => (cfg.acrylic_border, cfg.acrylic_border_opacity_percent),
                 GlassMaterial::Solid => (cfg.solid_border, cfg.solid_border_opacity_percent),
