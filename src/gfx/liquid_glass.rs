@@ -117,6 +117,8 @@ struct GlassConstants {
     lighting: [f32; 4],
     light_offset: [f32; 4],
     bg_metrics: [f32; 4],
+    aux_rect: [f32; 4],
+    aux_params: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -820,6 +822,7 @@ impl LiquidGlassEngine {
         dpi: f32,
         pill_dip: Rect,
         corner_r_dip: f32,
+        attached: Option<(Rect, f32, f32)>,
         style: LiquidGlassStyle,
     ) -> bool {
         if canvas_w_px == 0 || canvas_h_px == 0 {
@@ -837,6 +840,7 @@ impl LiquidGlassEngine {
             dpi,
             pill_dip,
             corner_r_dip,
+            attached,
             style,
         )
     }
@@ -852,6 +856,7 @@ impl LiquidGlassEngine {
         dpi: f32,
         pill_dip: Rect,
         corner_r_dip: f32,
+        attached: Option<(Rect, f32, f32)>,
         style: LiquidGlassStyle,
     ) -> bool {
         if !self.ensure_pipeline(gpu) {
@@ -899,6 +904,36 @@ impl LiquidGlassEngine {
             0.0
         };
 
+        let (aux_rect, aux_params, union_left, union_top, union_right, union_bottom) =
+            if let Some((aux_dip, aux_r_dip, bridge_k_dip)) = attached {
+                let ax = aux_dip.x * scale;
+                let ay = aux_dip.y * scale;
+                let aw = (aux_dip.w * scale).max(2.0);
+                let ah = (aux_dip.h * scale).max(2.0);
+                let ahw = aw * 0.5;
+                let ahh = ah * 0.5;
+                let ar = (aux_r_dip * scale).min(ahw).min(ahh).max(0.0);
+                let bk = (bridge_k_dip * scale).max(0.0);
+                let pad = (bk * 0.35).ceil();
+                (
+                    [ax + ahw, ay + ahh, ahw, ahh],
+                    [ar, 2.0, bk, 1.0],
+                    pill_x.min(ax) - pad,
+                    pill_y.min(ay) - pad,
+                    (pill_x + pill_w).max(ax + aw) + pad,
+                    (pill_y + pill_h).max(ay + ah) + pad,
+                )
+            } else {
+                (
+                    [0.0; 4],
+                    [0.0; 4],
+                    pill_x,
+                    pill_y,
+                    pill_x + pill_w,
+                    pill_y + pill_h,
+                )
+            };
+
         let constants = GlassConstants {
             viewport: [
                 canvas_w_px as f32,
@@ -922,12 +957,14 @@ impl LiquidGlassEngine {
                 self.bg_valid_size.0.max(1) as f32,
                 self.bg_valid_size.1.max(1) as f32,
             ],
+            aux_rect,
+            aux_params,
         };
 
-        let sc_left = (pill_x.floor() as i32 - 2).clamp(0, canvas_w_px as i32);
-        let sc_top = (pill_y.floor() as i32 - 2).clamp(0, canvas_h_px as i32);
-        let sc_right = ((pill_x + pill_w).ceil() as i32 + 2).clamp(sc_left, canvas_w_px as i32);
-        let sc_bottom = ((pill_y + pill_h).ceil() as i32 + 2).clamp(sc_top, canvas_h_px as i32);
+        let sc_left = (union_left.floor() as i32 - 2).clamp(0, canvas_w_px as i32);
+        let sc_top = (union_top.floor() as i32 - 2).clamp(0, canvas_h_px as i32);
+        let sc_right = (union_right.ceil() as i32 + 2).clamp(sc_left, canvas_w_px as i32);
+        let sc_bottom = (union_bottom.ceil() as i32 + 2).clamp(sc_top, canvas_h_px as i32);
 
         unsafe {
             ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
@@ -1374,7 +1411,7 @@ mod tests {
         let pill = Rect { x: 60.0, y: 20.0, w: 200.0, h: 80.0 };
         let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
         let readback = |engine: &mut LiquidGlassEngine, style: LiquidGlassStyle| -> Vec<u8> {
-            assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 24.0, style));
+            assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 24.0, None, style));
             readback_bgra(&ctx, &rt_tex, &stage_tex, w, h)
         };
         let px_of = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
@@ -1532,7 +1569,7 @@ mod tests {
         let (rt_tex, rtv, stage_tex) = create_test_rt(&gpu, w, h);
         let pill = Rect { x: 60.0, y: 20.0, w: 200.0, h: 80.0 };
         let style = LiquidGlassStyle { is_dark: true, bg_overlay_alpha: 0.0, specular_strength: 0.0, refraction_strength: 0.0, magnify_scale: 1.0 };
-        assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 24.0, style));
+        assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, pill, 24.0, None, style));
         let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
         let out = readback_bgra(&ctx, &rt_tex, &stage_tex, w, h);
         let px = |x: u32, y: u32| -> [u8; 4] {
@@ -1545,6 +1582,49 @@ mod tests {
         assert_eq!(px(160, 60), [255, 255, 255, 255]);
         let [b, g, r, a] = px(225, 60);
         assert!(a == 255 && r >= 250 && (180..=196).contains(&g) && (80..=105).contains(&b) && r > g && g > b, "hdr_orange={:?}", [b, g, r, a]);
+        engine.release_resources();
+    }
+
+    #[test]
+    fn liquid_glass_bridge_connects_main_and_attached_pills() {
+        let gpu = GpuContext::new().expect("gpu");
+        let (w, h) = (360u32, 160u32);
+        let bgra = vec![160u8; (w * h * 4) as usize];
+        let mut engine = LiquidGlassEngine::new();
+        engine.set_test_backdrop_bgra(&gpu, w, h, &bgra);
+        let (rt_tex, rtv, stage_tex) = create_test_rt(&gpu, w, h);
+        let main = Rect { x: 80.0, y: 12.0, w: 200.0, h: 34.0 };
+        let aux = Rect { x: 40.0, y: 52.0, w: 280.0, h: 54.0 };
+        let bridge_k = crate::island::bridge::BRIDGE_K_DIP;
+        let style = LiquidGlassStyle::default_for_theme(true);
+        assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, main, 17.0, Some((aux, 27.0, bridge_k)), style));
+        let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
+        let out = readback_bgra(&ctx, &rt_tex, &stage_tex, w, h);
+        let alpha = |x: u32, y: u32| out[((y * w + x) * 4 + 3) as usize];
+        assert_eq!(alpha(180, 29), 255); // 主胶囊内
+        assert_eq!(alpha(180, 49), 255); // 液桥中点连通
+        assert_eq!(alpha(180, 79), 255); // 附着胶囊内
+        assert_eq!(alpha(10, 49), 0); // 外部透明
+        // 全图校验：GPU 液态玻璃中所有可见像素（含液桥外扩肩部）必须完全被 CPU BridgeShape 覆盖，绝不削肩。
+        let shape = crate::island::bridge::BridgeShape {
+            main,
+            main_r: 17.0,
+            aux,
+            aux_r: 27.0,
+            bridge_k,
+        };
+        for y in 0..h {
+            let span = shape.span_at_y(y as f32, y as f32 + 1.0, 0.5);
+            for x in 0..w {
+                if alpha(x, y) >= 128 {
+                    let (sx0, sx1) = span.unwrap_or_else(|| panic!("row {y} missing span at visible pixel ({x},{y})"));
+                    assert!(
+                        (x as f32 + 0.5) >= sx0.floor() && (x as f32 + 0.5) <= sx1.ceil(),
+                        "GPU pixel ({x},{y}) clipped outside CPU span [{sx0}, {sx1}]"
+                    );
+                }
+            }
+        }
         engine.release_resources();
     }
 
@@ -1573,6 +1653,7 @@ mod tests {
                 96.0,
                 pill,
                 14.0 + t * 18.0,
+                None,
                 LiquidGlassStyle::default_for_theme(frame % 2 == 0),
             ));
             unsafe { ctx.Flush() };
@@ -1694,6 +1775,7 @@ mod tests {
                 96.0,
                 pill,
                 14.0,
+                None,
                 LiquidGlassStyle::default_for_theme(false),
             ));
             unsafe { ctx.Flush() };

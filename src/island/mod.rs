@@ -1,3 +1,4 @@
+pub(crate) mod bridge;
 mod region;
 pub mod renderer;
 pub(crate) mod side;
@@ -42,9 +43,9 @@ use crate::weather_vfx::gpu::WeatherVfxEngine;
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
     current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
-    HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect, CANVAS_H_DIP,
-    LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT,
-    LYRIC_GAP_RIGHT_PLAIN, LYRIC_GAP_RIGHT_VIZ, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
+    AttachedContent, AttachedSurface, HitTarget, IslandRenderer, LyricContent, LyricRenderState,
+    Rect, CANVAS_H_DIP, LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT, LYRIC_GAP_RIGHT_PLAIN,
+    LYRIC_GAP_RIGHT_VIZ, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
 };
 use crate::logger;
 use crate::lyrics::{track_key_matches, LyricDisplayCue, LyricTimeline, LyricTrack};
@@ -56,6 +57,7 @@ use crate::smtc::{MediaCommand, MediaSnapshot};
 use crate::power::PowerBanner;
 use crate::system_events::{Banner, SystemNotice};
 use crate::toast::ToastNotification;
+use bridge::{place_attached, BridgeShape, ATTACH_GAP_DIP};
 use region::PillRegion;
 use side::{
     Side, SideShape, MINI_BLANK_EXPANDED_W, MINI_RADIUS, MINI_SIZE, SEAM_FILLET, SIDE_CANVAS_H,
@@ -515,6 +517,14 @@ pub struct IslandWindow {
     last_region: Option<PillRegion>,
     region_buffer: Vec<RECT>,
     side_outline: Option<(SideShape, ID2D1Geometry)>,
+    bridge_outline: Option<(BridgeShape, ID2D1Geometry)>,
+    aux_progress: Spring,
+    aux_width: Spring,
+    aux_height: Spring,
+    aux_radius: Spring,
+    closing_toast: Option<ToastNotification>,
+    closing_banner: Option<Banner>,
+    toast_hover_paused_rem: Option<Duration>,
 
     last_frame_at: Instant,
     trim_after: Option<Instant>,
@@ -809,6 +819,14 @@ impl IslandWindow {
                 last_region,
                 region_buffer,
                 side_outline: None,
+                bridge_outline: None,
+                aux_progress: Spring::new(0.0, 220.0, 0.14),
+                aux_width: Spring::new(260.0, k, bounce),
+                aux_height: Spring::new(54.0, k, bounce),
+                aux_radius: Spring::new(27.0, k, bounce),
+                closing_toast: None,
+                closing_banner: None,
+                toast_hover_paused_rem: None,
                 last_frame_at: now,
                 trim_after: None,
                 frame_timer_ms: 0,
@@ -897,6 +915,8 @@ impl IslandWindow {
     pub fn show_toast(&mut self, notif: ToastNotification) {
         let now = Instant::now();
         self.active_toast = Some(notif);
+        self.closing_toast = None;
+        self.toast_hover_paused_rem = None;
         self.toast_started_at = Some(now);
         self.toast_expires_at = Some(now + Duration::from_secs(5));
         self.expanded = false;
@@ -983,7 +1003,6 @@ impl IslandWindow {
     }
 
     fn show_banner(&mut self, banner: Banner, minimum:f32) {
-        if self.active_banner.is_none() { self.banner_width=self.width_spring.value; }
         if self.dragging_seek {
             unsafe { let _ = ReleaseCapture(); }
             self.dragging_seek = false;
@@ -993,6 +1012,21 @@ impl IslandWindow {
         self.pressed_target = HitTarget::None;
         self.hover_enter_at = None;
         self.hover_leave_at = None;
+        if !self.last_position.is_side() {
+            // 非侧边模式改为下方附着悬挂，主横幅保持原状不淡出不改尺寸。
+            self.banner_min_width = minimum;
+            self.banner_expires_at = Some(Instant::now() + Duration::from_millis(banner.duration_ms()));
+            self.active_banner = Some(banner);
+            self.closing_banner = None;
+            self.pending_banner = None;
+            self.banner_phase = 0;
+            self.banner_opacity = 1.0;
+            self.expanded = false;
+            self.expand_hover_bridge = None;
+            self.dirty = true;
+            return;
+        }
+        if self.active_banner.is_none() { self.banner_width=self.width_spring.value; }
         let volume_update = matches!((&self.active_banner, &banner),
             (Some(Banner::System(old)), Banner::System(new)) if matches!(old.kind, crate::system_events::NoticeKind::Volume | crate::system_events::NoticeKind::Brightness) && new.kind == old.kind);
         if volume_update && self.banner_phase != 1 {
@@ -1024,14 +1058,55 @@ impl IslandWindow {
         self.active_toast.is_some()
     }
 
+    fn has_live_attached(&self) -> bool {
+        !self.last_position.is_side()
+            && (self.active_toast.is_some() || self.active_banner.is_some())
+    }
+
+    fn clear_closing_attached(&mut self) {
+        self.closing_toast = None;
+        self.closing_banner = None;
+    }
+
     pub fn dismiss_toast(&mut self) -> Option<ToastNotification> {
         let taken = self.active_toast.take();
-        if taken.is_some() {
+        if let Some(ref notif) = taken {
+            if !self.last_position.is_side()
+                && self.aux_progress.value > 0.04
+                && !self.has_live_attached()
+            {
+                self.closing_banner = None;
+                self.closing_toast = Some(notif.clone());
+            } else {
+                self.clear_closing_attached();
+            }
+            self.toast_hover_paused_rem = None;
             self.toast_started_at = None;
             self.toast_expires_at = None;
             self.dirty = true;
         }
         taken
+    }
+
+    fn dismiss_attached_banner(&mut self) {
+        if let Some(banner) = self.active_banner.take() {
+            if !self.last_position.is_side()
+                && self.aux_progress.value > 0.04
+                && !self.has_live_attached()
+            {
+                self.closing_toast = None;
+                self.closing_banner = Some(banner);
+            } else {
+                self.clear_closing_attached();
+            }
+            self.banner_expires_at = None;
+            self.dirty = true;
+        }
+    }
+
+    fn has_attached_surface(&self) -> bool {
+        self.has_live_attached()
+            || (!self.last_position.is_side() && self.aux_progress.value > 0.015)
     }
 
     pub fn on_clipboard_update(&mut self, cfg: &AppConfig) -> bool {
@@ -1329,6 +1404,10 @@ impl IslandWindow {
             self.hover_enter_at = None;
             self.hover_leave_at = None;
             if exp {
+                if !self.last_position.is_side() {
+                    let _ = self.dismiss_toast();
+                    self.dismiss_attached_banner();
+                }
                 self.expand_hover_bridge = self.current_pill_screen_rect();
                 self.collapse_cursor_anchor = None;
             } else {
@@ -1496,12 +1575,12 @@ impl IslandWindow {
             return;
         }
         let style = LiquidGlassStyle::from_config(cfg);
-        let pill = self.renderer.layout.pill;
+        let capture_bounds = self.renderer.layout.outline_bounds();
         if self.liquid_glass.poll_desktop_backdrop(
             gpu,
             win_rect,
             self.dpi,
-            pill,
+            capture_bounds,
             style.refraction_strength,
         ) == BackdropUpdate::Updated
         {
@@ -1510,7 +1589,7 @@ impl IslandWindow {
         self.liquid_glass_tick_cache = Some((
             Instant::now(),
             win_rect,
-            pill,
+            capture_bounds,
             style.refraction_strength,
             self.dpi,
         ));
@@ -1521,7 +1600,9 @@ impl IslandWindow {
             && !self.fullscreen_blocked
             && (cfg.auto_hide_action.allows_media_visibility(media.has_session, media.is_playing)
                 || self.active_toast.is_some()
-                || self.active_banner.is_some() || self.banner_phase != 0);
+                || self.active_banner.is_some()
+                || self.banner_phase != 0
+                || self.has_attached_surface());
         if should_show != self.is_visible {
             self.is_visible = should_show;
             self.dirty = true;
@@ -1566,6 +1647,9 @@ impl IslandWindow {
         self.height_spring.set_tuning(k, bounce);
         self.radius_spring.set_tuning(k, bounce);
         self.morph_spring.set_tuning(k * 1.05, 0.0);
+        self.aux_width.set_tuning(k, bounce);
+        self.aux_height.set_tuning(k, bounce);
+        self.aux_radius.set_tuning(k, bounce);
         self.pager.set_tuning(k, bounce);
         self.widget_anim.set_tuning(k, bounce);
     }
@@ -1737,10 +1821,15 @@ impl IslandWindow {
     pub fn is_busy_for_trim(&self) -> bool {
         self.dragging_seek
             || self.active_toast.is_some()
+            || self.has_attached_surface()
             || self.width_spring.is_active(0.05)
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
+            || self.aux_progress.is_active(0.002)
+            || self.aux_width.is_active(0.05)
+            || self.aux_height.is_active(0.05)
+            || self.aux_radius.is_active(0.05)
             || self.pager.is_active()
             || self.widget_anim.is_active()
             || self.cover_transition > 0.0
@@ -1758,6 +1847,10 @@ impl IslandWindow {
             || self.height_spring.is_active(0.05)
             || self.radius_spring.is_active(0.05)
             || self.morph_spring.is_active(0.001)
+            || self.aux_progress.is_active(0.002)
+            || self.aux_width.is_active(0.05)
+            || self.aux_height.is_active(0.05)
+            || self.aux_radius.is_active(0.05)
             || self.clipboard_cat_pos.is_active(0.002)
             || self.clipboard_cat_alpha.is_active(0.002)
             || self.pager.is_active()
@@ -1779,9 +1872,9 @@ impl IslandWindow {
     }
 
     fn lyric_countdown_visible(&self) -> bool {
-        self.active_toast.is_none()
-            && self.active_banner.is_none()
-            && self.last_position.is_side() == self.expanded
+        let side = self.last_position.is_side();
+        (!side || (self.active_toast.is_none() && self.active_banner.is_none()))
+            && side == self.expanded
             && matches!(self.lyric_current, LyricSlotOwned::Countdown)
     }
 
@@ -1873,6 +1966,7 @@ impl IslandWindow {
             self.renderer.set_canvas_dpi(target_dpi);
             self.last_region = None;
             self.side_outline = None;
+            self.bridge_outline = None;
             self.last_screen_pill = None;
             self.dirty = true;
             logger::info(
@@ -1897,17 +1991,41 @@ impl IslandWindow {
         &mut self,
         pill: Rect,
         radius: f32,
+        bridge: Option<BridgeShape>,
         material: GlassMaterial,
         side: Option<Side>,
         comet_margin_dip: f32,
     ) {
         let scale = self.dpi / 96.0;
-        let padding = if side.is_some() {
+        let base_pad = if side.is_some() {
             0.0
         } else {
-            region_padding(&self.composition, material) + comet_margin_dip * scale
+            region_padding(&self.composition, material)
         };
-        let region = pixel_region(pill, radius, scale, padding, side);
+        let region = if let Some(b) = bridge {
+            let main_px = Rect {
+                x: b.main.x * scale,
+                y: b.main.y * scale,
+                w: b.main.w * scale,
+                h: b.main.h * scale,
+            };
+            let aux_px = Rect {
+                x: b.aux.x * scale,
+                y: b.aux.y * scale,
+                w: b.aux.w * scale,
+                h: b.aux.h * scale,
+            };
+            PillRegion::new(main_px, b.main_r * scale, base_pad).with_attached(
+                aux_px,
+                b.aux_r * scale,
+                b.bridge_k * scale,
+                base_pad,
+                comet_margin_dip * scale,
+            )
+        } else {
+            let padding = base_pad + if side.is_some() { 0.0 } else { comet_margin_dip * scale };
+            pixel_region(pill, radius, scale, padding, side)
+        };
         let redraw = self.composition.uses_hwnd_acrylic();
         if self.last_region != Some(region)
             && apply_window_region(self.hwnd, region, &mut self.region_buffer, redraw)
@@ -2004,13 +2122,21 @@ impl IslandWindow {
         }
         if self.game_mode_active { return; }
 
-        if self.active_banner.is_some() {
+        if cfg.island_position.is_side() && self.active_banner.is_some() {
             self.hover_enter_at = None;
             self.hover_leave_at = None;
             return;
         }
 
         let inside = layout.contains(lx, ly, if self.pointer_inside_pill { 3.0 } else { 0.0 });
+        let over_attached = layout.bridge_shape.is_some_and(|b| {
+            b.aux.contains_rounded(
+                lx,
+                ly,
+                b.aux_r,
+                if self.pointer_inside_pill { 3.0 } else { 0.0 },
+            )
+        });
 
         if self.expanded && inside && self.morph_spring.target > 0.5 && !self.pager.is_active() {
             let pill_center_x = layout.pill.x + layout.pill.w * 0.5;
@@ -2116,20 +2242,24 @@ impl IslandWindow {
                 self.xiaoyu.notify_user_activity();
                 self.hover_leave_at = None;
                 self.pending_expand_target = hovered_target;
-                if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
+                if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded && !over_attached {
                     let pill_growing_into_cursor = (self.width_spring.value
                         < self.width_spring.target - 0.5
                         || self.width_spring.velocity > 2.0)
                         && prev_cursor
                             .is_some_and(|prev| !cursor_moved_beyond(prev, (pt.x, pt.y), 3));
-                    let suppressed =
-                        self.collapse_cursor_anchor.is_some() || pill_growing_into_cursor;
+                    let suppressed = self.collapse_cursor_anchor.is_some()
+                        || pill_growing_into_cursor
+                        || self.has_attached_surface();
                     if !suppressed {
                         self.hover_enter_at = Some(Instant::now());
                     }
                 }
             } else if !self.expanded {
                 self.pending_expand_target = hovered_target;
+                if over_attached || self.has_attached_surface() {
+                    self.hover_enter_at = None;
+                }
             }
             if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
                 if let Some(t0) = self.hover_enter_at {
@@ -2189,7 +2319,9 @@ impl IslandWindow {
 
     pub fn apply_cursor(&self, cfg: &AppConfig) {
         let pointer = match self.hover_target {
-            HitTarget::BtnPrev
+            HitTarget::AttachedToast
+            | HitTarget::AttachedBanner
+            | HitTarget::BtnPrev
             | HitTarget::BtnPlayPause
             | HitTarget::BtnNext
             | HitTarget::BtnSettings
@@ -2203,7 +2335,7 @@ impl IslandWindow {
             | HitTarget::AiQuota(_)
             | HitTarget::FileRelay(_) => true,
             HitTarget::PillBody => {
-                self.active_toast.is_some()
+                (self.last_position.is_side() && self.active_toast.is_some())
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
                     || self.expanded
             }
@@ -2219,7 +2351,7 @@ impl IslandWindow {
     }
 
     pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) -> Option<Vec<std::path::PathBuf>> {
-        if self.active_banner.is_some() {
+        if self.last_position.is_side() && self.active_banner.is_some() {
             self.hover_target = HitTarget::None;
             return None;
         }
@@ -2254,7 +2386,7 @@ impl IslandWindow {
     }
 
     pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32) {
-        if self.active_banner.is_some() { return; }
+        if self.last_position.is_side() && self.active_banner.is_some() { return; }
         self.ensure_topmost_if_needed(None);
         self.xiaoyu.notify_user_activity();
         let scale = self.dpi / 96.0;
@@ -2294,7 +2426,7 @@ impl IslandWindow {
         cfg: &AppConfig,
         media: &MediaSnapshot,
     ) -> IslandEvent {
-        if self.active_banner.is_some() || self.pending_banner.is_some() {
+        if cfg.island_position.is_side() && (self.active_banner.is_some() || self.pending_banner.is_some()) {
             self.pending_banner=None;
             self.banner_fade_from=self.banner_opacity;
             self.banner_phase=1;
@@ -2309,9 +2441,11 @@ impl IslandWindow {
         let was_pressed = self.pressed_target;
         self.pressed_target = HitTarget::None;
         self.file_relay_drag_press = None;
-        if let Some(notif) = self.dismiss_toast() {
-            crate::toast::activate_toast(&notif);
-            return IslandEvent::None;
+        if cfg.island_position.is_side() {
+            if let Some(notif) = self.dismiss_toast() {
+                crate::toast::activate_toast(&notif);
+                return IslandEvent::None;
+            }
         }
 
         if self.dragging_seek {
@@ -2340,6 +2474,16 @@ impl IslandWindow {
         }
 
         match hit {
+            HitTarget::AttachedToast => {
+                if let Some(notif) = self.dismiss_toast() {
+                    crate::toast::activate_toast(&notif);
+                }
+                IslandEvent::None
+            }
+            HitTarget::AttachedBanner => {
+                self.dismiss_attached_banner();
+                IslandEvent::None
+            }
             HitTarget::BtnPlayPause => {
                 logger::info("UI", "Clicked Play/Pause");
                 IslandEvent::MediaCmd(MediaCommand::TogglePlayPause)
@@ -3036,6 +3180,10 @@ impl IslandWindow {
             self.pointer_inside_pill = false;
             self.hover_target = HitTarget::None;
             self.side_lyric_scroll_since = None;
+            self.bridge_outline = None;
+            self.closing_toast = None;
+            self.closing_banner = None;
+            self.toast_hover_paused_rem = None;
             if changed_layout {
                 let (w, h) = canvas_dimensions(cfg.island_position);
                 self.resize_surface(gpu, self.dpi, w, h);
@@ -3051,22 +3199,42 @@ impl IslandWindow {
         if self.needs_gpu_recovery {
             return;
         }
-        if let Some(exp) = self.toast_expires_at {
-            if Instant::now() >= exp {
-                self.active_toast = None;
-                self.toast_started_at = None;
+        // 悬停在附着通知上时暂停倒计时，移出后至少保留 800ms 宽限。
+        let now_check = Instant::now();
+        if !side_mode && self.active_toast.is_some() {
+            if self.hover_target == HitTarget::AttachedToast {
+                if self.toast_hover_paused_rem.is_none() {
+                    let rem = self
+                        .toast_expires_at
+                        .map(|exp| exp.saturating_duration_since(now_check))
+                        .unwrap_or(Duration::from_millis(800))
+                        .max(Duration::from_millis(800));
+                    self.toast_hover_paused_rem = Some(rem);
+                }
                 self.toast_expires_at = None;
-                self.dirty = true;
+            } else if let Some(rem) = self.toast_hover_paused_rem.take() {
+                self.toast_expires_at = Some(now_check + rem);
+            }
+        } else {
+            self.toast_hover_paused_rem = None;
+        }
+        if let Some(exp) = self.toast_expires_at {
+            if now_check >= exp {
+                let _ = self.dismiss_toast();
             }
         }
         if let Some(exp) = self.banner_expires_at {
-            if Instant::now() >= exp {
-                self.pending_banner=None;
-                self.banner_fade_from=self.banner_opacity;
-                self.banner_phase=1;
-                self.banner_phase_at=Instant::now();
-                self.banner_expires_at = None;
-                self.dirty = true;
+            if now_check >= exp {
+                if !side_mode {
+                    self.dismiss_attached_banner();
+                } else {
+                    self.pending_banner=None;
+                    self.banner_fade_from=self.banner_opacity;
+                    self.banner_phase=1;
+                    self.banner_phase_at=Instant::now();
+                    self.banner_expires_at = None;
+                    self.dirty = true;
+                }
             }
         }
         if self.banner_phase != 0 {
@@ -3170,7 +3338,8 @@ impl IslandWindow {
         let mut lyric_just_started = false;
         let effective_transition = cfg.effective_lyric_transition();
         let lyric_lane_visible =
-            self.active_toast.is_none() && self.active_banner.is_none() && side_mode == self.expanded;
+            (!side_mode || (self.active_toast.is_none() && self.active_banner.is_none()))
+                && side_mode == self.expanded;
 
         if let Some(track) = matched_lyric_track {
             self.lyric_countdown_remaining = match next_cue {
@@ -3289,7 +3458,7 @@ impl IslandWindow {
             let _ = self.renderer.measure_compact_title_width(gpu, &media.title);
         }
         let was_xiaoyu_visible = self.xiaoyu.is_visible();
-        if media.has_session || self.active_toast.is_some() {
+        if media.has_session || (side_mode && self.active_toast.is_some()) {
             if self.xiaoyu.is_visible() {
                 self.xiaoyu.hide_immediately();
                 self.renderer.release_xiaoyu_resources();
@@ -3307,7 +3476,7 @@ impl IslandWindow {
 
         if self.xiaoyu.is_visible() {
             let st = unsafe { GetLocalTime() };
-            if self.active_banner.is_none() && !self.xiaoyu.is_exiting() {
+            if (!side_mode || self.active_banner.is_none()) && !self.xiaoyu.is_exiting() {
                 self.xiaoyu.offer_context(&crate::xiaoyu::agent::AgentContext {
                     now, day: u32::from(st.wYear)*10000+u32::from(st.wMonth)*100+u32::from(st.wDay),
                     hour:st.wHour, minute:st.wMinute, config:cfg,
@@ -3575,12 +3744,18 @@ impl IslandWindow {
             self.side_lyric_scroll_since = None;
             (0.0, false)
         };
-        let (mut target_w, target_h, target_r, target_morph) = if self.active_banner.is_some() {
+        let (mut target_w, target_h, target_r, target_morph) = if side_mode && self.active_banner.is_some() {
             (self.banner_width.max(self.banner_min_width), 36.0, 18.0, 0.0)
-        } else if let Some(ref notif) = self.active_toast {
-            let max_toast_w = if side_mode { SIDE_CANVAS_W - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
-            let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
-            (tw, 54.0, 27.0, 0.0)
+        } else if side_mode {
+            if let Some(ref notif) = self.active_toast {
+                let max_toast_w = SIDE_CANVAS_W - 28.0;
+                let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
+                (tw, 54.0, 27.0, 0.0)
+            } else if self.expanded {
+                (expanded_width, expanded_h, expanded_r, 1.0)
+            } else {
+                (compact_width, compact_height, compact_radius, 0.0)
+            }
         } else if self.expanded {
             (expanded_width, expanded_h, expanded_r, 1.0)
         } else {
@@ -3588,6 +3763,53 @@ impl IslandWindow {
         };
         if side_media_expanded && self.dragging_seek {
             target_w = self.width_spring.target;
+        }
+
+        // 计算非侧边模式下的附着通知/系统横幅目标几何，不改变主横幅自身尺寸。
+        let attached_has_live = !side_mode && (self.active_banner.is_some() || self.active_toast.is_some());
+        let (aux_target_w, aux_target_h, aux_target_r) = if !side_mode {
+            let max_aux_w = (mon_w_dip * 0.80).max(260.0);
+            if self.active_banner.is_some() {
+                (self.banner_min_width.clamp(228.0, max_aux_w), 36.0, 18.0)
+            } else if let Some(ref notif) = self.active_toast {
+                let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_aux_w);
+                (tw, 54.0, 27.0)
+            } else {
+                (self.aux_width.target, self.aux_height.target, self.aux_radius.target)
+            }
+        } else {
+            (260.0, 54.0, 27.0)
+        };
+        if side_mode {
+            self.aux_progress.set_target(0.0);
+            self.aux_progress.snap_to_target();
+            self.closing_toast = None;
+            self.closing_banner = None;
+        } else {
+            let was_closed = self.aux_progress.value <= 0.015 && self.aux_progress.target <= 0.5;
+            if attached_has_live {
+                self.clear_closing_attached();
+                self.aux_progress.set_tuning(220.0, 0.14);
+                self.aux_progress.set_target(1.0);
+                self.aux_width.set_target(aux_target_w);
+                self.aux_height.set_target(aux_target_h);
+                self.aux_radius.set_target(aux_target_r);
+                if was_closed || !self.motion_enabled {
+                    self.aux_width.snap_to_target();
+                    self.aux_height.snap_to_target();
+                    self.aux_radius.snap_to_target();
+                }
+                if !self.motion_enabled {
+                    self.aux_progress.snap_to_target();
+                }
+            } else {
+                // 收回时采用高阻尼避免回弹抖动。
+                self.aux_progress.set_tuning(260.0, 0.0);
+                self.aux_progress.set_target(0.0);
+                if !self.motion_enabled {
+                    self.aux_progress.snap_to_target();
+                }
+            }
         }
 
         if (self.width_spring.target - target_w).abs() > 0.25 {
@@ -3617,6 +3839,15 @@ impl IslandWindow {
         let a2 = self.height_spring.update(dt, 0.05);
         let a3 = self.radius_spring.update(dt, 0.05);
         let a4 = self.morph_spring.update(dt, 0.001);
+        let a_aux_p = self.aux_progress.update(dt, 0.002);
+        let a_aux_w = self.aux_width.update(dt, 0.05);
+        let a_aux_h = self.aux_height.update(dt, 0.05);
+        let a_aux_r = self.aux_radius.update(dt, 0.05);
+        if !attached_has_live && self.aux_progress.value <= 0.015 {
+            self.aux_progress.snap_to_target();
+            self.closing_toast = None;
+            self.closing_banner = None;
+        }
         let a_clip_pos = self.clipboard_cat_pos.update(dt, 0.002);
         let a_clip_alpha = self.clipboard_cat_alpha.update(dt, 0.002);
         let (widget_anim_frame, widget_anim_active) = self.widget_anim.update_with_widths(
@@ -3631,6 +3862,10 @@ impl IslandWindow {
             || a2
             || a3
             || a4
+            || a_aux_p
+            || a_aux_w
+            || a_aux_h
+            || a_aux_r
             || a_clip_pos
             || a_clip_alpha
             || pager_active
@@ -3720,8 +3955,33 @@ impl IslandWindow {
         } else {
             mon_w_dip
         };
-        let needed_w = target_w.max(self.width_spring.value) + 28.0;
-        let needed_h = target_h.max(self.height_spring.value) + 26.0;
+        let aux_visible = !side_mode
+            && self.aux_progress.value > 0.015
+            && (self.active_banner.is_some()
+                || self.active_toast.is_some()
+                || self.closing_banner.is_some()
+                || self.closing_toast.is_some());
+        let aux_comet_pad = if toast_comet_active || self.active_toast.is_some() {
+            COMET_OUTER_MARGIN_DIP
+        } else {
+            0.0
+        };
+        let aux_extra_h = if aux_visible || attached_has_live {
+            ATTACH_GAP_DIP + aux_target_h.max(self.aux_height.value) + aux_comet_pad
+        } else {
+            0.0
+        };
+        let aux_need_w = if aux_visible || attached_has_live {
+            aux_target_w.max(self.aux_width.value) + aux_comet_pad * 2.0
+        } else {
+            0.0
+        };
+        let edge_offset = match cfg.island_position {
+            IslandPosition::Bottom => cfg.bottom_offset.max(4.0),
+            _ => cfg.top_offset.max(4.0),
+        };
+        let needed_w = target_w.max(self.width_spring.value).max(aux_need_w) + 28.0;
+        let needed_h = target_h.max(self.height_spring.value) + aux_extra_h + edge_offset + 8.0;
         let base_w = if side_mode {
             SIDE_CANVAS_W
         } else {
@@ -3732,7 +3992,12 @@ impl IslandWindow {
         } else {
             CANVAS_H_DIP
         };
-        let max_canvas_h = if side_mode { base_h } else { 320.0 };
+        let mon_h_dip = (self.active_monitor.height() as f32 / (self.dpi / 96.0).max(0.5)).max(base_h);
+        let max_canvas_h = if side_mode {
+            base_h
+        } else {
+            (edge_offset + 360.0).max(380.0).min(mon_h_dip)
+        };
         if (needed_w > self.canvas_w_dip && self.canvas_w_dip < max_canvas_w)
             || (!side_mode && needed_h > self.canvas_h_dip && self.canvas_h_dip < max_canvas_h)
         {
@@ -3768,6 +4033,7 @@ impl IslandWindow {
             && !self.expanded
             && self.active_toast.is_none()
             && self.active_banner.is_none()
+            && !aux_visible
             && !self.xiaoyu.is_visible()
             && (self.canvas_w_dip > base_w || (!side_mode && self.canvas_h_dip > base_h))
             && target_w <= base_w - 40.0
@@ -3840,6 +4106,28 @@ impl IslandWindow {
             (self.canvas_w_dip, self.canvas_h_dip)
         };
         let pill = place_pill(cfg, canvas, w, h);
+        let bridge_shape = if aux_visible {
+            let bottom_anchor = cfg.island_position == IslandPosition::Bottom;
+            let (aux_rect, aux_r, bridge_k) = place_attached(
+                pill,
+                self.aux_width.value,
+                self.aux_height.value,
+                self.aux_radius.value,
+                self.aux_progress.value,
+                canvas.0,
+                canvas.1,
+                bottom_anchor,
+            );
+            Some(BridgeShape {
+                main: pill,
+                main_r: corner_r,
+                aux: aux_rect,
+                aux_r,
+                bridge_k,
+            })
+        } else {
+            None
+        };
         let pixels = Rect {
             x: pill.x * scale,
             y: pill.y * scale,
@@ -3851,7 +4139,11 @@ impl IslandWindow {
             radius: corner_r,
             side,
         });
+        let comet_on_attached =
+            bridge_shape.is_some() && self.active_banner.is_none() && self.active_toast.is_some();
+        let allow_outer_overflow = !side_mode && toast_comet_active;
         if let Some(shape) = side_shape {
+            self.bridge_outline = None;
             if self
                 .side_outline
                 .as_ref()
@@ -3865,12 +4157,29 @@ impl IslandWindow {
                         (shape, geometry)
                     });
             }
+        } else if let Some(bshape) = bridge_shape {
+            self.side_outline = None;
+            self.composition.set_outer_overflow(allow_outer_overflow);
+            if self
+                .bridge_outline
+                .as_ref()
+                .is_none_or(|(previous, _)| *previous != bshape)
+            {
+                self.bridge_outline = unsafe { self.dc.GetFactory() }
+                    .and_then(|factory| bshape.geometry(&factory))
+                    .ok()
+                    .map(|geometry| {
+                        self.composition
+                            .set_bridge_outline(bshape, &geometry, scale);
+                        (bshape, geometry)
+                    });
+            }
         } else {
             self.side_outline = None;
+            self.bridge_outline = None;
             self.composition.clear_side_outline();
+            self.composition.set_outer_overflow(allow_outer_overflow);
         }
-        self.composition
-            .set_outer_overflow(!side_mode && toast_comet_active);
         self.composition.update_pill_backdrop(
             cfg.material,
             cfg.blur_strength,
@@ -3880,13 +4189,14 @@ impl IslandWindow {
             pixels.h,
             corner_r * scale,
         );
-        let comet_margin_dip = if !side_mode && toast_comet_active {
+        let comet_margin_dip = if !side_mode && toast_comet_active && (!bridge_shape.is_some() || comet_on_attached) {
             COMET_OUTER_MARGIN_DIP
         } else {
             0.0
         };
-        self.sync_window_rgn(pill, corner_r, cfg.material, side, comet_margin_dip);
+        self.sync_window_rgn(pill, corner_r, bridge_shape, cfg.material, side, comet_margin_dip);
         self.sync_capture_exclusion(cfg);
+        let capture_bounds = bridge_shape.map_or(pill, |b| b.union_bounds());
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
             if passthrough_opacity <= 0.001 {
                 self.liquid_glass_tick_cache = None;
@@ -3898,11 +4208,11 @@ impl IslandWindow {
                     .take()
                     .filter(|(at, _, _, _, _)| at.elapsed() < Duration::from_millis(2));
                 let (win_rect, need_poll) =
-                    if let Some((_, wr, cached_pill, cached_refract, cached_dpi)) = cached {
-                        let same_pill = (cached_pill.x - pill.x).abs() < 0.01
-                            && (cached_pill.y - pill.y).abs() < 0.01
-                            && (cached_pill.w - pill.w).abs() < 0.01
-                            && (cached_pill.h - pill.h).abs() < 0.01;
+                    if let Some((_, wr, cached_bounds, cached_refract, cached_dpi)) = cached {
+                        let same_pill = (cached_bounds.x - capture_bounds.x).abs() < 0.01
+                            && (cached_bounds.y - capture_bounds.y).abs() < 0.01
+                            && (cached_bounds.w - capture_bounds.w).abs() < 0.01
+                            && (cached_bounds.h - capture_bounds.h).abs() < 0.01;
                         let same_refract =
                             (cached_refract - style.refraction_strength).abs() < 1e-4;
                         let same_dpi = (cached_dpi - self.dpi).abs() < 0.01;
@@ -3921,7 +4231,7 @@ impl IslandWindow {
                             gpu,
                             wr,
                             self.dpi,
-                            pill,
+                            capture_bounds,
                             style.refraction_strength,
                         );
                     }
@@ -3929,6 +4239,7 @@ impl IslandWindow {
                 let win_origin = win_rect.map(|r| (r.left, r.top)).unwrap_or((0, 0));
                 let target_px = unsafe { self.target_bitmap.GetPixelSize() };
                 unsafe { self.dc.SetTarget(None) };
+                let attached_glass = bridge_shape.map(|b| (b.aux, b.aux_r, b.bridge_k));
                 let drew = self.liquid_glass.render_to_swap_chain(
                     gpu,
                     &self.swap_chain,
@@ -3938,6 +4249,7 @@ impl IslandWindow {
                     self.dpi,
                     pill,
                     corner_r,
+                    attached_glass,
                     style,
                 );
                 unsafe { self.dc.SetTarget(&self.target_bitmap) };
@@ -3972,8 +4284,7 @@ impl IslandWindow {
         };
 
         let xiaoyu_frame = if !media.has_session
-            && self.active_toast.is_none()
-            && self.active_banner.is_none()
+            && (!side_mode || (self.active_toast.is_none() && self.active_banner.is_none()))
             && self.xiaoyu.is_visible()
         {
             let xy_pill_w = if widget_anim_frame.ext_width > 0.1 {
@@ -4044,15 +4355,43 @@ impl IslandWindow {
             };
             let weather_bg_hook: Option<&mut dyn FnMut(Rect) -> bool> = if use_weather_gpu_bg { Some(&mut bg_fn) } else { None };
 
+            let attached_surface = bridge_shape.and_then(|shape| {
+                let content = if let Some(ref b) = self.active_banner {
+                    AttachedContent::Banner(b)
+                } else if let Some(ref n) = self.active_toast {
+                    AttachedContent::Toast(n)
+                } else if let Some(ref b) = self.closing_banner {
+                    AttachedContent::Banner(b)
+                } else if let Some(ref n) = self.closing_toast {
+                    AttachedContent::Toast(n)
+                } else {
+                    return None;
+                };
+                let t = ((self.aux_progress.value - 0.18) / 0.65).clamp(0.0, 1.0);
+                let content_opacity = t * t * (3.0 - 2.0 * t);
+                Some(AttachedSurface {
+                    shape,
+                    geometry: self.bridge_outline.as_ref().map(|(_, g)| g),
+                    content,
+                    content_opacity,
+                })
+            });
+            let (inline_toast, inline_banner) = if side_mode {
+                (self.active_toast.as_ref(), self.active_banner.as_ref())
+            } else {
+                (None, None)
+            };
+            let compositor_clips = if side_mode || bridge_shape.is_some() {
+                self.composition.clips_side_outline()
+            } else {
+                self.composition.clips_pill()
+            };
+
             self.renderer.render(
                 gpu,
                 &self.dc,
                 &self.target_bitmap,
-                if side_mode {
-                    self.composition.clips_side_outline()
-                } else {
-                    self.composition.clips_pill()
-                },
+                compositor_clips,
                 self.composition.acrylic_available(),
                 cfg,
                 displayed_media,
@@ -4065,7 +4404,7 @@ impl IslandWindow {
                 widget_anim_frame,
                 standalone_widgets,
                 displayed_target,
-                if self.active_toast.is_none() && self.active_banner.is_none() {
+                if inline_toast.is_none() && inline_banner.is_none() {
                     expanded_page_nav(
                         cfg,
                         displayed_media,
@@ -4097,8 +4436,8 @@ impl IslandWindow {
                 self.hover_target,
                 self.pressed_target,
                 self.seek_preview,
-                self.active_toast.as_ref(),
-                self.active_banner.as_ref(),
+                inline_toast,
+                inline_banner,
                 self.pager.slide_spring.value,
                 self.pager.opacity * self.banner_opacity,
                 self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0 - self.banner_opacity } else { 0.0 }),
@@ -4107,6 +4446,7 @@ impl IslandWindow {
                 expanded_width,
                 side_shape,
                 self.side_outline.as_ref().map(|(_, geometry)| geometry),
+                attached_surface,
                 liquid_glass_prepass,
                 self.motion_enabled,
                 weather_bg_hook,
@@ -4115,7 +4455,12 @@ impl IslandWindow {
 
         if !side_mode && passthrough_opacity > 0.001 {
             if let Some(progress) = toast_comet_progress {
-                if progress < 1.0 {
+                if progress < 1.0 && (bridge_shape.is_none() || comet_on_attached) {
+                    let (comet_pill, comet_r) = if let Some(b) = bridge_shape {
+                        (b.aux, b.aux_r)
+                    } else {
+                        (pill, corner_r)
+                    };
                     let target_px = unsafe { self.target_bitmap.GetPixelSize() };
                     unsafe { self.dc.SetTarget(None) };
                     self.toast_comet.render_to_swap_chain(
@@ -4124,8 +4469,8 @@ impl IslandWindow {
                         target_px.width,
                         target_px.height,
                         self.dpi,
-                        pill,
-                        corner_r,
+                        comet_pill,
+                        comet_r,
                         progress,
                         is_dark_eff,
                         anim_time,

@@ -36,8 +36,21 @@ pub const IDLE_WIDGET_RIGHT_TRIM: f32 = 5.0;
 use crate::toast::ToastNotification;
 use crate::xiaoyu::{XiaoyuChatWave, XiaoyuFrame, XiaoyuRenderer};
 
+use super::bridge::BridgeShape;
 use super::side::{Side, SideShape, MINI_MEDIA_H, MINI_SIZE};
 use super::COMPACT_PILL_H;
+
+pub(super) enum AttachedContent<'a> {
+    Toast(&'a ToastNotification),
+    Banner(&'a Banner),
+}
+
+pub(super) struct AttachedSurface<'a> {
+    pub shape: BridgeShape,
+    pub geometry: Option<&'a ID2D1Geometry>,
+    pub content: AttachedContent<'a>,
+    pub content_opacity: f32,
+}
 
 pub const MIN_CANVAS_W_DIP: f32 = 760.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
@@ -417,10 +430,13 @@ fn lyric_transition_kinematics(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HitTarget {
+    #[default]
     None,
     PillBody,
+    AttachedToast,
+    AttachedBanner,
     BtnPrev,
     BtnPlayPause,
     BtnNext,
@@ -497,6 +513,8 @@ pub struct IslandLayout {
     pub file_relay_layout: crate::widgets::FileRelayCardLayout,
     panel_opacity: f32,
     side_shape: Option<SideShape>,
+    pub bridge_shape: Option<BridgeShape>,
+    attached_hit: HitTarget,
 }
 
 impl IslandLayout {
@@ -551,6 +569,8 @@ impl IslandLayout {
     pub(super) fn contains(&self, x: f32, y: f32, padding: f32) -> bool {
         if let Some(shape) = self.side_shape {
             shape.contains(x, y, padding)
+        } else if let Some(bridge) = self.bridge_shape {
+            bridge.contains(x, y, padding)
         } else {
             self.pill
                 .contains_rounded(x, y, self.corner_radius, padding)
@@ -558,7 +578,13 @@ impl IslandLayout {
     }
 
     pub(super) fn outline_bounds(&self) -> Rect {
-        self.side_shape.map_or(self.pill, SideShape::bounds)
+        if let Some(shape) = self.side_shape {
+            shape.bounds()
+        } else if let Some(bridge) = self.bridge_shape {
+            bridge.union_bounds()
+        } else {
+            self.pill
+        }
     }
 
     pub(super) fn widget_at(&self, x: f32, y: f32) -> Option<crate::widgets::WidgetKind> {
@@ -1026,6 +1052,8 @@ pub struct IslandRenderer {
     solid_brush: ID2D1SolidColorBrush,
     cached_clip_key: (u32, u32, u32, u32, u32),
     cached_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
+    cached_aux_clip_key: (u32, u32, u32, u32, u32),
+    cached_aux_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
     cached_art_clip_key: (i32, i32, i32, i32, i32),
     cached_art_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
     svg: SvgIconCache,
@@ -1236,6 +1264,8 @@ impl IslandRenderer {
             solid_brush,
             cached_clip_key: (0, 0, 0, 0, 0),
             cached_clip_geo: None,
+            cached_aux_clip_key: (0, 0, 0, 0, 0),
+            cached_aux_clip_geo: None,
             cached_art_clip_key: (-1, -1, -1, -1, -1),
             cached_art_clip_geo: None,
             svg: SvgIconCache::new(),
@@ -2190,6 +2220,16 @@ impl IslandRenderer {
         if !layout.contains(x, y, 0.0) {
             return HitTarget::None;
         }
+        if let Some(bridge) = layout.bridge_shape {
+            if layout.attached_hit != HitTarget::None
+                && bridge.aux.contains_rounded(x, y, bridge.aux_r, 0.0)
+            {
+                return layout.attached_hit;
+            }
+            if !layout.pill.contains_rounded(x, y, layout.corner_radius, 0.0) {
+                return HitTarget::None;
+            }
+        }
         if layout.panel_opacity > 0.01 {
             for (area, target) in [
                 (layout.btn_settings, HitTarget::BtnSettings),
@@ -2337,6 +2377,7 @@ impl IslandRenderer {
         self.wave_out_cache = CachedWaveLayout::default();
         self.wave_in_cache = CachedWaveLayout::default();
         self.cached_clip_geo = None;
+        self.cached_aux_clip_geo = None;
         self.cached_art_clip_geo = None;
         self.background_glow = None;
         self.svg.clear();
@@ -2403,11 +2444,16 @@ impl IslandRenderer {
         idle_expanded_width: f32,
         side_shape: Option<SideShape>,
         side_geometry: Option<&ID2D1Geometry>,
+        attached: Option<AttachedSurface<'_>>,
         liquid_glass_prepass: bool,
         motion_enabled: bool,
         weather_bg_hook: Option<&mut dyn FnMut(Rect) -> bool>,
     ) {
-        self.sync_toast_bitmaps(dc, toast);
+        let attached_toast = attached.as_ref().and_then(|a| match a.content {
+            AttachedContent::Toast(notif) => Some(notif),
+            AttachedContent::Banner(_) => None,
+        });
+        self.sync_toast_bitmaps(dc, toast.or(attached_toast));
         self.cover_glow_transition = cover_transition;
         let accent_reveal = if media.has_session {
             1.0 - cover_transition
@@ -2421,6 +2467,17 @@ impl IslandRenderer {
         self.layout.pill = pill;
         self.layout.corner_radius = corner_r;
         self.layout.side_shape = side_shape;
+        self.layout.bridge_shape = attached.as_ref().map(|a| a.shape);
+        self.layout.attached_hit = attached.as_ref().map_or(HitTarget::None, |a| {
+            if a.content_opacity < 0.15 {
+                HitTarget::None
+            } else {
+                match a.content {
+                    AttachedContent::Toast(_) => HitTarget::AttachedToast,
+                    AttachedContent::Banner(_) => HitTarget::AttachedBanner,
+                }
+            }
+        });
         let side_mode = side_shape.is_some();
         let expanded_widget = if side_mode {
             None
@@ -3170,11 +3227,13 @@ impl IslandRenderer {
             let eff_mat = effective_material(cfg.material, acrylic_available);
             let has_shell_media = media.has_session && !suppress_base_for_widget && toast.is_none() && power_banner.is_none();
             let cover_ctr = side_header.as_ref().map(|h| D2D_POINT_2F { x: h.art.x + h.art.w * 0.5, y: h.art.y + h.art.h * 0.5 });
+            let bridge_geometry = attached.as_ref().and_then(|a| a.geometry);
+            let custom_geometry = side_geometry.or(bridge_geometry);
             let clip_geo: Option<ID2D1Geometry> = if !compositor_clips_pill {
-                let key = (pill.x.to_bits(), pill.y.to_bits(), pill.w.to_bits(), pill.h.to_bits(), corner_r.to_bits());
-                if side_mode {
-                    side_geometry.cloned()
+                if let Some(geo) = custom_geometry {
+                    Some(geo.clone())
                 } else {
+                    let key = (pill.x.to_bits(), pill.y.to_bits(), pill.w.to_bits(), pill.h.to_bits(), corner_r.to_bits());
                     if key != self.cached_clip_key || self.cached_clip_geo.is_none() {
                         self.cached_clip_geo = build_rounded_rect_geometry(dc, pill, corner_r).ok();
                         self.cached_clip_key = key;
@@ -3193,7 +3252,7 @@ impl IslandRenderer {
                     dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
                     if !liquid_glass_prepass { dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0))); }
                     let mut p1_clip = clip_geo.clone().map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
-                    self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, p1_clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr);
+                    self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, p1_clip.is_some() || compositor_clips_pill, custom_geometry, liquid_glass_prepass, has_shell_media, cover_ctr);
                     if let Some(mut p) = p1_clip.take() { dc.PopLayer(); std::mem::ManuallyDrop::drop(&mut p.geometricMask); }
                     let _ = dc.EndDraw(None, None);
                 } else {
@@ -3285,7 +3344,7 @@ impl IslandRenderer {
 
             let clip = clip_geo.map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
             if !shell_already_drawn {
-                self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr);
+                self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, clip.is_some() || compositor_clips_pill, custom_geometry, liquid_glass_prepass, has_shell_media, cover_ctr);
             }
 
             if page_opacity > 0.005 {
@@ -3320,6 +3379,79 @@ impl IslandRenderer {
                 }
             }
 
+            // 独立绘制附着通知/系统横幅内容，不受主胶囊模糊或切歌淡化影响。
+            if let Some(ref att) = attached {
+                let att_alpha = att.content_opacity.clamp(0.0, 1.0);
+                if att_alpha > 0.01 {
+                    let aux = att.shape.aux;
+                    let aux_key = (
+                        aux.x.to_bits(),
+                        aux.y.to_bits(),
+                        aux.w.to_bits(),
+                        aux.h.to_bits(),
+                        att.shape.aux_r.to_bits(),
+                    );
+                    if aux_key != self.cached_aux_clip_key || self.cached_aux_clip_geo.is_none() {
+                        self.cached_aux_clip_geo =
+                            build_rounded_rect_geometry(dc, aux, att.shape.aux_r).ok();
+                        self.cached_aux_clip_key = aux_key;
+                    }
+                    let mut att_layer = self.cached_aux_clip_geo.clone().map(|g| {
+                        let p = geometry_clip(aux.d2d(), g.into(), att_alpha);
+                        dc.PushLayer(&p, None);
+                        p
+                    });
+                    if att_layer.is_none() && att_alpha < 0.995 {
+                        let p = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: aux.d2d(),
+                            opacity: att_alpha,
+                            ..Default::default()
+                        };
+                        dc.PushLayer(&p, None);
+                    }
+                    match att.content {
+                        AttachedContent::Toast(notif) => {
+                            self.draw_toast_content(dc, cfg, notif, aux);
+                        }
+                        AttachedContent::Banner(banner) => match banner {
+                            Banner::Power(power) => {
+                                let scale = (aux.w / 228.0).min(1.0);
+                                let cx = aux.x + aux.w * 0.5;
+                                let cy = aux.y + aux.h * 0.5;
+                                let mut previous = Matrix3x2::default();
+                                dc.GetTransform(&mut previous);
+                                dc.SetTransform(
+                                    &(Matrix3x2 {
+                                        M11: scale,
+                                        M12: 0.0,
+                                        M21: 0.0,
+                                        M22: scale,
+                                        M31: cx * (1.0 - scale),
+                                        M32: cy * (1.0 - scale),
+                                    } * previous),
+                                );
+                                self.draw_power_banner_content(
+                                    dc,
+                                    cfg,
+                                    *power,
+                                    Rect { x: cx - 114.0, w: 228.0, ..aux },
+                                );
+                                dc.SetTransform(&previous);
+                            }
+                            Banner::System(notice) => {
+                                self.draw_system_notice_content(dc, cfg, notice, aux, gpu);
+                            }
+                        },
+                    }
+                    if let Some(mut p) = att_layer.take() {
+                        dc.PopLayer();
+                        std::mem::ManuallyDrop::drop(&mut p.geometricMask);
+                    } else if att_alpha < 0.995 {
+                        dc.PopLayer();
+                    }
+                }
+            }
+
             let (border_on, border_pct) = match eff_mat {
                 GlassMaterial::Acrylic => (cfg.acrylic_border, cfg.acrylic_border_opacity_percent),
                 GlassMaterial::Solid => (cfg.solid_border, cfg.solid_border_opacity_percent),
@@ -3342,7 +3474,7 @@ impl IslandRenderer {
                 let opacity = border_pct as f32 / 100.0;
                 let c = if !cfg.is_dark_effective() && eff_mat == GlassMaterial::Solid { 0.0 } else { 1.0 };
                 self.solid_brush.SetColor(&rgba(c, c, c, opacity));
-                if let Some(geometry) = side_geometry {
+                if let Some(geometry) = custom_geometry {
                     dc.DrawGeometry(geometry, &self.solid_brush, width * 2.0, None);
                 } else if !side_mode {
                     dc.DrawRoundedRectangle(&outline, &self.solid_brush, width, None);
@@ -3422,6 +3554,7 @@ impl IslandRenderer {
         radius: f32,
         fill: D2D_RECT_F,
         clipped: bool,
+        custom_geometry: Option<&ID2D1Geometry>,
         liquid_glass_prepass: bool,
         has_media: bool,
         side_cover_center: Option<D2D_POINT_2F>,
@@ -3431,6 +3564,8 @@ impl IslandRenderer {
             let fill_shell = |brush: &ID2D1Brush| {
                 if clipped {
                     dc.FillRectangle(&fill, brush);
+                } else if let Some(geo) = custom_geometry {
+                    dc.FillGeometry(geo, brush, None);
                 } else {
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {

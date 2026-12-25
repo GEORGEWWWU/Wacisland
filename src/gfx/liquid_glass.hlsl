@@ -18,6 +18,8 @@ cbuffer GlassParams : register(b0) {
     float4 lighting;      // (bg_overlay_alpha, specular_strength, rim_strength, hairline_strength)
     float4 light_offset;  // (magnification, hdr_inv_sdr_white, canvas_to_bg_x_px, canvas_to_bg_y_px)
     float4 bg_metrics;    // (1/bg_tex_w, 1/bg_tex_h, bg_valid_w_px, bg_valid_h_px)
+    float4 aux_rect;      // (aux_cx_px, aux_cy_px, aux_hw_px, aux_hh_px)
+    float4 aux_params;    // (aux_r_px, aux_corner_n, bridge_k_px, has_aux)
 };
 
 Texture2D<float4> bg_tex : register(t0);
@@ -50,6 +52,38 @@ float3 sdg_rrect(float2 p, float2 half_sz, float r, float n, float soft) {
     }
     float2 e = exp((w - float2(g, g)) / max(soft, 1e-3));
     return float3(g - r, sg * normalize(e));
+}
+
+// 解析梯度二次多项式 smooth-min，保证双胶囊与液桥交界处 C1 连续法线。
+float3 smin_grad(float3 a, float3 b, float k) {
+    if (k <= 0.001) {
+        return (a.x < b.x) ? a : b;
+    }
+    float h = max(k - abs(a.x - b.x), 0.0) / k;
+    float s = 0.25 * h * h * k;
+    float w = 0.5 * h;
+    if (a.x < b.x) {
+        return float3(a.x - s, lerp(a.yz, b.yz, w));
+    }
+    return float3(b.x - s, lerp(b.yz, a.yz, w));
+}
+
+// 同步返回 (d1, d2) 供主/附透镜焦点插值复用，避免重复计算 sdg_rrect。
+float3 sdg_combined_ex(float2 p, float soft, out float d1, out float d2) {
+    float3 dg1 = sdg_rrect(p - pill_rect.xy, pill_rect.zw, shape_params.x, shape_params.w, soft);
+    d1 = dg1.x;
+    d2 = 1e6;
+    if (aux_params.w <= 0.5) {
+        return dg1;
+    }
+    float3 dg2 = sdg_rrect(p - aux_rect.xy, aux_rect.zw, aux_params.x, aux_params.y, soft);
+    d2 = dg2.x;
+    return smin_grad(dg1, dg2, aux_params.z);
+}
+
+float3 sdg_combined(float2 p, float soft) {
+    float d1, d2;
+    return sdg_combined_ex(p, soft, d1, d2);
 }
 
 // ---------------------------------------------------------------- maths helpers (liquid-rust)
@@ -85,17 +119,14 @@ float refract_offset(float slope, float eta) {
     return tan(theta - asin(clamp(sin(theta) / eta, -1.0, 1.0)));
 }
 
-float inner_shadow_rrect(
-    float2 rel,
-    float2 half_sz,
-    float r,
-    float n,
+float inner_shadow_combined(
+    float2 p,
     float soft,
     float2 offset,
     float grow,
     float sigma
 ) {
-    float hole = sdg_rrect(rel - offset, half_sz, r, n, soft).x - grow;
+    float hole = sdg_combined(p - offset, soft).x - grow;
     return phi(hole, sigma);
 }
 
@@ -119,16 +150,16 @@ float4 fs_glass(float4 pos : SV_Position) : SV_Target {
     float2 p = pos.xy;
     float2 rel = p - pill_rect.xy;
     float2 half_sz = pill_rect.zw;
-    float r = shape_params.x;
     float depth = max(shape_params.y, 1.0);
     float pt = max(shape_params.z, 0.5);
-    float corner_n = shape_params.w;
     float soft = depth * 0.35;
 
-    float3 dg = sdg_rrect(rel, half_sz, r, corner_n, soft);
-    float glen = max(length(dg.yz), 1e-3);
-    float d = dg.x / glen;
-    float2 n = dg.yz / glen;
+    float d1, d2;
+    float3 dg = sdg_combined_ex(p, soft, d1, d2);
+    float raw_glen = length(dg.yz);
+    // 液桥鞍点处梯度可趋近于 0，对距离归一化设下限避免过渡帧 d 放大与法线闪噪。
+    float d = dg.x / max(raw_glen, 0.25);
+    float2 n = (raw_glen > 1e-3) ? (dg.yz / raw_glen) : float2(0.0, 1.0);
     float cov = coverage(d);
     if (cov <= 0.0001) {
         return float4(0.0, 0.0, 0.0, 0.0);
@@ -141,7 +172,12 @@ float4 fs_glass(float4 pos : SV_Position) : SV_Target {
 
     // 1. Convex lens magnification + inner-edge bevel Snell refraction (+ subtle dispersion).
     float magnification = max(light_offset.x, 1.0);
-    float2 base_p = pill_rect.xy + rel / magnification;
+    float2 focus_center = pill_rect.xy;
+    if (aux_params.w > 0.5) {
+        float blend_w = saturate(0.5 + 0.5 * (d1 - d2) / max(aux_params.z, 6.0 * pt));
+        focus_center = lerp(pill_rect.xy, aux_rect.xy, blend_w);
+    }
+    float2 base_p = focus_center + (p - focus_center) / magnification;
     float t = saturate(-d / depth);
     float3 col;
     if (t < 1.0 && refraction > 0.0) {
@@ -203,18 +239,21 @@ float4 fs_glass(float4 pos : SV_Position) : SV_Target {
 
             // 4. Dual-sided vertical inner bevel rim & crisp 1.25pt inner hairline (top brighter than bottom, zero on left/right).
             if (-d < 45.0 * pt) {
-                float o = min(KIT_OFFSET * pt, min(half_sz.x, half_sz.y) * 1.6);
+                float min_half = (aux_params.w > 0.5)
+                    ? min(min(half_sz.x, half_sz.y), min(aux_rect.z, aux_rect.w))
+                    : min(half_sz.x, half_sz.y);
+                float o = min(KIT_OFFSET * pt, min_half * 1.6);
                 float2 away = float2(0.0, o);
                 if (lighting.z > 0.0) {
                     float rim_sigma = 4.2 * pt;
-                    float rim_top = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, away, o, rim_sigma) * top_w;
-                    float rim_bot = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, -away, o, rim_sigma) * bot_w * 0.40;
+                    float rim_top = inner_shadow_combined(p, soft, away, o, rim_sigma) * top_w;
+                    float rim_bot = inner_shadow_combined(p, soft, -away, o, rim_sigma) * bot_w * 0.40;
                     g += lighting.z * (rim_top + rim_bot);
                 }
                 if (lighting.w > 0.0) {
                     float2 h = float2(0.0, 1.25 * pt);
-                    float line_top = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, h, 0.0, 0.24 * pt) * top_w;
-                    float line_bot = inner_shadow_rrect(rel, half_sz, r, corner_n, soft, -h, 0.0, 0.24 * pt) * bot_w * 0.40;
+                    float line_top = inner_shadow_combined(p, soft, h, 0.0, 0.24 * pt) * top_w;
+                    float line_bot = inner_shadow_combined(p, soft, -h, 0.0, 0.24 * pt) * bot_w * 0.40;
                     g += lighting.w * (line_top + line_bot);
                 }
             }

@@ -39,8 +39,22 @@ use windows::UI::Composition::{
     SpriteVisual,
 };
 
+enum CustomOutlineShape {
+    Side(crate::island::side::SideShape),
+    Bridge(crate::island::bridge::BridgeShape),
+}
+
+impl CustomOutlineShape {
+    fn geometry(&self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
+        match self {
+            Self::Side(shape) => shape.geometry(factory),
+            Self::Bridge(shape) => shape.geometry(factory),
+        }
+    }
+}
+
 #[implement(IGeometrySource2D, IGeometrySource2DInterop)]
-struct GeometrySource(crate::island::side::SideShape, ID2D1Geometry);
+struct GeometrySource(CustomOutlineShape, ID2D1Geometry);
 
 impl IGeometrySource2D_Impl for GeometrySource_Impl {}
 
@@ -490,21 +504,25 @@ impl IslandCompositionSurface {
     }
 
     pub fn set_outer_overflow(&mut self, allow: bool) {
-        if !self.clips_pill || self.use_win10_swca_fallback || self.side_clip.is_some() || self.side_clip_failed {
+        if !self.clips_pill || self.use_win10_swca_fallback || self.side_clip_failed {
             self.outer_overflow = false;
             return;
         }
         if allow == self.outer_overflow {
             return;
         }
+        let active_clip = self
+            .side_clip
+            .as_ref()
+            .map_or(&self.pill_clip, |(clip, _, _)| clip);
         if allow {
             let _ = self._root.SetClip(None);
             let _ = self.backdrop_visual.SetBorderMode(CompositionBorderMode::Soft);
-            let _ = self.backdrop_visual.SetClip(&self.pill_clip);
+            let _ = self.backdrop_visual.SetClip(active_clip);
             self.outer_overflow = true;
         } else {
             let _ = self.backdrop_visual.SetClip(None);
-            let _ = self._root.SetClip(&self.pill_clip);
+            let _ = self._root.SetClip(active_clip);
             self.outer_overflow = false;
         }
     }
@@ -541,10 +559,28 @@ impl IslandCompositionSurface {
         if self.outer_overflow {
             self.set_outer_overflow(false);
         }
+        self.set_custom_outline(CustomOutlineShape::Side(shape), outline, scale);
+    }
+
+    pub fn set_bridge_outline(
+        &mut self,
+        shape: crate::island::bridge::BridgeShape,
+        outline: &ID2D1Geometry,
+        scale: f32,
+    ) {
+        self.set_custom_outline(CustomOutlineShape::Bridge(shape), outline, scale);
+    }
+
+    fn set_custom_outline(
+        &mut self,
+        shape: CustomOutlineShape,
+        outline: &ID2D1Geometry,
+        scale: f32,
+    ) {
         if self.use_win10_swca_fallback || self.side_clip_failed {
             return;
         }
-        let mut update = || -> Result<()> {
+        let update = || -> Result<()> {
             let source: IGeometrySource2D = GeometrySource(shape, outline.clone()).into();
             let path = CompositionPath::Create(&source)?;
             let transform = Matrix3x2 {
@@ -562,9 +598,10 @@ impl IslandCompositionSurface {
                 let geometry = self.compositor.CreatePathGeometryWithPath(&path)?;
                 let clip = self.compositor.CreateGeometricClipWithGeometry(&geometry)?;
                 clip.SetTransformMatrix(transform)?;
-                if self.clips_pill {
+                if self.clips_pill && !self.outer_overflow {
                     self._root.SetClip(&clip)?;
                 } else {
+                    let _ = self.backdrop_visual.SetBorderMode(CompositionBorderMode::Soft);
                     self.backdrop_visual.SetClip(&clip)?;
                 }
                 self.side_clip = Some((clip, geometry, scale));
@@ -578,20 +615,20 @@ impl IslandCompositionSurface {
             let _ = self.backdrop_visual.SetClip(None);
             logger::warn(
                 "GFX",
-                &format!("Side backdrop clip unavailable, using window region: {err}"),
+                &format!("Custom backdrop clip unavailable, using window region: {err}"),
             );
         }
     }
 
     pub fn clips_side_outline(&self) -> bool {
-        self.clips_pill && self.side_clip.is_some()
+        self.clips_pill && !self.outer_overflow && self.side_clip.is_some()
     }
 
     pub fn clear_side_outline(&mut self) {
         if (self.side_clip.take().is_some() || self.side_clip_failed)
             && !self.use_win10_swca_fallback
         {
-            if self.clips_pill {
+            if self.clips_pill && !self.outer_overflow {
                 let _ = self._root.SetClip(&self.pill_clip);
             } else {
                 let _ = self.backdrop_visual.SetClip(&self.pill_clip);
