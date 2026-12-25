@@ -3,11 +3,11 @@
 use std::f32::consts::PI;
 use windows::Win32::Graphics::Direct2D::{Common::{D2D1_COLOR_F, D2D_POINT_2F}, ID2D1DeviceContext5, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ELLIPSE};
 use crate::{island::renderer::Rect, weather::WeatherExpandedStyle};
-use super::{fold_anim_time, hash12_cpu, storm_flash_pulse, WeatherEnv, WeatherScene, WeatherSurfaceState};
+use super::{fold_anim_time, hash12_cpu, storm_flash_pulse, WeatherEnv, WeatherScene, WeatherSeam, WeatherSurfaceState};
 
 struct DrawCtx<'a> {
     dc: &'a ID2D1DeviceContext5, brush: &'a ID2D1SolidColorBrush, stroke: Option<&'a ID2D1StrokeStyle>,
-    pill: Rect, corner_r: f32, env: WeatherEnv, is_dark: bool, alpha: f32, t: f32, perf_mode: bool,
+    pill: Rect, corner_r: f32, seam: WeatherSeam, env: WeatherEnv, is_dark: bool, alpha: f32, t: f32, perf_mode: bool,
 }
 impl<'a> DrawCtx<'a> {
     #[inline] unsafe fn rgba(&self, c: [f32; 3], a: f32) { self.brush.SetColor(&D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a }); }
@@ -18,7 +18,28 @@ impl<'a> DrawCtx<'a> {
     #[inline] fn in_pill(&self, x: f32, y: f32, pad: f32) -> bool { in_rrect(x, y, self.pill, self.corner_r, pad) }
     #[inline] fn clip_seg(&self, x0: f32, y0: f32, x1: f32, y1: f32, pad: f32) -> Option<(f32, f32, f32, f32)> { clip_seg_rrect(x0, y0, x1, y1, self.pill, self.corner_r, pad) }
     #[inline] fn count(&self, n: usize) -> usize { if self.perf_mode { (n / 2).max(4).min(n) } else { n } }
+    #[inline] fn seam_fade(&self, y: f32) -> f32 { seam_edge_fade(self.seam, self.pill, y) }
+    #[inline] fn skip_ledge(&self, l: &UiLedge) -> bool { ledge_on_seam(self.seam, l, self.pill) }
 }
+
+/// 接缝内侧 2..28dp 平滑淡入曲线，避免雨雪风粒子在中缝被一刀切断。
+#[inline] fn seam_edge_fade(seam: WeatherSeam, p: Rect, y: f32) -> f32 {
+    let dy = match seam {
+        WeatherSeam::None => return 1.0,
+        WeatherSeam::Top => y - p.y,
+        WeatherSeam::Bottom => (p.y + p.h) - y,
+    };
+    let t = ((dy - 2.0) / 26.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+#[inline] fn ledge_on_seam(seam: WeatherSeam, l: &UiLedge, p: Rect) -> bool {
+    match seam {
+        WeatherSeam::None => false,
+        WeatherSeam::Top => l.top,
+        WeatherSeam::Bottom => (p.y + p.h - l.y).abs() <= 8.0,
+    }
+}
+#[inline] fn seam_tier4(u: f32) -> usize { if u < 0.30 { 0 } else if u < 0.62 { 1 } else if u < 0.90 { 2 } else { 3 } }
 
 /// 共用零堆配置棧分桶緩衝：將逐粒子 COM `SetColor` 壓縮為每桶 1 次呼叫。
 struct BucketBuf<T: Copy, const N: usize, const K: usize> { items: [(T, u8); N], len: usize, has: [bool; K] }
@@ -152,10 +173,10 @@ const FG_SPECS: [FgKind; WeatherScene::COUNT] = [
 pub fn draw_weather_background_vfx(
     dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush, stroke: Option<&ID2D1StrokeStyle>,
     from: WeatherScene, to: WeatherScene, blend: f32, surface: WeatherSurfaceState,
-    env: WeatherEnv, pill: Rect, corner_r: f32, is_dark: bool, alpha: f32, t: f32, perf_mode: bool,
+    env: WeatherEnv, pill: Rect, corner_r: f32, seam: WeatherSeam, is_dark: bool, alpha: f32, t: f32, perf_mode: bool,
 ) {
     let (t, mut bolt_a) = (fold_anim_time(t), 0.0_f32);
-    let mk = |a| DrawCtx { dc, brush, stroke, pill, corner_r, env, is_dark, alpha: a, t, perf_mode };
+    let mk = |a| DrawCtx { dc, brush, stroke, pill, corner_r, seam, env, is_dark, alpha: a, t, perf_mode };
     run_blended(from, to, blend, alpha, |sc, a| {
         if a <= 0.005 { return; }
         let c = mk(a);
@@ -176,16 +197,23 @@ unsafe fn draw_particles(c: &DrawCtx<'_>, sp: &PSpec) {
     let (p, t, rgb, ba, count) = (c.pill, c.t, c.rgb(sp.rd, sp.rl), c.a(sp.ad, sp.al), c.count(sp.n));
     match sp.k {
         PKind::Drift => {
+            let use_buckets = sp.p1 > 0.0 || c.seam != WeatherSeam::None;
             let (sw, ox, mut buf) = ((p.w - if sp.p1 > 0.0 { 36.0 } else { 0.0 }).max(1.0), if sp.p1 > 0.0 { 18.0 } else { 0.0 }, BucketBuf::<(f32, f32, f32), 24, 3>::default());
-            if sp.p1 <= 0.0 { c.rgba(rgb, ba); }
+            if !use_buckets { c.rgba(rgb, ba); }
             for i in 0..count.min(24) {
                 let s = (i + sp.seed) as f32;
                 let (h1, h2, h3) = (hash12_cpu(s * 5.17, 13.7), hash12_cpu(s * 8.43, 41.9), hash12_cpu(s * 3.91, 79.3));
                 let (px, py, r) = (p.x + ox + (h1 * sw + t * (sp.v0 + h3 * sp.dv) * c.env.wind_vec).rem_euclid(sw), p.y + 10.0 + h2 * (p.h * 0.78) + (t * (0.45 + h3 * 0.4) + s * 1.9).sin() * sp.p2, sp.sz0 + h3 * sp.dsz);
                 if !c.in_pill(px, py, r + 2.0) { continue; }
-                if sp.p1 <= 0.0 { c.oval(px, py, r, r); } else { buf.push((px, py, r), alpha_bucket(0.5 + 0.5 * (t * (0.85 + h3 * 1.1) + h1 * 14.0).sin())); }
+                let sf = c.seam_fade(py);
+                if sf <= 0.04 { continue; }
+                if !use_buckets { c.oval(px, py, r, r); }
+                else {
+                    let u = if sp.p1 > 0.0 { (0.5 + 0.5 * (t * (0.85 + h3 * 1.1) + h1 * 14.0).sin()) * sf } else { sf };
+                    buf.push((px, py, r), alpha_bucket(u));
+                }
             }
-            if sp.p1 > 0.0 { buf.flush(|k| c.rgba(rgb, ba * [0.46, 0.70, 0.94][k]), |(x, y, r)| c.oval(x, y, r, r)); }
+            if use_buckets { buf.flush(|k| c.rgba(rgb, ba * [0.38, 0.68, 0.96][k]), |(x, y, r)| c.oval(x, y, r, r)); }
         }
         PKind::Star => {
             const PAL: [[f32; 3]; 3] = [[0.80, 0.90, 1.0], [1.0, 0.99, 0.95], [1.0, 0.91, 0.74]];
@@ -195,51 +223,81 @@ unsafe fn draw_particles(c: &DrawCtx<'_>, sp: &PSpec) {
                 let (h1, h2, h3) = (hash12_cpu(s * 3.17, 7.13), hash12_cpu(s * 6.41, 29.9), hash12_cpu(s * 9.73, 61.3));
                 let (sx, sy, tw, col, maj) = (p.x + 16.0 + (0.12 + h1 * 0.84) * (p.w - 32.0), p.y + 7.0 + h2 * (p.h * 0.78), 0.24 + 0.76 * (0.5 + 0.5 * (t * (sp.v0 + h3 * sp.dv) + h1 * 12.0).sin()), i % 3, i % 6 == 0);
                 let r = if maj { 1.15 + h3 * 0.55 } else { sp.sz0 + h3 * sp.dsz };
-                if !c.in_pill(sx, sy, r + 2.0) { continue; }
-                cores.push((sx, sy, r), col * 3 + alpha_bucket((tw * if maj { 1.0 } else { 0.72 }).clamp(0.0, 1.0)));
-                if maj { majs.push((sx, sy, r * 2.8, if tw > 0.55 { 2.4 + tw * 2.4 } else { 0.0 }), col); }
+                let sf = c.seam_fade(sy);
+                if sf <= 0.04 || !c.in_pill(sx, sy, r + 2.0) { continue; }
+                cores.push((sx, sy, r), col * 3 + alpha_bucket((tw * sf * if maj { 1.0 } else { 0.72 }).clamp(0.0, 1.0)));
+                if maj && sf > 0.35 { majs.push((sx, sy, r * 2.8, if tw > 0.55 { 2.4 + tw * 2.4 } else { 0.0 }), col); }
             }
             majs.flush(|col| c.rgba(PAL[col], ba * 0.18), |(x, y, hr, _)| c.oval(x, y, hr, hr));
             cores.flush(|k| c.rgba(PAL[k / 3], ba * [0.28, 0.56, 0.88][k % 3]), |(x, y, r)| c.oval(x, y, r, r));
             majs.flush(|col| c.rgba(PAL[col], ba * 0.34), |(x, y, _, a)| if a > 0.0 { c.seg(x - a, y, x + a, y, sp.sw); c.seg(x, y - a, x, y + a, sp.sw); });
         }
         PKind::Rain => {
-            c.rgba(rgb, ba);
             let (ty, (slope, span_x, x_base)) = (p.h + 20.0, sloped_span(p, sp.p2, p.h + 20.0, sp.p1 * c.env.wind_vec));
-            for i in 0..count {
-                let (h1, h2) = (hash12_cpu((i + sp.seed) as f32 * 3.71, 17.3), hash12_cpu((i + sp.seed) as f32 * 7.13, 53.9));
-                let prog = (t * (sp.v0 + h2 * sp.dv) + h1).fract();
-                let (ry, rx, len) = (p.y - 13.0 + prog * ty, x_base + h1 * span_x + prog * ty * slope, sp.sz0 + h2 * sp.dsz);
-                if let Some((ax, ay, bx, by)) = c.clip_seg(rx, ry, rx + len * slope, ry + len, 2.5) { c.seg(ax, ay, bx, by, sp.sw); }
+            if c.seam == WeatherSeam::None {
+                c.rgba(rgb, ba);
+                for i in 0..count {
+                    let (h1, h2) = (hash12_cpu((i + sp.seed) as f32 * 3.71, 17.3), hash12_cpu((i + sp.seed) as f32 * 7.13, 53.9));
+                    let prog = (t * (sp.v0 + h2 * sp.dv) + h1).fract();
+                    let (ry, rx, len) = (p.y - 13.0 + prog * ty, x_base + h1 * span_x + prog * ty * slope, sp.sz0 + h2 * sp.dsz);
+                    if let Some((ax, ay, bx, by)) = c.clip_seg(rx, ry, rx + len * slope, ry + len, 2.5) { c.seg(ax, ay, bx, by, sp.sw); }
+                }
+            } else {
+                // 跨越接缝过渡带的雨丝自动拆为淡入段，消除中缝处垂直截断感。
+                let mut segs: BucketBuf<(f32, f32, f32, f32), 64, 4> = BucketBuf::default();
+                for i in 0..count {
+                    let (h1, h2) = (hash12_cpu((i + sp.seed) as f32 * 3.71, 17.3), hash12_cpu((i + sp.seed) as f32 * 7.13, 53.9));
+                    let prog = (t * (sp.v0 + h2 * sp.dv) + h1).fract();
+                    let (ry, rx, len) = (p.y - 13.0 + prog * ty, x_base + h1 * span_x + prog * ty * slope, sp.sz0 + h2 * sp.dsz);
+                    let Some((ax, ay, bx, by)) = c.clip_seg(rx, ry, rx + len * slope, ry + len, 2.5) else { continue };
+                    let (sa, sb) = (c.seam_fade(ay), c.seam_fade(by));
+                    if sa >= 0.98 && sb >= 0.98 {
+                        segs.push((ax, ay, bx, by), 3);
+                    } else if sa > 0.03 || sb > 0.03 {
+                        let (mx, my) = ((ax + bx) * 0.5, (ay + by) * 0.5);
+                        let (f1, f2) = (c.seam_fade((ay + my) * 0.5), c.seam_fade((my + by) * 0.5));
+                        if f1 > 0.04 { segs.push((ax, ay, mx, my), seam_tier4(f1)); }
+                        if f2 > 0.04 { segs.push((mx, my, bx, by), seam_tier4(f2)); }
+                    }
+                }
+                segs.flush(|k| c.rgba(rgb, ba * [0.18, 0.45, 0.76, 1.0][k]), |(ax, ay, bx, by)| c.seg(ax, ay, bx, by, sp.sw));
             }
         }
         PKind::Snow => {
-            let (mut buf, mut n, pad, fq, drift, sw) = ([(0.0_f32, 0.0_f32, 0.0_f32); 24], 0usize, if sp.p2 > 0.0 { 6.0 } else { 4.0 }, if sp.p2 > 0.0 { 1.35 } else { 0.95 }, sp.sw * c.env.wind_vec, (p.w - 16.0).max(1.0));
+            let (pad, fq, drift, sw) = (if sp.p2 > 0.0 { 6.0 } else { 4.0 }, if sp.p2 > 0.0 { 1.35 } else { 0.95 }, sp.sw * c.env.wind_vec, (p.w - 16.0).max(1.0));
+            let mut buf: BucketBuf<(f32, f32, f32), 24, 3> = BucketBuf::default();
             for i in 0..count.min(24) {
                 let s = (i + sp.seed) as f32;
                 let (h1, h2) = (hash12_cpu(s * 2.31, 17.7), hash12_cpu(s * 6.29, 53.3));
                 let prog = (t * (sp.v0 + h2 * sp.dv) + h1).fract();
                 let (sx, sy, r) = (p.x + 8.0 + (h1 * sw + prog * drift).rem_euclid(sw) + (t * (fq + h2 * 0.85) + s * 2.1).sin() * sp.p1, p.y + 4.0 + prog * (p.h - 10.0), sp.sz0 + h2 * sp.dsz);
-                if c.in_pill(sx, sy, pad + r) { buf[n] = (sx, sy, r); n += 1; }
+                let sf = c.seam_fade(sy);
+                if sf > 0.04 && c.in_pill(sx, sy, pad + r) { buf.push((sx, sy, r), if c.seam == WeatherSeam::None { 2 } else { alpha_bucket(sf) }); }
             }
-            if sp.p2 > 0.0 { c.rgba(rgb, ba * 0.30); for &(x, y, r) in &buf[..n] { c.oval(x, y, r * sp.p2, r * sp.p2); } }
-            let k = if sp.p2 > 0.0 { 0.88 } else { 1.0 };
-            c.rgba(rgb, ba); for &(x, y, r) in &buf[..n] { c.oval(x, y, r * k, r * k); }
+            const TIER: [f32; 3] = [0.28, 0.64, 1.0];
+            if sp.p2 > 0.0 { buf.flush(|k| c.rgba(rgb, ba * 0.30 * TIER[k]), |(x, y, r)| c.oval(x, y, r * sp.p2, r * sp.p2)); }
+            let rk = if sp.p2 > 0.0 { 0.88 } else { 1.0 };
+            buf.flush(|k| c.rgba(rgb, ba * TIER[k]), |(x, y, r)| c.oval(x, y, r * rk, r * rk));
         }
         PKind::Hail => {
-            let (ty, (slope, span_x, x_base), mut buf, mut n) = (p.h + 24.0, sloped_span(p, 8.0, p.h + 24.0, sp.p1 * c.env.wind_vec), [(0.0_f32, 0.0_f32, 0.0_f32); 24], 0usize);
-            c.rgba(c.rgb([0.74, 0.90, 1.0], [0.20, 0.44, 0.72]), ba * 0.48);
+            let (ty, (slope, span_x, x_base)) = (p.h + 24.0, sloped_span(p, 8.0, p.h + 24.0, sp.p1 * c.env.wind_vec));
+            let (mut trails, mut stones): (BucketBuf<(f32, f32, f32, f32), 24, 3>, BucketBuf<(f32, f32, f32), 24, 3>) = Default::default();
             for i in 0..count.min(24) {
                 let (h1, h2) = (hash12_cpu((i + sp.seed) as f32 * 4.19, 23.1), hash12_cpu((i + sp.seed) as f32 * 8.11, 61.7));
                 let prog = (t * (sp.v0 + h2 * sp.dv) + h1).fract();
                 let (hy, hx, r) = (p.y - 10.0 + prog * ty, x_base + h1 * span_x + prog * ty * slope, sp.sz0 + h2 * sp.dsz);
-                if c.in_pill(hx, hy, r + 3.0) {
-                    if let Some((ax, ay, bx, by)) = c.clip_seg(hx - sp.p2 * slope, hy - sp.p2, hx, hy, 2.5) { c.seg(ax, ay, bx, by, sp.sw); }
-                    buf[n] = (hx, hy, r); n += 1;
+                let sf = c.seam_fade(hy);
+                if sf > 0.04 && c.in_pill(hx, hy, r + 3.0) {
+                    let tier = if c.seam == WeatherSeam::None { 2 } else { alpha_bucket(sf) };
+                    if let Some((ax, ay, bx, by)) = c.clip_seg(hx - sp.p2 * slope, hy - sp.p2, hx, hy, 2.5) { trails.push((ax, ay, bx, by), tier); }
+                    stones.push((hx, hy, r), tier);
                 }
             }
-            c.rgba(rgb, ba); for &(x, y, r) in &buf[..n] { c.oval(x, y, r, r * 0.86); }
-            c.rgba([1.0; 3], (ba * 0.92).min(0.98)); for &(x, y, r) in &buf[..n] { c.oval(x - r * 0.25, y - r * 0.25, r * 0.45, r * 0.45); }
+            const TIER: [f32; 3] = [0.28, 0.64, 1.0];
+            let tr_col = c.rgb([0.74, 0.90, 1.0], [0.20, 0.44, 0.72]);
+            trails.flush(|k| c.rgba(tr_col, ba * 0.48 * TIER[k]), |(ax, ay, bx, by)| c.seg(ax, ay, bx, by, sp.sw));
+            stones.flush(|k| c.rgba(rgb, ba * TIER[k]), |(x, y, r)| c.oval(x, y, r, r * 0.86));
+            stones.flush(|k| c.rgba([1.0; 3], (ba * 0.92 * TIER[k]).min(0.98)), |(x, y, r)| c.oval(x - r * 0.25, y - r * 0.25, r * 0.45, r * 0.45));
         }
         PKind::Wind => {
             let (sw, wdir, wspd) = (p.w + 90.0, if c.env.wind_vec >= 0.0 { 1.0_f32 } else { -1.0_f32 }, c.env.wind_vec.abs().clamp(0.45, 1.80));
@@ -249,7 +307,7 @@ unsafe fn draw_particles(c: &DrawCtx<'_>, sp: &PSpec) {
                 let (h1, h2, h3) = (hash12_cpu(s * 3.83, 19.7), hash12_cpu(s * 7.27, 43.1), hash12_cpu(s * 5.41, 89.3));
                 let tr = (h1 * sw + t * (sp.v0 + h3 * sp.dv) * wspd).rem_euclid(sw);
                 let (px, py, len) = (if wdir < 0.0 { p.x + p.w + 45.0 - tr } else { p.x - 45.0 + tr }, p.y + 8.0 + h2 * (p.h - 16.0), sp.sz0 + h3 * sp.dsz);
-                let env_a = (((px - p.x) / p.w.max(1.0)).clamp(0.0, 1.0) * PI).sin().clamp(0.0, 1.0);
+                let env_a = (((px - p.x) / p.w.max(1.0)).clamp(0.0, 1.0) * PI).sin().clamp(0.0, 1.0) * c.seam_fade(py);
                 if env_a <= 0.05 { continue; }
                 let (tier, tdx) = (alpha_bucket(env_a), -wdir * len);
                 let (xm, ym, x2, y2) = (px + tdx * 0.5, py - len * 0.5 * sp.p1, px + tdx, py - len * sp.p1);
@@ -272,15 +330,20 @@ unsafe fn draw_meteors(c: &DrawCtx<'_>) {
         let (hx, hy, tx, ty) = (sx + dx * u, sy + dy * u, sx + dx * (u - 0.36).max(0.0), sy + dy * (u - 0.36).max(0.0));
         for seg in 0..3 {
             let (f0, f1) = (seg as f32 / 3.0, (seg + 1) as f32 / 3.0);
-            if let Some((ax, ay, bx, by)) = c.clip_seg(tx + (hx - tx) * f0, ty + (hy - ty) * f0, tx + (hx - tx) * f1, ty + (hy - ty) * f1, 2.0) { c.rgba([0.84, 0.93, 1.0], env * (0.12 + 0.24 * f1) * c.alpha); c.seg(ax, ay, bx, by, 0.55 + f1 * 0.65); }
+            if let Some((ax, ay, bx, by)) = c.clip_seg(tx + (hx - tx) * f0, ty + (hy - ty) * f0, tx + (hx - tx) * f1, ty + (hy - ty) * f1, 2.0) {
+                let sf = c.seam_fade((ay + by) * 0.5);
+                if sf > 0.04 { c.rgba([0.84, 0.93, 1.0], env * sf * (0.12 + 0.24 * f1) * c.alpha); c.seg(ax, ay, bx, by, 0.55 + f1 * 0.65); }
+            }
         }
-        if c.in_pill(hx, hy, 2.0) { c.rgba([1.0, 0.99, 0.97], env * 0.86 * c.alpha); c.oval(hx, hy, 1.35, 1.35); }
+        let hsf = c.seam_fade(hy);
+        if hsf > 0.04 && c.in_pill(hx, hy, 2.0) { c.rgba([1.0, 0.99, 0.97], env * hsf * 0.86 * c.alpha); c.oval(hx, hy, 1.35, 1.35); }
     }
 }
 unsafe fn draw_storm_bolt(c: &DrawCtx<'_>) {
     let fl = storm_flash_pulse(c.t);
     if fl <= 0.22 { return; }
-    let (bx, by) = (c.pill.x + c.pill.w * (0.58 + hash12_cpu((c.t / 5.4).floor(), 7.1) * 0.28), c.pill.y + 6.0);
+    let top_pad = if c.seam == WeatherSeam::Top { 14.0 } else { 6.0 };
+    let (bx, by) = (c.pill.x + c.pill.w * (0.58 + hash12_cpu((c.t / 5.4).floor(), 7.1) * 0.28), c.pill.y + top_pad);
     const MAIN: [(f32, f32); 6] = [(0.0, 0.0), (-7.0, 13.0), (-1.5, 16.0), (-10.5, 33.0), (-5.5, 36.0), (-14.0, 54.0)];
     const BR: [((f32, f32), (f32, f32), f32); 3] = [((-7.0, 13.0), (-16.0, 22.0), 0.62), ((-16.0, 22.0), (-21.0, 31.0), 0.62), ((-10.5, 33.0), (1.0, 44.0), 0.52)];
     for (rgb, am, wm) in [([0.70, 0.86, 1.0], 0.36, 3.8_f32), ([1.0, 0.99, 0.90], 0.85, 1.35)] {
@@ -294,11 +357,11 @@ unsafe fn draw_storm_bolt(c: &DrawCtx<'_>) {
 pub fn draw_weather_foreground_vfx(
     dc: &ID2D1DeviceContext5, brush: &ID2D1SolidColorBrush, stroke: Option<&ID2D1StrokeStyle>,
     from: WeatherScene, to: WeatherScene, blend: f32, surface: WeatherSurfaceState,
-    env: WeatherEnv, style: WeatherExpandedStyle, pill: Rect, corner_r: f32,
+    env: WeatherEnv, style: WeatherExpandedStyle, pill: Rect, corner_r: f32, seam: WeatherSeam,
     is_dark: bool, alpha: f32, t: f32, perf_mode: bool,
 ) {
     let (t, ledges) = (fold_anim_time(t), collect_ui_ledges(style, pill));
-    let mk = |a| DrawCtx { dc, brush, stroke, pill, corner_r, env, is_dark, alpha: a, t, perf_mode };
+    let mk = |a| DrawCtx { dc, brush, stroke, pill, corner_r, seam, env, is_dark, alpha: a, t, perf_mode };
     run_blended(from, to, blend, alpha, |sc, a| {
         if a <= 0.005 { return; }
         let c = mk(a);
@@ -308,6 +371,7 @@ pub fn draw_weather_foreground_vfx(
                     let (rgb, ba) = (c.rgb(rd, rl), c.a(ad, al));
                     let (ed, es) = if matches!(sc, WeatherScene::Windy | WeatherScene::Sandstorm) { (if env.wind_vec >= 0.0 { 1.0 } else { -1.0 }, spd * env.wind_vec.abs().clamp(0.55, 1.65)) } else { (dir, spd) };
                     for (li, l) in ledges.iter().take(2).enumerate() {
+                        if c.skip_ledge(l) { continue; }
                         let span = (l.x2 - l.x1).max(20.0);
                         if ed == 0.0 { if l.x2 - 4.0 > l.x1 + span * 0.52 { c.rgba(rgb, (0.55 + 0.45 * (t * es + li as f32 * 1.7).sin()) * ba); c.seg(l.x1 + span * 0.52, l.y, l.x2 - 4.0, l.y, 0.9); } continue; }
                         let prog = (t * (es + li as f32 * 0.04) + li as f32 * 0.40).fract();
@@ -326,6 +390,7 @@ pub fn draw_weather_foreground_vfx(
                     else {
                         let mut buf: BucketBuf<(f32, f32, f32, f32), 54, 3> = BucketBuf::default();
                         for (li, l) in ledges[..max_l].iter().enumerate() {
+                            if c.skip_ledge(l) { continue; }
                             let span = (l.x2 - l.x1).max(20.0);
                             let cnt = c.count(((span / step) as usize).clamp(min_n, max_n));
                             for bi in 0..cnt {
@@ -353,6 +418,7 @@ unsafe fn draw_snow_mounds_on_ledges(
 ) {
     let (sh_rgb, sh_a) = (c.rgb([0.56, 0.78, 0.96], [0.35, 0.62, 0.87]), c.a(0.28, 0.24) * growth);
     for (li, &l) in ledges.iter().enumerate() {
+        if c.skip_ledge(&l) { continue; }
         let (span, cnt, mut m, mut n) = ((l.x2 - l.x1).max(20.0), c.count((((l.x2 - l.x1).max(20.0) / step) as usize).clamp(min_n, max_n)).min(14), [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 14], 0usize);
         for bi in 0..cnt {
             let (r1, r2) = (hash12_cpu((li * 41 + bi * 13 + 5) as f32, 17.3), hash12_cpu((li * 41 + bi * 13 + 5) as f32 + 9.1, 61.7));
@@ -372,6 +438,7 @@ unsafe fn draw_surface_transitions(c: &DrawCtx<'_>, ledges: &[UiLedge; 3], from:
     if s.wetness() > 0.02 {
         let (w, rain_now, body_col, glint_col) = (s.wetness().clamp(0.0, 1.0), active.is_precipitating_rain(), c.rgb([0.52, 0.74, 0.96], [0.18, 0.44, 0.72]), c.rgb([0.92, 0.97, 1.0], [0.76, 0.90, 1.0]));
         for (idx, l) in [ledges[1], ledges[2]].into_iter().enumerate() {
+            if c.skip_ledge(&l) { continue; }
             let (span, puddles, mut pb, mut pn) = ((l.x2 - l.x1).max(20.0), if idx == 0 { 3usize } else { 4usize }, [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4], 0usize);
             for pi in 0..puddles {
                 let r1 = hash12_cpu(pi as f32 * 7.3 + idx as f32 * 19.0, 31.7);
@@ -404,6 +471,7 @@ unsafe fn draw_surface_transitions(c: &DrawCtx<'_>, ledges: &[UiLedge; 3], from:
     if s.melt_drip > 0.05 {
         c.rgba(c.rgb([0.84, 0.94, 1.0], [0.16, 0.46, 0.74]), c.a(0.56, 0.48) * s.melt_drip.clamp(0.0, 1.0));
         for (li, l) in ledges.iter().take(2).enumerate() {
+            if c.skip_ledge(l) { continue; }
             let span = (l.x2 - l.x1).max(20.0);
             for di in 0..if c.perf_mode { 2 } else { 4 } {
                 let df = (li * 17 + di * 7 + 3) as f32; let r1 = hash12_cpu(df, 59.3);
@@ -413,7 +481,7 @@ unsafe fn draw_surface_transitions(c: &DrawCtx<'_>, ledges: &[UiLedge; 3], from:
             }
         }
     }
-    if s.ice_cover() > 0.02 {
+    if s.ice_cover() > 0.02 && !c.skip_ledge(&ledges[2]) {
         let (ic, l, ice_n, mut ib, mut n) = (s.ice_cover().clamp(0.0, 1.0), ledges[2], c.count(10).min(10), [(0.0_f32, 0.0_f32); 10], 0usize);
         let span = (l.x2 - l.x1).max(20.0);
         for ii in 0..ice_n {
@@ -426,7 +494,7 @@ unsafe fn draw_surface_transitions(c: &DrawCtx<'_>, ledges: &[UiLedge; 3], from:
             c.rgba([1.0; 3], c.a(0.76, 0.66) * ic); for &(ix, r) in &ib[..n] { c.oval(ix - r * 0.25, l.y - r * 0.65, r * 0.45, r * 0.32); }
         }
     }
-    if s.dust_cover() > 0.02 {
+    if s.dust_cover() > 0.02 && !c.skip_ledge(&ledges[2]) {
         let (du, l, span) = (s.dust_cover().clamp(0.0, 1.0), ledges[2], (ledges[2].x2 - ledges[2].x1).max(20.0));
         c.rgba(c.rgb([0.92, 0.72, 0.42], [0.66, 0.44, 0.18]), c.a(0.32, 0.26) * du);
         for di in 0..6 { let r1 = hash12_cpu(di as f32 * 9.3, 41.1); let ry = (0.7 + 1.1 * du) * (0.7 + 0.5 * r1); c.oval(l.x1 + ((di as f32 + 0.2 + r1 * 0.6) / 6.0) * span, l.y - ry * 0.35, (span / 6.0) * (0.28 + 0.30 * du), ry); }
@@ -442,6 +510,7 @@ unsafe fn draw_fg_impacts(c: &DrawCtx<'_>, ledges: &[UiLedge], sc: WeatherScene)
     let mut add_oval = |x, y, rx, ry, na: f32, hi: bool| if na > 0.03 { ovals.push((x, y, rx, ry), alpha_bucket(na.clamp(0.0, 1.0)) + if hi { 3 } else { 0 }); };
     let mut add_seg = |ax, ay, bx, by, w, na: f32| if na > 0.03 { segs.push((ax, ay, bx, by, w), alpha_bucket(na.clamp(0.0, 1.0))); };
     for (li, l) in ledges.iter().enumerate() {
+        if c.skip_ledge(l) { continue; }
         let (span, slots) = ((l.x2 - l.x1).max(20.0), c.count(if is_blizzard { 8 } else if is_snow { 5 } else if is_hail { l.rain_slots } else { l.rain_slots + if is_heavy { 4 } else { 0 } }));
         for si in 0..slots {
             let s = (li * 101 + si * 29 + 3) as f32;
@@ -459,8 +528,11 @@ unsafe fn draw_fg_impacts(c: &DrawCtx<'_>, ledges: &[UiLedge], sc: WeatherScene)
                 let (p, tip_y) = (ph / 0.34, l.y - (1.0 - ph / 0.34) * (l.y - c.pill.y).clamp(16.0, 48.0));
                 let (tip_x, tail_y) = (hx - (l.y - tip_y) * slope, (tip_y - (8.5 + h3 * 5.0)).max(c.pill.y + 1.0));
                 if let Some((ax, ay, bx, by)) = c.clip_seg(tip_x - (tip_y - tail_y) * slope, tail_y, tip_x, tip_y, 2.5) {
-                    add_seg(ax, ay, bx, by, if is_hail { 1.20 } else { 0.90 }, 0.18 + 0.24 * p);
-                    if is_hail && c.in_pill(bx, by, 3.0) { add_oval(bx, by, 1.85, 1.72, 0.58 + 0.32 * p, true); }
+                    let sf = c.seam_fade((ay + by) * 0.5);
+                    if sf > 0.04 {
+                        add_seg(ax, ay, bx, by, if is_hail { 1.20 } else { 0.90 }, (0.18 + 0.24 * p) * sf);
+                        if is_hail && c.in_pill(bx, by, 3.0) { add_oval(bx, by, 1.85, 1.72, (0.58 + 0.32 * p) * sf, true); }
+                    }
                 }
             } else if (0.34..0.76).contains(&ph) {
                 let (u, bot_scale, bot_dim) = ((ph - 0.34) / 0.42, if li == 2 { 0.36 } else { 1.0 }, if li == 2 { 0.52 } else { 1.0 });
@@ -502,5 +574,18 @@ mod tests {
         assert!(in_rrect(pill.x + 6.0, pill.y + 6.0, pill, 6.0, 2.0) && !in_rrect(pill.x + 6.0, pill.y + 6.0, pill, 28.0, 2.0));
         let (ax, ay, bx, by) = clip_seg_rrect(pill.x + 2.0, pill.y + 2.0, pill.x + 36.0, pill.y + 36.0, pill, 28.0, 2.5).expect("diagonal clipped smoothly");
         assert!(in_rrect(ax, ay, pill, 28.0, 2.5) && in_rrect(bx, by, pill, 28.0, 2.5) && (bx - ax).hypot(by - ay) > 20.0);
+
+        // 接缝柔和淡入与接缝停靠线屏蔽：顶缝屏蔽顶缘、底缝屏蔽底缘（但保留 Detailed 右栏中线）。
+        assert_eq!(seam_edge_fade(WeatherSeam::None, pill, pill.y), 1.0);
+        assert_eq!(seam_edge_fade(WeatherSeam::Top, pill, pill.y + 1.0), 0.0);
+        assert!(seam_edge_fade(WeatherSeam::Top, pill, pill.y + 15.0) > 0.4);
+        assert_eq!(seam_edge_fade(WeatherSeam::Top, pill, pill.y + 30.0), 1.0);
+        assert_eq!(seam_edge_fade(WeatherSeam::Bottom, pill, pill.y + pill.h - 1.0), 0.0);
+        assert_eq!(seam_edge_fade(WeatherSeam::Bottom, pill, pill.y + 10.0), 1.0);
+        let atmo = collect_ui_ledges(WeatherExpandedStyle::Atmosphere, pill);
+        assert!(ledge_on_seam(WeatherSeam::Top, &atmo[0], pill) && !ledge_on_seam(WeatherSeam::Top, &atmo[1], pill) && !ledge_on_seam(WeatherSeam::Top, &atmo[2], pill));
+        assert!(!ledge_on_seam(WeatherSeam::Bottom, &atmo[0], pill) && !ledge_on_seam(WeatherSeam::Bottom, &atmo[1], pill) && ledge_on_seam(WeatherSeam::Bottom, &atmo[2], pill));
+        let det = collect_ui_ledges(WeatherExpandedStyle::Detailed, pill);
+        assert!(!ledge_on_seam(WeatherSeam::Bottom, &det[2], pill));
     }
 }

@@ -11,6 +11,8 @@ cbuffer WeatherVfxParams : register(b0) {
     float4 surface;       // (wetness, snow_cover, mist_linger, dust_cover)
     float4 backdrop_top, backdrop_bot; // 平滑天空底幕上下 RGBA
     float4 env_params;    // (wind_vec, temp_c, thunder_amt, sun_cloud_cover)
+    float4 bridge_main;   // (main_cx_px, main_cy_px, main_hw_px, main_hh_px)
+    float4 bridge_params; // (main_r_px, bridge_k_px, aux_corner_n, seam_dir: 0/+1顶缝/-1底缝)
 };
 
 Texture2D<float4> src_tex : register(t0);
@@ -40,6 +42,39 @@ float fbm3(float2 p) {
     return v;
 }
 float sd_rrect(float2 p, float2 hs, float r) { float2 q = abs(p) - (hs - r); return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }
+float sd_rrect_n(float2 p, float2 hs, float r, float n) {
+    float2 w = abs(p) - (hs - r);
+    float g = max(w.x, w.y);
+    if (g > 0.0) {
+        float2 q = max(w, 1e-7);
+        if (n <= 2.001) return length(q) - r;
+        float l = pow(pow(q.x, n) + pow(q.y, n), 1.0 / n);
+        float2 grad = pow(q / l, n - 1.0);
+        return (l - r) / max(length(grad), 1e-4);
+    }
+    return g - r;
+}
+float smin_poly(float a, float b, float k) {
+    if (k <= 0.001) return min(a, b);
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - 0.25 * h * h * k;
+}
+float sd_weather_shape(float2 pos_px) {
+    float2 hs = pill_rect.zw * 0.5;
+    float d_aux = sd_rrect_n(pos_px - (pill_rect.xy + hs), hs, copy_bounds.z, max(bridge_params.z, 2.0));
+    if (abs(bridge_params.w) <= 0.5) return d_aux;
+    float d_main = sd_rrect(pos_px - bridge_main.xy, bridge_main.zw, bridge_params.x);
+    return smin_poly(d_main, d_aux, bridge_params.y);
+}
+float bg_seam_fade(float2 dip_pos, float2 pill_sz, float ds) {
+    float sd = bridge_params.w;
+    if (abs(sd) <= 0.5) return 1.0;
+    float up_bleed = min(max(bridge_main.w * 2.0 / ds, 20.0) * 0.55, 16.0);
+    float dy = (sd > 0.0) ? dip_pos.y : (pill_sz.y - dip_pos.y);
+    float dx_out = max(max(-dip_pos.x, dip_pos.x - pill_sz.x), 0.0);
+    // 纵向跨越主条与卡片交界柔和漫射，横向于液桥肩部平滑归零，消除中缝硬切。
+    return smoothstep(-up_bleed, 28.0, dy) * smoothstep(34.0, 0.0, dx_out);
+}
 float storm_pulse(float t) {
     float ph = frac(t / 5.4);
     return saturate((exp(-sq((ph - 0.12) / 0.016)) + exp(-sq((ph - 0.165) / 0.024)) * 0.62) * (0.68 + 0.32 * hash12(float2(floor(t / 5.4), 19.3))));
@@ -59,26 +94,31 @@ float2 sample_cloud_lit(float2 p, float t, float spd, float cov, float2 loff) { 
 // 背景層初始化、天空底幕、地表殘留疊加與 Premultiplied Alpha 嚴格封裝 (0 <= rgb <= a <= 1)
 bool init_bg_ctx(float4 pos, out BgCtx c) {
     c = (BgCtx)0; float ci = saturate(anim_params.y); if (ci <= 0.001) return false;
-    float2 hs = pill_rect.zw * 0.5; float dp = sd_rrect(pos.xy - (pill_rect.xy + hs), hs, copy_bounds.z);
+    float dp = sd_weather_shape(pos.xy);
     if (dp > 0.5) return false;
-    float ds = max(copy_bounds.w, 0.5), aa = smoothstep(0.5, -0.75, dp); if (aa <= 0.001) return false;
+    float ds = max(copy_bounds.w, 0.5);
+    float aa = (abs(bridge_params.w) > 0.5) ? smoothstep(0.15, -1.0, dp) : smoothstep(0.5, -0.75, dp);
+    if (aa <= 0.001) return false;
     c.dip_pos = (pos.xy - pill_rect.xy) / ds; c.pill_sz = max(pill_rect.zw / ds, 1.0); c.uv_n = c.dip_pos / c.pill_sz;
+    float sf = bg_seam_fade(c.dip_pos, c.pill_sz, ds);
+    if (sf <= 0.001) return false;
     c.aspect = c.pill_sz.x / c.pill_sz.y; c.d_in = max(-dp / ds, 0.0); c.dpi_scale = ds; c.edge_aa = aa;
-    c.card_fade = ci; c.surf_fade = ci * saturate(-dp / (2.2 * ds)); c.fade = c.surf_fade * saturate(extra_params.y); c.t = anim_params.x;
+    c.card_fade = ci * sf; c.surf_fade = c.card_fade * saturate(-dp / (2.2 * ds)); c.fade = c.surf_fade * saturate(extra_params.y); c.t = anim_params.x;
     return true;
 }
 float4 init_sky_layer(BgCtx c, float3 w_top, float3 w_bot, float tk, float bk) {
-    float3 sky = lerp(lerp(backdrop_top.rgb, w_top, saturate(tk)), lerp(backdrop_bot.rgb, w_bot, saturate(bk)), c.uv_n.y);
-    float a = saturate(lerp(backdrop_top.a, backdrop_bot.a, c.uv_n.y)) * c.card_fade;
+    float y_t = saturate(c.uv_n.y);
+    float3 sky = lerp(lerp(backdrop_top.rgb, w_top, saturate(tk)), lerp(backdrop_bot.rgb, w_bot, saturate(bk)), y_t);
+    float a = saturate(lerp(backdrop_top.a, backdrop_bot.a, y_t)) * c.card_fade;
     return float4(sky * a, a);
 }
 float4 finalize_bg(float4 acc, BgCtx c, bool skip_atmos) {
-    [branch] if (surface.x > 0.015) {
+    [branch] if (surface.x > 0.015 && bridge_params.w >= -0.5) {
         float wet = saturate(surface.x), p_span = smoothstep(0.5 * (1.0 - wet), 0.5 * (1.0 - wet) + 0.18, 0.5 - abs(c.uv_n.x - 0.5));
         float bf = exp(-max(c.pill_sz.y - c.dip_pos.y, 0.0) * 0.28) * p_span * wet * c.surf_fade;
         if (bf > 0.002) { layer_over(acc, float3(0.42, 0.64, 0.88), bf * 0.22); layer_add(acc, float3(0.84, 0.93, 1.0) * (bf * (0.78 + 0.22 * sin(c.dip_pos.x * 0.14 - c.t * 1.1)) * 0.20)); }
     }
-    [branch] if (surface.y > 0.015) {
+    [branch] if (surface.y > 0.015 && bridge_params.w >= -0.5) {
         float bs = exp(-max(c.pill_sz.y - c.dip_pos.y, 0.0) * 0.34) * saturate(surface.y) * c.surf_fade * 0.14;
         if (bs > 0.002) layer_add(acc, float3(0.86, 0.95, 1.0) * bs);
     }
@@ -258,7 +298,9 @@ float4 ps_bg_precip(float4 pos : SV_Position) : SV_Target {
             float bk = (bokeh_snow(c.dip_pos, c.t, float2(58, 52), 20.0 + bl * 16.0, (7.5 + bl * 28.0) * wv, 2.1 + bl * 0.3, 1.8, 0.52 - bl * 0.12, 2.0) * 0.62
                 + bokeh_snow(c.dip_pos, c.t, float2(104, 88), 30.0 + bl * 24.0, (12.0 + bl * 42.0) * wv, 4.2 + bl * 0.6, 3.2, 0.64 - bl * 0.10, 9.0) * 0.72) * c.fade;
             if (bk > 0.003) layer_add(acc, cloud_hi.rgb * (cloud_hi.a * bk));
-            layer_add(acc, accent_col.rgb * (exp(-max(c.dip_pos.y, 0.0) * 0.32) * smoothstep(18.0, 52.0, c.dip_pos.x) * smoothstep(18.0, 52.0, c.pill_sz.x - c.dip_pos.x) * accent_col.a * c.fade));
+            if (bridge_params.w <= 0.5) {
+                layer_add(acc, accent_col.rgb * (exp(-max(c.dip_pos.y, 0.0) * 0.32) * smoothstep(18.0, 52.0, c.dip_pos.x) * smoothstep(18.0, 52.0, c.pill_sz.x - c.dip_pos.x) * accent_col.a * c.fade));
+            }
         } else {
             float2 cl = sample_cloud_lit(float2(c.uv_n.x * c.aspect * 1.35, c.uv_n.y * 1.55) + float2(2.7, 1.1), c.t, cloud_cfg.y * wv, cloud_cfg.w, float2(0.06, -0.10));
             float rel = saturate((cl.x - cl.y) * 2.1 + 0.42), fl = (env_params.z > 0.01) ? storm_pulse(c.t) * saturate(env_params.z) : 0.0;
@@ -330,7 +372,7 @@ float rain_h(float2 p, float2 sz, float t, float st) {
     float spd = lerp(1.0, 1.28, st);
     float h = max(max(sliding_drop(p, t, float2(34, 118), 0.30 * spd, 1.0, lerp(0.42, 0.32, st), 1.0), sliding_drop(p + float2(17, 52), t, float2(26, 92), 0.22 * spd, 0.74, lerp(0.48, 0.36, st), 5.0) * 0.86),
                   max(bead_layer(p, t, 22.0, lerp(0.54, 0.46, st), 0.0, 1.0, 11.0), bead_layer(p + float2(9.5, 11), t, 14.0, 0.68, 0.0, 1.0, 23.0) * 0.72));
-    if (p.y <= 16.0 && p.x >= 16.0 && p.x <= sz.x - 16.0) {
+    if (bridge_params.w <= 0.5 && p.y <= 16.0 && p.x >= 16.0 && p.x <= sz.x - 16.0) {
         float sid = floor(p.x / 18.0), r1 = hash12(float2(sid, 41.3));
         if (r1 >= 0.35) {
             float r2 = hash12(float2(sid, 97.1));
@@ -345,10 +387,14 @@ float frost_at(float2 p, float2 w, float t, float cp) { return saturate(safe_pow
 float4 ps_fg_refract(float4 pos : SV_Position) : SV_Target {
     float2 base_uv = (pos.xy - copy_rect.xy) * copy_rect.zw; float4 bc = src_tex.SampleLevel(src_samp, base_uv, 0);
     float card_inten = saturate(anim_params.y); if (card_inten <= 0.001) return bc;
-    float2 hs = pill_rect.zw * 0.5; float dp = sd_rrect(pos.xy - (pill_rect.xy + hs), hs, copy_bounds.z), ds = max(copy_bounds.w, 0.5), ef = saturate(-dp / (3.2 * ds));
-    bool inside = (bc.a > 0.001 && dp <= 0.5 && ef > 0.001), is_dark = anim_params.z > 0.5;
+    float dp = sd_weather_shape(pos.xy), ds = max(copy_bounds.w, 0.5), ef = saturate(-dp / (3.2 * ds));
     float2 dip_pos = (pos.xy - pill_rect.xy) / ds, pill_sz = max(pill_rect.zw / ds, 1.0), uv_n = dip_pos / pill_sz;
-    float d_in = max(-dp / ds, 0.0), surf_fade = card_inten * ef, fade_mod = saturate(extra_params.y), fade = surf_fade * fade_mod, t = anim_params.x, st = saturate(extra_params.z);
+    // 前景折射于接缝内侧柔和淡入，保护主横幅文字不被水滴/冰霜扭曲，同时消除顶缘硬切。
+    float fg_seam = (abs(bridge_params.w) > 0.5)
+        ? smoothstep(2.0, 24.0, (bridge_params.w > 0.0) ? dip_pos.y : (pill_sz.y - dip_pos.y))
+        : 1.0;
+    bool inside = (bc.a > 0.001 && dp <= 0.5 && ef > 0.001 && fg_seam > 0.001), is_dark = anim_params.z > 0.5;
+    float d_in = max(-dp / ds, 0.0), surf_fade = card_inten * ef * fg_seam, fade_mod = saturate(extra_params.y), fade = surf_fade * fade_mod, t = anim_params.x, st = saturate(extra_params.z);
     int sc = (int)(anim_params.w + 0.5);
     bool is_rain_sc = (sc == 6 || sc == 7 || sc == 11 || sc == 12), is_sleet_sc = (sc == 12), is_snow_sc = (sc == 8 || sc == 14), is_atmos_sc = (sc == 5 || sc == 9 || sc == 10);
 

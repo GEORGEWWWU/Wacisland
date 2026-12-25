@@ -8,7 +8,8 @@ use windows::Win32::Graphics::Dxgi::{Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_S
 use crate::{gfx::GpuContext, island::renderer::Rect, logger};
 use super::{
     blended_sky_backdrop, eval_sun_cloud_cover_cpu, fold_anim_time, needs_refraction_postpass,
-    ps_group, resolve_gpu_palette, CelestialState, WeatherEnv, WeatherScene, WeatherSurfaceState,
+    ps_group, resolve_gpu_palette, CelestialState, WeatherEnv, WeatherScene, WeatherSeam,
+    WeatherSurfaceState,
 };
 
 const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/weather_vfx_vs.cso"));
@@ -24,7 +25,7 @@ const FG_REFRACT_PS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 #[inline] const fn bg_ps_index(ps_grp: usize) -> usize { match ps_grp { 0 => 0, 1 => 1, 2 => 2, 3 | 4 | 5 => 3, _ => 4 } }
 #[inline] fn create_out<T>(f: impl FnOnce(&mut Option<T>) -> Result<()>) -> Result<T> { let mut out = None; f(&mut out)?; Ok(out.unwrap()) }
 
-/// 224 bytes（14 × float4，16-byte 對齊），含雙層常數、天空底幕、色盤、天體弧線與地表／環境物理狀態。
+/// 256 bytes（16 × float4，16-byte 對齊），含雙層常數、天空底幕、色盤、天體弧線、地表狀態與連體液橋參數。
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct WeatherVfxConstants {
@@ -33,8 +34,9 @@ pub(crate) struct WeatherVfxConstants {
     pub cloud_lo: [f32; 4], pub cloud_hi: [f32; 4], pub accent_col: [f32; 4], pub cloud_cfg: [f32; 4],
     pub celestial: [f32; 4], pub surface: [f32; 4],
     pub backdrop_top: [f32; 4], pub backdrop_bot: [f32; 4], pub env_params: [f32; 4],
+    pub bridge_main: [f32; 4], pub bridge_params: [f32; 4],
 }
-const _: () = assert!(size_of::<WeatherVfxConstants>() == 224);
+const _: () = assert!(size_of::<WeatherVfxConstants>() == 256);
 
 struct WeatherVfxPipeline {
     vs: ID3D11VertexShader, bg_ps: Option<(usize, ID3D11PixelShader)>, fg_ps: Option<ID3D11PixelShader>,
@@ -97,6 +99,16 @@ impl WeatherVfxPipeline {
     }
 }
 
+/// 连体液态桥接几何参数，供天气 GPU 管线精确贴合外框并在接缝处柔和羽化。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeatherBridge {
+    pub main_dip: Rect,
+    pub main_r_dip: f32,
+    pub bridge_k_dip: f32,
+    pub aux_corner_n: f32,
+    pub seam: WeatherSeam,
+}
+
 /// 天气 GPU 渲染通道共用参数，消除多处 18 参数签名重复。
 #[derive(Clone, Copy)]
 pub struct WeatherPassParams {
@@ -105,6 +117,7 @@ pub struct WeatherPassParams {
     pub dpi: f32,
     pub pill_dip: Rect,
     pub corner_r_dip: f32,
+    pub bridge: Option<WeatherBridge>,
     pub anim_time: f32,
     pub intensity: f32,
     pub is_dark: bool,
@@ -176,9 +189,51 @@ impl WeatherVfxEngine {
         }
         let scale = (p.dpi / 96.0).max(0.5);
         let (px, py, pw, ph) = (p.pill_dip.x * scale, p.pill_dip.y * scale, (p.pill_dip.w * scale).max(2.0), (p.pill_dip.h * scale).max(2.0));
+        let (sc_dip_l, sc_dip_t, sc_dip_r, sc_dip_b, bridge_main, bridge_params) =
+            if let Some(b) = p.bridge.filter(|b| b.seam != WeatherSeam::None) {
+                let mhw = (b.main_dip.w * scale * 0.5).max(1.0);
+                let mhh = (b.main_dip.h * scale * 0.5).max(1.0);
+                let mr = (b.main_r_dip * scale).min(mhw).min(mhh).max(0.0);
+                let bk = (b.bridge_k_dip * scale).max(0.0);
+                let bm = [b.main_dip.x * scale + mhw, b.main_dip.y * scale + mhh, mhw, mhh];
+                let bp = [mr, bk, b.aux_corner_n.clamp(2.0, 4.0), b.seam.sign()];
+                let ul = b.main_dip.x.min(p.pill_dip.x) - b.bridge_k_dip * 0.4;
+                let ur = (b.main_dip.x + b.main_dip.w).max(p.pill_dip.x + p.pill_dip.w) + b.bridge_k_dip * 0.4;
+                if fg {
+                    // 前景折射仅在卡片内侧渐入，只微扩液桥肩部宽度以防裁边。
+                    let pad_x = (b.bridge_k_dip * 0.45).max(4.0);
+                    (
+                        (p.pill_dip.x - pad_x).max(ul),
+                        p.pill_dip.y,
+                        (p.pill_dip.x + p.pill_dip.w + pad_x).min(ur),
+                        p.pill_dip.y + p.pill_dip.h,
+                        bm,
+                        bp,
+                    )
+                } else {
+                    let up_bleed = (b.main_dip.h * 0.55).min(16.0) + 2.0;
+                    let (yt, yb) = match b.seam {
+                        WeatherSeam::Top => ((p.pill_dip.y - up_bleed).max(b.main_dip.y), p.pill_dip.y + p.pill_dip.h),
+                        WeatherSeam::Bottom => (p.pill_dip.y, (p.pill_dip.y + p.pill_dip.h + up_bleed).min(b.main_dip.y + b.main_dip.h)),
+                        WeatherSeam::None => (p.pill_dip.y, p.pill_dip.y + p.pill_dip.h),
+                    };
+                    (
+                        (p.pill_dip.x - 36.0).max(ul),
+                        yt,
+                        (p.pill_dip.x + p.pill_dip.w + 36.0).min(ur),
+                        yb,
+                        bm,
+                        bp,
+                    )
+                }
+            } else {
+                (p.pill_dip.x, p.pill_dip.y, p.pill_dip.x + p.pill_dip.w, p.pill_dip.y + p.pill_dip.h, [0.0; 4], [0.0, 0.0, 2.0, 0.0])
+            };
         let sc = RECT {
-            left: (px.floor() as i32 - 2).clamp(0, p.canvas_w as i32), top: (py.floor() as i32 - 2).clamp(0, p.canvas_h as i32),
-            right: ((px + pw).ceil() as i32 + 2).clamp(0, p.canvas_w as i32), bottom: ((py + ph).ceil() as i32 + 2).clamp(0, p.canvas_h as i32),
+            left: ((sc_dip_l * scale).floor() as i32 - 2).clamp(0, p.canvas_w as i32),
+            top: ((sc_dip_t * scale).floor() as i32 - 2).clamp(0, p.canvas_h as i32),
+            right: ((sc_dip_r * scale).ceil() as i32 + 2).clamp(0, p.canvas_w as i32),
+            bottom: ((sc_dip_b * scale).ceil() as i32 + 2).clamp(0, p.canvas_h as i32),
         };
         if sc.right <= sc.left || sc.bottom <= sc.top { if fg { self.release_refraction_copy(); } return false; }
 
@@ -208,13 +263,18 @@ impl WeatherVfxEngine {
         // 背景 pass 先清空旧缓存，仅在提交成功后再写入，避免失败早退残留过期常量
         if !fg { self.frame_cb_cache = None; }
         let (c, ps_grp) = self.frame_cb_cache
-            .filter(|&(ct, cf, cto, cb, cached)| fg && ct == p.anim_time && cf == p.from && cto == p.to && cb == p.blend && cached.pill_rect == pill_rect)
+            .filter(|&(ct, cf, cto, cb, cached)| {
+                fg && ct == p.anim_time && cf == p.from && cto == p.to && cb == p.blend
+                    && cached.pill_rect == pill_rect
+                    && cached.bridge_main == bridge_main
+                    && cached.bridge_params == bridge_params
+            })
             .map(|(_, _, _, _, mut cached)| {
                 cached.copy_rect = copy_rect;
                 cached.copy_bounds = copy_bounds;
                 (cached, 0)
             })
-            .unwrap_or_else(|| self.build_constants(pill_rect, copy_rect, copy_bounds, p));
+            .unwrap_or_else(|| self.build_constants(pill_rect, copy_rect, copy_bounds, bridge_main, bridge_params, p));
 
         let (Some(rtv), Some(pipe)) = (self.backbuffer_rtv.as_ref(), self.pipeline.as_mut()) else { return false; };
         if fg {
@@ -233,7 +293,7 @@ impl WeatherVfxEngine {
         true
     }
 
-    fn build_constants(&mut self, pill_rect: [f32; 4], copy_rect: [f32; 4], copy_bounds: [f32; 4], p: &WeatherPassParams) -> (WeatherVfxConstants, usize) {
+    fn build_constants(&mut self, pill_rect: [f32; 4], copy_rect: [f32; 4], copy_bounds: [f32; 4], bridge_main: [f32; 4], bridge_params: [f32; 4], p: &WeatherPassParams) -> (WeatherVfxConstants, usize) {
         let t = fold_anim_time(p.anim_time);
         let moon = self.cached_moon_phase(t);
         let cel_st = self.cached_celestial(t, p.sunrise_mins, p.sunset_mins, p.utc_offset_secs, moon);
@@ -252,6 +312,7 @@ impl WeatherVfxEngine {
             surface: [p.surface.wetness(), p.surface.snow_cover(), p.surface.mist_linger() * handoff(6), p.surface.dust_cover() * handoff(6)],
             backdrop_top: [bd.top[0], bd.top[1], bd.top[2], bd.top_a], backdrop_bot: [bd.bot[0], bd.bot[1], bd.bot[2], bd.bot_a],
             env_params: [p.env.wind_vec, p.env.temp_c, thunder, sun_cov],
+            bridge_main, bridge_params,
         }, ps_grp)
     }
 

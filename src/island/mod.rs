@@ -4778,11 +4778,30 @@ impl IslandWindow {
             .then(|| self.renderer.step_weather_vfx(&self.widget_monitor.snapshot().weather, dt));
         let use_weather_gpu_bg = weather_vfx_intensity > 0.01 && !cfg.performance_mode;
         let is_dark_eff = cfg.is_dark_effective();
-        let (weather_rect, weather_r) =
+        let (weather_rect, weather_r, weather_bridge) =
             if let Some(b) = bridge_shape.filter(|_| attached_showing_expanded) {
-                (b.aux, b.aux_r)
+                let seam = if b.main.y <= b.aux.y {
+                    crate::weather_vfx::WeatherSeam::Top
+                } else {
+                    crate::weather_vfx::WeatherSeam::Bottom
+                };
+                (
+                    b.aux,
+                    b.aux_r,
+                    Some(crate::weather_vfx::gpu::WeatherBridge {
+                        main_dip: b.main,
+                        main_r_dip: b.main_r,
+                        bridge_k_dip: b.bridge_k,
+                        aux_corner_n: if cfg.material == GlassMaterial::LiquidGlass {
+                            aux_corner_n
+                        } else {
+                            2.0
+                        },
+                        seam,
+                    }),
+                )
             } else {
-                (pill, corner_r)
+                (pill, corner_r, None)
             };
         let weather_pass_params = use_weather_gpu_bg
             .then(|| {
@@ -4795,6 +4814,7 @@ impl IslandWindow {
                     dpi: self.dpi,
                     pill_dip: weather_rect,
                     corner_r_dip: weather_r,
+                    bridge: weather_bridge,
                     anim_time,
                     intensity: weather_vfx_intensity,
                     is_dark: is_dark_eff,

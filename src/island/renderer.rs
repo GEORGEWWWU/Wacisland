@@ -3066,6 +3066,16 @@ impl IslandRenderer {
             show_widgets && widget_alpha > 0.01,
         );
 
+        let weather_seam = if attached_expanded {
+            let att = attached.as_ref().unwrap();
+            if att.shape.main.y <= att.shape.aux.y {
+                crate::weather_vfx::WeatherSeam::Top
+            } else {
+                crate::weather_vfx::WeatherSeam::Bottom
+            }
+        } else {
+            crate::weather_vfx::WeatherSeam::None
+        };
         let paint_expanded_panel = |renderer: &mut Self, skip_weather_sky_backdrop: bool, alpha: f32| {
             if alpha <= 0.01 {
                 return;
@@ -3083,6 +3093,7 @@ impl IslandRenderer {
                     alpha,
                     weather_vfx_time,
                     skip_weather_sky_backdrop,
+                    weather_seam,
                     motion_enabled,
                     clip_filter,
                     clip_cat_slider_pos,

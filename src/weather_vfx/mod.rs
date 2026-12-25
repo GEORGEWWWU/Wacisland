@@ -8,6 +8,28 @@ use crate::weather::{WeatherData, WeatherIcon};
 pub const TIME_WRAP_SECS: f32 = 3600.0;
 #[inline] pub fn fold_anim_time(t: f32) -> f32 { if t.is_finite() { t.rem_euclid(TIME_WRAP_SECS) } else { 0.0 } }
 
+/// 附着展开卡片与主横幅的接缝方位（用于连体液桥无缝过渡，避免中缝硬切）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WeatherSeam {
+    #[default]
+    None,
+    /// 主横幅在上方，接缝位于天气卡片顶缘。
+    Top,
+    /// 主横幅在下方（底部停靠），接缝位于天气卡片底缘。
+    Bottom,
+}
+
+impl WeatherSeam {
+    #[inline]
+    pub const fn sign(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Top => 1.0,
+            Self::Bottom => -1.0,
+        }
+    }
+}
+
 /// 全 16 種天氣視覺場景（原 9 場景＋霧霾／沙塵／暴雨／凍雨／冰雹／暴雪／大風 7 種細分場景）。
 #[repr(usize)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -481,7 +503,8 @@ mod tests {
         let (fe, toe, be, _) = tr.current_state();
         assert_eq!((fe, toe, be), (WeatherScene::Rain, WeatherScene::Rain, 1.0));
         let cb_sz = std::mem::size_of::<gpu::WeatherVfxConstants>();
-        assert!(cb_sz == 224 && cb_sz % 16 == 0 && (moon_phase_from_unix_secs(947_182_440.0 + 29.530_588_67 * 43_200.0) - 0.50).abs() < 1e-4 && (0.0..1.0).contains(&current_moon_phase()));
+        assert!(cb_sz == 256 && cb_sz % 16 == 0 && (moon_phase_from_unix_secs(947_182_440.0 + 29.530_588_67 * 43_200.0) - 0.50).abs() < 1e-4 && (0.0..1.0).contains(&current_moon_phase()));
+        assert_eq!((WeatherSeam::None.sign(), WeatherSeam::Top.sign(), WeatherSeam::Bottom.sign()), (0.0, 1.0, -1.0));
         let pill = Rect { x: 100.0, y: 12.0, w: 360.0, h: 140.0 };
         for style in WeatherExpandedStyle::ALL { for l in d2d::collect_ui_ledges(style, pill) { assert!(l.x1 >= pill.x && l.x2 <= pill.x + pill.w && l.x2 > l.x1 && l.y >= pill.y && l.y <= pill.y + pill.h); } }
         assert!((0..540).map(|i| storm_flash_pulse(i as f32 * 0.01)).fold(0.0_f32, f32::max) > 0.65 && (fold_anim_time(3605.5) - 5.5).abs() < 1e-4 && (fold_anim_time(-1.0) - (TIME_WRAP_SECS - 1.0)).abs() < 1e-4 && fold_anim_time(f32::NAN) == 0.0);
