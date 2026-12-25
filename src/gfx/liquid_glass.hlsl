@@ -171,11 +171,13 @@ float4 fs_glass(float4 pos : SV_Position) : SV_Target {
     float is_dark = optics.w;
 
     // 1. Convex lens magnification + inner-edge bevel Snell refraction (+ subtle dispersion).
+    // 附着展开时以联合外框统一质心作为单一透镜焦点，消除主条与卡片交界处的双折射折痕。
     float magnification = max(light_offset.x, 1.0);
     float2 focus_center = pill_rect.xy;
     if (aux_params.w > 0.5) {
-        float blend_w = saturate(0.5 + 0.5 * (d1 - d2) / max(aux_params.z, 6.0 * pt));
-        focus_center = lerp(pill_rect.xy, aux_rect.xy, blend_w);
+        float2 p_min = min(pill_rect.xy - pill_rect.zw, aux_rect.xy - aux_rect.zw);
+        float2 p_max = max(pill_rect.xy + pill_rect.zw, aux_rect.xy + aux_rect.zw);
+        focus_center = 0.5 * (p_min + p_max);
     }
     float2 base_p = focus_center + (p - focus_center) / magnification;
     float t = saturate(-d / depth);

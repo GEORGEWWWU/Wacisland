@@ -43,18 +43,23 @@ use super::COMPACT_PILL_H;
 pub(super) enum AttachedContent<'a> {
     Toast(&'a ToastNotification),
     Banner(&'a Banner),
+    ExpandedPanel,
 }
 
 pub(super) struct AttachedSurface<'a> {
     pub shape: BridgeShape,
+    /// 附着展开面板锁定目标尺寸后的稳定内容排版矩形（避免进退场时内部挤压重排）。
+    pub panel_rect: Rect,
     pub geometry: Option<&'a ID2D1Geometry>,
     pub content: AttachedContent<'a>,
     pub content_opacity: f32,
+    /// 展开进退场时的有机微缩放系数（稳态为 1.0，零额外矩阵开销）。
+    pub content_scale: f32,
 }
 
 pub const MIN_CANVAS_W_DIP: f32 = 760.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
-pub const CANVAS_H_DIP: f32 = 224.0;
+pub const CANVAS_H_DIP: f32 = 336.0;
 pub const LYRIC_COUNTDOWN_CONTENT_W: f32 = 38.0;
 pub const DUAL_LYRIC_COMPACT_H: f32 = 36.0;
 pub const LYRIC_GAP_LEFT: f32 = 5.5;
@@ -437,6 +442,8 @@ pub enum HitTarget {
     PillBody,
     AttachedToast,
     AttachedBanner,
+    AttachedPanelBody,
+    AnchorWidget(crate::widgets::WidgetKind),
     BtnPrev,
     BtnPlayPause,
     BtnNext,
@@ -495,6 +502,7 @@ impl Rect {
 #[derive(Debug, Clone, Default)]
 pub struct IslandLayout {
     pub pill: Rect,
+    pub panel_rect: Rect,
     pub corner_radius: f32,
     pub btn_prev: Rect,
     pub btn_play: Rect,
@@ -505,6 +513,7 @@ pub struct IslandLayout {
     pub btn_page_prev: Rect,
     pub btn_page_next: Rect,
     pub art_hit: Rect,
+    pub expanded_art_hit: Rect,
     pub widget_hits: [Rect; crate::widgets::WidgetKind::COUNT],
     pub clipboard_layout: crate::widgets::ClipboardCardLayout,
     pub calendar_layout: crate::widgets::CalendarCardLayout,
@@ -2220,18 +2229,11 @@ impl IslandRenderer {
         if !layout.contains(x, y, 0.0) {
             return HitTarget::None;
         }
-        if let Some(bridge) = layout.bridge_shape {
-            if layout.attached_hit != HitTarget::None
-                && bridge.aux.contains_rounded(x, y, bridge.aux_r, 0.0)
-            {
-                return layout.attached_hit;
+        let test_panel_controls = |x: f32, y: f32| -> Option<HitTarget> {
+            if layout.panel_opacity <= 0.01 {
+                return None;
             }
-            if !layout.pill.contains_rounded(x, y, layout.corner_radius, 0.0) {
-                return HitTarget::None;
-            }
-        }
-        if layout.panel_opacity > 0.01 {
-            for (area, target) in [
+            let raw = [
                 (layout.btn_settings, HitTarget::BtnSettings),
                 (layout.btn_play, HitTarget::BtnPlayPause),
                 (layout.btn_prev, HitTarget::BtnPrev),
@@ -2239,54 +2241,60 @@ impl IslandRenderer {
                 (layout.progress_hit, HitTarget::ProgressBar),
                 (layout.btn_page_prev, HitTarget::PrevSession),
                 (layout.btn_page_next, HitTarget::NextSession),
-            ] {
-                if area.contains(x, y) {
-                    return if layout.panel_opacity >= 0.65 {
-                        target
-                    } else {
-                        HitTarget::None
-                    };
+                (layout.expanded_art_hit, HitTarget::AlbumArt),
+            ]
+            .into_iter()
+            .find_map(|(area, target)| area.contains(x, y).then_some(target))
+            .or_else(|| match layout.clipboard_layout.hit_test(x, y) {
+                crate::widgets::ClipboardHit::None => None,
+                hit => Some(HitTarget::Clipboard(hit)),
+            })
+            .or_else(|| match layout.calendar_layout.hit_test(x, y) {
+                crate::widgets::CalendarHit::None => None,
+                hit => Some(HitTarget::Calendar(hit)),
+            })
+            .or_else(|| match layout.clock_layout.hit_test(x, y) {
+                crate::widgets::ClockHit::None => None,
+                hit => Some(HitTarget::Clock(hit)),
+            })
+            .or_else(|| match layout.ai_layout.hit_test(x, y) {
+                crate::widgets::AiQuotaHit::None => None,
+                hit => Some(HitTarget::AiQuota(hit)),
+            })
+            .or_else(|| match layout.file_relay_layout.hit_test(x, y) {
+                crate::widgets::FileRelayHit::None => None,
+                hit => Some(HitTarget::FileRelay(hit)),
+            });
+            raw.map(|t| if layout.panel_opacity >= 0.65 { t } else { HitTarget::None })
+        };
+
+        if let Some(bridge) = layout.bridge_shape {
+            if bridge.aux.contains_rounded(x, y, bridge.aux_r, 0.0) {
+                if layout.attached_hit == HitTarget::AttachedPanelBody {
+                    return test_panel_controls(x, y).unwrap_or(HitTarget::AttachedPanelBody);
+                }
+                if layout.attached_hit != HitTarget::None {
+                    return layout.attached_hit;
                 }
             }
-            let clip_hit = layout.clipboard_layout.hit_test(x, y);
-            if clip_hit != crate::widgets::ClipboardHit::None {
-                return if layout.panel_opacity >= 0.65 {
-                    HitTarget::Clipboard(clip_hit)
-                } else {
-                    HitTarget::None
-                };
+            if !layout.pill.contains_rounded(x, y, layout.corner_radius, 0.0) {
+                return HitTarget::None;
             }
-            let cal_hit = layout.calendar_layout.hit_test(x, y);
-            if cal_hit != crate::widgets::CalendarHit::None {
-                return if layout.panel_opacity >= 0.65 {
-                    HitTarget::Calendar(cal_hit)
-                } else {
-                    HitTarget::None
-                };
+            if let Some(wk) = layout.widget_at(x, y) {
+                return HitTarget::AnchorWidget(wk);
             }
-            let clock_hit = layout.clock_layout.hit_test(x, y);
-            if clock_hit != crate::widgets::ClockHit::None {
-                return if layout.panel_opacity >= 0.65 {
-                    HitTarget::Clock(clock_hit)
-                } else {
-                    HitTarget::None
-                };
+            if layout.art_hit.contains(x, y) {
+                return HitTarget::AlbumArt;
             }
-            let ai_hit = layout.ai_layout.hit_test(x, y);
-            if ai_hit != crate::widgets::AiQuotaHit::None {
-                return if layout.panel_opacity >= 0.65 {
-                    HitTarget::AiQuota(ai_hit)
-                } else {
-                    HitTarget::None
-                };
-            }
-            let relay_hit = layout.file_relay_layout.hit_test(x, y);
-            if relay_hit != crate::widgets::FileRelayHit::None {
-                return if layout.panel_opacity >= 0.65 {
-                    HitTarget::FileRelay(relay_hit)
-                } else {
-                    HitTarget::None
-                };
+            return HitTarget::PillBody;
+        }
+
+        if let Some(hit) = test_panel_controls(x, y) {
+            return hit;
+        }
+        if layout.side_shape.is_none() && layout.panel_opacity <= 0.01 {
+            if let Some(wk) = layout.widget_at(x, y) {
+                return HitTarget::AnchorWidget(wk);
             }
         }
         if layout.art_hit.contains(x, y) {
@@ -2441,6 +2449,8 @@ impl IslandRenderer {
         page_blur_pulse: f32,
         lyrics: LyricRenderState<'_>,
         xiaoyu: Option<&XiaoyuFrame>,
+        xiaoyu_expanded: Option<&XiaoyuFrame>,
+        active_expanded_target: Option<crate::widgets::ExpandedTarget>,
         idle_expanded_width: f32,
         side_shape: Option<SideShape>,
         side_geometry: Option<&ID2D1Geometry>,
@@ -2451,8 +2461,12 @@ impl IslandRenderer {
     ) {
         let attached_toast = attached.as_ref().and_then(|a| match a.content {
             AttachedContent::Toast(notif) => Some(notif),
-            AttachedContent::Banner(_) => None,
+            AttachedContent::Banner(_) | AttachedContent::ExpandedPanel => None,
         });
+        let attached_expanded = matches!(
+            attached.as_ref().map(|a| &a.content),
+            Some(AttachedContent::ExpandedPanel)
+        );
         self.sync_toast_bitmaps(dc, toast.or(attached_toast));
         self.cover_glow_transition = cover_transition;
         let accent_reveal = if media.has_session {
@@ -2464,7 +2478,14 @@ impl IslandRenderer {
             lerp(NEUTRAL_ACCENT[i], self.target_accent_rgb[i], accent_reveal)
         });
 
+        let (panel_rect, panel_r, weather_bg_rect) = if attached_expanded {
+            let att = attached.as_ref().unwrap();
+            (att.panel_rect, att.shape.aux_r, att.shape.aux)
+        } else {
+            (pill, corner_r, pill)
+        };
         self.layout.pill = pill;
+        self.layout.panel_rect = panel_rect;
         self.layout.corner_radius = corner_r;
         self.layout.side_shape = side_shape;
         self.layout.bridge_shape = attached.as_ref().map(|a| a.shape);
@@ -2475,6 +2496,7 @@ impl IslandRenderer {
                 match a.content {
                     AttachedContent::Toast(_) => HitTarget::AttachedToast,
                     AttachedContent::Banner(_) => HitTarget::AttachedBanner,
+                    AttachedContent::ExpandedPanel => HitTarget::AttachedPanelBody,
                 }
             }
         });
@@ -2495,8 +2517,8 @@ impl IslandRenderer {
         };
         if expanded_widget.is_some() {
             self.layout.btn_settings = Rect {
-                x: pill.x + pill.w - 36.0,
-                y: pill.y + 12.0,
+                x: panel_rect.x + panel_rect.w - 36.0,
+                y: panel_rect.y + 12.0,
                 w: 24.0,
                 h: 24.0,
             };
@@ -2507,29 +2529,29 @@ impl IslandRenderer {
             self.layout.progress_bar = Rect::default();
         } else if media.has_session {
             self.layout.btn_settings = Rect {
-                x: pill.x + pill.w - 36.0,
-                y: pill.y + 12.0,
+                x: panel_rect.x + panel_rect.w - 36.0,
+                y: panel_rect.y + 12.0,
                 w: 24.0,
                 h: 24.0,
             };
             self.layout.progress_bar = Rect {
-                x: pill.x + 16.0,
-                y: pill.y + 76.0,
-                w: (pill.w - 32.0).max(40.0),
+                x: panel_rect.x + 16.0,
+                y: panel_rect.y + 76.0,
+                w: (panel_rect.w - 32.0).max(40.0),
                 h: 4.0,
             };
             self.layout.progress_hit = if media.has_timeline() && media.can_seek {
                 Rect {
-                    x: pill.x + 12.0,
-                    y: pill.y + 67.0,
-                    w: (pill.w - 24.0).max(40.0),
+                    x: panel_rect.x + 12.0,
+                    y: panel_rect.y + 67.0,
+                    w: (panel_rect.w - 24.0).max(40.0),
                     h: 22.0,
                 }
             } else {
                 Rect::default()
             };
-            let cx = pill.x + pill.w * 0.5;
-            let cy = pill.y + (pill.h - 21.0).min(116.0);
+            let cx = panel_rect.x + panel_rect.w * 0.5;
+            let cy = panel_rect.y + (panel_rect.h - 22.0).min(115.0);
             self.layout.btn_play = Rect {
                 x: cx - 19.0,
                 y: cy - 19.0,
@@ -2537,22 +2559,22 @@ impl IslandRenderer {
                 h: 38.0,
             };
             self.layout.btn_prev = Rect {
-                x: cx - 64.0,
-                y: cy - 16.0,
-                w: 32.0,
-                h: 32.0,
+                x: cx - 66.0,
+                y: cy - 17.0,
+                w: 34.0,
+                h: 34.0,
             };
             self.layout.btn_next = Rect {
                 x: cx + 32.0,
-                y: cy - 16.0,
-                w: 32.0,
-                h: 32.0,
+                y: cy - 17.0,
+                w: 34.0,
+                h: 34.0,
             };
         } else {
             let right_inset = if !side_mode && show_page_next { 46.0 } else { 40.0 };
             self.layout.btn_settings = Rect {
-                x: pill.x + pill.w - right_inset,
-                y: pill.y + pill.h * 0.5 - 14.0,
+                x: panel_rect.x + panel_rect.w - right_inset,
+                y: panel_rect.y + panel_rect.h * 0.5 - 14.0,
                 w: 28.0,
                 h: 28.0,
             };
@@ -2565,15 +2587,15 @@ impl IslandRenderer {
 
         if show_page_prev || show_page_next {
             let hit_h = if side_mode {
-                pill.h
+                panel_rect.h
             } else {
-                (pill.h - 18.0).clamp(24.0, 34.0)
+                (panel_rect.h - 18.0).clamp(24.0, 34.0)
             };
             let tab_w = if side_mode { 10.0 } else { 14.0 };
-            let hit_y = pill.y + (pill.h - hit_h) * 0.5;
+            let hit_y = panel_rect.y + (panel_rect.h - hit_h) * 0.5;
             self.layout.btn_page_prev = if show_page_prev {
                 Rect {
-                    x: pill.x + 1.0,
+                    x: panel_rect.x + 1.0,
                     y: hit_y,
                     w: tab_w,
                     h: hit_h,
@@ -2583,7 +2605,7 @@ impl IslandRenderer {
             };
             self.layout.btn_page_next = if show_page_next {
                 Rect {
-                    x: pill.x + pill.w - 1.0 - tab_w,
+                    x: panel_rect.x + panel_rect.w - 1.0 - tab_w,
                     y: hit_y,
                     w: tab_w,
                     h: hit_h,
@@ -2607,7 +2629,9 @@ impl IslandRenderer {
             };
         }
 
-        let panel_opacity = if side_mode {
+        let panel_opacity = if attached_expanded {
+            attached.as_ref().map_or(0.0, |a| a.content_opacity)
+        } else if side_mode {
             let min_width_fade = if !media.has_session && xiaoyu.is_none() {
                 smoothstep(38.0, 52.0, pill.w)
             } else if !media.has_session {
@@ -2625,6 +2649,8 @@ impl IslandRenderer {
             smoothstep(48.0, 64.0, pill.h) * smoothstep(0.42, 0.90, morph_t)
         };
         self.layout.panel_opacity = panel_opacity;
+        let anchor_hover = hover_target;
+        let anchor_pressed = pressed_target;
         let interactions_ready = panel_opacity >= 0.65;
         let hover_target = if interactions_ready {
             hover_target
@@ -2646,9 +2672,9 @@ impl IslandRenderer {
         let sigma = transition_blur_sigma(allow_blur, morph_t, combined_blur_pulse);
         let metadata = media.artist_or_album();
         let slide_pill = if page_slide_x.abs() > 0.05 && toast.is_none() {
-            Rect { x: pill.x + page_slide_x, ..pill }
+            Rect { x: panel_rect.x + page_slide_x, ..panel_rect }
         } else {
-            pill
+            panel_rect
         };
         self.layout.clipboard_layout.clear();
         self.layout.calendar_layout.clear();
@@ -2664,25 +2690,28 @@ impl IslandRenderer {
             && power_banner.is_none()
             && widget_anim.opacity.iter().any(|&o| o > 0.01);
         self.layout.widget_hits = [Rect::default(); crate::widgets::WidgetKind::COUNT];
-        if show_widgets && morph_t < 0.25 {
+        if show_widgets && (attached_expanded || morph_t < 0.25) {
             for (kind, r) in
                 crate::widgets::compute_widget_hit_rects(widget_anim, pill, standalone_widgets)
             {
                 self.layout.widget_hits[kind.index()] = r;
             }
         }
+        let main_morph_t = if attached_expanded { 0.0 } else { morph_t };
         let media_pill = if !side_mode && widget_anim.ext_width > 0.1 {
-            let cw = (slide_pill.w - widget_anim.ext_width).max(72.0);
+            let cw = (pill.w - widget_anim.ext_width).max(72.0);
             Rect {
-                w: lerp(cw, slide_pill.w, morph_t),
-                ..slide_pill
+                w: lerp(cw, pill.w, main_morph_t),
+                ..pill
             }
+        } else if attached_expanded {
+            pill
         } else {
             slide_pill
         };
-        let suppress_base_for_widget = expanded_widget.is_some() && morph_t > 0.24;
+        let suppress_base_for_widget = !attached_expanded && expanded_widget.is_some() && morph_t > 0.24;
         let header = (media.has_session && !side_mode && !suppress_base_for_widget).then(|| {
-            let header_pill = if expanded_widget.is_some() {
+            let header_pill = if !attached_expanded && expanded_widget.is_some() {
                 Rect {
                     y: media_pill.y + (media_pill.h - 28.0) * 0.5,
                     h: 28.0,
@@ -2699,6 +2728,19 @@ impl IslandRenderer {
                 !metadata.is_empty(),
             )
         });
+        let expanded_media_header = (attached_expanded
+            && expanded_widget.is_none()
+            && media.has_session
+            && panel_opacity > 0.01)
+            .then(|| {
+                MediaHeader::new(
+                    slide_pill,
+                    compact_width,
+                    cfg.expanded_width,
+                    cfg.show_visualizer,
+                    !metadata.is_empty(),
+                )
+            });
         let side_header = side_shape.filter(|_| media.has_session).map(|shape| {
             SideMediaHeader::new(
                 slide_pill,
@@ -2708,7 +2750,7 @@ impl IslandRenderer {
             )
         });
         self.layout.art_hit = if toast.is_none()
-            && expanded_widget.is_none()
+            && (attached_expanded || expanded_widget.is_none())
             && media.has_session
             && !media.app_id.trim().is_empty()
         {
@@ -2717,6 +2759,13 @@ impl IslandRenderer {
             } else {
                 header.as_ref().map_or(Rect::default(), |h| h.art)
             }
+        } else {
+            Rect::default()
+        };
+        self.layout.expanded_art_hit = if media.has_session && !media.app_id.trim().is_empty() {
+            expanded_media_header
+                .as_ref()
+                .map_or(Rect::default(), |h| h.art)
         } else {
             Rect::default()
         };
@@ -3000,7 +3049,11 @@ impl IslandRenderer {
             self.xiaoyu_wave_cache = CachedWaveLayout::default();
         }
 
-        let widget_alpha = (1.0 - panel_opacity) * (1.0 - smoothstep(0.06, 0.38, morph_t));
+        let widget_alpha = if attached_expanded {
+            1.0
+        } else {
+            (1.0 - panel_opacity) * (1.0 - smoothstep(0.06, 0.38, morph_t))
+        };
         self.widget_renderer.prepare_cache(
             gpu,
             dc,
@@ -3012,6 +3065,126 @@ impl IslandRenderer {
             self.dpi,
             show_widgets && widget_alpha > 0.01,
         );
+
+        let paint_expanded_panel = |renderer: &mut Self, skip_weather_sky_backdrop: bool, alpha: f32| {
+            if alpha <= 0.01 {
+                return;
+            }
+            if let Some(wkind) = expanded_widget {
+                renderer.widget_renderer.draw_expanded_card(
+                    gpu,
+                    dc,
+                    &renderer.solid_brush,
+                    cfg,
+                    wkind,
+                    widget_snapshot,
+                    slide_pill,
+                    panel_r,
+                    alpha,
+                    weather_vfx_time,
+                    skip_weather_sky_backdrop,
+                    motion_enabled,
+                    clip_filter,
+                    clip_cat_slider_pos,
+                    clip_cat_slider_alpha,
+                    clip_scroll,
+                    battery_scroll,
+                    cal_view_mode,
+                    cal_view_ym,
+                    cal_selected_ymd,
+                    cal_scroll,
+                    clip_hover,
+                    match hover_target {
+                        HitTarget::Calendar(ch) => ch,
+                        _ => crate::widgets::CalendarHit::None,
+                    },
+                    clock_tab,
+                    clock_scroll,
+                    clock_city_picker,
+                    clock_alarm_editor,
+                    match hover_target {
+                        HitTarget::Clock(ch) => ch,
+                        _ => crate::widgets::ClockHit::None,
+                    },
+                    match hover_target {
+                        HitTarget::AiQuota(ah) => ah,
+                        _ => crate::widgets::AiQuotaHit::None,
+                    },
+                    file_relay_scroll,
+                    match hover_target {
+                        HitTarget::FileRelay(fh) => fh,
+                        _ => crate::widgets::FileRelayHit::None,
+                    },
+                    &mut renderer.layout.clipboard_layout,
+                    &mut renderer.layout.calendar_layout,
+                    &mut renderer.layout.clock_layout,
+                    &mut renderer.layout.ai_layout,
+                    &mut renderer.layout.file_relay_layout,
+                );
+                renderer.draw_widget_card_settings_btn(
+                    dc,
+                    cfg,
+                    slide_pill.x - panel_rect.x,
+                    alpha,
+                    hover_target,
+                    pressed_target,
+                );
+            } else {
+                if let Some(ref exp_hdr) = expanded_media_header {
+                    let empty_lyrics = LyricRenderState::default();
+                    let idle_kin = LyricLayerKinematics {
+                        alpha: 0.0,
+                        dy: 0.0,
+                        blur_sigma: 0.0,
+                    };
+                    renderer.draw_media_header(
+                        dc,
+                        cfg,
+                        media,
+                        spectrum_levels,
+                        exp_hdr,
+                        slide_pill,
+                        metadata,
+                        cover_transition,
+                        empty_lyrics,
+                        idle_kin,
+                        idle_kin,
+                        None,
+                        None,
+                    );
+                } else if attached_expanded {
+                    if let Some(xy_exp) = xiaoyu_expanded {
+                        renderer.xiaoyu_renderer.draw(
+                            dc,
+                            &renderer.solid_brush,
+                            xy_exp,
+                            cfg.is_dark_effective(),
+                            alpha,
+                        );
+                    }
+                }
+                renderer.draw_expanded_content(
+                    dc,
+                    cfg,
+                    media,
+                    slide_pill,
+                    alpha,
+                    hover_target,
+                    pressed_target,
+                    seek_preview,
+                    if attached_expanded { xiaoyu_expanded } else { xiaoyu },
+                    idle_expanded_width,
+                );
+            }
+            renderer.draw_session_pager_bars(
+                dc,
+                cfg,
+                slide_pill,
+                alpha,
+                hover_target,
+                pressed_target,
+            );
+        };
 
         let paint_content = |renderer: &mut Self, skip_weather_sky_backdrop: bool| {
             if let Some(banner) = power_banner {
@@ -3031,6 +3204,20 @@ impl IslandRenderer {
             if let Some(notif) = toast {
                 renderer.draw_toast_content(dc, cfg, notif, pill);
                 return;
+            }
+            if !side_mode && (attached_expanded || morph_t < 0.25) {
+                renderer.draw_anchor_unit_highlights(
+                    dc,
+                    cfg,
+                    pill,
+                    corner_r,
+                    widget_anim,
+                    standalone_widgets,
+                    show_widgets,
+                    anchor_hover,
+                    anchor_pressed,
+                    active_expanded_target,
+                );
             }
             if let Some(ref header) = side_header {
                 renderer.draw_side_media_header(
@@ -3078,7 +3265,7 @@ impl IslandRenderer {
                     prepared_lyric_in.as_ref(),
                 );
             } else if let Some(xy) = xiaoyu {
-                let xy_alpha = if expanded_widget.is_some() {
+                let xy_alpha = if !attached_expanded && expanded_widget.is_some() {
                     1.0 - smoothstep(0.05, 0.30, morph_t)
                 } else {
                     1.0
@@ -3088,7 +3275,11 @@ impl IslandRenderer {
                     renderer
                         .xiaoyu_renderer
                         .draw(dc, &renderer.solid_brush, xy, is_dark, xy_alpha);
-                    let compact_text_alpha = xiaoyu_compact_text_alpha * xy_alpha;
+                    let compact_text_alpha = if attached_expanded {
+                        xy_alpha
+                    } else {
+                        xiaoyu_compact_text_alpha * xy_alpha
+                    };
                     if compact_text_alpha > 0.01 {
                         let xy_pill = if widget_anim.ext_width > 0.1 {
                             Rect {
@@ -3109,7 +3300,9 @@ impl IslandRenderer {
                     }
                 }
             } else {
-                let compact_alpha = if expanded_widget.is_some() {
+                let compact_alpha = if attached_expanded {
+                    1.0
+                } else if expanded_widget.is_some() {
                     1.0 - smoothstep(0.05, 0.30, morph_t)
                 } else {
                     (1.0 - panel_opacity) * (1.0 - smoothstep(0.38, 0.82, morph_t))
@@ -3135,88 +3328,8 @@ impl IslandRenderer {
                     widget_alpha,
                 );
             }
-            if panel_opacity > 0.01 {
-                if let Some(wkind) = expanded_widget {
-                    renderer.widget_renderer.draw_expanded_card(
-                        gpu,
-                        dc,
-                        &renderer.solid_brush,
-                        cfg,
-                        wkind,
-                        widget_snapshot,
-                        slide_pill,
-                        corner_r,
-                        panel_opacity,
-                        weather_vfx_time,
-                        skip_weather_sky_backdrop,
-                        motion_enabled,
-                        clip_filter,
-                        clip_cat_slider_pos,
-                        clip_cat_slider_alpha,
-                        clip_scroll,
-                        battery_scroll,
-                        cal_view_mode,
-                        cal_view_ym,
-                        cal_selected_ymd,
-                        cal_scroll,
-                        clip_hover,
-                        match hover_target {
-                            HitTarget::Calendar(ch) => ch,
-                            _ => crate::widgets::CalendarHit::None,
-                        },
-                        clock_tab,
-                        clock_scroll,
-                        clock_city_picker,
-                        clock_alarm_editor,
-                        match hover_target {
-                            HitTarget::Clock(ch) => ch,
-                            _ => crate::widgets::ClockHit::None,
-                        },
-                        match hover_target {
-                            HitTarget::AiQuota(ah) => ah,
-                            _ => crate::widgets::AiQuotaHit::None,
-                        },
-                        file_relay_scroll,
-                        match hover_target {
-                            HitTarget::FileRelay(fh) => fh,
-                            _ => crate::widgets::FileRelayHit::None,
-                        },
-                        &mut renderer.layout.clipboard_layout,
-                        &mut renderer.layout.calendar_layout,
-                        &mut renderer.layout.clock_layout,
-                        &mut renderer.layout.ai_layout,
-                        &mut renderer.layout.file_relay_layout,
-                    );
-                    renderer.draw_widget_card_settings_btn(
-                        dc,
-                        cfg,
-                        slide_pill.x - pill.x,
-                        panel_opacity,
-                        hover_target,
-                        pressed_target,
-                    );
-                } else {
-                    renderer.draw_expanded_content(
-                        dc,
-                        cfg,
-                        media,
-                        slide_pill,
-                        panel_opacity,
-                        hover_target,
-                        pressed_target,
-                        seek_preview,
-                        xiaoyu,
-                        idle_expanded_width,
-                    );
-                }
-                renderer.draw_session_pager_bars(
-                    dc,
-                    cfg,
-                    slide_pill,
-                    panel_opacity,
-                    hover_target,
-                    pressed_target,
-                );
+            if !attached_expanded && panel_opacity > 0.01 {
+                paint_expanded_panel(renderer, skip_weather_sky_backdrop, panel_opacity);
             }
         };
 
@@ -3259,18 +3372,23 @@ impl IslandRenderer {
                     self.background_glow = None;
                 }
                 dc.SetTarget(None);
-                let drew_gpu_bg = bg_hook(pill);
+                let drew_gpu_bg = bg_hook(weather_bg_rect);
                 dc.SetTarget(main_target);
                 (true, drew_gpu_bg)
             } else { (false, false) };
 
             let mut blurred_source: Option<(ID2D1Bitmap1, f32, f32, f32, f32)> = None;
-            if sigma > 0.0
+            let main_sigma = if attached_expanded {
+                transition_blur_sigma(allow_blur, 0.0, media_track_blur)
+            } else {
+                sigma
+            };
+            if main_sigma > 0.0
                 && (power_banner.is_some() || media.has_session
                     || (!side_mode && cfg.idle_content == IdleContent::Time)
                     || xiaoyu.is_some()
                     || show_widgets
-                    || panel_opacity > 0.01)
+                    || (!attached_expanded && panel_opacity > 0.01))
             {
                 if self.blur_effect.is_none() {
                     self.blur_effect = gpu.create_gaussian_blur_effect(dc).ok();
@@ -3280,13 +3398,13 @@ impl IslandRenderer {
                     let scale = (self.dpi / 96.0).max(0.5);
                     let target_w_dip = target_px.width as f32 / scale;
                     let target_h_dip = target_px.height as f32 / scale;
-                    let outline = self.layout.outline_bounds();
-                    let pad = (sigma * 3.0 + 6.0).ceil();
-                    let min_x = (outline.x.min(slide_pill.x) - pad).max(0.0);
-                    let min_y = (outline.y.min(slide_pill.y) - pad).max(0.0);
-                    let max_x = ((outline.x + outline.w).max(slide_pill.x + slide_pill.w) + pad)
+                    let outline = if attached_expanded { pill } else { self.layout.outline_bounds() };
+                    let pad = (main_sigma * 3.0 + 6.0).ceil();
+                    let min_x = (outline.x.min(if attached_expanded { pill.x } else { slide_pill.x }) - pad).max(0.0);
+                    let min_y = (outline.y.min(if attached_expanded { pill.y } else { slide_pill.y }) - pad).max(0.0);
+                    let max_x = ((outline.x + outline.w).max(if attached_expanded { pill.x + pill.w } else { slide_pill.x + slide_pill.w }) + pad)
                         .min(target_w_dip);
-                    let max_y = ((outline.y + outline.h).max(slide_pill.y + slide_pill.h) + pad)
+                    let max_y = ((outline.y + outline.h).max(if attached_expanded { pill.y + pill.h } else { slide_pill.y + slide_pill.h }) + pad)
                         .min(target_h_dip);
                     let origin_px_x = (min_x * scale).floor().max(0.0);
                     let origin_px_y = (min_y * scale).floor().max(0.0);
@@ -3342,24 +3460,25 @@ impl IslandRenderer {
                 dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
             }
 
-            let clip = clip_geo.map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
+            let mut clip = clip_geo.map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
             if !shell_already_drawn {
                 self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, clip.is_some() || compositor_clips_pill, custom_geometry, liquid_glass_prepass, has_shell_media, cover_ctr);
             }
 
-            if page_opacity > 0.005 {
-                let pushed_opacity = page_opacity < 0.995;
+            let main_opacity = if attached_expanded { 1.0 } else { page_opacity };
+            if main_opacity > 0.005 {
+                let pushed_opacity = main_opacity < 0.995;
                 if pushed_opacity {
                     let params = D2D1_LAYER_PARAMETERS1 {
                         contentBounds: fill,
-                        opacity: page_opacity.clamp(0.0, 1.0),
+                        opacity: main_opacity.clamp(0.0, 1.0),
                         ..Default::default()
                     };
                     dc.PushLayer(&params, None);
                 }
                 let drew_blur = blurred_source.as_ref().is_some_and(
                     |(source, ox, oy, bw, bh)| {
-                        self.composite_blurred_bitmap(dc, source, sigma, *ox, *oy, *bw, *bh)
+                        self.composite_blurred_bitmap(dc, source, main_sigma, *ox, *oy, *bw, *bh)
                     },
                 );
                 if !drew_blur {
@@ -3379,9 +3498,43 @@ impl IslandRenderer {
                 }
             }
 
-            // 独立绘制附着通知/系统横幅内容，不受主胶囊模糊或切歌淡化影响。
+            // LiquidGlass 零 CPU 轮廓快速通道下，外层 clip 仅限主胶囊，须在绘制附着卡片前弹出避免误裁。
+            if attached.is_some() && custom_geometry.is_none() {
+                if let Some(mut params) = clip.take() {
+                    dc.PopLayer();
+                    std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                }
+            }
+
+            // 独立绘制附着通知/系统横幅/展开面板内容，不受主胶囊模糊或切歌淡化影响。
             if let Some(ref att) = attached {
-                let att_alpha = att.content_opacity.clamp(0.0, 1.0);
+                let att_alpha = match att.content {
+                    AttachedContent::ExpandedPanel => (att.content_opacity * page_opacity).clamp(0.0, 1.0),
+                    _ => att.content_opacity.clamp(0.0, 1.0),
+                };
+                if !liquid_glass_prepass
+                    && eff_mat == GlassMaterial::LiquidGlass
+                    && custom_geometry.is_none()
+                {
+                    let a = if cfg.liquid_glass_bg_enabled {
+                        cfg.liquid_glass_bg_opacity.max(0.24)
+                    } else {
+                        0.18
+                    };
+                    if cfg.is_dark_effective() {
+                        self.solid_brush.SetColor(&rgba(0.04, 0.045, 0.055, a));
+                    } else {
+                        self.solid_brush.SetColor(&rgba(0.96, 0.97, 0.99, a));
+                    }
+                    dc.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: att.shape.aux.d2d(),
+                            radiusX: att.shape.aux_r,
+                            radiusY: att.shape.aux_r,
+                        },
+                        &self.solid_brush,
+                    );
+                }
                 if att_alpha > 0.01 {
                     let aux = att.shape.aux;
                     let aux_key = (
@@ -3442,6 +3595,34 @@ impl IslandRenderer {
                                 self.draw_system_notice_content(dc, cfg, notice, aux, gpu);
                             }
                         },
+                        AttachedContent::ExpandedPanel => {
+                            // 附着展开卡片外层已应用 att_alpha，进退场期间叠加柔和微缩放增强“自胶囊生长”一体感。
+                            let s = att.content_scale.clamp(0.88, 1.02);
+                            if (s - 1.0).abs() > 0.001 {
+                                let cx = aux.x + aux.w * 0.5;
+                                let cy = if att.shape.main.y > aux.y {
+                                    aux.y + aux.h * 0.72
+                                } else {
+                                    aux.y + aux.h * 0.28
+                                };
+                                let mut previous = Matrix3x2::default();
+                                dc.GetTransform(&mut previous);
+                                dc.SetTransform(
+                                    &(Matrix3x2 {
+                                        M11: s,
+                                        M12: 0.0,
+                                        M21: 0.0,
+                                        M22: s,
+                                        M31: cx * (1.0 - s),
+                                        M32: cy * (1.0 - s),
+                                    } * previous),
+                                );
+                                paint_expanded_panel(self, skip_weather_sky_backdrop, 1.0);
+                                dc.SetTransform(&previous);
+                            } else {
+                                paint_expanded_panel(self, skip_weather_sky_backdrop, 1.0);
+                            }
+                        }
                     }
                     if let Some(mut p) = att_layer.take() {
                         dc.PopLayer();
@@ -3481,7 +3662,7 @@ impl IslandRenderer {
                 }
             }
 
-            if let Some(mut params) = clip {
+            if let Some(mut params) = clip.take() {
                 dc.PopLayer();
                 std::mem::ManuallyDrop::drop(&mut params.geometricMask);
             }
@@ -3652,6 +3833,96 @@ impl IslandRenderer {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_anchor_unit_highlights(
+        &self,
+        dc: &ID2D1DeviceContext5,
+        cfg: &AppConfig,
+        pill: Rect,
+        corner_r: f32,
+        widget_anim: crate::widgets::WidgetAnimFrame,
+        standalone_widgets: bool,
+        show_widgets: bool,
+        hover: HitTarget,
+        pressed: HitTarget,
+        active_expanded: Option<crate::widgets::ExpandedTarget>,
+    ) {
+        let is_dark = cfg.is_dark_effective();
+        let inset_y = 3.5_f32.min(pill.h * 0.16);
+        let box_h = (pill.h - inset_y * 2.0).max(12.0);
+        let inner_r = (corner_r - inset_y).clamp(6.0, box_h * 0.5);
+        let [ar, ag, ab] = self.accent_rgb;
+        let draw_chip = |rect: Rect, active: bool, is_hov: bool, is_press: bool| {
+            if rect.w < 12.0 || (!active && !is_hov && !is_press) {
+                return;
+            }
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.x,
+                    top: pill.y + inset_y,
+                    right: rect.x + rect.w,
+                    bottom: pill.y + inset_y + box_h,
+                },
+                radiusX: inner_r.min(rect.w * 0.5),
+                radiusY: inner_r.min(rect.w * 0.5),
+            };
+            let base_a = match (is_press, active, is_hov) {
+                (true, _, _) => if is_dark { 0.22 } else { 0.13 },
+                (false, true, true) => if is_dark { 0.20 } else { 0.12 },
+                (false, true, false) => if is_dark { 0.15 } else { 0.09 },
+                (false, false, true) => if is_dark { 0.12 } else { 0.065 },
+                _ => 0.0,
+            };
+            let c = if is_dark { 1.0 } else { 0.0 };
+            unsafe {
+                self.solid_brush.SetColor(&rgba(c, c, c, base_a));
+                dc.FillRoundedRectangle(&rr, &self.solid_brush);
+                if active {
+                    self.solid_brush.SetColor(&rgba(ar, ag, ab, if is_dark { 0.14 } else { 0.10 }));
+                    dc.FillRoundedRectangle(&rr, &self.solid_brush);
+                }
+            }
+        };
+
+        if show_widgets {
+            for kind in crate::widgets::WidgetKind::ALL {
+                let hit_r = self.layout.widget_hits[kind.index()];
+                if hit_r.w <= 1.0 {
+                    continue;
+                }
+                let chip = Rect {
+                    x: (hit_r.x + 1.0).max(pill.x + inset_y),
+                    y: pill.y + inset_y,
+                    w: (hit_r.w - 2.0).min((pill.x + pill.w - inset_y) - (hit_r.x + 1.0).max(pill.x + inset_y)),
+                    h: box_h,
+                };
+                let active = active_expanded == Some(crate::widgets::ExpandedTarget::Widget(kind));
+                let is_hov = hover == HitTarget::AnchorWidget(kind);
+                let is_press = pressed == HitTarget::AnchorWidget(kind);
+                draw_chip(chip, active, is_hov, is_press);
+            }
+        }
+
+        if !standalone_widgets && widget_anim.ext_width > 0.1 {
+            let left = pill.x + inset_y;
+            let right = (pill.x + pill.w - widget_anim.ext_width - 2.0).max(left);
+            let active = active_expanded == Some(crate::widgets::ExpandedTarget::Base);
+            let is_hov = matches!(hover, HitTarget::PillBody | HitTarget::AlbumArt);
+            let is_press = matches!(pressed, HitTarget::PillBody | HitTarget::AlbumArt);
+            draw_chip(
+                Rect {
+                    x: left,
+                    y: pill.y + inset_y,
+                    w: right - left,
+                    h: box_h,
+                },
+                active,
+                is_hov,
+                is_press,
+            );
+        }
+    }
+
     fn draw_idle_clock(&self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, pill: Rect, alpha: f32) {
         let (clock, _) = current_local_time_strings(cfg.use_24h_time, cfg.idle_time_style);
         let tone = if cfg.is_dark_effective() { 0.96 } else { 0.09 };
@@ -5104,7 +5375,12 @@ impl IslandRenderer {
     ) {
         let is_dark = cfg.is_dark_effective();
         let side_mode = self.layout.side_shape.is_some();
-        let slide_dx = pill.x - self.layout.pill.x;
+        let panel_origin_x = if self.layout.panel_rect.w > 0.0 {
+            self.layout.panel_rect.x
+        } else {
+            self.layout.pill.x
+        };
+        let slide_dx = pill.x - panel_origin_x;
         let fg_primary = if is_dark {
             rgba(0.97, 0.97, 0.98, 0.97 * alpha)
         } else {
@@ -5242,7 +5518,7 @@ impl IslandRenderer {
         }
 
         let [ar, ag, ab] = self.accent_rgb;
-        let dx = pill.x - self.layout.pill.x;
+        let dx = slide_dx;
         let shift = |r: Rect| Rect { x: r.x + dx, ..r };
 
         let sb = shift(self.layout.btn_settings);
@@ -5420,7 +5696,8 @@ impl IslandRenderer {
             dc,
             shift(self.layout.btn_prev),
             IconKind::SkipPrev,
-            if side_mode { 15.5 } else { 22.0 },
+            if side_mode { 15.5 } else { 19.0 },
+            false,
             hover == HitTarget::BtnPrev,
             pressed == HitTarget::BtnPrev,
             alpha,
@@ -5434,7 +5711,8 @@ impl IslandRenderer {
             } else {
                 IconKind::Play
             },
-            if side_mode { 20.0 } else { 28.0 },
+            if side_mode { 20.0 } else { 22.0 },
+            !side_mode,
             hover == HitTarget::BtnPlayPause,
             pressed == HitTarget::BtnPlayPause,
             alpha,
@@ -5444,7 +5722,8 @@ impl IslandRenderer {
             dc,
             shift(self.layout.btn_next),
             IconKind::SkipNext,
-            if side_mode { 15.5 } else { 22.0 },
+            if side_mode { 15.5 } else { 19.0 },
+            false,
             hover == HitTarget::BtnNext,
             pressed == HitTarget::BtnNext,
             alpha,
@@ -5459,6 +5738,7 @@ impl IslandRenderer {
         rect: Rect,
         icon: IconKind,
         icon_size: f32,
+        primary: bool,
         hovered: bool,
         pressed: bool,
         alpha: f32,
@@ -5467,12 +5747,43 @@ impl IslandRenderer {
         let cx = rect.x + rect.w * 0.5;
         let cy = rect.y + rect.h * 0.5;
         let scale = if pressed {
-            0.91
+            0.93
         } else if hovered {
-            1.05
+            1.04
         } else {
             1.0
         };
+        if self.layout.side_shape.is_none() {
+            let rad = rect.w.min(rect.h) * 0.5 * if pressed { 0.94 } else { 1.0 };
+            let [ar, ag, ab] = self.accent_rgb;
+            let bg = if primary {
+                let a = match (pressed, hovered) {
+                    (true, _) => 0.34,
+                    (false, true) => 0.28,
+                    _ => 0.20,
+                };
+                rgba(ar, ag, ab, a * alpha)
+            } else {
+                let a = match (pressed, hovered) {
+                    (true, _) => if is_dark { 0.22 } else { 0.14 },
+                    (false, true) => if is_dark { 0.15 } else { 0.09 },
+                    _ => if is_dark { 0.08 } else { 0.05 },
+                };
+                let c = if is_dark { 1.0 } else { 0.0 };
+                rgba(c, c, c, a * alpha)
+            };
+            unsafe {
+                self.solid_brush.SetColor(&bg);
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: rad,
+                        radiusY: rad,
+                    },
+                    &self.solid_brush,
+                );
+            }
+        }
         self.svg.draw(
             dc,
             icon,

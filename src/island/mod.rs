@@ -57,7 +57,7 @@ use crate::smtc::{MediaCommand, MediaSnapshot};
 use crate::power::PowerBanner;
 use crate::system_events::{Banner, SystemNotice};
 use crate::toast::ToastNotification;
-use bridge::{place_attached, BridgeShape, ATTACH_GAP_DIP};
+use bridge::{attached_final_x, place_attached, BridgeShape, ATTACH_GAP_DIP};
 use region::PillRegion;
 use side::{
     Side, SideShape, MINI_BLANK_EXPANDED_W, MINI_RADIUS, MINI_SIZE, SEAM_FILLET, SIDE_CANVAS_H,
@@ -522,9 +522,19 @@ pub struct IslandWindow {
     aux_width: Spring,
     aux_height: Spring,
     aux_radius: Spring,
+    aux_anchor_dx: Spring,
+    aux_anchor_w: f32,
+    base_anchor_dx: Option<f32>,
     closing_toast: Option<ToastNotification>,
     closing_banner: Option<Banner>,
+    closing_expanded: bool,
+    attached_switch_fade: f32,
+    last_rgn_sync_at: Instant,
+    last_rgn_had_bridge: bool,
     toast_hover_paused_rem: Option<Duration>,
+    hover_switch_target: Option<(crate::widgets::ExpandedTarget, Instant)>,
+    pending_hover_switch: Option<(crate::widgets::ExpandedTarget, Option<f32>)>,
+    last_standalone_widgets: bool,
 
     last_frame_at: Instant,
     trim_after: Option<Instant>,
@@ -820,13 +830,23 @@ impl IslandWindow {
                 region_buffer,
                 side_outline: None,
                 bridge_outline: None,
-                aux_progress: Spring::new(0.0, 220.0, 0.14),
-                aux_width: Spring::new(260.0, k, bounce),
-                aux_height: Spring::new(54.0, k, bounce),
-                aux_radius: Spring::new(27.0, k, bounce),
+                aux_progress: Spring::new(0.0, 300.0, 0.20),
+                aux_width: Spring::new(260.0, attached_retarget_tuning(k, bounce).0, attached_retarget_tuning(k, bounce).1),
+                aux_height: Spring::new(54.0, attached_retarget_tuning(k, bounce).0, attached_retarget_tuning(k, bounce).1),
+                aux_radius: Spring::new(27.0, attached_retarget_tuning(k, bounce).0, attached_retarget_tuning(k, bounce).1),
+                aux_anchor_dx: Spring::new(0.0, attached_retarget_tuning(k, bounce).0, attached_retarget_tuning(k, bounce).1),
+                aux_anchor_w: 260.0,
+                base_anchor_dx: None,
                 closing_toast: None,
                 closing_banner: None,
+                closing_expanded: false,
+                attached_switch_fade: 1.0,
+                last_rgn_sync_at: now,
+                last_rgn_had_bridge: false,
                 toast_hover_paused_rem: None,
+                hover_switch_target: None,
+                pending_hover_switch: None,
+                last_standalone_widgets: false,
                 last_frame_at: now,
                 trim_after: None,
                 frame_timer_ms: 0,
@@ -924,12 +944,14 @@ impl IslandWindow {
         self.file_relay_drag_press = None;
         let now = Instant::now();
         self.active_toast = Some(notif);
-        self.closing_toast = None;
+        self.clear_closing_attached();
         self.toast_hover_paused_rem = None;
         self.toast_started_at = Some(now);
         self.toast_expires_at = Some(now + Duration::from_secs(5));
-        self.expanded = false;
-        self.expand_hover_bridge = None;
+        if self.last_position.is_side() {
+            self.expanded = false;
+            self.expand_hover_bridge = None;
+        }
         self.dirty = true;
     }
 
@@ -1022,16 +1044,14 @@ impl IslandWindow {
         self.hover_enter_at = None;
         self.hover_leave_at = None;
         if !self.last_position.is_side() {
-            // 非侧边模式改为下方附着悬挂，主横幅保持原状不淡出不改尺寸。
+            // 非侧边模式改为下方附着悬挂，主横幅与已展开状态均不强行破坏，播完自动恢复。
             self.banner_min_width = minimum;
             self.banner_expires_at = Some(Instant::now() + Duration::from_millis(banner.duration_ms()));
             self.active_banner = Some(banner);
-            self.closing_banner = None;
+            self.clear_closing_attached();
             self.pending_banner = None;
             self.banner_phase = 0;
             self.banner_opacity = 1.0;
-            self.expanded = false;
-            self.expand_hover_bridge = None;
             self.dirty = true;
             return;
         }
@@ -1069,12 +1089,13 @@ impl IslandWindow {
 
     fn has_live_attached(&self) -> bool {
         !self.last_position.is_side()
-            && (self.active_toast.is_some() || self.active_banner.is_some())
+            && (self.active_toast.is_some() || self.active_banner.is_some() || self.expanded)
     }
 
     fn clear_closing_attached(&mut self) {
         self.closing_toast = None;
         self.closing_banner = None;
+        self.closing_expanded = false;
     }
 
     pub fn dismiss_toast(&mut self) -> Option<ToastNotification> {
@@ -1084,7 +1105,7 @@ impl IslandWindow {
                 && self.aux_progress.value > 0.04
                 && !self.has_live_attached()
             {
-                self.closing_banner = None;
+                self.clear_closing_attached();
                 self.closing_toast = Some(notif.clone());
             } else {
                 self.clear_closing_attached();
@@ -1103,7 +1124,7 @@ impl IslandWindow {
                 && self.aux_progress.value > 0.04
                 && !self.has_live_attached()
             {
-                self.closing_toast = None;
+                self.clear_closing_attached();
                 self.closing_banner = Some(banner);
             } else {
                 self.clear_closing_attached();
@@ -1115,7 +1136,60 @@ impl IslandWindow {
 
     fn has_attached_surface(&self) -> bool {
         self.has_live_attached()
-            || (!self.last_position.is_side() && self.aux_progress.value > 0.015)
+            || (!self.last_position.is_side() && self.aux_progress.value > 0.008)
+    }
+
+    fn has_attached_alert(&self) -> bool {
+        !self.last_position.is_side()
+            && (self.active_toast.is_some() || self.active_banner.is_some())
+    }
+
+    fn switch_attached_expanded_target(
+        &mut self,
+        next: crate::widgets::ExpandedTarget,
+        cfg: &AppConfig,
+        media: &MediaSnapshot,
+    ) {
+        if let Some(pending) = self.pager.pending_target.take() {
+            let was_base = self.expanded_target == crate::widgets::ExpandedTarget::Base;
+            let now_base = pending == crate::widgets::ExpandedTarget::Base;
+            self.expanded_target = pending;
+            if self.expanded && was_base != now_base {
+                self.xiaoyu.on_expanded_changed(now_base);
+            }
+        }
+        if self.expanded_target == next {
+            return;
+        }
+        let side_mode = cfg.island_position.is_side();
+        if !side_mode {
+            // 桌面附着展开态下跨组件切换：取消旧式蓄力空白翻页，当帧即切换目标并由弹簧平滑滑移交接。
+            self.pager.cancel();
+            let was_base = self.expanded_target == crate::widgets::ExpandedTarget::Base;
+            let now_base = next == crate::widgets::ExpandedTarget::Base;
+            self.expanded_target = next;
+            if self.expanded && was_base != now_base {
+                self.xiaoyu.on_expanded_changed(now_base);
+            }
+            if self.expanded && !self.has_attached_alert() && self.motion_enabled {
+                self.attached_switch_fade = 0.0;
+            } else {
+                self.attached_switch_fade = 1.0;
+            }
+            self.dirty = true;
+            return;
+        }
+        let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
+        let standalone_widgets = widgets_visible
+            && !media.has_session
+            && !self.xiaoyu.is_visible()
+            && cfg.idle_content == IdleContent::Blank;
+        let pages = build_expanded_pages(cfg, media, side_mode, standalone_widgets, self.expanded_target);
+        let cur_idx = current_expanded_page_index(&pages, self.expanded_target, media);
+        let next_idx = current_expanded_page_index(&pages, next, media);
+        let dir = if next_idx >= cur_idx { 1 } else { -1 };
+        self.pager.start_transition(dir, media, self.expanded_target, next, false);
+        self.dirty = true;
     }
 
     pub fn on_clipboard_update(&mut self, cfg: &AppConfig) -> bool {
@@ -1163,6 +1237,9 @@ impl IslandWindow {
             self.dirty = true;
         }
         if now_hovering && !was_hovering && cfg.file_relay_widget_enabled && !cfg.island_position.is_side() {
+            let _ = self.dismiss_toast();
+            self.dismiss_attached_banner();
+            self.base_anchor_dx = None;
             self.expanded_target =
                 crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
             self.set_expanded(true);
@@ -1198,6 +1275,9 @@ impl IslandWindow {
             self.widget_monitor
                 .set_file_relay_snapshot(self.file_relay_store.snapshot());
             if !cfg.island_position.is_side() {
+                let _ = self.dismiss_toast();
+                self.dismiss_attached_banner();
+                self.base_anchor_dx = None;
                 self.expanded_target =
                     crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
                 self.set_expanded(true);
@@ -1412,7 +1492,10 @@ impl IslandWindow {
             }
             self.hover_enter_at = None;
             self.hover_leave_at = None;
+            self.hover_switch_target = None;
+            self.pending_hover_switch = None;
             if exp {
+                self.clear_closing_attached();
                 if !self.last_position.is_side() {
                     let _ = self.dismiss_toast();
                     self.dismiss_attached_banner();
@@ -1420,6 +1503,15 @@ impl IslandWindow {
                 self.expand_hover_bridge = self.current_pill_screen_rect();
                 self.collapse_cursor_anchor = None;
             } else {
+                if !self.last_position.is_side()
+                    && self.aux_progress.value > 0.04
+                    && !self.has_live_attached()
+                {
+                    self.clear_closing_attached();
+                    self.closing_expanded = true;
+                } else {
+                    self.closing_expanded = false;
+                }
                 self.expand_hover_bridge = None;
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt).is_ok() } {
@@ -1656,9 +1748,11 @@ impl IslandWindow {
         self.height_spring.set_tuning(k, bounce);
         self.radius_spring.set_tuning(k, bounce);
         self.morph_spring.set_tuning(k * 1.05, 0.0);
-        self.aux_width.set_tuning(k, bounce);
-        self.aux_height.set_tuning(k, bounce);
-        self.aux_radius.set_tuning(k, bounce);
+        let (aux_k, aux_b) = attached_retarget_tuning(k, bounce);
+        self.aux_width.set_tuning(aux_k, aux_b);
+        self.aux_height.set_tuning(aux_k, aux_b);
+        self.aux_radius.set_tuning(aux_k, aux_b);
+        self.aux_anchor_dx.set_tuning(aux_k, aux_b);
         self.pager.set_tuning(k, bounce);
         self.widget_anim.set_tuning(k, bounce);
     }
@@ -1839,6 +1933,8 @@ impl IslandWindow {
             || self.aux_width.is_active(0.05)
             || self.aux_height.is_active(0.05)
             || self.aux_radius.is_active(0.05)
+            || self.aux_anchor_dx.is_active(0.05)
+            || self.attached_switch_fade < 0.999
             || self.pager.is_active()
             || self.widget_anim.is_active()
             || self.cover_transition > 0.0
@@ -1860,6 +1956,8 @@ impl IslandWindow {
             || self.aux_width.is_active(0.05)
             || self.aux_height.is_active(0.05)
             || self.aux_radius.is_active(0.05)
+            || self.aux_anchor_dx.is_active(0.05)
+            || self.attached_switch_fade < 0.999
             || self.clipboard_cat_pos.is_active(0.002)
             || self.clipboard_cat_alpha.is_active(0.002)
             || self.pager.is_active()
@@ -2001,6 +2099,7 @@ impl IslandWindow {
         pill: Rect,
         radius: f32,
         bridge: Option<BridgeShape>,
+        aux_corner_n: f32,
         material: GlassMaterial,
         side: Option<Side>,
         comet_margin_dip: f32,
@@ -2024,9 +2123,15 @@ impl IslandWindow {
                 w: b.aux.w * scale,
                 h: b.aux.h * scale,
             };
+            // LiquidGlass 超椭圆圆角 (n>2) 比 L2 更饱满，HRGN 取外包络半径防裁切抗锯齿圆角。
+            let r_scale = if material == GlassMaterial::LiquidGlass && aux_corner_n > 2.01 {
+                1.0 - 0.45 * ((aux_corner_n - 2.0) / 1.6).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             PillRegion::new(main_px, b.main_r * scale, base_pad).with_attached(
                 aux_px,
-                b.aux_r * scale,
+                b.aux_r * r_scale * scale,
                 b.bridge_k * scale,
                 base_pad,
                 comet_margin_dip * scale,
@@ -2147,25 +2252,31 @@ impl IslandWindow {
             )
         });
 
-        if self.expanded && inside && self.morph_spring.target > 0.5 && !self.pager.is_active() {
-            let pill_center_x = layout.pill.x + layout.pill.w * 0.5;
-            let expanded_half_w = self.width_spring.target * 0.5;
+        let target_attached_x_span = || -> (f32, f32) {
+            let anchor_cx =
+                layout.pill.x + layout.pill.w * 0.5 + self.aux_anchor_dx.target;
+            let aw = self.aux_width.target.clamp(32.0, (self.canvas_w_dip - 8.0).max(32.0));
+            let ax = attached_final_x(layout.pill, aw, anchor_cx, self.canvas_w_dip);
+            (layout.pill.x.min(ax), (layout.pill.x + layout.pill.w).max(ax + aw))
+        };
+
+        if self.expanded && inside && !self.pager.is_active() {
             let in_final_shape = if cfg.island_position.is_side() {
-                (ly - (layout.pill.y + layout.pill.h * 0.5)).abs()
-                    <= (self.height_spring.target * 0.5 - 2.0).max(0.0)
+                self.morph_spring.target > 0.5
+                    && (ly - (layout.pill.y + layout.pill.h * 0.5)).abs()
+                        <= (self.height_spring.target * 0.5 - 2.0).max(0.0)
             } else {
-                let in_x = (lx - pill_center_x).abs() <= (expanded_half_w - 2.0).max(0.0);
+                let (ux0, ux1) = target_attached_x_span();
+                let total_h = layout.pill.h + ATTACH_GAP_DIP + self.aux_height.target;
+                let in_x = lx >= ux0 + 2.0 && lx <= ux1 - 2.0;
                 let in_y = match cfg.island_position {
                     IslandPosition::Bottom => {
                         let bottom = layout.pill.y + layout.pill.h;
-                        ly >= bottom - self.height_spring.target + 2.0 && ly <= bottom
+                        ly >= bottom - total_h + 2.0 && ly <= bottom
                     }
-                    _ => {
-                        ly >= layout.pill.y
-                            && ly <= layout.pill.y + self.height_spring.target - 2.0
-                    }
+                    _ => ly >= layout.pill.y && ly <= layout.pill.y + total_h - 2.0,
                 };
-                in_x && in_y
+                self.aux_progress.target > 0.5 && in_x && in_y
             };
             if in_final_shape {
                 self.expand_hover_bridge = None;
@@ -2179,26 +2290,16 @@ impl IslandWindow {
                     && layout.pill.w > 1.0
                     && layout.pill.h > 1.0
                 {
-                    let cx = layout.pill.x + layout.pill.w * 0.5;
-                    let ew = if self.morph_spring.target > 0.5 && self.width_spring.target > 1.0 {
-                        self.width_spring.target
-                    } else {
-                        layout.pill.w
-                    };
-                    let eh = if self.morph_spring.target > 0.5 && self.height_spring.target > 1.0 {
-                        self.height_spring.target.max(layout.pill.h)
-                    } else {
-                        layout.pill.h
-                    };
-                    let ex = cx - ew * 0.5;
+                    let (ux0, ux1) = target_attached_x_span();
+                    let eh = layout.pill.h + ATTACH_GAP_DIP + self.aux_height.target.max(1.0);
                     let ey = match cfg.island_position {
                         IslandPosition::Bottom => layout.pill.y + layout.pill.h - eh,
                         _ => layout.pill.y,
                     };
                     Some(RECT {
-                        left: wr.left + (ex * scale).round() as i32,
+                        left: wr.left + (ux0 * scale).round() as i32,
                         top: wr.top + (ey * scale).round() as i32,
-                        right: wr.left + ((ex + ew) * scale).round() as i32,
+                        right: wr.left + (ux1 * scale).round() as i32,
                         bottom: wr.top + ((ey + eh) * scale).round() as i32,
                     })
                 } else {
@@ -2230,19 +2331,25 @@ impl IslandWindow {
         let in_keep_alive = in_expand_bridge || in_pager_keep_zone;
 
         if inside || self.dragging_seek {
+            let pill_cx = layout.pill.x + layout.pill.w * 0.5;
             self.outside_mouse_down = false;
-            let hovered_target = if !self.expanded {
-                if !cfg.island_position.is_side() {
-                    layout
-                        .widget_at(lx, ly)
-                        .filter(|&wk| cfg.can_direct_expand_widget(wk))
-                        .map_or(
-                            crate::widgets::ExpandedTarget::Base,
-                            crate::widgets::ExpandedTarget::Widget,
-                        )
+            let anchor_target = if !cfg.island_position.is_side() && !over_attached {
+                let widget = layout
+                    .widget_at(lx, ly)
+                    .filter(|&wk| cfg.can_direct_expand_widget(wk))
+                    .map(crate::widgets::ExpandedTarget::Widget);
+                if widget.is_some() {
+                    widget
+                } else if self.last_standalone_widgets {
+                    None
                 } else {
-                    crate::widgets::ExpandedTarget::Base
+                    Some(crate::widgets::ExpandedTarget::Base)
                 }
+            } else {
+                None
+            };
+            let hovered_target = if !self.expanded {
+                anchor_target.unwrap_or(crate::widgets::ExpandedTarget::Base)
             } else {
                 self.pending_expand_target
             };
@@ -2259,24 +2366,67 @@ impl IslandWindow {
                             .is_some_and(|prev| !cursor_moved_beyond(prev, (pt.x, pt.y), 3));
                     let suppressed = self.collapse_cursor_anchor.is_some()
                         || pill_growing_into_cursor
-                        || self.has_attached_surface();
+                        || self.has_attached_alert();
                     if !suppressed {
                         self.hover_enter_at = Some(Instant::now());
                     }
                 }
             } else if !self.expanded {
                 self.pending_expand_target = hovered_target;
-                if over_attached || self.has_attached_surface() {
+                if over_attached || self.has_attached_alert() {
                     self.hover_enter_at = None;
                 }
             }
             if cfg.expand_trigger == ExpandTrigger::Hover && !self.expanded {
                 if let Some(t0) = self.hover_enter_at {
                     if t0.elapsed().as_millis() >= cfg.expand_delay_ms as u128 {
-                        self.expanded_target = self.pending_expand_target;
-                        self.set_expanded(true);
+                        if !self.last_standalone_widgets
+                            || matches!(
+                                self.pending_expand_target,
+                                crate::widgets::ExpandedTarget::Widget(_)
+                            )
+                        {
+                            self.base_anchor_dx = matches!(
+                                self.pending_expand_target,
+                                crate::widgets::ExpandedTarget::Base
+                            )
+                            .then_some(lx - pill_cx);
+                            self.expanded_target = self.pending_expand_target;
+                            self.set_expanded(true);
+                        }
                     }
                 }
+            }
+            // 已展开态在主横幅指向另一组件单元停稳 60ms 后排队交由 tick 平滑滑移切换。
+            if cfg.expand_trigger == ExpandTrigger::Hover
+                && self.expanded
+                && !self.has_attached_alert()
+                && !self.is_file_relay_sticky_expanded(cfg)
+            {
+                if let Some(next_target) = anchor_target.filter(|&t| t != self.expanded_target) {
+                    let started = match self.hover_switch_target {
+                        Some((prev, t0)) if prev == next_target => t0,
+                        _ => {
+                            let now_s = Instant::now();
+                            self.hover_switch_target = Some((next_target, now_s));
+                            now_s
+                        }
+                    };
+                    if started.elapsed().as_millis() >= 60 {
+                        self.hover_switch_target = None;
+                        let base_dx = matches!(
+                            next_target,
+                            crate::widgets::ExpandedTarget::Base
+                        )
+                        .then_some(lx - pill_cx);
+                        self.pending_hover_switch = Some((next_target, base_dx));
+                        self.dirty = true;
+                    }
+                } else {
+                    self.hover_switch_target = None;
+                }
+            } else {
+                self.hover_switch_target = None;
             }
             let new_hit = self.renderer.hit_test(lx, ly);
             if new_hit != self.hover_target {
@@ -2284,6 +2434,7 @@ impl IslandWindow {
                 self.dirty = true;
             }
         } else {
+            self.hover_switch_target = None;
             if self.pointer_inside_pill {
                 self.pointer_inside_pill = false;
                 self.hover_target = HitTarget::None;
@@ -2330,6 +2481,7 @@ impl IslandWindow {
         let pointer = match self.hover_target {
             HitTarget::AttachedToast
             | HitTarget::AttachedBanner
+            | HitTarget::AnchorWidget(_)
             | HitTarget::BtnPrev
             | HitTarget::BtnPlayPause
             | HitTarget::BtnNext
@@ -2348,7 +2500,7 @@ impl IslandWindow {
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
                     || self.expanded
             }
-            HitTarget::None => false,
+            HitTarget::AttachedPanelBody | HitTarget::None => false,
         };
         unsafe {
             SetCursor(if pointer {
@@ -2484,6 +2636,10 @@ impl IslandWindow {
 
         match hit {
             HitTarget::AttachedToast => {
+                if self.active_toast.is_some() && self.expanded {
+                    // 先关闭背景展开态再 dismiss 通知，使收回动画直接以通知卡片融回，不闪现底层面板。
+                    self.set_expanded_with_reason(false, "toast_activate");
+                }
                 if let Some(notif) = self.dismiss_toast() {
                     crate::toast::activate_toast(&notif);
                 }
@@ -2491,6 +2647,42 @@ impl IslandWindow {
             }
             HitTarget::AttachedBanner => {
                 self.dismiss_attached_banner();
+                IslandEvent::None
+            }
+            HitTarget::AttachedPanelBody => IslandEvent::None,
+            HitTarget::AnchorWidget(wk) => {
+                let target = if cfg.can_direct_expand_widget(wk) {
+                    crate::widgets::ExpandedTarget::Widget(wk)
+                } else if self.last_standalone_widgets {
+                    return IslandEvent::None;
+                } else {
+                    crate::widgets::ExpandedTarget::Base
+                };
+                // 用户主动点主条组件时，直接清除临时覆盖的通知/横幅并立即响应切换。
+                if self.has_attached_alert() {
+                    let _ = self.dismiss_toast();
+                    self.dismiss_attached_banner();
+                }
+                if !self.expanded {
+                    self.base_anchor_dx = matches!(
+                        target,
+                        crate::widgets::ExpandedTarget::Base
+                    )
+                    .then_some(lx - (self.renderer.layout.pill.x + self.renderer.layout.pill.w * 0.5));
+                    self.expanded_target = target;
+                    self.set_expanded(true);
+                } else if self.expanded_target == target {
+                    if !self.is_file_relay_sticky_expanded(cfg) {
+                        self.set_expanded(false);
+                    }
+                } else {
+                    self.base_anchor_dx = matches!(
+                        target,
+                        crate::widgets::ExpandedTarget::Base
+                    )
+                    .then_some(lx - (self.renderer.layout.pill.x + self.renderer.layout.pill.w * 0.5));
+                    self.switch_attached_expanded_target(target, cfg, media);
+                }
                 IslandEvent::None
             }
             HitTarget::BtnPlayPause => {
@@ -2551,6 +2743,9 @@ impl IslandWindow {
                 self.dirty = true;
                 match next_page {
                     ExpandedPage::MediaSession(source_id) => {
+                        if self.expanded_target != crate::widgets::ExpandedTarget::Base {
+                            self.base_anchor_dx = None;
+                        }
                         let need_smtc = !source_id.is_empty()
                             && !source_id.eq_ignore_ascii_case(&media.app_id);
                         self.pager.start_transition(
@@ -2567,6 +2762,9 @@ impl IslandWindow {
                         }
                     }
                     ExpandedPage::Idle => {
+                        if self.expanded_target != crate::widgets::ExpandedTarget::Base {
+                            self.base_anchor_dx = None;
+                        }
                         self.pager.start_transition(
                             dir,
                             media,
@@ -2577,6 +2775,7 @@ impl IslandWindow {
                         IslandEvent::None
                     }
                     ExpandedPage::Widget(wk) => {
+                        self.base_anchor_dx = None;
                         self.pager.start_transition(
                             dir,
                             media,
@@ -3126,20 +3325,39 @@ impl IslandWindow {
                 }
             }
             HitTarget::PillBody => {
+                let pill_cx = self.renderer.layout.pill.x + self.renderer.layout.pill.w * 0.5;
                 if !self.expanded {
-                    self.expanded_target = if cfg.island_position.is_side() {
-                        crate::widgets::ExpandedTarget::Base
-                    } else {
-                        self.renderer
-                            .layout
-                            .widget_at(lx, ly)
-                            .filter(|&wk| cfg.can_direct_expand_widget(wk))
-                            .map_or(
-                                crate::widgets::ExpandedTarget::Base,
-                                crate::widgets::ExpandedTarget::Widget,
-                            )
-                    };
-                    self.set_expanded(true);
+                    let widget = (!cfg.island_position.is_side())
+                        .then(|| {
+                            self.renderer
+                                .layout
+                                .widget_at(lx, ly)
+                                .filter(|&wk| cfg.can_direct_expand_widget(wk))
+                        })
+                        .flatten();
+                    if let Some(wk) = widget {
+                        self.base_anchor_dx = None;
+                        self.expanded_target = crate::widgets::ExpandedTarget::Widget(wk);
+                        self.set_expanded(true);
+                    } else if !self.last_standalone_widgets {
+                        self.base_anchor_dx = Some(lx - pill_cx);
+                        self.expanded_target = crate::widgets::ExpandedTarget::Base;
+                        self.set_expanded(true);
+                    }
+                } else if !cfg.island_position.is_side()
+                    && !self.last_standalone_widgets
+                    && self.expanded_target != crate::widgets::ExpandedTarget::Base
+                {
+                    if self.has_attached_alert() {
+                        let _ = self.dismiss_toast();
+                        self.dismiss_attached_banner();
+                    }
+                    self.base_anchor_dx = Some(lx - pill_cx);
+                    self.switch_attached_expanded_target(
+                        crate::widgets::ExpandedTarget::Base,
+                        cfg,
+                        media,
+                    );
                 } else if !self.is_file_relay_sticky_expanded(cfg) {
                     self.set_expanded(false);
                 }
@@ -3190,9 +3408,11 @@ impl IslandWindow {
             self.hover_target = HitTarget::None;
             self.side_lyric_scroll_since = None;
             self.bridge_outline = None;
-            self.closing_toast = None;
-            self.closing_banner = None;
+            self.clear_closing_attached();
             self.toast_hover_paused_rem = None;
+            self.hover_switch_target = None;
+            self.pending_hover_switch = None;
+            self.base_anchor_dx = None;
             if changed_layout {
                 let (w, h) = canvas_dimensions(cfg.island_position);
                 self.resize_surface(gpu, self.dpi, w, h);
@@ -3279,6 +3499,12 @@ impl IslandWindow {
         let dt = (now - self.last_frame_at).as_secs_f32().clamp(0.0005, 0.05);
         self.last_frame_at = now;
 
+        if let Some((next_hover, base_dx)) = self.pending_hover_switch.take() {
+            if self.expanded && !side_mode && !self.has_attached_alert() {
+                self.base_anchor_dx = base_dx;
+                self.switch_attached_expanded_target(next_hover, cfg, media);
+            }
+        }
         let allow_blur = self.motion_enabled && cfg.transition_blur && !cfg.performance_mode;
         if !self.expanded
             || self.active_toast.is_some()
@@ -3589,7 +3815,7 @@ impl IslandWindow {
         };
         self.clipboard_store
             .sync_listener(self.hwnd, cfg.clipboard_widget_enabled);
-        let clip_expanded_now = self.expanded
+        let clip_expanded_now = (self.expanded || self.closing_expanded)
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clipboard);
         if cfg.clipboard_widget_enabled && (!self.clipboard_was_enabled || (clip_expanded_now && !self.clipboard_was_expanded)) {
@@ -3615,7 +3841,7 @@ impl IslandWindow {
         }
         self.clipboard_was_expanded = clip_expanded_now;
         self.clipboard_was_enabled = cfg.clipboard_widget_enabled;
-        let relay_expanded_now = self.expanded
+        let relay_expanded_now = (self.expanded || self.closing_expanded)
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
         if !relay_expanded_now && self.file_relay_was_expanded {
@@ -3623,7 +3849,7 @@ impl IslandWindow {
         }
         self.file_relay_was_expanded = relay_expanded_now;
         let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
-        if !self.expanded && self.morph_spring.value <= 0.01 {
+        if !self.expanded && self.morph_spring.value <= 0.01 && !self.closing_expanded {
             self.expanded_target = crate::widgets::ExpandedTarget::Base;
         } else if let crate::widgets::ExpandedTarget::Widget(wk) = self.expanded_target {
             let enabled = match wk {
@@ -3650,6 +3876,7 @@ impl IslandWindow {
             && !media.has_session
             && !self.xiaoyu.is_visible()
             && cfg.idle_content == IdleContent::Blank;
+        self.last_standalone_widgets = standalone_widgets;
         let widget_widths = if widgets_visible {
             self.renderer
                 .measure_compact_widget_widths(cfg, self.widget_monitor.snapshot())
@@ -3753,6 +3980,7 @@ impl IslandWindow {
             self.side_lyric_scroll_since = None;
             (0.0, false)
         };
+        // 非侧边模式下主横幅始终保持紧凑态，展开卡片改为下方液态附着面板。
         let (mut target_w, target_h, target_r, target_morph) = if side_mode && self.active_banner.is_some() {
             (self.banner_width.max(self.banner_min_width), 36.0, 18.0, 0.0)
         } else if side_mode {
@@ -3765,8 +3993,6 @@ impl IslandWindow {
             } else {
                 (compact_width, compact_height, compact_radius, 0.0)
             }
-        } else if self.expanded {
-            (expanded_width, expanded_h, expanded_r, 1.0)
         } else {
             (compact_width, compact_height, compact_radius, 0.0)
         };
@@ -3774,8 +4000,18 @@ impl IslandWindow {
             target_w = self.width_spring.target;
         }
 
-        // 计算非侧边模式下的附着通知/系统横幅目标几何，不改变主横幅自身尺寸。
-        let attached_has_live = !side_mode && (self.active_banner.is_some() || self.active_toast.is_some());
+        let (widget_anim_frame, widget_anim_active) = self.widget_anim.update_with_widths(
+            cfg,
+            &widget_widths,
+            side_mode,
+            standalone_widgets,
+            dt,
+            self.motion_enabled,
+        );
+
+        // 附着槽位三态仲裁：系统横幅 > 通知 > 展开面板（均不改变上方主横幅）。
+        let attached_has_live =
+            !side_mode && (self.active_banner.is_some() || self.active_toast.is_some() || self.expanded);
         let (aux_target_w, aux_target_h, aux_target_r) = if !side_mode {
             let max_aux_w = (mon_w_dip * 0.80).max(260.0);
             if self.active_banner.is_some() {
@@ -3783,37 +4019,64 @@ impl IslandWindow {
             } else if let Some(ref notif) = self.active_toast {
                 let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_aux_w);
                 (tw, 54.0, 27.0)
+            } else if self.expanded {
+                (expanded_width, expanded_h, expanded_r)
             } else {
                 (self.aux_width.target, self.aux_height.target, self.aux_radius.target)
             }
         } else {
             (260.0, 54.0, 27.0)
         };
+        let (aux_target_anchor_dx, aux_target_anchor_w) = if !side_mode {
+            if self.active_banner.is_some() || self.active_toast.is_some() {
+                (0.0, target_w)
+            } else if self.expanded {
+                resolve_attached_anchor(
+                    target_w,
+                    widget_anim_frame,
+                    standalone_widgets,
+                    self.expanded_target,
+                    self.base_anchor_dx,
+                )
+            } else {
+                (self.aux_anchor_dx.target, self.aux_anchor_w)
+            }
+        } else {
+            (0.0, target_w)
+        };
         if side_mode {
             self.aux_progress.set_target(0.0);
             self.aux_progress.snap_to_target();
-            self.closing_toast = None;
-            self.closing_banner = None;
+            self.aux_anchor_dx.set_target(0.0);
+            self.aux_anchor_dx.snap_to_target();
+            self.base_anchor_dx = None;
+            self.attached_switch_fade = 1.0;
+            self.clear_closing_attached();
         } else {
-            let was_closed = self.aux_progress.value <= 0.015 && self.aux_progress.target <= 0.5;
+            let was_closed = self.aux_progress.value <= 0.008 && self.aux_progress.target <= 0.5;
             if attached_has_live {
                 self.clear_closing_attached();
-                self.aux_progress.set_tuning(220.0, 0.14);
+                // 清脆流淌展开（~300ms 柔弹到位），与参考视频连体液膜节拍一致。
+                self.aux_progress.set_tuning(300.0, 0.20);
                 self.aux_progress.set_target(1.0);
                 self.aux_width.set_target(aux_target_w);
                 self.aux_height.set_target(aux_target_h);
                 self.aux_radius.set_target(aux_target_r);
+                self.aux_anchor_dx.set_target(aux_target_anchor_dx);
+                self.aux_anchor_w = aux_target_anchor_w;
                 if was_closed || !self.motion_enabled {
                     self.aux_width.snap_to_target();
                     self.aux_height.snap_to_target();
                     self.aux_radius.snap_to_target();
+                    self.aux_anchor_dx.snap_to_target();
+                    self.attached_switch_fade = 1.0;
                 }
                 if !self.motion_enabled {
                     self.aux_progress.snap_to_target();
                 }
             } else {
-                // 收回时采用高阻尼避免回弹抖动。
-                self.aux_progress.set_tuning(260.0, 0.0);
+                // 清脆表面张力吸平收回（~230ms 一气呵成融回主条底线，绝不慢速拖成“卡片插回”）。
+                self.aux_progress.set_tuning(420.0, 0.0);
                 self.aux_progress.set_target(0.0);
                 if !self.motion_enabled {
                     self.aux_progress.snap_to_target();
@@ -3852,21 +4115,25 @@ impl IslandWindow {
         let a_aux_w = self.aux_width.update(dt, 0.05);
         let a_aux_h = self.aux_height.update(dt, 0.05);
         let a_aux_r = self.aux_radius.update(dt, 0.05);
-        if !attached_has_live && self.aux_progress.value <= 0.015 {
+        let a_aux_x = self.aux_anchor_dx.update(dt, 0.05);
+        let a_switch_fade = if self.attached_switch_fade < 0.999 {
+            if self.motion_enabled {
+                self.attached_switch_fade = (self.attached_switch_fade + dt / 0.14).min(1.0);
+            } else {
+                self.attached_switch_fade = 1.0;
+            }
+            self.attached_switch_fade < 0.999
+        } else {
+            false
+        };
+        if !attached_has_live && self.aux_progress.value <= 0.008 {
             self.aux_progress.snap_to_target();
-            self.closing_toast = None;
-            self.closing_banner = None;
+            self.clear_closing_attached();
+            self.base_anchor_dx = None;
+            self.attached_switch_fade = 1.0;
         }
         let a_clip_pos = self.clipboard_cat_pos.update(dt, 0.002);
         let a_clip_alpha = self.clipboard_cat_alpha.update(dt, 0.002);
-        let (widget_anim_frame, widget_anim_active) = self.widget_anim.update_with_widths(
-            cfg,
-            &widget_widths,
-            side_mode,
-            standalone_widgets,
-            dt,
-            self.motion_enabled,
-        );
         let morph_active = a1
             || a2
             || a3
@@ -3875,6 +4142,8 @@ impl IslandWindow {
             || a_aux_w
             || a_aux_h
             || a_aux_r
+            || a_aux_x
+            || a_switch_fade
             || a_clip_pos
             || a_clip_alpha
             || pager_active
@@ -3965,11 +4234,13 @@ impl IslandWindow {
             mon_w_dip
         };
         let aux_visible = !side_mode
-            && self.aux_progress.value > 0.015
+            && self.aux_progress.value > 0.008
             && (self.active_banner.is_some()
                 || self.active_toast.is_some()
+                || self.expanded
                 || self.closing_banner.is_some()
-                || self.closing_toast.is_some());
+                || self.closing_toast.is_some()
+                || self.closing_expanded);
         let aux_comet_pad = if toast_comet_active || self.active_toast.is_some() {
             COMET_OUTER_MARGIN_DIP
         } else {
@@ -3981,7 +4252,21 @@ impl IslandWindow {
             0.0
         };
         let aux_need_w = if aux_visible || attached_has_live {
-            aux_target_w.max(self.aux_width.value) + aux_comet_pad * 2.0
+            let aw = aux_target_w.max(self.aux_width.value);
+            let main_w_est = target_w.max(self.width_spring.value);
+            let half_canvas = max_canvas_w * 0.5;
+            let v_main = Rect {
+                x: half_canvas - main_w_est * 0.5,
+                y: 0.0,
+                w: main_w_est,
+                h: 34.0,
+            };
+            let reach_for = |dx: f32| {
+                let fx = attached_final_x(v_main, aw, half_canvas + dx, max_canvas_w);
+                (half_canvas - fx).abs().max((fx + aw - half_canvas).abs())
+            };
+            let half_reach = reach_for(aux_target_anchor_dx).max(reach_for(self.aux_anchor_dx.value));
+            half_reach * 2.0 + aux_comet_pad * 2.0
         } else {
             0.0
         };
@@ -3989,7 +4274,9 @@ impl IslandWindow {
             IslandPosition::Bottom => cfg.bottom_offset.max(4.0),
             _ => cfg.top_offset.max(4.0),
         };
-        let needed_w = target_w.max(self.width_spring.value).max(aux_need_w) + 28.0;
+        let base_w_pad = if widgets_visible && !side_mode { 156.0 } else { 28.0 };
+        let needed_w = (target_w.max(self.width_spring.value) + base_w_pad)
+            .max(if aux_need_w > 0.0 { aux_need_w + 16.0 } else { 0.0 });
         let needed_h = target_h.max(self.height_spring.value) + aux_extra_h + edge_offset + 8.0;
         let base_w = if side_mode {
             SIDE_CANVAS_W
@@ -4005,7 +4292,7 @@ impl IslandWindow {
         let max_canvas_h = if side_mode {
             base_h
         } else {
-            (edge_offset + 360.0).max(380.0).min(mon_h_dip)
+            (edge_offset + 360.0).max(420.0).min(mon_h_dip)
         };
         if (needed_w > self.canvas_w_dip && self.canvas_w_dip < max_canvas_w)
             || (!side_mode && needed_h > self.canvas_h_dip && self.canvas_h_dip < max_canvas_h)
@@ -4043,8 +4330,8 @@ impl IslandWindow {
             && self.active_toast.is_none()
             && self.active_banner.is_none()
             && !aux_visible
-            && !self.xiaoyu.is_visible()
             && (self.canvas_w_dip > base_w || (!side_mode && self.canvas_h_dip > base_h))
+            && (!self.xiaoyu.is_visible() || (!side_mode && self.canvas_h_dip > base_h))
             && target_w <= base_w - 40.0
             && self.width_spring.value <= base_w - 40.0
             && (side_mode || (target_h <= base_h - 28.0 && self.height_spring.value <= base_h - 28.0))
@@ -4117,12 +4404,15 @@ impl IslandWindow {
         let pill = place_pill(cfg, canvas, w, h);
         let bridge_shape = if aux_visible {
             let bottom_anchor = cfg.island_position == IslandPosition::Bottom;
+            let anchor_cx = pill.x + pill.w * 0.5 + self.aux_anchor_dx.value;
             let (aux_rect, aux_r, bridge_k) = place_attached(
                 pill,
                 self.aux_width.value,
                 self.aux_height.value,
                 self.aux_radius.value,
                 self.aux_progress.value,
+                anchor_cx,
+                self.aux_anchor_w,
                 canvas.0,
                 canvas.1,
                 bottom_anchor,
@@ -4150,7 +4440,10 @@ impl IslandWindow {
         });
         let comet_on_attached =
             bridge_shape.is_some() && self.active_banner.is_none() && self.active_toast.is_some();
-        let allow_outer_overflow = !side_mode && toast_comet_active;
+        // LiquidGlass 由 GPU 着色器直接渲染精确 smin 抗锯齿外框，跳过逐帧 CPU 轮廓追踪与 DComp 路径重建。
+        let skip_cpu_bridge =
+            cfg.material == GlassMaterial::LiquidGlass && bridge_shape.is_some();
+        let allow_outer_overflow = !side_mode && (toast_comet_active || skip_cpu_bridge);
         if let Some(shape) = side_shape {
             self.bridge_outline = None;
             if self
@@ -4169,7 +4462,10 @@ impl IslandWindow {
         } else if let Some(bshape) = bridge_shape {
             self.side_outline = None;
             self.composition.set_outer_overflow(allow_outer_overflow);
-            if self
+            if skip_cpu_bridge {
+                self.bridge_outline = None;
+                self.composition.clear_side_outline();
+            } else if self
                 .bridge_outline
                 .as_ref()
                 .is_none_or(|(previous, _)| *previous != bshape)
@@ -4203,9 +4499,72 @@ impl IslandWindow {
         } else {
             0.0
         };
-        self.sync_window_rgn(pill, corner_r, bridge_shape, cfg.material, side, comet_margin_dip);
+        let is_expanded_aux = self.active_banner.is_none()
+            && self.active_toast.is_none()
+            && (self.expanded
+                || (self.closing_expanded
+                    && self.closing_banner.is_none()
+                    && self.closing_toast.is_none()));
+        let aux_corner_n = if is_expanded_aux {
+            // 中低进度段保持纯圆 L2 水滴 (n=2.0)，展开后半段再舒展至超椭圆卡片 (n=3.6)。
+            let u = ((self.aux_progress.value - 0.45) / 0.50).clamp(0.0, 1.0);
+            2.0 + 1.6 * (u * u * (3.0 - 2.0 * u))
+        } else {
+            2.0
+        };
+        let aux_animating = bridge_shape.is_some()
+            && (a_aux_p || a_aux_w || a_aux_h || a_aux_r || a_aux_x);
+        let bridge_state_changed = bridge_shape.is_some() != self.last_rgn_had_bridge;
+        let need_rgn_sync = self.composition.uses_hwnd_acrylic()
+            || bridge_state_changed
+            || !aux_animating
+            || now.duration_since(self.last_rgn_sync_at) >= Duration::from_millis(48);
+        if need_rgn_sync {
+            self.sync_window_rgn(
+                pill,
+                corner_r,
+                bridge_shape,
+                aux_corner_n,
+                cfg.material,
+                side,
+                comet_margin_dip,
+            );
+            self.last_rgn_sync_at = now;
+            self.last_rgn_had_bridge = bridge_shape.is_some();
+        }
         self.sync_capture_exclusion(cfg);
-        let capture_bounds = bridge_shape.map_or(pill, |b| b.union_bounds());
+        let capture_bounds = if let Some(b) = bridge_shape {
+            let mut ub = b.union_bounds();
+            if attached_has_live || aux_visible {
+                // 展开与收回动画全程锁定目标区域并集，避免每帧 cap_rect 变化引发纹理重建与折射背景跳动。
+                let target_acx = pill.x + pill.w * 0.5 + aux_target_anchor_dx;
+                let (target_aux, _, _) = place_attached(
+                    pill,
+                    aux_target_w,
+                    aux_target_h,
+                    aux_target_r,
+                    1.05,
+                    target_acx,
+                    aux_target_anchor_w,
+                    canvas.0,
+                    canvas.1,
+                    cfg.island_position == IslandPosition::Bottom,
+                );
+                let min_x = ub.x.min(target_aux.x);
+                let min_y = ub.y.min(target_aux.y);
+                let max_x = (ub.x + ub.w).max(target_aux.x + target_aux.w);
+                let max_y = (ub.y + ub.h).max(target_aux.y + target_aux.h);
+                ub = Rect {
+                    x: min_x,
+                    y: min_y,
+                    w: (max_x - min_x).max(0.0),
+                    h: (max_y - min_y).max(0.0),
+                };
+            }
+            ub
+        } else {
+            pill
+        };
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
             if passthrough_opacity <= 0.001 {
                 self.liquid_glass_tick_cache = None;
@@ -4248,7 +4607,8 @@ impl IslandWindow {
                 let win_origin = win_rect.map(|r| (r.left, r.top)).unwrap_or((0, 0));
                 let target_px = unsafe { self.target_bitmap.GetPixelSize() };
                 unsafe { self.dc.SetTarget(None) };
-                let attached_glass = bridge_shape.map(|b| (b.aux, b.aux_r, b.bridge_k));
+                let attached_glass =
+                    bridge_shape.map(|b| (b.aux, b.aux_r, b.bridge_k, aux_corner_n));
                 let drew = self.liquid_glass.render_to_swap_chain(
                     gpu,
                     &self.swap_chain,
@@ -4292,6 +4652,21 @@ impl IslandWindow {
                 && self.lyric_secondary.is_some(),
         };
 
+        let attached_showing_expanded = !side_mode
+            && bridge_shape.is_some()
+            && self.active_banner.is_none()
+            && self.active_toast.is_none()
+            && (self.expanded
+                || (self.closing_expanded
+                    && self.closing_banner.is_none()
+                    && self.closing_toast.is_none()));
+        let effective_expand_t = if side_mode {
+            morph_t
+        } else if attached_showing_expanded {
+            self.aux_progress.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let xiaoyu_frame = if !media.has_session
             && (!side_mode || (self.active_toast.is_none() && self.active_banner.is_none()))
             && self.xiaoyu.is_visible()
@@ -4302,7 +4677,7 @@ impl IslandWindow {
             } else {
                 pill.w
             };
-            let xy_morph = if matches!(self.expanded_target, crate::widgets::ExpandedTarget::Widget(_)) {
+            let xy_morph = if !side_mode || matches!(self.expanded_target, crate::widgets::ExpandedTarget::Widget(_)) {
                 0.0
             } else {
                 morph_t
@@ -4314,14 +4689,40 @@ impl IslandWindow {
         } else {
             None
         };
+        let bottom_anchor = cfg.island_position == IslandPosition::Bottom;
+        let attached_panel_rect = bridge_shape.map(|b| {
+            attached_panel_layout_rect(
+                b.aux,
+                self.aux_width.value,
+                self.aux_height.value,
+                bottom_anchor,
+            )
+        });
+        let xiaoyu_expanded_frame = if attached_showing_expanded
+            && !media.has_session
+            && displayed_target == crate::widgets::ExpandedTarget::Base
+            && self.xiaoyu.is_visible()
+        {
+            attached_panel_rect.map(|pr| {
+                self.xiaoyu
+                    .frame_for_unified_morph(pr.x, pr.y, pr.w, pr.h, 1.0, None)
+            })
+        } else {
+            None
+        };
 
         let on_weather_card = !side_mode && self.active_toast.is_none() && self.active_banner.is_none()
-            && morph_t > 0.42
+            && effective_expand_t > 0.42
             && displayed_target == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
             && weather_ready;
         let weather_card_visible = on_weather_card && passthrough_opacity > 0.01;
         let weather_vfx_intensity = if weather_card_visible && self.motion_enabled {
-            let mf = ((morph_t - 0.42) / 0.48).clamp(0.0, 1.0);
+            let mf = if attached_has_live {
+                ((effective_expand_t - 0.42) / 0.48).clamp(0.0, 1.0)
+            } else {
+                // 收回前 55ms 随卡片内容瞬间清退，让中后段保留纯净通透液膜吸平效果。
+                ((effective_expand_t - 0.72) / 0.25).clamp(0.0, 1.0)
+            };
             (mf * mf * (3.0 - 2.0 * mf) * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
         } else { 0.0 };
         let anim_time = self.created_at.elapsed().as_secs_f32();
@@ -4329,6 +4730,12 @@ impl IslandWindow {
             .then(|| self.renderer.step_weather_vfx(&self.widget_monitor.snapshot().weather, dt));
         let use_weather_gpu_bg = weather_vfx_intensity > 0.01 && !cfg.performance_mode;
         let is_dark_eff = cfg.is_dark_effective();
+        let (weather_rect, weather_r) =
+            if let Some(b) = bridge_shape.filter(|_| attached_showing_expanded) {
+                (b.aux, b.aux_r)
+            } else {
+                (pill, corner_r)
+            };
         let weather_pass_params = use_weather_gpu_bg
             .then(|| {
                 let (f, to, b, s, env) = weather_vfx_state?;
@@ -4338,8 +4745,8 @@ impl IslandWindow {
                     canvas_w: target_px.width,
                     canvas_h: target_px.height,
                     dpi: self.dpi,
-                    pill_dip: pill,
-                    corner_r_dip: corner_r,
+                    pill_dip: weather_rect,
+                    corner_r_dip: weather_r,
                     anim_time,
                     intensity: weather_vfx_intensity,
                     is_dark: is_dark_eff,
@@ -4369,22 +4776,52 @@ impl IslandWindow {
                     AttachedContent::Banner(b)
                 } else if let Some(ref n) = self.active_toast {
                     AttachedContent::Toast(n)
+                } else if self.expanded {
+                    AttachedContent::ExpandedPanel
                 } else if let Some(ref b) = self.closing_banner {
                     AttachedContent::Banner(b)
                 } else if let Some(ref n) = self.closing_toast {
                     AttachedContent::Toast(n)
+                } else if self.closing_expanded {
+                    AttachedContent::ExpandedPanel
                 } else {
                     return None;
                 };
-                let t = ((self.aux_progress.value - 0.18) / 0.65).clamp(0.0, 1.0);
-                let content_opacity = t * t * (3.0 - 2.0 * t);
+                // 展开时液膜先流出再柔和浮现内容；收回时前 ~55ms 瞬间清退内容，留下纯净液膜吸平回主条。
+                let t = if attached_has_live {
+                    ((self.aux_progress.value - 0.26) / 0.58).clamp(0.0, 1.0)
+                } else {
+                    ((self.aux_progress.value - 0.72) / 0.25).clamp(0.0, 1.0)
+                };
+                let base_opacity = t * t * (3.0 - 2.0 * t);
+                let switch_alpha = if matches!(content, AttachedContent::ExpandedPanel) {
+                    let sf = self.attached_switch_fade.clamp(0.0, 1.0);
+                    0.45 + 0.55 * (sf * sf * (3.0 - 2.0 * sf))
+                } else {
+                    1.0
+                };
+                let content_opacity = (base_opacity * switch_alpha).clamp(0.0, 1.0);
+                let content_scale = if matches!(content, AttachedContent::ExpandedPanel) {
+                    if attached_has_live {
+                        let s_t = ((self.aux_progress.value - 0.12) / 0.82).clamp(0.0, 1.0);
+                        0.92 + 0.08 * (s_t * s_t * (3.0 - 2.0 * s_t))
+                    } else {
+                        let s_t = ((self.aux_progress.value - 0.70) / 0.30).clamp(0.0, 1.0);
+                        0.88 + 0.12 * (s_t * s_t * (3.0 - 2.0 * s_t))
+                    }
+                } else {
+                    1.0
+                };
                 Some(AttachedSurface {
                     shape,
+                    panel_rect: attached_panel_rect.unwrap_or(shape.aux),
                     geometry: self.bridge_outline.as_ref().map(|(_, g)| g),
                     content,
                     content_opacity,
+                    content_scale,
                 })
             });
+            let active_expanded_target = (attached_showing_expanded && self.expanded).then_some(displayed_target);
             let (inline_toast, inline_banner) = if side_mode {
                 (self.active_toast.as_ref(), self.active_banner.as_ref())
             } else {
@@ -4452,6 +4889,8 @@ impl IslandWindow {
                 self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0 - self.banner_opacity } else { 0.0 }),
                 lyric_render,
                 xiaoyu_frame.as_ref(),
+                xiaoyu_expanded_frame.as_ref(),
+                active_expanded_target,
                 expanded_width,
                 side_shape,
                 self.side_outline.as_ref().map(|(_, geometry)| geometry),
@@ -4823,6 +5262,66 @@ fn canvas_dimensions(position: IslandPosition) -> (f32, f32) {
     }
 }
 
+/// 附着卡片形变与跨锚点滑移弹簧参数（对齐原版 spring.morph.retarget，清脆跟手不晃动）。
+fn attached_retarget_tuning(k: f32, bounce: f32) -> (f32, f32) {
+    ((k * 1.25).clamp(260.0, 340.0), (bounce * 0.45).clamp(0.12, 0.20))
+}
+
+/// 解析展开目标对应的主条锚点（相对主条中心的水平偏移 dx 与起始锚宽），让卡片从触发源处拉出。
+fn resolve_attached_anchor(
+    main_w: f32,
+    widget_anim: crate::widgets::WidgetAnimFrame,
+    standalone_widgets: bool,
+    target: crate::widgets::ExpandedTarget,
+    base_anchor_dx: Option<f32>,
+) -> (f32, f32) {
+    let half_w = (main_w * 0.5).max(16.0);
+    match target {
+        crate::widgets::ExpandedTarget::Widget(wk) => {
+            let v_pill = Rect { x: -half_w, y: 0.0, w: main_w, h: 34.0 };
+            let rects = crate::widgets::compute_widget_hit_rects(widget_anim, v_pill, standalone_widgets);
+            let r = rects[wk.index()].1;
+            if r.w > 1.0 {
+                (r.x + r.w * 0.5, r.w)
+            } else {
+                (0.0, main_w)
+            }
+        }
+        crate::widgets::ExpandedTarget::Base => {
+            let base_l = -half_w;
+            let base_r = if !standalone_widgets && widget_anim.ext_width > 0.1 {
+                (half_w - widget_anim.ext_width).max(base_l + 32.0)
+            } else {
+                half_w
+            };
+            let base_w = (base_r - base_l).max(32.0);
+            let dx = match base_anchor_dx {
+                Some(raw) => {
+                    let inset = (base_w * 0.5).min(18.0);
+                    raw.clamp(base_l + inset, base_r - inset)
+                }
+                None => 0.5 * (base_l + base_r),
+            };
+            let anchor_w = base_w.clamp(32.0, 96.0);
+            (dx, anchor_w)
+        }
+    }
+}
+
+/// 附着展开面板锁定目标尺寸的居中排版矩形：避免底边贴齐向上推挤形成“抽屉硬插”感，内部零挤压重排。
+fn attached_panel_layout_rect(
+    aux: Rect,
+    target_w: f32,
+    target_h: f32,
+    _bottom_anchor: bool,
+) -> Rect {
+    let w = target_w.max(aux.w);
+    let h = target_h.max(aux.h);
+    let x = aux.x + (aux.w - w) * 0.5;
+    let y = aux.y + (aux.h - h) * 0.5;
+    Rect { x, y, w, h }
+}
+
 fn place_pill(cfg: &AppConfig, (canvas_w, canvas_h): (f32, f32), w: f32, h: f32) -> Rect {
     let (x, y) = match cfg.island_position {
         IslandPosition::Top => ((canvas_w - w) * 0.5, cfg.top_offset.max(4.0)),
@@ -5167,8 +5666,58 @@ mod pager_tests {
         assert!(!point_in_pager_keep_margin(&layout, 88.0, 80.0, 10.0));
         assert!(!point_in_pager_keep_margin(&layout, 432.0, 80.0, 10.0));
         assert!(!point_in_pager_keep_margin(&layout, 95.0, 20.0, 10.0));
+        // 附着展开模式：翻页条位于下方 panel_rect 内，保留区应跟踪 panel_rect 而非上方 pill。
+        layout.pill = renderer::Rect { x: 160.0, y: 8.0, w: 200.0, h: 34.0 };
+        layout.panel_rect = renderer::Rect { x: 100.0, y: 48.0, w: 320.0, h: 142.0 };
+        layout.btn_page_prev = renderer::Rect { x: 101.0, y: 102.0, w: 14.0, h: 34.0 };
+        layout.btn_page_next = renderer::Rect { x: 405.0, y: 102.0, w: 14.0, h: 34.0 };
+        assert!(point_in_pager_keep_margin(&layout, 92.0, 118.0, 10.0));
+        assert!(point_in_pager_keep_margin(&layout, 428.0, 118.0, 10.0));
+        assert!(!point_in_pager_keep_margin(&layout, 92.0, 24.0, 10.0));
         assert!(!cursor_moved_beyond((1170, 20), (1172, 21), 4));
         assert!(cursor_moved_beyond((1170, 20), (1174, 20), 4));
+        // 附着展开面板锁定目标尺寸并居中对齐 aux：进退场不挤压布局且无“抽屉顶推”感，到位后与 aux 完全重合。
+        let half_aux = renderer::Rect { x: 240.0, y: 24.0, w: 280.0, h: 72.0 };
+        let top_panel = attached_panel_layout_rect(half_aux, 320.0, 142.0, false);
+        assert!((top_panel.w - 320.0).abs() < 0.01 && (top_panel.h - 142.0).abs() < 0.01);
+        assert!(((top_panel.y + top_panel.h * 0.5) - (half_aux.y + half_aux.h * 0.5)).abs() < 0.01);
+        let bot_panel = attached_panel_layout_rect(half_aux, 320.0, 142.0, true);
+        assert!(((bot_panel.y + bot_panel.h * 0.5) - (half_aux.y + half_aux.h * 0.5)).abs() < 0.01);
+        let full_aux = renderer::Rect { x: 220.0, y: 48.0, w: 320.0, h: 142.0 };
+        assert_eq!(attached_panel_layout_rect(full_aux, 320.0, 142.0, false), full_aux);
+
+        // 锚点解析：组件目标精准对齐主条槽位，Base 目标跟随悬停偏移且受限于主内容段。
+        let mut anim = crate::widgets::WidgetAnimFrame::default();
+        anim.content_width = 160.0;
+        anim.ext_width = 176.0;
+        let wi = crate::widgets::WidgetKind::Weather.index();
+        anim.opacity[wi] = 1.0;
+        anim.slot_x[wi] = 110.0;
+        anim.slot_w[wi] = 44.0;
+        let (w_dx, w_w) = resolve_attached_anchor(
+            520.0,
+            anim,
+            false,
+            crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather),
+            None,
+        );
+        assert!(w_dx > 180.0 && w_w >= 44.0);
+        let (b_cursor_dx, _) = resolve_attached_anchor(
+            520.0,
+            anim,
+            false,
+            crate::widgets::ExpandedTarget::Base,
+            Some(-210.0),
+        );
+        assert!((b_cursor_dx - (-210.0)).abs() < 0.01);
+        let (b_default_dx, _) = resolve_attached_anchor(
+            520.0,
+            anim,
+            false,
+            crate::widgets::ExpandedTarget::Base,
+            None,
+        );
+        assert!(b_default_dx < -70.0);
     }
 
     #[test]
@@ -5281,13 +5830,18 @@ fn point_in_pager_keep_margin(
     ly: f32,
     margin: f32,
 ) -> bool {
-    let pill_top = layout.pill.y;
-    let pill_bottom = layout.pill.y + layout.pill.h;
+    let host = if layout.panel_rect.w > 0.0 && layout.panel_rect.h > 0.0 {
+        layout.panel_rect
+    } else {
+        layout.pill
+    };
+    let pill_top = host.y;
+    let pill_bottom = host.y + host.h;
     let prev = layout.btn_page_prev;
     if prev.w > 0.0 && prev.h > 0.0 {
         let y0 = (prev.y - 6.0).max(pill_top);
         let y1 = (prev.y + prev.h + 6.0).min(pill_bottom);
-        if ly >= y0 && ly <= y1 && lx >= layout.pill.x - margin && lx <= layout.pill.x + 2.0 {
+        if ly >= y0 && ly <= y1 && lx >= host.x - margin && lx <= host.x + 2.0 {
             return true;
         }
     }
@@ -5295,7 +5849,7 @@ fn point_in_pager_keep_margin(
     if next.w > 0.0 && next.h > 0.0 {
         let y0 = (next.y - 6.0).max(pill_top);
         let y1 = (next.y + next.h + 6.0).min(pill_bottom);
-        let pill_right = layout.pill.x + layout.pill.w;
+        let pill_right = host.x + host.w;
         if ly >= y0 && ly <= y1 && lx >= pill_right - 2.0 && lx <= pill_right + margin {
             return true;
         }

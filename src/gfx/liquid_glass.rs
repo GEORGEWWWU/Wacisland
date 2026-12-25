@@ -822,7 +822,7 @@ impl LiquidGlassEngine {
         dpi: f32,
         pill_dip: Rect,
         corner_r_dip: f32,
-        attached: Option<(Rect, f32, f32)>,
+        attached: Option<(Rect, f32, f32, f32)>,
         style: LiquidGlassStyle,
     ) -> bool {
         if canvas_w_px == 0 || canvas_h_px == 0 {
@@ -856,7 +856,7 @@ impl LiquidGlassEngine {
         dpi: f32,
         pill_dip: Rect,
         corner_r_dip: f32,
-        attached: Option<(Rect, f32, f32)>,
+        attached: Option<(Rect, f32, f32, f32)>,
         style: LiquidGlassStyle,
     ) -> bool {
         if !self.ensure_pipeline(gpu) {
@@ -905,7 +905,7 @@ impl LiquidGlassEngine {
         };
 
         let (aux_rect, aux_params, union_left, union_top, union_right, union_bottom) =
-            if let Some((aux_dip, aux_r_dip, bridge_k_dip)) = attached {
+            if let Some((aux_dip, aux_r_dip, bridge_k_dip, aux_corner_n)) = attached {
                 let ax = aux_dip.x * scale;
                 let ay = aux_dip.y * scale;
                 let aw = (aux_dip.w * scale).max(2.0);
@@ -917,7 +917,7 @@ impl LiquidGlassEngine {
                 let pad = (bk * 0.35).ceil();
                 (
                     [ax + ahw, ay + ahh, ahw, ahh],
-                    [ar, 2.0, bk, 1.0],
+                    [ar, aux_corner_n.clamp(2.0, 4.0), bk, 1.0],
                     pill_x.min(ax) - pad,
                     pill_y.min(ay) - pad,
                     (pill_x + pill_w).max(ax + aw) + pad,
@@ -1597,7 +1597,7 @@ mod tests {
         let aux = Rect { x: 40.0, y: 52.0, w: 280.0, h: 54.0 };
         let bridge_k = crate::island::bridge::BRIDGE_K_DIP;
         let style = LiquidGlassStyle::default_for_theme(true);
-        assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, main, 17.0, Some((aux, 27.0, bridge_k)), style));
+        assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, main, 17.0, Some((aux, 27.0, bridge_k, 2.0)), style));
         let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
         let out = readback_bgra(&ctx, &rt_tex, &stage_tex, w, h);
         let alpha = |x: u32, y: u32| out[((y * w + x) * 4 + 3) as usize];
@@ -1621,6 +1621,29 @@ mod tests {
                     assert!(
                         (x as f32 + 0.5) >= sx0.floor() && (x as f32 + 0.5) <= sx1.ceil(),
                         "GPU pixel ({x},{y}) clipped outside CPU span [{sx0}, {sx1}]"
+                    );
+                }
+            }
+        }
+        // 校验展开态超椭圆圆角 (n=3.6) 正常渲染且被外包络 HRGN 半径 (0.55*r) 完整包覆不削角。
+        let exp_aux = Rect { x: 40.0, y: 52.0, w: 280.0, h: 92.0 };
+        assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, main, 17.0, Some((exp_aux, 28.0, bridge_k, 3.6)), style));
+        let out_sq = readback_bgra(&ctx, &rt_tex, &stage_tex, w, h);
+        let sq_shape = crate::island::bridge::BridgeShape {
+            main,
+            main_r: 17.0,
+            aux: exp_aux,
+            aux_r: 28.0 * 0.55,
+            bridge_k,
+        };
+        for y in 0..h {
+            let span = sq_shape.span_at_y(y as f32, y as f32 + 1.0, 0.5);
+            for x in 0..w {
+                if out_sq[((y * w + x) * 4 + 3) as usize] >= 128 {
+                    let (sx0, sx1) = span.unwrap_or_else(|| panic!("squircle row {y} missing span at ({x},{y})"));
+                    assert!(
+                        (x as f32 + 0.5) >= sx0.floor() && (x as f32 + 0.5) <= sx1.ceil(),
+                        "squircle GPU pixel ({x},{y}) clipped outside envelope [{sx0}, {sx1}]"
                     );
                 }
             }
