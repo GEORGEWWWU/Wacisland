@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
 };
-use windows::Win32::Graphics::Gdi::{DeleteObject, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -529,8 +529,9 @@ pub struct IslandWindow {
     closing_banner: Option<Banner>,
     closing_expanded: bool,
     attached_switch_fade: f32,
-    last_rgn_sync_at: Instant,
-    last_rgn_had_bridge: bool,
+    anim_rgn_bounds: Option<RECT>,
+    anim_capture_bounds: Option<Rect>,
+    last_capture_bounds: Option<Rect>,
     toast_hover_paused_rem: Option<Duration>,
     hover_switch_target: Option<(crate::widgets::ExpandedTarget, Instant)>,
     pending_hover_switch: Option<(crate::widgets::ExpandedTarget, Option<f32>)>,
@@ -841,8 +842,9 @@ impl IslandWindow {
                 closing_banner: None,
                 closing_expanded: false,
                 attached_switch_fade: 1.0,
-                last_rgn_sync_at: now,
-                last_rgn_had_bridge: false,
+                anim_rgn_bounds: None,
+                anim_capture_bounds: None,
+                last_capture_bounds: None,
                 toast_hover_paused_rem: None,
                 hover_switch_target: None,
                 pending_hover_switch: None,
@@ -1670,13 +1672,19 @@ impl IslandWindow {
             self.liquid_glass_tick_cache = None;
             return;
         }
+        // 高刷动画循环激活时由 tick_and_render 统一采集桌面背景，避免 20ms 定时器与主循环互换捕获框引发纹理重建震荡。
+        if !cfg.performance_mode && self.needs_continuous_render() {
+            return;
+        }
         let mut win_rect = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut win_rect) }.is_err() {
             self.liquid_glass_tick_cache = None;
             return;
         }
         let style = LiquidGlassStyle::from_config(cfg);
-        let capture_bounds = self.renderer.layout.outline_bounds();
+        let capture_bounds = self
+            .last_capture_bounds
+            .unwrap_or_else(|| self.renderer.layout.outline_bounds());
         if self.liquid_glass.poll_desktop_backdrop(
             gpu,
             win_rect,
@@ -1767,6 +1775,9 @@ impl IslandWindow {
 
     pub fn on_display_change(&mut self, gpu: &GpuContext, cfg: &AppConfig) {
         self.liquid_glass_tick_cache = None;
+        self.anim_rgn_bounds = None;
+        self.anim_capture_bounds = None;
+        self.last_capture_bounds = None;
         self.liquid_glass.reset_duplicator(gpu);
         self.widget_monitor.on_display_change();
         self.sync_target_monitor(gpu, cfg, true);
@@ -1918,7 +1929,10 @@ impl IslandWindow {
     }
 
     pub fn should_render_on_cursor_timer(&self, cfg: &AppConfig) -> bool {
-        self.dirty || (self.frame_timer_ms == 0 && (cfg.performance_mode || !self.needs_continuous_render()))
+        if !cfg.performance_mode && self.needs_continuous_render() {
+            return false;
+        }
+        self.dirty || self.frame_timer_ms == 0
     }
 
     pub fn is_busy_for_trim(&self) -> bool {
@@ -2072,6 +2086,9 @@ impl IslandWindow {
             self.composition.resize(w_px as f32, h_px as f32);
             self.renderer.set_canvas_dpi(target_dpi);
             self.last_region = None;
+            self.anim_rgn_bounds = None;
+            self.anim_capture_bounds = None;
+            self.last_capture_bounds = None;
             self.side_outline = None;
             self.bridge_outline = None;
             self.last_screen_pill = None;
@@ -3408,6 +3425,9 @@ impl IslandWindow {
             self.hover_target = HitTarget::None;
             self.side_lyric_scroll_since = None;
             self.bridge_outline = None;
+            self.anim_rgn_bounds = None;
+            self.anim_capture_bounds = None;
+            self.last_capture_bounds = None;
             self.clear_closing_attached();
             self.toast_hover_paused_rem = None;
             self.hover_switch_target = None;
@@ -4274,7 +4294,7 @@ impl IslandWindow {
             IslandPosition::Bottom => cfg.bottom_offset.max(4.0),
             _ => cfg.top_offset.max(4.0),
         };
-        let base_w_pad = if widgets_visible && !side_mode { 156.0 } else { 28.0 };
+        let base_w_pad = if widgets_visible && !side_mode { 176.0 } else { 28.0 };
         let needed_w = (target_w.max(self.width_spring.value) + base_w_pad)
             .max(if aux_need_w > 0.0 { aux_need_w + 16.0 } else { 0.0 });
         let needed_h = target_h.max(self.height_spring.value) + aux_extra_h + edge_offset + 8.0;
@@ -4332,8 +4352,7 @@ impl IslandWindow {
             && !aux_visible
             && (self.canvas_w_dip > base_w || (!side_mode && self.canvas_h_dip > base_h))
             && (!self.xiaoyu.is_visible() || (!side_mode && self.canvas_h_dip > base_h))
-            && target_w <= base_w - 40.0
-            && self.width_spring.value <= base_w - 40.0
+            && needed_w <= base_w - 40.0
             && (side_mode || (target_h <= base_h - 28.0 && self.height_spring.value <= base_h - 28.0))
         {
             match self.canvas_shrink_eligible_at {
@@ -4514,29 +4533,9 @@ impl IslandWindow {
         };
         let aux_animating = bridge_shape.is_some()
             && (a_aux_p || a_aux_w || a_aux_h || a_aux_r || a_aux_x);
-        let bridge_state_changed = bridge_shape.is_some() != self.last_rgn_had_bridge;
-        let need_rgn_sync = self.composition.uses_hwnd_acrylic()
-            || bridge_state_changed
-            || !aux_animating
-            || now.duration_since(self.last_rgn_sync_at) >= Duration::from_millis(48);
-        if need_rgn_sync {
-            self.sync_window_rgn(
-                pill,
-                corner_r,
-                bridge_shape,
-                aux_corner_n,
-                cfg.material,
-                side,
-                comet_margin_dip,
-            );
-            self.last_rgn_sync_at = now;
-            self.last_rgn_had_bridge = bridge_shape.is_some();
-        }
-        self.sync_capture_exclusion(cfg);
-        let capture_bounds = if let Some(b) = bridge_shape {
-            let mut ub = b.union_bounds();
+        let bridge_target_union = bridge_shape.map(|b| {
+            let ub = b.union_bounds();
             if attached_has_live || aux_visible {
-                // 展开与收回动画全程锁定目标区域并集，避免每帧 cap_rect 变化引发纹理重建与折射背景跳动。
                 let target_acx = pill.x + pill.w * 0.5 + aux_target_anchor_dx;
                 let (target_aux, _, _) = place_attached(
                     pill,
@@ -4550,21 +4549,70 @@ impl IslandWindow {
                     canvas.1,
                     cfg.island_position == IslandPosition::Bottom,
                 );
-                let min_x = ub.x.min(target_aux.x);
-                let min_y = ub.y.min(target_aux.y);
-                let max_x = (ub.x + ub.w).max(target_aux.x + target_aux.w);
-                let max_y = (ub.y + ub.h).max(target_aux.y + target_aux.h);
-                ub = Rect {
-                    x: min_x,
-                    y: min_y,
-                    w: (max_x - min_x).max(0.0),
-                    h: (max_y - min_y).max(0.0),
-                };
+                union_rect(ub, target_aux)
+            } else {
+                ub
             }
-            ub
+        });
+        if aux_animating && !self.composition.uses_hwnd_acrylic() {
+            if let (Some(b), Some(env_dip)) = (bridge_shape, bridge_target_union) {
+                // 动画期仅设置一次覆盖起止路径的宽裕矩形 HRGN，由 GPU/DComp 负责透明圆角、WM_NCHITTEST 负责穿透，
+                // 彻底消除旧版 48ms 节流裁切抽帧与逐帧 SetWindowRgn 阻塞。
+                let pad_dip = b.bridge_k * 0.4 + comet_margin_dip + 8.0;
+                let max_x_px = (canvas.0 * scale).ceil().max(1.0) as i32;
+                let max_y_px = (canvas.1 * scale).ceil().max(1.0) as i32;
+                let req_px = RECT {
+                    left: ((env_dip.x - pad_dip) * scale).floor().max(0.0) as i32,
+                    top: ((env_dip.y - pad_dip) * scale).floor().max(0.0) as i32,
+                    right: (((env_dip.x + env_dip.w + pad_dip) * scale).ceil() as i32).min(max_x_px),
+                    bottom: (((env_dip.y + env_dip.h + pad_dip) * scale).ceil() as i32).min(max_y_px),
+                };
+                if !self
+                    .anim_rgn_bounds
+                    .is_some_and(|cur| rect_contains_rect(cur, req_px))
+                {
+                    let next_env = match self.anim_rgn_bounds {
+                        Some(cur) => RECT {
+                            left: cur.left.min(req_px.left),
+                            top: cur.top.min(req_px.top),
+                            right: cur.right.max(req_px.right),
+                            bottom: cur.bottom.max(req_px.bottom),
+                        },
+                        None => req_px,
+                    };
+                    if apply_rect_window_region(self.hwnd, next_env) {
+                        self.anim_rgn_bounds = Some(next_env);
+                        self.last_region = None;
+                    }
+                }
+            }
         } else {
+            self.anim_rgn_bounds = None;
+            self.sync_window_rgn(
+                pill,
+                corner_r,
+                bridge_shape,
+                aux_corner_n,
+                cfg.material,
+                side,
+                comet_margin_dip,
+            );
+        }
+        self.sync_capture_exclusion(cfg);
+        let capture_bounds = if let Some(ub) = bridge_target_union {
+            // 展开与连续切换期间单调扩展背景采集框不中途缩容，杜绝 bg_tex 反复重建与折射背景跳动；彻底收回后即时恢复紧凑框。
+            let merged = match self.anim_capture_bounds {
+                Some(prev) => union_rect(prev, ub),
+                None => ub,
+            };
+            let clamped = clamp_rect_to_canvas(merged, canvas.0, canvas.1);
+            self.anim_capture_bounds = Some(clamped);
+            clamped
+        } else {
+            self.anim_capture_bounds = None;
             pill
         };
+        self.last_capture_bounds = Some(capture_bounds);
         let liquid_glass_prepass = if cfg.material == GlassMaterial::LiquidGlass {
             if passthrough_opacity <= 0.001 {
                 self.liquid_glass_tick_cache = None;
@@ -4931,13 +4979,13 @@ impl IslandWindow {
                 unsafe { self.dc.SetTarget(None) };
                 let _ = self.weather_vfx.render_foreground_refraction_to_swap_chain(gpu, &self.swap_chain, params);
                 unsafe { self.dc.SetTarget(&self.target_bitmap) };
-            } else if self.weather_vfx.release_refraction_copy() {
-                gpu.trim_gpu_memory();
+            } else if !self.expanded && !aux_visible && self.weather_vfx.release_refraction_copy() {
+                self.trim_after = Some(now + Duration::from_secs(4));
             }
         } else if !use_weather_gpu_bg {
-            if self.weather_vfx.has_transient_targets() {
+            // 连续展开横扫切离天气卡片时不在此处同步调用 IDXGIDevice3::Trim，待收起后释放瞬态纹理并由空闲回收统一修剪。
+            if !self.expanded && !aux_visible && self.weather_vfx.has_transient_targets() {
                 self.weather_vfx.release_transient_targets();
-                gpu.trim_gpu_memory();
             }
             if !on_weather_card { self.renderer.reset_weather_vfx_transition(); }
         }
@@ -5149,6 +5197,59 @@ fn apply_window_region(
         let _ = DeleteObject(region);
     }
     false
+}
+
+fn apply_rect_window_region(hwnd: HWND, rect: RECT) -> bool {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return false;
+    }
+    unsafe {
+        let region = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
+        if region.is_invalid() {
+            return false;
+        }
+        if SetWindowRgn(hwnd, region, false) != 0 {
+            return true;
+        }
+        let _ = DeleteObject(region);
+    }
+    false
+}
+
+#[inline]
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w).max(b.x + b.w);
+    let y1 = (a.y + a.h).max(b.y + b.h);
+    Rect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(0.0),
+        h: (y1 - y0).max(0.0),
+    }
+}
+
+#[inline]
+fn clamp_rect_to_canvas(r: Rect, canvas_w: f32, canvas_h: f32) -> Rect {
+    let x0 = r.x.clamp(0.0, canvas_w.max(0.0));
+    let y0 = r.y.clamp(0.0, canvas_h.max(0.0));
+    let x1 = (r.x + r.w).clamp(x0, canvas_w.max(x0));
+    let y1 = (r.y + r.h).clamp(y0, canvas_h.max(y0));
+    Rect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(0.0),
+        h: (y1 - y0).max(0.0),
+    }
+}
+
+#[inline]
+fn rect_contains_rect(outer: RECT, inner: RECT) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
 }
 
 fn system_animation_enabled() -> bool {
@@ -5752,6 +5853,24 @@ mod pager_tests {
         let (f_snap, v_snap, _) = step_passthrough_fade(1.0, 0.0, 0.016, false);
         assert_eq!(f_snap, 0.0);
         assert_eq!(v_snap, 0.0);
+    }
+
+    #[test]
+    fn anim_envelope_rect_union_and_containment_are_monotonic() {
+        let a = Rect { x: 120.0, y: 8.0, w: 320.0, h: 180.0 };
+        let b = Rect { x: 380.0, y: 8.0, w: 420.0, h: 290.0 };
+        let u = union_rect(a, b);
+        assert_eq!(u, Rect { x: 120.0, y: 8.0, w: 680.0, h: 290.0 });
+        let clamped = clamp_rect_to_canvas(
+            Rect { x: -10.0, y: -5.0, w: 900.0, h: 400.0 },
+            760.0,
+            336.0,
+        );
+        assert_eq!(clamped, Rect { x: 0.0, y: 0.0, w: 760.0, h: 336.0 });
+        let env = RECT { left: 100, top: 0, right: 900, bottom: 380 };
+        assert!(rect_contains_rect(env, RECT { left: 120, top: 8, right: 860, bottom: 360 }));
+        assert!(!rect_contains_rect(env, RECT { left: 95, top: 8, right: 860, bottom: 360 }));
+        assert!(!rect_contains_rect(env, RECT { left: 120, top: 8, right: 905, bottom: 360 }));
     }
 }
 
