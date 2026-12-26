@@ -115,28 +115,23 @@ impl PillRegion {
                 extra,
             )
         });
-        let (first_row, last_row, bound_left, bound_right) = if let Some((shape, extra)) = attached {
+        let (first_row, last_row) = if let Some((shape, extra)) = attached {
             let ub = shape.union_bounds();
             let aux_top = shape.aux.y - extra;
             let aux_bot = shape.aux.y + shape.aux.h + extra;
-            let aux_l = shape.aux.x - extra;
-            let aux_r = shape.aux.x + shape.aux.w + extra;
             (
                 (ub.y.min(aux_top).floor() as i32).max(0),
                 (ub.y + ub.h).max(aux_bot).ceil() as i32,
-                (ub.x.min(aux_l).floor() as i32).max(0),
-                (ub.x + ub.w).max(aux_r).ceil() as i32,
             )
         } else {
             (
                 ((top - fillet).floor() as i32).max(0),
                 (bottom + fillet).ceil() as i32,
-                (left.floor() as i32).max(0),
-                right.ceil() as i32,
             )
         };
         data.clear();
         data.resize(HEADER_SLOTS, RECT::default());
+        let (mut rgn_l, mut rgn_t, mut rgn_r, mut rgn_b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
 
         for y in first_row..last_row {
             let y0 = y as f32;
@@ -169,6 +164,10 @@ impl PillRegion {
             if x1 <= x0 {
                 continue;
             }
+            rgn_l = rgn_l.min(x0);
+            rgn_t = rgn_t.min(y);
+            rgn_r = rgn_r.max(x1);
+            rgn_b = rgn_b.max(y + 1);
             if data.len() > HEADER_SLOTS {
                 let previous = data.last_mut().unwrap();
                 if previous.left == x0 && previous.right == x1 && previous.bottom == y {
@@ -185,17 +184,22 @@ impl PillRegion {
         }
 
         let count = data.len() - HEADER_SLOTS;
+        let rc_bound = if count > 0 {
+            RECT {
+                left: rgn_l,
+                top: rgn_t,
+                right: rgn_r,
+                bottom: rgn_b,
+            }
+        } else {
+            RECT::default()
+        };
         let header = RGNDATAHEADER {
             dwSize: size_of::<RGNDATAHEADER>() as u32,
             iType: RDH_RECTANGLES,
             nCount: count as u32,
             nRgnSize: (count * size_of::<RECT>()) as u32,
-            rcBound: RECT {
-                left: bound_left,
-                top: first_row,
-                right: bound_right,
-                bottom: last_row,
-            },
+            rcBound: rc_bound,
         };
         unsafe {
             data.as_mut_ptr().cast::<RGNDATAHEADER>().write(header);

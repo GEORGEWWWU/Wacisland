@@ -180,8 +180,9 @@ impl BridgeShape {
         }
 
         let ub = self.union_bounds();
-        let out_l = ub.x - pad - 1.0;
-        let out_r = ub.x + ub.w + pad + 1.0;
+        let bulge = (self.bridge_k * 0.25).ceil();
+        let out_l = ub.x - pad - bulge - 1.0;
+        let out_r = ub.x + ub.w + pad + bulge + 1.0;
         let ov_l = top.x.max(bot.x);
         let ov_r = (top.x + top.w).min(bot.x + bot.w);
         let default_cx = if ov_r > ov_l {

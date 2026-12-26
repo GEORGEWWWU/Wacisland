@@ -913,6 +913,15 @@ impl IslandWindow {
     }
 
     pub fn show_toast(&mut self, notif: ToastNotification) {
+        if self.dragging_seek {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.dragging_seek = false;
+        }
+        self.seek_preview = None;
+        self.pressed_target = HitTarget::None;
+        self.file_relay_drag_press = None;
         let now = Instant::now();
         self.active_toast = Some(notif);
         self.closing_toast = None;
@@ -1984,7 +1993,7 @@ impl IslandWindow {
         let scale = (self.dpi / 96.0).max(0.5);
         let lx = (x_scr - wr.left) as f32 / scale;
         let ly = (y_scr - wr.top) as f32 / scale;
-        self.renderer.layout.pill.contains(lx, ly)
+        self.renderer.layout.contains(lx, ly, 0.0)
     }
 
     fn sync_window_rgn(
@@ -4189,7 +4198,7 @@ impl IslandWindow {
             pixels.h,
             corner_r * scale,
         );
-        let comet_margin_dip = if !side_mode && toast_comet_active && (!bridge_shape.is_some() || comet_on_attached) {
+        let comet_margin_dip = if !side_mode && toast_comet_active && comet_on_attached {
             COMET_OUTER_MARGIN_DIP
         } else {
             0.0
@@ -4455,27 +4464,25 @@ impl IslandWindow {
 
         if !side_mode && passthrough_opacity > 0.001 {
             if let Some(progress) = toast_comet_progress {
-                if progress < 1.0 && (bridge_shape.is_none() || comet_on_attached) {
-                    let (comet_pill, comet_r) = if let Some(b) = bridge_shape {
-                        (b.aux, b.aux_r)
-                    } else {
-                        (pill, corner_r)
-                    };
-                    let target_px = unsafe { self.target_bitmap.GetPixelSize() };
-                    unsafe { self.dc.SetTarget(None) };
-                    self.toast_comet.render_to_swap_chain(
-                        gpu,
-                        &self.swap_chain,
-                        target_px.width,
-                        target_px.height,
-                        self.dpi,
-                        comet_pill,
-                        comet_r,
-                        progress,
-                        is_dark_eff,
-                        anim_time,
-                    );
-                    unsafe { self.dc.SetTarget(&self.target_bitmap) };
+                if progress < 1.0 && comet_on_attached {
+                    if let Some(b) = bridge_shape {
+                        let target_px = unsafe { self.target_bitmap.GetPixelSize() };
+                        unsafe { self.dc.SetTarget(None) };
+                        self.toast_comet.render_to_swap_chain(
+                            gpu,
+                            &self.swap_chain,
+                            target_px.width,
+                            target_px.height,
+                            self.dpi,
+                            b.aux,
+                            b.aux_r,
+                            Some(b.main),
+                            progress,
+                            is_dark_eff,
+                            anim_time,
+                        );
+                        unsafe { self.dc.SetTarget(&self.target_bitmap) };
+                    }
                 }
             }
         }

@@ -195,6 +195,7 @@ impl ToastCometRenderer {
         dpi: f32,
         pill_dip: Rect,
         corner_r_dip: f32,
+        exclude_main_dip: Option<Rect>,
         progress: f32,
         is_dark: bool,
         elapsed_s: f32,
@@ -213,6 +214,7 @@ impl ToastCometRenderer {
             dpi,
             pill_dip,
             corner_r_dip,
+            exclude_main_dip,
             progress,
             is_dark,
             elapsed_s,
@@ -229,6 +231,7 @@ impl ToastCometRenderer {
         dpi: f32,
         pill_dip: Rect,
         corner_r_dip: f32,
+        exclude_main_dip: Option<Rect>,
         progress: f32,
         is_dark: bool,
         elapsed_s: f32,
@@ -279,9 +282,19 @@ impl ToastCometRenderer {
 
         let margin_px = (COMET_OUTER_MARGIN_DIP * scale).ceil() as i32;
         let sc_left = (pill_x.floor() as i32 - margin_px).clamp(0, canvas_w_px as i32);
-        let sc_top = (pill_y.floor() as i32 - margin_px).clamp(0, canvas_h_px as i32);
+        let mut sc_top = (pill_y.floor() as i32 - margin_px).clamp(0, canvas_h_px as i32);
         let sc_right = ((pill_x + pill_w).ceil() as i32 + margin_px).clamp(sc_left, canvas_w_px as i32);
-        let sc_bottom = ((pill_y + pill_h).ceil() as i32 + margin_px).clamp(sc_top, canvas_h_px as i32);
+        let mut sc_bottom = ((pill_y + pill_h).ceil() as i32 + margin_px).clamp(sc_top, canvas_h_px as i32);
+        if let Some(main_dip) = exclude_main_dip {
+            // 附着通知流光裁离主横幅区域，避免外溢光晕盖压主条歌词与文字。
+            if pill_dip.y >= main_dip.y {
+                let main_bot_px = ((main_dip.y + main_dip.h) * scale).ceil() as i32;
+                sc_top = sc_top.max(main_bot_px).min(canvas_h_px as i32);
+            } else {
+                let main_top_px = (main_dip.y * scale).floor() as i32;
+                sc_bottom = sc_bottom.min(main_top_px).max(0);
+            }
+        }
         if sc_right <= sc_left || sc_bottom <= sc_top {
             return false;
         }
@@ -478,7 +491,7 @@ mod tests {
 
             let mut comet = ToastCometRenderer::new();
             let pill = Rect { x: 60.0, y: 40.0, w: 280.0, h: 54.0 };
-            assert!(comet.render_to_rtv(&gpu, &rtv, w, h, 96.0, pill, 27.0, 0.45, true, 2.2));
+            assert!(comet.render_to_rtv(&gpu, &rtv, w, h, 96.0, pill, 27.0, None, 0.45, true, 2.2));
 
             let mut st_desc = desc;
             st_desc.Usage = D3D11_USAGE_STAGING;
