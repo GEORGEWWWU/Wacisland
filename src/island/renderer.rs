@@ -59,7 +59,7 @@ pub(super) struct AttachedSurface<'a> {
 
 pub const MIN_CANVAS_W_DIP: f32 = 760.0;
 pub const MAX_LYRIC_CANVAS_W_DIP: f32 = 4096.0;
-pub const CANVAS_H_DIP: f32 = 336.0;
+pub const CANVAS_H_DIP: f32 = 224.0;
 pub const LYRIC_COUNTDOWN_CONTENT_W: f32 = 38.0;
 pub const DUAL_LYRIC_COMPACT_H: f32 = 36.0;
 pub const LYRIC_GAP_LEFT: f32 = 5.5;
@@ -3353,6 +3353,10 @@ impl IslandRenderer {
             let cover_ctr = side_header.as_ref().map(|h| D2D_POINT_2F { x: h.art.x + h.art.w * 0.5, y: h.art.y + h.art.h * 0.5 });
             let bridge_geometry = attached.as_ref().and_then(|a| a.geometry);
             let custom_geometry = side_geometry.or(bridge_geometry);
+            let soften_bridge_glow = attached.is_some() && custom_geometry.is_none();
+            let need_aux_fallback_shell = !liquid_glass_prepass
+                && eff_mat == GlassMaterial::LiquidGlass
+                && custom_geometry.is_none();
             let clip_geo: Option<ID2D1Geometry> = if !compositor_clips_pill {
                 if let Some(geo) = custom_geometry {
                     Some(geo.clone())
@@ -3376,8 +3380,16 @@ impl IslandRenderer {
                     dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
                     if !liquid_glass_prepass { dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0))); }
                     let mut p1_clip = clip_geo.clone().map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
-                    self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, p1_clip.is_some() || compositor_clips_pill, custom_geometry, liquid_glass_prepass, has_shell_media, cover_ctr);
+                    self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, p1_clip.is_some() || compositor_clips_pill, custom_geometry, liquid_glass_prepass, has_shell_media, cover_ctr, soften_bridge_glow);
                     if let Some(mut p) = p1_clip.take() { dc.PopLayer(); std::mem::ManuallyDrop::drop(&mut p.geometricMask); }
+                    if need_aux_fallback_shell {
+                        if let Some(ref att) = attached {
+                            let a = if cfg.liquid_glass_bg_enabled { cfg.liquid_glass_bg_opacity.max(0.24) } else { 0.18 };
+                            if cfg.is_dark_effective() { self.solid_brush.SetColor(&rgba(0.04, 0.045, 0.055, a)); }
+                            else { self.solid_brush.SetColor(&rgba(0.96, 0.97, 0.99, a)); }
+                            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: att.shape.aux.d2d(), radiusX: att.shape.aux_r, radiusY: att.shape.aux_r }, &self.solid_brush);
+                        }
+                    }
                     let _ = dc.EndDraw(None, None);
                 } else {
                     self.background_glow = None;
@@ -3473,7 +3485,7 @@ impl IslandRenderer {
 
             let mut clip = clip_geo.map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
             if !shell_already_drawn {
-                self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, clip.is_some() || compositor_clips_pill, custom_geometry, liquid_glass_prepass, has_shell_media, cover_ctr);
+                self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, clip.is_some() || compositor_clips_pill, custom_geometry, liquid_glass_prepass, has_shell_media, cover_ctr, soften_bridge_glow);
             }
 
             let main_opacity = if attached_expanded { 1.0 } else { page_opacity };
@@ -3523,10 +3535,7 @@ impl IslandRenderer {
                     AttachedContent::ExpandedPanel => (att.content_opacity * page_opacity).clamp(0.0, 1.0),
                     _ => att.content_opacity.clamp(0.0, 1.0),
                 };
-                if !liquid_glass_prepass
-                    && eff_mat == GlassMaterial::LiquidGlass
-                    && custom_geometry.is_none()
-                {
+                if need_aux_fallback_shell && !shell_already_drawn {
                     let a = if cfg.liquid_glass_bg_enabled {
                         cfg.liquid_glass_bg_opacity.max(0.24)
                     } else {
@@ -3750,6 +3759,7 @@ impl IslandRenderer {
         liquid_glass_prepass: bool,
         has_media: bool,
         side_cover_center: Option<D2D_POINT_2F>,
+        soften_bridge_glow: bool,
     ) {
         let is_dark = cfg.is_dark_effective();
         unsafe {
@@ -3831,12 +3841,22 @@ impl IslandRenderer {
                 }
                 if let Some((_, brush)) = &self.background_glow {
                     brush.SetOpacity(1.0 - self.cover_glow_transition);
-                    brush.SetCenter(side_cover_center.unwrap_or(D2D_POINT_2F {
-                        x: pill.x + 48.0,
-                        y: pill.y + pill.h * 0.45,
-                    }));
-                    brush.SetRadiusX(pill.w * 0.50);
-                    brush.SetRadiusY(pill.h * 0.90);
+                    if soften_bridge_glow {
+                        // 液态玻璃连体桥接下收敛纵向发散至主条底缘前归零，避免 clip_geo 在液颈处切出硬弧缝。
+                        brush.SetCenter(D2D_POINT_2F {
+                            x: pill.x + 48.0,
+                            y: pill.y + pill.h * 0.50,
+                        });
+                        brush.SetRadiusX(pill.w * 0.50);
+                        brush.SetRadiusY(pill.h * 0.48);
+                    } else {
+                        brush.SetCenter(side_cover_center.unwrap_or(D2D_POINT_2F {
+                            x: pill.x + 48.0,
+                            y: pill.y + pill.h * 0.45,
+                        }));
+                        brush.SetRadiusX(pill.w * 0.50);
+                        brush.SetRadiusY(pill.h * 0.90);
+                    }
                     fill_shell(brush);
                 }
             } else {

@@ -707,7 +707,7 @@ impl IslandWindow {
                 hwnd,
                 region,
                 &mut region_buffer,
-                composition.uses_hwnd_acrylic(),
+                composition.uses_active_hwnd_acrylic(cfg.material),
             )
             .then_some(region);
 
@@ -1111,6 +1111,9 @@ impl IslandWindow {
                 self.closing_toast = Some(notif.clone());
             } else {
                 self.clear_closing_attached();
+                if !self.last_position.is_side() && self.expanded && !self.has_attached_alert() {
+                    self.attached_switch_fade = 0.0;
+                }
             }
             self.toast_hover_paused_rem = None;
             self.toast_started_at = None;
@@ -1130,6 +1133,9 @@ impl IslandWindow {
                 self.closing_banner = Some(banner);
             } else {
                 self.clear_closing_attached();
+                if !self.last_position.is_side() && self.expanded && !self.has_attached_alert() {
+                    self.attached_switch_fade = 0.0;
+                }
             }
             self.banner_expires_at = None;
             self.dirty = true;
@@ -1239,13 +1245,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         if now_hovering && !was_hovering && cfg.file_relay_widget_enabled && !cfg.island_position.is_side() {
-            let _ = self.dismiss_toast();
-            self.dismiss_attached_banner();
-            self.base_anchor_dx = None;
-            self.expanded_target =
-                crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
-            self.set_expanded(true);
-            self.dirty = true;
+            self.focus_attached_file_relay();
         }
         let mut dropped_any = false;
         for payload in unhandled {
@@ -1277,17 +1277,29 @@ impl IslandWindow {
             self.widget_monitor
                 .set_file_relay_snapshot(self.file_relay_store.snapshot());
             if !cfg.island_position.is_side() {
-                let _ = self.dismiss_toast();
-                self.dismiss_attached_banner();
-                self.base_anchor_dx = None;
-                self.expanded_target =
-                    crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
-                self.set_expanded(true);
+                self.focus_attached_file_relay();
             }
             self.dirty = true;
         } else if now_hovering != was_hovering {
             self.dirty = true;
         }
+    }
+
+    fn focus_attached_file_relay(&mut self) {
+        let target = crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::FileRelay);
+        let _ = self.dismiss_toast();
+        self.dismiss_attached_banner();
+        self.base_anchor_dx = None;
+        self.pager.cancel();
+        if self.expanded && self.expanded_target != target {
+            if self.expanded_target == crate::widgets::ExpandedTarget::Base {
+                self.xiaoyu.on_expanded_changed(false);
+            }
+            self.attached_switch_fade = 0.0;
+        }
+        self.expanded_target = target;
+        self.set_expanded(true);
+        self.dirty = true;
     }
 
     pub fn on_file_drag_out_finished(
@@ -1994,8 +2006,7 @@ impl IslandWindow {
 
     fn lyric_countdown_visible(&self) -> bool {
         let side = self.last_position.is_side();
-        (!side || (self.active_toast.is_none() && self.active_banner.is_none()))
-            && side == self.expanded
+        (!side || (self.expanded && self.active_toast.is_none() && self.active_banner.is_none()))
             && matches!(self.lyric_current, LyricSlotOwned::Countdown)
     }
 
@@ -2140,9 +2151,10 @@ impl IslandWindow {
                 w: b.aux.w * scale,
                 h: b.aux.h * scale,
             };
-            // LiquidGlass 超椭圆圆角 (n>2) 比 L2 更饱满，HRGN 取外包络半径防裁切抗锯齿圆角。
+            // LiquidGlass 超椭圆圆角 (n>2) 比 L2 更饱满，HRGN 取精确解析外切半径防裁切抗锯齿圆角。
             let r_scale = if material == GlassMaterial::LiquidGlass && aux_corner_n > 2.01 {
-                1.0 - 0.45 * ((aux_corner_n - 2.0) / 1.6).clamp(0.0, 1.0)
+                ((1.0 - 2.0_f32.powf(-1.0 / aux_corner_n)) / (1.0 - 2.0_f32.powf(-0.5)))
+                    .clamp(0.5, 1.0)
             } else {
                 1.0
             };
@@ -2157,7 +2169,7 @@ impl IslandWindow {
             let padding = base_pad + if side.is_some() { 0.0 } else { comet_margin_dip * scale };
             pixel_region(pill, radius, scale, padding, side)
         };
-        let redraw = self.composition.uses_hwnd_acrylic();
+        let redraw = self.composition.uses_active_hwnd_acrylic(material);
         if self.last_region != Some(region)
             && apply_window_region(self.hwnd, region, &mut self.region_buffer, redraw)
         {
@@ -2261,12 +2273,7 @@ impl IslandWindow {
 
         let inside = layout.contains(lx, ly, if self.pointer_inside_pill { 3.0 } else { 0.0 });
         let over_attached = layout.bridge_shape.is_some_and(|b| {
-            b.aux.contains_rounded(
-                lx,
-                ly,
-                b.aux_r,
-                if self.pointer_inside_pill { 3.0 } else { 0.0 },
-            )
+            b.aux_contains(lx, ly, if self.pointer_inside_pill { 3.0 } else { 0.0 })
         });
 
         let target_attached_x_span = || -> (f32, f32) {
@@ -2350,7 +2357,9 @@ impl IslandWindow {
         if inside || self.dragging_seek {
             let pill_cx = layout.pill.x + layout.pill.w * 0.5;
             self.outside_mouse_down = false;
-            let anchor_target = if !cfg.island_position.is_side() && !over_attached {
+            // 仅当指针真正落在主横幅内时才计算锚点目标，避免停留于 smin 液桥凹肩 60ms 误切回 Base。
+            let over_main_pill = layout.pill.contains_rounded(lx, ly, layout.corner_radius, 0.0);
+            let anchor_target = if !cfg.island_position.is_side() && !over_attached && over_main_pill {
                 let widget = layout
                     .widget_at(lx, ly)
                     .filter(|&wk| cfg.can_direct_expand_widget(wk))
@@ -3361,14 +3370,23 @@ impl IslandWindow {
                         self.expanded_target = crate::widgets::ExpandedTarget::Base;
                         self.set_expanded(true);
                     }
+                } else if !cfg.island_position.is_side() && self.has_attached_alert() {
+                    let _ = self.dismiss_toast();
+                    self.dismiss_attached_banner();
+                    if !self.last_standalone_widgets
+                        && self.expanded_target != crate::widgets::ExpandedTarget::Base
+                    {
+                        self.base_anchor_dx = Some(lx - pill_cx);
+                        self.switch_attached_expanded_target(
+                            crate::widgets::ExpandedTarget::Base,
+                            cfg,
+                            media,
+                        );
+                    }
                 } else if !cfg.island_position.is_side()
                     && !self.last_standalone_widgets
                     && self.expanded_target != crate::widgets::ExpandedTarget::Base
                 {
-                    if self.has_attached_alert() {
-                        let _ = self.dismiss_toast();
-                        self.dismiss_attached_banner();
-                    }
                     self.base_anchor_dx = Some(lx - pill_cx);
                     self.switch_attached_expanded_target(
                         crate::widgets::ExpandedTarget::Base,
@@ -3592,9 +3610,8 @@ impl IslandWindow {
 
         let mut lyric_just_started = false;
         let effective_transition = cfg.effective_lyric_transition();
-        let lyric_lane_visible =
-            (!side_mode || (self.active_toast.is_none() && self.active_banner.is_none()))
-                && side_mode == self.expanded;
+        let lyric_lane_visible = !side_mode
+            || (self.expanded && self.active_toast.is_none() && self.active_banner.is_none());
 
         if let Some(track) = matched_lyric_track {
             self.lyric_countdown_remaining = match next_cue {
@@ -4294,7 +4311,8 @@ impl IslandWindow {
             IslandPosition::Bottom => cfg.bottom_offset.max(4.0),
             _ => cfg.top_offset.max(4.0),
         };
-        let base_w_pad = if widgets_visible && !side_mode { 176.0 } else { 28.0 };
+        let mut trim_delay = Duration::from_secs(8);
+        let base_w_pad = 28.0;
         let needed_w = (target_w.max(self.width_spring.value) + base_w_pad)
             .max(if aux_need_w > 0.0 { aux_need_w + 16.0 } else { 0.0 });
         let needed_h = target_h.max(self.height_spring.value) + aux_extra_h + edge_offset + 8.0;
@@ -4370,7 +4388,7 @@ impl IslandWindow {
                         ),
                     );
                     self.resize_surface(gpu, self.dpi, base_w, base_h);
-                    self.trim_after = Some(now + Duration::from_secs(1));
+                    trim_delay = trim_delay.min(Duration::from_secs(1));
                 }
                 _ => {}
             }
@@ -4421,6 +4439,24 @@ impl IslandWindow {
             (self.canvas_w_dip, self.canvas_h_dip)
         };
         let pill = place_pill(cfg, canvas, w, h);
+        let is_expanded_aux = self.active_banner.is_none()
+            && self.active_toast.is_none()
+            && (self.expanded
+                || (self.closing_expanded
+                    && self.closing_banner.is_none()
+                    && self.closing_toast.is_none()));
+        let aux_corner_n = if is_expanded_aux {
+            // 中低进度段保持纯圆 L2 水滴 (n=2.0)，展开后半段再舒展至超椭圆卡片 (n=3.6)。
+            let u = ((self.aux_progress.value - 0.45) / 0.50).clamp(0.0, 1.0);
+            2.0 + 1.6 * (u * u * (3.0 - 2.0 * u))
+        } else {
+            2.0
+        };
+        let shape_aux_n = if cfg.material == GlassMaterial::LiquidGlass {
+            aux_corner_n
+        } else {
+            2.0
+        };
         let bridge_shape = if aux_visible {
             let bottom_anchor = cfg.island_position == IslandPosition::Bottom;
             let anchor_cx = pill.x + pill.w * 0.5 + self.aux_anchor_dx.value;
@@ -4442,6 +4478,7 @@ impl IslandWindow {
                 aux: aux_rect,
                 aux_r,
                 bridge_k,
+                aux_corner_n: shape_aux_n,
             })
         } else {
             None
@@ -4459,10 +4496,14 @@ impl IslandWindow {
         });
         let comet_on_attached =
             bridge_shape.is_some() && self.active_banner.is_none() && self.active_toast.is_some();
-        // LiquidGlass 由 GPU 着色器直接渲染精确 smin 抗锯齿外框，跳过逐帧 CPU 轮廓追踪与 DComp 路径重建。
+        // LiquidGlass 由 GPU 着色器直接渲染精确 smin 抗锯齿外框，跳过逐帧 CPU 轮廓追踪与 DComp 路径重建；
+        // Solid 不启用 backdrop_visual，同样跳过 DComp 折线裁切提交，仅保留 D2D 填色轮廓。
         let skip_cpu_bridge =
             cfg.material == GlassMaterial::LiquidGlass && bridge_shape.is_some();
-        let allow_outer_overflow = !side_mode && (toast_comet_active || skip_cpu_bridge);
+        let need_dcomp_bridge_clip =
+            cfg.material == GlassMaterial::Acrylic && bridge_shape.is_some();
+        let allow_outer_overflow = !side_mode
+            && (toast_comet_active || (bridge_shape.is_some() && !need_dcomp_bridge_clip));
         if let Some(shape) = side_shape {
             self.bridge_outline = None;
             if self
@@ -4484,19 +4525,26 @@ impl IslandWindow {
             if skip_cpu_bridge {
                 self.bridge_outline = None;
                 self.composition.clear_side_outline();
-            } else if self
-                .bridge_outline
-                .as_ref()
-                .is_none_or(|(previous, _)| *previous != bshape)
-            {
-                self.bridge_outline = unsafe { self.dc.GetFactory() }
-                    .and_then(|factory| bshape.geometry(&factory))
-                    .ok()
-                    .map(|geometry| {
-                        self.composition
-                            .set_bridge_outline(bshape, &geometry, scale);
-                        (bshape, geometry)
-                    });
+            } else {
+                let geo_changed = self
+                    .bridge_outline
+                    .as_ref()
+                    .is_none_or(|(previous, _)| *previous != bshape);
+                if geo_changed {
+                    self.bridge_outline = unsafe { self.dc.GetFactory() }
+                        .and_then(|factory| bshape.geometry(&factory))
+                        .ok()
+                        .map(|geometry| (bshape, geometry));
+                }
+                if need_dcomp_bridge_clip {
+                    if let Some((_, geometry)) = &self.bridge_outline {
+                        if geo_changed || !self.composition.has_custom_backdrop_clip() {
+                            self.composition.set_bridge_outline(bshape, geometry, scale);
+                        }
+                    }
+                } else {
+                    self.composition.clear_side_outline();
+                }
             }
         } else {
             self.side_outline = None;
@@ -4518,24 +4566,11 @@ impl IslandWindow {
         } else {
             0.0
         };
-        let is_expanded_aux = self.active_banner.is_none()
-            && self.active_toast.is_none()
-            && (self.expanded
-                || (self.closing_expanded
-                    && self.closing_banner.is_none()
-                    && self.closing_toast.is_none()));
-        let aux_corner_n = if is_expanded_aux {
-            // 中低进度段保持纯圆 L2 水滴 (n=2.0)，展开后半段再舒展至超椭圆卡片 (n=3.6)。
-            let u = ((self.aux_progress.value - 0.45) / 0.50).clamp(0.0, 1.0);
-            2.0 + 1.6 * (u * u * (3.0 - 2.0 * u))
-        } else {
-            2.0
-        };
         let aux_animating = bridge_shape.is_some()
             && (a_aux_p || a_aux_w || a_aux_h || a_aux_r || a_aux_x);
         let bridge_target_union = bridge_shape.map(|b| {
             let ub = b.union_bounds();
-            if attached_has_live || aux_visible {
+            if attached_has_live {
                 let target_acx = pill.x + pill.w * 0.5 + aux_target_anchor_dx;
                 let (target_aux, _, _) = place_attached(
                     pill,
@@ -4554,7 +4589,11 @@ impl IslandWindow {
                 ub
             }
         });
-        if aux_animating && !self.composition.uses_hwnd_acrylic() {
+        let allow_anim_rect_rgn = aux_animating
+            && !self.composition.uses_active_hwnd_acrylic(cfg.material)
+            && (cfg.material != GlassMaterial::Acrylic
+                || self.composition.has_custom_backdrop_clip());
+        if allow_anim_rect_rgn {
             if let (Some(b), Some(env_dip)) = (bridge_shape, bridge_target_union) {
                 // 动画期仅设置一次覆盖起止路径的宽裕矩形 HRGN，由 GPU/DComp 负责透明圆角、WM_NCHITTEST 负责穿透，
                 // 彻底消除旧版 48ms 节流裁切抽帧与逐帧 SetWindowRgn 阻塞。
@@ -4600,12 +4639,17 @@ impl IslandWindow {
         }
         self.sync_capture_exclusion(cfg);
         let capture_bounds = if let Some(ub) = bridge_target_union {
-            // 展开与连续切换期间单调扩展背景采集框不中途缩容，杜绝 bg_tex 反复重建与折射背景跳动；彻底收回后即时恢复紧凑框。
-            let merged = match self.anim_capture_bounds {
-                Some(prev) => union_rect(prev, ub),
-                None => ub,
+            // 单次展开/切换动画期间单调保底采集框防中途抖动；停稳后切回当前紧致外框，
+            // 避免连续跨多组件横扫将 bg_tex 无限撑大至整幅画布（HDR 峰值超红线）。
+            let bounds = if aux_animating {
+                match self.anim_capture_bounds {
+                    Some(prev) => union_rect(prev, ub),
+                    None => ub,
+                }
+            } else {
+                ub
             };
-            let clamped = clamp_rect_to_canvas(merged, canvas.0, canvas.1);
+            let clamped = clamp_rect_to_canvas(bounds, canvas.0, canvas.1);
             self.anim_capture_bounds = Some(clamped);
             clamped
         } else {
@@ -4656,7 +4700,7 @@ impl IslandWindow {
                 let target_px = unsafe { self.target_bitmap.GetPixelSize() };
                 unsafe { self.dc.SetTarget(None) };
                 let attached_glass =
-                    bridge_shape.map(|b| (b.aux, b.aux_r, b.bridge_k, aux_corner_n));
+                    bridge_shape.map(|b| (b.aux, b.aux_r, b.bridge_k, b.aux_corner_n));
                 let drew = self.liquid_glass.render_to_swap_chain(
                     gpu,
                     &self.swap_chain,
@@ -4759,6 +4803,10 @@ impl IslandWindow {
             None
         };
 
+        let expanded_switch_alpha = {
+            let sf = self.attached_switch_fade.clamp(0.0, 1.0);
+            0.45 + 0.55 * (sf * sf * (3.0 - 2.0 * sf))
+        };
         let on_weather_card = !side_mode && self.active_toast.is_none() && self.active_banner.is_none()
             && effective_expand_t > 0.42
             && displayed_target == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather)
@@ -4771,7 +4819,8 @@ impl IslandWindow {
                 // 收回前 55ms 随卡片内容瞬间清退，让中后段保留纯净通透液膜吸平效果。
                 ((effective_expand_t - 0.72) / 0.25).clamp(0.0, 1.0)
             };
-            (mf * mf * (3.0 - 2.0 * mf) * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
+            let sw = if attached_showing_expanded { expanded_switch_alpha } else { 1.0 };
+            (mf * mf * (3.0 - 2.0 * mf) * sw * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
         } else { 0.0 };
         let anim_time = self.created_at.elapsed().as_secs_f32();
         let weather_vfx_state = (weather_card_visible && self.motion_enabled)
@@ -4792,11 +4841,7 @@ impl IslandWindow {
                         main_dip: b.main,
                         main_r_dip: b.main_r,
                         bridge_k_dip: b.bridge_k,
-                        aux_corner_n: if cfg.material == GlassMaterial::LiquidGlass {
-                            aux_corner_n
-                        } else {
-                            2.0
-                        },
+                        aux_corner_n: b.aux_corner_n,
                         seam,
                     }),
                 )
@@ -4863,8 +4908,7 @@ impl IslandWindow {
                 };
                 let base_opacity = t * t * (3.0 - 2.0 * t);
                 let switch_alpha = if matches!(content, AttachedContent::ExpandedPanel) {
-                    let sf = self.attached_switch_fade.clamp(0.0, 1.0);
-                    0.45 + 0.55 * (sf * sf * (3.0 - 2.0 * sf))
+                    expanded_switch_alpha
                 } else {
                     1.0
                 };
@@ -5000,7 +5044,7 @@ impl IslandWindow {
                 let _ = self.weather_vfx.render_foreground_refraction_to_swap_chain(gpu, &self.swap_chain, params);
                 unsafe { self.dc.SetTarget(&self.target_bitmap) };
             } else if !self.expanded && !aux_visible && self.weather_vfx.release_refraction_copy() {
-                self.trim_after = Some(now + Duration::from_secs(4));
+                trim_delay = trim_delay.min(Duration::from_secs(4));
             }
         } else if !use_weather_gpu_bg {
             // 连续展开横扫切离天气卡片时不在此处同步调用 IDXGIDevice3::Trim，待收起后释放瞬态纹理并由空闲回收统一修剪。
@@ -5062,7 +5106,7 @@ impl IslandWindow {
                 &format!("SwapChain Present abnormal HRESULT=0x{:08X}", present_hr.0 as u32),
             );
         }
-        self.trim_after = Some(now + Duration::from_secs(8));
+        self.trim_after = Some(now + trim_delay);
 
         if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
             logger::error(
@@ -5138,7 +5182,11 @@ impl IslandWindow {
         let on_weather = self.expanded
             && self.expanded_target
                 == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Weather);
-        if !on_weather && self.weather_vfx.is_active() {
+        if !on_weather
+            && !self.expanded
+            && !self.has_attached_surface()
+            && self.weather_vfx.is_active()
+        {
             self.weather_vfx.release_resources();
             need_trim = true;
         }
@@ -5167,7 +5215,7 @@ pub(super) fn soften_undershoot(value: f32, rest: f32, room: f32) -> f32 {
 }
 
 fn region_padding(composition: &IslandCompositionSurface, material: GlassMaterial) -> f32 {
-    if material == GlassMaterial::Acrylic && composition.uses_hwnd_acrylic() {
+    if composition.uses_active_hwnd_acrylic(material) {
         0.0
     } else {
         0.5

@@ -646,6 +646,9 @@ impl LiquidGlassEngine {
                     return (BackdropUpdate::Updated, true);
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if self.shrink_bg_in_place(gpu, ctx, cap_rect) {
+                        return (BackdropUpdate::Updated, true);
+                    }
                     return (unchanged, true);
                 }
                 Err(err) => {
@@ -808,6 +811,95 @@ impl LiquidGlassEngine {
             self.bg_tex_size = (target_w, target_h);
             self.bg_format = format;
             self.bg_tex.as_ref()
+        }
+    }
+
+    /// 桌面静止无新帧时，若采集框已大幅收缩且完全落在既有 bg_tex 内，原地裁切缩容以立即回收 VRAM。
+    fn shrink_bg_in_place(
+        &mut self,
+        gpu: &GpuContext,
+        ctx: &ID3D11DeviceContext,
+        cap_rect: RECT,
+    ) -> bool {
+        if !self.has_valid_bg {
+            return false;
+        }
+        let valid_w = (cap_rect.right - cap_rect.left).max(0) as u32;
+        let valid_h = (cap_rect.bottom - cap_rect.top).max(0) as u32;
+        if valid_w == 0 || valid_h == 0 {
+            return false;
+        }
+        let target_w = bucket_align(valid_w, 128);
+        let target_h = bucket_align(valid_h, 64);
+        let (cur_w, cur_h) = self.bg_tex_size;
+        if target_w > cur_w
+            || target_h > cur_h
+            || bg_texture_fits(cur_w, cur_h, valid_w, valid_h, target_w, target_h)
+        {
+            return false;
+        }
+        let dx = i64::from(cap_rect.left) - i64::from(self.bg_origin.0);
+        let dy = i64::from(cap_rect.top) - i64::from(self.bg_origin.1);
+        if dx < 0
+            || dy < 0
+            || dx + i64::from(valid_w) > i64::from(self.bg_valid_size.0)
+            || dy + i64::from(valid_h) > i64::from(self.bg_valid_size.1)
+        {
+            return false;
+        }
+        let Some(old_tex) = self.bg_tex.as_ref() else {
+            return false;
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: target_w,
+            Height: target_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: self.bg_format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let mut new_tex: Option<ID3D11Texture2D> = None;
+            if gpu
+                .d3d_device
+                .CreateTexture2D(&desc, None, Some(&mut new_tex))
+                .is_err()
+            {
+                return false;
+            }
+            let Some(new_tex) = new_tex else {
+                return false;
+            };
+            let mut new_srv: Option<ID3D11ShaderResourceView> = None;
+            if gpu
+                .d3d_device
+                .CreateShaderResourceView(&new_tex, None, Some(&mut new_srv))
+                .is_err()
+            {
+                return false;
+            }
+            let src_box = D3D11_BOX {
+                left: dx as u32,
+                top: dy as u32,
+                front: 0,
+                right: dx as u32 + valid_w,
+                bottom: dy as u32 + valid_h,
+                back: 1,
+            };
+            ctx.CopySubresourceRegion(&new_tex, 0, 0, 0, 0, old_tex, 0, Some(&src_box));
+            self.bg_tex = Some(new_tex);
+            self.bg_srv = new_srv;
+            self.bg_tex_size = (target_w, target_h);
+            self.bg_origin = (cap_rect.left, cap_rect.top);
+            self.bg_valid_size = (valid_w, valid_h);
+            self.last_capture_rect = Some(cap_rect);
+            true
         }
     }
 
@@ -1612,6 +1704,7 @@ mod tests {
             aux,
             aux_r: 27.0,
             bridge_k,
+            aux_corner_n: 2.0,
         };
         for y in 0..h {
             let span = shape.span_at_y(y as f32, y as f32 + 1.0, 0.5);
@@ -1625,16 +1718,26 @@ mod tests {
                 }
             }
         }
-        // 校验展开态超椭圆圆角 (n=3.6) 正常渲染且被外包络 HRGN 半径 (0.55*r) 完整包覆不削角。
+        // 校验展开态超椭圆圆角 (n=3.6) 正常渲染：解析外包络 HRGN 不削角，且同源 CPU BridgeShape::contains 零穿透。
         let exp_aux = Rect { x: 40.0, y: 52.0, w: 280.0, h: 92.0 };
         assert!(engine.render_to_rtv(&gpu, &rtv, (0, 0), w, h, 96.0, main, 17.0, Some((exp_aux, 28.0, bridge_k, 3.6)), style));
         let out_sq = readback_bgra(&ctx, &rt_tex, &stage_tex, w, h);
+        let r_scale = ((1.0 - 2.0_f32.powf(-1.0 / 3.6)) / (1.0 - 2.0_f32.powf(-0.5))).clamp(0.5, 1.0);
         let sq_shape = crate::island::bridge::BridgeShape {
             main,
             main_r: 17.0,
             aux: exp_aux,
-            aux_r: 28.0 * 0.55,
+            aux_r: 28.0 * r_scale,
             bridge_k,
+            aux_corner_n: 2.0,
+        };
+        let exact_sq_shape = crate::island::bridge::BridgeShape {
+            main,
+            main_r: 17.0,
+            aux: exp_aux,
+            aux_r: 28.0,
+            bridge_k,
+            aux_corner_n: 3.6,
         };
         for y in 0..h {
             let span = sq_shape.span_at_y(y as f32, y as f32 + 1.0, 0.5);
@@ -1645,9 +1748,44 @@ mod tests {
                         (x as f32 + 0.5) >= sx0.floor() && (x as f32 + 0.5) <= sx1.ceil(),
                         "squircle GPU pixel ({x},{y}) clipped outside envelope [{sx0}, {sx1}]"
                     );
+                    assert!(
+                        exact_sq_shape.contains(x as f32 + 0.5, y as f32 + 0.5, 0.0),
+                        "squircle GPU pixel ({x},{y}) missed by CPU BridgeShape::contains"
+                    );
                 }
             }
         }
+        engine.release_resources();
+    }
+
+    #[test]
+    fn shrink_bg_in_place_reclaims_oversized_texture_without_new_desktop_frame() {
+        let gpu = GpuContext::new().expect("gpu");
+        let ctx = unsafe { gpu.d3d_device.GetImmediateContext().unwrap() };
+        let mut engine = LiquidGlassEngine::new();
+        let (big_w, big_h) = (1536u32, 640u32);
+        let mut bgra = vec![0u8; (big_w * big_h * 4) as usize];
+        // 在子区域 (200, 100) 放入标记色，校验原地裁切像素偏移准确。
+        let mark_off = ((100 * big_w + 200) * 4) as usize;
+        bgra[mark_off..mark_off + 4].copy_from_slice(&[33, 144, 211, 255]);
+        engine.set_test_backdrop_bgra(&gpu, big_w, big_h, &bgra);
+        engine.bg_origin = (100, 50);
+        engine.bg_valid_size = (big_w, big_h);
+        let small_rect = RECT {
+            left: 300,
+            top: 150,
+            right: 300 + 640,
+            bottom: 150 + 160,
+        };
+        assert!(engine.shrink_bg_in_place(&gpu, &ctx, small_rect));
+        assert_eq!(engine.bg_tex_size, (640, 192));
+        assert_eq!(engine.bg_origin, (300, 150));
+        assert_eq!(engine.bg_valid_size, (640, 160));
+        // 再次以同一小框调用不应重复重建。
+        assert!(!engine.shrink_bg_in_place(&gpu, &ctx, small_rect));
+        let (_, _, stage) = create_test_rt(&gpu, 640, 192);
+        let px = readback_bgra(&ctx, engine.bg_tex.as_ref().unwrap(), &stage, 640, 192);
+        assert_eq!(&px[0..4], &[33, 144, 211, 255]);
         engine.release_resources();
     }
 

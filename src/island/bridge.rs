@@ -21,6 +21,7 @@ pub(crate) struct BridgeShape {
     pub aux: Rect,
     pub aux_r: f32,
     pub bridge_k: f32,
+    pub aux_corner_n: f32,
 }
 
 #[inline]
@@ -34,9 +35,9 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// 标准 L2 圆角矩形解析距离与梯度，与 liquid_glass.hlsl 的 sdg_rrect(n=2) 严格同源。
+/// 圆角/超椭圆矩形解析距离与梯度，与 liquid_glass.hlsl 的 sdg_rrect 严格同源。
 #[inline]
-fn rrect_sdg(x: f32, y: f32, rect: Rect, r_raw: f32) -> (f32, f32, f32) {
+pub(crate) fn rrect_sdg(x: f32, y: f32, rect: Rect, r_raw: f32, n: f32) -> (f32, f32, f32) {
     let hw = (rect.w * 0.5).max(0.5);
     let hh = (rect.h * 0.5).max(0.5);
     let r = r_raw.min(hw).min(hh).max(0.0);
@@ -48,10 +49,17 @@ fn rrect_sdg(x: f32, y: f32, rect: Rect, r_raw: f32) -> (f32, f32, f32) {
     let wy = py.abs() - (hh - r);
     let g = wx.max(wy);
     if g > 0.0 {
-        let qx = wx.max(0.0);
-        let qy = wy.max(0.0);
-        let l = qx.hypot(qy).max(1e-7);
-        (l - r, sx * qx / l, sy * qy / l)
+        let qx = wx.max(1e-7);
+        let qy = wy.max(1e-7);
+        if n <= 2.001 {
+            let l = qx.hypot(qy);
+            return (l - r, sx * qx / l, sy * qy / l);
+        }
+        let l = (qx.powf(n) + qy.powf(n)).powf(1.0 / n);
+        let gx = (qx / l).powf(n - 1.0);
+        let gy = (qy / l).powf(n - 1.0);
+        let gl = gx.hypot(gy).max(1e-4);
+        ((l - r) / gl, sx * gx / gl, sy * gy / gl)
     } else if wx >= wy {
         (g - r, sx, 0.0)
     } else {
@@ -161,25 +169,30 @@ pub(crate) fn place_attached(
 }
 
 impl BridgeShape {
-    /// 按纵向先后排序返回 `(top, top_r, bot, bot_r)`，同时兼容顶部与底部停靠。
-    fn ordered(&self) -> (Rect, f32, Rect, f32) {
+    /// 按纵向先后排序返回 `(top, top_r, top_n, bot, bot_r, bot_n)`，同时兼容顶部与底部停靠。
+    fn ordered(&self) -> (Rect, f32, f32, Rect, f32, f32) {
         if self.main.y <= self.aux.y {
-            (self.main, self.main_r, self.aux, self.aux_r)
+            (self.main, self.main_r, 2.0, self.aux, self.aux_r, self.aux_corner_n)
         } else {
-            (self.aux, self.aux_r, self.main, self.main_r)
+            (self.aux, self.aux_r, self.aux_corner_n, self.main, self.main_r, 2.0)
         }
     }
 
     #[inline]
     pub(crate) fn sdg(&self, x: f32, y: f32) -> (f32, f32, f32) {
-        let a = rrect_sdg(x, y, self.main, self.main_r);
-        let b = rrect_sdg(x, y, self.aux, self.aux_r);
+        let a = rrect_sdg(x, y, self.main, self.main_r, 2.0);
+        let b = rrect_sdg(x, y, self.aux, self.aux_r, self.aux_corner_n);
         smin_sdg(a, b, self.bridge_k)
     }
 
     #[inline]
     pub(crate) fn sdf(&self, x: f32, y: f32) -> f32 {
         self.sdg(x, y).0
+    }
+
+    #[inline]
+    pub(crate) fn aux_contains(&self, x: f32, y: f32, padding: f32) -> bool {
+        rrect_sdg(x, y, self.aux, self.aux_r, self.aux_corner_n).0 <= padding
     }
 
     pub(crate) fn union_bounds(&self) -> Rect {
@@ -216,7 +229,7 @@ impl BridgeShape {
         if self.bridge_k <= 0.5 {
             return span;
         }
-        let (top, _, bot, _) = self.ordered();
+        let (top, _, _, bot, _, _) = self.ordered();
         let y1b = top.y + top.h;
         let y2t = bot.y;
         let band_top = y2t - self.bridge_k - pad;
@@ -251,10 +264,10 @@ impl BridgeShape {
             };
             let cur_l = span.map_or(anchor, |(sx0, _)| sx0);
             let cur_r = span.map_or(anchor, |(_, sx1)| sx1);
-            let new_l = if self.sdf(cur_l - 0.12, ys) <= pad {
+            let new_l = if self.sdf(cur_l - 1e-3, ys) <= pad {
                 let mut lo = out_l;
                 let mut hi = cur_l;
-                for _ in 0..12 {
+                for _ in 0..16 {
                     let mid = 0.5 * (lo + hi);
                     if self.sdf(mid, ys) <= pad {
                         hi = mid;
@@ -266,10 +279,10 @@ impl BridgeShape {
             } else {
                 cur_l
             };
-            let new_r = if self.sdf(cur_r + 0.12, ys) <= pad {
+            let new_r = if self.sdf(cur_r + 1e-3, ys) <= pad {
                 let mut lo = cur_r;
                 let mut hi = out_r;
-                for _ in 0..12 {
+                for _ in 0..16 {
                     let mid = 0.5 * (lo + hi);
                     if self.sdf(mid, ys) <= pad {
                         lo = mid;
@@ -291,7 +304,7 @@ impl BridgeShape {
         if self.bridge_k <= 0.5 {
             return None;
         }
-        let (top, r1_raw, bot, r2_raw) = self.ordered();
+        let (top, r1_raw, _, bot, r2_raw, n2) = self.ordered();
         let y1b = top.y + top.h;
         let y2t = bot.y;
         let ov_l = top.x.max(bot.x);
@@ -309,7 +322,7 @@ impl BridgeShape {
 
         // 起点取上胶囊顶边中点；若顶部已深重叠则交由精确圆角矩形并集处理。
         let start = (top.x + top.w * 0.5, top.y);
-        if rrect_sdg(start.0, start.1, bot, r2_raw).0 <= 0.5 {
+        if rrect_sdg(start.0, start.1, bot, r2_raw, n2).0 <= 0.5 {
             return None;
         }
 
@@ -345,8 +358,8 @@ impl BridgeShape {
             // 屏幕坐标系 y 向下，外法线 (nx, ny) 顺时针切线为 (-ny, nx)。
             let (tx, ty) = (-ny, nx);
             // 在纯直边远离融合区时允许以稍大步长推进，减少无意义共线顶点。
-            let d1 = rrect_sdg(px, py, self.main, self.main_r).0;
-            let d2 = rrect_sdg(px, py, self.aux, self.aux_r).0;
+            let d1 = rrect_sdg(px, py, self.main, self.main_r, 2.0).0;
+            let d2 = rrect_sdg(px, py, self.aux, self.aux_r, self.aux_corner_n).0;
             let flat = (nx.abs() > 0.999 || ny.abs() > 0.999) && (d1 - d2).abs() > self.bridge_k + 3.0;
             let step = if flat { 5.0 } else { base_step };
 
@@ -391,7 +404,7 @@ impl BridgeShape {
 
     /// 构造单一连续封闭的 D2D 外轮廓几何（Solid/Acrylic 填色、外描边与 DComp 裁切共用）。
     pub(crate) fn geometry(&self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
-        let (top, r1_raw, bot, r2_raw) = self.ordered();
+        let (top, r1_raw, _, bot, r2_raw, _) = self.ordered();
         let r1 = r1_raw.min(top.w * 0.5).min(top.h * 0.5).max(0.0);
         let r2 = r2_raw.min(bot.w * 0.5).min(bot.h * 0.5).max(0.0);
 
@@ -570,7 +583,7 @@ mod tests {
         for (main, mr, aw, ah, ar, acx, aw_start) in cases {
             for progress in [0.35_f32, 0.65, 0.85, 1.0, 1.05] {
                 let (aux, r, k) = place_attached(main, aw, ah, ar, progress, acx, aw_start, 760.0, 420.0, false);
-                let shape = BridgeShape { main, main_r: mr, aux, aux_r: r, bridge_k: k };
+                let shape = BridgeShape { main, main_r: mr, aux, aux_r: r, bridge_k: k, aux_corner_n: 2.0 };
                 if k > 1.0 {
                     let pts = shape
                         .trace_smin_contour()

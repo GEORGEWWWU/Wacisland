@@ -41,30 +41,38 @@ float fbm3(float2 p) {
     [unroll] for (int i = 0; i < 3; i++) { v += a * vnoise(p); p = mul(FBM_ROT, p) * 2.03 + float2(17.1, 31.7); a *= 0.5; }
     return v;
 }
-float sd_rrect(float2 p, float2 hs, float r) { float2 q = abs(p) - (hs - r); return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }
-float sd_rrect_n(float2 p, float2 hs, float r, float n) {
-    float2 w = abs(p) - (hs - r);
+float3 sdg_rrect_n(float2 p, float2 hs, float r, float n) {
+    float2 sg = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    float2 w = abs(p) - (hs - float2(r, r));
     float g = max(w.x, w.y);
     if (g > 0.0) {
-        float2 q = max(w, 1e-7);
-        if (n <= 2.001) return length(q) - r;
+        float2 q = max(w, float2(1e-7, 1e-7));
+        if (n <= 2.001) {
+            float l = length(q);
+            return float3(l - r, sg * q / l);
+        }
         float l = pow(pow(q.x, n) + pow(q.y, n), 1.0 / n);
-        float2 grad = pow(q / l, n - 1.0);
-        return (l - r) / max(length(grad), 1e-4);
+        float2 grad = pow(q / l, float2(n - 1.0, n - 1.0));
+        float gl = max(length(grad), 1e-4);
+        return float3((l - r) / gl, sg * grad / gl);
     }
-    return g - r;
+    return (w.x >= w.y) ? float3(g - r, sg.x, 0.0) : float3(g - r, 0.0, sg.y);
 }
-float smin_poly(float a, float b, float k) {
-    if (k <= 0.001) return min(a, b);
-    float h = max(k - abs(a - b), 0.0) / k;
-    return min(a, b) - 0.25 * h * h * k;
+float3 smin_grad(float3 a, float3 b, float k) {
+    if (k <= 0.001) return (a.x < b.x) ? a : b;
+    float h = max(k - abs(a.x - b.x), 0.0) / k;
+    float s = 0.25 * h * h * k;
+    float w = 0.5 * h;
+    return (a.x < b.x) ? float3(a.x - s, lerp(a.yz, b.yz, w)) : float3(b.x - s, lerp(b.yz, a.yz, w));
 }
 float sd_weather_shape(float2 pos_px) {
     float2 hs = pill_rect.zw * 0.5;
-    float d_aux = sd_rrect_n(pos_px - (pill_rect.xy + hs), hs, copy_bounds.z, max(bridge_params.z, 2.0));
-    if (abs(bridge_params.w) <= 0.5) return d_aux;
-    float d_main = sd_rrect(pos_px - bridge_main.xy, bridge_main.zw, bridge_params.x);
-    return smin_poly(d_main, d_aux, bridge_params.y);
+    float3 dg_aux = sdg_rrect_n(pos_px - (pill_rect.xy + hs), hs, copy_bounds.z, max(bridge_params.z, 2.0));
+    if (abs(bridge_params.w) <= 0.5) return dg_aux.x;
+    float3 dg_main = sdg_rrect_n(pos_px - bridge_main.xy, bridge_main.zw, bridge_params.x, 2.0);
+    float3 dg = smin_grad(dg_main, dg_aux, bridge_params.y);
+    // 与 liquid_glass.hlsl 同源梯度归一化，消除液桥斜肩处 AA 偏暗露缝。
+    return dg.x / max(length(dg.yz), 0.25);
 }
 float bg_seam_fade(float2 dip_pos, float2 pill_sz, float ds) {
     float sd = bridge_params.w;
@@ -97,7 +105,7 @@ bool init_bg_ctx(float4 pos, out BgCtx c) {
     float dp = sd_weather_shape(pos.xy);
     if (dp > 0.5) return false;
     float ds = max(copy_bounds.w, 0.5);
-    float aa = (abs(bridge_params.w) > 0.5) ? smoothstep(0.15, -1.0, dp) : smoothstep(0.5, -0.75, dp);
+    float aa = (abs(bridge_params.w) > 0.5) ? saturate(0.5 - dp) : smoothstep(0.5, -0.75, dp);
     if (aa <= 0.001) return false;
     c.dip_pos = (pos.xy - pill_rect.xy) / ds; c.pill_sz = max(pill_rect.zw / ds, 1.0); c.uv_n = c.dip_pos / c.pill_sz;
     float sf = bg_seam_fade(c.dip_pos, c.pill_sz, ds);

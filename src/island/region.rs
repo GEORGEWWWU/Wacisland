@@ -111,6 +111,7 @@ impl PillRegion {
                     aux: aux_rect,
                     aux_r,
                     bridge_k: a.bridge_k as f32 / SUBPIXELS,
+                    aux_corner_n: 2.0,
                 },
                 extra,
             )
@@ -348,6 +349,39 @@ mod tests {
             assert!(!PtInRegion(region, 180, 27).as_bool()); // 主胶囊左侧透明区
             assert!(!PtInRegion(region, 180, 47).as_bool()); // 液桥左侧凹槽外
             let _ = DeleteObject(region);
+        }
+
+        // 200% DPI 零缝隙 (gap=-1, k=26) 液桥腰部外膨区必须全覆盖不截断。
+        let scale = 2.0_f32;
+        let main2 = Rect { x: 100.0 * scale, y: 8.0 * scale, w: 260.0 * scale, h: 28.0 * scale };
+        let aux2 = Rect { x: 100.0 * scale, y: 35.0 * scale, w: 260.0 * scale, h: 174.0 * scale };
+        let k2 = 26.0 * scale;
+        let r_scale = ((1.0 - 2.0_f32.powf(-1.0 / 3.6)) / (1.0 - 2.0_f32.powf(-0.5))).clamp(0.5, 1.0);
+        let aux_r2 = 28.0 * r_scale * scale;
+        let shape2 = BridgeShape {
+            main: main2,
+            main_r: 14.0 * scale,
+            aux: aux2,
+            aux_r: aux_r2,
+            bridge_k: k2,
+            aux_corner_n: 2.0,
+        };
+        let rgn2 = PillRegion::new(main2, 14.0 * scale, 0.5)
+            .with_attached(aux2, aux_r2, k2, 0.5, 0.0)
+            .create(&mut Vec::new());
+        assert!(!rgn2.is_invalid());
+        unsafe {
+            for y in 40..120 {
+                for x in 180..740 {
+                    if shape2.sdf(x as f32 + 0.5, y as f32 + 0.5) <= 0.0 {
+                        assert!(
+                            PtInRegion(rgn2, x, y).as_bool(),
+                            "200% DPI bridge waist pixel ({x}, {y}) clipped outside HRGN"
+                        );
+                    }
+                }
+            }
+            let _ = DeleteObject(rgn2);
         }
     }
 }
