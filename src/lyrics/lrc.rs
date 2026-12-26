@@ -499,11 +499,7 @@ fn parse_yrc_plain_lines(raw: &str) -> Vec<LyricLine> {
     finalize_timed_lines(entries)
 }
 
-pub fn attach_translations(lines: &mut [LyricLine], raw_trans_lrc: &str) {
-    attach_translations_with_mode(lines, raw_trans_lrc, true);
-}
-
-pub(crate) fn attach_translations_with_mode(
+pub fn attach_translations(
     lines: &mut [LyricLine],
     raw_trans_lrc: &str,
     allow_overwrite_inline: bool,
@@ -728,7 +724,7 @@ mod tests {
 
         // 译文轨同时间戳翻译署名在前时，紧随其后的首句译文不应被吞掉
         let mut orig = parse_lrc("[00:00.00]First line\n[00:05.00]Second line");
-        attach_translations(&mut orig, "[00:00.00]翻译：测试\n[00:00.00]第一句译文\n[00:05.00]第二句译文");
+        attach_translations(&mut orig, "[00:00.00]翻译：测试\n[00:00.00]第一句译文\n[00:05.00]第二句译文", true);
         assert_eq!(orig[0].translation.as_deref(), Some("第一句译文"));
         assert_eq!(orig[1].translation.as_deref(), Some("第二句译文"));
 
@@ -747,7 +743,7 @@ mod tests {
             "[00:10.00]沈むように\n[00:10.00]shizumu you ni\n[00:15.00]Hello\n[00:15.00]你好",
         );
         assert_eq!(lines[0].translation.as_deref(), Some("shizumu you ni"));
-        attach_translations(&mut lines, "[00:10.00]像是沉溺一般\n[00:15.00]he lo");
+        attach_translations(&mut lines, "[00:10.00]像是沉溺一般\n[00:15.00]he lo", true);
         assert_eq!(lines[0].translation.as_deref(), Some("像是沉溺一般"));
         assert_eq!(lines[1].translation.as_deref(), Some("你好"));
 
@@ -760,13 +756,13 @@ mod tests {
         let mixed_ytlrc = "[00:00.00]翻译：测试\n\
                            [20000,3000](20000,1000,0)你好世界\n\
                            [25000,2000](25000,1000,0)第二句";
-        attach_translations(&mut yrc_lines, mixed_ytlrc);
+        attach_translations(&mut yrc_lines, mixed_ytlrc, false);
         assert_eq!(yrc_lines[0].translation.as_deref(), Some("你好世界"));
         assert_eq!(yrc_lines[1].translation.as_deref(), Some("第二句"));
 
         // 无词元括号的 [ms,dur]纯文本 译文回退
         let mut yrc_plain = parse_netease_yrc("[20000,2000](20000,500,0)Hello (20500,500,0)world");
-        attach_translations(&mut yrc_plain, "[00:00.00]翻译：测试\n[20000,2000]你好世界");
+        attach_translations(&mut yrc_plain, "[00:00.00]翻译：测试\n[20000,2000]你好世界", false);
         assert_eq!(yrc_plain[0].translation.as_deref(), Some("你好世界"));
     }
 }

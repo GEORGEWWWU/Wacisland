@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::config::LyricSource;
 use crate::lyrics::http::{http_get, http_post, url_encode};
 use crate::lyrics::lrc::{
-    attach_translations_with_mode, clean_lyric_body, evaluate_lyric_quality,
+    attach_translations, clean_lyric_body, evaluate_lyric_quality,
     finalize_sorted_timed_lines, has_cjk_ideograph, has_kana_or_hangul, has_word_by_word_data,
     into_trimmed_string, is_credit_line, is_non_lyric_placeholder, is_pure_zh, parse_lrc,
     parse_netease_yrc, parse_qq_yrc, unescape_lrc_entities, LyricLine,
@@ -487,13 +487,13 @@ fn try_finish_yrc_or_lrc(
             if has_word_by_word_data(&yrc_lines) {
                 let mut skip_tlyric = false;
                 if let Some(ytrans) = raw_yrc_trans.filter(|s| !s.is_empty()) {
-                    let attached = attach_translations_with_mode(&mut yrc_lines, ytrans, false);
+                    let attached = attach_translations(&mut yrc_lines, ytrans, false);
                     let vocal_count = yrc_lines.iter().filter(|l| !is_credit_line(&l.text)).count();
                     // ytlrc 覆盖率足够时跳过 tlyric，防止 // 留白被邻句偏移译文跨句污染并省去重复解析
                     skip_tlyric = attached > 0 && attached * 5 >= vocal_count * 4;
                 }
                 if !skip_tlyric && !trans.is_empty() {
-                    attach_translations_with_mode(&mut yrc_lines, trans, false);
+                    attach_translations(&mut yrc_lines, trans, false);
                 }
                 if let Some(res) = finish_match_lines(
                     source, score, yrc_lines, meta.duration_secs, meta.title.clone(), meta.artist.clone(),
@@ -506,7 +506,7 @@ fn try_finish_yrc_or_lrc(
     if let Some(lrc) = raw_lrc.filter(|s| !s.is_empty()) {
         let mut lines = parse_lrc(lrc);
         if !trans.is_empty() {
-            attach_translations_with_mode(&mut lines, trans, true);
+            attach_translations(&mut lines, trans, true);
         }
         return finish_match_lines(
             source, score, lines, meta.duration_secs, meta.title.clone(), meta.artist.clone(),
@@ -597,7 +597,7 @@ fn backfill_qq_translation_via_vkeys(
         return;
     };
     if let Some(trans) = data.trans.as_deref().filter(|s| !s.is_empty()) {
-        attach_translations_with_mode(lines, trans, true);
+        attach_translations(lines, trans, true);
     }
 }
 
