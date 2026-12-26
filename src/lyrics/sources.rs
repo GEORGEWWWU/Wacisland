@@ -11,7 +11,8 @@ use crate::config::LyricSource;
 use crate::lyrics::http::{http_get, http_post, url_encode};
 use crate::lyrics::lrc::{
     attach_translations, clean_lyric_body, evaluate_lyric_quality, finalize_timed_lines,
-    has_word_by_word_data, parse_lrc, parse_netease_yrc, parse_qq_yrc, unescape_lrc_entities,
+    has_cjk_ideograph, has_kana_or_hangul, has_word_by_word_data, is_credit_line,
+    is_non_lyric_placeholder, parse_lrc, parse_netease_yrc, parse_qq_yrc, unescape_lrc_entities,
     LyricLine,
 };
 use crate::lyrics::scoring::{parse_cn_interval_secs, score_candidate, CandidateMeta, TrackQuery};
@@ -260,7 +261,12 @@ api_structs! {
         #[serde(borrow)] al: LossyObj<NeNamed<'a>>, duration: OptF64, dt: OptF64,
     }
     struct NeLyricField<'a> { #[serde(borrow)] lyric: OptStr<'a> }
-    struct NeLyricResp<'a> { #[serde(borrow)] yrc: LossyObj<NeLyricField<'a>>, #[serde(borrow)] lrc: LossyObj<NeLyricField<'a>>, #[serde(borrow)] tlyric: LossyObj<NeLyricField<'a>> }
+    struct NeLyricResp<'a> {
+        #[serde(borrow)] yrc: LossyObj<NeLyricField<'a>>,
+        #[serde(borrow)] lrc: LossyObj<NeLyricField<'a>>,
+        #[serde(borrow)] tlyric: LossyObj<NeLyricField<'a>>,
+        #[serde(borrow)] ytlrc: LossyObj<NeLyricField<'a>>,
+    }
     #[serde(rename_all = "camelCase")]
     struct LrcLibItem<'a> {
         #[serde(borrow)] synced_lyrics: OptStr<'a>, #[serde(borrow)] track_name: OptStr<'a>,
@@ -468,12 +474,16 @@ fn try_finish_yrc_or_lrc(
     parse_yrc: fn(&str) -> Vec<LyricLine>,
     raw_lrc: Option<&str>,
     raw_trans: Option<&str>,
+    raw_yrc_trans: Option<&str>,
 ) -> Option<SourceMatch> {
     let trans = raw_trans.unwrap_or("");
     if want_wbw {
         if let Some(yrc) = raw_yrc.filter(|s| !s.is_empty()) {
             let mut yrc_lines = parse_yrc(yrc);
             if has_word_by_word_data(&yrc_lines) {
+                if let Some(ytrans) = raw_yrc_trans.filter(|s| !s.is_empty()) {
+                    attach_translations(&mut yrc_lines, ytrans);
+                }
                 if !trans.is_empty() {
                     attach_translations(&mut yrc_lines, trans);
                 }
@@ -524,6 +534,7 @@ fn try_vkeys_qq_lyric(
         parse_qq_yrc,
         data.lrc.as_deref(),
         data.trans.as_deref(),
+        None,
     )
 }
 
@@ -566,6 +577,7 @@ fn fetch_qq_music(
             }
         }
 
+        let vkeys_search_ok = !picks.is_empty();
         if picks.is_empty() && !is_expired(cancel, deadline) {
             let smart_path = format!("/splcloud/fcgi-bin/smartbox_new.fcg?key={word}&format=json&utf8=1");
             if let Some((200, body)) = http_get("c.y.qq.com", &smart_path, "Referer: https://y.qq.com/\r\n", cancel, deadline) {
@@ -610,14 +622,17 @@ fn fetch_qq_music(
                 return None;
             }
 
-            if want_wbw {
-                let vkeys_path = picked
-                    .mid
-                    .as_ref()
-                    .map(|mid| format!("/v2/music/tencent/lyric?mid={}", url_encode(mid)))
-                    .or_else(|| picked.id.map(|id| format!("/v2/music/tencent/lyric?id={id}")));
-                if let Some(path) = vkeys_path {
-                    if let Some(res) = try_vkeys_qq_lyric(&path, picked.score, &picked.meta, true, cancel, deadline) {
+            let vkeys_path = picked
+                .mid
+                .as_ref()
+                .map(|mid| format!("/v2/music/tencent/lyric?mid={}", url_encode(mid)))
+                .or_else(|| picked.id.map(|id| format!("/v2/music/tencent/lyric?id={id}")));
+            // 直连 c.y.qq.com 外语歌 trans 常为空，vkeys 可用时非逐字也优先走 vkeys 以保译文
+            let prefer_vkeys = want_wbw || vkeys_search_ok;
+
+            if prefer_vkeys {
+                if let Some(ref path) = vkeys_path {
+                    if let Some(res) = try_vkeys_qq_lyric(path, picked.score, &picked.meta, want_wbw, cancel, deadline) {
                         return Some(res);
                     }
                 }
@@ -629,7 +644,7 @@ fn fetch_qq_music(
                     if let Some(resp) = parse_json::<QqDirectLyricResp>(&body) {
                         if let Some(res) = try_finish_yrc_or_lrc(
                             LyricSource::QqMusic, picked.score, &picked.meta, false,
-                            None, parse_qq_yrc, resp.lyric.as_deref(), resp.trans.as_deref(),
+                            None, parse_qq_yrc, resp.lyric.as_deref(), resp.trans.as_deref(), None,
                         ) {
                             return Some(res);
                         }
@@ -637,11 +652,10 @@ fn fetch_qq_music(
                 }
             }
 
-            if !want_wbw {
-                if let Some(id) = picked.id {
+            if !prefer_vkeys {
+                if let Some(ref path) = vkeys_path {
                     if !is_expired(cancel, deadline) {
-                        let path = format!("/v2/music/tencent/lyric?id={id}");
-                        if let Some(res) = try_vkeys_qq_lyric(&path, picked.score, &picked.meta, false, cancel, deadline) {
+                        if let Some(res) = try_vkeys_qq_lyric(path, picked.score, &picked.meta, false, cancel, deadline) {
                             return Some(res);
                         }
                     }
@@ -735,6 +749,7 @@ fn fetch_netease(
                         parse_netease_yrc,
                         resp.lrc.0.as_ref().and_then(|f| f.lyric.as_deref()),
                         resp.tlyric.0.as_ref().and_then(|f| f.lyric.as_deref()),
+                        resp.ytlrc.0.as_ref().and_then(|f| f.lyric.as_deref()),
                     ) {
                         return Some(res);
                     }
@@ -748,7 +763,7 @@ fn fetch_netease(
                         let raw_lrc = data.lrc.as_deref().filter(|s| !s.is_empty()).or(data.rc.as_deref());
                         if let Some(res) = try_finish_yrc_or_lrc(
                             LyricSource::Netease, picked.score, &picked.meta, want_wbw,
-                            data.yrc.as_deref(), parse_netease_yrc, raw_lrc, data.trans.as_deref(),
+                            data.yrc.as_deref(), parse_netease_yrc, raw_lrc, data.trans.as_deref(), None,
                         ) {
                             return Some(res);
                         }
@@ -956,7 +971,7 @@ fn fetch_kuwo(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Opt
                     Some((t, text))
                 })
                 .collect();
-            let lines = finalize_timed_lines(raw_entries, true, true);
+            let lines = parse_kuwo_lrclist(raw_entries);
             let api_dur = data.songinfo.0.and_then(|s| s.duration.0).filter(|&d| d > 1.0);
             if let Some(matched) = finish_match_lines(LyricSource::Kuwo, meta_score, lines, duration_secs.or(api_dur), title, artist) {
                 return Some(matched);
@@ -964,6 +979,142 @@ fn fetch_kuwo(query: &TrackQuery, cancel: &AtomicBool, deadline: Instant) -> Opt
         }
     }
     None
+}
+
+fn looks_like_foreign_lyric(s: &str) -> bool {
+    has_kana_or_hangul(s) || (!has_cjk_ideograph(s) && s.chars().any(|c| c.is_alphabetic()))
+}
+
+fn is_kuwo_shifted_bilingual(groups: &[(f64, Vec<String>)]) -> bool {
+    let (mut pair_count, mut leading_blank_pairs, mut trans_before_foreign) = (0usize, 0usize, 0usize);
+    for (_, texts) in groups {
+        if texts.len() < 2 {
+            continue;
+        }
+        pair_count += 1;
+        let (a, b) = (texts[0].trim(), texts[1].trim());
+        if is_non_lyric_placeholder(a) && !is_non_lyric_placeholder(b) {
+            leading_blank_pairs += 1;
+        } else if !is_non_lyric_placeholder(a)
+            && !is_non_lyric_placeholder(b)
+            && has_cjk_ideograph(a)
+            && !has_kana_or_hangul(a)
+            && looks_like_foreign_lyric(b)
+        {
+            trans_before_foreign += 1;
+        }
+    }
+    if pair_count < 3 {
+        return false;
+    }
+    if leading_blank_pairs >= 1 {
+        return true;
+    }
+    let first_single = groups.first().is_some_and(|(_, t)| t.len() == 1);
+    let last_single = groups.last().is_some_and(|(_, t)| t.len() == 1);
+    first_single && last_single && trans_before_foreign * 2 >= pair_count
+}
+
+fn parse_kuwo_lrclist(mut raw_entries: Vec<(f64, String)>) -> Vec<LyricLine> {
+    raw_entries.retain(|(t, _)| t.is_finite() && *t >= 0.0);
+    if raw_entries.is_empty() {
+        return Vec::new();
+    }
+    raw_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut groups: Vec<(f64, Vec<String>)> = Vec::new();
+    for (ts, text) in raw_entries {
+        if let Some(last) = groups.last_mut().filter(|(t, _)| (ts - *t).abs() < 0.005) {
+            last.1.push(text);
+        } else {
+            groups.push((ts, vec![text]));
+        }
+    }
+
+    if !is_kuwo_shifted_bilingual(&groups) {
+        let flat = groups
+            .into_iter()
+            .flat_map(|(ts, texts)| texts.into_iter().map(move |text| (ts, text)))
+            .collect();
+        return finalize_timed_lines(flat);
+    }
+
+    // 酷我双语 lrclist 将上一句译文放在下一句时间戳首位、原文紧随其后，并常以尾行单条译文收束
+    let (mut first_zh, mut second_zh, mut both_count) = (0usize, 0usize, 0usize);
+    for (_, texts) in &groups {
+        if texts.len() >= 2 {
+            let (a, b) = (texts[0].trim(), texts[1].trim());
+            if !is_non_lyric_placeholder(a) && !is_non_lyric_placeholder(b) {
+                both_count += 1;
+                if has_cjk_ideograph(a) && !has_kana_or_hangul(a) { first_zh += 1; }
+                if has_cjk_ideograph(b) && !has_kana_or_hangul(b) { second_zh += 1; }
+            }
+        }
+    }
+    let trans_mostly_zh = both_count >= 2 && first_zh * 2 > both_count && first_zh > second_zh;
+
+    let mut lines: Vec<LyricLine> = Vec::with_capacity(groups.len());
+    let mut pending_empty_ts: Option<f64> = None;
+    let last_idx = groups.len() - 1;
+
+    let attach_prev = |lines: &mut Vec<LyricLine>, raw: &str| {
+        let tr = raw.trim();
+        if !is_non_lyric_placeholder(tr) && !is_credit_line(tr) {
+            if let Some(prev) = lines.last_mut() {
+                if prev.translation.is_none() && !prev.text.eq_ignore_ascii_case(tr) {
+                    prev.translation = Some(tr.to_string());
+                }
+            }
+        }
+    };
+
+    for (idx, (ts, mut texts)) in groups.into_iter().enumerate() {
+        let orig = if texts.len() >= 2 {
+            let prev_trans = texts.remove(0);
+            attach_prev(&mut lines, &prev_trans);
+            texts.into_iter().find(|s| !is_non_lyric_placeholder(s))
+        } else {
+            let single = texts.pop().unwrap_or_default();
+            let trimmed = single.trim();
+            if is_non_lyric_placeholder(trimmed) {
+                None
+            } else {
+                let is_tail_trans = idx == last_idx
+                    && lines.last().is_some_and(|p| p.translation.is_none())
+                    && (!trans_mostly_zh || (has_cjk_ideograph(trimmed) && !has_kana_or_hangul(trimmed)));
+                if is_tail_trans {
+                    attach_prev(&mut lines, trimmed);
+                    continue;
+                }
+                Some(single)
+            }
+        };
+
+        let Some(body) = orig else {
+            if pending_empty_ts.is_none() && !lines.is_empty() {
+                pending_empty_ts = Some(ts);
+            }
+            continue;
+        };
+        if let Some(empty_ts) = pending_empty_ts.take() {
+            if ts - empty_ts >= 4.5 {
+                if let Some(prev) = lines.last_mut() {
+                    prev.explicit_interlude_after = true;
+                }
+            }
+        }
+        let trimmed = body.trim();
+        let text = if trimmed.len() == body.len() { body } else { trimmed.to_string() };
+        lines.push(LyricLine {
+            time_secs: ts,
+            text,
+            translation: None,
+            explicit_interlude_after: false,
+            words: Vec::new(),
+        });
+    }
+
+    lines
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,7 +1265,7 @@ mod tests {
         let data = lrc_resp.data.0.unwrap();
         let meta = CandidateMeta { title: "Hello".into(), artist: "Singer".into(), album: String::new(), duration_secs: Some(180.0) };
         let matched = try_finish_yrc_or_lrc(
-            LyricSource::QqMusic, 80, &meta, false, None, parse_qq_yrc, data.lrc.as_deref(), data.trans.as_deref(),
+            LyricSource::QqMusic, 80, &meta, false, None, parse_qq_yrc, data.lrc.as_deref(), data.trans.as_deref(), None,
         )
         .expect("should match non-wbw qq lrc with translation");
         assert_eq!(matched.lines[0].translation.as_deref(), Some("你好世界"));
@@ -1124,12 +1275,13 @@ mod tests {
         assert!(bad_resp.data.0.is_empty());
 
         let ne_mixed: NeLyricResp = serde_json::from_slice(
-            br#"{"yrc":"","lrc":{"lyric":"[00:10.00]Line"},"tlyric":[]}"#,
+            br#"{"yrc":"","lrc":{"lyric":"[00:10.00]Line"},"tlyric":[],"ytlrc":null}"#,
         )
         .unwrap();
         assert!(ne_mixed.yrc.0.is_none());
         assert_eq!(ne_mixed.lrc.0.unwrap().lyric.as_deref(), Some("[00:10.00]Line"));
         assert!(ne_mixed.tlyric.0.is_none());
+        assert!(ne_mixed.ytlrc.0.is_none());
 
         // 单笔 null 或异常元素应被 LossyVec 静默跳过而非整包失败
         let lrclib_mixed = br#"[null, "bad", {"trackName":"Ok","artistName":"Artist","syncedLyrics":"[00:10.00]Hi"}]"#;
@@ -1184,20 +1336,81 @@ mod tests {
 
     #[test]
     fn kuwo_shared_finalize_sorts_before_marking_interlude() {
-        let lines = finalize_timed_lines(
-            vec![
-                (30.0, clean_lyric_body("副歌\n第一句")),
-                (10.0, clean_lyric_body("主歌第一句")),
-                (12.0, String::new()),
-                (10.0, clean_lyric_body("同時間譯文")),
-            ],
-            true,
-            true,
-        );
+        let lines = parse_kuwo_lrclist(vec![
+            (30.0, clean_lyric_body("副歌\n第一句")),
+            (10.0, clean_lyric_body("主歌第一句")),
+            (12.0, String::new()),
+            (10.0, clean_lyric_body("同時間譯文")),
+        ]);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "主歌第一句");
+        assert_eq!(lines[0].translation.as_deref(), Some("同時間譯文"));
         assert!(lines[0].explicit_interlude_after);
         assert_eq!(lines[1].text, "副歌 第一句");
+    }
+
+    #[test]
+    fn kuwo_shifted_bilingual_restores_original_and_aligns_translations() {
+        // 复现酷我真实外语歌 lrclist 结构（Fearless / 夜に駆ける）：上一句译文位于下一句时间戳首位
+        let lines = parse_kuwo_lrclist(vec![
+            (0.0, "Fearless - Taylor Swift".into()),
+            (5.08, String::new()),
+            (5.08, "Lyrics by：Taylor Swift".into()),
+            (20.35, String::new()),
+            (20.35, "There's something 'bout the way".into()),
+            (25.46, "雨后的街道散发着别样的魅力".into()),
+            (25.46, "There's a glow off the pavement".into()),
+            (30.26, "人行道上映射出微光".into()),
+            (30.26, "Oh yeah".into()),
+            (35.0, String::new()),
+            (35.0, "We're driving down the road".into()),
+            (40.0, "沿着小道缓缓驶过".into()),
+        ]);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[2].text, "There's something 'bout the way");
+        assert_eq!(lines[2].translation.as_deref(), Some("雨后的街道散发着别样的魅力"));
+        assert_eq!(lines[3].text, "There's a glow off the pavement");
+        assert_eq!(lines[3].translation.as_deref(), Some("人行道上映射出微光"));
+        assert_eq!(lines[4].text, "Oh yeah");
+        assert_eq!(lines[4].translation, None);
+        assert_eq!(lines[5].text, "We're driving down the road");
+        assert_eq!(lines[5].translation.as_deref(), Some("沿着小道缓缓驶过"));
+
+        // 无 credit 行的日语错位双语也应正确识别并还原末句译文
+        let jp = parse_kuwo_lrclist(vec![
+            (1.8, "沈むように溶けてゆくように".into()),
+            (9.2, "像是沉溺溶化一般".into()),
+            (9.2, "二人だけの空が広がる夜に".into()),
+            (31.58, "在只有你我二人的广阔夜空之下".into()),
+            (31.58, "「さよなら」だけだった".into()),
+            (34.29, "你只留下了一句「再见了」".into()),
+            (34.29, "二人今 夜に駆け出していく".into()),
+            (40.0, "两人现在 向夜晚飞奔而去".into()),
+        ]);
+        assert_eq!(jp.len(), 4);
+        assert_eq!(jp[0].text, "沈むように溶けてゆくように");
+        assert_eq!(jp[0].translation.as_deref(), Some("像是沉溺溶化一般"));
+        assert_eq!(jp[3].text, "二人今 夜に駆け出していく");
+        assert_eq!(jp[3].translation.as_deref(), Some("两人现在 向夜晚飞奔而去"));
+    }
+
+    #[test]
+    fn netease_yrc_prefers_ytlrc_when_tlyric_drifts_beyond_tolerance() {
+        let yrc = "\
+[20220,2280](20220,300,0)There's (20520,630,0)something\n\
+[25410,2700](25410,360,0)There's (25770,500,0)glow\n\
+[28110,2040](28110,180,0)You (28290,480,0)walk";
+        // tlyric 第 3 句偏差 0.38s > 0.35s 容差；ytlrc 与 yrc 毫秒对齐
+        let tlyric = "[00:20.550]第一句普通译文\n[00:25.566]第二句普通译文\n[00:28.490]第三句偏移译文";
+        let ytlrc = "[00:20.220]第一句精准译文\n[00:25.410]第二句精准译文\n[00:28.110]第三句精准译文";
+        let meta = CandidateMeta { title: "Fearless".into(), artist: "Taylor Swift".into(), album: String::new(), duration_secs: Some(240.0) };
+        let matched = try_finish_yrc_or_lrc(
+            LyricSource::Netease, 80, &meta, true, Some(yrc), parse_netease_yrc, None, Some(tlyric), Some(ytlrc),
+        )
+        .expect("should match netease yrc with ytlrc");
+        assert_eq!(matched.lines.len(), 3);
+        assert_eq!(matched.lines[0].translation.as_deref(), Some("第一句精准译文"));
+        assert_eq!(matched.lines[2].translation.as_deref(), Some("第三句精准译文"));
     }
 
     #[test]

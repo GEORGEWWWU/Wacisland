@@ -113,14 +113,25 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         }
     }
 
-    finalize_timed_lines(raw_entries, false, false)
+    finalize_timed_lines(raw_entries)
 }
 
-pub(crate) fn finalize_timed_lines(
-    mut raw_entries: Vec<(f64, String)>,
-    skip_double_slash: bool,
-    dedup_same_time_any_text: bool,
-) -> Vec<LyricLine> {
+pub(crate) fn has_cjk_ideograph(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF))
+}
+
+pub(crate) fn has_kana_or_hangul(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xAC00..=0xD7AF))
+}
+
+pub(crate) fn is_non_lyric_placeholder(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || t == "//"
+}
+
+pub(crate) fn finalize_timed_lines(mut raw_entries: Vec<(f64, String)>) -> Vec<LyricLine> {
     raw_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut lines: Vec<LyricLine> = Vec::with_capacity(raw_entries.len());
@@ -131,16 +142,26 @@ pub(crate) fn finalize_timed_lines(
             continue;
         }
         let trimmed = body.trim();
-        if trimmed.is_empty() || (skip_double_slash && trimmed == "//") {
+        if is_non_lyric_placeholder(trimmed) {
             if pending_empty_ts.is_none() && !lines.is_empty() {
                 pending_empty_ts = Some(ts);
             }
             continue;
         }
-        if dedup_same_time_any_text
-            && lines.last().is_some_and(|prev| (ts - prev.time_secs).abs() < 0.005)
-        {
+        // 同时间戳（<5ms）多行视为双语附加行，折叠为译文以免 line_index_at 跳过原文
+        if let Some(prev) = lines.last_mut().filter(|p| (ts - p.time_secs).abs() < 0.005) {
             pending_empty_ts = None;
+            if !is_credit_line(trimmed) && !prev.text.eq_ignore_ascii_case(trimmed) {
+                let prefer_cjk = prev.translation.as_deref().is_some_and(|cur| {
+                    !has_cjk_ideograph(cur)
+                        && has_cjk_ideograph(trimmed)
+                        && !has_kana_or_hangul(trimmed)
+                        && (!has_cjk_ideograph(&prev.text) || has_kana_or_hangul(&prev.text))
+                });
+                if prev.translation.is_none() || prefer_cjk {
+                    prev.translation = Some(trimmed.to_string());
+                }
+            }
             continue;
         }
         if let Some(empty_ts) = pending_empty_ts.take() {
@@ -160,9 +181,6 @@ pub(crate) fn finalize_timed_lines(
         });
     }
 
-    if !dedup_same_time_any_text {
-        lines.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 0.005 && a.text == b.text);
-    }
     lines
 }
 
@@ -393,7 +411,10 @@ pub fn attach_translations(lines: &mut [LyricLine], raw_trans_lrc: &str) {
     if lines.is_empty() || raw_trans_lrc.trim().is_empty() {
         return;
     }
-    let trans_lines = parse_lrc(raw_trans_lrc);
+    let mut trans_lines = parse_lrc(raw_trans_lrc);
+    if trans_lines.is_empty() {
+        trans_lines = parse_netease_yrc(raw_trans_lrc);
+    }
     if trans_lines.is_empty() {
         return;
     }
@@ -523,5 +544,31 @@ mod tests {
         assert_eq!(clean_lyric_body("hello   world"), "hello world");
         assert_eq!(clean_lyric_body("你好\u{3000}\u{3000}世界"), "你好 世界");
         assert_eq!(clean_lyric_body("a\t\r\n  \u{3000}b"), "a b");
+    }
+
+    #[test]
+    fn folds_same_timestamp_bilingual_lrc_into_translation_preserving_original() {
+        let raw = "\
+[00:10.00]There's something 'bout the way
+[00:10.00]雨后的街道散发着别样的魅力
+[00:15.00]You walk me to the car
+[00:15.00]//
+[00:20.00]沈むように溶けてゆくように
+[00:20.00]shizumu you ni tokete yuku you ni
+[00:20.00]像是沉溺溶化一般";
+        let lines = parse_lrc(raw);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "There's something 'bout the way");
+        assert_eq!(lines[0].translation.as_deref(), Some("雨后的街道散发着别样的魅力"));
+        assert_eq!(lines[1].text, "You walk me to the car");
+        assert_eq!(lines[1].translation, None);
+        assert_eq!(lines[2].text, "沈むように溶けてゆくように");
+        assert_eq!(lines[2].translation.as_deref(), Some("像是沉溺溶化一般"));
+
+        let raw_en = "[00:10.00]Hello world\n[00:10.00]he lo wo er de\n[00:10.00]你好世界";
+        let lines_en = parse_lrc(raw_en);
+        assert_eq!(lines_en.len(), 1);
+        assert_eq!(lines_en[0].text, "Hello world");
+        assert_eq!(lines_en[0].translation.as_deref(), Some("你好世界"));
     }
 }
