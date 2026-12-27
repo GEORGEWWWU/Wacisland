@@ -505,6 +505,7 @@ const DICT: &[(&str, &str)] = &[
     ("上下双行展示标签与数值", "Stacked label & value"),
     ("上下高光", "Top & Bottom Specular"),
     ("上滑位移 + 逐字 + 模糊", "Slide + Word + Blur"),
+    ("上滑位移 + 逐字放大", "Slide + Word Pop"),
     ("上滑位移 + 逐字滑入滑出", "Slide + Word"),
     ("下班", "Off Work"),
     ("不交互", "Non-interactive"),

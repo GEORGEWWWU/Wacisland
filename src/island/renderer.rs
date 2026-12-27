@@ -235,6 +235,32 @@ pub fn wave_transition_duration_secs(out_chars: usize, in_chars: usize) -> f32 {
     (WAVE_INCOMING_LEAD_SECS + in_spread + 0.45).max(out_spread + 0.24)
 }
 
+const WAVE_SCALE_INCOMING_LEAD_SECS: f32 = 0.055;
+const WAVE_SCALE_IN_PER_CHAR_SECS: f32 = 0.032;
+const WAVE_SCALE_IN_MAX_SPREAD_SECS: f32 = 0.28;
+const WAVE_SCALE_SLIDE_IN_DIST: f32 = 11.5;
+const WAVE_SCALE_SLIDE_OUT_DIST: f32 = 10.5;
+const WAVE_SCALE_START: f32 = 0.36;
+
+pub fn wave_scale_transition_duration_secs(out_chars: usize, in_chars: usize) -> f32 {
+    let out_spread = if out_chars > 1 {
+        wave_stagger_secs(out_chars, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS)
+            * (out_chars - 1) as f32
+    } else {
+        0.0
+    };
+    let in_spread = if in_chars > 1 {
+        wave_stagger_secs(
+            in_chars,
+            WAVE_SCALE_IN_MAX_SPREAD_SECS,
+            WAVE_SCALE_IN_PER_CHAR_SECS,
+        ) * (in_chars - 1) as f32
+    } else {
+        0.0
+    };
+    (WAVE_SCALE_INCOMING_LEAD_SECS + in_spread + 0.56).max(out_spread + 0.24)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaveBlurPass {
     All,
@@ -290,6 +316,38 @@ fn wave_char_incoming(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32)
     let alpha = smoothstep(0.0, 0.13, u);
     let blur_w = 1.0 - smoothstep(0.07, 0.24, u);
     (dy, alpha, blur_w)
+}
+
+fn wave_char_scale_outgoing(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32) {
+    let stagger = wave_stagger_secs(count, WAVE_OUT_MAX_SPREAD_SECS, WAVE_OUT_PER_CHAR_SECS);
+    let u = (elapsed - idx as f32 * stagger).max(0.0);
+    if u <= 0.0 {
+        return (0.0, 1.0, 1.0);
+    }
+    let p = clamp01(u / 0.20);
+    let curve = p * p * (3.0 - 2.0 * p);
+    let dy = -WAVE_SCALE_SLIDE_OUT_DIST * curve;
+    let scale = lerp(1.0, 0.72, curve);
+    let alpha = 1.0 - smoothstep(0.02, 0.19, u);
+    (dy, scale, alpha)
+}
+
+fn wave_char_scale_incoming(elapsed: f32, idx: usize, count: usize) -> (f32, f32, f32) {
+    let stagger = wave_stagger_secs(
+        count,
+        WAVE_SCALE_IN_MAX_SPREAD_SECS,
+        WAVE_SCALE_IN_PER_CHAR_SECS,
+    );
+    let u = elapsed - (WAVE_SCALE_INCOMING_LEAD_SECS + idx as f32 * stagger);
+    if u <= 0.0 {
+        return (WAVE_SCALE_SLIDE_IN_DIST, WAVE_SCALE_START, 0.0);
+    }
+    let dy_spring = eval_unit_spring(u, 290.0, 0.22);
+    let scale_spring = eval_unit_spring(u, 255.0, 0.28);
+    let dy = WAVE_SCALE_SLIDE_IN_DIST * (1.0 - dy_spring);
+    let scale = (WAVE_SCALE_START + (1.0 - WAVE_SCALE_START) * scale_spring).max(0.05);
+    let alpha = smoothstep(0.0, 0.11, u);
+    (dy, scale, alpha)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,6 +434,7 @@ fn lyric_transition_kinematics(
         LyricTransition::Slide
         | LyricTransition::SlideWave
         | LyricTransition::SlideWaveBlur
+        | LyricTransition::SlideWaveScale
         | LyricTransition::LineCarousel => (
             1.0 - smoothstep(0.0, 0.22, t),
             smoothstep(0.05, 0.26, t),
@@ -961,6 +1020,41 @@ mod tests {
         assert_eq!(in_blur.dy, 0.0);
         assert!(out_blur.blur_sigma > 2.5);
         assert!(in_blur.blur_sigma > 2.0);
+    }
+
+    #[test]
+    fn wave_scale_pop_grows_from_below_with_elastic_bounce_and_settles() {
+        use super::{
+            wave_char_scale_incoming, wave_char_scale_outgoing,
+            wave_scale_transition_duration_secs,
+        };
+        let n = 8;
+        // Before lead time: starts small, below baseline, invisible
+        let (dy_pre, sc_pre, a_pre) = wave_char_scale_incoming(0.02, 0, n);
+        assert!(dy_pre > 10.0);
+        assert!(sc_pre < 0.40);
+        assert_eq!(a_pre, 0.0);
+
+        // Staggered left-to-right: char 0 leads char 7
+        let (dy0, sc0, a0) = wave_char_scale_incoming(0.16, 0, n);
+        let (dy7, sc7, a7) = wave_char_scale_incoming(0.16, 7, n);
+        assert!(sc0 > sc7 && a0 > a7 && dy0 < dy7);
+
+        // Elastic overshoot > 1.0 during bounce peak, then settles cleanly to (0, 1, 1)
+        let peak_scale = (0..40)
+            .map(|k| wave_char_scale_incoming(0.055 + k as f32 * 0.01, 0, n).1)
+            .fold(0.0f32, f32::max);
+        assert!(peak_scale > 1.01 && peak_scale < 1.12);
+
+        let dur = wave_scale_transition_duration_secs(n, n);
+        let (dy_end, sc_end, a_end) = wave_char_scale_incoming(dur, n - 1, n);
+        assert!(dy_end.abs() < 0.08);
+        assert!((sc_end - 1.0).abs() < 0.01);
+        assert!((a_end - 1.0).abs() < 0.005);
+
+        // Outgoing shrinks slightly while sliding upward
+        let (ody, osc, oa) = wave_char_scale_outgoing(0.12, 0, n);
+        assert!(ody < -2.0 && osc < 0.95 && oa < 0.8);
     }
 
     #[test]
@@ -2688,7 +2782,9 @@ impl IslandRenderer {
         let side_lyric_lane = side_header.as_ref().map(|header| header.lyric);
         let is_wave_mode = matches!(
             lyrics.transition_mode,
-            LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
+            LyricTransition::SlideWave
+                | LyricTransition::SlideWaveBlur
+                | LyricTransition::SlideWaveScale
         );
         if has_lyric && lyric_alpha > 0.01 {
             if lyrics.transitioning && is_wave_mode {
@@ -3639,6 +3735,7 @@ impl IslandRenderer {
                     0.0,
                     pass,
                     None,
+                    false,
                 );
             }
         }
@@ -3873,6 +3970,7 @@ impl IslandRenderer {
                 countdown_remaining,
                 WaveBlurPass::BlurOnly,
                 karaoke_scan,
+                false,
             );
             dc.EndDraw(None, None).is_ok() && drew_any
         }
@@ -3893,6 +3991,7 @@ impl IslandRenderer {
         countdown_remaining: f32,
         pass: WaveBlurPass,
         karaoke_scan: Option<(usize, usize, f32)>,
+        scale_pop: bool,
     ) -> bool {
         if base_alpha <= 0.005 {
             return false;
@@ -3915,13 +4014,20 @@ impl IslandRenderer {
                     if let Some(ref line_layout) = cache.line_layout {
                         let mut settled_end = 0usize;
                         for (i, _) in cache.clusters.iter().enumerate() {
-                            let (dy, char_alpha, blur_w) = wave_char_incoming(elapsed, i, count);
+                            let (dy, char_scale, char_alpha, blur_w) = if scale_pop {
+                                let (dy, sc, a) = wave_char_scale_incoming(elapsed, i, count);
+                                (dy, sc, a, 0.0)
+                            } else {
+                                let (dy, a, bw) = wave_char_incoming(elapsed, i, count);
+                                (dy, 1.0, a, bw)
+                            };
                             let pass_w = match pass {
                                 WaveBlurPass::All => 1.0,
                                 WaveBlurPass::CrispOnly => 1.0 - blur_w,
                                 WaveBlurPass::BlurOnly => blur_w,
                             };
                             if dy.abs() < 0.04
+                                && (char_scale - 1.0).abs() < 0.004
                                 && (char_alpha - 1.0).abs() < 0.005
                                 && (pass_w - 1.0).abs() < 0.005
                             {
@@ -4002,14 +4108,27 @@ impl IslandRenderer {
                     }
                 }
 
+                let mut prev_transform = Matrix3x2::identity();
+                let mut has_prev_transform = false;
+                let mut transform_dirty = false;
                 for (i, cluster) in cache.clusters.iter().enumerate().skip(loop_start) {
                     if cluster.is_whitespace {
                         continue;
                     }
-                    let (dy, char_alpha, blur_w) = if is_outgoing {
-                        wave_char_outgoing(elapsed, i, count)
+                    let (dy, char_scale, char_alpha, blur_w) = if scale_pop {
+                        let (dy, sc, a) = if is_outgoing {
+                            wave_char_scale_outgoing(elapsed, i, count)
+                        } else {
+                            wave_char_scale_incoming(elapsed, i, count)
+                        };
+                        (dy, sc, a, 0.0)
                     } else {
-                        wave_char_incoming(elapsed, i, count)
+                        let (dy, a, bw) = if is_outgoing {
+                            wave_char_outgoing(elapsed, i, count)
+                        } else {
+                            wave_char_incoming(elapsed, i, count)
+                        };
+                        (dy, 1.0, a, bw)
                     };
                     let pass_w = match pass {
                         WaveBlurPass::All => 1.0,
@@ -4019,6 +4138,34 @@ impl IslandRenderer {
                     let base_char_a = base_alpha * char_alpha * pass_w;
                     if base_char_a <= 0.006 {
                         continue;
+                    }
+                    if scale_pop && (char_scale - 1.0).abs() > 0.002 {
+                        if !has_prev_transform {
+                            unsafe {
+                                dc.GetTransform(&mut prev_transform);
+                            }
+                            has_prev_transform = true;
+                        }
+                        let pivot_x = start_x + cluster.x_offset + cluster.width * 0.5;
+                        let pivot_y = text_cy + dy + if is_outgoing { -1.5 } else { 2.5 };
+                        let s = char_scale;
+                        let tf = Matrix3x2 {
+                            M11: s,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: s,
+                            M31: pivot_x * (1.0 - s),
+                            M32: pivot_y * (1.0 - s),
+                        };
+                        unsafe {
+                            dc.SetTransform(&(tf * prev_transform));
+                        }
+                        transform_dirty = true;
+                    } else if transform_dirty {
+                        unsafe {
+                            dc.SetTransform(&prev_transform);
+                        }
+                        transform_dirty = false;
                     }
                     let char_origin = D2D_POINT_2F {
                         x: start_x + cluster.x_offset,
@@ -4095,6 +4242,11 @@ impl IslandRenderer {
                     }
                     drew_any = true;
                 }
+                if transform_dirty {
+                    unsafe {
+                        dc.SetTransform(&prev_transform);
+                    }
+                }
             }
             LyricContent::Countdown => {
                 let window = crate::lyrics::COUNTDOWN_WINDOW_SECS as f32;
@@ -4102,10 +4254,20 @@ impl IslandRenderer {
                 let spacing = 10.5_f32;
                 let base_r = 2.6_f32;
                 for i in 0..3 {
-                    let (dy, dot_wave_a, blur_w) = if is_outgoing {
-                        wave_char_outgoing(elapsed, i, 3)
+                    let (dy, pop_scale, dot_wave_a, blur_w) = if scale_pop {
+                        let (dy, sc, a) = if is_outgoing {
+                            wave_char_scale_outgoing(elapsed, i, 3)
+                        } else {
+                            wave_char_scale_incoming(elapsed, i, 3)
+                        };
+                        (dy, sc, a, 0.0)
                     } else {
-                        wave_char_incoming(elapsed, i, 3)
+                        let (dy, a, bw) = if is_outgoing {
+                            wave_char_outgoing(elapsed, i, 3)
+                        } else {
+                            wave_char_incoming(elapsed, i, 3)
+                        };
+                        (dy, 1.0, a, bw)
                     };
                     let pass_w = match pass {
                         WaveBlurPass::All => 1.0,
@@ -4129,7 +4291,7 @@ impl IslandRenderer {
                         continue;
                     }
                     let x = center_x + ((i as f32) - 1.0) * spacing;
-                    let r = base_r * scale;
+                    let r = base_r * scale * pop_scale;
                     unsafe {
                         self.solid_brush.SetColor(&rgba(tone, tone, tone, final_a));
                         dc.FillEllipse(
@@ -4627,9 +4789,12 @@ impl IslandRenderer {
         if lyrics.transitioning
             && matches!(
                 lyrics.transition_mode,
-                LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
+                LyricTransition::SlideWave
+                    | LyricTransition::SlideWaveBlur
+                    | LyricTransition::SlideWaveScale
             )
         {
+            let is_scale_pop = lyrics.transition_mode == LyricTransition::SlideWaveScale;
             if !lyrics.outgoing.is_empty() {
                 let drew_blur = lyrics.transition_mode == LyricTransition::SlideWaveBlur
                     && blurred_lyric_out.is_some_and(|(bmp, s, src_w)| {
@@ -4661,6 +4826,7 @@ impl IslandRenderer {
                     lyrics.countdown_remaining,
                     pass,
                     None,
+                    is_scale_pop,
                 );
             }
             if !lyrics.current.is_empty() {
@@ -4694,6 +4860,7 @@ impl IslandRenderer {
                     lyrics.countdown_remaining,
                     pass,
                     lyrics.karaoke_scan,
+                    is_scale_pop,
                 );
             }
         } else if lyrics.transitioning {

@@ -235,6 +235,7 @@ impl DropdownKind {
                 "模糊过渡",
                 "上滑位移 + 逐字滑入滑出",
                 "上滑位移 + 逐字 + 模糊",
+                "上滑位移 + 逐字放大",
                 "逐句轮播",
             ],
             Self::WeatherProvider => &[
@@ -403,7 +404,8 @@ impl DropdownKind {
                 LyricTransition::Blur => 2,
                 LyricTransition::SlideWave => 3,
                 LyricTransition::SlideWaveBlur => 4,
-                LyricTransition::LineCarousel => 5,
+                LyricTransition::SlideWaveScale => 5,
+                LyricTransition::LineCarousel => 6,
             },
             Self::WeatherProvider => WeatherProvider::ALL
                 .iter()
@@ -697,6 +699,7 @@ impl DropdownKind {
                     2 => LyricTransition::Blur,
                     3 => LyricTransition::SlideWave,
                     4 => LyricTransition::SlideWaveBlur,
+                    5 => LyricTransition::SlideWaveScale,
                     _ => LyricTransition::SlideBlur,
                 };
                 if cfg.lyric_transition != v {
@@ -3934,9 +3937,9 @@ impl SettingsWindow {
                     &dynamic_refs
                 } else if kind == DropdownKind::LyricTransition {
                     if cfg.dual_line_lyrics {
-                        &kind.options()[5..6]
+                        &kind.options()[6..7]
                     } else {
-                        &kind.options()[..5]
+                        &kind.options()[..6]
                     }
                 } else {
                     kind.options()

@@ -261,6 +261,7 @@ pub enum LyricTransition {
     Blur,
     SlideWave,
     SlideWaveBlur,
+    SlideWaveScale,
     LineCarousel,
 }
 
@@ -1147,6 +1148,9 @@ mod tests {
 
         cfg.lyric_transition = LyricTransition::SlideWaveBlur;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::SlideWaveBlur);
+
+        cfg.lyric_transition = LyricTransition::SlideWaveScale;
+        assert_eq!(cfg.effective_lyric_transition(), LyricTransition::SlideWaveScale);
 
         cfg.lyric_transition = LyricTransition::Blur;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::Blur);

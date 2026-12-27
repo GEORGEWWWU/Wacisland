@@ -41,7 +41,8 @@ use crate::gfx::toast_comet::{ToastCometRenderer, COMET_OUTER_MARGIN_DIP};
 use crate::weather_vfx::gpu::WeatherVfxEngine;
 use crate::gfx::GpuContext;
 use crate::island::renderer::{
-    current_xiaoyu_subline, side_content_reserve, side_media_width, wave_transition_duration_secs,
+    current_xiaoyu_subline, side_content_reserve, side_media_width,
+    wave_scale_transition_duration_secs, wave_transition_duration_secs,
     HitTarget, IslandRenderer, LyricContent, LyricRenderState, Rect, CANVAS_H_DIP,
     LYRIC_COUNTDOWN_CONTENT_W, LYRIC_GAP_LEFT,
     LYRIC_GAP_RIGHT_PLAIN, LYRIC_GAP_RIGHT_VIZ, MAX_LYRIC_CANVAS_W_DIP, MIN_CANVAS_W_DIP,
@@ -3273,16 +3274,20 @@ impl IslandWindow {
                         } else {
                             210.0
                         };
-                        self.lyric_transition_min_secs = if matches!(
-                            effective_transition,
-                            LyricTransition::SlideWave | LyricTransition::SlideWaveBlur
-                        ) {
-                            wave_transition_duration_secs(
-                                self.lyric_outgoing.char_count(),
-                                self.lyric_current.char_count(),
-                            )
-                        } else {
-                            LYRIC_TRANSITION_MIN_SECS
+                        self.lyric_transition_min_secs = match effective_transition {
+                            LyricTransition::SlideWave | LyricTransition::SlideWaveBlur => {
+                                wave_transition_duration_secs(
+                                    self.lyric_outgoing.char_count(),
+                                    self.lyric_current.char_count(),
+                                )
+                            }
+                            LyricTransition::SlideWaveScale => {
+                                wave_scale_transition_duration_secs(
+                                    self.lyric_outgoing.char_count(),
+                                    self.lyric_current.char_count(),
+                                )
+                            }
+                            _ => LYRIC_TRANSITION_MIN_SECS,
                         };
                         self.lyric_slide_spring = Spring::new(0.0, stiffness, 0.0);
                         self.lyric_slide_spring.set_target(1.0);
