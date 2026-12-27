@@ -56,7 +56,7 @@ pub fn to_simplified_chinese(s: &str) -> Cow<'_, str> {
     }
 }
 
-fn is_cjk_ideograph(c: char) -> bool {
+pub(crate) fn is_cjk_ideograph(c: char) -> bool {
     matches!(
         c as u32,
         0x3400..=0x4DBF   // CJK Extension A
