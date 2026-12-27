@@ -3647,9 +3647,23 @@ impl SettingsWindow {
             let brand_cy = rail.y + 30.0;
             self.svg.draw(&self.dc, IconKind::Brand, rail.x + 22.0, brand_cy, 22.0, theme.accent_hex, 1.0);
             draw_text_s(&self.dc, "Wacisland", &self.fmt_brand, Rect { x: rail.x + 38.0, y: brand_cy - 10.0, w: 76.0, h: 20.0 }, theme.text_primary);
-            let ver_r = Rect { x: rail.x + 116.0, y: brand_cy - 9.0, w: 40.0, h: 18.0 };
+            static VER_TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let ver_text = VER_TEXT.get_or_init(|| match env!("CARGO_PKG_VERSION").split_once('-') {
+                Some((core, pre)) => pre
+                    .strip_prefix("beta.")
+                    .map(|n| format!("{core}b{n}"))
+                    .or_else(|| pre.strip_prefix("alpha.").map(|n| format!("{core}a{n}")))
+                    .or_else(|| pre.strip_prefix("rc.").map(|n| format!("{core}rc{n}")))
+                    .unwrap_or_else(|| format!("{core}-{pre}")),
+                None => env!("CARGO_PKG_VERSION").to_owned(),
+            });
+            let ver_r = if ver_text.len() > 5 {
+                Rect { x: rail.x + 114.0, y: brand_cy - 9.0, w: 48.0, h: 18.0 }
+            } else {
+                Rect { x: rail.x + 116.0, y: brand_cy - 9.0, w: 40.0, h: 18.0 }
+            };
             fill_rr(&self.dc, ver_r, 9.0, theme.pill_bg);
-            draw_text_s(&self.dc, env!("CARGO_PKG_VERSION"), &self.fmt_tag, Rect { y: ver_r.y - 0.5, ..ver_r }, theme.text_muted);
+            draw_text_s(&self.dc, ver_text, &self.fmt_tag, Rect { y: ver_r.y - 0.5, ..ver_r }, theme.text_muted);
 
             draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 120.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 

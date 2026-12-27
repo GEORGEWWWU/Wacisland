@@ -27,7 +27,7 @@ fn metadata(tag: &str, draft: bool, prerelease: bool) -> serde_json::Value {
 
 #[test]
 fn considers_only_newer_stable_releases_with_a_verified_x64_asset() {
-    let current = [0, 2, 0];
+    let current = ([0, 2, 0], false);
     let read =
         |data: serde_json::Value| compare_release(&serde_json::to_vec(&data).unwrap(), current);
     for (tag, draft, prerelease) in [
@@ -52,6 +52,27 @@ fn considers_only_newer_stable_releases_with_a_verified_x64_asset() {
     let mut unhashed = metadata("v0.3.0", false, false);
     unhashed["assets"][0]["digest"] = json!(null);
     assert!(read(unhashed).is_err());
+
+    // 预发布版本（如 1.0.2-beta.1）不会回退到旧正式版，但可升级至同号正式版
+    assert!(parse_app_version(VERSION).is_some());
+    assert_eq!(parse_app_version("1.0.2-beta.1"), Some(([1, 0, 2], true)));
+    assert_eq!(parse_app_version("1.0.2"), Some(([1, 0, 2], false)));
+    assert!(parse_app_version("1.0.2-").is_none());
+    assert!(parse_app_version("1.0.2-beta/1").is_none());
+    let beta_current = ([1, 0, 2], true);
+    assert!(compare_release(
+        &serde_json::to_vec(&metadata("v1.0.1", false, false)).unwrap(),
+        beta_current
+    )
+    .unwrap()
+    .is_none());
+    let stable_upgrade = compare_release(
+        &serde_json::to_vec(&metadata("v1.0.2", false, false)).unwrap(),
+        beta_current,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(stable_upgrade.version, [1, 0, 2]);
 }
 
 #[test]
@@ -64,7 +85,7 @@ fn verifies_executable_architecture_size_and_hash() {
     data[0x88..0x8a].copy_from_slice(&[0x0b, 0x02]);
     let mut release = compare_release(
         &serde_json::to_vec(&metadata("v0.3.0", false, false)).unwrap(),
-        [0, 2, 0],
+        ([0, 2, 0], false),
     )
     .unwrap()
     .unwrap();
@@ -166,7 +187,7 @@ fn verifies_the_public_github_asset_over_winhttp() {
     .get(&cancel, |_| {})
     .unwrap();
     assert_eq!(status, 200);
-    let release = compare_release(&metadata, [0, 0, 0]).unwrap().unwrap();
+    let release = compare_release(&metadata, ([0, 0, 0], false)).unwrap().unwrap();
     let (status, data) = http::Request {
         host: "github.com",
         path: &format!("/{REPO}/releases/download/{}/{ASSET_NAME}", release.tag),

@@ -114,6 +114,23 @@ fn parse_version(tag: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(version)
 }
 
+// 解析应用自身版本（兼容 SemVer 预发布后缀，如 1.0.2-beta.1）
+fn parse_app_version(tag: &str) -> Option<([u32; 3], bool)> {
+    let value = tag.strip_prefix('v').unwrap_or(tag);
+    match value.split_once('-') {
+        Some((core, pre))
+            if !pre.is_empty()
+                && pre
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') =>
+        {
+            Some((parse_version(core)?, true))
+        }
+        Some(_) => None,
+        None => Some((parse_version(value)?, false)),
+    }
+}
+
 fn digest(raw: &str) -> Option<[u8; 32]> {
     let hex = raw.strip_prefix("sha256:")?;
     if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -126,14 +143,14 @@ fn digest(raw: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-fn compare_release(body: &[u8], current: [u32; 3]) -> Result<Option<Release>> {
+fn compare_release(body: &[u8], current: ([u32; 3], bool)) -> Result<Option<Release>> {
     let raw: GitHubRelease = serde_json::from_slice(body)
         .map_err(|_| Error::Message("GitHub 返回了无效的发布信息。"))?;
     if raw.draft || raw.prerelease {
         return Ok(None);
     }
     let version = parse_version(&raw.tag_name).ok_or(Error::Message("发布版本号格式无效。"))?;
-    if version <= current {
+    if version < current.0 || (version == current.0 && !current.1) {
         return Ok(None);
     }
     let published = raw
@@ -213,7 +230,7 @@ fn latest(cancel: &AtomicBool) -> Result<Option<Release>> {
     match status {
         200 => compare_release(
             &body,
-            parse_version(VERSION).expect("valid application version"),
+            parse_app_version(VERSION).expect("valid application version"),
         ),
         404 => Ok(None),
         status => Err(Error::Http(status)),
