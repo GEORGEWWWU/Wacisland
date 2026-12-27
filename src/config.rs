@@ -335,6 +335,8 @@ pub struct AppConfig {
     pub expand_delay_ms: u32,
     pub collapse_delay_ms: u32,
     pub mouse_passthrough: bool,
+    pub hotkey_toggle_visible: String,
+    pub hotkey_toggle_expand: String,
     pub widget_expand_enabled: bool,
     pub idle_content: IdleContent,
     pub side_idle_content: SideIdleContent,
@@ -512,6 +514,8 @@ impl Default for AppConfig {
             expand_delay_ms: 100,
             collapse_delay_ms: 300,
             mouse_passthrough: false,
+            hotkey_toggle_visible: String::new(),
+            hotkey_toggle_expand: String::new(),
             widget_expand_enabled: true,
             idle_content: IdleContent::Xiaoyu,
             side_idle_content: SideIdleContent::Xiaoyu,
@@ -844,6 +848,13 @@ impl AppConfig {
             a.hour = a.hour.min(23);
             a.minute = a.minute.min(59);
             a.repeat_mask &= 0x7F;
+        }
+        self.hotkey_toggle_visible = crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_visible);
+        self.hotkey_toggle_expand = crate::hotkey::normalize_hotkey_string(&self.hotkey_toggle_expand);
+        if !self.hotkey_toggle_visible.is_empty()
+            && self.hotkey_toggle_visible == self.hotkey_toggle_expand
+        {
+            self.hotkey_toggle_expand.clear();
         }
         self.sync_widget_order();
         let mut order = Vec::with_capacity(WidgetKind::COUNT);

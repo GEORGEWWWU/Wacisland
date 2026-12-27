@@ -237,6 +237,16 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "变形回弹幅度",
         "数值越大，到位后的弹性回弹越明显",
     ),
+    (
+        SettingsTab::Layout,
+        "显示 / 隐藏灵动岛",
+        "全局快捷键一键隐藏或恢复显示灵动岛",
+    ),
+    (
+        SettingsTab::Layout,
+        "展开 / 收起灵动岛",
+        "全局快捷键一键呼出展开卡片或收起胶囊",
+    ),
     (SettingsTab::About, "源码仓库", "Ryenryen"),
     (SettingsTab::About, "个人主页", "打开作者主页"),
     (SettingsTab::About, "个人博客", "打开作者博客"),

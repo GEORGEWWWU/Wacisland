@@ -956,6 +956,12 @@ impl DropdownKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeySlot {
+    ToggleVisible,
+    ToggleExpand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetField {
     StartAtSignIn,
     HideInFullscreen,
@@ -1000,6 +1006,8 @@ pub enum ResetField {
     ExpandTrigger,
     CollapseTrigger,
     MousePassthrough,
+    HotkeyToggleVisible,
+    HotkeyToggleExpand,
     GameModeProcesses,
     WidgetExpandEnabled,
     TargetMonitor,
@@ -1154,6 +1162,8 @@ impl ResetField {
                     || cfg.collapse_delay_ms != def.collapse_delay_ms
             }
             Self::MousePassthrough => cfg.mouse_passthrough != def.mouse_passthrough,
+            Self::HotkeyToggleVisible => cfg.hotkey_toggle_visible != def.hotkey_toggle_visible,
+            Self::HotkeyToggleExpand => cfg.hotkey_toggle_expand != def.hotkey_toggle_expand,
             Self::GameModeProcesses => cfg.game_mode_processes != def.game_mode_processes,
             Self::WidgetExpandEnabled => cfg.widget_expand_enabled != def.widget_expand_enabled,
             Self::TargetMonitor => !cfg.target_monitor_id.is_empty(),
@@ -1361,6 +1371,8 @@ impl ResetField {
                 cfg.collapse_delay_ms = def.collapse_delay_ms;
             }
             Self::MousePassthrough => cfg.mouse_passthrough = def.mouse_passthrough,
+            Self::HotkeyToggleVisible => cfg.hotkey_toggle_visible.clear(),
+            Self::HotkeyToggleExpand => cfg.hotkey_toggle_expand.clear(),
             Self::GameModeProcesses => cfg.game_mode_processes = def.game_mode_processes,
             Self::WidgetExpandEnabled => cfg.widget_expand_enabled = def.widget_expand_enabled,
             Self::TargetMonitor => cfg.target_monitor_id = def.target_monitor_id,
@@ -1532,6 +1544,8 @@ pub enum ControlId {
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
     ToggleMousePassthrough,
+    BtnHotkeyToggleVisible,
+    BtnHotkeyToggleExpand,
     ToggleWidgetExpand,
     ToggleResourceWidget,
     ToggleResourceCpu,
@@ -1704,6 +1718,9 @@ pub struct SettingsWindow {
     last_tele_priv_tenth: u32,
     last_tele_fps: u32,
     focused_input: Option<WeatherInputField>,
+    recording_hotkey: Option<HotkeySlot>,
+    hotkey_conflict_visible: bool,
+    hotkey_conflict_expand: bool,
     input_caret: usize,
     input_anchor: usize,
     dragging_input: Option<(WeatherInputField, Rect)>,
@@ -1889,6 +1906,9 @@ impl SettingsWindow {
                 last_tele_priv_tenth: 0,
                 last_tele_fps: 0,
                 focused_input: None,
+                recording_hotkey: None,
+                hotkey_conflict_visible: false,
+                hotkey_conflict_expand: false,
                 input_caret: 0,
                 input_anchor: 0,
                 dragging_input: None,
@@ -2320,9 +2340,14 @@ impl SettingsWindow {
             self.close_dropdown();
             self.reset_confirm_pending = false;
             self.focused_input = None;
+            self.recording_hotkey = None;
             self.cal_delete_confirm = None;
             return SettingsAction::None;
         };
+
+        if !matches!(hit, ControlId::BtnHotkeyToggleVisible | ControlId::BtnHotkeyToggleExpand) {
+            self.recording_hotkey = None;
+        }
 
         if !matches!(hit, ControlId::SearchInput | ControlId::SearchClear) {
             self.search_focused = false;
@@ -2827,6 +2852,26 @@ impl SettingsWindow {
                     &format!("Mouse passthrough -> {}", cfg.mouse_passthrough),
                 );
                 SettingsAction::ConfigChanged
+            }
+            ControlId::BtnHotkeyToggleVisible => {
+                self.focused_input = None;
+                self.search_focused = false;
+                self.recording_hotkey = if self.recording_hotkey == Some(HotkeySlot::ToggleVisible) {
+                    None
+                } else {
+                    Some(HotkeySlot::ToggleVisible)
+                };
+                SettingsAction::None
+            }
+            ControlId::BtnHotkeyToggleExpand => {
+                self.focused_input = None;
+                self.search_focused = false;
+                self.recording_hotkey = if self.recording_hotkey == Some(HotkeySlot::ToggleExpand) {
+                    None
+                } else {
+                    Some(HotkeySlot::ToggleExpand)
+                };
+                SettingsAction::None
             }
             ControlId::ToggleWidgetExpand => {
                 cfg.widget_expand_enabled = !cfg.widget_expand_enabled;
@@ -5172,11 +5217,13 @@ impl SettingsWindow {
         let card_mon_h = row_h;
         let card1_h = row_h * 4.0;
         let card2_h = row_h * (width_row + 3.0);
+        let card3_h = row_h * 2.0;
 
         let view_top = 52.0;
         let view_bottom = SETTINGS_H_DIP - 8.0;
         let view_h = view_bottom - view_top;
-        let content_total_h = 4.0 + card_mon_h + 10.0 + card1_h + 10.0 + card2_h + 12.0;
+        let content_total_h =
+            4.0 + card_mon_h + 10.0 + card1_h + 10.0 + card2_h + 10.0 + card3_h + 12.0;
         self.max_scroll_y = (content_total_h - view_h).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
 
@@ -5452,6 +5499,97 @@ impl SettingsWindow {
             theme, &self.fmt_badge,
         );
         self.push_reset_btn_clipped(g5, ResetField::SpringBounce, cfg, theme, view_top);
+
+        let card3 = Rect { x: cx, y: card2.y + card2.h + 10.0, w: cw, h: card3_h };
+        draw_card(&self.dc, card3, theme);
+
+        let hotkey_rows = [
+            (
+                HotkeySlot::ToggleVisible,
+                ControlId::BtnHotkeyToggleVisible,
+                ResetField::HotkeyToggleVisible,
+                IconKind::Eye,
+                "显示 / 隐藏灵动岛",
+                "全局快捷键一键隐藏或恢复显示灵动岛",
+                cfg.hotkey_toggle_visible.as_str(),
+                self.hotkey_conflict_visible,
+            ),
+            (
+                HotkeySlot::ToggleExpand,
+                ControlId::BtnHotkeyToggleExpand,
+                ResetField::HotkeyToggleExpand,
+                IconKind::Expand,
+                "展开 / 收起灵动岛",
+                "全局快捷键一键呼出展开卡片或收起胶囊",
+                cfg.hotkey_toggle_expand.as_str(),
+                self.hotkey_conflict_expand,
+            ),
+        ];
+        for (i, (slot, ctrl_id, reset_f, icon, title, sub, raw_hk, conflict)) in
+            hotkey_rows.into_iter().enumerate()
+        {
+            let hr = Rect {
+                x: card3.x,
+                y: card3.y + row_h * i as f32,
+                w: card3.w,
+                h: row_h,
+            };
+            let btn_w = 152.0f32;
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, hr, icon, title, sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, btn_w + 48.0,
+            );
+            let btn = Rect {
+                x: hr.x + hr.w - 38.0 - btn_w,
+                y: hr.y + (row_h - 26.0) * 0.5,
+                w: btn_w,
+                h: 26.0,
+            };
+            push_zone_clipped(&mut self.zones, ctrl_id, btn);
+            let recording = self.recording_hotkey == Some(slot);
+            let hovered = self.hovered == Some(ctrl_id);
+            let border_idle = if theme.dark {
+                rgba(1.0, 1.0, 1.0, 0.12)
+            } else {
+                rgba(0.0, 0.0, 0.0, 0.12)
+            };
+            let (bg, border, text_color) = if recording {
+                (theme.active_bg, theme.accent, theme.text_primary)
+            } else if conflict {
+                (
+                    rgba(0.92, 0.25, 0.25, if theme.dark { 0.16 } else { 0.10 }),
+                    rgba(0.92, 0.25, 0.25, 0.72),
+                    rgba(0.95, 0.34, 0.34, 0.98),
+                )
+            } else if hovered {
+                (theme.hover_bg, border_idle, theme.text_primary)
+            } else {
+                (
+                    theme.pill_bg,
+                    border_idle,
+                    if raw_hk.is_empty() {
+                        theme.text_secondary
+                    } else {
+                        theme.text_primary
+                    },
+                )
+            };
+            fill_rr(&self.dc, btn, 6.0, bg);
+            stroke_rr(&self.dc, btn, 6.0, if recording { 1.3 } else { 1.0 }, border);
+            let label = if recording {
+                crate::i18n::tr("请按下快捷键…").to_string()
+            } else if let Some(disp) = crate::hotkey::display_hotkey_string(raw_hk) {
+                if conflict {
+                    format!("{} ({})", disp, crate::i18n::tr("已被占用"))
+                } else {
+                    disp
+                }
+            } else {
+                crate::i18n::tr("未设置").to_string()
+            };
+            draw_text_s(&self.dc, &label, &self.fmt_badge, btn, text_color);
+            self.push_reset_btn_clipped(hr, reset_f, cfg, theme, view_top);
+        }
 
         unsafe {
             self.dc.PopAxisAlignedClip();
@@ -6241,13 +6379,61 @@ impl SettingsWindow {
         self.apply_input_insert(field, ins, cfg)
     }
 
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.recording_hotkey.is_some()
+    }
+
+    pub fn set_hotkey_conflicts(&mut self, visible: bool, expand: bool) {
+        self.hotkey_conflict_visible = visible;
+        self.hotkey_conflict_expand = expand;
+    }
+
     pub fn on_keydown(
         &mut self,
         vk: u32,
         ctrl: bool,
+        alt: bool,
         shift: bool,
+        win: bool,
         cfg: &mut AppConfig,
     ) -> (bool, bool) {
+        if let Some(slot) = self.recording_hotkey {
+            if vk == 0x1B {
+                self.recording_hotkey = None;
+                return (true, false);
+            }
+            if (vk == 0x08 || vk == 0x2E) && !ctrl && !alt && !shift && !win {
+                match slot {
+                    HotkeySlot::ToggleVisible => cfg.hotkey_toggle_visible.clear(),
+                    HotkeySlot::ToggleExpand => cfg.hotkey_toggle_expand.clear(),
+                }
+                self.recording_hotkey = None;
+                return (true, true);
+            }
+            if crate::hotkey::is_modifier_vk(vk) {
+                return (false, false);
+            }
+            if let Some(spec) = crate::hotkey::HotkeySpec::from_input(ctrl, alt, shift, win, vk) {
+                let canon = spec.format_canonical();
+                match slot {
+                    HotkeySlot::ToggleVisible => {
+                        if cfg.hotkey_toggle_expand == canon {
+                            cfg.hotkey_toggle_expand.clear();
+                        }
+                        cfg.hotkey_toggle_visible = canon;
+                    }
+                    HotkeySlot::ToggleExpand => {
+                        if cfg.hotkey_toggle_visible == canon {
+                            cfg.hotkey_toggle_visible.clear();
+                        }
+                        cfg.hotkey_toggle_expand = canon;
+                    }
+                }
+                self.recording_hotkey = None;
+                return (true, true);
+            }
+            return (false, false);
+        }
         if self.search_focused {
             match vk {
                 0x08 => { self.search_text.pop(); }

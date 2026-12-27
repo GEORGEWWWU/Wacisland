@@ -510,6 +510,7 @@ pub struct IslandWindow {
     collapse_cursor_anchor: Option<(i32, i32)>,
     last_cursor_screen: Option<(i32, i32)>,
     outside_mouse_down: bool,
+    hotkey_expanded_sticky: bool,
     last_idle_clock_stamp: u32,
     dragging_seek: bool,
     seek_preview: Option<f32>,
@@ -804,6 +805,7 @@ impl IslandWindow {
                 collapse_cursor_anchor: None,
                 last_cursor_screen: None,
                 outside_mouse_down: false,
+                hotkey_expanded_sticky: false,
                 last_idle_clock_stamp: current_clock_stamp(false),
                 dragging_seek: false,
                 seek_preview: None,
@@ -1327,6 +1329,21 @@ impl IslandWindow {
         }
     }
 
+    pub fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub fn toggle_expand_by_hotkey(&mut self) {
+        if self.expanded {
+            self.hotkey_expanded_sticky = false;
+            self.set_expanded_with_reason(false, "global_hotkey");
+        } else {
+            self.expanded_target = crate::widgets::ExpandedTarget::Base;
+            self.hotkey_expanded_sticky = true;
+            self.set_expanded_with_reason(true, "global_hotkey");
+        }
+    }
+
     pub fn set_expanded(&mut self, exp: bool) {
         self.set_expanded_with_reason(exp, "");
     }
@@ -1343,6 +1360,7 @@ impl IslandWindow {
                 self.expand_hover_bridge = self.current_pill_screen_rect();
                 self.collapse_cursor_anchor = None;
             } else {
+                self.hotkey_expanded_sticky = false;
                 crate::alarm_audio::stop_preview_sound();
                 self.expand_hover_bridge = None;
                 let mut pt = POINT::default();
@@ -2125,6 +2143,7 @@ impl IslandWindow {
             };
             if !self.pointer_inside_pill {
                 self.pointer_inside_pill = true;
+                self.hotkey_expanded_sticky = false;
                 self.xiaoyu.notify_user_activity();
                 self.hover_leave_at = None;
                 self.pending_expand_target = hovered_target;
@@ -2170,7 +2189,8 @@ impl IslandWindow {
                 self.dirty = true;
             }
             if self.expanded {
-                let relay_sticky = self.is_file_relay_sticky_expanded(cfg);
+                let relay_sticky =
+                    self.is_file_relay_sticky_expanded(cfg) || self.hotkey_expanded_sticky;
                 match cfg.collapse_trigger {
                     CollapseTrigger::Leave => {
                         if in_keep_alive || relay_sticky {
