@@ -6,18 +6,19 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::{implement, Result, GUID, PCWSTR};
+use windows::core::{implement, Result, GUID, HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE,
-    WAVEFORMATEX,
+    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
+    IAudioClient, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
-use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    COINIT_MULTITHREADED, STGM_READ,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 use crate::logger;
 
@@ -119,6 +120,198 @@ impl Drop for AudioSpectrum {
             worker.unpark();
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputSwitchResult {
+    pub device_name: String,
+    pub device_count: usize,
+    pub switched: bool,
+}
+
+const CLSID_POLICY_CONFIG_CLIENT: GUID =
+    GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID =
+    GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+
+#[repr(C)]
+struct IPolicyConfigVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    _slots_3_to_12: [usize; 10],
+    set_default_endpoint: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        PCWSTR,
+        ERole,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct RawPolicyConfig {
+    vtbl: *const IPolicyConfigVtbl,
+}
+
+fn with_com_initialized<T>(f: impl FnOnce() -> T) -> T {
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = hr.is_ok();
+    let out = f();
+    if need_uninit {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    out
+}
+
+pub fn list_active_audio_outputs() -> Vec<AudioOutputDevice> {
+    with_com_initialized(|| unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .ok()
+            .and_then(|dev| {
+                let pw = dev.GetId().ok()?;
+                let s = pw.to_string().ok();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                s
+            })
+            .unwrap_or_default();
+
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else {
+                continue;
+            };
+            let id = match dev.GetId() {
+                Ok(pw) => {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const _));
+                    s
+                }
+                Err(_) => continue,
+            };
+            if id.is_empty() {
+                continue;
+            }
+            let name = dev
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| {
+                    let mut prop = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok()?;
+                    let text = prop.to_string();
+                    let _ = PropVariantClear(&mut prop);
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                })
+                .unwrap_or_else(|| format!("Audio {}", i + 1));
+            let is_default = !default_id.is_empty() && id.eq_ignore_ascii_case(&default_id);
+            out.push(AudioOutputDevice {
+                id,
+                name,
+                is_default,
+            });
+        }
+        out
+    })
+}
+
+pub fn set_default_audio_output(device_id: &str) -> bool {
+    if device_id.is_empty() {
+        return false;
+    }
+    let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+    with_com_initialized(|| unsafe {
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            None,
+            CLSCTX_ALL,
+        )
+        .and_then(|unk: windows::core::IUnknown| {
+            use windows::core::Interface;
+            let qhr = (unk.vtable().QueryInterface)(
+                unk.as_raw(),
+                &IID_IPOLICY_CONFIG,
+                &mut raw,
+            );
+            qhr.ok()
+        });
+        if hr.is_err() || raw.is_null() {
+            return false;
+        }
+        let cfg = &*(raw as *const RawPolicyConfig);
+        let vtbl = &*cfg.vtbl;
+        let mut ok = true;
+        for role in [eConsole, eMultimedia, eCommunications] {
+            if (vtbl.set_default_endpoint)(raw, PCWSTR(wide.as_ptr()), role).is_err() {
+                ok = false;
+            }
+        }
+        (vtbl.release)(raw);
+        ok
+    })
+}
+
+pub fn cycle_default_audio_output() -> Option<AudioOutputSwitchResult> {
+    let devices = list_active_audio_outputs();
+    if devices.is_empty() {
+        return None;
+    }
+    if devices.len() == 1 {
+        return Some(AudioOutputSwitchResult {
+            device_name: devices[0].name.clone(),
+            device_count: 1,
+            switched: false,
+        });
+    }
+    let cur_idx = devices.iter().position(|d| d.is_default).unwrap_or(0);
+    let next = &devices[(cur_idx + 1) % devices.len()];
+    let ok = set_default_audio_output(&next.id);
+    if ok {
+        logger::info(
+            "AUDIO",
+            &format!(
+                "Switched default output -> {} ({}/{})",
+                next.name,
+                ((cur_idx + 1) % devices.len()) + 1,
+                devices.len()
+            ),
+        );
+    } else {
+        logger::warn(
+            "AUDIO",
+            &format!("Failed to switch default output -> {}", next.name),
+        );
+    }
+    Some(AudioOutputSwitchResult {
+        device_name: next.name.clone(),
+        device_count: devices.len(),
+        switched: ok,
+    })
 }
 
 #[implement(IMMNotificationClient)]
@@ -921,5 +1114,45 @@ mod tests {
         assert!(!is_audio_service_disconnect(&windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0490u32 as i32))));
         assert_eq!(next_retry_delay(OPEN_RETRY_MIN), Duration::from_millis(800));
         assert_eq!(next_retry_delay(OPEN_RETRY_MAX), OPEN_RETRY_MAX);
+    }
+
+    #[test]
+    fn enumerates_active_audio_outputs_safely() {
+        let devices = list_active_audio_outputs();
+        for d in &devices {
+            assert!(!d.id.is_empty());
+            assert!(!d.name.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "temporarily cycles system default audio output and restores it"]
+    fn live_cycle_and_restore_default_audio_output() {
+        let before = list_active_audio_outputs();
+        println!("ACTIVE_OUTPUTS ({}):", before.len());
+        for (i, d) in before.iter().enumerate() {
+            println!("  [{}] default={} name={}", i, d.is_default, d.name);
+        }
+        let Some(orig) = before.iter().find(|d| d.is_default).cloned() else {
+            println!("No default playback device found on host.");
+            return;
+        };
+        if before.len() < 2 {
+            println!("Only 1 active output device; skipping switch mutation.");
+            return;
+        }
+        let res = cycle_default_audio_output().expect("cycle should return result");
+        assert!(res.switched, "IPolicyConfig::SetDefaultEndpoint must succeed");
+        let after = list_active_audio_outputs();
+        let now_def = after.iter().find(|d| d.is_default).expect("default after switch");
+        println!("SWITCHED_TO: {} (was {})", now_def.name, orig.name);
+        assert_ne!(now_def.id, orig.id, "default device ID must change after cycle");
+
+        // Restore original default device
+        assert!(set_default_audio_output(&orig.id), "must restore original default device");
+        let restored = list_active_audio_outputs();
+        let rest_def = restored.iter().find(|d| d.is_default).expect("default after restore");
+        println!("RESTORED_TO: {}", rest_def.name);
+        assert_eq!(rest_def.id, orig.id);
     }
 }

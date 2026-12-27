@@ -511,6 +511,7 @@ pub struct IslandWindow {
     last_cursor_screen: Option<(i32, i32)>,
     outside_mouse_down: bool,
     hotkey_expanded_sticky: bool,
+    audio_output_hint: Option<(String, Instant)>,
     last_idle_clock_stamp: u32,
     dragging_seek: bool,
     seek_preview: Option<f32>,
@@ -806,6 +807,7 @@ impl IslandWindow {
                 last_cursor_screen: None,
                 outside_mouse_down: false,
                 hotkey_expanded_sticky: false,
+                audio_output_hint: None,
                 last_idle_clock_stamp: current_clock_stamp(false),
                 dragging_seek: false,
                 seek_preview: None,
@@ -2224,6 +2226,7 @@ impl IslandWindow {
             HitTarget::BtnPrev
             | HitTarget::BtnPlayPause
             | HitTarget::BtnNext
+            | HitTarget::BtnAudioOutput
             | HitTarget::BtnSettings
             | HitTarget::ProgressBar
             | HitTarget::PrevSession
@@ -2383,6 +2386,15 @@ impl IslandWindow {
             HitTarget::BtnNext => {
                 logger::info("UI", "Clicked Next");
                 IslandEvent::MediaCmd(MediaCommand::Next)
+            }
+            HitTarget::BtnAudioOutput => {
+                logger::info("UI", "Clicked Audio Output switch");
+                if let Some(res) = crate::audio::cycle_default_audio_output() {
+                    self.audio_output_hint =
+                        Some((res.device_name, Instant::now() + Duration::from_millis(2200)));
+                    self.dirty = true;
+                }
+                IslandEvent::None
             }
             HitTarget::BtnSettings => {
                 logger::info("UI", "Clicked Settings button on island");
@@ -3126,6 +3138,12 @@ impl IslandWindow {
         self.apply_scale(gpu, cfg);
         if self.needs_gpu_recovery {
             return;
+        }
+        if let Some((_, exp)) = &self.audio_output_hint {
+            if Instant::now() >= *exp {
+                self.audio_output_hint = None;
+                self.dirty = true;
+            }
         }
         if let Some(exp) = self.toast_expires_at {
             if Instant::now() >= exp {
@@ -4197,6 +4215,7 @@ impl IslandWindow {
                 self.pager.blur_pulse.max(if self.banner_phase != 0 { 1.0 - self.banner_opacity } else { 0.0 }),
                 lyric_render,
                 xiaoyu_frame.as_ref(),
+                self.audio_output_hint.as_ref().map(|(s, _)| s.as_str()),
                 expanded_width,
                 side_shape,
                 self.side_outline.as_ref().map(|(_, geometry)| geometry),

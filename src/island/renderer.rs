@@ -483,6 +483,7 @@ pub enum HitTarget {
     BtnPrev,
     BtnPlayPause,
     BtnNext,
+    BtnAudioOutput,
     BtnSettings,
     ProgressBar,
     PrevSession,
@@ -542,6 +543,7 @@ pub struct IslandLayout {
     pub btn_prev: Rect,
     pub btn_play: Rect,
     pub btn_next: Rect,
+    pub btn_audio_output: Rect,
     pub btn_settings: Rect,
     pub progress_hit: Rect,
     pub progress_bar: Rect,
@@ -580,6 +582,7 @@ impl IslandLayout {
         self.btn_prev = button(transport_x);
         self.btn_play = button(transport_x + SIDE_BUTTON_W);
         self.btn_next = button(transport_x + 2.0 * SIDE_BUTTON_W);
+        self.btn_audio_output = Rect::default();
 
         let has_timeline = media.has_timeline();
         let (left_label, right_label) = if has_timeline {
@@ -2293,6 +2296,7 @@ impl IslandRenderer {
                 (layout.btn_play, HitTarget::BtnPlayPause),
                 (layout.btn_prev, HitTarget::BtnPrev),
                 (layout.btn_next, HitTarget::BtnNext),
+                (layout.btn_audio_output, HitTarget::BtnAudioOutput),
                 (layout.progress_hit, HitTarget::ProgressBar),
                 (layout.btn_page_prev, HitTarget::PrevSession),
                 (layout.btn_page_next, HitTarget::NextSession),
@@ -2498,6 +2502,7 @@ impl IslandRenderer {
         page_blur_pulse: f32,
         lyrics: LyricRenderState<'_>,
         xiaoyu: Option<&XiaoyuFrame>,
+        audio_output_hint: Option<&str>,
         idle_expanded_width: f32,
         side_shape: Option<SideShape>,
         side_geometry: Option<&ID2D1Geometry>,
@@ -2544,6 +2549,7 @@ impl IslandRenderer {
             self.layout.btn_play = Rect::default();
             self.layout.btn_prev = Rect::default();
             self.layout.btn_next = Rect::default();
+            self.layout.btn_audio_output = Rect::default();
             self.layout.progress_hit = Rect::default();
             self.layout.progress_bar = Rect::default();
         } else if media.has_session {
@@ -2589,6 +2595,12 @@ impl IslandRenderer {
                 w: 32.0,
                 h: 32.0,
             };
+            self.layout.btn_audio_output = Rect {
+                x: (pill.x + pill.w - 42.0).max(cx + 72.0),
+                y: cy - 14.0,
+                w: 28.0,
+                h: 28.0,
+            };
         } else {
             let right_inset = if !side_mode && show_page_next { 46.0 } else { 40.0 };
             self.layout.btn_settings = Rect {
@@ -2600,6 +2612,7 @@ impl IslandRenderer {
             self.layout.btn_play = Rect::default();
             self.layout.btn_prev = Rect::default();
             self.layout.btn_next = Rect::default();
+            self.layout.btn_audio_output = Rect::default();
             self.layout.progress_hit = Rect::default();
             self.layout.progress_bar = Rect::default();
         }
@@ -2685,7 +2698,7 @@ impl IslandRenderer {
             };
         let combined_blur_pulse = media_track_blur.max(page_blur_pulse);
         let sigma = transition_blur_sigma(allow_blur, morph_t, combined_blur_pulse);
-        let metadata = media.artist_or_album();
+        let metadata = audio_output_hint.unwrap_or_else(|| media.artist_or_album());
         let slide_pill = if page_slide_x.abs() > 0.05 && toast.is_none() {
             Rect { x: pill.x + page_slide_x, ..pill }
         } else {
@@ -5487,6 +5500,28 @@ impl IslandRenderer {
             alpha,
             is_dark,
         );
+        if !side_mode && self.layout.btn_audio_output.w > 1.0 {
+            let r = shift(self.layout.btn_audio_output);
+            let hovered = hover == HitTarget::BtnAudioOutput;
+            let is_pressed = pressed == HitTarget::BtnAudioOutput;
+            let scale = if is_pressed {
+                0.91
+            } else if hovered {
+                1.06
+            } else {
+                1.0
+            };
+            let op = if hovered { 0.92 } else { 0.66 } * alpha;
+            self.svg.draw(
+                dc,
+                IconKind::AirPlayAudio,
+                r.x + r.w * 0.5,
+                r.y + r.h * 0.5,
+                20.5 * scale,
+                if is_dark { 0xF4F4F5 } else { 0x18181B },
+                op,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -15,6 +15,7 @@ pub enum IconKind {
     Pause,
     SkipPrev,
     SkipNext,
+    AirPlayAudio,
     Music,
     Settings,
     Sparkles,
@@ -210,6 +211,9 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
                 r#"<path transform="{transform}" d="M1.5 6.8Q1.5 5.4 2.8 6.1L11.5 11.1Q12.8 12 11.5 12.9L2.8 17.9Q1.5 18.6 1.5 17.2ZM12 6.8Q12 5.4 13.3 6.1L22 11.1Q23.3 12 22 12.9L13.3 17.9Q12 18.6 12 17.2Z" fill="{color}"/>"#
             )
         }
+        IconKind::AirPlayAudio => format!(
+            r#"<g fill="none" stroke="{color}" stroke-width="1.75" stroke-linecap="round"><path d="M5.98 17.22A9 9 0 1 1 18.02 17.22"/><path d="M8.05 15.15A5.9 5.9 0 1 1 15.95 15.15"/><path d="M10.09 13.11A2.85 2.85 0 1 1 13.91 13.11"/></g><path d="M12 14.35L16.55 20.15Q17.05 20.8 16.22 20.8H7.78Q6.95 20.8 7.45 20.15Z" fill="{color}"/>"#
+        ),
 
         IconKind::Sunny => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><g stroke="#FFB52D" stroke-width="2" stroke-linecap="round"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g><circle cx="12" cy="12" r="6" fill="#FFC83D"/><circle cx="10.5" cy="10.5" r="3.5" fill="#FFE075"/>"##),
         IconKind::Moon => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><path d="M18 3A9.5 9.5 0 1 0 21 17 10 10 0 0 1 18 3Z" fill="#F7D96B"/><path d="m5 3 .7 1.3L7 5l-1.3.7L5 7l-.7-1.3L3 5l1.3-.7Z" fill="#DCEBFF"/>"##),
