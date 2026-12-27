@@ -59,6 +59,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         "流光边框特效",
         "收到通知时在灵动岛边缘亮起一圈流光",
     ),
+    (
+        SettingsTab::General,
+        "通知与横幅下方弹出",
+        "在灵动岛下方通过液态桥接弹出通知和系统横幅，不遮挡主条",
+    ),
     (SettingsTab::Appearance, "材质", "纯色 亚克力 液态玻璃"),
     (
         SettingsTab::Appearance,

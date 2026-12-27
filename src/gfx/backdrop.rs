@@ -532,8 +532,12 @@ impl IslandCompositionSurface {
             || (self.use_win10_swca_fallback && self.last_visible == Some(true))
     }
 
-    pub fn uses_hwnd_acrylic(&self) -> bool {
-        self.use_win10_swca_fallback
+    pub fn uses_active_hwnd_acrylic(&self, material: GlassMaterial) -> bool {
+        self.use_win10_swca_fallback && material == GlassMaterial::Acrylic
+    }
+
+    pub fn has_custom_backdrop_clip(&self) -> bool {
+        !self.side_clip_failed && self.side_clip.is_some()
     }
 
     pub fn set_root_opacity(&mut self, opacity: f32) {

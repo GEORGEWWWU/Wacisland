@@ -359,6 +359,7 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     pub toast_enabled: bool,
     pub toast_comet_border: bool,
+    pub toast_attached_below: bool,
     pub toast_sound: ToastSound,
     pub toast_volume_percent: u32,
     pub lyrics_enabled: bool,
@@ -518,6 +519,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             toast_enabled: true,
             toast_comet_border: true,
+            toast_attached_below: false,
             toast_sound: ToastSound::Telegram,
             toast_volume_percent: 50,
             lyrics_enabled: true,
@@ -984,16 +986,19 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("wacisland.json");
         let mut cfg = AppConfig::default();
+        assert!(!cfg.toast_attached_below);
         cfg.smtc_manual_source_ids = vec!["Player.A".into(), "Player.B".into()];
         for enabled in [false, true, false, true] {
             cfg.smtc_auto_select = enabled;
             cfg.toast_enabled = enabled;
+            cfg.toast_attached_below = enabled;
             cfg.dual_line_lyrics = enabled;
             cfg.save_to(&path).unwrap();
             let mut loaded: AppConfig = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
             loaded.sanitize();
             assert_eq!(loaded.smtc_auto_select, enabled);
             assert_eq!(loaded.toast_enabled, enabled);
+            assert_eq!(loaded.toast_attached_below, enabled);
             assert_eq!(loaded.dual_line_lyrics, enabled);
             assert_eq!(loaded.smtc_manual_source_ids, cfg.smtc_manual_source_ids);
             assert!(!path.with_extension(format!("json-{}.tmp", std::process::id())).exists());

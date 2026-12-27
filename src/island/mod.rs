@@ -537,6 +537,7 @@ pub struct IslandWindow {
     pub current_fps: f32,
     pub needs_gpu_recovery: bool,
     last_position: IslandPosition,
+    toast_attached_below: bool,
     active_toast: Option<ToastNotification>,
     toast_started_at: Option<Instant>,
     toast_expires_at: Option<Instant>,
@@ -696,7 +697,7 @@ impl IslandWindow {
                 hwnd,
                 region,
                 &mut region_buffer,
-                composition.uses_hwnd_acrylic(),
+                composition.uses_active_hwnd_acrylic(cfg.material),
             )
             .then_some(region);
 
@@ -838,6 +839,7 @@ impl IslandWindow {
                 current_fps: 0.0,
                 needs_gpu_recovery: false,
                 last_position: cfg.island_position,
+                toast_attached_below: cfg.toast_attached_below,
                 active_toast: None,
                 toast_started_at: None,
                 toast_expires_at: None,
@@ -1021,8 +1023,8 @@ impl IslandWindow {
         self.pressed_target = HitTarget::None;
         self.hover_enter_at = None;
         self.hover_leave_at = None;
-        if !self.last_position.is_side() {
-            // 非侧边模式改为下方附着悬挂，主横幅保持原状不淡出不改尺寸。
+        if self.uses_attached_alerts() {
+            // 非侧边模式且开启开关时改为下方附着悬挂，主横幅保持原状不淡出不改尺寸。
             self.banner_min_width = minimum;
             self.banner_expires_at = Some(Instant::now() + Duration::from_millis(banner.duration_ms()));
             self.active_banner = Some(banner);
@@ -1067,8 +1069,13 @@ impl IslandWindow {
         self.active_toast.is_some()
     }
 
+    #[inline]
+    fn uses_attached_alerts(&self) -> bool {
+        !self.last_position.is_side() && self.toast_attached_below
+    }
+
     fn has_live_attached(&self) -> bool {
-        !self.last_position.is_side()
+        self.uses_attached_alerts()
             && (self.active_toast.is_some() || self.active_banner.is_some())
     }
 
@@ -1080,7 +1087,7 @@ impl IslandWindow {
     pub fn dismiss_toast(&mut self) -> Option<ToastNotification> {
         let taken = self.active_toast.take();
         if let Some(ref notif) = taken {
-            if !self.last_position.is_side()
+            if self.uses_attached_alerts()
                 && self.aux_progress.value > 0.04
                 && !self.has_live_attached()
             {
@@ -1099,7 +1106,7 @@ impl IslandWindow {
 
     fn dismiss_attached_banner(&mut self) {
         if let Some(banner) = self.active_banner.take() {
-            if !self.last_position.is_side()
+            if self.uses_attached_alerts()
                 && self.aux_progress.value > 0.04
                 && !self.has_live_attached()
             {
@@ -1115,7 +1122,7 @@ impl IslandWindow {
 
     fn has_attached_surface(&self) -> bool {
         self.has_live_attached()
-            || (!self.last_position.is_side() && self.aux_progress.value > 0.015)
+            || (self.uses_attached_alerts() && self.aux_progress.value > 0.015)
     }
 
     pub fn on_clipboard_update(&mut self, cfg: &AppConfig) -> bool {
@@ -1413,7 +1420,7 @@ impl IslandWindow {
             self.hover_enter_at = None;
             self.hover_leave_at = None;
             if exp {
-                if !self.last_position.is_side() {
+                if self.uses_attached_alerts() {
                     let _ = self.dismiss_toast();
                     self.dismiss_attached_banner();
                 }
@@ -1882,7 +1889,7 @@ impl IslandWindow {
 
     fn lyric_countdown_visible(&self) -> bool {
         let side = self.last_position.is_side();
-        (!side || (self.active_toast.is_none() && self.active_banner.is_none()))
+        (self.uses_attached_alerts() || (self.active_toast.is_none() && self.active_banner.is_none()))
             && side == self.expanded
             && matches!(self.lyric_current, LyricSlotOwned::Countdown)
     }
@@ -2006,7 +2013,10 @@ impl IslandWindow {
         comet_margin_dip: f32,
     ) {
         let scale = self.dpi / 96.0;
-        let base_pad = if side.is_some() {
+        let bridge_unclipped_acrylic = bridge.is_some()
+            && material == GlassMaterial::Acrylic
+            && !self.composition.has_custom_backdrop_clip();
+        let base_pad = if side.is_some() || bridge_unclipped_acrylic {
             0.0
         } else {
             region_padding(&self.composition, material)
@@ -2035,7 +2045,7 @@ impl IslandWindow {
             let padding = base_pad + if side.is_some() { 0.0 } else { comet_margin_dip * scale };
             pixel_region(pill, radius, scale, padding, side)
         };
-        let redraw = self.composition.uses_hwnd_acrylic();
+        let redraw = self.composition.uses_active_hwnd_acrylic(material);
         if self.last_region != Some(region)
             && apply_window_region(self.hwnd, region, &mut self.region_buffer, redraw)
         {
@@ -2131,7 +2141,8 @@ impl IslandWindow {
         }
         if self.game_mode_active { return; }
 
-        if cfg.island_position.is_side() && self.active_banner.is_some() {
+        let attached_alerts = !cfg.island_position.is_side() && cfg.toast_attached_below;
+        if !attached_alerts && self.active_banner.is_some() {
             self.hover_enter_at = None;
             self.hover_leave_at = None;
             return;
@@ -2344,7 +2355,7 @@ impl IslandWindow {
             | HitTarget::AiQuota(_)
             | HitTarget::FileRelay(_) => true,
             HitTarget::PillBody => {
-                (self.last_position.is_side() && self.active_toast.is_some())
+                (!self.uses_attached_alerts() && self.active_toast.is_some())
                     || (!self.expanded && cfg.expand_trigger == ExpandTrigger::Click)
                     || self.expanded
             }
@@ -2360,7 +2371,7 @@ impl IslandWindow {
     }
 
     pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) -> Option<Vec<std::path::PathBuf>> {
-        if self.last_position.is_side() && self.active_banner.is_some() {
+        if !self.uses_attached_alerts() && self.active_banner.is_some() {
             self.hover_target = HitTarget::None;
             return None;
         }
@@ -2395,7 +2406,7 @@ impl IslandWindow {
     }
 
     pub fn on_lbutton_down(&mut self, x_px: i32, y_px: i32) {
-        if self.last_position.is_side() && self.active_banner.is_some() { return; }
+        if !self.uses_attached_alerts() && self.active_banner.is_some() { return; }
         self.ensure_topmost_if_needed(None);
         self.xiaoyu.notify_user_activity();
         let scale = self.dpi / 96.0;
@@ -2435,7 +2446,8 @@ impl IslandWindow {
         cfg: &AppConfig,
         media: &MediaSnapshot,
     ) -> IslandEvent {
-        if cfg.island_position.is_side() && (self.active_banner.is_some() || self.pending_banner.is_some()) {
+        let attached_alerts = !cfg.island_position.is_side() && cfg.toast_attached_below;
+        if !attached_alerts && (self.active_banner.is_some() || self.pending_banner.is_some()) {
             self.pending_banner=None;
             self.banner_fade_from=self.banner_opacity;
             self.banner_phase=1;
@@ -2450,7 +2462,7 @@ impl IslandWindow {
         let was_pressed = self.pressed_target;
         self.pressed_target = HitTarget::None;
         self.file_relay_drag_press = None;
-        if cfg.island_position.is_side() {
+        if !attached_alerts {
             if let Some(notif) = self.dismiss_toast() {
                 crate::toast::activate_toast(&notif);
                 return IslandEvent::None;
@@ -3192,7 +3204,11 @@ impl IslandWindow {
             self.bridge_outline = None;
             self.closing_toast = None;
             self.closing_banner = None;
-            self.toast_hover_paused_rem = None;
+            if let Some(rem) = self.toast_hover_paused_rem.take() {
+                if self.active_toast.is_some() && self.toast_expires_at.is_none() {
+                    self.toast_expires_at = Some(Instant::now() + rem);
+                }
+            }
             if changed_layout {
                 let (w, h) = canvas_dimensions(cfg.island_position);
                 self.resize_surface(gpu, self.dpi, w, h);
@@ -3202,6 +3218,40 @@ impl IslandWindow {
             self.reposition_on_active_monitor();
             self.dirty = true;
         }
+        if self.toast_attached_below != cfg.toast_attached_below {
+            self.toast_attached_below = cfg.toast_attached_below;
+            self.bridge_outline = None;
+            self.closing_toast = None;
+            self.closing_banner = None;
+            if let Some(rem) = self.toast_hover_paused_rem.take() {
+                if self.active_toast.is_some() && self.toast_expires_at.is_none() {
+                    self.toast_expires_at = Some(Instant::now() + rem);
+                }
+            }
+            if matches!(self.hover_target, HitTarget::AttachedToast | HitTarget::AttachedBanner) {
+                self.hover_target = HitTarget::None;
+            }
+            if !self.toast_attached_below {
+                self.aux_progress.set_target(0.0);
+                self.aux_progress.snap_to_target();
+                if self.active_banner.is_some() {
+                    self.banner_width = self.width_spring.value;
+                }
+            } else if !side_mode && self.banner_phase != 0 {
+                if self.active_banner.is_none() {
+                    if let Some(pending) = self.pending_banner.take() {
+                        self.banner_min_width = self.pending_banner_min_width;
+                        self.banner_expires_at =
+                            Some(Instant::now() + Duration::from_millis(pending.duration_ms()));
+                        self.active_banner = Some(pending);
+                    }
+                }
+                self.banner_phase = 0;
+                self.banner_opacity = 1.0;
+            }
+            self.dirty = true;
+        }
+        let attached_alerts = !side_mode && cfg.toast_attached_below;
         self.refresh_fullscreen(cfg);
         self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         self.apply_scale(gpu, cfg);
@@ -3210,7 +3260,7 @@ impl IslandWindow {
         }
         // 悬停在附着通知上时暂停倒计时，移出后至少保留 800ms 宽限。
         let now_check = Instant::now();
-        if !side_mode && self.active_toast.is_some() {
+        if attached_alerts && self.active_toast.is_some() {
             if self.hover_target == HitTarget::AttachedToast {
                 if self.toast_hover_paused_rem.is_none() {
                     let rem = self
@@ -3224,8 +3274,10 @@ impl IslandWindow {
             } else if let Some(rem) = self.toast_hover_paused_rem.take() {
                 self.toast_expires_at = Some(now_check + rem);
             }
-        } else {
-            self.toast_hover_paused_rem = None;
+        } else if let Some(rem) = self.toast_hover_paused_rem.take() {
+            if self.active_toast.is_some() && self.toast_expires_at.is_none() {
+                self.toast_expires_at = Some(now_check + rem);
+            }
         }
         if let Some(exp) = self.toast_expires_at {
             if now_check >= exp {
@@ -3234,7 +3286,7 @@ impl IslandWindow {
         }
         if let Some(exp) = self.banner_expires_at {
             if now_check >= exp {
-                if !side_mode {
+                if attached_alerts {
                     self.dismiss_attached_banner();
                 } else {
                     self.pending_banner=None;
@@ -3347,7 +3399,7 @@ impl IslandWindow {
         let mut lyric_just_started = false;
         let effective_transition = cfg.effective_lyric_transition();
         let lyric_lane_visible =
-            (!side_mode || (self.active_toast.is_none() && self.active_banner.is_none()))
+            (attached_alerts || (self.active_toast.is_none() && self.active_banner.is_none()))
                 && side_mode == self.expanded;
 
         if let Some(track) = matched_lyric_track {
@@ -3467,7 +3519,7 @@ impl IslandWindow {
             let _ = self.renderer.measure_compact_title_width(gpu, &media.title);
         }
         let was_xiaoyu_visible = self.xiaoyu.is_visible();
-        if media.has_session || (side_mode && self.active_toast.is_some()) {
+        if media.has_session || (!attached_alerts && self.active_toast.is_some()) {
             if self.xiaoyu.is_visible() {
                 self.xiaoyu.hide_immediately();
                 self.renderer.release_xiaoyu_resources();
@@ -3485,7 +3537,7 @@ impl IslandWindow {
 
         if self.xiaoyu.is_visible() {
             let st = unsafe { GetLocalTime() };
-            if (!side_mode || self.active_banner.is_none()) && !self.xiaoyu.is_exiting() {
+            if (attached_alerts || self.active_banner.is_none()) && !self.xiaoyu.is_exiting() {
                 self.xiaoyu.offer_context(&crate::xiaoyu::agent::AgentContext {
                     now, day: u32::from(st.wYear)*10000+u32::from(st.wMonth)*100+u32::from(st.wDay),
                     hour:st.wHour, minute:st.wMinute, config:cfg,
@@ -3753,18 +3805,12 @@ impl IslandWindow {
             self.side_lyric_scroll_since = None;
             (0.0, false)
         };
-        let (mut target_w, target_h, target_r, target_morph) = if side_mode && self.active_banner.is_some() {
+        let (mut target_w, target_h, target_r, target_morph) = if !attached_alerts && self.active_banner.is_some() {
             (self.banner_width.max(self.banner_min_width), 36.0, 18.0, 0.0)
-        } else if side_mode {
-            if let Some(ref notif) = self.active_toast {
-                let max_toast_w = SIDE_CANVAS_W - 28.0;
-                let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
-                (tw, 54.0, 27.0, 0.0)
-            } else if self.expanded {
-                (expanded_width, expanded_h, expanded_r, 1.0)
-            } else {
-                (compact_width, compact_height, compact_radius, 0.0)
-            }
+        } else if let Some(ref notif) = self.active_toast.as_ref().filter(|_| !attached_alerts) {
+            let max_toast_w = if side_mode { SIDE_CANVAS_W - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
+            let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
+            (tw, 54.0, 27.0, 0.0)
         } else if self.expanded {
             (expanded_width, expanded_h, expanded_r, 1.0)
         } else {
@@ -3774,9 +3820,9 @@ impl IslandWindow {
             target_w = self.width_spring.target;
         }
 
-        // 计算非侧边模式下的附着通知/系统横幅目标几何，不改变主横幅自身尺寸。
-        let attached_has_live = !side_mode && (self.active_banner.is_some() || self.active_toast.is_some());
-        let (aux_target_w, aux_target_h, aux_target_r) = if !side_mode {
+        // 计算下方附着通知/系统横幅的目标几何，不改变主横幅自身尺寸。
+        let attached_has_live = attached_alerts && (self.active_banner.is_some() || self.active_toast.is_some());
+        let (aux_target_w, aux_target_h, aux_target_r) = if attached_alerts {
             let max_aux_w = (mon_w_dip * 0.80).max(260.0);
             if self.active_banner.is_some() {
                 (self.banner_min_width.clamp(228.0, max_aux_w), 36.0, 18.0)
@@ -3789,7 +3835,7 @@ impl IslandWindow {
         } else {
             (260.0, 54.0, 27.0)
         };
-        if side_mode {
+        if !attached_alerts {
             self.aux_progress.set_target(0.0);
             self.aux_progress.snap_to_target();
             self.closing_toast = None;
@@ -3964,7 +4010,7 @@ impl IslandWindow {
         } else {
             mon_w_dip
         };
-        let aux_visible = !side_mode
+        let aux_visible = attached_alerts
             && self.aux_progress.value > 0.015
             && (self.active_banner.is_some()
                 || self.active_toast.is_some()
@@ -3975,12 +4021,13 @@ impl IslandWindow {
         } else {
             0.0
         };
-        let aux_extra_h = if aux_visible || attached_has_live {
+        let aux_active_geom = aux_visible || attached_has_live;
+        let aux_extra_h = if aux_active_geom {
             ATTACH_GAP_DIP + aux_target_h.max(self.aux_height.value) + aux_comet_pad
         } else {
             0.0
         };
-        let aux_need_w = if aux_visible || attached_has_live {
+        let aux_need_w = if aux_active_geom {
             aux_target_w.max(self.aux_width.value) + aux_comet_pad * 2.0
         } else {
             0.0
@@ -3990,7 +4037,11 @@ impl IslandWindow {
             _ => cfg.top_offset.max(4.0),
         };
         let needed_w = target_w.max(self.width_spring.value).max(aux_need_w) + 28.0;
-        let needed_h = target_h.max(self.height_spring.value) + aux_extra_h + edge_offset + 8.0;
+        let needed_h = if aux_active_geom {
+            target_h.max(self.height_spring.value) + aux_extra_h + edge_offset + 8.0
+        } else {
+            target_h.max(self.height_spring.value) + 26.0
+        };
         let base_w = if side_mode {
             SIDE_CANVAS_W
         } else {
@@ -4004,8 +4055,10 @@ impl IslandWindow {
         let mon_h_dip = (self.active_monitor.height() as f32 / (self.dpi / 96.0).max(0.5)).max(base_h);
         let max_canvas_h = if side_mode {
             base_h
-        } else {
+        } else if aux_active_geom {
             (edge_offset + 360.0).max(380.0).min(mon_h_dip)
+        } else {
+            320.0
         };
         if (needed_w > self.canvas_w_dip && self.canvas_w_dip < max_canvas_w)
             || (!side_mode && needed_h > self.canvas_h_dip && self.canvas_h_dip < max_canvas_h)
@@ -4198,7 +4251,7 @@ impl IslandWindow {
             pixels.h,
             corner_r * scale,
         );
-        let comet_margin_dip = if !side_mode && toast_comet_active && comet_on_attached {
+        let comet_margin_dip = if !side_mode && toast_comet_active && (!attached_alerts || comet_on_attached) {
             COMET_OUTER_MARGIN_DIP
         } else {
             0.0
@@ -4293,7 +4346,7 @@ impl IslandWindow {
         };
 
         let xiaoyu_frame = if !media.has_session
-            && (!side_mode || (self.active_toast.is_none() && self.active_banner.is_none()))
+            && (attached_alerts || (self.active_toast.is_none() && self.active_banner.is_none()))
             && self.xiaoyu.is_visible()
         {
             let xy_pill_w = if widget_anim_frame.ext_width > 0.1 {
@@ -4385,7 +4438,7 @@ impl IslandWindow {
                     content_opacity,
                 })
             });
-            let (inline_toast, inline_banner) = if side_mode {
+            let (inline_toast, inline_banner) = if !attached_alerts {
                 (self.active_toast.as_ref(), self.active_banner.as_ref())
             } else {
                 (None, None)
@@ -4464,8 +4517,15 @@ impl IslandWindow {
 
         if !side_mode && passthrough_opacity > 0.001 {
             if let Some(progress) = toast_comet_progress {
-                if progress < 1.0 && comet_on_attached {
-                    if let Some(b) = bridge_shape {
+                if progress < 1.0 {
+                    let comet_target = if !attached_alerts {
+                        Some((pill, corner_r, None))
+                    } else if comet_on_attached {
+                        bridge_shape.map(|b| (b.aux, b.aux_r, Some(b.main)))
+                    } else {
+                        None
+                    };
+                    if let Some((rect, radius, exclude)) = comet_target {
                         let target_px = unsafe { self.target_bitmap.GetPixelSize() };
                         unsafe { self.dc.SetTarget(None) };
                         self.toast_comet.render_to_swap_chain(
@@ -4474,9 +4534,9 @@ impl IslandWindow {
                             target_px.width,
                             target_px.height,
                             self.dpi,
-                            b.aux,
-                            b.aux_r,
-                            Some(b.main),
+                            rect,
+                            radius,
+                            exclude,
                             progress,
                             is_dark_eff,
                             anim_time,
@@ -4660,7 +4720,7 @@ pub(super) fn soften_undershoot(value: f32, rest: f32, room: f32) -> f32 {
 }
 
 fn region_padding(composition: &IslandCompositionSurface, material: GlassMaterial) -> f32 {
-    if material == GlassMaterial::Acrylic && composition.uses_hwnd_acrylic() {
+    if composition.uses_active_hwnd_acrylic(material) {
         0.0
     } else {
         0.5
