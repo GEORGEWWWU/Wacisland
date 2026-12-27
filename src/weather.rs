@@ -369,8 +369,9 @@ impl WeatherService {
                 let cfg_clone = cfg.clone();
                 let _ = std::thread::Builder::new()
                     .name("wacisland-weather".into())
-                    .stack_size(256 * 1024)
+                    .stack_size(1024 * 1024)
                     .spawn(move || {
+                    crate::logger::ensure_thread_stack_guarantee();
                     let result = fetch_weather_blocking(&cfg_clone);
                     if let Ok(mut guard) = shared.lock() {
                         guard.in_flight = false;
@@ -478,8 +479,9 @@ pub fn spawn_city_search(
 ) {
     let _ = std::thread::Builder::new()
         .name("wacisland-city".into())
-        .stack_size(256 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
+        crate::logger::ensure_thread_stack_guarantee();
         let trimmed = query.trim().to_string();
         let res = if trimmed.is_empty() {
             CitySearchResult {

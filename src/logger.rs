@@ -29,6 +29,8 @@ const LOG_RETENTION_SECS: u64 = 3 * 24 * 3600;
 const CLEANUP_CHECK_INTERVAL_SECS: u64 = 6 * 3600;
 const THREAD_STACK_GUARANTEE_BYTES: u32 = 32 * 1024;
 const EXCEPTION_ACCESS_VIOLATION_CODE: u32 = 0xC000_0005;
+const EXCEPTION_IN_PAGE_ERROR_CODE: u32 = 0xC000_0006;
+const SEH_MODULE_NAME_MAX_BYTES: usize = 128;
 
 /// 为当前线程预留 32 KB 栈溢出保护页，确保 STATUS_STACK_OVERFLOW 时 SEH 过滤器有足够栈空间落盘
 pub fn ensure_thread_stack_guarantee() {
@@ -169,15 +171,42 @@ impl<const N: usize> StackBuf<N> {
         self.push_bytes(&tmp[start..]);
     }
 
-    fn push_utf16_basename(&mut self, units: &[u16]) {
-        let start = units
+    fn push_timestamp(&mut self, stamp: (u16, u16, u16, u16, u16, u16, u16)) {
+        let (year, month, day, hour, minute, second, ms) = stamp;
+        self.push_bytes(b"[");
+        self.push_dec(u32::from(year), 4);
+        self.push_bytes(b"-");
+        self.push_dec(u32::from(month), 2);
+        self.push_bytes(b"-");
+        self.push_dec(u32::from(day), 2);
+        self.push_bytes(b" ");
+        self.push_dec(u32::from(hour), 2);
+        self.push_bytes(b":");
+        self.push_dec(u32::from(minute), 2);
+        self.push_bytes(b":");
+        self.push_dec(u32::from(second), 2);
+        self.push_bytes(b".");
+        self.push_dec(u32::from(ms), 3);
+        self.push_bytes(b"]");
+    }
+
+    fn push_utf16_basename_bounded(&mut self, units: &[u16], max_bytes: usize) {
+        // GetModuleFileNameW 截断时会写入结尾 0u16，须先裁切避免日志混入 NUL 字节
+        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        let trimmed = &units[..end];
+        let start = trimmed
             .iter()
             .rposition(|&u| u == b'\\' as u16 || u == b'/' as u16)
             .map_or(0, |idx| idx + 1);
+        let limit = self.len.saturating_add(max_bytes).min(N);
         let mut utf8 = [0u8; 4];
-        for ch in std::char::decode_utf16(units[start..].iter().copied()) {
+        for ch in std::char::decode_utf16(trimmed[start..].iter().copied()) {
             let c = ch.unwrap_or('?');
-            self.push_bytes(c.encode_utf8(&mut utf8).as_bytes());
+            let encoded = c.encode_utf8(&mut utf8).as_bytes();
+            if self.len + encoded.len() > limit {
+                break;
+            }
+            self.push_bytes(encoded);
         }
     }
 
@@ -186,42 +215,20 @@ impl<const N: usize> StackBuf<N> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_seh_crash_line(
     buf: &mut StackBuf<512>,
     stamp: (u16, u16, u16, u16, u16, u16, u16),
     tid: u32,
     rec: Option<(u32, usize, Option<(usize, usize)>)>,
-    module: Option<(&[u16], usize)>,
 ) {
-    let (year, month, day, hour, minute, second, ms) = stamp;
-    buf.push_bytes(b"[");
-    buf.push_dec(u32::from(year), 4);
-    buf.push_bytes(b"-");
-    buf.push_dec(u32::from(month), 2);
-    buf.push_bytes(b"-");
-    buf.push_dec(u32::from(day), 2);
-    buf.push_bytes(b" ");
-    buf.push_dec(u32::from(hour), 2);
-    buf.push_bytes(b":");
-    buf.push_dec(u32::from(minute), 2);
-    buf.push_bytes(b":");
-    buf.push_dec(u32::from(second), 2);
-    buf.push_bytes(b".");
-    buf.push_dec(u32::from(ms), 3);
-    buf.push_bytes(b"] [FATAL] [SEH_CRASH] tid=");
+    buf.push_timestamp(stamp);
+    buf.push_bytes(b" [FATAL] [SEH_CRASH] tid=");
     buf.push_dec(tid, 1);
     if let Some((code, addr, av_info)) = rec {
         buf.push_bytes(b" code=0x");
         buf.push_hex(u64::from(code), 8);
         buf.push_bytes(b" addr=0x");
         buf.push_hex(addr as u64, 16);
-        if let Some((mod_units, rva)) = module {
-            buf.push_bytes(b" module='");
-            buf.push_utf16_basename(mod_units);
-            buf.push_bytes(b"'+0x");
-            buf.push_hex(rva as u64, 1);
-        }
         if let Some((access_kind, fault_addr)) = av_info {
             buf.push_bytes(match access_kind {
                 0 => b" access=R fault=0x",
@@ -237,58 +244,94 @@ fn format_seh_crash_line(
     buf.push_bytes(b"\r\n");
 }
 
-/// 崩溃路径严禁堆分配与阻塞 Mutex，直接通过预存追加句柄 WriteFile 落盘
+fn format_seh_module_line(
+    buf: &mut StackBuf<512>,
+    stamp: (u16, u16, u16, u16, u16, u16, u16),
+    tid: u32,
+    mod_units: &[u16],
+    rva: usize,
+) {
+    buf.push_timestamp(stamp);
+    buf.push_bytes(b" [FATAL] [SEH_MODULE] tid=");
+    buf.push_dec(tid, 1);
+    buf.push_bytes(b" module='");
+    buf.push_utf16_basename_bounded(mod_units, SEH_MODULE_NAME_MAX_BYTES);
+    buf.push_bytes(b"'+0x");
+    buf.push_hex(rva as u64, 1);
+    buf.push_bytes(b"\r\n");
+}
+
+/// 拆分到独立栈帧，避免在第一步核心崩盘记录落盘前占用大缓冲或触碰 Loader Lock
+#[inline(never)]
+unsafe fn write_seh_module_line(
+    raw: isize,
+    stamp: (u16, u16, u16, u16, u16, u16, u16),
+    tid: u32,
+    addr: usize,
+) {
+    let mut hmod = HMODULE::default();
+    if GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        PCWSTR(addr as *const u16),
+        &mut hmod,
+    )
+    .is_ok()
+        && !hmod.0.is_null()
+    {
+        let mut mod_buf = [0u16; 260];
+        let n = (GetModuleFileNameW(hmod, &mut mod_buf) as usize).min(mod_buf.len());
+        if n > 0 {
+            let mut buf = StackBuf::<512>::new();
+            format_seh_module_line(
+                &mut buf,
+                stamp,
+                tid,
+                &mod_buf[..n],
+                addr.saturating_sub(hmod.0 as usize),
+            );
+            let mut written = 0u32;
+            let _ = WriteFile(
+                HANDLE(raw as *mut _),
+                Some(buf.as_slice()),
+                Some(&mut written),
+                None,
+            );
+        }
+    }
+}
+
+/// 崩溃路径严禁堆分配与阻塞 Mutex；先保底直写核心记录，再尽力查询模块避免 Loader Lock 死锁丢日志
 unsafe extern "system" fn seh_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
     let raw = LOG_RAW_HANDLE.load(Ordering::Acquire);
     if raw == 0 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let st = GetLocalTime();
+    let stamp = (
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute,
+        st.wSecond,
+        st.wMilliseconds,
+    );
     let tid = GetCurrentThreadId();
-    let mut mod_buf = [0u16; 260];
-    let mut mod_info: Option<(&[u16], usize)> = None;
     let rec_info = if !info.is_null() && !(*info).ExceptionRecord.is_null() {
         let rec = &*(*info).ExceptionRecord;
         let code = rec.ExceptionCode.0 as u32;
         let addr = rec.ExceptionAddress as usize;
-        let mut hmod = HMODULE::default();
-        if GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            PCWSTR(addr as *const u16),
-            &mut hmod,
-        )
-        .is_ok()
-            && !hmod.0.is_null()
-        {
-            let n = (GetModuleFileNameW(hmod, &mut mod_buf) as usize).min(mod_buf.len());
-            if n > 0 {
-                mod_info = Some((&mod_buf[..n], addr.saturating_sub(hmod.0 as usize)));
-            }
-        }
-        let av_info = (code == EXCEPTION_ACCESS_VIOLATION_CODE && rec.NumberParameters >= 2)
-            .then_some((rec.ExceptionInformation[0], rec.ExceptionInformation[1]));
+        let av_info = ((code == EXCEPTION_ACCESS_VIOLATION_CODE
+            || code == EXCEPTION_IN_PAGE_ERROR_CODE)
+            && rec.NumberParameters >= 2)
+            .then(|| (rec.ExceptionInformation[0], rec.ExceptionInformation[1]));
         Some((code, addr, av_info))
     } else {
         None
     };
 
     let mut buf = StackBuf::<512>::new();
-    format_seh_crash_line(
-        &mut buf,
-        (
-            st.wYear,
-            st.wMonth,
-            st.wDay,
-            st.wHour,
-            st.wMinute,
-            st.wSecond,
-            st.wMilliseconds,
-        ),
-        tid,
-        rec_info,
-        mod_info,
-    );
+    format_seh_crash_line(&mut buf, stamp, tid, rec_info);
     let mut written = 0u32;
     let _ = WriteFile(
         HANDLE(raw as *mut _),
@@ -296,6 +339,10 @@ unsafe extern "system" fn seh_exception_filter(info: *const EXCEPTION_POINTERS) 
         Some(&mut written),
         None,
     );
+
+    if let Some((_, addr, _)) = rec_info {
+        write_seh_module_line(raw, stamp, tid, addr);
+    }
     EXCEPTION_CONTINUE_SEARCH
 }
 
@@ -392,34 +439,56 @@ pub fn error(module: &str, msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_seh_crash_line, StackBuf, EXCEPTION_ACCESS_VIOLATION_CODE};
+    use super::{
+        format_seh_crash_line, format_seh_module_line, StackBuf, EXCEPTION_ACCESS_VIOLATION_CODE,
+    };
 
     #[test]
     fn seh_line_formatter_is_heap_free_and_truncates_safely() {
-        let mut buf = StackBuf::<512>::new();
-        let mod_path: Vec<u16> = r"C:\Windows\System32\AudioSes.dll".encode_utf16().collect();
+        let mut crash = StackBuf::<512>::new();
         format_seh_crash_line(
-            &mut buf,
+            &mut crash,
             (2026, 12, 27, 9, 5, 3, 42),
             1234,
-            Some((EXCEPTION_ACCESS_VIOLATION_CODE, 0x7FF8_0010_1234, Some((1, 0x0000_0000_0000_0018)))),
-            Some((&mod_path, 0x1234)),
+            Some((
+                EXCEPTION_ACCESS_VIOLATION_CODE,
+                0x7FF8_0010_1234,
+                Some((1, 0x0000_0000_0000_0018)),
+            )),
         );
-        let text = std::str::from_utf8(buf.as_slice()).unwrap();
         assert_eq!(
-            text,
-            "[2026-12-27 09:05:03.042] [FATAL] [SEH_CRASH] tid=1234 code=0xC0000005 addr=0x00007FF800101234 module='AudioSes.dll'+0x1234 access=W fault=0x0000000000000018\r\n"
+            std::str::from_utf8(crash.as_slice()).unwrap(),
+            "[2026-12-27 09:05:03.042] [FATAL] [SEH_CRASH] tid=1234 code=0xC0000005 addr=0x00007FF800101234 access=W fault=0x0000000000000018\r\n"
         );
 
-        let mut overflow = StackBuf::<512>::new();
-        let long_mod: Vec<u16> = "a".repeat(800).encode_utf16().collect();
-        format_seh_crash_line(
-            &mut overflow,
+        let mut mod_line = StackBuf::<512>::new();
+        let mut mod_path: Vec<u16> = r"C:\Windows\System32\AudioSes.dll".encode_utf16().collect();
+        mod_path.push(0);
+        mod_path.push(b'X' as u16);
+        format_seh_module_line(
+            &mut mod_line,
+            (2026, 12, 27, 9, 5, 3, 42),
+            1234,
+            &mod_path,
+            0x1234,
+        );
+        assert_eq!(
+            std::str::from_utf8(mod_line.as_slice()).unwrap(),
+            "[2026-12-27 09:05:03.042] [FATAL] [SEH_MODULE] tid=1234 module='AudioSes.dll'+0x1234\r\n"
+        );
+
+        let mut cjk_overflow = StackBuf::<512>::new();
+        let long_cjk: Vec<u16> = "音频插件模块".repeat(40).encode_utf16().collect();
+        format_seh_module_line(
+            &mut cjk_overflow,
             (2026, 12, 27, 20, 0, 0, 0),
             99,
-            Some((0xC000_00FD, 0x1000, None)),
-            Some((&long_mod, 0x20)),
+            &long_cjk,
+            0x20,
         );
-        assert_eq!(overflow.as_slice().len(), 512);
+        let text = std::str::from_utf8(cjk_overflow.as_slice()).unwrap();
+        assert!(!text.contains('\0'));
+        assert!(text.ends_with("'+0x20\r\n"));
+        assert!(cjk_overflow.as_slice().len() <= 512);
     }
 }

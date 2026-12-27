@@ -598,8 +598,9 @@ where
 {
     let handle = std::thread::Builder::new()
         .name("wac-clip-mta".into())
-        .stack_size(256 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
+            crate::logger::ensure_thread_stack_guarantee();
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let out = f();
             if hr.is_ok() {
@@ -820,7 +821,8 @@ fn read_stream_ref_bytes(stream_ref: &RandomAccessStreamReference) -> Option<Vec
         .ok()?
         .get()
         .ok()?;
-    let len = filled.Length().ok()? as usize;
+    let cap = filled.Capacity().ok()? as usize;
+    let len = (filled.Length().ok()? as usize).min(cap);
     if len == 0 {
         return None;
     }

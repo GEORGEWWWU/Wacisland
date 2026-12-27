@@ -51,6 +51,18 @@ impl Drop for CallbackState {
     }
 }
 
+struct PendingState(*mut CallbackState);
+
+impl Drop for PendingState {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.0));
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn callback(
     _: *mut c_void,
     context: usize,
@@ -70,14 +82,20 @@ unsafe extern "system" fn callback(
         WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => Notification::Sent,
         WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => Notification::Headers,
         WINHTTP_CALLBACK_STATUS_READ_COMPLETE if length == 0 => Notification::Read(Vec::new()),
-        WINHTTP_CALLBACK_STATUS_READ_COMPLETE if length as usize <= BUFFER_SIZE => {
+        WINHTTP_CALLBACK_STATUS_READ_COMPLETE
+            if !info.is_null() && (length as usize) <= BUFFER_SIZE =>
+        {
             Notification::Read(
                 std::slice::from_raw_parts(info.cast::<u8>(), length as usize).to_vec(),
             )
         }
-        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
+            if !info.is_null()
+                && (length as usize) >= std::mem::size_of::<WINHTTP_ASYNC_RESULT>() =>
+        {
             Notification::Failed((*info.cast::<WINHTTP_ASYNC_RESULT>()).dwError)
         }
+        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => Notification::Failed(0),
         _ => return,
     };
     let _ = (*state).notify.send(notification);
@@ -165,12 +183,13 @@ impl Request<'_> {
                 flags,
             ))?;
             let (tx, rx) = mpsc::channel();
-            let mut state = Box::new(CallbackState {
+            let buffer_ptr = Box::into_raw(Box::new([0; BUFFER_SIZE]));
+            let state_guard = PendingState(Box::into_raw(Box::new(CallbackState {
                 notify: tx,
-                buffer: Box::into_raw(Box::new([0; BUFFER_SIZE])),
-            });
-            let buffer = state.buffer.cast::<c_void>();
-            let context = std::ptr::from_mut(&mut *state) as usize;
+                buffer: buffer_ptr,
+            })));
+            let buffer = buffer_ptr.cast::<c_void>();
+            let context = state_guard.0 as usize;
             WinHttpSetOption(
                 Some(request.0),
                 WINHTTP_OPTION_CONTEXT_VALUE,
@@ -189,7 +208,8 @@ impl Request<'_> {
             if previous.is_some_and(|f| f as usize == usize::MAX) {
                 return Err(windows::core::Error::from_win32().into());
             }
-            let _ = Box::into_raw(state);
+            // 回调注册成功后所有权移交 HANDLE_CLOSING 回调释放
+            std::mem::forget(state_guard);
             let headers = (!self.headers.is_empty()).then_some(self.headers);
             pending(WinHttpSendRequest(request.0, headers, None, 0, 0, context))?;
             if !matches!(wait(&rx, cancel, deadline)?, Notification::Sent) {

@@ -6,7 +6,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::{implement, Result, PCWSTR};
+use windows::core::{implement, Result, GUID, PCWSTR};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
     IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
@@ -26,10 +26,26 @@ const FFT_SIZE: usize = 2048;
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-const SUBTYPE_IEEE_FLOAT_DATA1: u32 = 0x0000_0003;
+const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 // 避免 SMTC 播放/暂停抖动时高频拆建 WASAPI/COM 会话
 const SUSPEND_GRACE: Duration = Duration::from_secs(3);
+const OPEN_RETRY_MIN: Duration = Duration::from_millis(400);
+const OPEN_RETRY_MAX: Duration = Duration::from_secs(5);
+const MAX_PACKETS_PER_TICK: usize = 64;
 const WASAPI_THREAD_STACK_BYTES: usize = 1024 * 1024;
+
+/// 仅在音频服务重启或 COM RPC 断线时重建枚举器，避免无设备/独占模式反复拆建
+pub(crate) fn is_audio_service_disconnect(err: &windows::core::Error) -> bool {
+    let code = err.code().0 as u32;
+    code == 0x8889_0010
+        || (code & 0xFFFF_0000) == 0x8001_0000
+        || matches!(code, 0x8007_06BA | 0x8007_06BE | 0x8007_06BF)
+}
+
+fn next_retry_delay(current: Duration) -> Duration {
+    current.saturating_mul(2).min(OPEN_RETRY_MAX)
+}
 
 pub struct AudioSpectrum {
     bands: Arc<[AtomicU32; SPECTRUM_BANDS]>,
@@ -137,22 +153,20 @@ impl IMMNotificationClient_Impl for DefaultOutputNotification_Impl {
     }
 }
 
-struct ComGuard(bool);
+struct ComGuard;
 
 impl ComGuard {
     fn init_mta() -> Option<Self> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .is_ok()
-            .then_some(Self(true))
+            .then_some(Self)
     }
 }
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                CoUninitialize();
-            }
+        unsafe {
+            CoUninitialize();
         }
     }
 }
@@ -187,10 +201,22 @@ impl Drop for EndpointNotifications {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SampleFmt {
     F32,
     I16,
+    I32,
+}
+
+enum OpenError {
+    ServiceLost,
+    UnsupportedFormat {
+        tag: u16,
+        bits: u16,
+        channels: u16,
+        block_align: u16,
+    },
+    Unavailable,
 }
 
 struct CaptureSession {
@@ -204,26 +230,40 @@ struct CaptureSession {
 }
 
 impl CaptureSession {
-    fn open(enumerator: &IMMDeviceEnumerator) -> Option<Self> {
+    fn open(enumerator: &IMMDeviceEnumerator) -> std::result::Result<Self, OpenError> {
+        let map_err = |err: windows::core::Error| {
+            if is_audio_service_disconnect(&err) {
+                OpenError::ServiceLost
+            } else {
+                OpenError::Unavailable
+            }
+        };
         unsafe {
             let device = enumerator
                 .GetDefaultAudioEndpoint(eRender, eConsole)
-                .ok()?;
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
-            let fmt_ptr = client.GetMixFormat().ok()?;
+                .map_err(map_err)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(map_err)?;
+            let fmt_ptr = client.GetMixFormat().map_err(map_err)?;
             if fmt_ptr.is_null() {
-                return None;
+                return Err(OpenError::Unavailable);
             }
             let wf: WAVEFORMATEX = *fmt_ptr;
-            let channels = (wf.nChannels as usize).max(1);
+            let Some(fmt) = detect_sample_fmt(fmt_ptr, &wf) else {
+                let tag = wf.wFormatTag;
+                let bits = wf.wBitsPerSample;
+                let channels = wf.nChannels;
+                let block_align = wf.nBlockAlign;
+                CoTaskMemFree(Some(fmt_ptr as *const _));
+                return Err(OpenError::UnsupportedFormat {
+                    tag,
+                    bits,
+                    channels,
+                    block_align,
+                });
+            };
+            let channels = wf.nChannels as usize;
             let sample_rate = wf.nSamplesPerSec.max(8000);
             let block_align = wf.nBlockAlign as usize;
-            let fmt = detect_sample_fmt(fmt_ptr, &wf, channels, block_align);
-
-            let Some(fmt) = fmt else {
-                CoTaskMemFree(Some(fmt_ptr as *const _));
-                return None;
-            };
 
             let init_res = client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -234,10 +274,10 @@ impl CaptureSession {
                 None,
             );
             CoTaskMemFree(Some(fmt_ptr as *const _));
-            init_res.ok()?;
+            init_res.map_err(map_err)?;
 
-            let capture: IAudioCaptureClient = client.GetService().ok()?;
-            client.Start().ok()?;
+            let capture: IAudioCaptureClient = client.GetService().map_err(map_err)?;
+            client.Start().map_err(map_err)?;
 
             logger::info(
                 "AUDIO",
@@ -248,11 +288,12 @@ impl CaptureSession {
                     match fmt {
                         SampleFmt::F32 => "f32",
                         SampleFmt::I16 => "i16",
+                        SampleFmt::I32 => "i32",
                     }
                 ),
             );
 
-            Some(Self {
+            Ok(Self {
                 capture,
                 client,
                 channels,
@@ -300,35 +341,42 @@ unsafe fn drain_pending_packets(capture: &IAudioCaptureClient) {
     }
 }
 
-unsafe fn detect_sample_fmt(
-    ptr: *const WAVEFORMATEX,
-    wf: &WAVEFORMATEX,
-    channels: usize,
-    block_align: usize,
-) -> Option<SampleFmt> {
-    let fits_f32 = wf.wBitsPerSample == 32 && block_align >= channels.saturating_mul(4);
-    let fits_i16 = wf.wBitsPerSample == 16 && block_align >= channels.saturating_mul(2);
-    if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
-        return fits_f32.then_some(SampleFmt::F32);
+unsafe fn detect_sample_fmt(ptr: *const WAVEFORMATEX, wf: &WAVEFORMATEX) -> Option<SampleFmt> {
+    let channels = wf.nChannels as usize;
+    let block_align = wf.nBlockAlign as usize;
+    if channels == 0 {
+        return None;
     }
-    if wf.wFormatTag == WAVE_FORMAT_PCM && wf.wBitsPerSample == 16 {
-        return fits_i16.then_some(SampleFmt::I16);
-    }
-    if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf.cbSize >= 22 {
-        let sub_data1 = std::ptr::read_unaligned((ptr as *const u8).add(24) as *const u32);
-        if sub_data1 == SUBTYPE_IEEE_FLOAT_DATA1 {
-            return fits_f32.then_some(SampleFmt::F32);
+    let fits_32 = wf.wBitsPerSample == 32 && block_align >= channels.saturating_mul(4);
+    let fits_16 = wf.wBitsPerSample == 16 && block_align >= channels.saturating_mul(2);
+    match wf.wFormatTag {
+        WAVE_FORMAT_IEEE_FLOAT => fits_32.then_some(SampleFmt::F32),
+        WAVE_FORMAT_PCM => {
+            if fits_16 {
+                Some(SampleFmt::I16)
+            } else if fits_32 {
+                Some(SampleFmt::I32)
+            } else {
+                None
+            }
         }
-        if wf.wBitsPerSample == 16 {
-            return fits_i16.then_some(SampleFmt::I16);
+        WAVE_FORMAT_EXTENSIBLE if wf.cbSize >= 22 => {
+            let sub = std::ptr::read_unaligned((ptr as *const u8).add(24) as *const GUID);
+            if sub == SUBTYPE_IEEE_FLOAT {
+                fits_32.then_some(SampleFmt::F32)
+            } else if sub == SUBTYPE_PCM {
+                if fits_16 {
+                    Some(SampleFmt::I16)
+                } else if fits_32 {
+                    Some(SampleFmt::I32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         }
-    }
-    if fits_f32 {
-        Some(SampleFmt::F32)
-    } else if fits_i16 {
-        Some(SampleFmt::I16)
-    } else {
-        None
+        _ => None,
     }
 }
 
@@ -363,6 +411,8 @@ fn wasapi_worker(
     let output_changed = Arc::new(AtomicBool::new(false));
     let mut next_registration = Instant::now();
     let mut idle_since: Option<Instant> = None;
+    let mut retry_delay = OPEN_RETRY_MIN;
+    let mut warned_unsupported = false;
 
     while !stop.load(Ordering::Acquire) {
         if !active.load(Ordering::Acquire) {
@@ -396,7 +446,9 @@ fn wasapi_worker(
             enumerator =
                 unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
             if enumerator.is_none() {
-                thread::park_timeout(Duration::from_millis(400));
+                let wait = retry_delay;
+                retry_delay = next_retry_delay(retry_delay);
+                thread::park_timeout(wait);
                 continue;
             }
         }
@@ -413,15 +465,22 @@ fn wasapi_worker(
                             "AUDIO",
                             &format!("WASAPI device notifications unavailable: {err}"),
                         );
+                        if is_audio_service_disconnect(&err) {
+                            enumerator = None;
+                        }
                         next_registration = Instant::now() + Duration::from_secs(5);
                     }
                 }
             }
         }
 
-        if output_changed.swap(false, Ordering::AcqRel) && session.take().is_some() {
-            idle_since = None;
-            logger::info("AUDIO", "Default audio output changed; reopening WASAPI loopback");
+        if output_changed.swap(false, Ordering::AcqRel) {
+            retry_delay = OPEN_RETRY_MIN;
+            warned_unsupported = false;
+            if session.take().is_some() {
+                idle_since = None;
+                logger::info("AUDIO", "Default audio output changed; reopening WASAPI loopback");
+            }
         }
 
         if idle_since.take().is_some() {
@@ -440,13 +499,46 @@ fn wasapi_worker(
             for band in bands_out.iter() {
                 band.store(0.0f32.to_bits(), Ordering::Relaxed);
             }
-            session = enumerator.as_ref().and_then(CaptureSession::open);
-            if session.is_none() {
-                // 音频服务重启或端点异常时一并释放旧枚举器，避免后续重试一直沿用断线句柄
-                notifications = None;
-                enumerator = None;
-                thread::park_timeout(Duration::from_millis(400));
-                continue;
+            let open_res = match enumerator.as_ref() {
+                Some(enum_ref) => CaptureSession::open(enum_ref),
+                None => Err(OpenError::ServiceLost),
+            };
+            match open_res {
+                Ok(cap) => {
+                    session = Some(cap);
+                    retry_delay = OPEN_RETRY_MIN;
+                    warned_unsupported = false;
+                }
+                Err(err) => {
+                    match err {
+                        OpenError::ServiceLost => {
+                            notifications = None;
+                            enumerator = None;
+                        }
+                        OpenError::UnsupportedFormat {
+                            tag,
+                            bits,
+                            channels,
+                            block_align,
+                        } => {
+                            if !warned_unsupported {
+                                warned_unsupported = true;
+                                logger::warn(
+                                    "AUDIO",
+                                    &format!(
+                                        "Unsupported WASAPI mix format (tag=0x{:04X}, bits={}, ch={}, align={}); spectrum paused until device change",
+                                        tag, bits, channels, block_align
+                                    ),
+                                );
+                            }
+                        }
+                        OpenError::Unavailable => {}
+                    }
+                    let wait = retry_delay;
+                    retry_delay = next_retry_delay(retry_delay);
+                    thread::park_timeout(wait);
+                    continue;
+                }
             }
             ring.fill(0.0);
             ring_pos = 0;
@@ -455,14 +547,16 @@ fn wasapi_worker(
         }
 
         let mut device_lost = false;
+        let mut service_lost = false;
         let mut got_audio = false;
 
         if let Some(ref cap) = session {
-            loop {
+            for _ in 0..MAX_PACKETS_PER_TICK {
                 let packet_frames = match unsafe { cap.capture.GetNextPacketSize() } {
                     Ok(n) => n,
-                    Err(_) => {
+                    Err(err) => {
                         device_lost = true;
+                        service_lost = is_audio_service_disconnect(&err);
                         break;
                     }
                 };
@@ -473,13 +567,12 @@ fn wasapi_worker(
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
                 let mut num_frames: u32 = 0;
                 let mut flags: u32 = 0;
-                if unsafe {
+                if let Err(err) = unsafe {
                     cap.capture
                         .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                }
-                .is_err()
-                {
+                } {
                     device_lost = true;
+                    service_lost = is_audio_service_disconnect(&err);
                     break;
                 }
 
@@ -510,7 +603,11 @@ fn wasapi_worker(
                                 } else {
                                     l
                                 };
-                                ring[ring_pos] = if mono.is_finite() { mono } else { 0.0 };
+                                ring[ring_pos] = if mono.is_finite() {
+                                    mono.clamp(-4.0, 4.0)
+                                } else {
+                                    0.0
+                                };
                                 ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
                             }
                         }
@@ -531,11 +628,30 @@ fn wasapi_worker(
                                 ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
                             }
                         }
+                        SampleFmt::I32 => {
+                            const SCALE_I32: f32 = 1.0 / 2_147_483_648.0;
+                            for f in 0..frames {
+                                let frame_ptr = unsafe { data_ptr.add(f * stride) };
+                                let l = unsafe { std::ptr::read_unaligned(frame_ptr as *const i32) }
+                                    as f32;
+                                let mono = if ch >= 2 {
+                                    let r = unsafe {
+                                        std::ptr::read_unaligned(frame_ptr.add(4) as *const i32)
+                                    } as f32;
+                                    0.5 * (l + r) * SCALE_I32
+                                } else {
+                                    l * SCALE_I32
+                                };
+                                ring[ring_pos] = mono;
+                                ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
+                            }
+                        }
                     }
                 }
 
-                if unsafe { cap.capture.ReleaseBuffer(num_frames) }.is_err() {
+                if let Err(err) = unsafe { cap.capture.ReleaseBuffer(num_frames) } {
                     device_lost = true;
+                    service_lost = is_audio_service_disconnect(&err);
                     break;
                 }
             }
@@ -583,12 +699,16 @@ fn wasapi_worker(
                         let rms = (sum_sq / count).sqrt();
                         let energy = rms * 0.65 + peak * 0.35;
                         let val = (energy * gain).powf(0.62);
-                        raw_bands[bi] = val;
-                        if val > frame_max {
-                            frame_max = val;
+                        let safe_val = if val.is_finite() { val } else { 0.0 };
+                        raw_bands[bi] = safe_val;
+                        if safe_val > frame_max {
+                            frame_max = safe_val;
                         }
                     }
 
+                    if !peak_agc.is_finite() {
+                        peak_agc = 0.18;
+                    }
                     if frame_max > peak_agc {
                         peak_agc = peak_agc * 0.62 + frame_max * 0.38;
                     } else {
@@ -596,7 +716,15 @@ fn wasapi_worker(
                     }
 
                     for i in 0..SPECTRUM_BANDS {
-                        let norm = (raw_bands[i] / peak_agc).clamp(0.0, 1.0);
+                        let ratio = raw_bands[i] / peak_agc;
+                        let norm = if ratio.is_finite() {
+                            ratio.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        if !smooth[i].is_finite() {
+                            smooth[i] = 0.0;
+                        }
                         if norm > smooth[i] {
                             smooth[i] = smooth[i] * 0.36 + norm * 0.64;
                         } else {
@@ -606,7 +734,11 @@ fn wasapi_worker(
                     }
                 } else {
                     for i in 0..SPECTRUM_BANDS {
-                        smooth[i] *= 0.80;
+                        smooth[i] = if smooth[i].is_finite() {
+                            smooth[i] * 0.80
+                        } else {
+                            0.0
+                        };
                         if smooth[i] < 0.01 {
                             smooth[i] = 0.0;
                         }
@@ -619,6 +751,10 @@ fn wasapi_worker(
         if device_lost {
             logger::warn("AUDIO", "WASAPI audio endpoint invalidated; reopening...");
             session = None;
+            if service_lost {
+                notifications = None;
+                enumerator = None;
+            }
             for band in bands_out.iter() {
                 band.store(0.0f32.to_bits(), Ordering::Relaxed);
             }
@@ -727,5 +863,63 @@ mod tests {
             start + SUSPEND_GRACE - Duration::from_millis(1)
         ));
         assert!(should_suspend_session(Some(start), start + SUSPEND_GRACE));
+    }
+
+    #[test]
+    fn detect_sample_fmt_validates_extensible_guid_and_rejects_malformed() {
+        #[repr(C, packed)]
+        struct WaveExt {
+            wf: WAVEFORMATEX,
+            valid_bits: u16,
+            channel_mask: u32,
+            sub_format: GUID,
+        }
+        let make_wf = |tag, channels, bits, align, cb| WAVEFORMATEX {
+            wFormatTag: tag,
+            nChannels: channels,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 48_000 * u32::from(align),
+            nBlockAlign: align,
+            wBitsPerSample: bits,
+            cbSize: cb,
+        };
+
+        let pcm32_ext = WaveExt {
+            wf: make_wf(WAVE_FORMAT_EXTENSIBLE, 2, 32, 8, 22),
+            valid_bits: 24,
+            channel_mask: 3,
+            sub_format: SUBTYPE_PCM,
+        };
+        let f32_ext = WaveExt {
+            wf: make_wf(WAVE_FORMAT_EXTENSIBLE, 2, 32, 8, 22),
+            valid_bits: 32,
+            channel_mask: 3,
+            sub_format: SUBTYPE_IEEE_FLOAT,
+        };
+        let short_ext = make_wf(WAVE_FORMAT_EXTENSIBLE, 2, 32, 8, 18);
+        let zero_ch = make_wf(WAVE_FORMAT_IEEE_FLOAT, 0, 32, 8, 0);
+        let unknown_guid = WaveExt {
+            wf: make_wf(WAVE_FORMAT_EXTENSIBLE, 2, 32, 8, 22),
+            valid_bits: 32,
+            channel_mask: 3,
+            sub_format: GUID::from_u128(0xdeadbeef_0000_0010_8000_00aa00389b71),
+        };
+
+        unsafe {
+            let wf = pcm32_ext.wf;
+            assert_eq!(detect_sample_fmt(&pcm32_ext as *const _ as *const WAVEFORMATEX, &wf), Some(SampleFmt::I32));
+            let wf = f32_ext.wf;
+            assert_eq!(detect_sample_fmt(&f32_ext as *const _ as *const WAVEFORMATEX, &wf), Some(SampleFmt::F32));
+            assert_eq!(detect_sample_fmt(&short_ext, &short_ext), None);
+            assert_eq!(detect_sample_fmt(&zero_ch, &zero_ch), None);
+            let wf = unknown_guid.wf;
+            assert_eq!(detect_sample_fmt(&unknown_guid as *const _ as *const WAVEFORMATEX, &wf), None);
+        }
+
+        assert!(is_audio_service_disconnect(&windows::core::Error::from_hresult(windows::core::HRESULT(0x8889_0010u32 as i32))));
+        assert!(is_audio_service_disconnect(&windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_06BAu32 as i32))));
+        assert!(!is_audio_service_disconnect(&windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0490u32 as i32))));
+        assert_eq!(next_retry_delay(OPEN_RETRY_MIN), Duration::from_millis(800));
+        assert_eq!(next_retry_delay(OPEN_RETRY_MAX), OPEN_RETRY_MAX);
     }
 }

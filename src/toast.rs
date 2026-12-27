@@ -272,16 +272,42 @@ fn poll_wechat_audio_active(
             .ok();
         }
         let enum_ref = enumerator.as_ref()?;
-        let Ok(device) = enum_ref.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-            *enumerator = None;
-            return None;
+        let device = match enum_ref.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+            Ok(d) => d,
+            Err(err) => {
+                if crate::audio::is_audio_service_disconnect(&err) {
+                    *enumerator = None;
+                }
+                return None;
+            }
         };
-        let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
-            *enumerator = None;
-            return None;
+        let mgr = match device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+            Ok(m) => m,
+            Err(err) => {
+                if crate::audio::is_audio_service_disconnect(&err) {
+                    *enumerator = None;
+                }
+                return None;
+            }
         };
-        let sessions = mgr.GetSessionEnumerator().ok()?;
-        let count = sessions.GetCount().ok()?;
+        let sessions = match mgr.GetSessionEnumerator() {
+            Ok(s) => s,
+            Err(err) => {
+                if crate::audio::is_audio_service_disconnect(&err) {
+                    *enumerator = None;
+                }
+                return None;
+            }
+        };
+        let count = match sessions.GetCount() {
+            Ok(c) => c,
+            Err(err) => {
+                if crate::audio::is_audio_service_disconnect(&err) {
+                    *enumerator = None;
+                }
+                return None;
+            }
+        };
         for i in 0..count {
             let Ok(ctrl) = sessions.GetSession(i) else { continue };
             if ctrl.GetState().ok() != Some(AudioSessionStateActive) { continue; }
@@ -1506,6 +1532,7 @@ pub fn activate_aumid(aumid: &str, launch: &str, activation_type: &str, app_name
         .name("wacisland-activate".into())
         .stack_size(ACTIVATE_THREAD_STACK_BYTES)
         .spawn(move || {
+            logger::ensure_thread_stack_guarantee();
             let _guard = in_flight;
             activate_aumid_sync(&aumid, &launch, &act_type, &app_name);
         });
@@ -2159,6 +2186,7 @@ pub fn activate_media_source(aumid: &str, source_app: &str, title: &str, artist:
         .name("wacisland-media-activate".into())
         .stack_size(ACTIVATE_THREAD_STACK_BYTES)
         .spawn(move || {
+            logger::ensure_thread_stack_guarantee();
             let _guard = in_flight;
             unsafe {
                 let mem_prio = MEMORY_PRIORITY_INFORMATION {
@@ -2303,8 +2331,9 @@ pub fn play_toast_sound(sound: ToastSound, volume_percent: u32) {
     let vol = volume_percent.clamp(0, 100);
     let _ = thread::Builder::new()
         .name("wacisland-chime".into())
-        .stack_size(128 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
+            logger::ensure_thread_stack_guarantee();
             if sound == ToastSound::Telegram {
                 if let Some((sample_rate, pcm)) = decode_ima_adpcm(TELEGRAM_IMA, vol as f32 / 100.0) {
                     play_pcm_mono(&pcm, sample_rate);

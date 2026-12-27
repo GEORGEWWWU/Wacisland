@@ -155,7 +155,8 @@ pub fn play_alarm_sound(ringtone: AlarmRingtone, custom_path: &str, volume_perce
     let gen = ACTIVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     clear_active_child();
     let (max_secs, custom) = (if looping { 60 } else { 10 }, custom_path.trim().to_string());
-    let _ = std::thread::Builder::new().name("wacisland-alarm".into()).stack_size(192 * 1024).spawn(move || {
+    let _ = std::thread::Builder::new().name("wacisland-alarm".into()).stack_size(1024 * 1024).spawn(move || {
+        logger::ensure_thread_stack_guarantee();
         if ringtone == AlarmRingtone::Custom {
             let p = PathBuf::from(&custom);
             let is_wav = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav"));

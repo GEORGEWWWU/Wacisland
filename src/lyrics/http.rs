@@ -44,13 +44,28 @@ struct CallbackState {
     notify: Sender<Notification>,
     buffer: *mut [u8; BUFFER_SIZE],
     // 异步 WinHttpSendRequest 的 lpOptional 须持续有效至 HANDLE_CLOSING
-    _request_body: Option<Box<[u8]>>,
+    request_body: Option<*mut [u8]>,
 }
 
 impl Drop for CallbackState {
     fn drop(&mut self) {
         unsafe {
             drop(Box::from_raw(self.buffer));
+            if let Some(body) = self.request_body {
+                drop(Box::from_raw(body));
+            }
+        }
+    }
+}
+
+struct PendingState(*mut CallbackState);
+
+impl Drop for PendingState {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.0));
+            }
         }
     }
 }
@@ -201,19 +216,22 @@ fn http_request(
         ))?;
 
         let (tx, rx) = mpsc::channel();
-        let request_body = body.filter(|b| !b.is_empty()).map(Box::<[u8]>::from);
-        let (body_ptr, body_len) = match request_body.as_deref() {
-            Some(b) => (Some(b.as_ptr().cast::<c_void>()), b.len() as u32),
-            None => (None, 0),
+        let (request_body_raw, body_len) = match body {
+            Some(b) if !b.is_empty() => {
+                let len = u32::try_from(b.len()).ok()?;
+                (Some(Box::into_raw(Box::<[u8]>::from(b))), len)
+            }
+            _ => (None, 0),
         };
-        let mut state = Box::new(CallbackState {
+        let buffer_ptr = Box::into_raw(Box::new([0u8; BUFFER_SIZE]));
+        let state_guard = PendingState(Box::into_raw(Box::new(CallbackState {
             notify: tx,
-            buffer: Box::into_raw(Box::new([0u8; BUFFER_SIZE])),
-            _request_body: request_body,
-        });
-        let buffer_ptr = state.buffer;
+            buffer: buffer_ptr,
+            request_body: request_body_raw,
+        })));
         let buffer = buffer_ptr.cast::<c_void>();
-        let context = std::ptr::from_mut(&mut *state) as usize;
+        let body_ptr = request_body_raw.map(|p| (p as *const u8).cast::<c_void>());
+        let context = state_guard.0 as usize;
         if WinHttpSetOption(
             Some(request.0),
             WINHTTP_OPTION_CONTEXT_VALUE,
@@ -236,7 +254,8 @@ fn http_request(
         if previous.is_some_and(|f| f as usize == usize::MAX) {
             return None;
         }
-        let _ = Box::into_raw(state);
+        // 回调注册成功后所有权移交 HANDLE_CLOSING 回调释放
+        std::mem::forget(state_guard);
 
         let header_wide: Vec<u16> = headers.encode_utf16().collect();
         let header_slice = (!header_wide.is_empty()).then_some(header_wide.as_slice());
@@ -382,20 +401,19 @@ mod tests {
     }
 
     #[test]
-    fn callback_state_keeps_request_body_address_stable_until_drop() {
+    fn callback_state_keeps_request_body_raw_pointer_valid_until_drop() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let body = Box::<[u8]>::from(&b"s=hello&type=1"[..]);
-        let ptr_before = body.as_ptr();
-        let state = Box::new(super::CallbackState {
+        let payload = b"s=hello&type=1";
+        let body_raw = Box::into_raw(Box::<[u8]>::from(&payload[..]));
+        let body_ptr = body_raw as *const u8;
+        let raw = Box::into_raw(Box::new(super::CallbackState {
             notify: tx,
             buffer: Box::into_raw(Box::new([0u8; super::BUFFER_SIZE])),
-            _request_body: Some(body),
-        });
-        let raw = Box::into_raw(state);
+            request_body: Some(body_raw),
+        }));
         unsafe {
-            let stored = (*raw)._request_body.as_deref().unwrap();
-            assert_eq!(stored.as_ptr(), ptr_before);
-            assert_eq!(stored, b"s=hello&type=1");
+            let view = std::slice::from_raw_parts(body_ptr, payload.len());
+            assert_eq!(view, payload);
             drop(Box::from_raw(raw));
         }
     }
