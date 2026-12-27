@@ -212,7 +212,7 @@ fn build_svg_xml(icon: IconKind, rgb_hex: u32) -> Cow<'static, str> {
             )
         }
         IconKind::AirPlayAudio => format!(
-            r#"<g fill="none" stroke="{color}" stroke-width="1.75" stroke-linecap="round"><path d="M5.98 17.22A9 9 0 1 1 18.02 17.22"/><path d="M8.05 15.15A5.9 5.9 0 1 1 15.95 15.15"/><path d="M10.09 13.11A2.85 2.85 0 1 1 13.91 13.11"/></g><path d="M12 14.35L16.55 20.15Q17.05 20.8 16.22 20.8H7.78Q6.95 20.8 7.45 20.15Z" fill="{color}"/>"#
+            r#"<g transform="translate(0 1.35)"><g fill="none" stroke="{color}" stroke-width="1.75" stroke-linecap="round"><path d="M5.98 17.22A9 9 0 1 1 18.02 17.22"/><path d="M8.05 15.15A5.9 5.9 0 1 1 15.95 15.15"/><path d="M10.09 13.11A2.85 2.85 0 1 1 13.91 13.11"/></g><path d="M12 14.35L16.55 20.15Q17.05 20.8 16.22 20.8H7.78Q6.95 20.8 7.45 20.15Z" fill="{color}"/></g>"#
         ),
 
         IconKind::Sunny => String::from(r##"<defs><linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#B8D0E5"/></linearGradient></defs><g stroke="#FFB52D" stroke-width="2" stroke-linecap="round"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g><circle cx="12" cy="12" r="6" fill="#FFC83D"/><circle cx="10.5" cy="10.5" r="3.5" fill="#FFE075"/>"##),

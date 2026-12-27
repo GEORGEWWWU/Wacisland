@@ -2595,8 +2595,9 @@ impl IslandRenderer {
                 w: 32.0,
                 h: 32.0,
             };
+            let audio_cx = (cx + 106.0).min(pill.x + pill.w - 34.0);
             self.layout.btn_audio_output = Rect {
-                x: (pill.x + pill.w - 42.0).max(cx + 72.0),
+                x: audio_cx - 14.0,
                 y: cy - 14.0,
                 w: 28.0,
                 h: 28.0,
