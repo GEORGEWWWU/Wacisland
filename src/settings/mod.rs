@@ -1604,6 +1604,8 @@ pub enum ControlId {
     BtnOpenConfigDir,
     BtnOpenLogFile,
     BtnResetDefaults,
+    BtnExportConfig,
+    BtnImportConfig,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1734,6 +1736,9 @@ pub struct SettingsWindow {
     alarm_audio_pick_pending: bool,
     alarm_audio_pick_status: String,
     alarm_audio_pick_slot: std::sync::Arc<std::sync::Mutex<Option<std::result::Result<Option<String>, String>>>>,
+    config_io_pending: bool,
+    config_io_status: String,
+    config_io_slot: std::sync::Arc<std::sync::Mutex<Option<(bool, std::result::Result<Option<String>, String>)>>>,
     clock_city_query_buf: String,
     clock_city_region: crate::clock::WorldRegion,
     clock_city_scroll: usize,
@@ -1922,6 +1927,9 @@ impl SettingsWindow {
                 alarm_audio_pick_pending: false,
                 alarm_audio_pick_status: String::new(),
                 alarm_audio_pick_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                config_io_pending: false,
+                config_io_status: String::new(),
+                config_io_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 clock_city_query_buf: String::new(),
                 clock_city_region: crate::clock::WorldRegion::All,
                 clock_city_scroll: 0,
@@ -2139,7 +2147,7 @@ impl SettingsWindow {
 
     fn sync_telemetry_timer(&self) {
         unsafe {
-            if self.city_search_pending || self.alarm_audio_pick_pending {
+            if self.city_search_pending || self.alarm_audio_pick_pending || self.config_io_pending {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 150, None);
             } else if self.active_tab == SettingsTab::About {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 2000, None);
@@ -3305,6 +3313,33 @@ impl SettingsWindow {
                     let wide = windows::core::HSTRING::from(dir.as_os_str());
                     unsafe {
                         ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOW);
+                    }
+                }
+                SettingsAction::None
+            }
+            ControlId::BtnExportConfig | ControlId::BtnImportConfig => {
+                if !self.config_io_pending {
+                    let is_export = hit == ControlId::BtnExportConfig;
+                    self.config_io_pending = true;
+                    self.config_io_status.clear();
+                    self.sync_telemetry_timer();
+                    let (slot, en) = (
+                        std::sync::Arc::clone(&self.config_io_slot),
+                        crate::i18n::is_english(),
+                    );
+                    if std::thread::Builder::new()
+                        .name("wacisland-pick-config".into())
+                        .stack_size(128 * 1024)
+                        .spawn(move || {
+                            let res = crate::alarm_audio::pick_config_file_blocking(is_export, en);
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some((is_export, res));
+                            }
+                        })
+                        .is_err()
+                    {
+                        self.config_io_pending = false;
+                        self.sync_telemetry_timer();
                     }
                 }
                 SettingsAction::None
@@ -5847,6 +5882,70 @@ impl SettingsWindow {
                 &self.fmt_btn,
             );
         }
+
+        let io_card = Rect {
+            x: cx,
+            y: btn_y + 34.0 + 12.0,
+            w: cw,
+            h: 52.0,
+        };
+        draw_card(&self.dc, io_card, theme);
+        let io_sub = if self.config_io_status.is_empty() {
+            "导出或导入 wacisland.json，便于备份与分享配置"
+        } else {
+            self.config_io_status.as_str()
+        };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            io_card,
+            IconKind::Folder,
+            "配置导出与导入",
+            io_sub,
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            220.0,
+        );
+        let io_btn_w = 96.0;
+        let io_btn_h = 28.0;
+        let io_btn_y = io_card.y + (io_card.h - io_btn_h) * 0.5;
+        let btn_import = Rect {
+            x: io_card.x + io_card.w - 14.0 - io_btn_w,
+            y: io_btn_y,
+            w: io_btn_w,
+            h: io_btn_h,
+        };
+        let btn_export = Rect {
+            x: btn_import.x - 8.0 - io_btn_w,
+            y: io_btn_y,
+            w: io_btn_w,
+            h: io_btn_h,
+        };
+        self.zones.push(HitZone { id: ControlId::BtnExportConfig, rect: btn_export });
+        self.zones.push(HitZone { id: ControlId::BtnImportConfig, rect: btn_import });
+        draw_action_button(
+            &self.dc,
+            &mut self.svg,
+            btn_export,
+            IconKind::Folder,
+            "导出配置",
+            false,
+            self.hovered == Some(ControlId::BtnExportConfig),
+            theme,
+            &self.fmt_btn,
+        );
+        draw_action_button(
+            &self.dc,
+            &mut self.svg,
+            btn_import,
+            IconKind::Reset,
+            "导入配置",
+            false,
+            self.hovered == Some(ControlId::BtnImportConfig),
+            theme,
+            &self.fmt_btn,
+        );
     }
 
     fn render_resource_widget_tab(
@@ -6290,6 +6389,53 @@ impl SettingsWindow {
     pub fn poll_city_search(&mut self, cfg: &mut AppConfig) -> (bool, bool) {
         let mut ui_changed = false;
         let mut cfg_changed = false;
+
+        if let Some((is_export, pick_res)) = self
+            .config_io_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            self.config_io_pending = false;
+            self.sync_telemetry_timer();
+            ui_changed = true;
+            match pick_res {
+                Ok(Some(path)) => {
+                    let p = std::path::Path::new(&path);
+                    if is_export {
+                        match cfg.export_to_path(p) {
+                            Ok(()) => {
+                                logger::info("CONFIG", &format!("Exported config -> {path}"));
+                                self.config_io_status = "已导出配置".to_string();
+                            }
+                            Err(e) => {
+                                logger::warn("CONFIG", &format!("Export config failed ({path}): {e}"));
+                                self.config_io_status = e;
+                            }
+                        }
+                    } else {
+                        match AppConfig::import_from_path(p) {
+                            Ok(imported) => {
+                                *cfg = imported;
+                                cfg.save();
+                                self.city_query_buf = cfg.weather_city_name.clone();
+                                logger::info("CONFIG", &format!("Imported config <- {path}"));
+                                self.config_io_status = "已导入配置".to_string();
+                                cfg_changed = true;
+                            }
+                            Err(e) => {
+                                logger::warn("CONFIG", &format!("Import config failed ({path}): {e}"));
+                                self.config_io_status = e;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.config_io_status = e;
+                }
+            }
+        }
 
         if let Some(pick_res) = self.alarm_audio_pick_slot.lock().ok().and_then(|mut g| g.take()) {
             self.alarm_audio_pick_pending = false;

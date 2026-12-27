@@ -724,6 +724,32 @@ impl AppConfig {
         }
     }
 
+    pub fn export_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        self.save_to(path).map_err(|e| e.to_string())
+    }
+
+    pub fn import_from_path(path: &std::path::Path) -> Result<Self, String> {
+        const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+        let meta = fs::metadata(path).map_err(|e| format!("无法读取配置文件: {e}"))?;
+        if !meta.is_file() {
+            return Err("所选路径不是有效文件".to_string());
+        }
+        if meta.len() > MAX_CONFIG_BYTES {
+            return Err("配置文件体积过大（上限 4 MB）".to_string());
+        }
+        let text = fs::read_to_string(path).map_err(|e| format!("读取配置文件失败: {e}"))?;
+        let clean = text.trim_start_matches('\u{FEFF}').trim();
+        let val: serde_json::Value =
+            serde_json::from_str(clean).map_err(|_| "配置文件不是合法的 JSON 格式".to_string())?;
+        if !val.is_object() {
+            return Err("配置文件格式无效".to_string());
+        }
+        let mut cfg: Self =
+            serde_json::from_value(val).map_err(|_| "配置文件内容无效或已损坏".to_string())?;
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
     fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self)?;
         let staged = path.with_extension(format!("json-{}.tmp", std::process::id()));
@@ -1168,6 +1194,39 @@ mod tests {
 
         cfg.performance_mode = true;
         assert_eq!(cfg.effective_lyric_transition(), LyricTransition::Slide);
+    }
+
+    #[test]
+    fn config_export_and_import_roundtrip_and_reject_invalid() {
+        let dir = std::env::temp_dir().join(format!(
+            "wacisland_cfg_io_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let export_path = dir.join("shared_wacisland.json");
+        let bad_path = dir.join("broken.json");
+
+        let mut src = AppConfig::default();
+        src.expanded_width = 352.0;
+        src.lyric_transition = LyricTransition::SlideWaveScale;
+        src.hide_widgets_during_media = true;
+        src.media_kept_widgets = vec![WidgetKind::Clock, WidgetKind::Weather];
+        src.hotkey_toggle_visible = "Ctrl+Alt+H".to_string();
+        src.export_to_path(&export_path).expect("export config");
+
+        let imported = AppConfig::import_from_path(&export_path).expect("import config");
+        assert!((imported.expanded_width - 352.0).abs() < 0.01);
+        assert_eq!(imported.lyric_transition, LyricTransition::SlideWaveScale);
+        assert!(imported.hide_widgets_during_media);
+        assert_eq!(imported.media_kept_widgets, vec![WidgetKind::Clock, WidgetKind::Weather]);
+        assert_eq!(imported.hotkey_toggle_visible, "Ctrl+Alt+H");
+
+        std::fs::write(&bad_path, "{ not valid json").unwrap();
+        assert!(AppConfig::import_from_path(&bad_path).is_err());
+        std::fs::write(&bad_path, "[1, 2, 3]").unwrap();
+        assert!(AppConfig::import_from_path(&bad_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

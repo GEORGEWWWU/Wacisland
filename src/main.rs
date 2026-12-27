@@ -1580,7 +1580,22 @@ unsafe extern "system" fn settings_wndproc(
                 if wparam.0 == SETTINGS_TELEMETRY_TIMER_ID {
                     let (city_ui, city_cfg) = sw.poll_city_search(&mut app.cfg);
                     if city_cfg {
+                        crate::i18n::set_language(app.cfg.language);
+                        crate::gfx::set_ui_font(&app.cfg.ui_font_family, app.cfg.ui_font_size_px);
+                        app.toast.set_enabled(app.cfg.toast_enabled);
+                        app.smtc.set_selection(
+                            app.cfg.smtc_auto_select,
+                            app.cfg.smtc_manual_source_ids.clone(),
+                        );
+                        app.hotkeys.set_suspended(sw.is_recording_hotkey(), &app.cfg);
+                        app.hotkeys.sync(&app.cfg);
+                        sw.set_hotkey_conflicts(
+                            app.hotkeys.conflict_visible,
+                            app.hotkeys.conflict_expand,
+                        );
                         let snap = app.smtc.snapshot();
+                        app.lyrics.sync_media(&snap, &app.cfg);
+                        app.active_lyric = app.lyrics.current_track();
                         app.island.mark_dirty();
                         render_island(
                             &mut app.island,

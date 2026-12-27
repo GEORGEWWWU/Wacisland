@@ -251,6 +251,7 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::About, "个人主页", "打开作者主页"),
     (SettingsTab::About, "个人博客", "打开作者博客"),
     (SettingsTab::About, "打开配置目录", "查看配置文件"),
+    (SettingsTab::About, "配置导出与导入", "导出或导入 wacisland.json，便于备份与分享配置"),
     (SettingsTab::About, "打开运行日志", "查看程序日志"),
     (SettingsTab::About, "恢复默认设置", ""),
     (

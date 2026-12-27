@@ -28,8 +28,9 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Shell::{
-    Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+    Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT,
+    FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
 };
 
 use crate::clock::AlarmRingtone;
@@ -41,6 +42,8 @@ pub const ALARM_VOLUME_DEFAULT: u32 = 85;
 const SYNTH_SR: u32 = 44_100;
 const CHUNK_FRAMES: usize = 4096;
 const CLI_PICK_FLAG: &str = "--pick-audio-file";
+const CLI_PICK_CONFIG_SAVE_FLAG: &str = "--pick-config-save";
+const CLI_PICK_CONFIG_OPEN_FLAG: &str = "--pick-config-open";
 const CLI_PLAY_FLAG: &str = "--alarm-play";
 const MODE_IDLE: u8 = 0;
 const MODE_PREVIEW: u8 = 1;
@@ -84,7 +87,10 @@ pub fn try_run_cli_helper() -> bool {
     let mut args = std::env::args_os();
     let (_, Some(first)) = (args.next(), args.next()) else { return false };
     let next_i64 = |a: &mut std::env::ArgsOs| a.next().and_then(|s| s.to_str()?.parse::<i64>().ok());
-    if first == CLI_PICK_FLAG {
+    if first == CLI_PICK_FLAG
+        || first == CLI_PICK_CONFIG_SAVE_FLAG
+        || first == CLI_PICK_CONFIG_OPEN_FLAG
+    {
         let pid = next_i64(&mut args).unwrap_or(0).max(0) as u32;
         let en = args.next().is_some_and(|s| s == "en");
         if pid != 0 {
@@ -99,7 +105,14 @@ pub fn try_run_cli_helper() -> bool {
         }
         unsafe {
             let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            if let Some(p) = show_file_open_dialog(en) {
+            let picked = if first == CLI_PICK_FLAG {
+                show_file_open_dialog(en)
+            } else if first == CLI_PICK_CONFIG_SAVE_FLAG {
+                show_config_save_dialog(en)
+            } else {
+                show_config_open_dialog(en)
+            };
+            if let Some(p) = picked {
                 let mut out = std::io::stdout().lock();
                 let _ = out.write_all(p.as_bytes()).and_then(|_| out.flush());
             }
@@ -208,6 +221,74 @@ pub fn pick_local_audio_file_blocking(english: bool) -> Result<Option<String>, S
         ));
     }
     Ok(Some(path))
+}
+
+/// 通过短命子进程打开原生 Windows 文件保存/选择窗口导出或导入 `wacisland.json`，零主进程 Shell/XAML 内存污染。
+pub fn pick_config_file_blocking(save: bool, english: bool) -> Result<Option<String>, String> {
+    let err_msg = |zh: &str, en: &str| if english { en.to_string() } else { zh.to_string() };
+    let exe = std::env::current_exe().map_err(|e| format!("{}: {e}", err_msg("无法定位程序路径", "Cannot locate executable")))?;
+    cancel_audio_picker();
+    let flag = if save { CLI_PICK_CONFIG_SAVE_FLAG } else { CLI_PICK_CONFIG_OPEN_FLAG };
+    let mut child = Command::new(exe)
+        .args([flag, &std::process::id().to_string(), if english { "en" } else { "zh" }])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0)
+        .spawn().map_err(|e| format!("{}: {e}", err_msg("无法启动文件选择窗口", "Cannot open file picker")))?;
+    let mut stdout = child.stdout.take();
+    let child_id = child.id();
+    *ACTIVE_PICKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    let mut buf = Vec::new();
+    if let Some(mut s) = stdout.take() { let _ = s.read_to_end(&mut buf); }
+    let exited_ok = {
+        let mut g = ACTIVE_PICKER.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = g.as_ref().is_some_and(|c| c.id() == child_id);
+        if mine { g.take().and_then(|mut c| c.wait().ok()).is_some_and(|s| s.success()) } else { false }
+    };
+    if !exited_ok { return Ok(None); }
+    let path = String::from_utf8_lossy(&buf).trim().to_string();
+    if path.is_empty() { return Ok(None); }
+    Ok(Some(path))
+}
+
+unsafe fn show_config_save_dialog(english: bool) -> Option<String> {
+    let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let title = w(if english { "Export Wacisland Configuration" } else { "导出 Wacisland 配置文件" });
+    let name = w(if english { "Wacisland Config (*.json)" } else { "Wacisland 配置文件 (*.json)" });
+    let spec = w("*.json");
+    let def_name = w("wacisland.json");
+    let def_ext = w("json");
+    let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+    let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }]);
+    let _ = dialog.SetFileTypeIndex(1);
+    let _ = dialog.SetFileName(PCWSTR(def_name.as_ptr()));
+    let _ = dialog.SetDefaultExtension(PCWSTR(def_ext.as_ptr()));
+    if let Ok(opts) = dialog.GetOptions() {
+        let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+    }
+    dialog.Show(HWND::default()).ok()?;
+    let pwstr: PWSTR = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let path = pwstr.to_string().ok();
+    CoTaskMemFree(Some(pwstr.0 as *const c_void));
+    path
+}
+
+unsafe fn show_config_open_dialog(english: bool) -> Option<String> {
+    let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let title = w(if english { "Import Wacisland Configuration" } else { "导入 Wacisland 配置文件" });
+    let name = w(if english { "Wacisland Config (*.json)" } else { "Wacisland 配置文件 (*.json)" });
+    let spec = w("*.json");
+    let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+    let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }]);
+    let _ = dialog.SetFileTypeIndex(1);
+    if let Ok(opts) = dialog.GetOptions() {
+        let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+    }
+    dialog.Show(HWND::default()).ok()?;
+    let pwstr: PWSTR = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let path = pwstr.to_string().ok();
+    CoTaskMemFree(Some(pwstr.0 as *const c_void));
+    path
 }
 
 unsafe fn show_file_open_dialog(english: bool) -> Option<String> {
