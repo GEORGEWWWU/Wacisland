@@ -839,7 +839,7 @@ impl IslandWindow {
                 current_fps: 0.0,
                 needs_gpu_recovery: false,
                 last_position: cfg.island_position,
-                toast_attached_below: cfg.toast_attached_below,
+                toast_attached_below: cfg.toast_enabled && cfg.toast_attached_below,
                 active_toast: None,
                 toast_started_at: None,
                 toast_expires_at: None,
@@ -2141,7 +2141,8 @@ impl IslandWindow {
         }
         if self.game_mode_active { return; }
 
-        let attached_alerts = !cfg.island_position.is_side() && cfg.toast_attached_below;
+        let attached_alerts =
+            !cfg.island_position.is_side() && cfg.toast_enabled && cfg.toast_attached_below;
         if !attached_alerts && self.active_banner.is_some() {
             self.hover_enter_at = None;
             self.hover_leave_at = None;
@@ -2446,7 +2447,8 @@ impl IslandWindow {
         cfg: &AppConfig,
         media: &MediaSnapshot,
     ) -> IslandEvent {
-        let attached_alerts = !cfg.island_position.is_side() && cfg.toast_attached_below;
+        let attached_alerts =
+            !cfg.island_position.is_side() && cfg.toast_enabled && cfg.toast_attached_below;
         if !attached_alerts && (self.active_banner.is_some() || self.pending_banner.is_some()) {
             self.pending_banner=None;
             self.banner_fade_from=self.banner_opacity;
@@ -3218,8 +3220,9 @@ impl IslandWindow {
             self.reposition_on_active_monitor();
             self.dirty = true;
         }
-        if self.toast_attached_below != cfg.toast_attached_below {
-            self.toast_attached_below = cfg.toast_attached_below;
+        let attached_pref = cfg.toast_enabled && cfg.toast_attached_below;
+        if self.toast_attached_below != attached_pref {
+            self.toast_attached_below = attached_pref;
             self.bridge_outline = None;
             self.closing_toast = None;
             self.closing_banner = None;
@@ -3251,7 +3254,7 @@ impl IslandWindow {
             }
             self.dirty = true;
         }
-        let attached_alerts = !side_mode && cfg.toast_attached_below;
+        let attached_alerts = !side_mode && attached_pref;
         self.refresh_fullscreen(cfg);
         self.sync_mouse_passthrough_style(self.effective_mouse_passthrough(cfg));
         self.apply_scale(gpu, cfg);

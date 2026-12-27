@@ -671,7 +671,7 @@ const DICT: &[(&str, &str)] = &[
     ("在灵动岛上实时查看处理器、显卡和内存占用", "Live CPU, GPU & RAM monitor"),
     ("在灵动岛上实时查看当前网速", "Live upload & download speeds"),
     ("在灵动岛上提醒即将到来的日程，展开可查看月历", "Event alerts & monthly calendar"),
-    ("在灵动岛下方通过液态桥接弹出通知和系统横幅，不遮挡主条", "Pop out toasts & banners below via liquid bridge"),
+    ("在灵动岛下方通过液态桥接弹出通知和系统横幅，不遮盖主条", "Pop out toasts & banners below via liquid bridge"),
     ("在线", "Online"),
     ("在设置 → 日历日程中添加或订阅 ICS", "Add events in Settings → Calendar"),
     ("城市 + 天气", "City + Weather"),

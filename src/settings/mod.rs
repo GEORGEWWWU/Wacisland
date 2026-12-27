@@ -3970,7 +3970,7 @@ impl SettingsWindow {
         let is_game_mode = cfg.fullscreen_behavior == FullscreenBehavior::GameMode;
         let card_h = row_h * if is_game_mode { 8.0 } else { 7.0 };
         let toast_rows = if !cfg.toast_enabled {
-            2.0
+            1.0
         } else if cfg.toast_sound == ToastSound::Mute {
             4.0
         } else {
@@ -4171,8 +4171,8 @@ impl SettingsWindow {
         draw_toggle(&self.dc, tt0, cfg.toast_enabled, self.hovered == Some(ControlId::ToggleToastEnabled), theme);
         self.push_reset_btn_clipped(tr0, ResetField::ToastEnabled, cfg, theme, view_top);
 
-        let mut next_row = 1.0f32;
         if cfg.toast_enabled {
+            let mut next_row = 1.0f32;
             let tr1 = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
             self.draw_dropdown_row(
                 tr1, IconKind::BellRing, "通知提示音", "收到新通知时播放的声音样式",
@@ -4232,46 +4232,46 @@ impl SettingsWindow {
                 self.push_reset_btn_clipped(tr_comet, ResetField::ToastCometBorder, cfg, theme, view_top);
             }
             next_row += 1.0;
-        }
 
-        let tr_attach = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
-        let side_mode = cfg.island_position.is_side();
-        let attach_sub = if side_mode {
-            "侧边模式下不可用，切换为顶部或底部灵动岛后可用"
-        } else {
-            "在灵动岛下方通过液态桥接弹出通知和系统横幅，不遮挡主条"
-        };
-        draw_setting_row_header(
-            &self.dc, &mut self.svg, tr_attach, IconKind::Droplet,
-            "通知与横幅下方弹出",
-            attach_sub,
-            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-        );
-        let tt_attach = Rect {
-            x: tr_attach.x + tr_attach.w - 78.0,
-            y: tr_attach.y + (row_h - 20.0) * 0.5,
-            w: 38.0,
-            h: 20.0,
-        };
-        if side_mode {
-            draw_toggle_disabled(&self.dc, tt_attach, theme);
-            let rb = Rect {
-                x: tr_attach.x + tr_attach.w - 30.0,
-                y: tr_attach.y + (tr_attach.h - 22.0) * 0.5,
-                w: 22.0,
-                h: 22.0,
+            let tr_attach = Rect { x: card2.x, y: card2.y + row_h * next_row, w: card2.w, h: row_h };
+            let side_mode = cfg.island_position.is_side();
+            let attach_sub = if side_mode {
+                "侧边模式下不可用，切换为顶部或底部灵动岛后可用"
+            } else {
+                "在灵动岛下方通过液态桥接弹出通知和系统横幅，不遮盖主条"
             };
-            draw_reset_icon_btn(&self.dc, &mut self.svg, rb, false, false, theme);
-        } else {
-            push_zone_clipped(&mut self.zones, ControlId::ToggleToastAttachedBelow, tt_attach);
-            draw_toggle(
-                &self.dc,
-                tt_attach,
-                cfg.toast_attached_below,
-                self.hovered == Some(ControlId::ToggleToastAttachedBelow),
-                theme,
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, tr_attach, IconKind::Droplet,
+                "通知与横幅下方弹出",
+                attach_sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
             );
-            self.push_reset_btn_clipped(tr_attach, ResetField::ToastAttachedBelow, cfg, theme, view_top);
+            let tt_attach = Rect {
+                x: tr_attach.x + tr_attach.w - 78.0,
+                y: tr_attach.y + (row_h - 20.0) * 0.5,
+                w: 38.0,
+                h: 20.0,
+            };
+            if side_mode {
+                draw_toggle_disabled(&self.dc, tt_attach, theme);
+                let rb = Rect {
+                    x: tr_attach.x + tr_attach.w - 30.0,
+                    y: tr_attach.y + (tr_attach.h - 22.0) * 0.5,
+                    w: 22.0,
+                    h: 22.0,
+                };
+                draw_reset_icon_btn(&self.dc, &mut self.svg, rb, false, false, theme);
+            } else {
+                push_zone_clipped(&mut self.zones, ControlId::ToggleToastAttachedBelow, tt_attach);
+                draw_toggle(
+                    &self.dc,
+                    tt_attach,
+                    cfg.toast_attached_below,
+                    self.hovered == Some(ControlId::ToggleToastAttachedBelow),
+                    theme,
+                );
+                self.push_reset_btn_clipped(tr_attach, ResetField::ToastAttachedBelow, cfg, theme, view_top);
+            }
         }
 
         if let Some(error) = self.general_error {

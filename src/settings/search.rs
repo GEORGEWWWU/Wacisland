@@ -62,7 +62,7 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (
         SettingsTab::General,
         "通知与横幅下方弹出",
-        "在灵动岛下方通过液态桥接弹出通知和系统横幅，不遮挡主条",
+        "在灵动岛下方通过液态桥接弹出通知和系统横幅，不遮盖主条",
     ),
     (SettingsTab::Appearance, "材质", "纯色 亚克力 液态玻璃"),
     (
@@ -485,7 +485,9 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
     use crate::weather::WeatherProvider;
     match (tab, title) {
         (SettingsTab::General, "游戏进程名单") => cfg.fullscreen_behavior == FullscreenBehavior::GameMode,
-        (SettingsTab::General, "通知提示音" | "流光边框特效") => cfg.toast_enabled,
+        (SettingsTab::General, "通知提示音" | "流光边框特效" | "通知与横幅下方弹出") => {
+            cfg.toast_enabled
+        }
         (SettingsTab::General, "提示音音量") => {
             cfg.toast_enabled && cfg.toast_sound != ToastSound::Mute
         }
@@ -646,10 +648,12 @@ mod visibility_tests {
         cfg.toast_enabled = false;
         assert!(!visible(&cfg, SettingsTab::General, "通知提示音"));
         assert!(!visible(&cfg, SettingsTab::General, "流光边框特效"));
+        assert!(!visible(&cfg, SettingsTab::General, "通知与横幅下方弹出"));
         cfg.toast_enabled = true;
         cfg.toast_sound = ToastSound::Mute;
         assert!(visible(&cfg, SettingsTab::General, "通知提示音"));
         assert!(visible(&cfg, SettingsTab::General, "流光边框特效"));
+        assert!(visible(&cfg, SettingsTab::General, "通知与横幅下方弹出"));
         assert!(!visible(&cfg, SettingsTab::General, "提示音音量"));
         cfg.auto_scale = true;
         assert!(!visible(&cfg, SettingsTab::Appearance, "灵动岛手动缩放"));
