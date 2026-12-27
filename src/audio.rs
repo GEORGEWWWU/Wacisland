@@ -27,6 +27,9 @@ const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const SUBTYPE_IEEE_FLOAT_DATA1: u32 = 0x0000_0003;
+// 避免 SMTC 播放/暂停抖动时高频拆建 WASAPI/COM 会话
+const SUSPEND_GRACE: Duration = Duration::from_secs(3);
+const WASAPI_THREAD_STACK_BYTES: usize = 1024 * 1024;
 
 pub struct AudioSpectrum {
     bands: Arc<[AtomicU32; SPECTRUM_BANDS]>,
@@ -52,7 +55,7 @@ impl AudioSpectrum {
 
         let worker = thread::Builder::new()
             .name("wacisland-wasapi".into())
-            .stack_size(256 * 1024)
+            .stack_size(WASAPI_THREAD_STACK_BYTES)
             .spawn(move || {
                 wasapi_worker(b_clone, a_clone, s_clone);
             })
@@ -134,23 +137,44 @@ impl IMMNotificationClient_Impl for DefaultOutputNotification_Impl {
     }
 }
 
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_mta() -> Option<Self> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .is_ok()
+            .then_some(Self(true))
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 struct EndpointNotifications {
     enumerator: IMMDeviceEnumerator,
     callback: IMMNotificationClient,
 }
 
 impl EndpointNotifications {
-    fn register(changed: Arc<AtomicBool>) -> Result<Self> {
+    fn register(enumerator: &IMMDeviceEnumerator, changed: Arc<AtomicBool>) -> Result<Self> {
         let callback = DefaultOutputNotification {
             changed,
             worker: thread::current(),
         }
         .into();
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             enumerator.RegisterEndpointNotificationCallback(&callback)?;
-            Ok(Self { enumerator, callback })
+            Ok(Self {
+                enumerator: enumerator.clone(),
+                callback,
+            })
         }
     }
 }
@@ -170,18 +194,18 @@ enum SampleFmt {
 }
 
 struct CaptureSession {
-    client: IAudioClient,
+    // 子服务必须先于父对象 IAudioClient 释放，保证 COM 销毁顺序安全
     capture: IAudioCaptureClient,
+    client: IAudioClient,
     channels: usize,
     sample_rate: u32,
+    block_align: usize,
     fmt: SampleFmt,
 }
 
 impl CaptureSession {
-    fn open() -> Option<Self> {
+    fn open(enumerator: &IMMDeviceEnumerator) -> Option<Self> {
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
             let device = enumerator
                 .GetDefaultAudioEndpoint(eRender, eConsole)
                 .ok()?;
@@ -193,7 +217,13 @@ impl CaptureSession {
             let wf: WAVEFORMATEX = *fmt_ptr;
             let channels = (wf.nChannels as usize).max(1);
             let sample_rate = wf.nSamplesPerSec.max(8000);
-            let fmt = detect_sample_fmt(fmt_ptr, &wf);
+            let block_align = wf.nBlockAlign as usize;
+            let fmt = detect_sample_fmt(fmt_ptr, &wf, channels, block_align);
+
+            let Some(fmt) = fmt else {
+                CoTaskMemFree(Some(fmt_ptr as *const _));
+                return None;
+            };
 
             let init_res = client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -223,10 +253,11 @@ impl CaptureSession {
             );
 
             Some(Self {
-                client,
                 capture,
+                client,
                 channels,
                 sample_rate,
+                block_align,
                 fmt,
             })
         }
@@ -237,30 +268,67 @@ impl Drop for CaptureSession {
     fn drop(&mut self) {
         unsafe {
             let _ = self.client.Stop();
+            let _ = self.client.Reset();
         }
     }
 }
 
-unsafe fn detect_sample_fmt(ptr: *const WAVEFORMATEX, wf: &WAVEFORMATEX) -> SampleFmt {
+fn should_suspend_session(idle_since: Option<Instant>, now: Instant) -> bool {
+    idle_since.is_some_and(|since| now.saturating_duration_since(since) >= SUSPEND_GRACE)
+}
+
+unsafe fn drain_pending_packets(capture: &IAudioCaptureClient) {
+    for _ in 0..32 {
+        let Ok(packet_frames) = capture.GetNextPacketSize() else {
+            break;
+        };
+        if packet_frames == 0 {
+            break;
+        }
+        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+        let mut num_frames: u32 = 0;
+        let mut flags: u32 = 0;
+        if capture
+            .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+            .is_err()
+        {
+            break;
+        }
+        if capture.ReleaseBuffer(num_frames).is_err() {
+            break;
+        }
+    }
+}
+
+unsafe fn detect_sample_fmt(
+    ptr: *const WAVEFORMATEX,
+    wf: &WAVEFORMATEX,
+    channels: usize,
+    block_align: usize,
+) -> Option<SampleFmt> {
+    let fits_f32 = wf.wBitsPerSample == 32 && block_align >= channels.saturating_mul(4);
+    let fits_i16 = wf.wBitsPerSample == 16 && block_align >= channels.saturating_mul(2);
     if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
-        return SampleFmt::F32;
+        return fits_f32.then_some(SampleFmt::F32);
     }
     if wf.wFormatTag == WAVE_FORMAT_PCM && wf.wBitsPerSample == 16 {
-        return SampleFmt::I16;
+        return fits_i16.then_some(SampleFmt::I16);
     }
     if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf.cbSize >= 22 {
-        let sub_data1 = *((ptr as *const u8).add(24) as *const u32);
+        let sub_data1 = std::ptr::read_unaligned((ptr as *const u8).add(24) as *const u32);
         if sub_data1 == SUBTYPE_IEEE_FLOAT_DATA1 {
-            return SampleFmt::F32;
+            return fits_f32.then_some(SampleFmt::F32);
         }
         if wf.wBitsPerSample == 16 {
-            return SampleFmt::I16;
+            return fits_i16.then_some(SampleFmt::I16);
         }
     }
-    if wf.wBitsPerSample == 32 {
-        SampleFmt::F32
+    if fits_f32 {
+        Some(SampleFmt::F32)
+    } else if fits_i16 {
+        Some(SampleFmt::I16)
     } else {
-        SampleFmt::I16
+        None
     }
 }
 
@@ -269,9 +337,11 @@ fn wasapi_worker(
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
-    if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+    logger::ensure_thread_stack_guarantee();
+    // _com_guard 必须声明在所有 COM 句柄之前，保证逆序 drop 时最后才 CoUninitialize
+    let Some(_com_guard) = ComGuard::init_mta() else {
         return;
-    }
+    };
 
     let mut hann = vec![0.0f32; FFT_SIZE];
     for (i, w) in hann.iter_mut().enumerate() {
@@ -287,18 +357,34 @@ fn wasapi_worker(
     let mut smooth = [0.0f32; SPECTRUM_BANDS];
     let mut peak_agc = 0.18f32;
 
+    let mut enumerator: Option<IMMDeviceEnumerator> = None;
+    let mut notifications: Option<EndpointNotifications> = None;
     let mut session: Option<CaptureSession> = None;
     let output_changed = Arc::new(AtomicBool::new(false));
-    let mut notifications = None;
     let mut next_registration = Instant::now();
+    let mut idle_since: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
         if !active.load(Ordering::Acquire) {
-            if session.take().is_some() {
-                for band in bands_out.iter() {
-                    band.store(0.0f32.to_bits(), Ordering::Relaxed);
+            for band in bands_out.iter() {
+                band.store(0.0f32.to_bits(), Ordering::Relaxed);
+            }
+            if session.is_some() {
+                let now = Instant::now();
+                let since = *idle_since.get_or_insert(now);
+                if output_changed.swap(false, Ordering::AcqRel)
+                    || should_suspend_session(Some(since), now)
+                {
+                    session = None;
+                    idle_since = None;
+                    logger::info("AUDIO", "WASAPI loopback suspended (idle/paused)");
+                } else {
+                    let remain = SUSPEND_GRACE.saturating_sub(now.saturating_duration_since(since));
+                    if !active.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                        thread::park_timeout(remain.min(Duration::from_millis(250)));
+                    }
+                    continue;
                 }
-                logger::info("AUDIO", "WASAPI loopback suspended (idle/paused)");
             }
             if !active.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
                 thread::park();
@@ -306,29 +392,59 @@ fn wasapi_worker(
             continue;
         }
 
+        if enumerator.is_none() {
+            enumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
+            if enumerator.is_none() {
+                thread::park_timeout(Duration::from_millis(400));
+                continue;
+            }
+        }
+
         if notifications.is_none() && Instant::now() >= next_registration {
-            match EndpointNotifications::register(Arc::clone(&output_changed)) {
-                Ok(subscription) => {
-                    notifications = Some(subscription);
-                    output_changed.store(true, Ordering::Release);
-                }
-                Err(err) => {
-                    logger::warn("AUDIO", &format!("WASAPI device notifications unavailable: {err}"));
-                    next_registration = Instant::now() + Duration::from_secs(5);
+            if let Some(ref enum_ref) = enumerator {
+                match EndpointNotifications::register(enum_ref, Arc::clone(&output_changed)) {
+                    Ok(subscription) => {
+                        notifications = Some(subscription);
+                        output_changed.store(true, Ordering::Release);
+                    }
+                    Err(err) => {
+                        logger::warn(
+                            "AUDIO",
+                            &format!("WASAPI device notifications unavailable: {err}"),
+                        );
+                        next_registration = Instant::now() + Duration::from_secs(5);
+                    }
                 }
             }
         }
 
         if output_changed.swap(false, Ordering::AcqRel) && session.take().is_some() {
+            idle_since = None;
             logger::info("AUDIO", "Default audio output changed; reopening WASAPI loopback");
+        }
+
+        if idle_since.take().is_some() {
+            if let Some(ref cap) = session {
+                unsafe {
+                    drain_pending_packets(&cap.capture);
+                }
+                ring.fill(0.0);
+                ring_pos = 0;
+                smooth = [0.0; SPECTRUM_BANDS];
+                peak_agc = 0.18;
+            }
         }
 
         if session.is_none() {
             for band in bands_out.iter() {
                 band.store(0.0f32.to_bits(), Ordering::Relaxed);
             }
-            session = CaptureSession::open();
+            session = enumerator.as_ref().and_then(CaptureSession::open);
             if session.is_none() {
+                // 音频服务重启或端点异常时一并释放旧枚举器，避免后续重试一直沿用断线句柄
+                notifications = None;
+                enumerator = None;
                 thread::park_timeout(Duration::from_millis(400));
                 continue;
             }
@@ -370,7 +486,9 @@ fn wasapi_worker(
                 let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
                 let frames = num_frames as usize;
 
-                if is_silent || data_ptr.is_null() {
+                if frames == 0 {
+                    // 空包仍需 ReleaseBuffer(0) 配对
+                } else if is_silent || data_ptr.is_null() {
                     for _ in 0..frames.min(FFT_SIZE) {
                         ring[ring_pos] = 0.0;
                         ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
@@ -378,33 +496,36 @@ fn wasapi_worker(
                 } else {
                     got_audio = true;
                     let ch = cap.channels;
+                    let stride = cap.block_align;
                     match cap.fmt {
                         SampleFmt::F32 => {
-                            let samples = unsafe {
-                                std::slice::from_raw_parts(data_ptr as *const f32, frames * ch)
-                            };
                             for f in 0..frames {
-                                let base = f * ch;
+                                let frame_ptr = unsafe { data_ptr.add(f * stride) };
+                                let l = unsafe { std::ptr::read_unaligned(frame_ptr as *const f32) };
                                 let mono = if ch >= 2 {
-                                    0.5 * (samples[base] + samples[base + 1])
+                                    let r = unsafe {
+                                        std::ptr::read_unaligned(frame_ptr.add(4) as *const f32)
+                                    };
+                                    0.5 * (l + r)
                                 } else {
-                                    samples[base]
+                                    l
                                 };
-                                ring[ring_pos] = mono;
+                                ring[ring_pos] = if mono.is_finite() { mono } else { 0.0 };
                                 ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
                             }
                         }
                         SampleFmt::I16 => {
-                            let samples = unsafe {
-                                std::slice::from_raw_parts(data_ptr as *const i16, frames * ch)
-                            };
                             for f in 0..frames {
-                                let base = f * ch;
+                                let frame_ptr = unsafe { data_ptr.add(f * stride) };
+                                let l = unsafe { std::ptr::read_unaligned(frame_ptr as *const i16) }
+                                    as f32;
                                 let mono = if ch >= 2 {
-                                    0.5 * (samples[base] as f32 + samples[base + 1] as f32)
-                                        / 32768.0
+                                    let r = unsafe {
+                                        std::ptr::read_unaligned(frame_ptr.add(2) as *const i16)
+                                    } as f32;
+                                    0.5 * (l + r) / 32768.0
                                 } else {
-                                    samples[base] as f32 / 32768.0
+                                    l / 32768.0
                                 };
                                 ring[ring_pos] = mono;
                                 ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
@@ -509,9 +630,7 @@ fn wasapi_worker(
 
     drop(session);
     drop(notifications);
-    unsafe {
-        CoUninitialize();
-    }
+    drop(enumerator);
 }
 
 fn fft_radix2(re: &mut [f32], im: &mut [f32], twiddles: &[(f32, f32)]) {
@@ -597,5 +716,16 @@ mod tests {
             assert!((value - expected).abs() < 0.0001, "bin {i}: {value}");
             assert!(imaginary[i].abs() < 0.0001, "bin {i}: {}", imaginary[i]);
         }
+    }
+
+    #[test]
+    fn suspend_grace_debounces_brief_pauses_and_suspends_after_deadline() {
+        let start = Instant::now();
+        assert!(!should_suspend_session(None, start));
+        assert!(!should_suspend_session(
+            Some(start),
+            start + SUSPEND_GRACE - Duration::from_millis(1)
+        ));
+        assert!(should_suspend_session(Some(start), start + SUSPEND_GRACE));
     }
 }

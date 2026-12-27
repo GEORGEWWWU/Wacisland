@@ -188,7 +188,7 @@ impl SmtcController {
 
         let _ = thread::Builder::new()
             .name("wacisland-smtc".into())
-            .stack_size(512 * 1024) // Slim 512KB stack for ultra-low memory
+            .stack_size(1024 * 1024)
             .spawn(move || {
                 smtc_worker_loop(s_clone, sel_clone, cmd_rx, stop_clone, hwnd_clone);
             });
@@ -684,6 +684,7 @@ fn smtc_worker_loop(
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
 ) {
+    logger::ensure_thread_stack_guarantee();
     // _com_guard 必须声明在 worker（含全部 WinRT/COM 句柄）之前，确保逆序 drop 时最后才 CoUninitialize
     let _com_guard = ComGuard::init_mta();
     unsafe {
@@ -1284,7 +1285,8 @@ fn with_thumbnail_bytes<R>(
         .ok()?
         .get()
         .ok()?;
-    let len = filled.Length().ok()? as usize;
+    let cap = filled.Capacity().ok()? as usize;
+    let len = (filled.Length().ok()? as usize).min(cap);
     if len == 0 {
         return None;
     }

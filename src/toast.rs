@@ -135,7 +135,7 @@ impl ToastController {
 
         let _ = thread::Builder::new()
             .name("wacisland-toast".into())
-            .stack_size(384 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
                 toast_worker_loop(l_clone, e_clone, s_clone, h_clone);
             });
@@ -255,16 +255,31 @@ fn emit_wechat_toast(
     logger::info("TOAST", "WeChat new-message alert dispatched");
 }
 
-fn poll_wechat_audio_active() -> Option<String> {
+fn poll_wechat_audio_active(
+    enumerator: &mut Option<windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+) -> Option<String> {
     use windows::Win32::Media::Audio::{
         eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2,
         IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
     };
     unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
-        let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+        if enumerator.is_none() {
+            *enumerator = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                &MMDeviceEnumerator,
+                None,
+                CLSCTX_ALL,
+            )
+            .ok();
+        }
+        let enum_ref = enumerator.as_ref()?;
+        let Ok(device) = enum_ref.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            *enumerator = None;
+            return None;
+        };
+        let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            *enumerator = None;
+            return None;
+        };
         let sessions = mgr.GetSessionEnumerator().ok()?;
         let count = sessions.GetCount().ok()?;
         for i in 0..count {
@@ -985,8 +1000,10 @@ fn toast_worker_loop(
     stop: Arc<AtomicBool>,
     notify_hwnd: Arc<Mutex<isize>>,
 ) {
+    logger::ensure_thread_stack_guarantee();
+    // _com_guard 必须声明在所有 COM 句柄之前，确保逆序 drop 时最后才 CoUninitialize
+    let _com_guard = ComGuard::init(COINIT_MULTITHREADED);
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let priority = MEMORY_PRIORITY_INFORMATION {
             MemoryPriority: MEMORY_PRIORITY_BELOW_NORMAL,
         };
@@ -1000,7 +1017,6 @@ fn toast_worker_loop(
 
     let Some(db_path) = wpndatabase_path() else {
         logger::warn("TOAST", "wpndatabase.db not found; Toast listener disabled");
-        unsafe { CoUninitialize(); }
         return;
     };
     let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
@@ -1009,13 +1025,11 @@ fn toast_worker_loop(
         thread::sleep(Duration::from_millis(800));
     }
     if stop.load(Ordering::Relaxed) {
-        unsafe { CoUninitialize(); }
         return;
     }
 
     let Some(sqlite) = WinSqlite::load() else {
         logger::warn("TOAST", "winsqlite3.dll unavailable; Toast listener disabled");
-        unsafe { CoUninitialize(); }
         return;
     };
 
@@ -1023,10 +1037,12 @@ fn toast_worker_loop(
     let mut last_db_stamp = file_stamp(&db_path);
     let mut last_wal_stamp = file_stamp(&wal_path);
     let mut wechat_audio_was_active = false;
+    let mut audio_enumerator = None;
     logger::info("TOAST", &format!("wpndatabase.db listener active (baseline Id={})", last_id));
 
     while !stop.load(Ordering::Relaxed) {
         if !enabled.load(Ordering::Relaxed) {
+            audio_enumerator = None;
             thread::sleep(Duration::from_millis(800));
             continue;
         }
@@ -1110,7 +1126,7 @@ fn toast_worker_loop(
             }
         }
 
-        if let Some(exe) = poll_wechat_audio_active() {
+        if let Some(exe) = poll_wechat_audio_active(&mut audio_enumerator) {
             if !wechat_audio_was_active {
                 wechat_audio_was_active = true;
                 if wechat_exe_for_hwnd(unsafe { GetForegroundWindow() }).is_none() {
@@ -1122,10 +1138,6 @@ fn toast_worker_loop(
         }
 
         thread::sleep(Duration::from_millis(300));
-    }
-
-    unsafe {
-        CoUninitialize();
     }
 }
 

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::sync::Mutex;
 use windows::core::{implement, s, IInspectable, Interface, Result, GUID, HSTRING, PCWSTR};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Foundation::{IPropertyValue, PropertyValue};
@@ -163,7 +163,7 @@ fn system_transparency_enabled() -> bool {
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct BlurEffectNode {
-    name: RefCell<HSTRING>,
+    name: Mutex<HSTRING>,
     source: IGraphicsEffectSource,
     blur_amount: f32,
 }
@@ -172,10 +172,10 @@ impl IGraphicsEffectSource_Impl for BlurEffectNode_Impl {}
 
 impl IGraphicsEffect_Impl for BlurEffectNode_Impl {
     fn Name(&self) -> Result<HSTRING> {
-        Ok(self.name.borrow().clone())
+        Ok(self.name.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
     fn SetName(&self, name: &HSTRING) -> Result<()> {
-        *self.name.borrow_mut() = name.clone();
+        *self.name.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
         Ok(())
     }
 }
@@ -251,7 +251,7 @@ impl IGraphicsEffectD2D1Interop_Impl for BlurEffectNode_Impl {
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct SaturationEffectNode {
-    name: RefCell<HSTRING>,
+    name: Mutex<HSTRING>,
     source: IGraphicsEffectSource,
     saturation: f32,
 }
@@ -260,10 +260,10 @@ impl IGraphicsEffectSource_Impl for SaturationEffectNode_Impl {}
 
 impl IGraphicsEffect_Impl for SaturationEffectNode_Impl {
     fn Name(&self) -> Result<HSTRING> {
-        Ok(self.name.borrow().clone())
+        Ok(self.name.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
     fn SetName(&self, name: &HSTRING) -> Result<()> {
-        *self.name.borrow_mut() = name.clone();
+        *self.name.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
         Ok(())
     }
 }
@@ -885,7 +885,7 @@ fn build_host_backdrop_brush(
     let source_as_effect: IGraphicsEffectSource = source_param.cast()?;
 
     let blur_node: IGraphicsEffect = BlurEffectNode {
-        name: RefCell::new(HSTRING::from("Blur")),
+        name: Mutex::new(HSTRING::from("Blur")),
         source: source_as_effect,
         blur_amount,
     }
@@ -893,7 +893,7 @@ fn build_host_backdrop_brush(
     let blur_as_source: IGraphicsEffectSource = blur_node.cast()?;
 
     let sat_node: IGraphicsEffect = SaturationEffectNode {
-        name: RefCell::new(HSTRING::from("Saturation")),
+        name: Mutex::new(HSTRING::from("Saturation")),
         source: blur_as_source,
         saturation,
     }

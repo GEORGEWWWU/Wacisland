@@ -43,6 +43,8 @@ enum Notification {
 struct CallbackState {
     notify: Sender<Notification>,
     buffer: *mut [u8; BUFFER_SIZE],
+    // 异步 WinHttpSendRequest 的 lpOptional 须持续有效至 HANDLE_CLOSING
+    _request_body: Option<Box<[u8]>>,
 }
 
 impl Drop for CallbackState {
@@ -199,9 +201,15 @@ fn http_request(
         ))?;
 
         let (tx, rx) = mpsc::channel();
+        let request_body = body.filter(|b| !b.is_empty()).map(Box::<[u8]>::from);
+        let (body_ptr, body_len) = match request_body.as_deref() {
+            Some(b) => (Some(b.as_ptr().cast::<c_void>()), b.len() as u32),
+            None => (None, 0),
+        };
         let mut state = Box::new(CallbackState {
             notify: tx,
             buffer: Box::into_raw(Box::new([0u8; BUFFER_SIZE])),
+            _request_body: request_body,
         });
         let buffer_ptr = state.buffer;
         let buffer = buffer_ptr.cast::<c_void>();
@@ -232,10 +240,6 @@ fn http_request(
 
         let header_wide: Vec<u16> = headers.encode_utf16().collect();
         let header_slice = (!header_wide.is_empty()).then_some(header_wide.as_slice());
-        let (body_ptr, body_len) = match body {
-            Some(b) if !b.is_empty() => (Some(b.as_ptr().cast::<c_void>()), b.len() as u32),
-            _ => (None, 0),
-        };
         if !pending(WinHttpSendRequest(
             request.0,
             header_slice,
@@ -375,5 +379,24 @@ mod tests {
         assert_eq!(parse_content_length_utf16(&to_u16("12ab")), None);
         assert_eq!(parse_content_length_utf16(&to_u16("100 200")), None);
         assert_eq!(parse_content_length_utf16(&to_u16("10\t20")), None);
+    }
+
+    #[test]
+    fn callback_state_keeps_request_body_address_stable_until_drop() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let body = Box::<[u8]>::from(&b"s=hello&type=1"[..]);
+        let ptr_before = body.as_ptr();
+        let state = Box::new(super::CallbackState {
+            notify: tx,
+            buffer: Box::into_raw(Box::new([0u8; super::BUFFER_SIZE])),
+            _request_body: Some(body),
+        });
+        let raw = Box::into_raw(state);
+        unsafe {
+            let stored = (*raw)._request_body.as_deref().unwrap();
+            assert_eq!(stored.as_ptr(), ptr_before);
+            assert_eq!(stored, b"s=hello&type=1");
+            drop(Box::from_raw(raw));
+        }
     }
 }

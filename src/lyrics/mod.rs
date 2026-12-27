@@ -381,8 +381,9 @@ impl LyricController {
 
         let _ = thread::Builder::new()
             .name("wacisland-lyrics".into())
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
+                logger::ensure_thread_stack_guarantee();
                 lyrics_worker_loop(
                     cmd_rx,
                     cur_clone,
@@ -889,8 +890,9 @@ fn fetch_sources_batch(
         let b_cancel = Arc::clone(&batch_cancel);
         let spawn_res = thread::Builder::new()
             .name("wacisland-lrc-src".into())
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
+                logger::ensure_thread_stack_guarantee();
                 let _slot = slot;
                 set_current_thread_low_memory_priority();
                 let res = if p_cancel.load(Ordering::Relaxed) || b_cancel.load(Ordering::Relaxed) {
