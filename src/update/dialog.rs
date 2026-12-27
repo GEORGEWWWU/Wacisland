@@ -136,6 +136,7 @@ fn launch_worker<T: Send + 'static>(
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            crate::logger::ensure_thread_stack_guarantee();
             let _ = send.send(work());
         })?;
     Ok(receive)

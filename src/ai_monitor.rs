@@ -434,8 +434,9 @@ impl AiMonitorService {
         let cancel = Arc::clone(&self.cancel);
         let _ = std::thread::Builder::new()
             .name("wac-ai-quota".into())
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
+                crate::logger::ensure_thread_stack_guarantee();
                 let (claude_backoff, claude_cached) = {
                     let g = shared.lock().ok();
                     (

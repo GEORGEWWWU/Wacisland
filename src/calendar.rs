@@ -717,8 +717,9 @@ impl CalendarService {
 
         let _ = std::thread::Builder::new()
             .name("wac-ics-sync".into())
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
+                crate::logger::ensure_thread_stack_guarantee();
                 let raw = if let Some((host, port, secure, path)) = parse_ics_http_url(&url_owned) {
                     let cancel = AtomicBool::new(false);
                     let deadline = Instant::now() + Duration::from_secs(15);

@@ -211,8 +211,9 @@ impl BatteryService {
         let miss_counts = Arc::clone(&self.miss_counts);
         let _ = std::thread::Builder::new()
             .name("wac-batt-probe".into())
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
+                crate::logger::ensure_thread_stack_guarantee();
                 let fresh = collect_all_batteries();
                 if let Ok(mut g) = latest.lock() {
                     let merged = if let Ok(mut misses) = miss_counts.lock() {

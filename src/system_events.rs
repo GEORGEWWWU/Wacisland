@@ -654,8 +654,9 @@ impl SystemMonitor {
         let hwnd = self.hwnd.0 as isize;
         let _ = std::thread::Builder::new()
             .name("wac-periph".into())
-            .stack_size(256 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(move || {
+                crate::logger::ensure_thread_stack_guarantee();
                 let list: Vec<(String, String, u8)> = crate::battery::collect_all_batteries()
                     .into_iter()
                     .filter(|d| d.transport != BatteryTransport::System)
