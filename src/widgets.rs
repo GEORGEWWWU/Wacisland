@@ -1830,10 +1830,20 @@ pub fn format_speed_compact(bps: f64) -> String {
 }
 
 pub fn visible_widgets(cfg: &AppConfig) -> [Option<WidgetKind>; WidgetKind::COUNT] {
+    visible_widgets_for_media(cfg, false)
+}
+
+pub fn visible_widgets_for_media(
+    cfg: &AppConfig,
+    media_playing: bool,
+) -> [Option<WidgetKind>; WidgetKind::COUNT] {
     let mut out = [None; WidgetKind::COUNT];
     let mut idx = 0usize;
     for &kind in &cfg.widget_order {
-        if is_widget_visible(cfg, kind) && idx < out.len() {
+        if is_widget_visible(cfg, kind)
+            && !cfg.is_widget_hidden_for_media(kind, media_playing)
+            && idx < out.len()
+        {
             out[idx] = Some(kind);
             idx += 1;
         }
@@ -1843,6 +1853,10 @@ pub fn visible_widgets(cfg: &AppConfig) -> [Option<WidgetKind>; WidgetKind::COUN
 
 pub fn has_any_visible_widget(cfg: &AppConfig) -> bool {
     visible_widgets(cfg)[0].is_some()
+}
+
+pub fn has_any_visible_widget_for_media(cfg: &AppConfig, media_playing: bool) -> bool {
+    visible_widgets_for_media(cfg, media_playing)[0].is_some()
 }
 
 pub fn is_widget_visible(cfg: &AppConfig, kind: WidgetKind) -> bool {
@@ -2097,9 +2111,20 @@ pub fn measure_widgets_content_width_from(
     cfg: &AppConfig,
     widths: &[f32; WidgetKind::COUNT],
 ) -> f32 {
+    measure_widgets_content_width_for_media(cfg, widths, false)
+}
+
+pub fn measure_widgets_content_width_for_media(
+    cfg: &AppConfig,
+    widths: &[f32; WidgetKind::COUNT],
+    media_playing: bool,
+) -> f32 {
     let mut total = 0.0f32;
     let mut count = 0usize;
-    for kind in visible_widgets(cfg).into_iter().flatten() {
+    for kind in visible_widgets_for_media(cfg, media_playing)
+        .into_iter()
+        .flatten()
+    {
         let w = widths[kind.index()];
         if w > 0.0 {
             if count > 0 {
@@ -2112,11 +2137,12 @@ pub fn measure_widgets_content_width_from(
     total
 }
 
-pub fn measure_widgets_extension_width_from(
+pub fn measure_widgets_extension_width_for_media(
     cfg: &AppConfig,
     widths: &[f32; WidgetKind::COUNT],
+    media_playing: bool,
 ) -> f32 {
-    let content = measure_widgets_content_width_from(cfg, widths);
+    let content = measure_widgets_content_width_for_media(cfg, widths, media_playing);
     if content <= 0.0 {
         0.0
     } else {
@@ -2276,7 +2302,7 @@ impl WidgetAnimator {
         let widths = std::array::from_fn(|i| {
             measure_widget_width(cfg, WidgetKind::ALL[i], weather, clipboard, calendar)
         });
-        self.update_with_widths(cfg, &widths, side_mode, standalone_mode, dt, motion_enabled)
+        self.update_with_widths(cfg, &widths, side_mode, standalone_mode, false, dt, motion_enabled)
     }
 
     pub fn update_with_widths(
@@ -2285,6 +2311,7 @@ impl WidgetAnimator {
         widths: &[f32; WidgetKind::COUNT],
         side_mode: bool,
         standalone_mode: bool,
+        media_playing: bool,
         dt: f32,
         motion_enabled: bool,
     ) -> (WidgetAnimFrame, bool) {
@@ -2295,7 +2322,10 @@ impl WidgetAnimator {
         let mut cursor = 0.0f32;
         let mut count = 0usize;
         if !side_mode {
-            for kind in visible_widgets(cfg).into_iter().flatten() {
+            for kind in visible_widgets_for_media(cfg, media_playing)
+                .into_iter()
+                .flatten()
+            {
                 let i = kind.index();
                 let w = widths[i];
                 if w > 0.0 {
@@ -11944,5 +11974,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hide_widgets_during_media_respects_kept_widgets() {
+        let mut cfg = AppConfig::default();
+        cfg.set_widget_enabled(WidgetKind::Resource, true);
+        cfg.set_widget_enabled(WidgetKind::Weather, true);
+        cfg.set_widget_enabled(WidgetKind::Clock, true);
+        cfg.hide_widgets_during_media = true;
+
+        // Idle (not playing): all 3 remain visible.
+        let idle: Vec<WidgetKind> = visible_widgets_for_media(&cfg, false)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(idle.len(), 3);
+
+        // Playing with empty kept list: all hidden.
+        assert!(!has_any_visible_widget_for_media(&cfg, true));
+
+        // Keep Clock during media playback.
+        cfg.media_kept_widgets.push(WidgetKind::Clock);
+        let playing: Vec<WidgetKind> = visible_widgets_for_media(&cfg, true)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(playing, vec![WidgetKind::Clock]);
     }
 }

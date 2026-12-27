@@ -178,6 +178,7 @@ pub enum DropdownKind {
     ResourceGpu,
     FullscreenBehavior,
     GameProcessPicker,
+    MediaKeptWidgets,
     Language,
     UiFont,
 }
@@ -215,6 +216,17 @@ impl DropdownKind {
             Self::SmtcSession => &["暂无活跃会话"],
             Self::FullscreenBehavior => &["不隐藏", "游戏模式", "全部隐藏"],
             Self::GameProcessPicker => &["暂无可用窗口"],
+            Self::MediaKeptWidgets => &[
+                "资源监控",
+                "网络监控",
+                "实时天气",
+                "剪贴板",
+                "设备电量",
+                "日历日程",
+                "时钟计时",
+                "Agent 监控",
+                "文件中转站",
+            ],
             Self::LyricSourceMode => &["自动选择", "手动选择"],
             Self::LyricManualSource => &["QQ 音乐", "网易云音乐", "LRCLIB", "酷狗音乐", "酷我音乐"],
             Self::LyricTransition => &[
@@ -367,7 +379,7 @@ impl DropdownKind {
             Self::TargetMonitor => 0,
             Self::SmtcSession => 0,
             Self::FullscreenBehavior => match cfg.fullscreen_behavior { FullscreenBehavior::Off => 0, FullscreenBehavior::GameMode => 1, FullscreenBehavior::HideAll => 2 },
-            Self::GameProcessPicker => 0,
+            Self::GameProcessPicker | Self::MediaKeptWidgets => 0,
             Self::Language => match cfg.language {
                 AppLanguage::Auto => 0,
                 AppLanguage::ZhCn => 1,
@@ -640,7 +652,7 @@ impl DropdownKind {
                     return true;
                 }
             }
-            Self::TargetMonitor | Self::SmtcSession | Self::ResourceGpu | Self::GameProcessPicker => {}
+            Self::TargetMonitor | Self::SmtcSession | Self::ResourceGpu | Self::GameProcessPicker | Self::MediaKeptWidgets => {}
             Self::FullscreenBehavior => {
                 let v = match idx { 1 => FullscreenBehavior::GameMode, 2 => FullscreenBehavior::HideAll, _ => FullscreenBehavior::Off };
                 if cfg.fullscreen_behavior != v { cfg.fullscreen_behavior = v; return true; }
@@ -971,6 +983,7 @@ pub enum ResetField {
     SmtcAutoSelect,
     SmtcManualSession,
     Visualizer,
+    HideWidgetsDuringMedia,
     AutoHideAction,
     IdleContent,
     IdleDateTime,
@@ -1103,6 +1116,10 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select != def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids != def.smtc_manual_source_ids,
             Self::Visualizer => cfg.show_visualizer != def.show_visualizer,
+            Self::HideWidgetsDuringMedia => {
+                cfg.hide_widgets_during_media != def.hide_widgets_during_media
+                    || cfg.media_kept_widgets != def.media_kept_widgets
+            }
             Self::AutoHideAction => cfg.auto_hide_action != def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -1304,6 +1321,10 @@ impl ResetField {
             Self::SmtcAutoSelect => cfg.smtc_auto_select = def.smtc_auto_select,
             Self::SmtcManualSession => cfg.smtc_manual_source_ids.clone_from(&def.smtc_manual_source_ids),
             Self::Visualizer => cfg.show_visualizer = def.show_visualizer,
+            Self::HideWidgetsDuringMedia => {
+                cfg.hide_widgets_during_media = def.hide_widgets_during_media;
+                cfg.media_kept_widgets.clone_from(&def.media_kept_widgets);
+            }
             Self::AutoHideAction => cfg.auto_hide_action = def.auto_hide_action,
             Self::IdleContent => {
                 if cfg.island_position.is_side() {
@@ -1503,6 +1524,7 @@ pub enum ControlId {
     ToggleCompactTitle,
     ToggleSmtcAutoSelect,
     ToggleVisualizer,
+    ToggleHideWidgetsDuringMedia,
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
@@ -2376,6 +2398,19 @@ impl SettingsWindow {
                 }
                 self.close_dropdown(); return SettingsAction::None;
             }
+            if kind == DropdownKind::MediaKeptWidgets {
+                if let Some(&wk) = crate::widgets::WidgetKind::ALL.get(idx) {
+                    if let Some(pos) = cfg.media_kept_widgets.iter().position(|&w| w == wk) {
+                        cfg.media_kept_widgets.remove(pos);
+                    } else {
+                        cfg.media_kept_widgets.push(wk);
+                    }
+                    logger::info("SETTINGS", &format!("Media kept widgets -> {:?}", cfg.media_kept_widgets));
+                    return SettingsAction::ConfigChanged;
+                }
+                self.close_dropdown();
+                return SettingsAction::None;
+            }
             self.close_dropdown();
             if kind == DropdownKind::CalendarRepeat {
                 if let Some(&rep) = ScheduleRepeat::ALL.get(idx) {
@@ -2730,6 +2765,19 @@ impl SettingsWindow {
             ControlId::ToggleVisualizer => {
                 cfg.show_visualizer = !cfg.show_visualizer;
 
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleHideWidgetsDuringMedia => {
+                cfg.hide_widgets_during_media = !cfg.hide_widgets_during_media;
+                if !cfg.hide_widgets_during_media
+                    && matches!(self.open_dropdown, Some((DropdownKind::MediaKeptWidgets, _)))
+                {
+                    self.close_dropdown();
+                }
+                logger::info(
+                    "SETTINGS",
+                    &format!("Hide widgets during media -> {}", cfg.hide_widgets_during_media),
+                );
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleLyricsEnabled => {
@@ -3907,10 +3955,22 @@ impl SettingsWindow {
                         .collect()
                 } else if kind == DropdownKind::GameProcessPicker {
                     self.running_window_choices.iter().enumerate().filter(|(_, (exe, _))| crate::config::matches_game_process_list(&cfg.game_mode_processes, exe)).map(|(r, _)| r).collect()
+                } else if kind == DropdownKind::MediaKeptWidgets {
+                    crate::widgets::WidgetKind::ALL
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, wk)| cfg.media_kept_widgets.contains(wk))
+                        .map(|(r, _)| r)
+                        .collect()
                 } else {
                     Vec::new()
                 };
-                let selected_idx = if kind == DropdownKind::SmtcSession || kind == DropdownKind::GameProcessPicker {
+                let selected_idx = if matches!(
+                    kind,
+                    DropdownKind::SmtcSession
+                        | DropdownKind::GameProcessPicker
+                        | DropdownKind::MediaKeptWidgets
+                ) {
                     multi_selected.first().copied().unwrap_or(usize::MAX)
                 } else if kind == DropdownKind::CalendarRepeat {
                     ScheduleRepeat::ALL
@@ -4131,7 +4191,7 @@ impl SettingsWindow {
         );
         let row_h = 46.0;
         let is_game_mode = cfg.fullscreen_behavior == FullscreenBehavior::GameMode;
-        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * if is_game_mode { 8.0 } else { 7.0 } };
+        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * if is_game_mode { 7.0 } else { 6.0 } };
         draw_card(&self.dc, card, theme);
         let rows = [
             (
@@ -4152,11 +4212,6 @@ impl SettingsWindow {
                     "需要 Windows 10 2004 或更高版本"
                 },
                 ControlId::ToggleHideFromCapture, ResetField::HideFromCapture, cfg.hide_from_capture,
-            ),
-            (
-                IconKind::Log, "剪贴板点击自动粘贴",
-                "点击剪贴板记录后自动粘贴到当前输入框",
-                ControlId::ToggleClipboardAutoPaste, ResetField::ClipboardAutoPaste, cfg.clipboard_auto_paste,
             ),
         ];
         let mut cur_row = 0.0f32;
@@ -4704,7 +4759,7 @@ impl SettingsWindow {
         let row_h = 44.0;
         let show_datetime_row =
             cfg.auto_hide_action.keeps_idle() && !cfg.island_position.is_side() && cfg.idle_content == IdleContent::Time;
-        let media_rows = 4.0
+        let media_rows = 5.0
             + (if cfg.smtc_auto_select { 0.0 } else { 1.0 })
             + (if cfg.auto_hide_action.keeps_idle() { 1.0 } else { 0.0 })
             + (if show_datetime_row { 1.0 } else { 0.0 });
@@ -5000,6 +5055,54 @@ impl SettingsWindow {
         push_zone_clipped(&mut self.zones, ControlId::ToggleVisualizer, t2);
         draw_toggle(&self.dc, t2, cfg.show_visualizer, self.hovered == Some(ControlId::ToggleVisualizer), theme);
         self.push_reset_btn_clipped(r2, ResetField::Visualizer, cfg, theme, view_top);
+        idx += 1.0;
+
+        let r2b = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
+        let t2b = Rect { x: r2b.x + r2b.w - 78.0, y: r2b.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        let kept_label: std::borrow::Cow<'static, str> = if cfg.media_kept_widgets.is_empty() {
+            std::borrow::Cow::Borrowed("全部隐藏")
+        } else if cfg.media_kept_widgets.len() == 1 {
+            let name = crate::i18n::tr(cfg.media_kept_widgets[0].label_zh());
+            if crate::i18n::is_english() {
+                std::borrow::Cow::Owned(format!("Keep {}", name))
+            } else {
+                std::borrow::Cow::Owned(format!("保留 {}", name))
+            }
+        } else if crate::i18n::is_english() {
+            std::borrow::Cow::Owned(format!("Keep {}", cfg.media_kept_widgets.len()))
+        } else {
+            std::borrow::Cow::Owned(format!("保留 {} 项", cfg.media_kept_widgets.len()))
+        };
+        let dd_kept_w = if cfg.hide_widgets_during_media {
+            self.dropdown_width(DropdownKind::MediaKeptWidgets, 140.0)
+        } else {
+            0.0
+        };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, r2b, IconKind::Eye,
+            "媒体播放时隐藏小组件",
+            "播放媒体时自动收起灵动岛小组件，可勾选保留项",
+            theme, &self.fmt_row_title, &self.fmt_row_sub,
+            if cfg.hide_widgets_during_media { dd_kept_w + 96.0 } else { 88.0 },
+        );
+        if cfg.hide_widgets_during_media {
+            let dd_kept = Rect {
+                x: t2b.x - 8.0 - dd_kept_w,
+                y: r2b.y + (row_h - 24.0) * 0.5,
+                w: dd_kept_w,
+                h: 24.0,
+            };
+            self.draw_inline_dropdown(
+                dd_kept,
+                DropdownKind::MediaKeptWidgets,
+                &kept_label,
+                Some((view_top, SETTINGS_H_DIP)),
+                theme,
+            );
+        }
+        push_zone_clipped(&mut self.zones, ControlId::ToggleHideWidgetsDuringMedia, t2b);
+        draw_toggle(&self.dc, t2b, cfg.hide_widgets_during_media, self.hovered == Some(ControlId::ToggleHideWidgetsDuringMedia), theme);
+        self.push_reset_btn_clipped(r2b, ResetField::HideWidgetsDuringMedia, cfg, theme, view_top);
         idx += 1.0;
 
         let r3 = Rect { x: card.x, y: card.y + row_h * idx, w: card.w, h: row_h };
@@ -7125,7 +7228,7 @@ impl SettingsWindow {
             x: cx,
             y: 52.0,
             w: cw,
-            h: if cfg.clipboard_widget_enabled { row_h * 2.0 } else { row_h },
+            h: if cfg.clipboard_widget_enabled { row_h * 3.0 } else { row_h },
         };
         draw_card(&self.dc, card1, theme);
 
@@ -7176,9 +7279,45 @@ impl SettingsWindow {
             h: row_h,
             ..card1
         };
+        draw_setting_row_header(
+            &self.dc,
+            &mut self.svg,
+            r1,
+            IconKind::Log,
+            "剪贴板点击自动粘贴",
+            "点击剪贴板记录后自动粘贴到当前输入框",
+            theme,
+            &self.fmt_row_title,
+            &self.fmt_row_sub,
+            88.0,
+        );
+        let auto_paste_toggle = Rect {
+            x: r1.x + r1.w - 78.0,
+            y: r1.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        self.zones.push(HitZone {
+            id: ControlId::ToggleClipboardAutoPaste,
+            rect: auto_paste_toggle,
+        });
+        draw_toggle(
+            &self.dc,
+            auto_paste_toggle,
+            cfg.clipboard_auto_paste,
+            self.hovered == Some(ControlId::ToggleClipboardAutoPaste),
+            theme,
+        );
+        self.push_reset_btn(r1, ResetField::ClipboardAutoPaste, cfg, theme);
+
+        let r2 = Rect {
+            y: card1.y + row_h * 2.0,
+            h: row_h,
+            ..card1
+        };
         let max_label = format!("{} 条", cfg.clipboard_max_items);
         self.draw_dropdown_row(
-            r1, IconKind::WidgetExpand, "历史保留条数", "超出条数后自动清理最早的未固定记录",
+            r2, IconKind::WidgetExpand, "历史保留条数", "超出条数后自动清理最早的未固定记录",
             DropdownKind::ClipboardMaxItems, &max_label,
             Some(ResetField::ClipboardMaxItems), None, cfg, theme,
         );

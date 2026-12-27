@@ -531,7 +531,6 @@ pub struct IslandWindow {
     toast_started_at: Option<Instant>,
     toast_expires_at: Option<Instant>,
     active_banner: Option<Banner>,
-    banner_width:f32,
     banner_min_width:f32,
     pending_banner_min_width:f32,
     pending_banner: Option<Banner>,
@@ -825,7 +824,6 @@ impl IslandWindow {
                 toast_started_at: None,
                 toast_expires_at: None,
                 active_banner: None,
-                banner_width:0.0,
                 banner_min_width:0.0,
                 pending_banner_min_width:0.0,
                 pending_banner:None,
@@ -995,7 +993,6 @@ impl IslandWindow {
     }
 
     fn show_banner(&mut self, banner: Banner, minimum:f32) {
-        if self.active_banner.is_none() { self.banner_width=self.width_spring.value; }
         if self.dragging_seek {
             unsafe { let _ = ReleaseCapture(); }
             self.dragging_seek = false;
@@ -3502,7 +3499,10 @@ impl IslandWindow {
             self.renderer.release_file_relay_icons();
         }
         self.file_relay_was_expanded = relay_expanded_now;
-        let widgets_visible = !side_mode && crate::widgets::has_any_visible_widget(cfg);
+        let media_playing = media.has_session && media.is_playing;
+        let widgets_enabled = !side_mode && crate::widgets::has_any_visible_widget(cfg);
+        let widgets_visible =
+            !side_mode && crate::widgets::has_any_visible_widget_for_media(cfg, media_playing);
         if !self.expanded && self.morph_spring.value <= 0.01 {
             self.expanded_target = crate::widgets::ExpandedTarget::Base;
         } else if let crate::widgets::ExpandedTarget::Widget(wk) = self.expanded_target {
@@ -3521,7 +3521,7 @@ impl IslandWindow {
                 self.expanded_target = crate::widgets::ExpandedTarget::Base;
             }
         }
-        if widgets_visible && self.widget_monitor.poll(cfg, self.active_expanded_widget()) {
+        if widgets_enabled && self.widget_monitor.poll(cfg, self.active_expanded_widget()) {
             self.dirty = true;
         }
         self.dispatch_due_calendar_reminders(cfg);
@@ -3543,8 +3543,11 @@ impl IslandWindow {
                     0.0,
                 )
             } else {
-                let ext =
-                    crate::widgets::measure_widgets_extension_width_from(cfg, &widget_widths);
+                let ext = crate::widgets::measure_widgets_extension_width_for_media(
+                    cfg,
+                    &widget_widths,
+                    media_playing,
+                );
                 let base = base_compact_width - if media.has_session { 0.0 } else { renderer::IDLE_WIDGET_RIGHT_TRIM };
                 (
                     (base + ext).min(MAX_LYRIC_CANVAS_W_DIP - 16.0),
@@ -3634,7 +3637,12 @@ impl IslandWindow {
             (0.0, false)
         };
         let (mut target_w, target_h, target_r, target_morph) = if self.active_banner.is_some() {
-            (self.banner_width.max(self.banner_min_width), 36.0, 18.0, 0.0)
+            let max_banner_w = if side_mode {
+                SIDE_CANVAS_W - 28.0
+            } else {
+                (mon_w_dip * 0.80).max(260.0)
+            };
+            (self.banner_min_width.min(max_banner_w), 36.0, 18.0, 0.0)
         } else if let Some(ref notif) = self.active_toast {
             let max_toast_w = if side_mode { SIDE_CANVAS_W - 28.0 } else { (mon_w_dip * 0.80).max(260.0) };
             let tw = self.renderer.measure_toast_width(gpu, notif).clamp(230.0, max_toast_w);
@@ -3682,6 +3690,7 @@ impl IslandWindow {
             &widget_widths,
             side_mode,
             standalone_widgets,
+            media_playing,
             dt,
             self.motion_enabled,
         );

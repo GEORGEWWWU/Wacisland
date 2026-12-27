@@ -1400,7 +1400,8 @@ impl IslandRenderer {
             NoticeKind::NetworkConnected|NoticeKind::NetworkDisconnected=>200.0,
         };
         if matches!(notice.kind, NoticeKind::Volume | NoticeKind::Brightness) { return minimum; }
-        (Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text)+48.0).clamp(minimum,440.0)
+        let notice_text = crate::i18n::tr(&notice.text);
+        (Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice_text)+48.0).clamp(minimum,440.0)
     }
 
     fn draw_system_notice_content(&mut self, dc: &ID2D1DeviceContext5, cfg: &AppConfig, notice: &SystemNotice, pill: Rect, gpu:&GpuContext) {
@@ -1408,18 +1409,11 @@ impl IslandRenderer {
         let tone = if dark { 0.96 } else { 0.10 };
         let cy = pill.y + pill.h * 0.5;
         let is_meter = matches!(notice.kind, NoticeKind::Volume | NoticeKind::Brightness);
-        if self.notice_text != notice.text {
-            self.notice_text.clone_from(&notice.text);
-            self.notice_text_width=Self::measure_text_width_with_format(gpu,&self.fmt_compact_lyric_leading,&notice.text);
-        }
-        let desired = if is_meter { 220.0 } else { self.notice_text_width + 24.0 };
-        let width = desired.min((pill.w-16.0).max(32.0));
-        let pill = Rect { x: pill.x+(pill.w-width-16.0)*0.5,w:width+16.0,..pill };
-        self.svg.draw(dc, notice.icon(), pill.x + 16.0, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
-        unsafe { self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96)); }
         if is_meter {
-            let x = pill.x + 34.0;
-            let w = (pill.w - 92.0).max(4.0);
+            let icon_x = pill.x + 18.0;
+            self.svg.draw(dc, notice.icon(), icon_x, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
+            let x = pill.x + 36.0;
+            let w = (pill.w - 94.0).max(4.0);
             let rect = |width| D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 3.0, right: x + width, bottom: cy + 3.0 }, radiusX: 3.0, radiusY: 3.0 };
             unsafe {
                 self.solid_brush.SetColor(&rgba(tone, tone, tone, if dark { 0.20 } else { 0.14 }));
@@ -1429,13 +1423,22 @@ impl IslandRenderer {
                     self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96));
                     dc.FillRoundedRectangle(&rect((w * amount).max(2.0)), &self.solid_brush);
                 }
+                self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96));
             }
-            unsafe { self.solid_brush.SetColor(&rgba(tone,tone,tone,0.96)); }
-            draw_text(dc,&format!("{}%",notice.percent),&self.fmt_toast_app,Rect{x:pill.x+pill.w-50.0,y:pill.y-0.3,w:38.0,h:pill.h}.d2d(),&self.solid_brush);
+            draw_text(dc, &format!("{}%", notice.percent), &self.fmt_toast_app, Rect { x: pill.x + pill.w - 50.0, y: pill.y - 0.3, w: 38.0, h: pill.h }.d2d(), &self.solid_brush);
         } else {
             let notice_text = crate::i18n::tr(&notice.text);
+            if self.notice_text != notice_text.as_ref() {
+                self.notice_text.clear();
+                self.notice_text.push_str(&notice_text);
+                self.notice_text_width = Self::measure_text_width_with_format(gpu, &self.fmt_compact_lyric_leading, &notice_text);
+            }
+            let content_w = (self.notice_text_width + 24.0).min((pill.w - 24.0).max(24.0));
+            let content_x = pill.x + (pill.w - content_w) * 0.5;
+            self.svg.draw(dc, notice.icon(), content_x + 8.0, cy, 19.0, if dark { 0xF5F5F7 } else { 0x19191B }, 0.96);
+            unsafe { self.solid_brush.SetColor(&rgba(tone, tone, tone, 0.96)); }
             draw_text(dc, &notice_text, &self.fmt_compact_lyric_leading,
-                Rect { x: pill.x + 32.0, y: pill.y - 0.3, w: (pill.w - 40.0).max(0.0), h: pill.h }.d2d(), &self.solid_brush);
+                Rect { x: content_x + 24.0, y: pill.y - 0.3, w: (content_w - 24.0).max(0.0), h: pill.h }.d2d(), &self.solid_brush);
         }
     }
 

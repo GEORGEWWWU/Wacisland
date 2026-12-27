@@ -20,11 +20,6 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::General,
-        "剪贴板点击自动粘贴",
-        "点击剪贴板记录后自动粘贴到当前输入框",
-    ),
-    (
-        SettingsTab::General,
         "界面语言",
         "自定义灵动岛与设置窗口的显示语言",
     ),
@@ -176,6 +171,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         SettingsTab::Media,
         "实时音频频谱",
         "跟随音乐节奏实时跳动的音律频谱条",
+    ),
+    (
+        SettingsTab::Media,
+        "媒体播放时隐藏小组件",
+        "播放媒体时自动收起灵动岛小组件，可勾选保留项",
     ),
     (
         SettingsTab::Media,
@@ -351,6 +351,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
         SettingsTab::WidgetClipboard,
         "开启剪贴板",
         "自动记录复制过的文字和图片，点击即可快速使用",
+    ),
+    (
+        SettingsTab::WidgetClipboard,
+        "剪贴板点击自动粘贴",
+        "点击剪贴板记录后自动粘贴到当前输入框",
     ),
     (
         SettingsTab::WidgetClipboard,
