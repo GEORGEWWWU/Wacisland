@@ -2474,6 +2474,8 @@ mod toast_icon_tests {
             windows::core::w!("Windows.StateRepository.dll"),
             windows::core::w!("QUARTZ.dll"),
             windows::core::w!("mfplat.DLL"),
+            windows::core::w!("mfreadwrite.dll"),
+            windows::core::w!("comdlg32.dll"),
         ] {
             let loaded = unsafe { GetModuleHandleW(forbidden).is_ok() };
             assert!(

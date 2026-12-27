@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod ai_monitor;
+mod alarm_audio;
 mod audio;
 mod config;
 mod desktop;
@@ -173,6 +174,9 @@ thread_local! {
 }
 
 fn main() {
+    if alarm_audio::try_run_cli_helper() {
+        return;
+    }
     let Some(update_startup) = update::Startup::from_args() else {
         return;
     };
@@ -292,6 +296,8 @@ fn main() {
         }
     }
 
+    alarm_audio::stop_alarm_sound();
+    alarm_audio::cancel_audio_picker();
     logger::info("BOOT", "========== Wacisland clean shutdown ==========");
     unsafe {
         OleUninitialize();

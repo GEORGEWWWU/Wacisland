@@ -163,6 +163,7 @@ pub enum DropdownKind {
     CalendarExpandMode,
     ClockExpandMode,
     ClockStyle,
+    ClockAlarmRingtone,
     ClockPomoFocus,
     ClockPomoShortBreak,
     ClockPomoLongBreak,
@@ -278,6 +279,7 @@ impl DropdownKind {
             Self::AiQuotaExpandedStyle => &["双窗详情", "多平台总览"],
             Self::AiQuotaRefreshInterval => &["每 30 秒", "每 1 分钟", "每 2 分钟", "每 5 分钟"],
             Self::ClockStyle => &["智能动态", "极简时间", "双时区"],
+            Self::ClockAlarmRingtone => &crate::clock::AlarmRingtone::LABELS_ZH,
             Self::ClockPomoFocus => &["15 分钟", "20 分钟", "25 分钟", "30 分钟", "45 分钟", "60 分钟"],
             Self::ClockPomoShortBreak => &["3 分钟", "5 分钟", "10 分钟", "15 分钟"],
             Self::ClockPomoLongBreak => &["10 分钟", "15 分钟", "20 分钟", "30 分钟"],
@@ -454,6 +456,7 @@ impl DropdownKind {
                 .position(|&m| m == cfg.clock_expand_mode)
                 .unwrap_or(0),
             Self::ClockStyle => cfg.clock_style.to_index(),
+            Self::ClockAlarmRingtone => cfg.clock_alarm_ringtone.to_index(),
             Self::ClockPomoFocus => nearest_preset_index(&[15, 20, 25, 30, 45, 60], cfg.clock_pomo_focus_min),
             Self::ClockPomoShortBreak => nearest_preset_index(&[3, 5, 10, 15], cfg.clock_pomo_short_break_min),
             Self::ClockPomoLongBreak => nearest_preset_index(&[10, 15, 20, 30], cfg.clock_pomo_long_break_min),
@@ -832,6 +835,13 @@ impl DropdownKind {
                     return true;
                 }
             }
+            Self::ClockAlarmRingtone => {
+                let v = crate::clock::AlarmRingtone::from_index(idx);
+                if cfg.clock_alarm_ringtone != v {
+                    cfg.clock_alarm_ringtone = v;
+                    return true;
+                }
+            }
             Self::ClockPomoFocus => {
                 const P: [u32; 6] = [15, 20, 25, 30, 45, 60];
                 if let Some(&v) = P.get(idx) {
@@ -1012,6 +1022,10 @@ pub enum ResetField {
     ClockWidgetEnabled,
     ClockStyle,
     ClockAlarmSound,
+    ClockAlarmRingtone,
+    ClockAlarmCustomAudio,
+    ClockAlarmVolume,
+    ClockWorldCities,
     ClockPomoFocus,
     ClockPomoShortBreak,
     ClockPomoLongBreak,
@@ -1197,6 +1211,13 @@ impl ResetField {
             }
             Self::ClockStyle => cfg.clock_style != def.clock_style,
             Self::ClockAlarmSound => cfg.clock_alarm_sound != def.clock_alarm_sound,
+            Self::ClockAlarmRingtone => cfg.clock_alarm_ringtone != def.clock_alarm_ringtone,
+            Self::ClockAlarmCustomAudio => !cfg.clock_alarm_custom_path.is_empty(),
+            Self::ClockAlarmVolume => cfg.clock_alarm_volume_percent != def.clock_alarm_volume_percent,
+            Self::ClockWorldCities => {
+                cfg.clock_world_cities != def.clock_world_cities
+                    || cfg.clock_default_city != def.clock_default_city
+            }
             Self::ClockPomoFocus => cfg.clock_pomo_focus_min != def.clock_pomo_focus_min,
             Self::ClockPomoShortBreak => cfg.clock_pomo_short_break_min != def.clock_pomo_short_break_min,
             Self::ClockPomoLongBreak => cfg.clock_pomo_long_break_min != def.clock_pomo_long_break_min,
@@ -1384,9 +1405,30 @@ impl ResetField {
             Self::ClockWidgetEnabled => {
                 cfg.set_widget_enabled(WidgetKind::Clock, def.clock_widget_enabled);
                 cfg.clock_expand_mode = def.clock_expand_mode;
+                if !cfg.clock_widget_enabled {
+                    crate::alarm_audio::stop_alarm_sound();
+                }
             }
             Self::ClockStyle => cfg.clock_style = def.clock_style,
-            Self::ClockAlarmSound => cfg.clock_alarm_sound = def.clock_alarm_sound,
+            Self::ClockAlarmSound => {
+                cfg.clock_alarm_sound = def.clock_alarm_sound;
+                if !cfg.clock_alarm_sound {
+                    crate::alarm_audio::stop_alarm_sound();
+                }
+            }
+            Self::ClockAlarmRingtone => cfg.clock_alarm_ringtone = def.clock_alarm_ringtone,
+            Self::ClockAlarmCustomAudio => {
+                cfg.clock_alarm_custom_path.clear();
+                if cfg.clock_alarm_ringtone == crate::clock::AlarmRingtone::Custom {
+                    cfg.clock_alarm_ringtone = def.clock_alarm_ringtone;
+                }
+                crate::alarm_audio::stop_preview_sound();
+            }
+            Self::ClockAlarmVolume => cfg.clock_alarm_volume_percent = def.clock_alarm_volume_percent,
+            Self::ClockWorldCities => {
+                cfg.clock_world_cities = def.clock_world_cities;
+                cfg.clock_default_city = def.clock_default_city;
+            }
             Self::ClockPomoFocus => cfg.clock_pomo_focus_min = def.clock_pomo_focus_min,
             Self::ClockPomoShortBreak => cfg.clock_pomo_short_break_min = def.clock_pomo_short_break_min,
             Self::ClockPomoLongBreak => cfg.clock_pomo_long_break_min = def.clock_pomo_long_break_min,
@@ -1421,6 +1463,7 @@ pub enum WeatherInputField {
     CalendarTime,
     CalendarEndTime,
     GameModeProcesses,
+    ClockCityQuery,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1482,6 +1525,13 @@ pub enum ControlId {
     ToggleCalendarWidget,
     ToggleClockWidget,
     ToggleClockAlarmSound,
+    BtnClockAlarmPreview,
+    BtnClockAlarmPickFile,
+    BtnClockAlarmClearFile,
+    SliderClockAlarmVolume,
+    BtnClockCityRegion(crate::clock::WorldRegion),
+    BtnClockCityToggle(&'static str),
+    BtnClockCityDefault(&'static str),
     ToggleClockPomoAutoNext,
     ToggleAiQuotaWidget,
     ToggleFileRelayWidget,
@@ -1639,6 +1689,14 @@ pub struct SettingsWindow {
     city_search_pending: bool,
     city_search_status: String,
     city_search_slot: std::sync::Arc<std::sync::Mutex<Option<CitySearchResult>>>,
+    alarm_audio_pick_pending: bool,
+    alarm_audio_pick_status: String,
+    alarm_audio_pick_slot: std::sync::Arc<std::sync::Mutex<Option<std::result::Result<Option<String>, String>>>>,
+    clock_city_query_buf: String,
+    clock_city_region: crate::clock::WorldRegion,
+    clock_city_scroll: usize,
+    clock_city_max_scroll: usize,
+    clock_city_list_rect: Rect,
     cal_title_buf: String,
     cal_date_buf: String,
     cal_time_buf: String,
@@ -1816,6 +1874,14 @@ impl SettingsWindow {
                 city_search_pending: false,
                 city_search_status: String::new(),
                 city_search_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                alarm_audio_pick_pending: false,
+                alarm_audio_pick_status: String::new(),
+                alarm_audio_pick_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                clock_city_query_buf: String::new(),
+                clock_city_region: crate::clock::WorldRegion::All,
+                clock_city_scroll: 0,
+                clock_city_max_scroll: 0,
+                clock_city_list_rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
                 cal_title_buf: String::new(),
                 cal_date_buf: {
                     let (y, m, d, _) = crate::calendar::local_now();
@@ -1970,6 +2036,29 @@ impl SettingsWindow {
                 }
             }
         }
+        // 时钟设置页世界城市列表：光标位于城市列表内时优先滚轮浏览全部 191 城，到顶/底后自动穿透滚整页
+        if self.active_tab == SettingsTab::WidgetClock
+            && self.open_dropdown.is_none()
+            && self.clock_city_max_scroll > 0
+        {
+            let mut pt = POINT::default();
+            let mut rc = RECT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(self.hwnd, &mut rc).is_ok() } {
+                let scale = self.dpi / 96.0;
+                let (lx, ly) = ((pt.x - rc.left) as f32 / scale, (pt.y - rc.top) as f32 / scale);
+                if self.clock_city_list_rect.contains(lx, ly) {
+                    let ticks = (delta.unsigned_abs() as isize / 120).max(1) * 2;
+                    let step = if delta > 0 { -ticks } else { ticks };
+                    let next = (self.clock_city_scroll as isize + step)
+                        .clamp(0, self.clock_city_max_scroll as isize) as usize;
+                    if next != self.clock_city_scroll {
+                        self.clock_city_scroll = next;
+                        self.last_activity_at = Instant::now();
+                        return true;
+                    }
+                }
+            }
+        }
         if self.max_scroll_y <= 0.5 {
             return false;
         }
@@ -2005,7 +2094,7 @@ impl SettingsWindow {
 
     fn sync_telemetry_timer(&self) {
         unsafe {
-            if self.city_search_pending {
+            if self.city_search_pending || self.alarm_audio_pick_pending {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 150, None);
             } else if self.active_tab == SettingsTab::About {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 2000, None);
@@ -2334,7 +2423,11 @@ impl SettingsWindow {
                 }
                 return SettingsAction::None;
             }
-            if kind.apply_index(idx, cfg) {
+            let changed = kind.apply_index(idx, cfg);
+            if kind == DropdownKind::ClockAlarmRingtone {
+                self.try_preview_alarm_sound(cfg);
+            }
+            if changed {
                 if kind == DropdownKind::FullscreenBehavior {
                     self.clear_game_mode_ui_if_inactive(cfg);
                 }
@@ -2405,7 +2498,11 @@ impl SettingsWindow {
                 self.search_highlight = Some((index, Instant::now(), None));
                 self.search_text.clear();
                 self.search_focused = false;
+                self.focused_input = None;
+                self.dragging_input = None;
+                self.clock_city_scroll = 0;
                 self.scroll_y = 0.0;
+                crate::alarm_audio::stop_preview_sound();
                 self.sync_telemetry_timer();
                 SettingsAction::None
             }
@@ -2447,7 +2544,11 @@ impl SettingsWindow {
                 self.search_highlight = None;
                 self.search_text.clear();
                 self.search_focused = false;
+                self.focused_input = None;
+                self.dragging_input = None;
+                self.clock_city_scroll = 0;
                 self.close_dropdown();
+                crate::alarm_audio::stop_preview_sound();
                 self.active_tab = tab;
                 self.scroll_y = 0.0;
                 self.max_scroll_y = 0.0;
@@ -2534,7 +2635,8 @@ impl SettingsWindow {
             | ControlId::SliderTopOffset
             | ControlId::SliderExpandedWidth
             | ControlId::SliderStiffness
-            | ControlId::SliderBounce => {
+            | ControlId::SliderBounce
+            | ControlId::SliderClockAlarmVolume => {
                 self.dragging_slider = Some(hit);
                 unsafe {
                     SetCapture(self.hwnd);
@@ -2598,6 +2700,12 @@ impl SettingsWindow {
                 if field.reset(cfg) {
                     if field == ResetField::HideInFullscreen {
                         self.clear_game_mode_ui_if_inactive(cfg);
+                    } else if field == ResetField::ClockAlarmCustomAudio {
+                        self.alarm_audio_pick_status.clear();
+                    } else if field == ResetField::ClockWidgetEnabled && !cfg.clock_widget_enabled {
+                        self.focused_input = None;
+                        self.dragging_input = None;
+                        self.clock_city_scroll = 0;
                     }
                     logger::info("SETTINGS", &format!("Reset parameter {:?}", field));
                     return SettingsAction::ConfigChanged;
@@ -2807,13 +2915,71 @@ impl SettingsWindow {
                 cfg.set_widget_enabled(WidgetKind::Clock, next);
                 if !next {
                     self.close_dropdown();
+                    self.focused_input = None;
+                    self.dragging_input = None;
+                    self.clock_city_scroll = 0;
                     self.scroll_y = 0.0;
+                    crate::alarm_audio::stop_alarm_sound();
                 }
                 logger::info("SETTINGS", &format!("Clock widget -> {}", next));
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleClockAlarmSound => {
                 cfg.clock_alarm_sound = !cfg.clock_alarm_sound;
+                if !cfg.clock_alarm_sound { crate::alarm_audio::stop_alarm_sound(); }
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnClockAlarmPreview => {
+                self.try_preview_alarm_sound(cfg);
+                SettingsAction::None
+            }
+            ControlId::BtnClockAlarmPickFile => {
+                if !self.alarm_audio_pick_pending {
+                    self.alarm_audio_pick_pending = true;
+                    self.alarm_audio_pick_status = "请在系统弹窗中选择音频文件…".to_string();
+                    self.sync_telemetry_timer();
+                    let (slot, en) = (std::sync::Arc::clone(&self.alarm_audio_pick_slot), crate::i18n::is_english());
+                    if std::thread::Builder::new().name("wacisland-pick-audio".into()).stack_size(128 * 1024).spawn(move || {
+                        let res = crate::alarm_audio::pick_local_audio_file_blocking(en);
+                        if let Ok(mut g) = slot.lock() { *g = Some(res); }
+                    }).is_err() {
+                        self.alarm_audio_pick_pending = false;
+                        self.alarm_audio_pick_status = crate::i18n::pick("无法启动文件选择窗口", "Cannot open file picker").to_string();
+                        self.sync_telemetry_timer();
+                    }
+                }
+                SettingsAction::None
+            }
+            ControlId::BtnClockAlarmClearFile => {
+                cfg.clock_alarm_custom_path.clear();
+                self.alarm_audio_pick_status.clear();
+                if cfg.clock_alarm_ringtone == crate::clock::AlarmRingtone::Custom {
+                    cfg.clock_alarm_ringtone = crate::clock::AlarmRingtone::Morning;
+                }
+                crate::alarm_audio::stop_preview_sound();
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnClockCityRegion(reg) => {
+                self.clock_city_region = reg;
+                self.clock_city_scroll = 0;
+                SettingsAction::None
+            }
+            ControlId::BtnClockCityToggle(cid) => {
+                if let Some(pos) = cfg.clock_world_cities.iter().position(|c| c == cid) {
+                    cfg.clock_world_cities.remove(pos);
+                    if cfg.clock_default_city == cid { cfg.clock_default_city.clear(); }
+                } else {
+                    cfg.clock_world_cities.push(cid.to_string());
+                }
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnClockCityDefault(cid) => {
+                if cfg.clock_default_city == cid {
+                    cfg.clock_default_city.clear();
+                } else {
+                    if !cfg.clock_world_cities.iter().any(|c| c == cid) { cfg.clock_world_cities.push(cid.to_string()); }
+                    cfg.clock_default_city = cid.to_string();
+                }
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleClockPomoAutoNext => {
@@ -3087,6 +3253,10 @@ impl SettingsWindow {
                     }
                 }
                 self.general_error = None;
+                crate::alarm_audio::stop_alarm_sound();
+                crate::alarm_audio::cancel_audio_picker();
+                self.alarm_audio_pick_status.clear();
+                self.clock_city_scroll = 0;
                 *cfg = AppConfig::default();
 
                 logger::info("SETTINGS", "Reset all settings to defaults (double-confirmed)");
@@ -3126,12 +3296,11 @@ impl SettingsWindow {
             }
             return true;
         }
-        if self.dragging_slider.take().is_some() {
+        if let Some(sid) = self.dragging_slider.take() {
             self.last_activity_at = Instant::now();
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+            unsafe { let _ = ReleaseCapture(); }
             cfg.save();
+            if sid == ControlId::SliderClockAlarmVolume { self.try_preview_alarm_sound(cfg); }
             return true;
         }
         false
@@ -5861,17 +6030,37 @@ impl SettingsWindow {
     }
 
     pub fn poll_city_search(&mut self, cfg: &mut AppConfig) -> (bool, bool) {
+        let mut ui_changed = false;
+        let mut cfg_changed = false;
+
+        if let Some(pick_res) = self.alarm_audio_pick_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.alarm_audio_pick_pending = false;
+            ui_changed = true;
+            match pick_res {
+                Ok(Some(path)) => {
+                    cfg.clock_alarm_custom_path = path;
+                    cfg.clock_alarm_ringtone = crate::clock::AlarmRingtone::Custom;
+                    cfg.save();
+                    cfg_changed = true;
+                    self.alarm_audio_pick_status.clear();
+                    self.try_preview_alarm_sound(cfg);
+                }
+                Ok(None) => self.alarm_audio_pick_status.clear(),
+                Err(err) => self.alarm_audio_pick_status = err,
+            }
+            self.sync_telemetry_timer();
+        }
+
         let result = self
             .city_search_slot
             .lock()
             .ok()
             .and_then(|mut g| g.take());
         let Some(res) = result else {
-            return (false, false);
+            return (ui_changed, cfg_changed);
         };
         self.city_search_pending = false;
         self.sync_telemetry_timer();
-        let mut cfg_changed = false;
         if let Some(err) = res.error {
             self.city_candidates.clear();
             cfg.weather_auto_location = true;
@@ -6028,6 +6217,9 @@ impl SettingsWindow {
             0x0D => {
                 if field == WeatherInputField::CityQuery {
                     self.trigger_city_search(cfg);
+                    (true, false)
+                } else if field == WeatherInputField::ClockCityQuery {
+                    self.focused_input = None;
                     (true, false)
                 } else if matches!(
                     field,
@@ -6223,6 +6415,7 @@ impl SettingsWindow {
             WeatherInputField::CalendarTime => self.cal_time_buf.clone(),
             WeatherInputField::CalendarEndTime => self.cal_end_time_buf.clone(),
             WeatherInputField::GameModeProcesses => cfg.game_mode_processes.clone(),
+            WeatherInputField::ClockCityQuery => self.clock_city_query_buf.clone(),
         }
     }
 
@@ -6237,6 +6430,7 @@ impl SettingsWindow {
             WeatherInputField::CalendarDate => (10, false),
             WeatherInputField::CalendarTime | WeatherInputField::CalendarEndTime => (5, false),
             WeatherInputField::GameModeProcesses => (512, true),
+            WeatherInputField::ClockCityQuery => (32, false),
         }
     }
 
@@ -6276,6 +6470,11 @@ impl SettingsWindow {
             WeatherInputField::CalendarTime => f(&mut self.cal_time_buf, &mut caret, &mut anchor),
             WeatherInputField::CalendarEndTime => f(&mut self.cal_end_time_buf, &mut caret, &mut anchor),
             WeatherInputField::GameModeProcesses => f(&mut cfg.game_mode_processes, &mut caret, &mut anchor),
+            WeatherInputField::ClockCityQuery => {
+                let c = f(&mut self.clock_city_query_buf, &mut caret, &mut anchor);
+                if c { self.clock_city_scroll = 0; }
+                c
+            }
         };
         self.input_caret = caret;
         self.input_anchor = anchor;
@@ -6415,8 +6614,9 @@ impl SettingsWindow {
         unfocused_bg: D2D1_COLOR_F,
     ) {
         let id = ControlId::InputWeather(field);
-        if box_r.y + box_r.h > clip_top && box_r.y < SETTINGS_H_DIP {
-            self.zones.push(HitZone { id, rect: box_r });
+        let clip_bottom = if clip_top > 0.0 { SETTINGS_H_DIP - 10.0 } else { SETTINGS_H_DIP };
+        if let Some(cr) = clip_rect_y(box_r, clip_top, clip_bottom) {
+            self.zones.push(HitZone { id, rect: cr });
         }
         let focused = self.focused_input == Some(field);
         let hovered = self.hovered == Some(id);
@@ -7159,151 +7359,217 @@ impl SettingsWindow {
         );
     }
 
-    fn render_clock_widget_tab(
-        &mut self,
-        cx: f32,
-        cw: f32,
-        cfg: &AppConfig,
-        theme: &Theme,
-    ) {
-        draw_text_s(
-            &self.dc,
-            "时钟计时",
-            &self.fmt_page_title,
-            Rect { x: cx, y: 16.0, w: cw, h: 24.0 },
-            theme.text_primary,
-        );
-
+    fn render_clock_widget_tab(&mut self, cx: f32, cw: f32, cfg: &AppConfig, theme: &Theme) {
+        draw_text_s(&self.dc, "时钟计时", &self.fmt_page_title, Rect { x: cx, y: 16.0, w: cw, h: 24.0 }, theme.text_primary);
+        let (clip_top, clip_bottom) = (48.0, SETTINGS_H_DIP - 10.0);
+        let clip_range = Some((clip_top, clip_bottom));
+        let push_zone = |zones: &mut Vec<HitZone>, id: ControlId, rect: Rect| {
+            if let Some(cr) = clip_rect_y(rect, clip_top, clip_bottom) { zones.push(HitZone { id, rect: cr }); }
+        };
         let row_h = 46.0;
-        let card1 = Rect { x: cx, y: 52.0, w: cw, h: row_h };
+        // 绘制前先预计算总高度并 clamp scroll_y，避免折叠卡片或搜索收窄时单帧过卷空白
+        let matched = if cfg.clock_widget_enabled {
+            crate::clock::search_world_cities(&self.clock_city_query_buf, self.clock_city_region, usize::MAX)
+        } else {
+            Vec::new()
+        };
+        let total_matched = matched.len();
+        let visible_cities = total_matched.min(6);
+        let (sound_h, city_card_h) = (
+            row_h * if cfg.clock_alarm_sound { 4.0 } else { 1.0 },
+            row_h + 74.0 + visible_cities.max(1) as f32 * 30.0,
+        );
+        let total_bottom = if cfg.clock_widget_enabled {
+            self.clock_city_max_scroll = total_matched.saturating_sub(visible_cities);
+            self.clock_city_scroll = self.clock_city_scroll.min(self.clock_city_max_scroll);
+            52.0 + row_h + 10.0 + row_h + 10.0 + sound_h + 10.0 + city_card_h + 10.0 + row_h * 4.0 + 10.0 + 48.0
+        } else {
+            self.clock_city_max_scroll = 0;
+            self.clock_city_scroll = 0;
+            self.clock_city_list_rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+            clip_bottom
+        };
+        self.max_scroll_y = (total_bottom - clip_bottom).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        unsafe {
+            self.dc.PushAxisAlignedClip(
+                &D2D_RECT_F { left: cx - 2.0, top: clip_top, right: cx + cw + 2.0, bottom: clip_bottom },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        let mut y = 52.0 - self.scroll_y;
+        let card1 = Rect { x: cx, y, w: cw, h: row_h };
         draw_card(&self.dc, card1, theme);
         let show_expand_dd = cfg.clock_widget_enabled && cfg.widget_expand_enabled;
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            card1,
-            IconKind::Delay,
-            "开启时钟计时",
-            "支持世界时钟、闹钟、秒表与番茄钟倒计时",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            if show_expand_dd { 174.0 } else { 88.0 },
-        );
-        let toggle = Rect {
-            x: card1.x + card1.w - 78.0,
-            y: card1.y + (row_h - 20.0) * 0.5,
-            w: 38.0,
-            h: 20.0,
-        };
+        draw_setting_row_header(&self.dc, &mut self.svg, card1, IconKind::Delay, "开启时钟计时", "支持世界时钟、闹钟、秒表与番茄钟倒计时", theme, &self.fmt_row_title, &self.fmt_row_sub, if show_expand_dd { 174.0 } else { 88.0 });
+        let toggle = Rect { x: card1.x + card1.w - 78.0, y: card1.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
         if show_expand_dd {
             let w = self.dropdown_width(DropdownKind::ClockExpandMode, 140.0);
-            let dd_exp = Rect { x: toggle.x - 8.0 - w, y: card1.y + (row_h - 24.0) * 0.5, w, h: 24.0 };
-            self.draw_inline_dropdown(dd_exp, DropdownKind::ClockExpandMode, cfg.clock_expand_mode.label_zh(), None, theme);
+            self.draw_inline_dropdown(Rect { x: toggle.x - 8.0 - w, y: card1.y + (row_h - 24.0) * 0.5, w, h: 24.0 }, DropdownKind::ClockExpandMode, cfg.clock_expand_mode.label_zh(), clip_range, theme);
         }
-        self.zones.push(HitZone { id: ControlId::ToggleClockWidget, rect: toggle });
+        push_zone(&mut self.zones, ControlId::ToggleClockWidget, toggle);
         draw_toggle(&self.dc, toggle, cfg.clock_widget_enabled, self.hovered == Some(ControlId::ToggleClockWidget), theme);
-        self.push_reset_btn(card1, ResetField::ClockWidgetEnabled, cfg, theme);
+        self.push_reset_btn_clipped(card1, ResetField::ClockWidgetEnabled, cfg, theme, clip_top);
 
         if !cfg.clock_widget_enabled {
-            self.max_scroll_y = 0.0;
-            self.scroll_y = 0.0;
+            unsafe { self.dc.PopAxisAlignedClip(); }
             return;
         }
 
-        let mut y = card1.y + card1.h + 12.0;
+        y += row_h + 10.0;
         let style_card = Rect { x: cx, y, w: cw, h: row_h };
         draw_card(&self.dc, style_card, theme);
-        self.draw_dropdown_row(
-            style_card,
-            IconKind::Style,
-            "灵动岛显示样式",
-            "选择收起时在灵动岛上展示的时钟样式",
-            DropdownKind::ClockStyle,
-            cfg.clock_style.label_zh(),
-            Some(ResetField::ClockStyle),
-            None,
-            cfg,
-            theme,
-        );
-        y += row_h + 12.0;
+        self.draw_dropdown_row(style_card, IconKind::Style, "灵动岛显示样式", "选择收起时在灵动岛上展示的时钟样式", DropdownKind::ClockStyle, cfg.clock_style.label_zh(), Some(ResetField::ClockStyle), clip_range, cfg, theme);
+        y += row_h + 10.0;
 
-        let sound_card = Rect { x: cx, y, w: cw, h: row_h };
+        // 闹钟铃声与音量分组卡片
+        let sound_card = Rect { x: cx, y, w: cw, h: sound_h };
         draw_card(&self.dc, sound_card, theme);
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            sound_card,
-            IconKind::Bell,
-            "闹钟与计时提示音",
-            "闹钟或倒计时结束时播放提示音",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            88.0,
-        );
-        let snd_toggle = Rect {
-            x: sound_card.x + sound_card.w - 78.0,
-            y: sound_card.y + (row_h - 20.0) * 0.5,
-            w: 38.0,
-            h: 20.0,
-        };
-        self.zones.push(HitZone { id: ControlId::ToggleClockAlarmSound, rect: snd_toggle });
+        let sr0 = Rect { x: cx, y, w: cw, h: row_h };
+        draw_setting_row_header(&self.dc, &mut self.svg, sr0, IconKind::Bell, "闹钟与计时提示音", "闹钟或倒计时结束时播放提示音", theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0);
+        let snd_toggle = Rect { x: sr0.x + sr0.w - 78.0, y: sr0.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone(&mut self.zones, ControlId::ToggleClockAlarmSound, snd_toggle);
         draw_toggle(&self.dc, snd_toggle, cfg.clock_alarm_sound, self.hovered == Some(ControlId::ToggleClockAlarmSound), theme);
-        self.push_reset_btn(sound_card, ResetField::ClockAlarmSound, cfg, theme);
-        y += row_h + 12.0;
+        self.push_reset_btn_clipped(sr0, ResetField::ClockAlarmSound, cfg, theme, clip_top);
 
-        // Pomodoro group card (4 rows)
+        if cfg.clock_alarm_sound {
+            let sr1 = Rect { x: cx, y: y + row_h, w: cw, h: row_h };
+            let (dd_w, prev_w) = (self.dropdown_width(DropdownKind::ClockAlarmRingtone, 118.0), 56.0);
+            draw_setting_row_header(&self.dc, &mut self.svg, sr1, IconKind::Music, "闹钟铃声", "内置 7 款高响度铃声，也可选用本地自定义音频", theme, &self.fmt_row_title, &self.fmt_row_sub, dd_w + prev_w + 54.0);
+            let dd_r = Rect { x: sr1.x + sr1.w - 40.0 - dd_w, y: sr1.y + (row_h - 24.0) * 0.5, w: dd_w, h: 24.0 };
+            let prev_r = Rect { x: dd_r.x - 6.0 - prev_w, y: dd_r.y, w: prev_w, h: 24.0 };
+            push_zone(&mut self.zones, ControlId::BtnClockAlarmPreview, prev_r);
+            draw_action_button(&self.dc, &mut self.svg, prev_r, IconKind::Play, "试听", false, self.hovered == Some(ControlId::BtnClockAlarmPreview), theme, &self.fmt_btn);
+            self.draw_inline_dropdown(dd_r, DropdownKind::ClockAlarmRingtone, cfg.clock_alarm_ringtone.label_zh(), clip_range, theme);
+            self.push_reset_btn_clipped(sr1, ResetField::ClockAlarmRingtone, cfg, theme, clip_top);
+
+            let sr2 = Rect { x: cx, y: y + row_h * 2.0, w: cw, h: row_h };
+            let has_custom = !cfg.clock_alarm_custom_path.is_empty();
+            let custom_sub = if !self.alarm_audio_pick_status.is_empty() {
+                self.alarm_audio_pick_status.clone()
+            } else if let Some(fname) = crate::alarm_audio::display_custom_audio_name(&cfg.clock_alarm_custom_path) {
+                format!("{}{fname}", crate::i18n::pick("当前音频：", "Selected: "))
+            } else {
+                "支持 WAV / MP3 / M4A / AAC / FLAC / WMA / OGG".to_string()
+            };
+            let (pick_w, clear_w) = (88.0, if has_custom { 48.0 } else { 0.0 });
+            draw_setting_row_header(&self.dc, &mut self.svg, sr2, IconKind::Folder, "自定义本地音频", &custom_sub, theme, &self.fmt_row_title, &self.fmt_row_sub, pick_w + clear_w + 58.0);
+            let pick_r = Rect { x: sr2.x + sr2.w - 40.0 - pick_w, y: sr2.y + (row_h - 24.0) * 0.5, w: pick_w, h: 24.0 };
+            push_zone(&mut self.zones, ControlId::BtnClockAlarmPickFile, pick_r);
+            draw_action_button(&self.dc, &mut self.svg, pick_r, IconKind::Folder, if self.alarm_audio_pick_pending { "选择中" } else { "选择文件" }, false, self.hovered == Some(ControlId::BtnClockAlarmPickFile), theme, &self.fmt_btn);
+            if has_custom {
+                let clr_r = Rect { x: pick_r.x - 6.0 - clear_w, y: pick_r.y, w: clear_w, h: 24.0 };
+                push_zone(&mut self.zones, ControlId::BtnClockAlarmClearFile, clr_r);
+                draw_action_button(&self.dc, &mut self.svg, clr_r, IconKind::Close, "清除", false, self.hovered == Some(ControlId::BtnClockAlarmClearFile), theme, &self.fmt_btn);
+            }
+            self.push_reset_btn_clipped(sr2, ResetField::ClockAlarmCustomAudio, cfg, theme, clip_top);
+
+            let sr3 = Rect { x: cx, y: y + row_h * 3.0, w: cw, h: row_h };
+            draw_setting_row_header(&self.dc, &mut self.svg, sr3, IconKind::Volume, "闹钟音量", "独立调整闹钟与倒计时铃声响度，松手自动试听", theme, &self.fmt_row_title, &self.fmt_row_sub, 232.0);
+            let vol_s = Rect { x: sr3.x + sr3.w - 226.0, y: sr3.y + 11.0, w: 128.0, h: 24.0 };
+            push_zone(&mut self.zones, ControlId::SliderClockAlarmVolume, vol_s);
+            let vol_r = cfg.clock_alarm_volume_percent.saturating_sub(crate::alarm_audio::ALARM_VOLUME_MIN) as f32
+                / (crate::alarm_audio::ALARM_VOLUME_MAX - crate::alarm_audio::ALARM_VOLUME_MIN) as f32;
+            draw_slider(&self.dc, vol_s, vol_r, &format!("{}%", cfg.clock_alarm_volume_percent), self.hovered == Some(ControlId::SliderClockAlarmVolume), self.dragging_slider == Some(ControlId::SliderClockAlarmVolume), theme, &self.fmt_badge);
+            self.push_reset_btn_clipped(sr3, ResetField::ClockAlarmVolume, cfg, theme, clip_top);
+        }
+        y += sound_card.h + 10.0;
+
+        // 世界时钟城市库与即时搜索卡片（191 座全球主流城市，列表内支持滚轮翻阅）
+        let city_card = Rect { x: cx, y, w: cw, h: city_card_h };
+        draw_card(&self.dc, city_card, theme);
+        let def_name = (!cfg.clock_default_city.is_empty()).then(|| crate::clock::find_world_city(&cfg.clock_default_city).map(|c| c.display_name())).flatten();
+        let added_n = cfg.clock_world_cities.len();
+        let range_tag = if total_matched > visible_cities {
+            let (s, e) = (self.clock_city_scroll + 1, (self.clock_city_scroll + visible_cities).min(total_matched));
+            if crate::i18n::is_english() { format!(" · {s}–{e}/{total_matched} (Scroll)") } else { format!(" · 第 {s}–{e}/{total_matched}（滚轮浏览）") }
+        } else {
+            String::new()
+        };
+        let city_sub = match (crate::i18n::is_english(), def_name) {
+            (true, Some(dn)) => format!("{added_n} added · Default: {dn}{range_tag}"),
+            (true, None) => format!("{added_n} added · {total_matched} cities{range_tag}"),
+            (false, Some(dn)) => format!("已添加 {added_n} 城 · 默认：{dn}{range_tag}"),
+            (false, None) => format!("已添加 {added_n} 城 · 共 {total_matched} 城可搜索{range_tag}"),
+        };
+        let city_hdr = Rect { h: row_h, ..city_card };
+        draw_setting_row_header(&self.dc, &mut self.svg, city_hdr, IconKind::Globe, "世界时钟城市", &city_sub, theme, &self.fmt_row_title, &self.fmt_row_sub, 48.0);
+        self.push_reset_btn_clipped(city_hdr, ResetField::ClockWorldCities, cfg, theme, clip_top);
+
+        let q_r = Rect { x: city_card.x + 14.0, y: city_card.y + row_h + 4.0, w: city_card.w - 28.0, h: 28.0 };
+        let q_val = self.clock_city_query_buf.clone();
+        self.draw_editable_input_box(q_r, WeatherInputField::ClockCityQuery, &q_val, "搜索城市、国家、拼音缩写或 UTC 偏移（如 旧金山 / NYC / +9）…", false, clip_top, theme, theme.pill_bg);
+
+        let (reg_y, reg_w) = (q_r.y + 34.0, ((city_card.w - 58.0) / 6.0).floor().max(48.0));
+        for (ri, reg) in crate::clock::WorldRegion::ALL.iter().copied().enumerate() {
+            let rr = Rect { x: city_card.x + 14.0 + ri as f32 * (reg_w + 6.0), y: reg_y, w: reg_w, h: 22.0 };
+            let (id, active) = (ControlId::BtnClockCityRegion(reg), self.clock_city_region == reg);
+            fill_rr(&self.dc, rr, 7.0, if active { theme.active_bg } else if self.hovered == Some(id) { theme.hover_bg } else { theme.pill_bg });
+            draw_text_s(&self.dc, reg.label_zh(), &self.fmt_btn, rr, if active { theme.accent } else { theme.text_secondary });
+            push_zone(&mut self.zones, id, rr);
+        }
+
+        let list_top = reg_y + 28.0;
+        let list_h = visible_cities.max(1) as f32 * 30.0;
+        self.clock_city_list_rect = clip_rect_y(Rect { x: city_card.x + 6.0, y: reg_y, w: city_card.w - 12.0, h: list_h + 28.0 }, clip_top, clip_bottom)
+            .unwrap_or(Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
+        let mut list_y = list_top;
+        if matched.is_empty() {
+            draw_text_s(&self.dc, "未找到匹配城市", &self.fmt_row_sub, Rect { x: city_card.x + 16.0, y: list_y + 4.0, w: city_card.w - 32.0, h: 22.0 }, theme.text_muted);
+        } else {
+            let right_sb = if self.clock_city_max_scroll > 0 { 8.0 } else { 0.0 };
+            for &city in matched.iter().skip(self.clock_city_scroll).take(visible_cities) {
+                let row_r = Rect { x: city_card.x + 14.0, y: list_y, w: city_card.w - 28.0 - right_sb, h: 26.0 };
+                let (added, is_def) = (cfg.clock_world_cities.iter().any(|id| id == city.id), cfg.clock_default_city == city.id);
+                fill_rr(&self.dc, row_r, 7.0, if added { theme.active_bg } else { theme.pill_bg });
+                let title_str = format!("{} · {} ({})", crate::i18n::tr(city.display_name()), crate::i18n::tr(city.display_country()), crate::clock::current_city_utc_offset_label(city));
+                draw_text_s(&self.dc, &title_str, &self.fmt_row_sub, Rect { x: row_r.x + 10.0, y: row_r.y + 4.0, w: (row_r.w - 134.0).max(80.0), h: 18.0 }, if added { theme.text_primary } else { theme.text_secondary });
+                let (tog_r, tog_id) = (Rect { x: row_r.x + row_r.w - 64.0, y: row_r.y + 3.0, w: 60.0, h: 20.0 }, ControlId::BtnClockCityToggle(city.id));
+                fill_rr(&self.dc, tog_r, 6.0, if added { theme.accent } else if self.hovered == Some(tog_id) { theme.hover_bg } else { theme.card_bg });
+                draw_text_s(&self.dc, if added { "已添加" } else { "+ 添加" }, &self.fmt_badge, tog_r, if added { theme.accent_fg } else { theme.text_primary });
+                push_zone(&mut self.zones, tog_id, tog_r);
+                let (def_r, def_id) = (Rect { x: tog_r.x - 56.0, y: row_r.y + 3.0, w: 50.0, h: 20.0 }, ControlId::BtnClockCityDefault(city.id));
+                if is_def || self.hovered == Some(def_id) { fill_rr(&self.dc, def_r, 6.0, if is_def { theme.active_bg } else { theme.hover_bg }); }
+                draw_text_s(&self.dc, if is_def { "★ 默认" } else { "☆ 默认" }, &self.fmt_badge, def_r, if is_def { theme.accent } else { theme.text_muted });
+                push_zone(&mut self.zones, def_id, def_r);
+                list_y += 30.0;
+            }
+            if self.clock_city_max_scroll > 0 {
+                let track_h = (list_h - 4.0).max(24.0);
+                let thumb_h = (track_h * (visible_cities as f32 / total_matched as f32)).clamp(18.0, track_h);
+                let frac = self.clock_city_scroll as f32 / self.clock_city_max_scroll as f32;
+                fill_rr(&self.dc, Rect { x: city_card.x + city_card.w - 17.5, y: list_top + (track_h - thumb_h) * frac, w: 3.5, h: thumb_h }, 1.75, theme.hover_bg);
+            }
+        }
+        y += city_card.h + 10.0;
+
+        // 番茄钟分组卡片（4 行）
         let pomo_card = Rect { x: cx, y, w: cw, h: row_h * 4.0 };
         draw_card(&self.dc, pomo_card, theme);
         let focus_val = format!("{} 分钟", cfg.clock_pomo_focus_min);
         let short_val = format!("{} 分钟", cfg.clock_pomo_short_break_min);
         let long_val = format!("{} 分钟", cfg.clock_pomo_long_break_min);
-        let r0 = Rect { x: cx, y, w: cw, h: row_h };
-        self.draw_dropdown_row(
-            r0, IconKind::Delay, "番茄钟专注时长", "设置每轮专注倒计时的分钟数",
-            DropdownKind::ClockPomoFocus, &focus_val, Some(ResetField::ClockPomoFocus), None, cfg, theme,
-        );
-
-        let r1 = Rect { x: cx, y: y + row_h, w: cw, h: row_h };
-        self.draw_dropdown_row(
-            r1, IconKind::Idle, "番茄钟短休息时长", "设置专注结束后的短休息分钟数",
-            DropdownKind::ClockPomoShortBreak, &short_val, Some(ResetField::ClockPomoShortBreak), None, cfg, theme,
-        );
-
-        let r2 = Rect { x: cx, y: y + row_h * 2.0, w: cw, h: row_h };
-        self.draw_dropdown_row(
-            r2, IconKind::Idle, "番茄钟长休息时长", "设置每四轮专注后的长休息分钟数",
-            DropdownKind::ClockPomoLongBreak, &long_val, Some(ResetField::ClockPomoLongBreak), None, cfg, theme,
-        );
-
+        for (i, icon, title, sub, dd, val, rf) in [
+            (0.0, IconKind::Delay, "番茄钟专注时长", "设置每轮专注倒计时的分钟数", DropdownKind::ClockPomoFocus, focus_val.as_str(), ResetField::ClockPomoFocus),
+            (1.0, IconKind::Idle, "番茄钟短休息时长", "设置专注结束后的短休息分钟数", DropdownKind::ClockPomoShortBreak, short_val.as_str(), ResetField::ClockPomoShortBreak),
+            (2.0, IconKind::Idle, "番茄钟长休息时长", "设置每四轮专注后的长休息分钟数", DropdownKind::ClockPomoLongBreak, long_val.as_str(), ResetField::ClockPomoLongBreak),
+        ] {
+            self.draw_dropdown_row(Rect { x: cx, y: y + row_h * i, w: cw, h: row_h }, icon, title, sub, dd, val, Some(rf), clip_range, cfg, theme);
+        }
         let r3 = Rect { x: cx, y: y + row_h * 3.0, w: cw, h: row_h };
-        draw_setting_row_header(
-            &self.dc,
-            &mut self.svg,
-            r3,
-            IconKind::Motion,
-            "自动进入下一阶段",
-            "番茄钟每阶段结束后自动开始下一阶段",
-            theme,
-            &self.fmt_row_title,
-            &self.fmt_row_sub,
-            88.0,
-        );
-        let auto_toggle = Rect {
-            x: r3.x + r3.w - 78.0,
-            y: r3.y + (row_h - 20.0) * 0.5,
-            w: 38.0,
-            h: 20.0,
-        };
-        self.zones.push(HitZone { id: ControlId::ToggleClockPomoAutoNext, rect: auto_toggle });
+        draw_setting_row_header(&self.dc, &mut self.svg, r3, IconKind::Motion, "自动进入下一阶段", "番茄钟每阶段结束后自动开始下一阶段", theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0);
+        let auto_toggle = Rect { x: r3.x + r3.w - 78.0, y: r3.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+        push_zone(&mut self.zones, ControlId::ToggleClockPomoAutoNext, auto_toggle);
         draw_toggle(&self.dc, auto_toggle, cfg.clock_pomo_auto_next, self.hovered == Some(ControlId::ToggleClockPomoAutoNext), theme);
-        self.push_reset_btn(r3, ResetField::ClockPomoAutoNext, cfg, theme);
-        y += pomo_card.h + 12.0;
+        self.push_reset_btn_clipped(r3, ResetField::ClockPomoAutoNext, cfg, theme, clip_top);
+        y += pomo_card.h + 10.0;
 
         self.render_widget_order_card(cx, y, cw, WidgetKind::Clock, cfg, theme);
-        self.max_scroll_y = 0.0;
-        self.scroll_y = 0.0;
+        let view_h = clip_bottom - clip_top;
+        unsafe { self.dc.PopAxisAlignedClip(); }
+        self.draw_scrollbar_thumb(clip_top, view_h, (total_bottom - clip_top).max(view_h), theme);
     }
 
     fn render_ai_quota_widget_tab(
@@ -8116,8 +8382,10 @@ impl SettingsWindow {
                 can_next,
             ),
         ] {
-            if enabled && rect.y + rect.h > 48.0 && rect.y < SETTINGS_H_DIP - 10.0 {
-                self.zones.push(HitZone { id, rect });
+            if enabled {
+                if let Some(cr) = clip_rect_y(rect, 48.0, SETTINGS_H_DIP - 10.0) {
+                    self.zones.push(HitZone { id, rect: cr });
+                }
             }
             let hovered = enabled && self.hovered == Some(id);
             fill_rr(
@@ -8203,8 +8471,8 @@ impl SettingsWindow {
             &self.fmt_row_title, &self.fmt_row_sub, dd_w + right_pad + 8.0,
         );
         let dd = Rect { x: row.x + row.w - right_pad - dd_w, y: row.y + (row.h - 26.0) * 0.5, w: dd_w, h: 26.0 };
-        if clip.is_none_or(|(t, b)| dd.y + dd.h > t && dd.y < b) {
-            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect: dd });
+        if let Some(cr) = clip.map_or(Some(dd), |(t, b)| clip_rect_y(dd, t, b)) {
+            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect: cr });
         }
         draw_dropdown(
             &self.dc, &mut self.svg, dd, label,
@@ -8218,8 +8486,8 @@ impl SettingsWindow {
     }
 
     fn draw_inline_dropdown(&mut self, rect: Rect, kind: DropdownKind, label: &str, clip: Option<(f32, f32)>, theme: &Theme) {
-        if clip.is_none_or(|(t, b)| rect.y + rect.h > t && rect.y < b) {
-            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect });
+        if let Some(cr) = clip.map_or(Some(rect), |(t, b)| clip_rect_y(rect, t, b)) {
+            self.zones.push(HitZone { id: ControlId::Dropdown(kind), rect: cr });
         }
         draw_dropdown(
             &self.dc, &mut self.svg, rect, label,
@@ -8239,8 +8507,8 @@ impl SettingsWindow {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_style_tile(&mut self, tr: Rect, id: ControlId, title: &str, sub: &str, selected: bool, clip: Option<(f32, f32)>, theme: &Theme) {
-        if clip.is_none_or(|(t, b)| tr.y + tr.h > t && tr.y < b) {
-            self.zones.push(HitZone { id, rect: tr });
+        if let Some(cr) = clip.map_or(Some(tr), |(t, b)| clip_rect_y(tr, t, b)) {
+            self.zones.push(HitZone { id, rect: cr });
         }
         let bg = if selected { theme.active_bg } else if self.hovered == Some(id) { theme.hover_bg } else { theme.pill_bg };
         fill_rr(&self.dc, tr, 6.0, bg);
@@ -8270,18 +8538,9 @@ impl SettingsWindow {
             h: 22.0,
         };
         let id = ControlId::ResetParam(field);
-        let top = rb.y.max(clip_top);
-        let bottom = (rb.y + rb.h).min(SETTINGS_H_DIP);
-        if bottom > top + 1.0 {
-            self.zones.push(HitZone {
-                id,
-                rect: Rect {
-                    x: rb.x,
-                    y: top,
-                    w: rb.w,
-                    h: bottom - top,
-                },
-            });
+        let clip_bottom = if clip_top > 0.0 { SETTINGS_H_DIP - 10.0 } else { SETTINGS_H_DIP };
+        if let Some(cr) = clip_rect_y(rb, clip_top, clip_bottom) {
+            self.zones.push(HitZone { id, rect: cr });
         }
         draw_reset_icon_btn(
             &self.dc,
@@ -8292,10 +8551,42 @@ impl SettingsWindow {
             theme,
         );
     }
+
+    fn try_preview_alarm_sound(&mut self, cfg: &AppConfig) {
+        if !cfg.clock_alarm_sound { return; }
+        if cfg.clock_alarm_ringtone == crate::clock::AlarmRingtone::Custom {
+            if cfg.clock_alarm_custom_path.is_empty() {
+                self.alarm_audio_pick_status = "请先选择本地音频文件".to_string();
+                crate::alarm_audio::stop_preview_sound();
+                return;
+            }
+            if !std::path::Path::new(&cfg.clock_alarm_custom_path).is_file() {
+                self.alarm_audio_pick_status = "所选音频文件不存在".to_string();
+                crate::alarm_audio::stop_preview_sound();
+                return;
+            }
+        }
+        self.alarm_audio_pick_status.clear();
+        crate::alarm_audio::play_alarm_sound(
+            cfg.clock_alarm_ringtone,
+            &cfg.clock_alarm_custom_path,
+            cfg.clock_alarm_volume_percent,
+            false,
+        );
+    }
+}
+
+#[inline]
+fn clip_rect_y(r: Rect, clip_top: f32, clip_bottom: f32) -> Option<Rect> {
+    let top = r.y.max(clip_top);
+    let bottom = (r.y + r.h).min(clip_bottom);
+    (bottom > top + 1.0).then_some(Rect { x: r.x, y: top, w: r.w, h: bottom - top })
 }
 
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
+        crate::alarm_audio::stop_preview_sound();
+        crate::alarm_audio::cancel_audio_picker();
         self.svg.clear();
         unsafe {
             let _ = KillTimer(self.hwnd, SETTINGS_SIDEBAR_TIMER_ID);
@@ -8398,6 +8689,15 @@ fn apply_slider_ratio(id: ControlId, ratio: f32, cfg: &mut AppConfig) -> bool {
             let v = (r * MAX_SPRING_BOUNCE as f32).round() as u32;
             if cfg.spring_bounce != v {
                 cfg.spring_bounce = v;
+                return true;
+            }
+        }
+        ControlId::SliderClockAlarmVolume => {
+            let span = (crate::alarm_audio::ALARM_VOLUME_MAX
+                - crate::alarm_audio::ALARM_VOLUME_MIN) as f32;
+            let v = (crate::alarm_audio::ALARM_VOLUME_MIN as f32 + r * span).round() as u32;
+            if cfg.clock_alarm_volume_percent != v {
+                cfg.clock_alarm_volume_percent = v;
                 return true;
             }
         }
@@ -8692,6 +8992,10 @@ mod tests {
         assert!(cfg.liquid_glass_magnify_enabled);
         assert_eq!(cfg.liquid_glass_magnify_scale, 1.12);
         assert!(apply_slider_ratio(ControlId::SliderLiquidGlassMagnify, 0.5, &mut cfg));
+        assert!(apply_slider_ratio(ControlId::SliderClockAlarmVolume, 0.0, &mut cfg));
+        assert_eq!(cfg.clock_alarm_volume_percent, crate::alarm_audio::ALARM_VOLUME_MIN);
+        assert!(apply_slider_ratio(ControlId::SliderClockAlarmVolume, 1.0, &mut cfg));
+        assert_eq!(cfg.clock_alarm_volume_percent, crate::alarm_audio::ALARM_VOLUME_MAX);
         assert_eq!(cfg.liquid_glass_magnify_scale, 1.25);
         cfg.liquid_glass_magnify_enabled = false;
         assert!(ResetField::LiquidGlassMagnify.reset(&mut cfg));
@@ -8749,6 +9053,11 @@ mod tests {
             ControlId::ToggleClockWidget,
             ControlId::ToggleAiQuotaWidget,
             ControlId::ToggleClockAlarmSound,
+            ControlId::BtnClockAlarmPreview,
+            ControlId::BtnClockAlarmPickFile,
+            ControlId::SliderClockAlarmVolume,
+            ControlId::Dropdown(DropdownKind::ClockAlarmRingtone),
+            ControlId::BtnClockCityToggle("tokyo"),
             ControlId::ToggleClockPomoAutoNext,
             ControlId::ToggleStartAtSignIn,
             ControlId::Dropdown(DropdownKind::FullscreenBehavior),

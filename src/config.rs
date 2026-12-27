@@ -8,7 +8,8 @@ use crate::ai_monitor::{AiCompactStyle, AiExpandedStyle};
 use crate::battery::{BatteryExpandedStyle, BatteryWidgetStyle};
 use crate::calendar::LocalScheduleItem;
 use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
-use crate::clock::{default_world_cities, AlarmItem, ClockWidgetStyle};
+use crate::alarm_audio::{ALARM_VOLUME_DEFAULT, ALARM_VOLUME_MAX, ALARM_VOLUME_MIN};
+use crate::clock::{default_world_cities, AlarmItem, AlarmRingtone, ClockWidgetStyle};
 use crate::file_relay::FileRelayCompactStyle;
 use crate::logger;
 use crate::weather::{
@@ -442,6 +443,12 @@ pub struct AppConfig {
     #[serde(default)]
     pub clock_alarms: Vec<AlarmItem>,
     pub clock_alarm_sound: bool,
+    #[serde(default)]
+    pub clock_alarm_ringtone: AlarmRingtone,
+    #[serde(default)]
+    pub clock_alarm_custom_path: String,
+    #[serde(default = "default_clock_alarm_volume")]
+    pub clock_alarm_volume_percent: u32,
     pub clock_pomo_focus_min: u32,
     pub clock_pomo_short_break_min: u32,
     pub clock_pomo_long_break_min: u32,
@@ -459,6 +466,10 @@ pub struct AppConfig {
     pub file_relay_move_on_drag: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_clock_alarm_volume() -> u32 {
+    ALARM_VOLUME_DEFAULT
 }
 
 impl Default for AppConfig {
@@ -580,6 +591,9 @@ impl Default for AppConfig {
             clock_default_city: String::new(),
             clock_alarms: Vec::new(),
             clock_alarm_sound: true,
+            clock_alarm_ringtone: AlarmRingtone::Morning,
+            clock_alarm_custom_path: String::new(),
+            clock_alarm_volume_percent: ALARM_VOLUME_DEFAULT,
             clock_pomo_focus_min: 25,
             clock_pomo_short_break_min: 5,
             clock_pomo_long_break_min: 15,
@@ -805,12 +819,17 @@ impl AppConfig {
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
         if self.game_mode_processes.chars().count() > 512 { self.game_mode_processes = self.game_mode_processes.chars().take(512).collect(); }
+        self.clock_alarm_custom_path = self.clock_alarm_custom_path.trim().chars().take(1024).collect();
+        self.clock_alarm_volume_percent = self
+            .clock_alarm_volume_percent
+            .clamp(ALARM_VOLUME_MIN, ALARM_VOLUME_MAX);
         self.clock_pomo_focus_min = self.clock_pomo_focus_min.clamp(5, 90);
         self.clock_pomo_short_break_min = self.clock_pomo_short_break_min.clamp(1, 30);
         self.clock_pomo_long_break_min = self.clock_pomo_long_break_min.clamp(5, 60);
         self.ai_quota_refresh_secs = self.ai_quota_refresh_secs.clamp(30, 300);
+        let mut seen_cities = std::collections::HashSet::new();
         self.clock_world_cities
-            .retain(|id| crate::clock::find_world_city(id).is_some());
+            .retain(|id| crate::clock::find_world_city(id).is_some() && seen_cities.insert(id.clone()));
         if !self.clock_default_city.is_empty()
             && !self.clock_world_cities.iter().any(|c| c == &self.clock_default_city)
         {
@@ -1323,5 +1342,23 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize resource_gpu_id");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize resource_gpu_id");
         assert_eq!(parsed.resource_gpu_id, "10de:2782:12345678:a1#0");
+    }
+
+    #[test]
+    fn legacy_clock_config_defaults_loud_volume_and_preserves_alarms_without_ringtone() {
+        let raw = r#"{
+            "clock_alarms": [
+                { "id": 1, "hour": 7, "minute": 30, "enabled": true, "repeat_mask": 31, "label": "起床" }
+            ],
+            "clock_world_cities": ["tokyo", "san_francisco", "unknown_city_xyz"]
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(raw).expect("parse legacy clock config");
+        cfg.sanitize();
+        assert_eq!(cfg.clock_alarm_ringtone, AlarmRingtone::Morning);
+        assert_eq!(cfg.clock_alarm_volume_percent, ALARM_VOLUME_DEFAULT);
+        assert!(cfg.clock_alarm_custom_path.is_empty());
+        assert_eq!(cfg.clock_alarms.len(), 1);
+        assert_eq!(cfg.clock_alarms[0].ringtone, None);
+        assert_eq!(cfg.clock_world_cities, vec!["tokyo".to_string(), "san_francisco".to_string()]);
     }
 }

@@ -2384,6 +2384,7 @@ impl IslandRenderer {
         clock_tab: crate::clock::ClockTab,
         clock_scroll: usize,
         clock_city_picker: bool,
+        clock_city_region: crate::clock::WorldRegion,
         clock_alarm_editor: Option<&crate::widgets::ClockAlarmEditor>,
         file_relay_scroll: usize,
         weather_vfx_time: f32,
@@ -3110,6 +3111,7 @@ impl IslandRenderer {
                         clock_tab,
                         clock_scroll,
                         clock_city_picker,
+                        clock_city_region,
                         clock_alarm_editor,
                         match hover_target {
                             HitTarget::Clock(ch) => ch,

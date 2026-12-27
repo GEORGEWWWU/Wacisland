@@ -417,6 +417,26 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     ),
     (
         SettingsTab::WidgetClock,
+        "闹钟铃声",
+        "内置 7 款高响度铃声，也可选用本地自定义音频",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "自定义本地音频",
+        "支持 WAV / MP3 / M4A / AAC / FLAC / WMA / OGG",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "闹钟音量",
+        "独立调整闹钟与倒计时铃声响度，松手自动试听",
+    ),
+    (
+        SettingsTab::WidgetClock,
+        "世界时钟城市",
+        "搜索并管理 150+ 全球主流城市与默认显示",
+    ),
+    (
+        SettingsTab::WidgetClock,
         "番茄钟专注时长",
         "设置每轮专注倒计时的分钟数",
     ),
@@ -530,6 +550,10 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
         (SettingsTab::WidgetCalendar, "开启日历日程") => true,
         (SettingsTab::WidgetCalendar, _) => cfg.calendar_widget_enabled,
         (SettingsTab::WidgetClock, "开启时钟计时") => true,
+        (
+            SettingsTab::WidgetClock,
+            "闹钟铃声" | "自定义本地音频" | "闹钟音量",
+        ) => cfg.clock_widget_enabled && cfg.clock_alarm_sound,
         (SettingsTab::WidgetClock, _) => cfg.clock_widget_enabled,
         (SettingsTab::WidgetAiQuota, "开启 Agent 监控") => true,
         (SettingsTab::WidgetAiQuota, _) => cfg.ai_quota_widget_enabled,

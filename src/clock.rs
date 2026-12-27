@@ -36,6 +36,24 @@ impl ClockWidgetStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AlarmRingtone {
+    #[default] Morning, Radar, Chimes, Classic, Harp, Digital, Gentle, Custom,
+}
+
+impl AlarmRingtone {
+    pub const ALL: [Self; 8] = [
+        Self::Morning, Self::Radar, Self::Chimes, Self::Classic,
+        Self::Harp, Self::Digital, Self::Gentle, Self::Custom,
+    ];
+    pub const LABELS_ZH: [&'static str; 8] = [
+        "晨光", "雷达", "晶铃", "经典闹钟", "竖琴", "电子脉冲", "柔和", "自定义音频",
+    ];
+    pub fn label_zh(self) -> &'static str { Self::LABELS_ZH[self.to_index()] }
+    pub fn from_index(idx: usize) -> Self { Self::ALL.get(idx).copied().unwrap_or(Self::Morning) }
+    pub fn to_index(self) -> usize { Self::ALL.iter().position(|&r| r == self).unwrap_or(0) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClockTab {
     #[default]
@@ -83,50 +101,338 @@ impl PomodoroPhase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DstRule {
-    None,
-    Us,
-    Eu,
-    Au,
-    Nz,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorldRegion { #[default] All, Asia, Europe, Americas, Oceania, Africa }
+
+impl WorldRegion {
+    pub const ALL: [Self; 6] = [Self::All, Self::Asia, Self::Europe, Self::Americas, Self::Oceania, Self::Africa];
+    pub fn label_zh(self) -> &'static str {
+        match self { Self::All => "全部", Self::Asia => "亚洲", Self::Europe => "欧洲", Self::Americas => "美洲", Self::Oceania => "大洋洲", Self::Africa => "非洲" }
+    }
+    pub fn matches(self, r: Self) -> bool { self == Self::All || self == r }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DstRule { None, Us, Eu, Au, Nz, Egypt, Israel, Chile, Lebanon, Cuba }
 
 #[derive(Debug, Clone, Copy)]
 pub struct WorldCityDef {
     pub id: &'static str,
     pub name_zh: &'static str,
+    pub name_en: &'static str,
+    pub country_zh: &'static str,
+    pub country_en: &'static str,
+    pub region: WorldRegion,
     pub std_offset_min: i32,
     pub dst: DstRule,
+    pub aliases: &'static str,
 }
 
+impl WorldCityDef {
+    #[inline] pub fn display_name(&self) -> &'static str { crate::i18n::pick(self.name_zh, self.name_en) }
+    #[inline] pub fn display_country(&self) -> &'static str { crate::i18n::pick(self.country_zh, self.country_en) }
+    pub fn current_offset_min(&self, utc_st: SYSTEMTIME) -> i32 {
+        self.std_offset_min + if is_dst_active_utc(self.dst, self.std_offset_min, utc_st) { 60 } else { 0 }
+    }
+}
+
+macro_rules! city {
+    ($id:expr, $zh:expr, $en:expr, $czh:expr, $cen:expr, $reg:ident, $off:expr, $dst:ident, $ali:expr) => {
+        WorldCityDef { id: $id, name_zh: $zh, name_en: $en, country_zh: $czh, country_en: $cen, region: WorldRegion::$reg, std_offset_min: $off, dst: DstRule::$dst, aliases: $ali }
+    };
+}
+
+/// 全球主流城市静态数据库（编译期只读段，零堆分配，保留原有全部 22 个 ID 兼容旧配置）。
 pub const WORLD_CITY_CATALOG: &[WorldCityDef] = &[
-    WorldCityDef { id: "beijing", name_zh: "北京", std_offset_min: 480, dst: DstRule::None },
-    WorldCityDef { id: "tokyo", name_zh: "东京", std_offset_min: 540, dst: DstRule::None },
-    WorldCityDef { id: "seoul", name_zh: "首尔", std_offset_min: 540, dst: DstRule::None },
-    WorldCityDef { id: "singapore", name_zh: "新加坡", std_offset_min: 480, dst: DstRule::None },
-    WorldCityDef { id: "bangkok", name_zh: "曼谷", std_offset_min: 420, dst: DstRule::None },
-    WorldCityDef { id: "dubai", name_zh: "迪拜", std_offset_min: 240, dst: DstRule::None },
-    WorldCityDef { id: "mumbai", name_zh: "孟买", std_offset_min: 330, dst: DstRule::None },
-    WorldCityDef { id: "sydney", name_zh: "悉尼", std_offset_min: 600, dst: DstRule::Au },
-    WorldCityDef { id: "auckland", name_zh: "奥克兰", std_offset_min: 720, dst: DstRule::Nz },
-    WorldCityDef { id: "london", name_zh: "伦敦", std_offset_min: 0, dst: DstRule::Eu },
-    WorldCityDef { id: "paris", name_zh: "巴黎", std_offset_min: 60, dst: DstRule::Eu },
-    WorldCityDef { id: "berlin", name_zh: "柏林", std_offset_min: 60, dst: DstRule::Eu },
-    WorldCityDef { id: "zurich", name_zh: "苏黎世", std_offset_min: 60, dst: DstRule::Eu },
-    WorldCityDef { id: "moscow", name_zh: "莫斯科", std_offset_min: 180, dst: DstRule::None },
-    WorldCityDef { id: "new_york", name_zh: "纽约", std_offset_min: -300, dst: DstRule::Us },
-    WorldCityDef { id: "los_angeles", name_zh: "洛杉矶", std_offset_min: -480, dst: DstRule::Us },
-    WorldCityDef { id: "chicago", name_zh: "芝加哥", std_offset_min: -360, dst: DstRule::Us },
-    WorldCityDef { id: "toronto", name_zh: "多伦多", std_offset_min: -300, dst: DstRule::Us },
-    WorldCityDef { id: "vancouver", name_zh: "温哥华", std_offset_min: -480, dst: DstRule::Us },
-    WorldCityDef { id: "sao_paulo", name_zh: "圣保罗", std_offset_min: -180, dst: DstRule::None },
-    WorldCityDef { id: "cairo", name_zh: "开罗", std_offset_min: 120, dst: DstRule::None },
-    WorldCityDef { id: "honolulu", name_zh: "檀香山", std_offset_min: -600, dst: DstRule::None },
+    // ── 高频热门城市置前（兼顾“全部”视图首屏体验） ──
+    city!("beijing", "北京", "Beijing", "中国", "China", Asia, 480, None, "bj peking cn"),
+    city!("shanghai", "上海", "Shanghai", "中国", "China", Asia, 480, None, "sh cn"),
+    city!("hong_kong", "香港", "Hong Kong", "中国香港", "Hong Kong", Asia, 480, None, "hk xianggang"),
+    city!("taipei", "台北", "Taipei", "中国台湾", "Taiwan", Asia, 480, None, "tp tpe tw 臺北 台灣"),
+    city!("tokyo", "东京", "Tokyo", "日本", "Japan", Asia, 540, None, "tyo jp riben"),
+    city!("seoul", "首尔", "Seoul", "韩国", "South Korea", Asia, 540, None, "sel kr hanguo 汉城"),
+    city!("singapore", "新加坡", "Singapore", "新加坡", "Singapore", Asia, 480, None, "sg sin"),
+    city!("bangkok", "曼谷", "Bangkok", "泰国", "Thailand", Asia, 420, None, "bkk th"),
+    city!("dubai", "迪拜", "Dubai", "阿联酋", "UAE", Asia, 240, None, "dxb uae 杜拜"),
+    city!("mumbai", "孟买", "Mumbai", "印度", "India", Asia, 330, None, "bom in bombay"),
+    city!("london", "伦敦", "London", "英国", "UK", Europe, 0, Eu, "lon uk gmt"),
+    city!("paris", "巴黎", "Paris", "法国", "France", Europe, 60, Eu, "par fr"),
+    city!("berlin", "柏林", "Berlin", "德国", "Germany", Europe, 60, Eu, "ber de"),
+    city!("zurich", "苏黎世", "Zurich", "瑞士", "Switzerland", Europe, 60, Eu, "zrh ch"),
+    city!("moscow", "莫斯科", "Moscow", "俄罗斯", "Russia", Europe, 180, None, "mow ru"),
+    city!("new_york", "纽约", "New York", "美国", "USA", Americas, -300, Us, "nyc ny us est edt"),
+    city!("los_angeles", "洛杉矶", "Los Angeles", "美国", "USA", Americas, -480, Us, "la lax us pst pdt"),
+    city!("san_francisco", "旧金山", "San Francisco", "美国", "USA", Americas, -480, Us, "sf sfo 三藩市 舊金山"),
+    city!("chicago", "芝加哥", "Chicago", "美国", "USA", Americas, -360, Us, "chi ord cst"),
+    city!("toronto", "多伦多", "Toronto", "加拿大", "Canada", Americas, -300, Us, "yyz ca"),
+    city!("vancouver", "温哥华", "Vancouver", "加拿大", "Canada", Americas, -480, Us, "yvr ca"),
+    city!("sydney", "悉尼", "Sydney", "澳大利亚", "Australia", Oceania, 600, Au, "syd au 雪梨"),
+    city!("melbourne", "墨尔本", "Melbourne", "澳大利亚", "Australia", Oceania, 600, Au, "mel au"),
+    city!("auckland", "奥克兰", "Auckland", "新西兰", "New Zealand", Oceania, 720, Nz, "akl nz 紐西蘭"),
+    city!("sao_paulo", "圣保罗", "Sao Paulo", "巴西", "Brazil", Americas, -180, None, "gru br"),
+    city!("cairo", "开罗", "Cairo", "埃及", "Egypt", Africa, 120, Egypt, "cai eg"),
+    city!("honolulu", "檀香山", "Honolulu", "美国夏威夷", "USA (Hawaii)", Oceania, -600, None, "hnl hawaii 夏威夷"),
+
+    // ── 亚洲：大中华与东亚 ──
+    city!("shenzhen", "深圳", "Shenzhen", "中国", "China", Asia, 480, None, "sz szx"),
+    city!("guangzhou", "广州", "Guangzhou", "中国", "China", Asia, 480, None, "gz can canton"),
+    city!("hangzhou", "杭州", "Hangzhou", "中国", "China", Asia, 480, None, "hz hgh"),
+    city!("chengdu", "成都", "Chengdu", "中国", "China", Asia, 480, None, "cd ctu"),
+    city!("chongqing", "重庆", "Chongqing", "中国", "China", Asia, 480, None, "cq ckg"),
+    city!("nanjing", "南京", "Nanjing", "中国", "China", Asia, 480, None, "nj nkg"),
+    city!("wuhan", "武汉", "Wuhan", "中国", "China", Asia, 480, None, "wh wuh"),
+    city!("xian", "西安", "Xi'an", "中国", "China", Asia, 480, None, "xa xiy"),
+    city!("tianjin", "天津", "Tianjin", "中国", "China", Asia, 480, None, "tj tsn"),
+    city!("suzhou", "苏州", "Suzhou", "中国", "China", Asia, 480, None, "sz"),
+    city!("harbin", "哈尔滨", "Harbin", "中国", "China", Asia, 480, None, "hrb"),
+    city!("urumqi", "乌鲁木齐", "Urumqi", "中国", "China", Asia, 480, None, "urc xinjiang"),
+    city!("macau", "澳门", "Macau", "中国澳门", "Macau", Asia, 480, None, "mo mfm macao"),
+    city!("kaohsiung", "高雄", "Kaohsiung", "中国台湾", "Taiwan", Asia, 480, None, "khh tw"),
+    city!("taichung", "台中", "Taichung", "中国台湾", "Taiwan", Asia, 480, None, "rmq tw"),
+    city!("osaka", "大阪", "Osaka", "日本", "Japan", Asia, 540, None, "osa kix jp"),
+    city!("kyoto", "京都", "Kyoto", "日本", "Japan", Asia, 540, None, "jp"),
+    city!("sapporo", "札幌", "Sapporo", "日本", "Japan", Asia, 540, None, "cts hokkaido jp"),
+    city!("fukuoka", "福冈", "Fukuoka", "日本", "Japan", Asia, 540, None, "fuk jp"),
+    city!("naha", "那霸", "Naha", "日本冲绳", "Japan (Okinawa)", Asia, 540, None, "oka okinawa 冲绳"),
+    city!("busan", "釜山", "Busan", "韩国", "South Korea", Asia, 540, None, "pus kr"),
+    city!("pyongyang", "平壤", "Pyongyang", "朝鲜", "North Korea", Asia, 540, None, "fnj kp"),
+    city!("ulaanbaatar", "乌兰巴托", "Ulaanbaatar", "蒙古", "Mongolia", Asia, 480, None, "uln mn"),
+
+    // ── 亚洲：东南亚与南亚 ──
+    city!("kuala_lumpur", "吉隆坡", "Kuala Lumpur", "马来西亚", "Malaysia", Asia, 480, None, "kl kul my"),
+    city!("jakarta", "雅加达", "Jakarta", "印度尼西亚", "Indonesia", Asia, 420, None, "jkt cgk id 印尼"),
+    city!("bali", "巴厘岛", "Bali", "印度尼西亚", "Indonesia", Asia, 480, None, "dps denpasar 峇里島"),
+    city!("manila", "马尼拉", "Manila", "菲律宾", "Philippines", Asia, 480, None, "mnl ph"),
+    city!("hanoi", "河内", "Hanoi", "越南", "Vietnam", Asia, 420, None, "han vn"),
+    city!("ho_chi_minh", "胡志明市", "Ho Chi Minh", "越南", "Vietnam", Asia, 420, None, "sgn saigon vn 西贡"),
+    city!("phnom_penh", "金边", "Phnom Penh", "柬埔寨", "Cambodia", Asia, 420, None, "pnh kh"),
+    city!("vientiane", "万象", "Vientiane", "老挝", "Laos", Asia, 420, None, "vte la 永珍"),
+    city!("yangon", "仰光", "Yangon", "缅甸", "Myanmar", Asia, 390, None, "rgn mm rangoon"),
+    city!("bandar_seri_begawan", "斯里巴加湾", "Bandar Seri Begawan", "文莱", "Brunei", Asia, 480, None, "bwn bn 汶莱"),
+    city!("new_delhi", "新德里", "New Delhi", "印度", "India", Asia, 330, None, "del in delhi"),
+    city!("bengaluru", "班加罗尔", "Bengaluru", "印度", "India", Asia, 330, None, "blr bangalore in"),
+    city!("kolkata", "加尔各答", "Kolkata", "印度", "India", Asia, 330, None, "ccu calcutta in"),
+    city!("chennai", "金奈", "Chennai", "印度", "India", Asia, 330, None, "maa in"),
+    city!("karachi", "卡拉奇", "Karachi", "巴基斯坦", "Pakistan", Asia, 300, None, "khi pk"),
+    city!("islamabad", "伊斯兰堡", "Islamabad", "巴基斯坦", "Pakistan", Asia, 300, None, "isb pk 伊斯蘭瑪巴德"),
+    city!("dhaka", "达卡", "Dhaka", "孟加拉国", "Bangladesh", Asia, 360, None, "dac bd"),
+    city!("kathmandu", "加德满都", "Kathmandu", "尼泊尔", "Nepal", Asia, 345, None, "ktm np"),
+    city!("colombo", "科伦坡", "Colombo", "斯里兰卡", "Sri Lanka", Asia, 330, None, "cmb lk 可倫坡"),
+
+    // ── 亚洲：中东与中亚 ──
+    city!("abu_dhabi", "阿布扎比", "Abu Dhabi", "阿联酋", "UAE", Asia, 240, None, "auh uae 阿布達比"),
+    city!("riyadh", "利雅得", "Riyadh", "沙特阿拉伯", "Saudi Arabia", Asia, 180, None, "ruh sa 利雅德"),
+    city!("jeddah", "吉达", "Jeddah", "沙特阿拉伯", "Saudi Arabia", Asia, 180, None, "jed sa"),
+    city!("doha", "多哈", "Doha", "卡塔尔", "Qatar", Asia, 180, None, "doh qa 杜哈"),
+    city!("kuwait_city", "科威特城", "Kuwait City", "科威特", "Kuwait", Asia, 180, None, "kwi kw"),
+    city!("muscat", "马斯喀特", "Muscat", "阿曼", "Oman", Asia, 240, None, "mct om"),
+    city!("tehran", "德黑兰", "Tehran", "伊朗", "Iran", Asia, 210, None, "thr ir"),
+    city!("baghdad", "巴格达", "Baghdad", "伊拉克", "Iraq", Asia, 180, None, "bgw iq"),
+    city!("amman", "安曼", "Amman", "约旦", "Jordan", Asia, 180, None, "amm jo"),
+    city!("beirut", "贝鲁特", "Beirut", "黎巴嫩", "Lebanon", Asia, 120, Lebanon, "bey lb"),
+    city!("jerusalem", "耶路撒冷", "Jerusalem", "以色列", "Israel", Asia, 120, Israel, "jrs il"),
+    city!("tel_aviv", "特拉维夫", "Tel Aviv", "以色列", "Israel", Asia, 120, Israel, "tlv il"),
+    city!("istanbul", "伊斯坦布尔", "Istanbul", "土耳其", "Turkey", Asia, 180, None, "ist tr 伊斯坦堡"),
+    city!("ankara", "安卡拉", "Ankara", "土耳其", "Turkey", Asia, 180, None, "esb tr"),
+    city!("almaty", "阿拉木图", "Almaty", "哈萨克斯坦", "Kazakhstan", Asia, 300, None, "ala kz"),
+    city!("astana", "阿斯塔纳", "Astana", "哈萨克斯坦", "Kazakhstan", Asia, 300, None, "nqz kz"),
+    city!("tashkent", "塔什干", "Tashkent", "乌兹别克斯坦", "Uzbekistan", Asia, 300, None, "tas uz"),
+    city!("bishkek", "比什凯克", "Bishkek", "吉尔吉斯斯坦", "Kyrgyzstan", Asia, 360, None, "fru kg"),
+    city!("kabul", "喀布尔", "Kabul", "阿富汗", "Afghanistan", Asia, 270, None, "kbl af"),
+    city!("baku", "巴库", "Baku", "阿塞拜疆", "Azerbaijan", Asia, 240, None, "gyd az"),
+    city!("tbilisi", "第比利斯", "Tbilisi", "格鲁吉亚", "Georgia", Asia, 240, None, "tbs ge 提比里斯"),
+    city!("yerevan", "埃里温", "Yerevan", "亚美尼亚", "Armenia", Asia, 240, None, "evn am 葉里溫"),
+
+    // ── 欧洲 ──
+    city!("manchester", "曼彻斯特", "Manchester", "英国", "UK", Europe, 0, Eu, "man uk"),
+    city!("edinburgh", "爱丁堡", "Edinburgh", "英国", "UK", Europe, 0, Eu, "edi uk"),
+    city!("dublin", "都柏林", "Dublin", "爱尔兰", "Ireland", Europe, 0, Eu, "dub ie"),
+    city!("lisbon", "里斯本", "Lisbon", "葡萄牙", "Portugal", Europe, 0, Eu, "lis pt"),
+    city!("reykjavik", "雷克雅未克", "Reykjavik", "冰岛", "Iceland", Europe, 0, None, "rek kef is 雷克雅維克"),
+    city!("madrid", "马德里", "Madrid", "西班牙", "Spain", Europe, 60, Eu, "mad es"),
+    city!("barcelona", "巴塞罗那", "Barcelona", "西班牙", "Spain", Europe, 60, Eu, "bcn es 巴塞隆納"),
+    city!("lyon", "里昂", "Lyon", "法国", "France", Europe, 60, Eu, "lys fr"),
+    city!("marseille", "马赛", "Marseille", "法国", "France", Europe, 60, Eu, "mrs fr"),
+    city!("amsterdam", "阿姆斯特丹", "Amsterdam", "荷兰", "Netherlands", Europe, 60, Eu, "ams nl 荷蘭"),
+    city!("brussels", "布鲁塞尔", "Brussels", "比利时", "Belgium", Europe, 60, Eu, "bru be"),
+    city!("luxembourg", "卢森堡", "Luxembourg", "卢森堡", "Luxembourg", Europe, 60, Eu, "lux lu"),
+    city!("frankfurt", "法兰克福", "Frankfurt", "德国", "Germany", Europe, 60, Eu, "fra de"),
+    city!("munich", "慕尼黑", "Munich", "德国", "Germany", Europe, 60, Eu, "muc de"),
+    city!("hamburg", "汉堡", "Hamburg", "德国", "Germany", Europe, 60, Eu, "ham de"),
+    city!("geneva", "日内瓦", "Geneva", "瑞士", "Switzerland", Europe, 60, Eu, "gva ch"),
+    city!("vienna", "维也纳", "Vienna", "奥地利", "Austria", Europe, 60, Eu, "vie at 維也納"),
+    city!("rome", "罗马", "Rome", "意大利", "Italy", Europe, 60, Eu, "rom fco it 義大利"),
+    city!("milan", "米兰", "Milan", "意大利", "Italy", Europe, 60, Eu, "mil mxp it"),
+    city!("venice", "威尼斯", "Venice", "意大利", "Italy", Europe, 60, Eu, "vce it"),
+    city!("prague", "布拉格", "Prague", "捷克", "Czechia", Europe, 60, Eu, "prg cz"),
+    city!("warsaw", "华沙", "Warsaw", "波兰", "Poland", Europe, 60, Eu, "waw pl"),
+    city!("budapest", "布达佩斯", "Budapest", "匈牙利", "Hungary", Europe, 60, Eu, "bud hu"),
+    city!("belgrade", "贝尔格莱德", "Belgrade", "塞尔维亚", "Serbia", Europe, 60, Eu, "beg rs"),
+    city!("zagreb", "萨格勒布", "Zagreb", "克罗地亚", "Croatia", Europe, 60, Eu, "zag hr"),
+    city!("stockholm", "斯德哥尔摩", "Stockholm", "瑞典", "Sweden", Europe, 60, Eu, "sto arn se"),
+    city!("oslo", "奥斯陆", "Oslo", "挪威", "Norway", Europe, 60, Eu, "osl no"),
+    city!("copenhagen", "哥本哈根", "Copenhagen", "丹麦", "Denmark", Europe, 60, Eu, "cph dk"),
+    city!("helsinki", "赫尔辛基", "Helsinki", "芬兰", "Finland", Europe, 120, Eu, "hel fi"),
+    city!("tallinn", "塔林", "Tallinn", "爱沙尼亚", "Estonia", Europe, 120, Eu, "tll ee"),
+    city!("riga", "里加", "Riga", "拉脱维亚", "Latvia", Europe, 120, Eu, "rix lv"),
+    city!("athens", "雅典", "Athens", "希腊", "Greece", Europe, 120, Eu, "ath gr"),
+    city!("bucharest", "布加勒斯特", "Bucharest", "罗马尼亚", "Romania", Europe, 120, Eu, "otp ro"),
+    city!("sofia", "索非亚", "Sofia", "保加利亚", "Bulgaria", Europe, 120, Eu, "sof bg 索菲亞"),
+    city!("kyiv", "基辅", "Kyiv", "乌克兰", "Ukraine", Europe, 120, Eu, "iev kiev ua"),
+    city!("minsk", "明斯克", "Minsk", "白俄罗斯", "Belarus", Europe, 180, None, "msq by"),
+    city!("saint_petersburg", "圣彼得堡", "Saint Petersburg", "俄罗斯", "Russia", Europe, 180, None, "led spb ru"),
+    // ── 俄罗斯亚洲区（按地理分入亚洲） ──
+    city!("yekaterinburg", "叶卡捷琳堡", "Yekaterinburg", "俄罗斯", "Russia", Asia, 300, None, "svx ru"),
+    city!("novosibirsk", "新西伯利亚", "Novosibirsk", "俄罗斯", "Russia", Asia, 420, None, "ovb ru"),
+    city!("vladivostok", "海参崴", "Vladivostok", "俄罗斯", "Russia", Asia, 600, None, "vvo ru 符拉迪沃斯托克"),
+
+    // ── 美洲：北美与拉丁美洲 ──
+    city!("washington_dc", "华盛顿", "Washington, D.C.", "美国", "USA", Americas, -300, Us, "dc iad us"),
+    city!("boston", "波士顿", "Boston", "美国", "USA", Americas, -300, Us, "bos us"),
+    city!("miami", "迈阿密", "Miami", "美国", "USA", Americas, -300, Us, "mia us"),
+    city!("atlanta", "亚特兰大", "Atlanta", "美国", "USA", Americas, -300, Us, "atl us"),
+    city!("detroit", "底特律", "Detroit", "美国", "USA", Americas, -300, Us, "dtw us"),
+    city!("houston", "休斯敦", "Houston", "美国", "USA", Americas, -360, Us, "iah us 休士頓"),
+    city!("dallas", "达拉斯", "Dallas", "美国", "USA", Americas, -360, Us, "dfw us"),
+    city!("austin", "奥斯汀", "Austin", "美国", "USA", Americas, -360, Us, "aus us"),
+    city!("minneapolis", "明尼阿波利斯", "Minneapolis", "美国", "USA", Americas, -360, Us, "msp us"),
+    city!("denver", "丹佛", "Denver", "美国", "USA", Americas, -420, Us, "den us mst"),
+    city!("salt_lake_city", "盐湖城", "Salt Lake City", "美国", "USA", Americas, -420, Us, "slc us"),
+    city!("phoenix", "凤凰城", "Phoenix", "美国", "USA", Americas, -420, None, "phx arizona us"),
+    city!("seattle", "西雅图", "Seattle", "美国", "USA", Americas, -480, Us, "sea us"),
+    city!("san_jose", "圣何塞", "San Jose", "美国", "USA", Americas, -480, Us, "sjc silicon valley us 聖荷西"),
+    city!("las_vegas", "拉斯维加斯", "Las Vegas", "美国", "USA", Americas, -480, Us, "las vegas us"),
+    city!("san_diego", "圣迭戈", "San Diego", "美国", "USA", Americas, -480, Us, "san us 聖地牙哥"),
+    city!("anchorage", "安克雷奇", "Anchorage", "美国阿拉斯加", "USA (Alaska)", Americas, -540, Us, "anc alaska us 安克拉治"),
+    city!("montreal", "蒙特利尔", "Montreal", "加拿大", "Canada", Americas, -300, Us, "yul ca 蒙特婁"),
+    city!("ottawa", "渥太华", "Ottawa", "加拿大", "Canada", Americas, -300, Us, "yow ca"),
+    city!("winnipeg", "温尼伯", "Winnipeg", "加拿大", "Canada", Americas, -360, Us, "ywg ca"),
+    city!("calgary", "卡尔加里", "Calgary", "加拿大", "Canada", Americas, -420, Us, "yyc ca 卡加利"),
+    city!("edmonton", "埃德蒙顿", "Edmonton", "加拿大", "Canada", Americas, -420, Us, "yeg ca 艾德蒙頓"),
+    city!("halifax", "哈利法克斯", "Halifax", "加拿大", "Canada", Americas, -240, Us, "yhz ca"),
+    city!("st_johns", "圣约翰斯", "St. John's", "加拿大", "Canada", Americas, -210, Us, "yyt newfoundland ca"),
+    city!("mexico_city", "墨西哥城", "Mexico City", "墨西哥", "Mexico", Americas, -360, None, "mex cdmx mx"),
+    city!("cancun", "坎昆", "Cancun", "墨西哥", "Mexico", Americas, -300, None, "cun mx"),
+    city!("guadalajara", "瓜达拉哈拉", "Guadalajara", "墨西哥", "Mexico", Americas, -360, None, "gdl mx"),
+    city!("havana", "哈瓦那", "Havana", "古巴", "Cuba", Americas, -300, Cuba, "hav cu"),
+    city!("panama_city", "巴拿马城", "Panama City", "巴拿马", "Panama", Americas, -300, None, "pty pa"),
+    city!("san_juan", "圣胡安", "San Juan", "波多黎各", "Puerto Rico", Americas, -240, None, "sju pr"),
+    city!("bogota", "波哥大", "Bogota", "哥伦比亚", "Colombia", Americas, -300, None, "bog co"),
+    city!("lima", "利马", "Lima", "秘鲁", "Peru", Americas, -300, None, "lim pe"),
+    city!("quito", "基多", "Quito", "厄瓜多尔", "Ecuador", Americas, -300, None, "uio ec"),
+    city!("caracas", "加拉加斯", "Caracas", "委内瑞拉", "Venezuela", Americas, -240, None, "ccs ve 卡拉卡斯"),
+    city!("santiago", "圣地亚哥", "Santiago", "智利", "Chile", Americas, -240, Chile, "scl cl 聖地牙哥"),
+    city!("buenos_aires", "布宜诺斯艾利斯", "Buenos Aires", "阿根廷", "Argentina", Americas, -180, None, "eze bue ar"),
+    city!("montevideo", "蒙得维的亚", "Montevideo", "乌拉圭", "Uruguay", Americas, -180, None, "mvd uy 蒙特維多"),
+    city!("rio_de_janeiro", "里约热内卢", "Rio de Janeiro", "巴西", "Brazil", Americas, -180, None, "gig rio br"),
+
+    // ── 大洋洲与太平洋 ──
+    city!("brisbane", "布里斯班", "Brisbane", "澳大利亚", "Australia", Oceania, 600, None, "bne au 布里斯本"),
+    city!("perth", "珀斯", "Perth", "澳大利亚", "Australia", Oceania, 480, None, "per au 伯斯"),
+    city!("adelaide", "阿德莱德", "Adelaide", "澳大利亚", "Australia", Oceania, 570, Au, "adl au 阿德雷德"),
+    city!("canberra", "堪培拉", "Canberra", "澳大利亚", "Australia", Oceania, 600, Au, "cbr au 坎培拉"),
+    city!("darwin", "达尔文", "Darwin", "澳大利亚", "Australia", Oceania, 570, None, "drw au"),
+    city!("hobart", "霍巴特", "Hobart", "澳大利亚", "Australia", Oceania, 600, Au, "hba au 荷巴特"),
+    city!("wellington", "惠灵顿", "Wellington", "新西兰", "New Zealand", Oceania, 720, Nz, "wlg nz 威靈頓"),
+    city!("christchurch", "基督城", "Christchurch", "新西兰", "New Zealand", Oceania, 720, Nz, "chc nz"),
+    city!("suva", "苏瓦", "Suva", "斐济", "Fiji", Oceania, 720, None, "suv fj"),
+    city!("guam", "关岛", "Guam", "关岛", "Guam", Oceania, 600, None, "gum gu"),
+
+    // ── 非洲 ──
+    city!("johannesburg", "约翰内斯堡", "Johannesburg", "南非", "South Africa", Africa, 120, None, "jnb za 約翰尼斯堡"),
+    city!("cape_town", "开普敦", "Cape Town", "南非", "South Africa", Africa, 120, None, "cpt za"),
+    city!("lagos", "拉各斯", "Lagos", "尼日利亚", "Nigeria", Africa, 60, None, "los ng 拉哥斯"),
+    city!("accra", "阿克拉", "Accra", "加纳", "Ghana", Africa, 0, None, "acc gh"),
+    city!("nairobi", "内罗毕", "Nairobi", "肯尼亚", "Kenya", Africa, 180, None, "nbo ke 奈洛比"),
+    city!("addis_ababa", "亚的斯亚贝巴", "Addis Ababa", "埃塞俄比亚", "Ethiopia", Africa, 180, None, "add et 阿迪斯阿貝巴"),
+    // 注：静态规则不含摩洛哥每年斋月临时回拨至 UTC+0
+    city!("casablanca", "卡萨布兰卡", "Casablanca", "摩洛哥", "Morocco", Africa, 60, None, "cmn ma"),
+    city!("algiers", "阿尔及尔", "Algiers", "阿尔及利亚", "Algeria", Africa, 60, None, "alg dz"),
+    city!("tunis", "突尼斯", "Tunis", "突尼斯", "Tunisia", Africa, 60, None, "tun tn"),
+    city!("dakar", "达喀尔", "Dakar", "塞内加尔", "Senegal", Africa, 0, None, "dkr sn"),
+    city!("kinshasa", "金沙萨", "Kinshasa", "刚果（金）", "DR Congo", Africa, 60, None, "fih cd 金夏沙"),
+    city!("port_louis", "路易港", "Port Louis", "毛里求斯", "Mauritius", Africa, 240, None, "mru mu 模里西斯"),
 ];
 
 pub fn find_world_city(id: &str) -> Option<&'static WorldCityDef> {
     WORLD_CITY_CATALOG.iter().find(|c| c.id == id)
+}
+
+pub fn format_utc_offset(offset_min: i32) -> String {
+    let (sign, abs) = (if offset_min < 0 { '-' } else { '+' }, offset_min.abs());
+    if abs % 60 == 0 { format!("UTC{sign}{}", abs / 60) } else { format!("UTC{sign}{}:{:02}", abs / 60, abs % 60) }
+}
+
+pub fn current_city_utc_offset_label(def: &WorldCityDef) -> String {
+    format_utc_offset(def.current_offset_min(read_system_and_local_time().0))
+}
+
+fn normalize_utc_query(s: &str) -> String {
+    let Some(sign) = s.chars().next().filter(|&c| c == '+' || c == '-') else { return s.to_string() };
+    let rest = &s[1..];
+    if let Some((hs, ms)) = rest.split_once(':') {
+        if let (Ok(h), Ok(m)) = (hs.parse::<u32>(), ms.parse::<u32>()) {
+            if h <= 14 && m < 60 {
+                let sgn = if h == 0 && m == 0 { '+' } else { sign };
+                return if m == 0 { format!("{sgn}{h}") } else { format!("{sgn}{h}:{m:02}") };
+            }
+        }
+    } else if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(h) = rest.parse::<u32>() {
+            if h <= 14 { return format!("{}{h}", if h == 0 { '+' } else { sign }); }
+        }
+    }
+    s.to_string()
+}
+
+/// 按地区与关键字检索城市，支持简/繁体中文、英文、国家、多词/繁体别名与当前/标准 UTC 偏移（如 `+08`、`-4:00`）。
+pub fn search_world_cities(query: &str, region: WorldRegion, limit: usize) -> Vec<&'static WorldCityDef> {
+    search_world_cities_at(query, region, limit, read_system_and_local_time().0)
+}
+
+fn search_world_cities_at(query: &str, region: WorldRegion, limit: usize, utc_st: SYSTEMTIME) -> Vec<&'static WorldCityDef> {
+    let q = query.trim();
+    if q.is_empty() {
+        return WORLD_CITY_CATALOG.iter().filter(|c| region.matches(c.region)).take(limit).collect();
+    }
+    let ql = q.to_ascii_lowercase();
+    let q_utc = normalize_utc_query(ql.strip_prefix("utc").or_else(|| ql.strip_prefix("gmt")).unwrap_or(&ql).trim());
+    let mut scored: Vec<(u8, usize, &'static WorldCityDef)> = WORLD_CITY_CATALOG
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| region.matches(c.region))
+        .filter_map(|(i, c)| {
+            let r = match_city_rank(c, q, &ql, &q_utc, utc_st);
+            (r > 0).then_some((r, i, c))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, _, c)| c).collect()
+}
+
+fn match_city_rank(c: &WorldCityDef, q: &str, ql: &str, q_utc: &str, utc_st: SYSTEMTIME) -> u8 {
+    let (en, trad) = (c.name_en.to_ascii_lowercase(), crate::i18n::to_zh_tw(c.name_zh));
+    if c.name_zh == q || trad.as_ref() == q || en == ql || c.id == ql { return 100; }
+    if c.name_zh.starts_with(q) || trad.starts_with(q) || en.starts_with(ql) { return 85; }
+    if c.name_zh.contains(q) || trad.contains(q) || en.contains(ql) { return 70; }
+    for tok in c.aliases.split_ascii_whitespace() {
+        let tt = crate::i18n::to_zh_tw(tok);
+        if tok.eq_ignore_ascii_case(q) || tok == q || tt.as_ref() == q { return 80; }
+        if tok.to_ascii_lowercase().starts_with(ql) || tok.contains(q) || tt.contains(q) { return 62; }
+    }
+    if c.aliases.to_ascii_lowercase().contains(ql) || crate::i18n::to_zh_tw(c.aliases).contains(q) { return 66; }
+    if c.country_zh.contains(q) || crate::i18n::to_zh_tw(c.country_zh).contains(q) || c.country_en.to_ascii_lowercase().contains(ql) {
+        return 50;
+    }
+    if q_utc.starts_with(['+', '-']) {
+        let cur = format_utc_offset(c.current_offset_min(utc_st));
+        let std_o = format_utc_offset(c.std_offset_min);
+        let (ct, st) = (cur.strip_prefix("UTC").unwrap_or(&cur), std_o.strip_prefix("UTC").unwrap_or(&std_o));
+        if ct == q_utc { return 48; }
+        if st == q_utc { return 45; }
+        if ct.starts_with(q_utc) || st.starts_with(q_utc) { return 35; }
+    }
+    0
 }
 
 pub fn local_city_name_from_offset(offset_min: i32) -> &'static str {
@@ -173,6 +479,9 @@ pub struct AlarmItem {
     pub repeat_mask: u8,
     #[serde(default)]
     pub label: String,
+    /// 可选单闹钟铃声覆盖；None 表示跟随全局闹钟铃声设置
+    #[serde(default)]
+    pub ringtone: Option<AlarmRingtone>,
 }
 
 fn default_true() -> bool {
@@ -227,10 +536,15 @@ impl AlarmItem {
 pub struct WorldClockEntry {
     pub id: &'static str,
     pub name_zh: &'static str,
+    pub name_en: &'static str,
     pub hour: u8,
     pub minute: u8,
     pub is_daytime: bool,
     pub relative_text: String,
+}
+
+impl WorldClockEntry {
+    #[inline] pub fn display_name(&self) -> &'static str { crate::i18n::pick(self.name_zh, self.name_en) }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -248,14 +562,23 @@ pub enum RingingKind {
     PomodoroBreakDone,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockSoundCommand {
+    Start {
+        ringtone_override: Option<AlarmRingtone>,
+    },
+    Stop,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClockRingingAlert {
     pub kind: RingingKind,
     pub alarm_id: Option<u64>,
+    pub ringtone_override: Option<AlarmRingtone>,
     pub title: String,
     pub detail: String,
     pub started_at: Instant,
-    pub last_chime_at: Instant,
+    pub sound_playing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -303,6 +626,7 @@ pub struct ClockSnapshot {
 struct SnoozedAlarm {
     alarm_id: u64,
     label: String,
+    ringtone_override: Option<AlarmRingtone>,
     fire_at: Instant,
 }
 
@@ -327,7 +651,7 @@ pub struct ClockService {
     snoozed: Vec<SnoozedAlarm>,
     ringing: Option<ClockRingingAlert>,
     // Pending side-effects for IslandWindow/main
-    pending_chime: bool,
+    pending_sound_cmd: Option<ClockSoundCommand>,
     pending_toast: Option<(String, String)>,
     pending_disable_alarm_ids: Vec<u64>,
     // Sync throttle
@@ -361,7 +685,7 @@ impl ClockService {
             last_alarm_fired: Vec::new(),
             snoozed: Vec::new(),
             ringing: None,
-            pending_chime: false,
+            pending_sound_cmd: None,
             pending_toast: None,
             pending_disable_alarm_ids: Vec::new(),
             last_sec_stamp: u32::MAX,
@@ -389,8 +713,8 @@ impl ClockService {
         false
     }
 
-    pub fn take_pending_chime(&mut self) -> bool {
-        std::mem::take(&mut self.pending_chime)
+    pub fn take_pending_sound_cmd(&mut self) -> Option<ClockSoundCommand> {
+        self.pending_sound_cmd.take()
     }
 
     pub fn take_pending_toast(&mut self) -> Option<(String, String)> {
@@ -555,6 +879,7 @@ impl ClockService {
 
     pub fn stop_ringing(&mut self) {
         if let Some(alert) = self.ringing.take() {
+            self.pending_sound_cmd = Some(ClockSoundCommand::Stop);
             if alert.kind == RingingKind::Timer && self.countdown_rem_ms == 0 {
                 self.countdown_rem_ms = self.countdown_total_ms;
             }
@@ -564,10 +889,12 @@ impl ClockService {
 
     pub fn snooze_ringing(&mut self) {
         if let Some(alert) = self.ringing.take() {
+            self.pending_sound_cmd = Some(ClockSoundCommand::Stop);
             if let Some(aid) = alert.alarm_id {
                 self.snoozed.push(SnoozedAlarm {
                     alarm_id: aid,
                     label: alert.title,
+                    ringtone_override: alert.ringtone_override,
                     fire_at: Instant::now() + Duration::from_secs(5 * 60),
                 });
             }
@@ -655,6 +982,7 @@ impl ClockService {
                     self.trigger_ringing(
                         RingingKind::Timer,
                         None,
+                        None,
                         "计时结束".to_string(),
                         if crate::i18n::is_english() {
                             format!("{} timer done", format_duration_brief(self.countdown_total_ms))
@@ -685,6 +1013,7 @@ impl ClockService {
                             self.trigger_ringing(
                                 RingingKind::PomodoroFocusDone,
                                 None,
+                                None,
                                 "专注完成".to_string(),
                                 if crate::i18n::is_english() {
                                     format!("Focus #{} done · {}", self.pomo_completed_today, crate::i18n::tr(next_phase.label_zh()))
@@ -704,6 +1033,7 @@ impl ClockService {
                             }
                             self.trigger_ringing(
                                 RingingKind::PomodoroBreakDone,
+                                None,
                                 None,
                                 "休息结束".to_string(),
                                 "准备开始下一轮专注".to_string(),
@@ -725,6 +1055,7 @@ impl ClockService {
             self.trigger_ringing(
                 RingingKind::Alarm,
                 Some(sn.alarm_id),
+                sn.ringtone_override,
                 sn.label,
                 if crate::i18n::is_english() {
                     format!("{:02}:{:02} Snoozed", local_st.wHour, local_st.wMinute)
@@ -769,6 +1100,7 @@ impl ClockService {
             self.trigger_ringing(
                 RingingKind::Alarm,
                 Some(alarm.id),
+                alarm.ringtone,
                 title,
                 if crate::i18n::is_english() {
                     format!("{} Ringing", alarm.time_text())
@@ -780,14 +1112,15 @@ impl ClockService {
             break;
         }
 
-        // 4. Periodic chime & auto-silence after 60s while ringing
+        // 4. Auto-silence after 60s or when user mutes alarm sound mid-ringing
         if let Some(alert) = &mut self.ringing {
             if now.saturating_duration_since(alert.started_at) >= Duration::from_secs(60) {
                 self.ringing = None;
+                self.pending_sound_cmd = Some(ClockSoundCommand::Stop);
                 changed = true;
-            } else if alarm_sound && now.saturating_duration_since(alert.last_chime_at) >= Duration::from_millis(3200) {
-                alert.last_chime_at = now;
-                self.pending_chime = true;
+            } else if !alarm_sound && alert.sound_playing {
+                alert.sound_playing = false;
+                self.pending_sound_cmd = Some(ClockSoundCommand::Stop);
             }
         }
 
@@ -809,22 +1142,24 @@ impl ClockService {
         &mut self,
         kind: RingingKind,
         alarm_id: Option<u64>,
+        ringtone_override: Option<AlarmRingtone>,
         title: String,
         detail: String,
         alarm_sound: bool,
     ) {
         let now = Instant::now();
         if alarm_sound {
-            self.pending_chime = true;
+            self.pending_sound_cmd = Some(ClockSoundCommand::Start { ringtone_override });
         }
         self.pending_toast = Some((title.clone(), detail.clone()));
         self.ringing = Some(ClockRingingAlert {
             kind,
             alarm_id,
+            ringtone_override,
             title,
             detail,
             started_at: now,
-            last_chime_at: now,
+            sound_playing: alarm_sound,
         });
     }
 
@@ -946,7 +1281,7 @@ impl ClockService {
                     None
                 };
                 let primary_label = if let Some(entry) = default_entry {
-                    format!("{} {:02}:{:02}", crate::i18n::tr(entry.name_zh), entry.hour, entry.minute)
+                    format!("{} {:02}:{:02}", crate::i18n::tr(entry.display_name()), entry.hour, entry.minute)
                 } else {
                     let local_city = crate::i18n::tr(local_city_name_from_offset(local_offset_min));
                     format!("{} {:02}:{:02}", local_city, local_st.wHour, local_st.wMinute)
@@ -959,7 +1294,7 @@ impl ClockService {
                         if let Some(sec_e) = second_entry {
                             (
                                 primary_label,
-                                format!("{} {:02}:{:02}", sec_e.name_zh, sec_e.hour, sec_e.minute),
+                                format!("{} {:02}:{:02}", crate::i18n::tr(sec_e.display_name()), sec_e.hour, sec_e.minute),
                                 String::new(),
                                 None,
                                 ClockCompactAccent::Neutral,
@@ -1119,14 +1454,17 @@ fn weekday_of_civil(y: i32, m: u32, d: u32) -> u32 {
     (days_from_civil(y, m, d) + 4).rem_euclid(7) as u32
 }
 
-fn nth_sunday_of_month(y: i32, m: u32, nth: u32) -> u32 {
+fn nth_weekday_of_month(y: i32, m: u32, target_wd: u32, nth: u32) -> u32 {
     let first_wd = weekday_of_civil(y, m, 1);
-    let first_sun = 1 + (7 - first_wd) % 7;
-    first_sun + (nth - 1) * 7
+    1 + (target_wd + 7 - first_wd) % 7 + (nth - 1) * 7
 }
 
-fn last_sunday_of_month(y: i32, m: u32) -> u32 {
-    let dim = match m {
+fn nth_sunday_of_month(y: i32, m: u32, nth: u32) -> u32 {
+    nth_weekday_of_month(y, m, 0, nth)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 => {
@@ -1137,9 +1475,17 @@ fn last_sunday_of_month(y: i32, m: u32) -> u32 {
             }
         }
         _ => 30,
-    };
+    }
+}
+
+fn last_weekday_of_month(y: i32, m: u32, target_wd: u32) -> u32 {
+    let dim = days_in_month(y, m);
     let last_wd = weekday_of_civil(y, m, dim);
-    dim - last_wd
+    dim - (last_wd + 7 - target_wd) % 7
+}
+
+fn last_sunday_of_month(y: i32, m: u32) -> u32 {
+    last_weekday_of_month(y, m, 0)
 }
 
 fn is_dst_active_utc(rule: DstRule, std_offset_min: i32, utc_st: SYSTEMTIME) -> bool {
@@ -1181,6 +1527,37 @@ fn is_dst_active_utc(rule: DstRule, std_offset_min: i32, utc_st: SYSTEMTIME) -> 
             let start = to_year_min(9, last_sunday_of_month(y, 9), 2) - i64::from(std_offset_min);
             utc_min_of_year < end || utc_min_of_year >= start
         }
+        DstRule::Egypt => {
+            // 4月最后一个周五 00:00 本地标准时 -> 10月最后一个周四 24:00 本地夏令时
+            let start = to_year_min(4, last_weekday_of_month(y, 4, 5), 0) - i64::from(std_offset_min);
+            let end = to_year_min(10, last_weekday_of_month(y, 10, 4), 24) - i64::from(std_offset_min + 60);
+            utc_min_of_year >= start && utc_min_of_year < end
+        }
+        DstRule::Israel => {
+            // 3月最后一个周日前的周五 02:00 本地标准时 -> 10月最后一个周日 02:00 本地夏令时
+            let fri_before_last_sun = last_sunday_of_month(y, 3).saturating_sub(2);
+            let start = to_year_min(3, fri_before_last_sun, 2) - i64::from(std_offset_min);
+            let end = to_year_min(10, last_sunday_of_month(y, 10), 2) - i64::from(std_offset_min + 60);
+            utc_min_of_year >= start && utc_min_of_year < end
+        }
+        DstRule::Chile => {
+            // 南半球：9月首个周六 24:00 本地标准时 -> 4月首个周六 24:00 本地夏令时
+            let end = to_year_min(4, nth_weekday_of_month(y, 4, 6, 1), 24) - i64::from(std_offset_min + 60);
+            let start = to_year_min(9, nth_weekday_of_month(y, 9, 6, 1), 24) - i64::from(std_offset_min);
+            utc_min_of_year < end || utc_min_of_year >= start
+        }
+        DstRule::Lebanon => {
+            // 3月最后一个周日 00:00 本地标准时 -> 10月最后一个周日 00:00 本地夏令时
+            let start = to_year_min(3, last_sunday_of_month(y, 3), 0) - i64::from(std_offset_min);
+            let end = to_year_min(10, last_sunday_of_month(y, 10), 0) - i64::from(std_offset_min + 60);
+            utc_min_of_year >= start && utc_min_of_year < end
+        }
+        DstRule::Cuba => {
+            // 3月第二个周日 00:00 本地标准时 -> 11月第一个周日 01:00 本地夏令时
+            let start = to_year_min(3, nth_sunday_of_month(y, 3, 2), 0) - i64::from(std_offset_min);
+            let end = to_year_min(11, nth_sunday_of_month(y, 11, 1), 1) - i64::from(std_offset_min + 60);
+            utc_min_of_year >= start && utc_min_of_year < end
+        }
     }
 }
 
@@ -1190,8 +1567,7 @@ fn compute_world_clock(
     local_st: SYSTEMTIME,
     local_offset_min: i32,
 ) -> WorldClockEntry {
-    let dst_bonus = if is_dst_active_utc(def.dst, def.std_offset_min, utc_st) { 60 } else { 0 };
-    let city_offset_min = def.std_offset_min + dst_bonus;
+    let city_offset_min = def.current_offset_min(utc_st);
     let utc_total_min = days_from_civil(i32::from(utc_st.wYear), u32::from(utc_st.wMonth), u32::from(utc_st.wDay)) * 1440
         + i64::from(utc_st.wHour) * 60
         + i64::from(utc_st.wMinute);
@@ -1210,38 +1586,38 @@ fn compute_world_clock(
     };
 
     let diff_min = city_offset_min - local_offset_min;
-    let relative_text = if crate::i18n::is_english() {
-        let day_en = crate::i18n::tr(day_word);
-        if diff_min == 0 {
-            format!("{day_en}, same TZ")
-        } else {
-            let sign = if diff_min > 0 { "+" } else { "-" };
-            let abs = diff_min.abs();
-            if abs % 60 == 0 {
-                format!("{day_en} {sign}{}h", abs / 60)
-            } else {
-                format!("{day_en} {sign}{}.{}h", abs / 60, (abs % 60) * 10 / 60)
-            }
-        }
-    } else if diff_min == 0 {
-        format!("{} 同区", day_word)
-    } else {
-        let sign = if diff_min > 0 { "+" } else { "-" };
-        let abs = diff_min.abs();
-        if abs % 60 == 0 {
-            format!("{} {}{}小时", day_word, sign, abs / 60)
-        } else {
-            format!("{} {}{}.{}小时", day_word, sign, abs / 60, (abs % 60) * 10 / 60)
-        }
-    };
+    let relative_text = format_relative_offset(day_word, diff_min);
 
     WorldClockEntry {
         id: def.id,
         name_zh: def.name_zh,
+        name_en: def.name_en,
         hour,
         minute,
         is_daytime: (6..18).contains(&hour),
         relative_text,
+    }
+}
+
+fn format_relative_offset(day_word: &str, diff_min: i32) -> String {
+    let (en, sign, abs) = (crate::i18n::is_english(), if diff_min > 0 { '+' } else { '-' }, diff_min.abs());
+    let (h, m) = (abs / 60, abs % 60);
+    if en {
+        let d = crate::i18n::tr(day_word);
+        return match (diff_min, m) {
+            (0, _) => format!("{d}, same TZ"),
+            (_, 0) => format!("{d} {sign}{h}h"),
+            (_, 30) => format!("{d} {sign}{h}.5h"),
+            _ if h > 0 => format!("{d} {sign}{h}h{m}m"),
+            _ => format!("{d} {sign}{m}m"),
+        };
+    }
+    match (diff_min, m) {
+        (0, _) => format!("{day_word} 同区"),
+        (_, 0) => format!("{day_word} {sign}{h}小时"),
+        (_, 30) => format!("{day_word} {sign}{h}.5小时"),
+        _ if h > 0 => format!("{day_word} {sign}{h}小时{m}分"),
+        _ => format!("{day_word} {sign}{m}分"),
     }
 }
 
@@ -1341,7 +1717,15 @@ fn hash_clock_cfg(
     }
     for a in alarms {
         mix(&mut h, a.id);
-        mix(&mut h, (u64::from(a.hour) << 16) | (u64::from(a.minute) << 8) | u64::from(a.repeat_mask) | if a.enabled { 1 << 24 } else { 0 });
+        let rt_tag = a.ringtone.map_or(0u64, |r| (r.to_index() as u64) + 1);
+        mix(
+            &mut h,
+            (rt_tag << 25)
+                | (u64::from(a.hour) << 16)
+                | (u64::from(a.minute) << 8)
+                | u64::from(a.repeat_mask)
+                | if a.enabled { 1 << 24 } else { 0 },
+        );
         for &b in a.label.as_bytes() {
             mix(&mut h, u64::from(b));
         }
@@ -1352,6 +1736,31 @@ fn hash_clock_cfg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn world_city_catalog_search_and_ringing_commands() {
+        assert!(WORLD_CITY_CATALOG.len() >= 140);
+        let mut seen = HashSet::new();
+        for c in WORLD_CITY_CATALOG {
+            assert!(seen.insert(c.id) && !c.name_zh.is_empty() && !c.name_en.is_empty());
+            assert!((-720..=840).contains(&c.std_offset_min) && c.region != WorldRegion::All);
+        }
+        for legacy in ["beijing", "tokyo", "seoul", "singapore", "bangkok", "dubai", "mumbai", "sydney", "auckland", "london", "paris", "berlin", "zurich", "moscow", "new_york", "los_angeles", "chicago", "toronto", "vancouver", "sao_paulo", "cairo", "honolulu"] {
+            assert!(find_world_city(legacy).is_some(), "missing legacy {legacy}");
+        }
+        for reg in [WorldRegion::Asia, WorldRegion::Europe, WorldRegion::Americas, WorldRegion::Oceania, WorldRegion::Africa] {
+            assert!(WORLD_CITY_CATALOG.iter().filter(|c| c.region == reg).count() >= 10);
+        }
+        for (q, reg, expect) in [("旧金山", WorldRegion::All, "san_francisco"), ("雪梨", WorldRegion::All, "sydney"), ("東京", WorldRegion::All, "tokyo"), ("nyc", WorldRegion::Americas, "new_york"), ("+5:45", WorldRegion::Asia, "kathmandu")] {
+            assert_eq!(search_world_cities(q, reg, 5).first().map(|c| c.id), Some(expect));
+        }
+        let mut svc = ClockService::new();
+        svc.trigger_ringing(RingingKind::Alarm, Some(42), Some(AlarmRingtone::Classic), "起床".into(), "07:00 响铃中".into(), true);
+        assert_eq!(svc.take_pending_sound_cmd(), Some(ClockSoundCommand::Start { ringtone_override: Some(AlarmRingtone::Classic) }));
+        svc.stop_ringing();
+        assert_eq!(svc.take_pending_sound_cmd(), Some(ClockSoundCommand::Stop));
+    }
 
     #[test]
     fn world_clock_dst_and_relative_offset_are_accurate() {
@@ -1385,6 +1794,36 @@ mod tests {
         assert_eq!((tk.hour, tk.minute), (21, 0));
         assert!(!tk.is_daytime);
         assert_eq!(tk.relative_text, "今天 +1小时");
+
+        // 开罗（7 月夏令时 UTC+3）与加德满都（+5:45 相对北京 -2h15m）
+        let cairo = find_world_city("cairo").unwrap();
+        let cai = compute_world_clock(cairo, utc_summer, local_bj, 480);
+        assert_eq!((cai.hour, cai.minute), (15, 0));
+
+        let ktm = find_world_city("kathmandu").unwrap();
+        let ktm_e = compute_world_clock(ktm, utc_summer, local_bj, 480);
+        assert_eq!((ktm_e.hour, ktm_e.minute), (17, 45));
+        assert_eq!(ktm_e.relative_text, "今天 -2小时15分");
+
+        // 智利南半球夏令时（含 9/1、4/1 恰为周日的 2024/2029 边界：首个周六 24:00）
+        let scl = find_world_city("santiago").unwrap();
+        let st = |y, m, d, h| SYSTEMTIME { wYear: y, wMonth: m, wDay: d, wHour: h, ..Default::default() };
+        assert_eq!(scl.current_offset_min(st(2026, 1, 15, 12)), -180);
+        assert_eq!(scl.current_offset_min(utc_summer), -240);
+        assert_eq!(scl.current_offset_min(st(2024, 9, 1, 12)), -240);
+        assert_eq!(scl.current_offset_min(st(2024, 9, 8, 5)), -180);
+        assert_eq!(scl.current_offset_min(st(2029, 4, 1, 12)), -180);
+        assert_eq!(scl.current_offset_min(st(2029, 4, 8, 4)), -240);
+
+        // 黎巴嫩与古巴专属切换时刻 + 多词/繁体别名/补零与夏令时 UTC 搜索
+        let bey = find_world_city("beirut").unwrap();
+        assert_eq!(bey.current_offset_min(st(2026, 3, 28, 22)), 180);
+        let hav = find_world_city("havana").unwrap();
+        assert_eq!(hav.current_offset_min(st(2026, 3, 8, 5)), -240);
+        assert_eq!(search_world_cities_at("silicon valley", WorldRegion::All, 5, utc_summer).first().map(|c| c.id), Some("san_jose"));
+        assert_eq!(search_world_cities_at("漢城", WorldRegion::Asia, 5, utc_summer).first().map(|c| c.id), Some("seoul"));
+        assert!(search_world_cities_at("+01:00", WorldRegion::Europe, 10, utc_summer).iter().any(|c| c.id == "london"));
+        assert!(search_world_cities_at("-04", WorldRegion::Americas, 10, utc_summer).iter().any(|c| c.id == "new_york"));
     }
 
     #[test]
@@ -1455,6 +1894,7 @@ mod tests {
             enabled: true,
             repeat_mask: 0x1F,
             label: "起床".to_string(),
+            ringtone: Some(AlarmRingtone::Radar),
         };
         assert_eq!(a.repeat_summary(), "工作日");
         let local = SYSTEMTIME {
