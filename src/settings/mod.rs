@@ -90,6 +90,13 @@ const RAIL_INSET: f32 = 12.0;
 const RAIL_W: f32 = 168.0;
 const RAIL_ITEM_X: f32 = RAIL_INSET + 8.0;
 const RAIL_ITEM_W: f32 = RAIL_W - 16.0;
+const BRAND_ICON_CX_OFF: f32 = 18.0;
+const BRAND_ICON_CY_OFF: f32 = 30.0;
+const BRAND_ICON_SIZE: f32 = 20.0;
+const BRAND_TEXT_X_OFF: f32 = 32.0;
+const BRAND_RIGHT_PAD: f32 = 6.0;
+const BRAND_VER_GAP: f32 = 4.0;
+const BRAND_VER_PILL_H: f32 = 15.0;
 pub const SETTINGS_TELEMETRY_TIMER_ID: usize = 10;
 pub const SETTINGS_SIDEBAR_TIMER_ID: usize = 11;
 
@@ -974,6 +981,7 @@ pub enum ResetField {
     ToastCometBorder,
     ToastSound,
     ToastVolume,
+    SeasonalDecor,
     PerformanceMode,
     BlurStrength,
     GlassOpacity,
@@ -1083,6 +1091,9 @@ impl ResetField {
             }
             Self::ToastSound => cfg.toast_sound != def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent != def.toast_volume_percent,
+            Self::SeasonalDecor => {
+                !cfg.performance_mode && cfg.seasonal_decor != def.seasonal_decor
+            }
             Self::PerformanceMode => cfg.performance_mode != def.performance_mode,
             Self::BlurStrength => cfg.blur_strength != def.blur_strength,
             Self::GlassOpacity => cfg.glass_opacity != def.glass_opacity,
@@ -1296,6 +1307,11 @@ impl ResetField {
             }
             Self::ToastSound => cfg.toast_sound = def.toast_sound,
             Self::ToastVolume => cfg.toast_volume_percent = def.toast_volume_percent,
+            Self::SeasonalDecor => {
+                if !cfg.performance_mode {
+                    cfg.seasonal_decor = def.seasonal_decor;
+                }
+            }
             Self::PerformanceMode => cfg.performance_mode = def.performance_mode,
             Self::BlurStrength => cfg.blur_strength = def.blur_strength,
             Self::GlassOpacity => cfg.glass_opacity = def.glass_opacity,
@@ -1520,6 +1536,7 @@ pub enum ControlId {
     BtnCheckUpdates,
     ToggleToastEnabled,
     ToggleToastCometBorder,
+    ToggleSeasonalDecor,
     TogglePerformanceMode,
     SliderBlur,
     SliderOpacity,
@@ -1642,13 +1659,108 @@ mod persistence_tests {
     }
 }
 
-fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 10]> {
+fn brand_version_text() -> &'static str {
+    static VER_TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VER_TEXT.get_or_init(|| match env!("CARGO_PKG_VERSION").split_once('-') {
+        Some((core, pre)) => pre
+            .strip_prefix("beta.")
+            .map(|n| format!("{core}b{n}"))
+            .or_else(|| pre.strip_prefix("alpha.").map(|n| format!("{core}a{n}")))
+            .or_else(|| pre.strip_prefix("rc.").map(|n| format!("{core}rc{n}")))
+            .unwrap_or_else(|| format!("{core}-{pre}")),
+        None => env!("CARGO_PKG_VERSION").to_owned(),
+    })
+}
+
+fn measure_single_line_width(
+    factory: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+) -> f32 {
+    let mut width = 0.0f32;
+    crate::gfx::with_utf16(text, |wide| {
+        if let Ok(layout) = unsafe { factory.CreateTextLayout(wide, fmt, 4096.0, 48.0) } {
+            let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+                width = metrics.widthIncludingTrailingWhitespace.max(metrics.width);
+            }
+        }
+    });
+    width
+}
+
+fn create_fitted_brand_format(
+    gpu: &GpuContext,
+    display: &str,
+    max_w: f32,
+) -> Result<(IDWriteTextFormat, f32)> {
+    let mut design_size = 15.0f32;
+    let mut fmt = gpu.create_text_format(
+        display,
+        design_size,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let mut measured_w = measure_single_line_width(&gpu.dwrite_factory, "Wacisland", &fmt);
+    for _ in 0..3 {
+        if measured_w <= max_w - 0.5 || design_size <= 8.5 {
+            break;
+        }
+        let next_size = (design_size * (max_w - 1.5) / measured_w).clamp(8.5, 15.0);
+        if (design_size - next_size).abs() < 0.05 {
+            break;
+        }
+        design_size = next_size;
+        fmt = gpu.create_text_format(
+            display,
+            design_size,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        measured_w = measure_single_line_width(&gpu.dwrite_factory, "Wacisland", &fmt);
+    }
+    Ok((fmt, measured_w))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BrandHeaderMetrics {
+    text_w: f32,
+    ver_x_off: f32,
+    ver_pill_w: f32,
+}
+
+fn create_settings_text_formats(
+    gpu: &GpuContext,
+) -> Result<([IDWriteTextFormat; 11], BrandHeaderMetrics)> {
     let display = windows_version().ui_display_font();
     let text = windows_version().ui_text_font();
     let make = |family, size, weight, align, ellipsis| gpu.create_text_format(
         family, size, weight, align, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, ellipsis);
-    Ok([
-        make(display, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
+    let fmt_brand_ver = make(
+        "Microsoft YaHei UI",
+        8.8,
+        DWRITE_FONT_WEIGHT_MEDIUM,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        false,
+    )?;
+    let ver_w = measure_single_line_width(&gpu.dwrite_factory, brand_version_text(), &fmt_brand_ver);
+    let ver_pill_w = (ver_w + 8.0).clamp(28.0, 44.0);
+    let brand_max_w = RAIL_W - BRAND_TEXT_X_OFF - BRAND_RIGHT_PAD - BRAND_VER_GAP - ver_pill_w;
+    let (fmt_brand, measured_brand_w) = create_fitted_brand_format(gpu, display, brand_max_w)?;
+    let brand_w = measured_brand_w.ceil().min(brand_max_w);
+    let ver_x_off = (BRAND_TEXT_X_OFF + brand_w + BRAND_VER_GAP)
+        .min(RAIL_W - BRAND_RIGHT_PAD - ver_pill_w);
+    let metrics = BrandHeaderMetrics {
+        text_w: brand_max_w,
+        ver_x_off,
+        ver_pill_w,
+    };
+    Ok(([
+        fmt_brand,
         make("Microsoft YaHei UI", 18.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
         make("Microsoft YaHei UI", 13.3, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
         make("Microsoft YaHei UI", 11.7, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
@@ -1658,7 +1770,8 @@ fn create_settings_text_formats(gpu: &GpuContext) -> Result<[IDWriteTextFormat; 
         make(display, 18.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
         make("Microsoft YaHei UI", 12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
         make("Microsoft YaHei UI", 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
-    ])
+        fmt_brand_ver,
+    ], metrics))
 }
 
 pub struct SettingsWindow {
@@ -1678,6 +1791,8 @@ pub struct SettingsWindow {
     svg: SvgIconCache,
 
     fmt_brand: IDWriteTextFormat,
+    fmt_brand_ver: IDWriteTextFormat,
+    brand_metrics: BrandHeaderMetrics,
     fmt_page_title: IDWriteTextFormat,
     fmt_row_title: IDWriteTextFormat,
     fmt_row_sub: IDWriteTextFormat,
@@ -1838,7 +1953,7 @@ impl SettingsWindow {
             let is_dark = cfg.is_dark_effective();
             let acrylic_active = apply_window_glass_frame(hwnd, is_dark, comp.has_host_backdrop);
 
-            let [
+            let ([
                 fmt_brand,
                 fmt_page_title,
                 fmt_row_title,
@@ -1849,7 +1964,8 @@ impl SettingsWindow {
                 fmt_stat_val,
                 fmt_btn,
                 fmt_input,
-            ] = create_settings_text_formats(gpu)?;
+                fmt_brand_ver,
+            ], brand_metrics) = create_settings_text_formats(gpu)?;
 
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -1869,6 +1985,8 @@ impl SettingsWindow {
                 _comp: comp,
                 svg: SvgIconCache::new(),
                 fmt_brand,
+                fmt_brand_ver,
+                brand_metrics,
                 fmt_page_title,
                 fmt_row_title,
                 fmt_row_sub,
@@ -2684,6 +2802,17 @@ impl SettingsWindow {
                 logger::info(
                     "SETTINGS",
                     &format!("Toast comet border -> {}", cfg.toast_comet_border),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleSeasonalDecor => {
+                if cfg.performance_mode {
+                    return SettingsAction::None;
+                }
+                cfg.seasonal_decor = !cfg.seasonal_decor;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Seasonal decor -> {}", cfg.seasonal_decor),
                 );
                 SettingsAction::ConfigChanged
             }
@@ -3631,7 +3760,7 @@ impl SettingsWindow {
         if self.font_gen == gen {
             return;
         }
-        if let Ok([
+        if let Ok(([
             fmt_brand,
             fmt_page_title,
             fmt_row_title,
@@ -3642,10 +3771,13 @@ impl SettingsWindow {
             fmt_stat_val,
             fmt_btn,
             fmt_input,
-        ]) = create_settings_text_formats(gpu)
+            fmt_brand_ver,
+        ], brand_metrics)) = create_settings_text_formats(gpu)
         {
             self.font_gen = gen;
             self.fmt_brand = fmt_brand;
+            self.fmt_brand_ver = fmt_brand_ver;
+            self.brand_metrics = brand_metrics;
             self.fmt_page_title = fmt_page_title;
             self.fmt_row_title = fmt_row_title;
             self.fmt_row_sub = fmt_row_sub;
@@ -3775,26 +3907,42 @@ impl SettingsWindow {
                 rect: Rect { x: 0.0, y: 0.0, w: SETTINGS_W_DIP - 80.0, h: 44.0 },
             });
 
-            let brand_cy = rail.y + 30.0;
-            self.svg.draw(&self.dc, IconKind::Brand, rail.x + 22.0, brand_cy, 22.0, theme.accent_hex, 1.0);
-            draw_text_s(&self.dc, "Wacisland", &self.fmt_brand, Rect { x: rail.x + 38.0, y: brand_cy - 10.0, w: 76.0, h: 20.0 }, theme.text_primary);
-            static VER_TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            let ver_text = VER_TEXT.get_or_init(|| match env!("CARGO_PKG_VERSION").split_once('-') {
-                Some((core, pre)) => pre
-                    .strip_prefix("beta.")
-                    .map(|n| format!("{core}b{n}"))
-                    .or_else(|| pre.strip_prefix("alpha.").map(|n| format!("{core}a{n}")))
-                    .or_else(|| pre.strip_prefix("rc.").map(|n| format!("{core}rc{n}")))
-                    .unwrap_or_else(|| format!("{core}-{pre}")),
-                None => env!("CARGO_PKG_VERSION").to_owned(),
-            });
-            let ver_r = if ver_text.len() > 5 {
-                Rect { x: rail.x + 114.0, y: brand_cy - 9.0, w: 48.0, h: 18.0 }
-            } else {
-                Rect { x: rail.x + 116.0, y: brand_cy - 9.0, w: 40.0, h: 18.0 }
+            let brand_cy = rail.y + BRAND_ICON_CY_OFF;
+            self.svg.draw(
+                &self.dc,
+                IconKind::Brand,
+                rail.x + BRAND_ICON_CX_OFF,
+                brand_cy,
+                BRAND_ICON_SIZE,
+                theme.accent_hex,
+                1.0,
+            );
+            draw_text_s(
+                &self.dc,
+                "Wacisland",
+                &self.fmt_brand,
+                Rect {
+                    x: rail.x + BRAND_TEXT_X_OFF,
+                    y: brand_cy - 11.0,
+                    w: self.brand_metrics.text_w,
+                    h: 22.0,
+                },
+                theme.text_primary,
+            );
+            let ver_r = Rect {
+                x: rail.x + self.brand_metrics.ver_x_off,
+                y: brand_cy - BRAND_VER_PILL_H * 0.5,
+                w: self.brand_metrics.ver_pill_w,
+                h: BRAND_VER_PILL_H,
             };
-            fill_rr(&self.dc, ver_r, 9.0, theme.pill_bg);
-            draw_text_s(&self.dc, ver_text, &self.fmt_tag, Rect { y: ver_r.y - 0.5, ..ver_r }, theme.text_muted);
+            fill_rr(&self.dc, ver_r, ver_r.h * 0.5, theme.pill_bg);
+            draw_text_s(
+                &self.dc,
+                brand_version_text(),
+                &self.fmt_brand_ver,
+                Rect { y: ver_r.y - 0.5, ..ver_r },
+                theme.text_muted,
+            );
 
             draw_text_s(&self.dc, "Wacisland", &self.fmt_row_sub, Rect { x: rail.x + 12.0, y: 120.0, w: RAIL_W - 24.0, h: 14.0 }, theme.text_muted);
 
@@ -3880,8 +4028,6 @@ impl SettingsWindow {
                 self.render_search_results(content_x, content_w, theme, cfg);
             } else { match self.active_tab {
                 SettingsTab::General => {
-                    self.max_scroll_y = 0.0;
-                    self.scroll_y = 0.0;
                     self.render_general_tab(content_x, content_w, cfg, &theme);
                 }
                 SettingsTab::Appearance => {
@@ -4274,7 +4420,79 @@ impl SettingsWindow {
         );
         let row_h = 46.0;
         let is_game_mode = cfg.fullscreen_behavior == FullscreenBehavior::GameMode;
-        let card = Rect { x: cx, y: 52.0, w: cw, h: row_h * if is_game_mode { 7.0 } else { 6.0 } };
+        let main_rows = if is_game_mode { 7.0 } else { 6.0 };
+        let toast_rows = if !cfg.toast_enabled {
+            1.0
+        } else if cfg.toast_sound == ToastSound::Mute {
+            3.0
+        } else {
+            4.0
+        };
+        let view_top = 52.0;
+        let view_bottom = SETTINGS_H_DIP - 8.0;
+        let view_h = view_bottom - view_top;
+        let content_total_h = row_h
+            + 12.0
+            + row_h * main_rows
+            + 12.0
+            + row_h
+            + 12.0
+            + row_h * toast_rows
+            + if self.general_error.is_some() { 34.0 } else { 12.0 };
+        self.max_scroll_y = (content_total_h - view_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+        let clip_rect = D2D_RECT_F {
+            left: cx - 6.0,
+            top: view_top,
+            right: SETTINGS_W_DIP,
+            bottom: SETTINGS_H_DIP,
+        };
+        unsafe {
+            self.dc
+                .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let seasonal_card = Rect { x: cx, y: view_top - self.scroll_y, w: cw, h: row_h };
+        draw_card(&self.dc, seasonal_card, theme);
+        let seasonal_sub = if cfg.performance_mode {
+            "性能模式下已自动关闭，关闭性能模式后可用"
+        } else {
+            "为灵动岛换上冬日限定装扮，积雪与飘雪随形态自适应"
+        };
+        draw_setting_row_header(
+            &self.dc, &mut self.svg, seasonal_card, IconKind::Sparkles,
+            "季节性点缀", seasonal_sub,
+            theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+        );
+        let seasonal_toggle = Rect {
+            x: seasonal_card.x + seasonal_card.w - 78.0,
+            y: seasonal_card.y + (row_h - 20.0) * 0.5,
+            w: 38.0,
+            h: 20.0,
+        };
+        if cfg.performance_mode {
+            draw_toggle_disabled(&self.dc, seasonal_toggle, theme);
+            let rb = Rect {
+                x: seasonal_card.x + seasonal_card.w - 30.0,
+                y: seasonal_card.y + (seasonal_card.h - 22.0) * 0.5,
+                w: 22.0,
+                h: 22.0,
+            };
+            draw_reset_icon_btn(&self.dc, &mut self.svg, rb, false, false, theme);
+        } else {
+            self.zones.push(HitZone { id: ControlId::ToggleSeasonalDecor, rect: seasonal_toggle });
+            draw_toggle(
+                &self.dc,
+                seasonal_toggle,
+                cfg.seasonal_decor,
+                self.hovered == Some(ControlId::ToggleSeasonalDecor),
+                theme,
+            );
+            self.push_reset_btn(seasonal_card, ResetField::SeasonalDecor, cfg, theme);
+        }
+
+        let card = Rect { x: cx, y: seasonal_card.y + seasonal_card.h + 12.0, w: cw, h: row_h * main_rows };
         draw_card(&self.dc, card, theme);
         let rows = [
             (
@@ -4417,13 +4635,6 @@ impl SettingsWindow {
         draw_toggle(&self.dc, toggle, cfg.auto_check_updates, self.hovered == Some(ControlId::ToggleAutoCheckUpdates), theme);
         self.push_reset_btn(update_card, ResetField::AutoCheckUpdates, cfg, theme);
 
-        let toast_rows = if !cfg.toast_enabled {
-            1.0
-        } else if cfg.toast_sound == ToastSound::Mute {
-            3.0
-        } else {
-            4.0
-        };
         let card2 = Rect { x: cx, y: update_card.y + update_card.h + 12.0, w: cw, h: row_h * toast_rows };
         draw_card(&self.dc, card2, theme);
 
@@ -4507,6 +4718,9 @@ impl SettingsWindow {
                 &self.dc, error, &self.fmt_row_title,
                 Rect { x: cx, y: card2.y + card2.h + 10.0, w: cw, h: 22.0 }, theme.text_primary,
             );
+        }
+        unsafe {
+            self.dc.PopAxisAlignedClip();
         }
     }
 
@@ -9586,5 +9800,42 @@ mod tests {
             dynamic_choice_selected_index(&choices, "missing:id"),
             usize::MAX
         );
+    }
+
+    #[test]
+    fn brand_header_fits_at_max_font_size_and_wide_fonts() {
+        let gpu = GpuContext::new().expect("GpuContext init");
+        for family in ["", "Microsoft YaHei UI", "Consolas", "Courier New", "Verdana"] {
+            for size in [
+                crate::config::UI_FONT_SIZE_PX_MIN,
+                crate::config::UI_FONT_SIZE_PX_DEFAULT,
+                crate::config::UI_FONT_SIZE_PX_MAX,
+            ] {
+                crate::gfx::set_ui_font(family, size);
+                let ([fmt_brand, _, _, _, _, _, _, _, _, _, fmt_brand_ver], m) =
+                    create_settings_text_formats(&gpu).expect("create_settings_text_formats");
+                let brand_w = measure_single_line_width(&gpu.dwrite_factory, "Wacisland", &fmt_brand);
+                let ver_w = measure_single_line_width(&gpu.dwrite_factory, brand_version_text(), &fmt_brand_ver);
+                assert!(
+                    brand_w <= m.text_w,
+                    "family={family:?} size={size}: brand width {brand_w:.1} exceeds {:.1}",
+                    m.text_w
+                );
+                assert!(
+                    BRAND_TEXT_X_OFF + brand_w <= m.ver_x_off + 0.5,
+                    "family={family:?} size={size}: brand overlaps version pill"
+                );
+                assert!(
+                    m.ver_pill_w >= ver_w + 6.0,
+                    "family={family:?} size={size}: ver_pill_w={:.1} ver_w={ver_w:.1}",
+                    m.ver_pill_w
+                );
+                assert!(
+                    m.ver_x_off + m.ver_pill_w <= RAIL_W - BRAND_RIGHT_PAD + 0.5,
+                    "family={family:?} size={size}: version pill overflows rail"
+                );
+            }
+        }
+        crate::gfx::set_ui_font("", crate::config::UI_FONT_SIZE_PX_DEFAULT);
     }
 }

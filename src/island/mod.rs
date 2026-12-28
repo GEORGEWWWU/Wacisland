@@ -1,5 +1,6 @@
 mod region;
 pub mod renderer;
+mod seasonal;
 pub(crate) mod side;
 
 use std::sync::Arc;
@@ -489,6 +490,7 @@ pub struct IslandWindow {
     track_blur_pulse: f32,
     last_track_revision: Option<u64>,
     motion_enabled: bool,
+    seasonal_animating: bool,
 
     pub expanded: bool,
     pub is_visible: bool,
@@ -786,6 +788,7 @@ impl IslandWindow {
                 track_blur_pulse: 0.0,
                 last_track_revision: None,
                 motion_enabled: system_animation_enabled(),
+                seasonal_animating: false,
                 expanded: false,
                 is_visible: false,
                 fullscreen_blocked: false,
@@ -1759,7 +1762,7 @@ impl IslandWindow {
 
     pub fn needs_continuous_render(&self) -> bool {
         self.is_visible && !self.needs_gpu_recovery
-            && (self.dirty || self.is_morph_active() || self.dragging_seek)
+            && (self.dirty || self.is_morph_active() || self.dragging_seek || self.seasonal_animating)
     }
 
     pub fn should_render_on_cursor_timer(&self, cfg: &AppConfig) -> bool {
@@ -3767,6 +3770,12 @@ impl IslandWindow {
                     && self.expanded_target
                         == crate::widgets::ExpandedTarget::Widget(crate::widgets::WidgetKind::Clock),
             );
+        let seasonal_active = cfg.seasonal_decor_effective() && passthrough_opacity > 0.01;
+        let seasonal_anim = seasonal_active && self.motion_enabled;
+        self.seasonal_animating = seasonal_anim;
+        if !seasonal_active {
+            self.renderer.release_seasonal();
+        }
         let fast_animating = morph_active
             || self.cover_transition > 0.0
             || self.banner_phase != 0
@@ -3776,7 +3785,8 @@ impl IslandWindow {
             || self.xiaoyu.wants_high_refresh(!side_mode)
             || self.dragging_seek
             || toast_comet_active
-            || clock_realtime_active;
+            || clock_realtime_active
+            || seasonal_anim;
         let weather_ready = {
             let ws = &self.widget_monitor.snapshot().weather;
             ws.valid && !ws.needs_key
@@ -4115,6 +4125,9 @@ impl IslandWindow {
             (mf * mf * (3.0 - 2.0 * mf) * self.pager.opacity * self.banner_opacity).clamp(0.0, 1.0)
         } else { 0.0 };
         let anim_time = self.created_at.elapsed().as_secs_f32();
+        if seasonal_anim {
+            self.renderer.step_seasonal(dt, pill);
+        }
         let weather_vfx_state = (weather_card_visible && self.motion_enabled)
             .then(|| self.renderer.step_weather_vfx(&self.widget_monitor.snapshot().weather, dt));
         let use_weather_gpu_bg = weather_vfx_intensity > 0.01 && !cfg.performance_mode;

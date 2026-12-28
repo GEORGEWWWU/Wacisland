@@ -3,6 +3,11 @@ use super::SettingsTab;
 pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (
         SettingsTab::General,
+        "季节性点缀",
+        "为灵动岛换上冬日限定装扮，积雪与飘雪随形态自适应",
+    ),
+    (
+        SettingsTab::General,
         "开机自启",
         "开机登录系统后自动运行",
     ),

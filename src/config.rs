@@ -305,6 +305,7 @@ pub struct AppConfig {
     pub material: GlassMaterial,
     pub ui_font_family: String,
     pub ui_font_size_px: u32,
+    pub seasonal_decor: bool,
     pub performance_mode: bool,
     pub blur_strength: f32,
     pub glass_opacity: f32,
@@ -484,6 +485,7 @@ impl Default for AppConfig {
             material: GlassMaterial::Acrylic,
             ui_font_family: String::new(),
             ui_font_size_px: UI_FONT_SIZE_PX_DEFAULT,
+            seasonal_decor: true,
             performance_mode: false,
             blur_strength: ACRYLIC_BLUR_MIN,
             glass_opacity: ACRYLIC_TINT_OPACITY_MIN,
@@ -654,6 +656,10 @@ impl AppConfig {
         } else {
             self.idle_content == IdleContent::Xiaoyu
         }
+    }
+
+    pub fn seasonal_decor_effective(&self) -> bool {
+        self.seasonal_decor && !self.performance_mode
     }
 
     pub fn effective_lyric_transition(&self) -> LyricTransition {
@@ -1452,5 +1458,23 @@ mod tests {
         assert_eq!(cfg.clock_alarms.len(), 1);
         assert_eq!(cfg.clock_alarms[0].ringtone, None);
         assert_eq!(cfg.clock_world_cities, vec!["tokyo".to_string(), "san_francisco".to_string()]);
+    }
+
+    #[test]
+    fn seasonal_decor_defaults_on_and_respects_performance_mode() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.seasonal_decor);
+        assert!(cfg.seasonal_decor_effective());
+
+        cfg.performance_mode = true;
+        assert!(!cfg.seasonal_decor_effective());
+
+        cfg.performance_mode = false;
+        cfg.seasonal_decor = false;
+        assert!(!cfg.seasonal_decor_effective());
+
+        let legacy: AppConfig = serde_json::from_str("{}").expect("deserialize legacy config");
+        assert!(legacy.seasonal_decor);
+        assert!(legacy.seasonal_decor_effective());
     }
 }

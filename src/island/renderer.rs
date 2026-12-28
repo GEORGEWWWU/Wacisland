@@ -1125,6 +1125,7 @@ pub struct IslandRenderer {
     cached_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
     cached_art_clip_key: (i32, i32, i32, i32, i32),
     cached_art_clip_geo: Option<windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry>,
+    seasonal_winter: super::seasonal::SeasonalWinter,
     svg: SvgIconCache,
     notice_text: String,
     notice_text_width:f32,
@@ -1335,6 +1336,7 @@ impl IslandRenderer {
             cached_clip_geo: None,
             cached_art_clip_key: (-1, -1, -1, -1, -1),
             cached_art_clip_geo: None,
+            seasonal_winter: super::seasonal::SeasonalWinter::new(),
             svg: SvgIconCache::new(),
             notice_text:String::new(),
             notice_text_width:0.0,
@@ -2431,9 +2433,18 @@ impl IslandRenderer {
         }
     }
 
+    pub fn step_seasonal(&mut self, dt: f32, pill: Rect) {
+        self.seasonal_winter.step(dt, pill);
+    }
+
+    pub fn release_seasonal(&mut self) {
+        self.seasonal_winter.release_resources();
+    }
+
     pub fn release_hidden_surfaces(&mut self) {
         self.release_transient_blur_surfaces();
         self.release_xiaoyu_resources();
+        self.seasonal_winter.release_resources();
         self.widget_renderer.sync_battery_card_marquee(false, false);
         self.wave_out_cache = CachedWaveLayout::default();
         self.wave_in_cache = CachedWaveLayout::default();
@@ -3308,7 +3319,7 @@ impl IslandRenderer {
                     dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
                     if !liquid_glass_prepass { dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0))); }
                     let mut p1_clip = clip_geo.clone().map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
-                    self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, p1_clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr);
+                    self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, p1_clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr, motion_enabled);
                     if let Some(mut p) = p1_clip.take() { dc.PopLayer(); std::mem::ManuallyDrop::drop(&mut p.geometricMask); }
                     let _ = dc.EndDraw(None, None);
                 } else {
@@ -3400,7 +3411,7 @@ impl IslandRenderer {
 
             let clip = clip_geo.map(|g| { let p = geometry_clip(fill, g, 1.0); dc.PushLayer(&p, None); p });
             if !shell_already_drawn {
-                self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr);
+                self.draw_pill_shell(dc, cfg, eff_mat, pill, corner_r, fill, clip.is_some() || compositor_clips_pill, liquid_glass_prepass, has_shell_media, cover_ctr, motion_enabled);
             }
 
             if page_opacity > 0.005 {
@@ -3540,8 +3551,10 @@ impl IslandRenderer {
         liquid_glass_prepass: bool,
         has_media: bool,
         side_cover_center: Option<D2D_POINT_2F>,
+        motion_enabled: bool,
     ) {
         let is_dark = cfg.is_dark_effective();
+        let show_seasonal = cfg.seasonal_decor_effective();
         unsafe {
             let fill_shell = |brush: &ID2D1Brush| {
                 if clipped {
@@ -3567,8 +3580,28 @@ impl IslandRenderer {
                         self.solid_brush.SetColor(&rgba(0.955, 0.955, 0.965, solid_a));
                     }
                     fill_shell(&self.solid_brush);
+                    if show_seasonal {
+                        self.seasonal_winter.draw(
+                            dc,
+                            &self.solid_brush,
+                            pill,
+                            is_dark,
+                            (0.76 * solid_a).clamp(0.05, 0.82),
+                            motion_enabled,
+                        );
+                    }
                 }
                 GlassMaterial::Acrylic => {
+                    if show_seasonal {
+                        self.seasonal_winter.draw(
+                            dc,
+                            &self.solid_brush,
+                            pill,
+                            is_dark,
+                            1.0,
+                            motion_enabled,
+                        );
+                    }
                     let base_a = (cfg.glass_opacity * 0.80).clamp(0.30, 0.90);
                     if is_dark {
                         self.solid_brush
@@ -3581,6 +3614,16 @@ impl IslandRenderer {
                 }
                 GlassMaterial::LiquidGlass => {
                     if !liquid_glass_prepass {
+                        if show_seasonal {
+                            self.seasonal_winter.draw(
+                                dc,
+                                &self.solid_brush,
+                                pill,
+                                is_dark,
+                                1.0,
+                                motion_enabled,
+                            );
+                        }
                         let a = if cfg.liquid_glass_bg_enabled {
                             cfg.liquid_glass_bg_opacity.max(0.24)
                         } else {
@@ -3592,6 +3635,20 @@ impl IslandRenderer {
                             self.solid_brush.SetColor(&rgba(0.96, 0.97, 0.99, a));
                         }
                         fill_shell(&self.solid_brush);
+                    } else if show_seasonal {
+                        let lg_opacity = if cfg.liquid_glass_bg_enabled {
+                            (1.0 - cfg.liquid_glass_bg_opacity * 0.72).clamp(0.24, 1.0)
+                        } else {
+                            0.92
+                        };
+                        self.seasonal_winter.draw(
+                            dc,
+                            &self.solid_brush,
+                            pill,
+                            is_dark,
+                            lg_opacity,
+                            motion_enabled,
+                        );
                     }
                 }
             }
