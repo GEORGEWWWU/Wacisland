@@ -187,6 +187,13 @@ pub enum ToastSound {
     Mute,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IslandPosition {
     Top,
@@ -364,6 +371,7 @@ pub struct AppConfig {
     pub game_mode_processes: String,
     pub hide_from_capture: bool,
     pub auto_check_updates: bool,
+    pub update_channel: UpdateChannel,
     pub toast_enabled: bool,
     pub toast_comet_border: bool,
     pub toast_sound: ToastSound,
@@ -538,6 +546,7 @@ impl Default for AppConfig {
             game_mode_processes: String::new(),
             hide_from_capture: false,
             auto_check_updates: true,
+            update_channel: UpdateChannel::Stable,
             toast_enabled: true,
             toast_comet_border: true,
             toast_sound: ToastSound::Telegram,

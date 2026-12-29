@@ -20,7 +20,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{download, ignore, ignored_version, latest, Error, Release, Result, Transfer, VERSION};
-use crate::{config::ThemeMode, gfx, logger};
+use crate::{
+    config::{ThemeMode, UpdateChannel},
+    gfx, logger,
+};
 
 const CLASS: PCWSTR = w!("Wacisland_UpdateDialog");
 const WIDTH: i32 = 344;
@@ -142,7 +145,7 @@ fn launch_worker<T: Send + 'static>(
     Ok(receive)
 }
 
-pub fn check(manual: bool, anchor: HWND, theme: ThemeMode) {
+pub fn check(manual: bool, anchor: HWND, theme: ThemeMode, channel: UpdateChannel) {
     let existing = DIALOG.with(|slot| {
         let mut slot = slot.borrow_mut();
         let dialog = slot.as_mut()?;
@@ -158,7 +161,7 @@ pub fn check(manual: bool, anchor: HWND, theme: ThemeMode) {
         return;
     }
     match Dialog::create(anchor, theme, HEIGHT) {
-        Ok(mut dialog) => match dialog.begin_check(manual) {
+        Ok(mut dialog) => match dialog.begin_check(manual, channel) {
             Ok(()) => present(dialog, manual),
             Err(error) => {
                 logger::warn("UPDATE", &format!("Could not start update check: {error}"));
@@ -333,11 +336,11 @@ impl Dialog {
         }
     }
 
-    fn begin_check(&mut self, manual: bool) -> Result<()> {
+    fn begin_check(&mut self, manual: bool, channel: UpdateChannel) -> Result<()> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker = launch_worker("update-check", {
             let cancelled = cancelled.clone();
-            move || latest(&cancelled)
+            move || latest(&cancelled, channel)
         })?;
         if unsafe { SetTimer(self.hwnd, TIMER, 100, None) } == 0 {
             cancelled.store(true, Ordering::Relaxed);
@@ -470,10 +473,7 @@ impl Dialog {
                 2,
             ),
             Phase::Offer(release) => (
-                format!(
-                    "v{}.{}.{}",
-                    release.version[0], release.version[1], release.version[2]
-                ),
+                release.tag.clone(),
                 release.published.clone(),
                 ["忽略此版本", "跳过", "一键更新"],
                 1,
@@ -628,7 +628,7 @@ impl Dialog {
                     let _ = KillTimer(self.hwnd, TIMER);
                 }
                 match result {
-                    Ok(Some(release)) if manual || ignored_version() != Some(release.version) => {
+                    Ok(Some(release)) if manual || ignored_version().as_ref() != Some(&release.version) => {
                         logger::info("UPDATE", &format!("New release {}", release.tag));
                         self.phase = Phase::Offer(release);
                         self.refresh();

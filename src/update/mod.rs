@@ -4,6 +4,7 @@ mod install;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
 
+use crate::config::UpdateChannel;
 use crate::logger;
 
 pub use dialog::{check, close, translate_dialog_message};
@@ -58,10 +60,75 @@ impl From<windows::core::Error> for Error {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Version {
+    core: [u32; 3],
+    prerelease: Option<String>,
+}
+
+impl Version {
+    fn stable(core: [u32; 3]) -> Self {
+        Self {
+            core,
+            prerelease: None,
+        }
+    }
+
+    fn display_str(&self) -> String {
+        let [major, minor, patch] = self.core;
+        match &self.prerelease {
+            Some(pre) => format!("{major}.{minor}.{patch}-{pre}"),
+            None => format!("{major}.{minor}.{patch}"),
+        }
+    }
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> CmpOrdering {
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return CmpOrdering::Equal,
+            (None, Some(_)) => return CmpOrdering::Less,
+            (Some(_), None) => return CmpOrdering::Greater,
+            (Some(l), Some(r)) => {
+                let ord = match (l.parse::<u64>(), r.parse::<u64>()) {
+                    (Ok(ln), Ok(rn)) => ln.cmp(&rn),
+                    (Ok(_), Err(_)) => CmpOrdering::Less,
+                    (Err(_), Ok(_)) => CmpOrdering::Greater,
+                    (Err(_), Err(_)) => l.cmp(r),
+                };
+                if ord != CmpOrdering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.core
+            .cmp(&other.core)
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => CmpOrdering::Equal,
+                (None, Some(_)) => CmpOrdering::Greater,
+                (Some(_), None) => CmpOrdering::Less,
+                (Some(a), Some(b)) => cmp_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Release {
     tag: String,
-    version: [u32; 3],
+    version: Version,
     published: String,
     size: u32,
     sha256: [u8; 32],
@@ -114,20 +181,23 @@ fn parse_version(tag: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(version)
 }
 
-// 解析应用自身版本（兼容 SemVer 预发布后缀，如 1.0.2-beta.1）
-fn parse_app_version(tag: &str) -> Option<([u32; 3], bool)> {
+// 解析版本号（兼容 SemVer 预发布后缀，如 1.0.4-beta.1）
+fn parse_app_version(tag: &str) -> Option<Version> {
     let value = tag.strip_prefix('v').unwrap_or(tag);
     match value.split_once('-') {
         Some((core, pre))
             if !pre.is_empty()
-                && pre
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') =>
+                && pre.split('.').all(|seg| {
+                    !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                }) =>
         {
-            Some((parse_version(core)?, true))
+            Some(Version {
+                core: parse_version(core)?,
+                prerelease: Some(pre.to_owned()),
+            })
         }
         Some(_) => None,
-        None => Some((parse_version(value)?, false)),
+        None => Some(Version::stable(parse_version(value)?)),
     }
 }
 
@@ -143,16 +213,7 @@ fn digest(raw: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-fn compare_release(body: &[u8], current: ([u32; 3], bool)) -> Result<Option<Release>> {
-    let raw: GitHubRelease = serde_json::from_slice(body)
-        .map_err(|_| Error::Message("GitHub 返回了无效的发布信息。"))?;
-    if raw.draft || raw.prerelease {
-        return Ok(None);
-    }
-    let version = parse_version(&raw.tag_name).ok_or(Error::Message("发布版本号格式无效。"))?;
-    if version < current.0 || (version == current.0 && !current.1) {
-        return Ok(None);
-    }
+fn build_release(raw: GitHubRelease, version: Version) -> Result<Release> {
     let published = raw
         .published_at
         .as_deref()
@@ -169,13 +230,60 @@ fn compare_release(body: &[u8], current: ([u32; 3], bool)) -> Result<Option<Rele
         .as_deref()
         .and_then(digest)
         .ok_or(Error::Message("此版本缺少有效的 SHA-256 校验信息。"))?;
-    Ok(Some(Release {
+    Ok(Release {
         tag: raw.tag_name,
         version,
         published,
         size: asset.size,
         sha256,
-    }))
+    })
+}
+
+fn compare_release(body: &[u8], current: &Version) -> Result<Option<Release>> {
+    let raw: GitHubRelease = serde_json::from_slice(body)
+        .map_err(|_| Error::Message("GitHub 返回了无效的发布信息。"))?;
+    if raw.draft || raw.prerelease {
+        return Ok(None);
+    }
+    let version = Version::stable(
+        parse_version(&raw.tag_name).ok_or(Error::Message("发布版本号格式无效。"))?,
+    );
+    if &version <= current {
+        return Ok(None);
+    }
+    Ok(Some(build_release(raw, version)?))
+}
+
+fn compare_releases(
+    body: &[u8],
+    current: &Version,
+    channel: UpdateChannel,
+) -> Result<Option<Release>> {
+    let list: Vec<GitHubRelease> = serde_json::from_slice(body)
+        .map_err(|_| Error::Message("GitHub 返回了无效的发布信息。"))?;
+    let include_beta = channel == UpdateChannel::Beta;
+    let mut best: Option<(Version, GitHubRelease)> = None;
+    for raw in list {
+        if raw.draft || (!include_beta && raw.prerelease) {
+            continue;
+        }
+        let Some(version) = parse_app_version(&raw.tag_name) else {
+            continue;
+        };
+        if !include_beta && version.prerelease.is_some() {
+            continue;
+        }
+        if &version <= current {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(top, _)| version > *top) {
+            best = Some((version, raw));
+        }
+    }
+    match best {
+        Some((version, raw)) => Ok(Some(build_release(raw, version)?)),
+        None => Ok(None),
+    }
 }
 
 fn published_local(iso: &str) -> Option<String> {
@@ -213,13 +321,17 @@ fn published_local(iso: &str) -> Option<String> {
     ))
 }
 
-fn latest(cancel: &AtomicBool) -> Result<Option<Release>> {
+fn latest(cancel: &AtomicBool, channel: UpdateChannel) -> Result<Option<Release>> {
     let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n"
         .encode_utf16()
         .collect();
+    let path = match channel {
+        UpdateChannel::Stable => format!("/repos/{REPO}/releases/latest"),
+        UpdateChannel::Beta => format!("/repos/{REPO}/releases?per_page=15"),
+    };
     let (status, body) = http::Request {
         host: "api.github.com",
-        path: &format!("/repos/{REPO}/releases/latest"),
+        path: &path,
         headers: &headers,
         limit: 1024 * 1024,
         timeout: Duration::from_secs(30),
@@ -227,11 +339,12 @@ fn latest(cancel: &AtomicBool) -> Result<Option<Release>> {
         test_port: None,
     }
     .get(cancel, |_| {})?;
+    let current = parse_app_version(VERSION).expect("valid application version");
     match status {
-        200 => compare_release(
-            &body,
-            parse_app_version(VERSION).expect("valid application version"),
-        ),
+        200 => match channel {
+            UpdateChannel::Stable => compare_release(&body, &current),
+            UpdateChannel::Beta => compare_releases(&body, &current, channel),
+        },
         404 => Ok(None),
         status => Err(Error::Http(status)),
     }
@@ -255,8 +368,7 @@ fn download(release: &Release, transfer: &Transfer) -> Result<install::Prepared>
     }
     check_cancel(&transfer.cancel)?;
     verify_asset(release, &data)?;
-    let [major, minor, patch] = release.version;
-    install::prepare(&data, &format!("{major}.{minor}.{patch}"), &transfer.cancel)
+    install::prepare(&data, &release.version.display_str(), &transfer.cancel)
 }
 
 fn verify_asset(release: &Release, data: &[u8]) -> Result<()> {
@@ -288,11 +400,11 @@ fn verify_asset(release: &Release, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn ignored_version() -> Option<[u32; 3]> {
+fn ignored_version() -> Option<Version> {
     let path = std::env::current_exe()
         .ok()?
         .with_file_name("wacisland.update-ignore");
-    parse_version(fs::read_to_string(path).ok()?.trim())
+    parse_app_version(fs::read_to_string(path).ok()?.trim())
 }
 
 fn ignore(release: &Release) -> Result<()> {
