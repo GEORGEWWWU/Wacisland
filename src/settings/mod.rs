@@ -53,7 +53,7 @@ use crate::clipboard::{ClipboardExpandedStyle, ClipboardWidgetStyle};
 use crate::config::{
     AppConfig, AppLanguage, AutoHideAction, CollapseTrigger, ExpandTrigger, FullscreenBehavior, GlassMaterial, IdleContent, IdleTimeStyle,
     IslandPosition, LyricSource, LyricSourceMode, LyricTransition, SideIdleContent, ThemeMode,
-    ToastSound, WidgetExpandMode, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
+    ToastSound, UpdateChannel, WidgetExpandMode, ACRYLIC_BLUR_MAX, ACRYLIC_BLUR_MIN, ACRYLIC_BORDER_OPACITY_STEP,
     ACRYLIC_TINT_OPACITY_MAX, ACRYLIC_TINT_OPACITY_MIN, LIQUID_GLASS_BG_OPACITY_MAX,
     LIQUID_GLASS_BG_OPACITY_MIN, LIQUID_GLASS_MAGNIFY_MAX, LIQUID_GLASS_MAGNIFY_MIN,
     LIQUID_GLASS_REFRACTION_MAX, LIQUID_GLASS_REFRACTION_MIN, LIQUID_GLASS_SPECULAR_MAX,
@@ -146,6 +146,7 @@ pub enum DropdownKind {
     IdleTimeStyle,
     ToastSound,
     ToastVolume,
+    UpdateChannel,
     IslandPosition,
     TargetMonitor,
     SmtcSession,
@@ -218,6 +219,7 @@ impl DropdownKind {
             ],
             Self::ToastSound => &["Telegram", "清脆", "柔和", "静音"],
             Self::ToastVolume => &["10%", "25%", "50%", "75%", "100%"],
+            Self::UpdateChannel => &["仅正式版", "正式版与 Beta 版"],
             Self::IslandPosition => &["顶部", "底部", "屏幕左边", "屏幕右边"],
             Self::TargetMonitor => &["跟随主显示器"],
             Self::SmtcSession => &["暂无活跃会话"],
@@ -379,6 +381,10 @@ impl DropdownKind {
                 75 => 3,
                 100 => 4,
                 _ => 2,
+            },
+            Self::UpdateChannel => match cfg.update_channel {
+                UpdateChannel::Stable => 0,
+                UpdateChannel::Beta => 1,
             },
             Self::IslandPosition => IslandPosition::OPTIONS
                 .iter()
@@ -649,6 +655,17 @@ impl DropdownKind {
                 if cfg.toast_volume_percent != v {
                     cfg.toast_volume_percent = v;
                     crate::toast::play_toast_sound(cfg.toast_sound, cfg.toast_volume_percent);
+                    return true;
+                }
+            }
+            Self::UpdateChannel => {
+                let v = if idx == 1 {
+                    UpdateChannel::Beta
+                } else {
+                    UpdateChannel::Stable
+                };
+                if cfg.update_channel != v {
+                    cfg.update_channel = v;
                     return true;
                 }
             }
@@ -975,6 +992,7 @@ pub enum ResetField {
     HideFromCapture,
     ClipboardAutoPaste,
     AutoCheckUpdates,
+    UpdateChannel,
     Language,
     UiFont,
     ToastEnabled,
@@ -1080,6 +1098,7 @@ impl ResetField {
             Self::HideFromCapture => cfg.hide_from_capture,
             Self::ClipboardAutoPaste => cfg.clipboard_auto_paste,
             Self::AutoCheckUpdates => cfg.auto_check_updates != def.auto_check_updates,
+            Self::UpdateChannel => cfg.update_channel != def.update_channel,
             Self::Language => cfg.language != def.language,
             Self::UiFont => {
                 cfg.ui_font_family != def.ui_font_family
@@ -1291,6 +1310,7 @@ impl ResetField {
             Self::HideInFullscreen => cfg.fullscreen_behavior = def.fullscreen_behavior,
             Self::ClipboardAutoPaste => cfg.clipboard_auto_paste = false,
             Self::AutoCheckUpdates => cfg.auto_check_updates = def.auto_check_updates,
+            Self::UpdateChannel => cfg.update_channel = def.update_channel,
             Self::Language => {
                 cfg.language = def.language;
                 crate::i18n::set_language(cfg.language);
@@ -4435,7 +4455,7 @@ impl SettingsWindow {
             + 12.0
             + row_h * main_rows
             + 12.0
-            + row_h
+            + row_h * 2.0
             + 12.0
             + row_h * toast_rows
             + if self.general_error.is_some() { 34.0 } else { 12.0 };
@@ -4607,24 +4627,25 @@ impl SettingsWindow {
         );
         self.push_reset_btn(font_row, ResetField::UiFont, cfg, theme);
 
-        let update_card = Rect { x: cx, y: card.y + card.h + 12.0, w: cw, h: row_h };
+        let update_card = Rect { x: cx, y: card.y + card.h + 12.0, w: cw, h: row_h * 2.0 };
         draw_card(&self.dc, update_card, theme);
+        let ur0 = Rect { x: update_card.x, y: update_card.y, w: update_card.w, h: row_h };
         let toggle = Rect {
-            x: update_card.x + update_card.w - 78.0,
-            y: update_card.y + (row_h - 20.0) * 0.5,
+            x: ur0.x + ur0.w - 78.0,
+            y: ur0.y + (row_h - 20.0) * 0.5,
             w: 38.0,
             h: 20.0,
         };
         let button = Rect {
             x: toggle.x - 112.0,
-            y: update_card.y + (row_h - 28.0) * 0.5,
+            y: ur0.y + (row_h - 28.0) * 0.5,
             w: 100.0,
             h: 28.0,
         };
         draw_setting_row_header(
-            &self.dc, &mut self.svg, update_card, IconKind::Update, "启动时自动检查更新",
+            &self.dc, &mut self.svg, ur0, IconKind::Update, "启动时自动检查更新",
             "打开软件时自动检查新版本并提醒", theme, &self.fmt_row_title, &self.fmt_row_sub,
-            update_card.x + update_card.w - button.x + 10.0,
+            ur0.x + ur0.w - button.x + 10.0,
         );
         self.zones.push(HitZone { id: ControlId::BtnCheckUpdates, rect: button });
         draw_action_button(
@@ -4633,7 +4654,15 @@ impl SettingsWindow {
         );
         self.zones.push(HitZone { id: ControlId::ToggleAutoCheckUpdates, rect: toggle });
         draw_toggle(&self.dc, toggle, cfg.auto_check_updates, self.hovered == Some(ControlId::ToggleAutoCheckUpdates), theme);
-        self.push_reset_btn(update_card, ResetField::AutoCheckUpdates, cfg, theme);
+        self.push_reset_btn(ur0, ResetField::AutoCheckUpdates, cfg, theme);
+
+        let ur1 = Rect { x: update_card.x, y: update_card.y + row_h, w: update_card.w, h: row_h };
+        self.draw_dropdown_row(
+            ur1, IconKind::Update, "更新通道", "选择仅接收正式版，或同时接收 Beta 测试版",
+            DropdownKind::UpdateChannel,
+            DropdownKind::UpdateChannel.options()[DropdownKind::UpdateChannel.selected_index(cfg)],
+            Some(ResetField::UpdateChannel), Some((view_top, view_bottom)), cfg, theme,
+        );
 
         let card2 = Rect { x: cx, y: update_card.y + update_card.h + 12.0, w: cw, h: row_h * toast_rows };
         draw_card(&self.dc, card2, theme);

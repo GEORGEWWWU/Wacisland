@@ -389,6 +389,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     }
 
     let theme = state.cfg.theme_mode;
+    let update_channel = state.cfg.update_channel;
     let startup_check = (state.cfg.auto_check_updates && !update_startup.recovered()).then(|| {
         state.settings.as_ref().map_or(HWND::default(), |settings| settings.hwnd)
     });
@@ -397,7 +398,7 @@ fn run_app(activate_msg: u32, update_startup: &update::Startup) -> windows::core
     });
     update_startup.started(theme);
     if let Some(anchor) = startup_check {
-        update::check(false, anchor, theme);
+        update::check(false, anchor, theme, update_channel);
     }
 
     unsafe {
@@ -1439,7 +1440,7 @@ unsafe extern "system" fn settings_wndproc(
 ) -> LRESULT {
     let mut handled = false;
     let mut should_close = false;
-    let mut update_theme = None;
+    let mut update_check = None;
 
     APP.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
@@ -1501,7 +1502,7 @@ unsafe extern "system" fn settings_wndproc(
                         should_close = true;
                     }
                     SettingsAction::CheckUpdates => {
-                        update_theme = Some(app.cfg.theme_mode);
+                        update_check = Some((app.cfg.theme_mode, app.cfg.update_channel));
                     }
                     SettingsAction::ConfigChanged => {
                         crate::i18n::set_language(app.cfg.language);
@@ -1701,8 +1702,8 @@ unsafe extern "system" fn settings_wndproc(
         }
     });
 
-    if let Some(theme) = update_theme {
-        update::check(true, hwnd, theme);
+    if let Some((theme, channel)) = update_check {
+        update::check(true, hwnd, theme, channel);
     }
 
     if should_close {

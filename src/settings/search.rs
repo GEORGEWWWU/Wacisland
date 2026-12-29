@@ -41,6 +41,11 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::General, "检查更新", "立即检查新版本"),
     (
         SettingsTab::General,
+        "更新通道",
+        "选择仅接收正式版，或同时接收 Beta 测试版",
+    ),
+    (
+        SettingsTab::General,
         "系统通知",
         "在灵动岛上以卡片形式弹出系统通知",
     ),
