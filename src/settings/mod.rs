@@ -1748,7 +1748,7 @@ fn create_settings_text_formats(
         false,
     )?;
     let ver_w = measure_single_line_width(&gpu.dwrite_factory, brand_version_text(), &fmt_brand_ver);
-    let ver_pill_w = (ver_w + 8.0).clamp(28.0, 44.0);
+    let ver_pill_w = (ver_w + 8.0).clamp(28.0, 56.0);
     let brand_max_w = RAIL_W - BRAND_TEXT_X_OFF - BRAND_RIGHT_PAD - BRAND_VER_GAP - ver_pill_w;
     let (fmt_brand, measured_brand_w) = create_fitted_brand_format(gpu, display, brand_max_w)?;
     let brand_w = measured_brand_w.ceil().min(brand_max_w);
