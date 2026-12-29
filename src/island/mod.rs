@@ -1475,13 +1475,25 @@ impl IslandWindow {
     }
 
     fn sync_mouse_passthrough_style(&mut self, enabled: bool) {
-        if self.passthrough_ex_style_active == enabled {
+        // A hidden island must never intercept mouse input. The window is created
+        // with CreateWindowInBand and stays hidden; on Windows 11 a hidden band
+        // window that was never layered keeps a stale DWM hit-test surface covering
+        // its whole rect, which blocks clicks on Explorer's address/search bar even
+        // though IsWindowVisible is false. Keeping WS_EX_LAYERED | WS_EX_TRANSPARENT
+        // applied while hidden makes the window click-through and rebuilds that
+        // surface; the bits are cleared again before the island is shown.
+        let click_through = enabled || !self.is_visible;
+        if self.passthrough_ex_style_active == click_through {
             return;
         }
         unsafe {
             let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
             let mask = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
-            let next = if enabled { cur | mask } else { cur & !mask };
+            let next = if click_through {
+                cur | mask
+            } else {
+                cur & !mask
+            };
             SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
             let _ = SetWindowPos(
                 self.hwnd,
@@ -1493,8 +1505,8 @@ impl IslandWindow {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        self.passthrough_ex_style_active = enabled;
-        if enabled {
+        self.passthrough_ex_style_active = click_through;
+        if click_through {
             self.reset_pointer_interaction();
         } else {
             self.passthrough_hovered = false;
@@ -1505,6 +1517,8 @@ impl IslandWindow {
             "ISLAND",
             if enabled {
                 "Mouse passthrough enabled (WS_EX_LAYERED | WS_EX_TRANSPARENT)"
+            } else if click_through {
+                "Hidden island forced click-through (WS_EX_LAYERED | WS_EX_TRANSPARENT)"
             } else {
                 "Mouse passthrough disabled"
             },
@@ -1560,6 +1574,11 @@ impl IslandWindow {
         if should_show != self.is_visible {
             self.is_visible = should_show;
             self.dirty = true;
+            // Update the click-through style for the new visibility state before
+            // ShowWindow: hidden -> layered/transparent (click-through), shown ->
+            // match the configured passthrough so the island is interactive again.
+            let pt = self.effective_mouse_passthrough(cfg);
+            self.sync_mouse_passthrough_style(pt);
             if !should_show {
                 self.reset_pointer_interaction();
                 self.passthrough_hovered = false;
