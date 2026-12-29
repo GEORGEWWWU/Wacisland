@@ -323,6 +323,7 @@ fn normalize_name(s: &str) -> String {
 
 pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDeviceKind {
     let lower = name.to_ascii_lowercase();
+    let is_baseus = lower.contains("baseus") || name.contains("倍思");
     if lower.contains("mouse")
         || lower.contains("鼠标")
         || lower.contains("superlight")
@@ -351,6 +352,7 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("pugio")
         || lower.contains("impact")
         || lower.contains("strix carry")
+        || (is_baseus && ["f01", "f02", "bs-f0"].iter().any(|k| lower.contains(k)))
         || (usage_page == 0x01 && usage == 0x02)
     {
         return BatteryDeviceKind::Mouse;
@@ -368,6 +370,7 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("claymore")
         || lower.contains("strix scope")
         || lower.contains("strix flare")
+        || (is_baseus && ["k01", "k02", "bs-k0"].iter().any(|k| lower.contains(k)))
         || (usage_page == 0x01 && usage == 0x06)
     {
         return BatteryDeviceKind::Keyboard;
@@ -392,6 +395,14 @@ pub fn infer_device_kind(name: &str, usage_page: u16, usage: u16) -> BatteryDevi
         || lower.contains("rog delta")
         || lower.contains("rog fusion")
         || lower.contains("audio")
+        || ["bowie", "encok", "aequr", "airnora", "airgo"].iter().any(|k| lower.contains(k))
+        || (is_baseus
+            && [
+                "eli", "bass", "storm", "simu", "inspire", "wm0", "ma10", "ma20", "bp1", "e16",
+                "e19", "ez10", "m2", "m3", "h1", "d02", "d05", "w04", "w05", "w09",
+            ]
+            .iter()
+            .any(|k| lower.contains(k)))
     {
         return BatteryDeviceKind::Headset;
     }
@@ -562,6 +573,12 @@ const DEVPKEY_BLUETOOTH_DEVICE_ADDRESS: DevPropKey = DevPropKey {
     pid: 1,
 };
 
+// DEVPKEY_Bluetooth_ClassOfDevice = {2BD67D8B-8BEB-48D5-87E0-6CDA3428040A}, 10 (DEVPROP_TYPE_UINT32)
+const DEVPKEY_BLUETOOTH_CLASS_OF_DEVICE: DevPropKey = DevPropKey {
+    fmtid: DEVPKEY_BLUETOOTH_DEVICE_ADDRESS.fmtid,
+    pid: 10,
+};
+
 #[link(name = "setupapi")]
 extern "system" {
     fn SetupDiGetClassDevsW(
@@ -668,7 +685,121 @@ fn is_valid_bt_container_id(g: &[u8; 16]) -> bool {
     *g != [0u8; 16] && *g != BASE_CONTAINER_ID
 }
 
+const DEVPROP_TYPE_UINT32: u32 = 7;
 const DEVPROP_TYPE_STRING: u32 = 18;
+
+fn read_bt_cod(hdev: isize, info: &SpDevInfoData) -> Option<u32> {
+    let mut prop_type = 0u32;
+    let mut buf = [0u8; 4];
+    let mut req = 0u32;
+    let ok = unsafe {
+        SetupDiGetDevicePropertyW(
+            hdev,
+            info,
+            &DEVPKEY_BLUETOOTH_CLASS_OF_DEVICE,
+            &mut prop_type,
+            buf.as_mut_ptr(),
+            4,
+            &mut req,
+            0,
+        )
+    };
+    (ok != 0 && prop_type == DEVPROP_TYPE_UINT32 && req >= 4).then(|| u32::from_le_bytes(buf))
+}
+
+fn infer_kind_from_bt_cod(cod: u32) -> BatteryDeviceKind {
+    let major = (cod >> 8) & 0x1F;
+    let minor = (cod >> 2) & 0x3F;
+    match major {
+        0x04 => match minor {
+            0x01 | 0x02 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x0A => BatteryDeviceKind::Headset,
+            _ => BatteryDeviceKind::Generic,
+        },
+        0x05 => {
+            if matches!(minor & 0x0F, 0x01 | 0x02) {
+                BatteryDeviceKind::Gamepad
+            } else if (cod & 0x80) != 0 && (cod & 0x40) == 0 {
+                BatteryDeviceKind::Mouse
+            } else if (cod & 0x40) != 0 {
+                BatteryDeviceKind::Keyboard
+            } else {
+                BatteryDeviceKind::Generic
+            }
+        }
+        _ => BatteryDeviceKind::Generic,
+    }
+}
+
+fn ascii_contains_ignore_case_utf16(wide: &[u16], needle: &[u8]) -> bool {
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let s = &wide[..len];
+    if needle.is_empty() || s.len() < needle.len() {
+        return false;
+    }
+    s.windows(needle.len()).any(|w| {
+        w.iter()
+            .zip(needle.iter())
+            .all(|(&wc, &nb)| wc <= 0x7F && (wc as u8).to_ascii_lowercase() == nb)
+    })
+}
+
+fn is_bt_hfp_instance_id_utf16(wide: &[u16]) -> bool {
+    ascii_contains_ignore_case_utf16(wide, b"{0000111e-")
+        || ascii_contains_ignore_case_utf16(wide, b"{00001108-")
+}
+
+fn is_bluetooth_hid_path_utf16(wide: &[u16]) -> bool {
+    ascii_contains_ignore_case_utf16(wide, b"{00001812-")
+        || ascii_contains_ignore_case_utf16(wide, b"bthenum")
+        || ascii_contains_ignore_case_utf16(wide, b"bthle")
+}
+
+fn is_generic_bt_service_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "battery service",
+        "generic attribute",
+        "generic access",
+        "bluetooth low energy gatt",
+        "bluetooth hands-free",
+        "microsoft bluetooth",
+        "bluetooth device",
+        "hid-compliant",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+        || ["电池服务", "電池服務", "蓝牙低功耗", "藍牙低功耗", "蓝牙设备", "藍牙裝置", "符合 hid"]
+            .iter()
+            .any(|kw| trimmed.contains(kw))
+}
+
+fn resolve_bt_device_name_and_kind(
+    raw_name: Option<&str>,
+    fallback_name: Option<&str>,
+    cod: Option<u32>,
+    is_hfp_node: bool,
+) -> (String, BatteryDeviceKind) {
+    let chosen_raw = raw_name
+        .filter(|s| !is_generic_bt_service_name(s))
+        .or_else(|| fallback_name.filter(|s| !is_generic_bt_service_name(s)))
+        .or(raw_name)
+        .unwrap_or("蓝牙设备");
+    let mut kind = infer_device_kind(chosen_raw, 0, 0);
+    if kind == BatteryDeviceKind::Generic {
+        if let Some(c) = cod {
+            kind = infer_kind_from_bt_cod(c);
+        }
+    }
+    if kind == BatteryDeviceKind::Generic && is_hfp_node {
+        kind = BatteryDeviceKind::Headset;
+    }
+    let name = clean_device_name(chosen_raw, kind);
+    (name, kind)
+}
 
 fn is_bt_class_guid(g: &Guid) -> bool {
     // 标准蓝牙类别：{E0CBF06C-CD8B-4647-BB8A-263B43F0F974}
@@ -704,7 +835,7 @@ fn is_bt_instance_id_utf16(wide: &[u16]) -> bool {
         || has_prefix(b"BTH\\")
 }
 
-fn is_bt_instance_id(hdev: isize, info: &SpDevInfoData) -> bool {
+fn read_bt_instance_id(hdev: isize, info: &SpDevInfoData) -> Option<[u16; 256]> {
     let mut buf = [0u16; 256];
     let ok = unsafe {
         SetupDiGetDeviceInstanceIdW(
@@ -715,7 +846,7 @@ fn is_bt_instance_id(hdev: isize, info: &SpDevInfoData) -> bool {
             std::ptr::null_mut(),
         )
     };
-    ok != 0 && is_bt_instance_id_utf16(&buf)
+    (ok != 0).then_some(buf)
 }
 
 fn parse_bt_mac_utf16(wide: &[u16]) -> Option<[u8; 12]> {
@@ -801,6 +932,10 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     let mut candidates = Vec::new();
     let mut cid_connected: HashMap<[u8; 16], bool> = HashMap::new();
     let mut mac_connected: HashMap<[u8; 12], bool> = HashMap::new();
+    let mut cid_name: HashMap<[u8; 16], String> = HashMap::new();
+    let mut mac_name: HashMap<[u8; 12], String> = HashMap::new();
+    let mut cid_cod: HashMap<[u8; 16], u32> = HashMap::new();
+    let mut mac_cod: HashMap<[u8; 12], u32> = HashMap::new();
 
     let mut idx = 0u32;
     loop {
@@ -816,37 +951,55 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
         idx += 1;
 
         // 仅纳管蓝牙类别或 BTHENUM/BTHLE/BTH 实例节点，避免 USB 有线同容器污染并减少非蓝牙 SetupAPI 查询。
-        if !is_bt_class_guid(&info.class_guid) && !is_bt_instance_id(hdev.0, &info) {
-            continue;
+        let mut inst_wide = None;
+        if !is_bt_class_guid(&info.class_guid) {
+            let Some(w) = read_bt_instance_id(hdev.0, &info).filter(|w| is_bt_instance_id_utf16(w)) else {
+                continue;
+            };
+            inst_wide = Some(w);
         }
 
         let is_conn = read_dev_prop_bytes::<1>(hdev.0, &info, &DEVPKEY_DEVICE_IS_CONNECTED).map(|b| b[0] != 0);
-        let mut cid = None;
-        let mut mac = None;
+        let cid = read_dev_prop_bytes::<16>(hdev.0, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
+            .filter(is_valid_bt_container_id);
+        let mac = read_bt_mac_key(hdev.0, &info);
         if let Some(conn) = is_conn {
-            if let Some(g) = read_dev_prop_bytes::<16>(hdev.0, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
-                .filter(is_valid_bt_container_id)
-            {
+            if let Some(g) = cid {
                 cid_connected.entry(g).and_modify(|v| *v |= conn).or_insert(conn);
-                cid = Some(g);
             }
-            if let Some(m) = read_bt_mac_key(hdev.0, &info) {
+            if let Some(m) = mac {
                 mac_connected.entry(m).and_modify(|v| *v |= conn).or_insert(conn);
-                mac = Some(m);
+            }
+        }
+        let cod = read_bt_cod(hdev.0, &info).filter(|&c| c != 0);
+        if let Some(c) = cod {
+            if let Some(g) = cid {
+                cid_cod.entry(g).or_insert(c);
+            }
+            if let Some(m) = mac {
+                mac_cod.entry(m).or_insert(c);
+            }
+        }
+        let friendly = read_dev_prop_string(hdev.0, &info, &DEVPKEY_DEVICE_FRIENDLYNAME);
+        if let Some(ref name) = friendly {
+            if !is_generic_bt_service_name(name) {
+                if let Some(g) = cid {
+                    cid_name.entry(g).or_insert_with(|| name.clone());
+                }
+                if let Some(m) = mac {
+                    mac_name.entry(m).or_insert_with(|| name.clone());
+                }
             }
         }
 
         if let Some([batt]) = read_dev_prop_bytes::<1>(hdev.0, &info, &DEVPKEY_BLUETOOTH_BATTERY) {
             if batt <= 100 {
-                let cid = cid.or_else(|| {
-                    read_dev_prop_bytes::<16>(hdev.0, &info, &DEVPKEY_DEVICE_CONTAINER_ID)
-                        .filter(is_valid_bt_container_id)
-                });
-                let mac = mac.or_else(|| read_bt_mac_key(hdev.0, &info));
-                let raw_name = read_dev_prop_string(hdev.0, &info, &DEVPKEY_DEVICE_FRIENDLYNAME)
-                    .or_else(|| read_dev_prop_string(hdev.0, &info, &DEVPKEY_DEVICE_DESC))
-                    .unwrap_or_else(|| "蓝牙设备".to_string());
-                candidates.push((info.dev_inst, raw_name, batt, is_conn, cid, mac));
+                let raw_name = friendly
+                    .or_else(|| read_dev_prop_string(hdev.0, &info, &DEVPKEY_DEVICE_DESC));
+                let is_hfp = inst_wide
+                    .or_else(|| read_bt_instance_id(hdev.0, &info))
+                    .is_some_and(|w| is_bt_hfp_instance_id_utf16(&w));
+                candidates.push((info.dev_inst, raw_name, batt, is_conn, cid, mac, cod, is_hfp));
             }
         }
     }
@@ -855,14 +1008,21 @@ fn probe_bluetooth_batteries() -> Vec<BatteryDevice> {
     // 优先处理明确在线的电量节点，避免同设备的过期离线节点抢占 seen_names。
     candidates.sort_by_key(|c| c.3 != Some(true));
 
-    for (dev_inst, raw_name, batt, is_conn, cid, mac) in candidates {
+    for (dev_inst, raw_name, batt, is_conn, cid, mac, cod, is_hfp) in candidates {
         let cid_online = cid.and_then(|g| cid_connected.get(&g).copied());
         let mac_online = mac.and_then(|m| mac_connected.get(&m).copied());
         if !resolve_bluetooth_online(is_conn, cid_online, mac_online) {
             continue;
         }
-        let kind = infer_device_kind(&raw_name, 0, 0);
-        let name = clean_device_name(&raw_name, kind);
+        let fallback_name = cid
+            .and_then(|g| cid_name.get(&g))
+            .or_else(|| mac.and_then(|m| mac_name.get(&m)))
+            .map(String::as_str);
+        let eff_cod = cod
+            .or_else(|| cid.and_then(|g| cid_cod.get(&g).copied()))
+            .or_else(|| mac.and_then(|m| mac_cod.get(&m).copied()));
+        let (name, kind) =
+            resolve_bt_device_name_and_kind(raw_name.as_deref(), fallback_name, eff_cod, is_hfp);
         out.push(BatteryDevice {
             id: format!("bt:{}:{}", dev_inst, normalize_name(&name)),
             name,
@@ -1320,6 +1480,7 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
         let raw_name = hid_read_product_name(dev.0);
         let vid = attrs.vendor_id;
         let pid = attrs.product_id;
+        let is_bt_hid = is_bluetooth_hid_path_utf16(&path_wide);
 
         if caps_ok {
             if let Some((pct, chg)) = probe_standard_hid_battery(dev.0, preparsed.0, &caps) {
@@ -1333,7 +1494,11 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                         percent: pct,
                         charging: chg,
                         kind,
-                        transport: BatteryTransport::Wireless24G,
+                        transport: if is_bt_hid {
+                            BatteryTransport::Bluetooth
+                        } else {
+                            BatteryTransport::Wireless24G
+                        },
                     });
                 }
             } else {
@@ -1360,6 +1525,8 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                     0x1B1C => probe_corsair_hid(&mut io, &caps, &raw_name, pid),
                     0x24AE => probe_rapoo_hid(&mut io, &caps, &raw_name, pid),
                     0x054C => probe_sony_dualsense_hid(&mut io, &caps, &raw_name, pid),
+                    // 炬芯 Actions 芯片（如部分倍思 2.4G 接收器）禁止私有盲探，避免误触发 ADFU 引导模式。
+                    0x10D6 => Vec::new(),
                     0x373B | 0x3554 | 0x248A | 0x3710 | 0x1D57 | 0x093A | 0x25A7 | 0x3151
                     | 0x3434 | 0x3537 | 0x2F68 | 0x1EA7 | 0x320F | 0x361D | 0x372E | 0x19F5
                     | 0x260D | 0x3540 => {
@@ -1373,6 +1540,7 @@ fn probe_all_hid_batteries() -> Vec<BatteryDevice> {
                         }
                         r
                     }
+                    _ if is_bt_hid => Vec::new(),
                     _ => {
                         let mut r =
                             probe_mchose_realtek_hid(&mut io, has_rw, &caps, &raw_name, vid, pid);
@@ -2243,6 +2411,61 @@ mod tests {
         let mut empty = HidIoCtx::new(0, 0);
         assert!(!empty.is_usable());
         assert!(hid_read_only(&mut empty, &mut buf, 10).is_none());
+    }
+
+    #[test]
+    fn baseus_and_bt_cod_classification_and_name_fallback() {
+        // 倍思耳机 / 鼠标 / 键盘名称识别
+        for name in [
+            "Baseus Bowie M2s",
+            "Baseus Bowie H1i",
+            "Baseus Encok WM02",
+            "Baseus AeQur GH02",
+            "Baseus Bass BP1 Pro",
+            "Baseus Eli Sport 1",
+            "Baseus Storm 3",
+            "Baseus H1 Pro",
+        ] {
+            assert_eq!(infer_device_kind(name, 0, 0), BatteryDeviceKind::Headset, "{name}");
+        }
+        for name in ["Baseus F01B", "Baseus F02", "Baseus Creator Mouse"] {
+            assert_eq!(infer_device_kind(name, 0, 0), BatteryDeviceKind::Mouse, "{name}");
+        }
+        for name in ["Baseus K01A-BT5.0", "Baseus K01B-BT3.0", "Baseus K02", "Baseus Creator Keyboard"] {
+            assert_eq!(infer_device_kind(name, 0, 0), BatteryDeviceKind::Keyboard, "{name}");
+        }
+
+        // 蓝牙 CoD 通用分类（未知型号也能按硬件类别归类）
+        assert_eq!(infer_kind_from_bt_cod(0x240404), BatteryDeviceKind::Headset);
+        assert_eq!(infer_kind_from_bt_cod(0x240418), BatteryDeviceKind::Headset);
+        assert_eq!(infer_kind_from_bt_cod(0x002540), BatteryDeviceKind::Keyboard);
+        assert_eq!(infer_kind_from_bt_cod(0x002580), BatteryDeviceKind::Mouse);
+        assert_eq!(infer_kind_from_bt_cod(0x0025C0), BatteryDeviceKind::Keyboard);
+        assert_eq!(infer_kind_from_bt_cod(0x002508), BatteryDeviceKind::Gamepad);
+
+        // BLE Battery Service 泛用子节名回退到同容器主设备名，HFP/CoD 作为类型兜底
+        assert!(is_generic_bt_service_name("Battery Service"));
+        assert!(is_generic_bt_service_name("Bluetooth Low Energy GATT compliant HID device"));
+        assert!(!is_generic_bt_service_name("Baseus K01A-BT5.0"));
+        assert_eq!(
+            resolve_bt_device_name_and_kind(
+                Some("Battery Service"),
+                Some("Baseus K01A-BT5.0"),
+                Some(0x002540),
+                false,
+            ),
+            ("Baseus K01A-BT5.0".into(), BatteryDeviceKind::Keyboard)
+        );
+        assert_eq!(
+            resolve_bt_device_name_and_kind(Some("Baseus NewModel"), None, None, true),
+            ("Baseus NewModel".into(), BatteryDeviceKind::Headset)
+        );
+
+        let to_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        assert!(is_bt_hfp_instance_id_utf16(&to_u16("BTHENUM\\{0000111E-0000-1000-8000-00805F9B34FB}_LOCALMFG\\8&1")));
+        assert!(!is_bt_hfp_instance_id_utf16(&to_u16("BTHLEDEVICE\\{0000180F-0000-1000-8000-00805F9B34FB}\\8&1")));
+        assert!(is_bluetooth_hid_path_utf16(&to_u16("\\\\?\\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev#1")));
+        assert!(!is_bluetooth_hid_path_utf16(&to_u16("\\\\?\\hid#vid_046d&pid_c548#1")));
     }
 
     #[test]
