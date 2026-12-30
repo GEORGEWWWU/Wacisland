@@ -1105,8 +1105,39 @@ fn parse_codex_window(win: &Value, default_label: &str, now_epoch: i64) -> Optio
                 .map(|s| now_epoch + s)
         })
         .unwrap_or(0);
+    // 优先按窗口时长识别标签，缺失或非常规时长时回退至字段位置默认标签
+    let parse_pos_i64 = |v: &Value| -> Option<i64> {
+        v.as_i64().filter(|&n| n > 0).or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0 && *f < (i64::MAX as f64))
+                .map(|f| f.round() as i64)
+                .filter(|&n| n > 0)
+        })
+    };
+    let window_secs = ["window_minutes", "windowMinutes"]
+        .into_iter()
+        .find_map(|k| {
+            win.get(k)
+                .and_then(parse_pos_i64)
+                .and_then(|m| m.checked_mul(60))
+        })
+        .or_else(|| {
+            [
+                "limit_window_seconds",
+                "limitWindowSeconds",
+                "window_seconds",
+                "windowSeconds",
+            ]
+            .into_iter()
+            .find_map(|k| win.get(k).and_then(parse_pos_i64))
+        });
+    let label = match window_secs {
+        Some(18_000) => "5h 窗口",
+        Some(604_800) => "周额度",
+        _ => default_label,
+    };
     Some(AiQuotaBucket {
-        label: default_label.to_string(),
+        label: label.to_string(),
         remaining_fraction: remaining,
         reset_at_epoch: reset_at,
     })
@@ -1950,6 +1981,39 @@ mod tests {
         assert_eq!(parsed2.status, AiPlatformStatus::Cached);
         assert_eq!(parsed2.plan_badge, "Pro");
         assert_eq!(parsed2.groups[0].primary.as_ref().unwrap().remaining_pct(1_797_340_000, true), 45);
+        assert_eq!(parsed2.groups[0].primary.as_ref().unwrap().label, "5h 窗口");
+    }
+
+    #[test]
+    fn codex_weekly_only_primary_window_uses_weekly_label() {
+        // 仅返回周额度窗口时，会话日志与在线响应均应按时长识别为「周额度」
+        let jsonl = r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":25,"window_minutes":10080},"secondary":null}}}"#;
+        let parsed_jsonl = parse_codex_session_jsonl_line(jsonl, 0, false).unwrap();
+        let primary_jsonl = parsed_jsonl.groups[0].primary.as_ref().unwrap();
+        assert_eq!(primary_jsonl.label, "周额度");
+        assert_eq!(primary_jsonl.remaining_pct(0, false), 75);
+        assert!(parsed_jsonl.groups[0].secondary.is_none());
+
+        let camel_jsonl = r#"{"rateLimits":{"primary":{"usedPercent":25,"windowMinutes":10080},"secondary":null}}"#;
+        let parsed_camel = parse_codex_session_jsonl_line(camel_jsonl, 0, false).unwrap();
+        assert_eq!(parsed_camel.groups[0].primary.as_ref().unwrap().label, "周额度");
+
+        let api_weekly: Value = serde_json::from_str(
+            r#"{"rate_limit":{"primary_window":{"limit_window_seconds":604800,"used_percent":25},"secondary_window":null}}"#,
+        )
+        .unwrap();
+        let parsed_api = parse_codex_usage_payload(&api_weekly, 0).unwrap();
+        let primary_api = parsed_api.groups[0].primary.as_ref().unwrap();
+        assert_eq!(primary_api.label, "周额度");
+        assert_eq!(primary_api.remaining_pct(0, false), 75);
+        assert!(parsed_api.groups[0].secondary.is_none());
+
+        let api_5h: Value = serde_json::from_str(
+            r#"{"rate_limit":{"primary_window":{"limit_window_seconds":18000,"used_percent":25},"secondary_window":null}}"#,
+        )
+        .unwrap();
+        let parsed_5h = parse_codex_usage_payload(&api_5h, 0).unwrap();
+        assert_eq!(parsed_5h.groups[0].primary.as_ref().unwrap().label, "5h 窗口");
     }
 
     #[test]
