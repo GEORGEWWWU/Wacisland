@@ -500,6 +500,8 @@ pub struct IslandWindow {
     game_mode_detector: crate::desktop::GameModeDetector,
     topmost_last_checked: Option<Instant>,
     passthrough_ex_style_active: bool,
+    // 当前穿透样式是否由隐藏态强制产生，用于区分日志语义。
+    passthrough_hidden_forced: bool,
     passthrough_hovered: bool,
     passthrough_fade: f32,
     passthrough_target: f32,
@@ -619,11 +621,14 @@ impl IslandWindow {
             let resolved = resolve_target_monitor(&cfg.target_monitor_id);
             let monitor = resolved.active;
             let (canvas_w_dip, canvas_h_dip) = canvas_dimensions(cfg.island_position);
-            let mut ex_style =
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            if cfg.mouse_passthrough {
-                ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
-            }
+            // 窗口初始隐藏，直接带上穿透样式以满足「隐藏态必穿透」不变式：
+            // 避免首帧样式来回切换，也消除建窗到首帧之间的非穿透期。
+            let ex_style = WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT;
 
             let (hwnd, window_band) = crate::desktop::create_island_window_with_band(
                 ex_style,
@@ -796,7 +801,9 @@ impl IslandWindow {
                 game_mode_active: false,
                 game_mode_detector: crate::desktop::GameModeDetector::default(),
                 topmost_last_checked: None,
-                passthrough_ex_style_active: cfg.mouse_passthrough,
+                // 建窗已带穿透样式，状态机与实际样式位一致。
+                passthrough_ex_style_active: true,
+                passthrough_hidden_forced: !cfg.mouse_passthrough,
                 passthrough_hovered: false,
                 passthrough_fade: 1.0,
                 passthrough_target: 1.0,
@@ -1475,17 +1482,15 @@ impl IslandWindow {
     }
 
     fn sync_mouse_passthrough_style(&mut self, enabled: bool) {
-        // A hidden island must never intercept mouse input. The window is created
-        // with CreateWindowInBand and stays hidden; on Windows 11 a hidden band
-        // window that was never layered keeps a stale DWM hit-test surface covering
-        // its whole rect, which blocks clicks on Explorer's address/search bar even
-        // though IsWindowVisible is false. Keeping WS_EX_LAYERED | WS_EX_TRANSPARENT
-        // applied while hidden makes the window click-through and rebuilds that
-        // surface; the bits are cleared again before the island is shown.
+        // 窗口优先由 CreateWindowInBand(ZBID_UIACCESS) 创建，失败回退 CreateWindowExW。
+        // Win11 上从未层化的隐藏窗口会保留覆盖整个窗口矩形的陈旧 DWM 命中面，
+        // 即使 IsWindowVisible=false 也会挡住资源管理器地址栏/搜索框的点击。
+        // 隐藏态保持 WS_EX_LAYERED | WS_EX_TRANSPARENT，靠 SWP_FRAMECHANGED 重建命中面；显示前清除。
         let click_through = enabled || !self.is_visible;
         if self.passthrough_ex_style_active == click_through {
             return;
         }
+        let was_hidden_forced = self.passthrough_hidden_forced;
         unsafe {
             let cur = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
             let mask = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
@@ -1494,7 +1499,9 @@ impl IslandWindow {
             } else {
                 cur & !mask
             };
-            SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
+            if cur != next {
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
+            }
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND(std::ptr::null_mut()),
@@ -1506,6 +1513,7 @@ impl IslandWindow {
             );
         }
         self.passthrough_ex_style_active = click_through;
+        self.passthrough_hidden_forced = click_through && !enabled;
         if click_through {
             self.reset_pointer_interaction();
         } else {
@@ -1519,6 +1527,8 @@ impl IslandWindow {
                 "Mouse passthrough enabled (WS_EX_LAYERED | WS_EX_TRANSPARENT)"
             } else if click_through {
                 "Hidden island forced click-through (WS_EX_LAYERED | WS_EX_TRANSPARENT)"
+            } else if was_hidden_forced {
+                "Island shown: hidden-state click-through released"
             } else {
                 "Mouse passthrough disabled"
             },
@@ -1574,9 +1584,7 @@ impl IslandWindow {
         if should_show != self.is_visible {
             self.is_visible = should_show;
             self.dirty = true;
-            // Update the click-through style for the new visibility state before
-            // ShowWindow: hidden -> layered/transparent (click-through), shown ->
-            // match the configured passthrough so the island is interactive again.
+            // ShowWindow 前按新可见性同步穿透样式：隐藏强制穿透，显示恢复配置值以恢复交互。
             let pt = self.effective_mouse_passthrough(cfg);
             self.sync_mouse_passthrough_style(pt);
             if !should_show {
