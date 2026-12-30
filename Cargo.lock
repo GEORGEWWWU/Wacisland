@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "wacisland"
-version = "1.0.4-beta.2"
+version = "1.0.4-beta.3"
 dependencies = [
  "embed-resource",
  "serde",
