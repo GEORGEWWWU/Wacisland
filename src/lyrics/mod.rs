@@ -706,16 +706,13 @@ fn lyrics_worker_loop(
                 pending_job.manual_source,
                 LyricSource::QqMusic | LyricSource::Netease
             );
-        // 兜底源（酷狗/酷我/LRCLIB 等）本身不提供逐字时间戳，其结果不代表逐字能力故障，
-        // 不计入熔断，否则连续几首兜底命中会把逐字歌词整体误熔断
+        // 仅当成功抓取到歌词且来源具备逐字能力（QQ 音乐/网易云）时才计入熔断统计：
+        // 兜底源（酷狗/酷我/LRCLIB 等）本身不提供逐字时间戳，无结果也不代表逐字能力故障，
+        // 均不计入，否则连续几首兜底命中或查无歌词会把逐字歌词整体误熔断
         let wbw_capable_source = fetched
             .as_ref()
-            .is_none_or(|m| matches!(m.source, LyricSource::QqMusic | LyricSource::Netease));
-        if pending_job.want_wbw
-            && wbw_capable_mode
-            && wbw_capable_source
-            && (!pending_job.query.is_browser || fetched.is_some())
-        {
+            .is_some_and(|m| matches!(m.source, LyricSource::QqMusic | LyricSource::Netease));
+        if pending_job.want_wbw && wbw_capable_mode && wbw_capable_source {
             if got_wbw {
                 wbw_failures.store(0, Ordering::Relaxed);
             } else {
