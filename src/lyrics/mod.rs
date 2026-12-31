@@ -353,6 +353,7 @@ pub struct LyricController {
     generation: Arc<AtomicU64>,
     wbw_failures: Arc<AtomicU32>,
     wbw_circuit_open: Arc<AtomicBool>,
+    last_wbw_enabled: AtomicBool,
     active_cancel: Mutex<Arc<AtomicBool>>,
     last_sig: Mutex<Option<RequestSignature>>,
     cmd_tx: Sender<WorkerMsg>,
@@ -403,6 +404,7 @@ impl LyricController {
             generation,
             wbw_failures,
             wbw_circuit_open,
+            last_wbw_enabled: AtomicBool::new(false),
             active_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             last_sig: Mutex::new(None),
             cmd_tx,
@@ -457,13 +459,13 @@ impl LyricController {
         }
 
         let track_key = make_track_key(&media.app_id, &media.title, &media.artist);
-        if cfg.word_by_word_lyrics
-            && self.is_wbw_auto_disabled()
-            && self.last_sig.lock().is_ok_and(|g| {
-                g.as_ref().is_some_and(|prev| !prev.want_wbw && prev.track_key == track_key)
-            })
-        {
+        // 仅在用户从「关」切到「开」时重置熔断，避免开关关闭期间被自动重置而反复失效
+        let was_wbw_enabled = self
+            .last_wbw_enabled
+            .swap(cfg.word_by_word_lyrics, Ordering::Relaxed);
+        if cfg.word_by_word_lyrics && !was_wbw_enabled {
             self.reset_wbw_circuit();
+            logger::info("LYRICS", "Word-by-word lyrics re-enabled; wbw circuit reset");
         }
         let want_wbw = cfg.word_by_word_lyrics && !self.is_wbw_auto_disabled();
         let is_browser = is_browser_app(&media.app_id);
@@ -696,18 +698,24 @@ fn lyrics_worker_loop(
             continue;
         }
 
+        let got_wbw = fetched
+            .as_ref()
+            .is_some_and(|m| has_word_by_word_data(&m.lines));
         let wbw_capable_mode = pending_job.mode == LyricSourceMode::Auto
             || matches!(
                 pending_job.manual_source,
                 LyricSource::QqMusic | LyricSource::Netease
             );
+        // 兜底源（酷狗/酷我/LRCLIB 等）本身不提供逐字时间戳，其结果不代表逐字能力故障，
+        // 不计入熔断，否则连续几首兜底命中会把逐字歌词整体误熔断
+        let wbw_capable_source = fetched
+            .as_ref()
+            .is_none_or(|m| matches!(m.source, LyricSource::QqMusic | LyricSource::Netease));
         if pending_job.want_wbw
             && wbw_capable_mode
+            && wbw_capable_source
             && (!pending_job.query.is_browser || fetched.is_some())
         {
-            let got_wbw = fetched
-                .as_ref()
-                .is_some_and(|m| has_word_by_word_data(&m.lines));
             if got_wbw {
                 wbw_failures.store(0, Ordering::Relaxed);
             } else {
@@ -716,12 +724,23 @@ fn lyrics_worker_loop(
                     if !wbw_circuit_open.swap(true, Ordering::Relaxed) {
                         logger::warn(
                             "LYRICS",
-                            "Word-by-word lyrics unavailable for 5 consecutive tracks; auto-disabled until next restart",
+                            "Word-by-word lyrics unavailable for 5 consecutive tracks; auto-disabled until re-enabled",
                         );
                     }
                 }
             }
         }
+
+        // 请求了逐字但结果不含逐字数据时，按「非逐字」结果入缓存，
+        // 避免重新打开逐字开关时命中这份无逐字的缓存而不再重新抓取（逐字歌词打不开的根因）
+        let store_cache_key = if pending_job.want_wbw && fetched.is_some() && !got_wbw {
+            CacheKey {
+                want_wbw: false,
+                ..cache_key.clone()
+            }
+        } else {
+            cache_key.clone()
+        };
 
         let result_arc = fetched.map(|m| {
             logger::info(
@@ -771,17 +790,17 @@ fn lyrics_worker_loop(
 
         if let Some(ref arc) = result_arc {
             if let Ok(mut cache) = shared_cache.lock() {
-                cache.retain(|(k, _)| k != &cache_key);
+                cache.retain(|(k, _)| k != &store_cache_key);
                 if cache.len() >= CACHE_CAPACITY {
                     cache.pop_back();
                 }
-                cache.push_front((cache_key.clone(), Arc::clone(arc)));
+                cache.push_front((store_cache_key.clone(), Arc::clone(arc)));
             }
             if let Ok(mut neg) = shared_neg_cache.lock() {
-                negative_cache_remove(&mut neg, &cache_key);
+                negative_cache_remove(&mut neg, &store_cache_key);
             }
         } else if let Ok(mut neg) = shared_neg_cache.lock() {
-            negative_cache_insert(&mut neg, cache_key, Instant::now());
+            negative_cache_insert(&mut neg, store_cache_key, Instant::now());
         }
 
         if commit_if_current(&current, &generation, pending_job.generation, result_arc) {
