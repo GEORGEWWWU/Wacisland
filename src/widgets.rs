@@ -3717,15 +3717,16 @@ impl WidgetRenderer {
 
         let hdr_max_w = (right_cursor - left - 6.0).max(80.0);
         let title_w = self.measure_text_width("文件中转站", &self.fmt_exp_hdr_bold, 110.0).ceil();
+        // 预留 4dp 绘制余量，避免动画浮点坐标舍入或粗体外伸触发省略号闪烁
         self.draw_direct_text(
             dc,
             "文件中转站",
             &self.fmt_exp_hdr_bold,
             Rect {
                 x: left,
-                y: pill.y + 15.0,
-                w: title_w.min(hdr_max_w),
-                h: 18.0,
+                y: pill.y + 14.0,
+                w: (title_w + 4.0).min(hdr_max_w),
+                h: 20.0,
             },
             brush,
             fg,
