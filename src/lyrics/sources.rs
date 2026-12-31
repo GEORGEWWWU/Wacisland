@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
@@ -306,6 +306,9 @@ api_structs! {
 fn is_expired(cancel: &AtomicBool, deadline: Instant) -> bool {
     cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
 }
+
+/// 第三方 vkeys 接口单次探测上限：超时后本轮跳过，避免拖死 QQ 源官方接口兜底
+const VKEYS_PROBE_CAP: Duration = Duration::from_millis(1000);
 
 pub fn fetch_from_source(
     source: LyricSource,
@@ -613,6 +616,7 @@ fn fetch_qq_music(
     let mut tried_mids: HashSet<String> = HashSet::new();
     let mut tried_ids: HashSet<i64> = HashSet::new();
     let mut vkeys_lyric_failed = false;
+    let mut vkeys_search_failed = false;
 
     for kw in &keywords {
         if is_expired(cancel, deadline) {
@@ -621,23 +625,32 @@ fn fetch_qq_music(
         let mut picks: Vec<QqPick> = Vec::new();
         let word = url_encode(kw);
 
-        let vkeys_path = format!("/v2/music/tencent/search/song?word={word}");
-        if let Some((200, body)) = http_get("api.vkeys.cn", &vkeys_path, "", cancel, deadline) {
-            if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
-                for item in resp.data.0.into_iter().take(12) {
-                    let meta = CandidateMeta {
-                        title: item.song.into_string(),
-                        artist: item.singer.into_string(),
-                        album: item.album.into_string(),
-                        duration_secs: item.interval.0.filter(|&d| d > 1.0),
-                    };
-                    let Some(score) = score_candidate(query, &meta) else { continue };
-                    let mid = item.mid.into_non_empty();
-                    if item.id.0.is_none() && mid.is_none() {
-                        continue;
+        // vkeys 在当前网络可能连接超时（实测不可达）：短超时探测一次，失败后本轮跳过 vkeys，
+        // 让下面的 c.y.qq.com smartbox 兜底仍有时间执行，否则整个 deadline 会被 vkeys 吃光
+        if !vkeys_search_failed {
+            let vkeys_path = format!("/v2/music/tencent/search/song?word={word}");
+            let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
+            if let Some((200, body)) =
+                http_get("api.vkeys.cn", &vkeys_path, "", cancel, vkeys_deadline)
+            {
+                if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
+                    for item in resp.data.0.into_iter().take(12) {
+                        let meta = CandidateMeta {
+                            title: item.song.into_string(),
+                            artist: item.singer.into_string(),
+                            album: item.album.into_string(),
+                            duration_secs: item.interval.0.filter(|&d| d > 1.0),
+                        };
+                        let Some(score) = score_candidate(query, &meta) else { continue };
+                        let mid = item.mid.into_non_empty();
+                        if item.id.0.is_none() && mid.is_none() {
+                            continue;
+                        }
+                        picks.push(QqPick { id: item.id.0, mid, meta, score });
                     }
-                    picks.push(QqPick { id: item.id.0, mid, meta, score });
                 }
+            } else {
+                vkeys_search_failed = true;
             }
         }
 
@@ -693,8 +706,9 @@ fn fetch_qq_music(
 
             if want_wbw {
                 if let Some(ref path) = vkeys_path {
+                    let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
                     if let Some(res) = try_vkeys_qq_lyric(
-                        path, picked.score, &picked.meta, true, cancel, deadline, &mut vkeys_lyric_failed,
+                        path, picked.score, &picked.meta, true, cancel, vkeys_deadline, &mut vkeys_lyric_failed,
                     ) {
                         return Some(res);
                     }
@@ -712,8 +726,9 @@ fn fetch_qq_music(
                         ) {
                             if needs_qq_translation_backfill(&res.lines) {
                                 if let Some(ref path) = vkeys_path {
+                                    let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
                                     backfill_qq_translation_via_vkeys(
-                                        path, &mut res.lines, cancel, deadline, &mut vkeys_lyric_failed,
+                                        path, &mut res.lines, cancel, vkeys_deadline, &mut vkeys_lyric_failed,
                                     );
                                 }
                             }
@@ -725,8 +740,9 @@ fn fetch_qq_music(
 
             if !want_wbw {
                 if let Some(ref path) = vkeys_path {
+                    let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
                     if let Some(res) = try_vkeys_qq_lyric(
-                        path, picked.score, &picked.meta, false, cancel, deadline, &mut vkeys_lyric_failed,
+                        path, picked.score, &picked.meta, false, cancel, vkeys_deadline, &mut vkeys_lyric_failed,
                     ) {
                         return Some(res);
                     }
@@ -780,7 +796,8 @@ fn fetch_netease(
 
         if picks.is_empty() && !is_expired(cancel, deadline) {
             let path = format!("/v2/music/netease?word={word}");
-            if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
+            let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
+            if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, vkeys_deadline) {
                 if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
                     for item in resp.data.0.into_iter().take(12) {
                         let Some(id) = item.id.0 else { continue };
@@ -829,7 +846,8 @@ fn fetch_netease(
 
             if !is_expired(cancel, deadline) {
                 let path = format!("/v2/music/netease/lyric?id={}", picked.id);
-                if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, deadline) {
+                let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
+                if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, vkeys_deadline) {
                     if want_wbw {
                         if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
                             let raw_lrc = data.lrc.as_deref().filter(|s| !s.is_empty()).or(data.rc.as_deref());

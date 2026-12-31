@@ -712,11 +712,7 @@ fn lyrics_worker_loop(
         let wbw_capable_source = fetched
             .as_ref()
             .is_some_and(|m| matches!(m.source, LyricSource::QqMusic | LyricSource::Netease));
-        if pending_job.want_wbw
-            && wbw_capable_mode
-            && wbw_capable_source
-            && (!pending_job.query.is_browser || fetched.is_some())
-        {
+        if pending_job.want_wbw && wbw_capable_mode && wbw_capable_source {
             if got_wbw {
                 wbw_failures.store(0, Ordering::Relaxed);
             } else {
