@@ -948,7 +948,7 @@ fn fetch_auto_concurrent(
         wbw_circuits,
     );
     if !primary_results.is_empty() {
-        return pick_best_auto_match(primary_results);
+        return pick_best_auto_match_with_wbw(primary_results, want_wbw);
     }
 
     if parent_cancel.load(Ordering::Relaxed)
@@ -966,7 +966,7 @@ fn fetch_auto_concurrent(
         hard_deadline,
         wbw_circuits,
     );
-    pick_best_auto_match(fallback_results)
+    pick_best_auto_match_with_wbw(fallback_results, want_wbw)
 }
 
 struct InFlightSlotGuard;
@@ -1091,6 +1091,17 @@ fn fetch_sources_batch(
 
     batch_cancel.store(true, Ordering::Relaxed);
     results
+}
+
+/// Auto 模式选源：请求了逐字且候选中存在含逐字数据的结果时，只在逐字结果里选最优，
+/// 避免纯 LRC 结果（如网易云普通歌词）凭基础匹配分压过带逐字的 QQ 结果导致逐字丢失
+fn pick_best_auto_match_with_wbw(results: Vec<SourceMatch>, want_wbw: bool) -> Option<SourceMatch> {
+    if want_wbw && results.iter().any(|m| has_word_by_word_data(&m.lines)) {
+        return pick_best_auto_match(
+            results.into_iter().filter(|m| has_word_by_word_data(&m.lines)).collect(),
+        );
+    }
+    pick_best_auto_match(results)
 }
 
 pub fn pick_best_auto_match(results: Vec<SourceMatch>) -> Option<SourceMatch> {
@@ -1763,6 +1774,26 @@ mod tests {
         assert!(circuits.reset_all());
         assert!(!circuits.any_open());
         assert!(!circuits.reset_all(), "无状态时重置不应声称有变化");
+    }
+
+    #[test]
+    fn auto_pick_prefers_wbw_match_when_wbw_requested() {
+        let plain = sample_track(LyricSource::Netease, 117);
+        let mut wbw = sample_track(LyricSource::QqMusic, 77);
+        wbw.lines = vec![
+            wbw_line(1.0, "故事的小黄花"),
+            wbw_line(5.0, "从出生那年就飘着"),
+            wbw_line(9.0, "童年的荡秋千"),
+        ];
+        assert!(has_word_by_word_data(&wbw.lines));
+        assert!(!has_word_by_word_data(&plain.lines));
+
+        // 请求逐字：即使纯 LRC 得分更高（117 > 77），也优先选含逐字数据的结果
+        let picked = pick_best_auto_match_with_wbw(vec![plain.clone(), wbw.clone()], true).unwrap();
+        assert_eq!(picked.source, LyricSource::QqMusic);
+        // 未请求逐字：仍按分数选
+        let picked_plain = pick_best_auto_match_with_wbw(vec![plain, wbw], false).unwrap();
+        assert_eq!(picked_plain.source, LyricSource::Netease);
     }
 
     #[test]
