@@ -6,7 +6,7 @@ pub mod sources;
 
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender},
     Arc, Mutex,
 };
@@ -48,6 +48,112 @@ const INTRO_MIN_LEAD_SECS: f64 = 3.5;
 const INTERLUDE_MIN_GAP_SECS: f64 = 10.5;
 
 const WBW_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WbwCircuitKind {
+    Qq,
+    Netease,
+}
+
+impl WbwCircuitKind {
+    fn from_source(source: LyricSource) -> Option<Self> {
+        match source {
+            LyricSource::QqMusic => Some(Self::Qq),
+            LyricSource::Netease => Some(Self::Netease),
+            _ => None,
+        }
+    }
+
+    fn label_zh(self) -> &'static str {
+        match self {
+            Self::Qq => "QQ 音乐",
+            Self::Netease => "网易云音乐",
+        }
+    }
+}
+
+/// 逐字熔断按音源隔离：QQ 与网易云各自计数、各自熔断，互不连坐
+struct WbwCircuits {
+    qq_failures: AtomicU32,
+    qq_open: AtomicBool,
+    netease_failures: AtomicU32,
+    netease_open: AtomicBool,
+}
+
+impl WbwCircuits {
+    fn new() -> Self {
+        Self {
+            qq_failures: AtomicU32::new(0),
+            qq_open: AtomicBool::new(false),
+            netease_failures: AtomicU32::new(0),
+            netease_open: AtomicBool::new(false),
+        }
+    }
+
+    fn kind_state(&self, kind: WbwCircuitKind) -> (&AtomicU32, &AtomicBool) {
+        match kind {
+            WbwCircuitKind::Qq => (&self.qq_failures, &self.qq_open),
+            WbwCircuitKind::Netease => (&self.netease_failures, &self.netease_open),
+        }
+    }
+
+    fn is_kind_open(&self, kind: WbwCircuitKind) -> bool {
+        self.kind_state(kind).1.load(Ordering::Relaxed)
+    }
+
+    fn is_source_open(&self, source: LyricSource) -> bool {
+        WbwCircuitKind::from_source(source).is_some_and(|k| self.is_kind_open(k))
+    }
+
+    #[cfg(test)]
+    fn any_open(&self) -> bool {
+        self.qq_open.load(Ordering::Relaxed) || self.netease_open.load(Ordering::Relaxed)
+    }
+
+    /// 记录一次具备逐字能力的音源抓取结果；达到阈值后仅熔断该音源
+    fn record(&self, kind: WbwCircuitKind, got_wbw: bool) {
+        let (failures, open) = self.kind_state(kind);
+        if open.load(Ordering::Relaxed) {
+            return;
+        }
+        if got_wbw {
+            failures.store(0, Ordering::Relaxed);
+            return;
+        }
+        let count = failures.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if count >= WBW_CIRCUIT_BREAKER_THRESHOLD && !open.swap(true, Ordering::Relaxed) {
+            logger::warn(
+                "LYRICS",
+                &format!(
+                    "Word-by-word lyrics unavailable via {} for {} consecutive tracks; auto-disabled until re-enabled",
+                    kind.label_zh(),
+                    WBW_CIRCUIT_BREAKER_THRESHOLD
+                ),
+            );
+        }
+    }
+
+    /// 重置全部熔断状态，返回是否确实重置了非零状态（用于避免冷启动误打日志）
+    fn reset_all(&self) -> bool {
+        let qq_failures = self.qq_failures.swap(0, Ordering::Relaxed);
+        let qq_open = self.qq_open.swap(false, Ordering::Relaxed);
+        let ne_failures = self.netease_failures.swap(0, Ordering::Relaxed);
+        let ne_open = self.netease_open.swap(false, Ordering::Relaxed);
+        qq_failures != 0 || qq_open || ne_failures != 0 || ne_open
+    }
+}
+
+const WBW_TOGGLE_UNINIT: u8 = 0;
+const WBW_TOGGLE_OFF: u8 = 1;
+const WBW_TOGGLE_ON: u8 = 2;
+
+/// 逐字开关三态边缘检测：返回本次调用是否构成「关 → 开」的开启边缘。
+/// 首次初始化（未初始化 → 开）不算开启边缘，避免冷启动误判与误打日志。
+fn wbw_toggle_just_enabled(state: &AtomicU8, enabled: bool) -> bool {
+    let next = if enabled { WBW_TOGGLE_ON } else { WBW_TOGGLE_OFF };
+    let prev = state.swap(next, Ordering::Relaxed);
+    enabled && prev == WBW_TOGGLE_OFF
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LyricDisplayCue<'a> {
@@ -228,13 +334,22 @@ impl CacheKey {
         want_wbw: bool,
         query: &TrackQuery,
     ) -> Self {
+        let manual_source = if mode == LyricSourceMode::Auto {
+            LyricSource::QqMusic
+        } else {
+            manual_source
+        };
+        // 酷狗/酷我/LRCLIB 本身不提供逐字时间戳：手动选这些源时缓存键固定按非逐字归属，
+        // 否则查询键（true）与写入键（false）不一致会导致这类歌缓存 0% 命中
+        let want_wbw = want_wbw
+            && !(mode == LyricSourceMode::Manual
+                && matches!(
+                    manual_source,
+                    LyricSource::Kugou | LyricSource::Kuwo | LyricSource::LrcLib
+                ));
         Self {
             mode,
-            manual_source: if mode == LyricSourceMode::Auto {
-                LyricSource::QqMusic
-            } else {
-                manual_source
-            },
+            manual_source,
             want_wbw,
             title: query.cache_title_key().to_string(),
             artist: query.cache_artist_key().to_string(),
@@ -299,7 +414,7 @@ fn negative_cache_remove(cache: &mut VecDeque<(CacheKey, Instant)>, key: &CacheK
     cache.retain(|(k, _)| k != key);
 }
 
-fn lookup_cached_track(
+fn lookup_cached_track_exact(
     shared_cache: &SharedLyricCache,
     cache_key: &CacheKey,
     track_revision: u64,
@@ -320,6 +435,43 @@ fn lookup_cached_track(
     Some(retagged)
 }
 
+/// 按请求键查找缓存：先精确匹配；关闭逐字时可复用同曲已有的逐字缓存
+/// （渲染层已按开关即时关闭高亮，零闪屏且不重复发网）。
+fn lookup_cached_track(
+    shared_cache: &SharedLyricCache,
+    cache_key: &CacheKey,
+    track_revision: u64,
+    track_key: &str,
+) -> Option<Arc<LyricTrack>> {
+    if let Some(track) = lookup_cached_track_exact(shared_cache, cache_key, track_revision, track_key) {
+        return Some(track);
+    }
+    if !cache_key.want_wbw {
+        let wbw_key = CacheKey {
+            want_wbw: true,
+            ..cache_key.clone()
+        };
+        return lookup_cached_track_exact(shared_cache, &wbw_key, track_revision, track_key)
+            .filter(|t| has_word_by_word_data(&t.lines));
+    }
+    None
+}
+
+/// 逐字开关从关切回开时清理：清掉按「逐字」键缓存但实际不含逐字数据的结果，
+/// 确保重开逐字一定会重新抓取，而不是命中旧的无逐字结果
+fn evict_stale_wbw_entries(shared_cache: &SharedLyricCache) {
+    if let Ok(mut cache) = shared_cache.lock() {
+        cache.retain(|(k, t)| !(k.want_wbw && !has_word_by_word_data(&t.lines)));
+    }
+}
+
+/// 逐字开关从关切回开时清理逐字键下的负缓存，避免刚开开关就命中历史「无结果」记录
+fn evict_wbw_negative_cache(shared_neg_cache: &SharedNegativeCache) {
+    if let Ok(mut neg) = shared_neg_cache.lock() {
+        neg.retain(|(k, _)| !k.want_wbw);
+    }
+}
+
 fn set_current_thread_low_memory_priority() {
     unsafe {
         let priority = MEMORY_PRIORITY_INFORMATION {
@@ -334,13 +486,15 @@ fn set_current_thread_low_memory_priority() {
     }
 }
 
-fn run_fetch_once(job: &FetchJob) -> Option<SourceMatch> {
+fn run_fetch_once(job: &FetchJob, wbw_circuits: &WbwCircuits) -> Option<SourceMatch> {
     match job.mode {
-        LyricSourceMode::Auto => fetch_auto_concurrent(&job.query, job.want_wbw, &job.cancel),
+        LyricSourceMode::Auto => {
+            fetch_auto_concurrent(&job.query, job.want_wbw, &job.cancel, wbw_circuits)
+        }
         LyricSourceMode::Manual => fetch_from_source(
             job.manual_source,
             &job.query,
-            job.want_wbw,
+            job.want_wbw && !wbw_circuits.is_source_open(job.manual_source),
             &job.cancel,
             Instant::now() + HARD_TIMEOUT,
         ),
@@ -352,9 +506,8 @@ pub struct LyricController {
     cache: SharedLyricCache,
     neg_cache: SharedNegativeCache,
     generation: Arc<AtomicU64>,
-    wbw_failures: Arc<AtomicU32>,
-    wbw_circuit_open: Arc<AtomicBool>,
-    last_wbw_enabled: AtomicBool,
+    wbw_circuits: Arc<WbwCircuits>,
+    last_wbw_enabled: AtomicU8,
     active_cancel: Mutex<Arc<AtomicBool>>,
     last_sig: Mutex<Option<RequestSignature>>,
     cmd_tx: Sender<WorkerMsg>,
@@ -368,8 +521,7 @@ impl LyricController {
         let neg_cache: SharedNegativeCache =
             Arc::new(Mutex::new(VecDeque::with_capacity(NEGATIVE_CACHE_CAPACITY)));
         let generation = Arc::new(AtomicU64::new(0));
-        let wbw_failures = Arc::new(AtomicU32::new(0));
-        let wbw_circuit_open = Arc::new(AtomicBool::new(false));
+        let wbw_circuits = Arc::new(WbwCircuits::new());
         let notify_hwnd = Arc::new(Mutex::new(0isize));
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerMsg>();
 
@@ -377,8 +529,7 @@ impl LyricController {
         let cache_clone = Arc::clone(&cache);
         let neg_clone = Arc::clone(&neg_cache);
         let gen_clone = Arc::clone(&generation);
-        let fail_clone = Arc::clone(&wbw_failures);
-        let open_clone = Arc::clone(&wbw_circuit_open);
+        let circuits_clone = Arc::clone(&wbw_circuits);
         let hwnd_clone = Arc::clone(&notify_hwnd);
 
         let _ = thread::Builder::new()
@@ -392,8 +543,7 @@ impl LyricController {
                     cache_clone,
                     neg_clone,
                     gen_clone,
-                    fail_clone,
-                    open_clone,
+                    circuits_clone,
                     hwnd_clone,
                 );
             });
@@ -403,23 +553,13 @@ impl LyricController {
             cache,
             neg_cache,
             generation,
-            wbw_failures,
-            wbw_circuit_open,
-            last_wbw_enabled: AtomicBool::new(false),
+            wbw_circuits,
+            last_wbw_enabled: AtomicU8::new(WBW_TOGGLE_UNINIT),
             active_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             last_sig: Mutex::new(None),
             cmd_tx,
             notify_hwnd,
         }
-    }
-
-    pub fn is_wbw_auto_disabled(&self) -> bool {
-        self.wbw_circuit_open.load(Ordering::Relaxed)
-    }
-
-    pub fn reset_wbw_circuit(&self) {
-        self.wbw_failures.store(0, Ordering::Relaxed);
-        self.wbw_circuit_open.store(false, Ordering::Relaxed);
     }
 
     pub fn set_notify_hwnd(&self, hwnd: HWND) {
@@ -450,6 +590,18 @@ impl LyricController {
     }
 
     pub fn sync_media(&self, media: &MediaSnapshot, cfg: &AppConfig) {
+        // 开关边缘检测必须放在最顶端（任何早退之前）：停播/关闭播放器期间切换逐字开关时，
+        // 早退路径同样要更新开关状态并重置熔断，否则重播后熔断永远不会被重置
+        if wbw_toggle_just_enabled(&self.last_wbw_enabled, cfg.word_by_word_lyrics) {
+            let had_state = self.wbw_circuits.reset_all();
+            // 重开逐字时清掉按逐字键缓存但实际不含逐字数据的结果与逐字键负缓存，确保重新抓取；
+            // 仅确实重置了非零状态时才打日志，避免正常开关切换刷误导日志
+            evict_stale_wbw_entries(&self.cache);
+            evict_wbw_negative_cache(&self.neg_cache);
+            if had_state {
+                logger::info("LYRICS", "Word-by-word lyrics re-enabled; wbw circuit reset");
+            }
+        }
         if !cfg.lyrics_enabled || !media.has_session {
             let had_any = self.last_sig.lock().is_ok_and(|g| g.is_some())
                 || self.current.lock().is_ok_and(|g| g.is_some());
@@ -460,15 +612,9 @@ impl LyricController {
         }
 
         let track_key = make_track_key(&media.app_id, &media.title, &media.artist);
-        // 仅在用户从「关」切到「开」时重置熔断，避免开关关闭期间被自动重置而反复失效
-        let was_wbw_enabled = self
-            .last_wbw_enabled
-            .swap(cfg.word_by_word_lyrics, Ordering::Relaxed);
-        if cfg.word_by_word_lyrics && !was_wbw_enabled {
-            self.reset_wbw_circuit();
-            logger::info("LYRICS", "Word-by-word lyrics re-enabled; wbw circuit reset");
-        }
-        let want_wbw = cfg.word_by_word_lyrics && !self.is_wbw_auto_disabled();
+        // 各音源逐字熔断在抓取阶段按源单独生效（见 run_fetch_once / fetch_sources_batch），
+        // 这里保留用户的逐字开关意图，用于缓存键与熔断统计
+        let want_wbw = cfg.word_by_word_lyrics;
         let is_browser = is_browser_app(&media.app_id);
         let browser_duration_blocked = is_browser && is_non_song_duration(media.duration_secs);
         let sig = RequestSignature {
@@ -613,8 +759,7 @@ fn lyrics_worker_loop(
     shared_cache: SharedLyricCache,
     shared_neg_cache: SharedNegativeCache,
     generation: Arc<AtomicU64>,
-    wbw_failures: Arc<AtomicU32>,
-    wbw_circuit_open: Arc<AtomicBool>,
+    wbw_circuits: Arc<WbwCircuits>,
     notify_hwnd: Arc<Mutex<isize>>,
 ) {
     set_current_thread_low_memory_priority();
@@ -677,7 +822,7 @@ fn lyrics_worker_loop(
         }
 
         let t0 = Instant::now();
-        let mut fetched = run_fetch_once(&pending_job);
+        let mut fetched = run_fetch_once(&pending_job, &wbw_circuits);
         if fetched.is_none()
             && !pending_job.query.is_browser
             && !is_job_stale(&pending_job, &generation)
@@ -690,7 +835,7 @@ fn lyrics_worker_loop(
                 thread::sleep(Duration::from_millis(50));
             }
             if !is_job_stale(&pending_job, &generation) {
-                fetched = run_fetch_once(&pending_job);
+                fetched = run_fetch_once(&pending_job, &wbw_circuits);
             }
         }
         let elapsed_ms = t0.elapsed().as_millis();
@@ -702,44 +847,20 @@ fn lyrics_worker_loop(
         let got_wbw = fetched
             .as_ref()
             .is_some_and(|m| has_word_by_word_data(&m.lines));
-        let wbw_capable_mode = pending_job.mode == LyricSourceMode::Auto
-            || matches!(
-                pending_job.manual_source,
-                LyricSource::QqMusic | LyricSource::Netease
-            );
-        // 仅当成功抓取到歌词且来源具备逐字能力（QQ 音乐/网易云）时才计入熔断统计：
-        // 兜底源（酷狗/酷我/LRCLIB 等）本身不提供逐字时间戳，无结果也不代表逐字能力故障，
-        // 均不计入，否则连续几首兜底命中或查无歌词会把逐字歌词整体误熔断
-        let wbw_capable_source = fetched
-            .as_ref()
-            .is_some_and(|m| matches!(m.source, LyricSource::QqMusic | LyricSource::Netease));
-        if pending_job.want_wbw && wbw_capable_mode && wbw_capable_source {
-            if got_wbw {
-                wbw_failures.store(0, Ordering::Relaxed);
-            } else {
-                let count = wbw_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                if count >= WBW_CIRCUIT_BREAKER_THRESHOLD {
-                    if !wbw_circuit_open.swap(true, Ordering::Relaxed) {
-                        logger::warn(
-                            "LYRICS",
-                            "Word-by-word lyrics unavailable for 5 consecutive tracks; auto-disabled until re-enabled",
-                        );
-                    }
-                }
+        // 熔断统计按音源隔离：仅对成功抓到歌词且来源为 QQ 音乐/网易云的请求计数，
+        // 兜底源（酷狗/酷我/LRCLIB 等）本身不提供逐字时间戳、无结果也不代表逐字能力故障，均不计入，
+        // 否则连续几首兜底命中或查无歌词会误熔断；wbw_capable_source 已同时蕴含 fetched 有值与来源能力
+        if pending_job.want_wbw {
+            if let Some(kind) = fetched
+                .as_ref()
+                .and_then(|m| WbwCircuitKind::from_source(m.source))
+            {
+                wbw_circuits.record(kind, got_wbw);
             }
         }
 
-        // 请求了逐字但结果不含逐字数据时，按「非逐字」结果入缓存，
-        // 避免重新打开逐字开关时命中这份无逐字的缓存而不再重新抓取（逐字歌词打不开的根因）
-        let store_cache_key = if pending_job.want_wbw && fetched.is_some() && !got_wbw {
-            CacheKey {
-                want_wbw: false,
-                ..cache_key.clone()
-            }
-        } else {
-            cache_key.clone()
-        };
-
+        // 缓存键与写入键保持一致（不再按结果是否有逐字改写写入键）：
+        // 无逐字结果的驱逐统一由「关 → 开」开关边缘触发（见 sync_media）
         let result_arc = fetched.map(|m| {
             logger::info(
                 "LYRICS",
@@ -788,17 +909,17 @@ fn lyrics_worker_loop(
 
         if let Some(ref arc) = result_arc {
             if let Ok(mut cache) = shared_cache.lock() {
-                cache.retain(|(k, _)| k != &store_cache_key);
+                cache.retain(|(k, _)| k != &cache_key);
                 if cache.len() >= CACHE_CAPACITY {
                     cache.pop_back();
                 }
-                cache.push_front((store_cache_key.clone(), Arc::clone(arc)));
+                cache.push_front((cache_key.clone(), Arc::clone(arc)));
             }
             if let Ok(mut neg) = shared_neg_cache.lock() {
-                negative_cache_remove(&mut neg, &store_cache_key);
+                negative_cache_remove(&mut neg, &cache_key);
             }
         } else if let Ok(mut neg) = shared_neg_cache.lock() {
-            negative_cache_insert(&mut neg, store_cache_key, Instant::now());
+            negative_cache_insert(&mut neg, cache_key, Instant::now());
         }
 
         if commit_if_current(&current, &generation, pending_job.generation, result_arc) {
@@ -807,10 +928,11 @@ fn lyrics_worker_loop(
     }
 }
 
-pub fn fetch_auto_concurrent(
+fn fetch_auto_concurrent(
     query: &Arc<TrackQuery>,
     want_wbw: bool,
     parent_cancel: &Arc<AtomicBool>,
+    wbw_circuits: &WbwCircuits,
 ) -> Option<SourceMatch> {
     let start = Instant::now();
     let hard_deadline = start + HARD_TIMEOUT;
@@ -823,6 +945,7 @@ pub fn fetch_auto_concurrent(
         parent_cancel,
         AUTO_FAST_WINDOW,
         primary_deadline,
+        wbw_circuits,
     );
     if !primary_results.is_empty() {
         return pick_best_auto_match(primary_results);
@@ -841,6 +964,7 @@ pub fn fetch_auto_concurrent(
         parent_cancel,
         AUTO_FALLBACK_FAST_WINDOW,
         hard_deadline,
+        wbw_circuits,
     );
     pick_best_auto_match(fallback_results)
 }
@@ -880,6 +1004,7 @@ fn fetch_sources_batch(
     parent_cancel: &Arc<AtomicBool>,
     fast_window: Duration,
     stage_deadline: Instant,
+    wbw_circuits: &WbwCircuits,
 ) -> Vec<SourceMatch> {
     let start = Instant::now();
     if start >= stage_deadline || parent_cancel.load(Ordering::Relaxed) || sources.is_empty() {
@@ -905,6 +1030,8 @@ fn fetch_sources_batch(
         let tx_c = tx.clone();
         let p_cancel = Arc::clone(parent_cancel);
         let b_cancel = Arc::clone(&batch_cancel);
+        // 逐字熔断按音源隔离：仅该音源熔断时降级为请求非逐字，其他音源不受影响
+        let source_want_wbw = want_wbw && !wbw_circuits.is_source_open(source);
         let spawn_res = thread::Builder::new()
             .name("wacisland-lrc-src".into())
             .stack_size(1024 * 1024)
@@ -915,7 +1042,7 @@ fn fetch_sources_batch(
                 let res = if p_cancel.load(Ordering::Relaxed) || b_cancel.load(Ordering::Relaxed) {
                     None
                 } else {
-                    fetch_from_source(source, &q, want_wbw, &b_cancel, stage_deadline)
+                    fetch_from_source(source, &q, source_want_wbw, &b_cancel, stage_deadline)
                 };
                 let _ = tx_c.send(res);
             });
@@ -1470,6 +1597,174 @@ mod tests {
         assert!(tl.sessions.is_empty());
     }
 
+    fn wbw_line(time_secs: f64, text: &str) -> LyricLine {
+        use crate::lyrics::lrc::LyricWord;
+        let len = text.encode_utf16().count();
+        LyricLine {
+            time_secs,
+            text: text.into(),
+            explicit_interlude_after: false,
+            words: vec![
+                LyricWord { start_secs: time_secs, end_secs: time_secs + 0.2, utf16_start: 0, utf16_end: 1 },
+                LyricWord { start_secs: time_secs + 0.2, end_secs: time_secs + 0.4, utf16_start: 1, utf16_end: len },
+            ],
+            translation: None,
+        }
+    }
+
+    fn track_arc(lines: Vec<LyricLine>) -> Arc<LyricTrack> {
+        Arc::new(LyricTrack {
+            track_revision: 1,
+            track_key: make_track_key("qqmusic.exe", "晴天", "周杰伦"),
+            source: LyricSource::QqMusic,
+            score: 90,
+            lines: lines.into(),
+            duration_secs: Some(269.0),
+        })
+    }
+
+    #[test]
+    fn cache_key_normalizes_wbw_for_manual_lrc_only_sources() {
+        let q = build_track_query("晴天", "周杰伦", "叶惠美", 269.0);
+        for src in [LyricSource::Kugou, LyricSource::Kuwo, LyricSource::LrcLib] {
+            let on = CacheKey::from_request(LyricSourceMode::Manual, src, true, &q);
+            let off = CacheKey::from_request(LyricSourceMode::Manual, src, false, &q);
+            assert_eq!(on, off, "{src:?} 手动源的开/关逐字缓存键应一致");
+            assert!(!on.want_wbw, "{src:?} 手动源应归一化为非逐字键");
+        }
+        // 具备逐字能力的 QQ/网易云手动源保持逐字键
+        for src in [LyricSource::QqMusic, LyricSource::Netease] {
+            let on = CacheKey::from_request(LyricSourceMode::Manual, src, true, &q);
+            assert!(on.want_wbw, "{src:?} 手动源应保留逐字键");
+        }
+        // Auto 模式不受手动源归一化影响
+        assert!(CacheKey::from_request(LyricSourceMode::Auto, LyricSource::Kugou, true, &q).want_wbw);
+    }
+
+    #[test]
+    fn reenable_evicts_plain_wbw_entries_and_wbw_negative_cache() {
+        let q = build_track_query("晴天", "周杰伦", "叶惠美", 269.0);
+        let key_on = CacheKey::from_request(LyricSourceMode::Auto, LyricSource::QqMusic, true, &q);
+        let key_off = CacheKey::from_request(LyricSourceMode::Auto, LyricSource::QqMusic, false, &q);
+        assert!(key_on.want_wbw && !key_off.want_wbw);
+
+        let cache: SharedLyricCache = Arc::new(Mutex::new(VecDeque::new()));
+        let neg: SharedNegativeCache = Arc::new(Mutex::new(VecDeque::new()));
+        let plain = track_arc(vec![line(1.0, "故事的小黄花"), line(5.0, "从出生那年就飘着")]);
+        assert!(!has_word_by_word_data(&plain.lines));
+        cache.lock().unwrap().push_front((key_on.clone(), plain));
+        negative_cache_insert(&mut neg.lock().unwrap(), key_on.clone(), Instant::now());
+        negative_cache_insert(&mut neg.lock().unwrap(), key_off.clone(), Instant::now());
+
+        evict_stale_wbw_entries(&cache);
+        evict_wbw_negative_cache(&neg);
+
+        assert!(cache.lock().unwrap().is_empty(), "逐字键下不含逐字数据的缓存应被清除");
+        let guard = neg.lock().unwrap();
+        assert!(guard.iter().all(|(k, _)| !k.want_wbw), "逐字键负缓存应被清除");
+        assert!(guard.iter().any(|(k, _)| k == &key_off), "非逐字键负缓存应保留");
+    }
+
+    #[test]
+    fn lookup_reuses_wbw_cache_when_switch_off_and_rejects_plain_fallback() {
+        let q = build_track_query("晴天", "周杰伦", "叶惠美", 269.0);
+        let key_on = CacheKey::from_request(LyricSourceMode::Auto, LyricSource::QqMusic, true, &q);
+        let key_off = CacheKey::from_request(LyricSourceMode::Auto, LyricSource::QqMusic, false, &q);
+
+        let cache: SharedLyricCache = Arc::new(Mutex::new(VecDeque::new()));
+        let wbw_track = track_arc(vec![
+            wbw_line(1.0, "故事的小黄花"),
+            wbw_line(5.0, "从出生那年就飘着"),
+            wbw_line(9.0, "童年的荡秋千"),
+        ]);
+        assert!(has_word_by_word_data(&wbw_track.lines));
+        cache.lock().unwrap().push_front((key_on.clone(), wbw_track));
+
+        // 关开关时直接复用同一首歌的逐字缓存，零闪屏且不重复发网
+        let reused = lookup_cached_track(&cache, &key_off, 2, "k").expect("should reuse wbw cache");
+        assert_eq!(reused.track_revision, 2);
+        assert!(has_word_by_word_data(&reused.lines));
+        // 开开关时精确命中逐字缓存
+        assert!(lookup_cached_track(&cache, &key_on, 3, "k").is_some());
+
+        // 逐字键下若是无逐字数据的结果，关闭逐字时不应被当作逐字缓存复用
+        let cache2: SharedLyricCache = Arc::new(Mutex::new(VecDeque::new()));
+        cache2
+            .lock()
+            .unwrap()
+            .push_front((key_on.clone(), track_arc(vec![line(1.0, "a"), line(5.0, "b")])));
+        assert!(lookup_cached_track(&cache2, &key_off, 4, "k").is_none());
+        assert!(lookup_cached_track(&cache2, &key_on, 4, "k").is_some());
+    }
+
+    #[test]
+    fn wbw_toggle_edge_detection_uses_three_state_atomic() {
+        let state = AtomicU8::new(WBW_TOGGLE_UNINIT);
+        // 冷启动首次观测（未初始化 → 开）不算「关→开」边缘
+        assert!(!wbw_toggle_just_enabled(&state, true));
+        assert!(!wbw_toggle_just_enabled(&state, true));
+        assert!(!wbw_toggle_just_enabled(&state, false));
+        // 关→开 是唯一的重置边缘
+        assert!(wbw_toggle_just_enabled(&state, true));
+        assert!(!wbw_toggle_just_enabled(&state, true));
+        assert!(!wbw_toggle_just_enabled(&state, false));
+        assert!(!wbw_toggle_just_enabled(&state, false));
+        assert!(wbw_toggle_just_enabled(&state, true));
+    }
+
+    #[test]
+    fn sync_media_without_session_resets_circuit_when_wbw_toggled_back_on() {
+        let controller = LyricController::start();
+        for _ in 0..WBW_CIRCUIT_BREAKER_THRESHOLD {
+            controller.wbw_circuits.record(WbwCircuitKind::Qq, false);
+        }
+        assert!(controller.wbw_circuits.is_kind_open(WbwCircuitKind::Qq));
+
+        let media = MediaSnapshot::default(); // 无会话：停播/播放器关闭
+        let mut cfg = AppConfig::default();
+        cfg.lyrics_enabled = true;
+        cfg.word_by_word_lyrics = true;
+        controller.sync_media(&media, &cfg);
+        assert!(controller.wbw_circuits.is_kind_open(WbwCircuitKind::Qq), "开关保持开启时不应重置熔断");
+
+        // 停播且无会话期间：关 → 开
+        cfg.word_by_word_lyrics = false;
+        controller.sync_media(&media, &cfg);
+        cfg.word_by_word_lyrics = true;
+        controller.sync_media(&media, &cfg);
+        assert!(!controller.wbw_circuits.is_kind_open(WbwCircuitKind::Qq), "无会话期间重开开关也应重置熔断");
+        assert_eq!(controller.wbw_circuits.qq_failures.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn wbw_circuit_breaker_is_isolated_per_source() {
+        let circuits = WbwCircuits::new();
+        for _ in 0..WBW_CIRCUIT_BREAKER_THRESHOLD {
+            circuits.record(WbwCircuitKind::Qq, false);
+        }
+        assert!(circuits.is_kind_open(WbwCircuitKind::Qq));
+        assert!(!circuits.is_kind_open(WbwCircuitKind::Netease), "QQ 熔断不应连坐网易云");
+        assert!(circuits.is_source_open(LyricSource::QqMusic));
+        assert!(!circuits.is_source_open(LyricSource::Netease));
+        assert!(!circuits.is_source_open(LyricSource::Kugou), "兜底源不参与逐字熔断");
+        assert!(circuits.any_open());
+
+        for _ in 0..(WBW_CIRCUIT_BREAKER_THRESHOLD - 1) {
+            circuits.record(WbwCircuitKind::Netease, false);
+        }
+        assert!(!circuits.is_kind_open(WbwCircuitKind::Netease));
+        circuits.record(WbwCircuitKind::Netease, true);
+        assert_eq!(circuits.netease_failures.load(Ordering::Relaxed), 0, "一次逐字成功应清零计数");
+        for _ in 0..WBW_CIRCUIT_BREAKER_THRESHOLD {
+            circuits.record(WbwCircuitKind::Netease, false);
+        }
+        assert!(circuits.is_kind_open(WbwCircuitKind::Netease));
+
+        assert!(circuits.reset_all());
+        assert!(!circuits.any_open());
+        assert!(!circuits.reset_all(), "无状态时重置不应声称有变化");
+    }
+
     #[test]
     #[ignore = "live network check against QQ Music, NetEase, and LRCLIB"]
     fn live_three_sources_and_auto_latency_under_1s() {
@@ -1497,7 +1792,8 @@ mod tests {
         }
 
         let t0 = Instant::now();
-        let auto = fetch_auto_concurrent(&q_all, true, &cancel).expect("auto concurrent match");
+        let circuits = WbwCircuits::new();
+        let auto = fetch_auto_concurrent(&q_all, true, &cancel, &circuits).expect("auto concurrent match");
         let auto_ms = t0.elapsed().as_millis();
         eprintln!(
             "[LIVE] AUTO(十年) -> winner={} score={} lines={} elapsed={}ms",
@@ -1511,7 +1807,7 @@ mod tests {
 
         let q_jay = Arc::new(build_track_query("晴天", "周杰伦", "叶惠美", 269.0));
         let t1 = Instant::now();
-        let auto_jay = fetch_auto_concurrent(&q_jay, true, &cancel).expect("auto jay match");
+        let auto_jay = fetch_auto_concurrent(&q_jay, true, &cancel, &circuits).expect("auto jay match");
         let jay_ms = t1.elapsed().as_millis();
         eprintln!(
             "[LIVE] AUTO(晴天) -> winner={} score={} lines={} elapsed={}ms",

@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -309,6 +310,87 @@ fn is_expired(cancel: &AtomicBool, deadline: Instant) -> bool {
 
 /// 第三方 vkeys 接口单次探测上限：超时后本轮跳过，避免拖死 QQ 源官方接口兜底
 const VKEYS_PROBE_CAP: Duration = Duration::from_millis(1000);
+/// vkeys 探测失败后的进程级冷却：冷却期内所有 vkeys 调用直接跳过，
+/// 避免 Auto 模式 900ms 快窗口下每首歌都白等 1s 探测，以及网易云候选逐次重试
+const VKEYS_COOLDOWN: Duration = Duration::from_secs(90);
+/// 探测被外部取消时，只有已等待足够久（说明不是用户快速切歌）才计入失败冷却
+const VKEYS_CANCEL_BLAME_AFTER: Duration = Duration::from_millis(500);
+
+/// 0 表示未处于冷却；否则为基于进程单调时钟的冷却截止毫秒
+static VKEYS_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static VKEYS_MONO_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+fn vkeys_mono_ms() -> u64 {
+    VKEYS_MONO_ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+fn vkeys_in_cooldown() -> bool {
+    let until = VKEYS_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed);
+    until != 0 && vkeys_mono_ms() < until
+}
+
+fn mark_vkeys_unavailable() {
+    let until = vkeys_mono_ms().saturating_add(VKEYS_COOLDOWN.as_millis() as u64);
+    VKEYS_COOLDOWN_UNTIL_MS.fetch_max(until, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn reset_vkeys_cooldown() {
+    VKEYS_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
+}
+
+/// vkeys 统一收口返回：Skipped 表示本轮短路/冷却/不可用，Ok 为合法 JSON 响应体
+enum VkeysResponse {
+    Skipped,
+    Ok(Vec<u8>),
+}
+
+/// 判定一次 vkeys HTTP 响应是否可用：
+/// - 非 200 / 网络失败 → Err
+/// - 200 但响应不是合法 JSON（被劫持/网关错误页）→ Err
+/// - 合法 JSON（即使 data 为空或结构不符）→ Ok(响应体)，由调用方按类型解析，不触发冷却
+fn validate_vkeys_response(resp: Option<(u32, Vec<u8>)>) -> Result<Vec<u8>, ()> {
+    let Some((200, body)) = resp else {
+        return Err(());
+    };
+    if serde_json::from_slice::<IgnoredAny>(strip_utf8_bom_bytes(&body)).is_err() {
+        return Err(());
+    }
+    Ok(body)
+}
+
+/// 统一收口 api.vkeys.cn 请求（QQ 搜索/歌词/译文补挂与网易云搜索兜底/歌词，共 6 处调用）：
+/// - 本轮短路旗标 `failed` 或进程级冷却期内直接跳过，不再重复卡探测上限；
+/// - 探测失败（超时/非 200/非法 JSON）置位 `failed` 并进入进程级冷却，由调用方兜底到官方接口；
+/// - 非法 JSON 与合法空数据严格区分：后者只返回响应体交给调用方解析，不置位失败。
+fn vkeys_fetch(
+    path: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    failed: &mut bool,
+) -> VkeysResponse {
+    if *failed || is_expired(cancel, deadline) || vkeys_in_cooldown() {
+        return VkeysResponse::Skipped;
+    }
+    let started = Instant::now();
+    let probe_deadline = deadline.min(started + VKEYS_PROBE_CAP);
+    match validate_vkeys_response(http_get("api.vkeys.cn", path, "", cancel, probe_deadline)) {
+        Ok(body) => VkeysResponse::Ok(body),
+        Err(()) => {
+            // 外部取消（批次快窗口结束/切歌）：已等待足够久仍无响应，同样视为 vkeys 过慢；
+            // 快速切歌这类瞬时取消不归咎于 vkeys，避免误伤正常网络
+            if cancel.load(Ordering::Relaxed) && started.elapsed() < VKEYS_CANCEL_BLAME_AFTER {
+                return VkeysResponse::Skipped;
+            }
+            *failed = true;
+            mark_vkeys_unavailable();
+            VkeysResponse::Skipped
+        }
+    }
+}
 
 pub fn fetch_from_source(
     source: LyricSource,
@@ -542,11 +624,7 @@ fn try_vkeys_qq_lyric(
     deadline: Instant,
     vkeys_failed: &mut bool,
 ) -> Option<SourceMatch> {
-    if *vkeys_failed || is_expired(cancel, deadline) {
-        return None;
-    }
-    let Some((200, body)) = http_get("api.vkeys.cn", path, "", cancel, deadline) else {
-        *vkeys_failed = true;
+    let VkeysResponse::Ok(body) = vkeys_fetch(path, cancel, deadline, vkeys_failed) else {
         return None;
     };
     if want_wbw {
@@ -589,11 +667,7 @@ fn backfill_qq_translation_via_vkeys(
     deadline: Instant,
     vkeys_failed: &mut bool,
 ) {
-    if *vkeys_failed || is_expired(cancel, deadline) {
-        return;
-    }
-    let Some((200, body)) = http_get("api.vkeys.cn", path, "", cancel, deadline) else {
-        *vkeys_failed = true;
+    let VkeysResponse::Ok(body) = vkeys_fetch(path, cancel, deadline, vkeys_failed) else {
         return;
     };
     let Some(VkeysLrcOnlyResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLrcOnlyResp>(&body) else {
@@ -674,8 +748,8 @@ fn fetch_qq_music(
     let keywords = search_keywords_cn(query);
     let mut tried_mids: HashSet<String> = HashSet::new();
     let mut tried_ids: HashSet<i64> = HashSet::new();
-    let mut vkeys_lyric_failed = false;
-    let mut vkeys_search_failed = false;
+    // 单一短路旗标：vkeys 任一阶段失败后，本轮搜索/歌词/译文补挂全部跳过（配合进程级冷却）
+    let mut vkeys_failed = false;
 
     for kw in &keywords {
         if is_expired(cancel, deadline) {
@@ -684,35 +758,25 @@ fn fetch_qq_music(
         let mut picks: Vec<QqPick> = Vec::new();
         let word = url_encode(kw);
 
-        // vkeys 在当前网络可能连接超时（实测不可达）：短超时探测一次，失败后本轮跳过 vkeys，
+        // vkeys 在当前网络可能连接超时（实测不可达）：短超时探测一次，失败后本轮跳过并进入进程级冷却，
         // 让下面的 c.y.qq.com smartbox 兜底仍有时间执行，否则整个 deadline 会被 vkeys 吃光
-        if !vkeys_search_failed {
-            let vkeys_path = format!("/v2/music/tencent/search/song?word={word}");
-            let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
-            if let Some((200, body)) =
-                http_get("api.vkeys.cn", &vkeys_path, "", cancel, vkeys_deadline)
-            {
-                if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
-                    for item in resp.data.0.into_iter().take(12) {
-                        let meta = CandidateMeta {
-                            title: item.song.into_string(),
-                            artist: item.singer.into_string(),
-                            album: item.album.into_string(),
-                            duration_secs: item.interval.0.filter(|&d| d > 1.0),
-                        };
-                        let Some(score) = score_candidate(query, &meta) else { continue };
-                        let mid = item.mid.into_non_empty();
-                        if item.id.0.is_none() && mid.is_none() {
-                            continue;
-                        }
-                        picks.push(QqPick { id: item.id.0, mid, meta, score });
+        let vkeys_path = format!("/v2/music/tencent/search/song?word={word}");
+        if let VkeysResponse::Ok(body) = vkeys_fetch(&vkeys_path, cancel, deadline, &mut vkeys_failed) {
+            if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
+                for item in resp.data.0.into_iter().take(12) {
+                    let meta = CandidateMeta {
+                        title: item.song.into_string(),
+                        artist: item.singer.into_string(),
+                        album: item.album.into_string(),
+                        duration_secs: item.interval.0.filter(|&d| d > 1.0),
+                    };
+                    let Some(score) = score_candidate(query, &meta) else { continue };
+                    let mid = item.mid.into_non_empty();
+                    if item.id.0.is_none() && mid.is_none() {
+                        continue;
                     }
-                } else {
-                    // 200 但响应不是合法 JSON：同样视为 vkeys 不可用，本轮不再重试
-                    vkeys_search_failed = true;
+                    picks.push(QqPick { id: item.id.0, mid, meta, score });
                 }
-            } else {
-                vkeys_search_failed = true;
             }
         }
 
@@ -768,9 +832,8 @@ fn fetch_qq_music(
 
             if want_wbw {
                 if let Some(ref path) = vkeys_path {
-                    let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
                     if let Some(res) = try_vkeys_qq_lyric(
-                        path, picked.score, &picked.meta, true, cancel, vkeys_deadline, &mut vkeys_lyric_failed,
+                        path, picked.score, &picked.meta, true, cancel, deadline, &mut vkeys_failed,
                     ) {
                         return Some(res);
                     }
@@ -796,9 +859,8 @@ fn fetch_qq_music(
                         ) {
                             if needs_qq_translation_backfill(&res.lines) {
                                 if let Some(ref path) = vkeys_path {
-                                    let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
                                     backfill_qq_translation_via_vkeys(
-                                        path, &mut res.lines, cancel, vkeys_deadline, &mut vkeys_lyric_failed,
+                                        path, &mut res.lines, cancel, deadline, &mut vkeys_failed,
                                     );
                                 }
                             }
@@ -810,9 +872,8 @@ fn fetch_qq_music(
 
             if !want_wbw {
                 if let Some(ref path) = vkeys_path {
-                    let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
                     if let Some(res) = try_vkeys_qq_lyric(
-                        path, picked.score, &picked.meta, false, cancel, vkeys_deadline, &mut vkeys_lyric_failed,
+                        path, picked.score, &picked.meta, false, cancel, deadline, &mut vkeys_failed,
                     ) {
                         return Some(res);
                     }
@@ -839,6 +900,8 @@ fn fetch_netease(
     let lyric_headers = format!("Referer: https://music.163.com/\r\nX-Real-IP: {fake_ip}\r\n");
     let keywords = search_keywords_cn(query);
     let mut tried_ids: HashSet<i64> = HashSet::new();
+    // 本轮 vkeys 短路旗标：搜索兜底或歌词任一次失败后，后续关键词/候选不再重复卡 1s 探测
+    let mut vkeys_failed = false;
 
     for kw in &keywords {
         if is_expired(cancel, deadline) {
@@ -866,8 +929,7 @@ fn fetch_netease(
 
         if picks.is_empty() && !is_expired(cancel, deadline) {
             let path = format!("/v2/music/netease?word={word}");
-            let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
-            if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, vkeys_deadline) {
+            if let VkeysResponse::Ok(body) = vkeys_fetch(&path, cancel, deadline, &mut vkeys_failed) {
                 if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
                     for item in resp.data.0.into_iter().take(12) {
                         let Some(id) = item.id.0 else { continue };
@@ -916,8 +978,7 @@ fn fetch_netease(
 
             if !is_expired(cancel, deadline) {
                 let path = format!("/v2/music/netease/lyric?id={}", picked.id);
-                let vkeys_deadline = deadline.min(Instant::now() + VKEYS_PROBE_CAP);
-                if let Some((200, body)) = http_get("api.vkeys.cn", &path, "", cancel, vkeys_deadline) {
+                if let VkeysResponse::Ok(body) = vkeys_fetch(&path, cancel, deadline, &mut vkeys_failed) {
                     if want_wbw {
                         if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
                             let raw_lrc = data.lrc.as_deref().filter(|s| !s.is_empty()).or(data.rc.as_deref());
@@ -1730,6 +1791,38 @@ mod tests {
         let data = parsed.data.0.unwrap();
         assert_eq!(data.lrc.as_deref(), Some("[00:10.00]Hello"));
         assert_eq!(data.trans.as_deref(), Some("[00:10.00]你好"));
+    }
+
+    #[test]
+    fn vkeys_response_validation_distinguishes_invalid_json_from_valid_empty_data() {
+        // 200 + 合法 JSON（即使 data 为空/结构不符）视为可用，不触发冷却
+        assert!(validate_vkeys_response(Some((200, br#"{"data":null}"#.to_vec()))).is_ok());
+        assert!(validate_vkeys_response(Some((200, b"{}".to_vec()))).is_ok());
+        // 200 但非合法 JSON（劫持/网关错误页）、非 200、网络失败均视为不可用
+        assert!(validate_vkeys_response(Some((200, b"<html>error</html>".to_vec()))).is_err());
+        assert!(validate_vkeys_response(Some((502, b"{}".to_vec()))).is_err());
+        assert!(validate_vkeys_response(None).is_err());
+    }
+
+    #[test]
+    fn vkeys_cooldown_short_circuits_without_marking_round_failure() {
+        reset_vkeys_cooldown();
+        assert!(!vkeys_in_cooldown());
+        mark_vkeys_unavailable();
+        assert!(vkeys_in_cooldown());
+
+        let mut failed = false;
+        let cancel = AtomicBool::new(false);
+        let res = vkeys_fetch(
+            "/unused",
+            &cancel,
+            Instant::now() + Duration::from_millis(800),
+            &mut failed,
+        );
+        assert!(matches!(res, VkeysResponse::Skipped));
+        assert!(!failed, "冷却期内的跳过不应再次置位本轮失败标记");
+        reset_vkeys_cooldown();
+        assert!(!vkeys_in_cooldown());
     }
 
     #[test]
