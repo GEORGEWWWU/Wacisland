@@ -604,6 +604,65 @@ fn backfill_qq_translation_via_vkeys(
     }
 }
 
+fn extract_xml_cdata<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let start = xml.find(&open)?;
+    let after = &xml[start..];
+    let cdata_at = after.find("<![CDATA[")?;
+    let rest = &after[cdata_at + 9..];
+    let end = rest.find("]]>")?;
+    let s = rest[..end].trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// 通过 QQ 官方 lyric_download 接口获取加密 QRC 并本地解密，作为 vkeys 不可用时 QQ 逐字歌词的兜底
+fn fetch_qq_official_qrc(
+    song_id: i64,
+    score: i32,
+    meta: &CandidateMeta,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Option<SourceMatch> {
+    let path = format!(
+        "/qqmusic/fcgi-bin/lyric_download.fcg?version=15&miniversion=99&lrctype=4&musicid={song_id}"
+    );
+    let (200, body) = http_get(
+        "c.y.qq.com",
+        &path,
+        "Referer: https://y.qq.com/\r\n",
+        cancel,
+        deadline,
+    )? else {
+        return None;
+    };
+    let xml = String::from_utf8_lossy(&body);
+    let content = extract_xml_cdata(&xml, "content")?;
+    let qrc_text = crate::lyrics::qrc::decrypt_qrc_text(content)?;
+    let mut lines = parse_qq_yrc(&qrc_text);
+    if !has_word_by_word_data(&lines) {
+        return None;
+    }
+    if let Some(trans_raw) = extract_xml_cdata(&xml, "contentts") {
+        if let Some(trans_text) = crate::lyrics::qrc::decrypt_qrc_text(trans_raw) {
+            if !trans_text.trim().is_empty() {
+                attach_translations(&mut lines, &trans_text, false);
+            }
+        }
+    }
+    finish_match_lines(
+        LyricSource::QqMusic,
+        score,
+        lines,
+        meta.duration_secs,
+        meta.title.clone(),
+        meta.artist.clone(),
+    )
+}
+
 fn fetch_qq_music(
     query: &TrackQuery,
     want_wbw: bool,
@@ -713,6 +772,14 @@ fn fetch_qq_music(
                     if let Some(res) = try_vkeys_qq_lyric(
                         path, picked.score, &picked.meta, true, cancel, vkeys_deadline, &mut vkeys_lyric_failed,
                     ) {
+                        return Some(res);
+                    }
+                }
+                // vkeys 不可用时走 QQ 官方 lyric_download 的加密 QRC 并本地解密（逐字兜底）
+                if let Some(id) = picked.id {
+                    if let Some(res) =
+                        fetch_qq_official_qrc(id, picked.score, &picked.meta, cancel, deadline)
+                    {
                         return Some(res);
                     }
                 }

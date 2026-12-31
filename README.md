@@ -173,6 +173,11 @@ cargo test --locked --release -- --test-threads=1
 
 <a name="credits"></a>
 
+## Acknowledgements
+
+- [BetterLyrics](https://github.com/jayfunc/BetterLyrics) — reference for lyric search and matching ideas
+- [Lyricify Lyrics Helper](https://github.com/WXRIW/Lyricify-Lyrics-Helper) — online lyric search, decryption, and parsing capabilities
+
 ## Credits &amp; License
 
 <div align="center">
