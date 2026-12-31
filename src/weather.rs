@@ -337,28 +337,20 @@ impl WeatherService {
             }
         } else {
             let should_fetch = if let Ok(mut guard) = self.shared.lock() {
+                let now = Instant::now();
+                let ok_due = guard
+                    .last_fetched_at
+                    .map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_secs(1800));
+                let failed_recently = guard
+                    .last_failed_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(300));
                 if guard.in_flight {
                     false
-                } else if config_changed {
+                } else if config_changed || (ok_due && !failed_recently) {
                     guard.in_flight = true;
                     true
-                } else if let Some(last) = guard.last_fetched_at {
-                    if last.elapsed() >= Duration::from_secs(1800) {
-                        guard.in_flight = true;
-                        true
-                    } else {
-                        false
-                    }
-                } else if let Some(failed) = guard.last_failed_at {
-                    if failed.elapsed() >= Duration::from_secs(300) {
-                        guard.in_flight = true;
-                        true
-                    } else {
-                        false
-                    }
                 } else {
-                    guard.in_flight = true;
-                    true
+                    false
                 }
             } else {
                 false
@@ -388,6 +380,7 @@ impl WeatherService {
                                 guard.revision = guard.revision.wrapping_add(1);
                             }
                             Err(msg) => {
+                                logger::warn("WEATHER", &format!("Fetch failed: {}", msg));
                                 guard.data.status_note = msg;
                                 guard.data.needs_key = false;
                                 guard.last_failed_at = Some(Instant::now());
@@ -511,7 +504,7 @@ pub fn spawn_city_search(
 
 fn fetch_weather_blocking(cfg: &AppConfig) -> Result<WeatherData, String> {
     let cancel = AtomicBool::new(false);
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let loc_deadline = Instant::now() + Duration::from_secs(8);
 
     let (city, lat, lon, loc_id) = if !cfg.weather_auto_location
         && !cfg.weather_city_name.trim().is_empty()
@@ -526,10 +519,11 @@ fn fetch_weather_blocking(cfg: &AppConfig) -> Result<WeatherData, String> {
             cfg.weather_city_id.trim().to_string(),
         )
     } else {
-        let (ip_city, ip_lat, ip_lon) = detect_location_by_ip(&cancel, deadline)
+        let (ip_city, ip_lat, ip_lon) = detect_location_by_ip(&cancel, loc_deadline)
             .ok_or_else(|| "出口 IP 定位失败，请检查网络或手动指定城市".to_string())?;
         (ip_city, ip_lat, ip_lon, String::new())
     };
+    let deadline = Instant::now() + Duration::from_secs(8);
 
     match cfg.weather_provider {
         WeatherProvider::OpenMeteo => fetch_open_meteo(&city, lat, lon, &cancel, deadline),
@@ -604,8 +598,32 @@ fn normalize_host(raw: &str, default_host: &str) -> String {
 
 fn detect_location_by_ip(cancel: &AtomicBool, deadline: Instant) -> Option<(String, f64, f64)> {
     let headers = format!("User-Agent: {USER_AGENT}\r\nAccept: application/json\r\n");
+    let cap = || deadline.min(Instant::now() + Duration::from_secs(3));
 
-    if let Some((200, body)) = http_get("ipwho.is", "/", &headers, cancel, deadline) {
+    if let Some((200, body)) = http_get("uapis.cn", "/api/v1/network/myip", &headers, cancel, cap()) {
+        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+            if let (Some(lat), Some(lon)) = (
+                v.get("latitude").and_then(Value::as_f64),
+                v.get("longitude").and_then(Value::as_f64),
+            ) {
+                let raw_city = v
+                    .get("region")
+                    .and_then(Value::as_str)
+                    .and_then(|r| r.split_whitespace().last())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("本地")
+                    .to_string();
+                let city = localize_city_name_zh(&raw_city, cancel, deadline).unwrap_or(raw_city);
+                logger::info(
+                    "WEATHER",
+                    &format!("IP geo (uapis.cn): {} ({:.2}, {:.2})", city, lat, lon),
+                );
+                return Some((city, lat, lon));
+            }
+        }
+    }
+
+    if let Some((200, body)) = http_get("ipwho.is", "/", &headers, cancel, cap()) {
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             if v.get("success").and_then(Value::as_bool).unwrap_or(true) {
                 if let (Some(lat), Some(lon)) = (
@@ -629,7 +647,7 @@ fn detect_location_by_ip(cancel: &AtomicBool, deadline: Instant) -> Option<(Stri
         }
     }
 
-    if let Some((200, body)) = http_get("ipinfo.io", "/json", &headers, cancel, deadline) {
+    if let Some((200, body)) = http_get("ipinfo.io", "/json", &headers, cancel, cap()) {
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             if let Some(loc) = v.get("loc").and_then(Value::as_str) {
                 let mut parts = loc.split(',');
@@ -654,7 +672,7 @@ fn detect_location_by_ip(cancel: &AtomicBool, deadline: Instant) -> Option<(Stri
         }
     }
 
-    if let Some((200, body)) = http_get("api.ip.sb", "/geoip", &headers, cancel, deadline) {
+    if let Some((200, body)) = http_get("api.ip.sb", "/geoip", &headers, cancel, cap()) {
         if let Ok(v) = serde_json::from_slice::<Value>(&body) {
             if let (Some(lat), Some(lon)) = (
                 v.get("latitude").and_then(Value::as_f64),
