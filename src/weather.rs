@@ -525,9 +525,7 @@ fn fetch_weather_blocking(cfg: &AppConfig) -> Result<WeatherData, String> {
 
     let (city, lat, lon, loc_id) = if !cfg.weather_auto_location
         && !cfg.weather_city_name.trim().is_empty()
-        && cfg.weather_city_lat.is_finite()
-        && cfg.weather_city_lon.is_finite()
-        && (cfg.weather_city_lat.abs() > 0.001 || cfg.weather_city_lon.abs() > 0.001)
+        && is_valid_geo_coords(cfg.weather_city_lat, cfg.weather_city_lon)
     {
         (
             cfg.weather_city_name.trim().to_string(),
