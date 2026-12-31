@@ -648,6 +648,9 @@ fn fetch_qq_music(
                         }
                         picks.push(QqPick { id: item.id.0, mid, meta, score });
                     }
+                } else {
+                    // 200 但响应不是合法 JSON：同样视为 vkeys 不可用，本轮不再重试
+                    vkeys_search_failed = true;
                 }
             } else {
                 vkeys_search_failed = true;
