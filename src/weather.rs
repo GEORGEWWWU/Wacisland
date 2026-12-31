@@ -375,7 +375,7 @@ impl WeatherService {
             if should_fetch {
                 let shared = Arc::clone(&self.shared);
                 let cfg_clone = cfg.clone();
-                let _ = std::thread::Builder::new()
+                let spawn_res = std::thread::Builder::new()
                     .name("wacisland-weather".into())
                     .stack_size(1024 * 1024)
                     .spawn(move || {
@@ -407,6 +407,16 @@ impl WeatherService {
                         }
                     }
                 });
+                if let Err(err) = spawn_res {
+                    logger::warn(
+                        "WEATHER",
+                        &format!("Failed to spawn weather fetch thread: {}", err),
+                    );
+                    if let Ok(mut guard) = self.shared.lock() {
+                        guard.in_flight = false;
+                        guard.last_failed_at = Some(Instant::now());
+                    }
+                }
             }
         }
 
@@ -534,14 +544,15 @@ fn fetch_weather_blocking(cfg: &AppConfig) -> Result<WeatherData, String> {
             cfg.weather_city_id.trim().to_string(),
         )
     } else {
-        // 4 个 IP 源 × 单源 2.5s 上限，定位阶段总预算 10s，保证最慢情况下第 4 源仍能尝试
-        let loc_deadline = Instant::now() + Duration::from_secs(10);
+        // 4 个 IP 源 × 单源 2.2s 上限，定位阶段总预算 12s，为最慢情况下第 4 源之后的地理编码留出余量
+        let loc_deadline = Instant::now() + Duration::from_secs(12);
         if let Some((city, lat, lon)) = cached_ip_geo(Instant::now()) {
             (city, lat, lon, String::new())
         } else {
+            let cache_gen = ip_geo_generation();
             let (ip_city, ip_lat, ip_lon) = detect_location_by_ip(&cancel, loc_deadline)
                 .ok_or_else(|| "出口 IP 定位失败，请检查网络或手动指定城市".to_string())?;
-            store_ip_geo(&ip_city, ip_lat, ip_lon);
+            store_ip_geo(&ip_city, ip_lat, ip_lon, cache_gen);
             (ip_city, ip_lat, ip_lon, String::new())
         }
     };
@@ -621,34 +632,63 @@ fn normalize_host(raw: &str, default_host: &str) -> String {
 /// 自动 IP 定位结果内存缓存 TTL：uapis.cn 匿名额度有限（按出口 IP 每月 1500 积分），
 /// 30 分钟刷新一次天气时没必要每次都重新打 IP 定位与 Nominatim 地理编码
 const IP_GEO_CACHE_TTL: Duration = Duration::from_secs(3 * 3600);
-const IP_SOURCE_CAP: Duration = Duration::from_millis(2500);
+const IP_SOURCE_CAP: Duration = Duration::from_millis(2200);
 const LOCALIZE_STEP_CAP: Duration = Duration::from_secs(2);
 
-static IP_GEO_CACHE: OnceLock<Mutex<Option<(String, f64, f64, Instant)>>> = OnceLock::new();
+#[derive(Default)]
+struct IpGeoStore {
+    generation: u64,
+    entry: Option<(String, f64, f64, Instant)>,
+}
 
-fn ip_geo_cache() -> &'static Mutex<Option<(String, f64, f64, Instant)>> {
-    IP_GEO_CACHE.get_or_init(|| Mutex::new(None))
+impl IpGeoStore {
+    fn get(&self, now: Instant) -> Option<(String, f64, f64)> {
+        let (city, lat, lon, ts) = self.entry.as_ref()?;
+        if now.saturating_duration_since(*ts) < IP_GEO_CACHE_TTL {
+            Some((city.clone(), *lat, *lon))
+        } else {
+            None
+        }
+    }
+
+    /// 仅当缓存代际未变化时写入：配置切换清空缓存后，旧的在途请求结果不会再回写旧位置
+    fn store(&mut self, city: &str, lat: f64, lon: f64, expected_generation: u64) -> bool {
+        if self.generation != expected_generation {
+            return false;
+        }
+        self.entry = Some((city.to_string(), lat, lon, Instant::now()));
+        true
+    }
+
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry = None;
+    }
+}
+
+static IP_GEO_CACHE: OnceLock<Mutex<IpGeoStore>> = OnceLock::new();
+
+fn ip_geo_cache() -> &'static Mutex<IpGeoStore> {
+    IP_GEO_CACHE.get_or_init(|| Mutex::new(IpGeoStore::default()))
 }
 
 fn cached_ip_geo(now: Instant) -> Option<(String, f64, f64)> {
-    let guard = ip_geo_cache().lock().ok()?;
-    let (city, lat, lon, ts) = guard.as_ref()?;
-    if now.saturating_duration_since(*ts) < IP_GEO_CACHE_TTL {
-        Some((city.clone(), *lat, *lon))
-    } else {
-        None
+    ip_geo_cache().lock().ok()?.get(now)
+}
+
+fn ip_geo_generation() -> u64 {
+    ip_geo_cache().lock().map(|g| g.generation).unwrap_or(0)
+}
+
+fn store_ip_geo(city: &str, lat: f64, lon: f64, expected_generation: u64) {
+    if let Ok(mut guard) = ip_geo_cache().lock() {
+        guard.store(city, lat, lon, expected_generation);
     }
 }
 
-fn store_ip_geo(city: &str, lat: f64, lon: f64) {
+fn clear_ip_geo_cache() {
     if let Ok(mut guard) = ip_geo_cache().lock() {
-        *guard = Some((city.to_string(), lat, lon, Instant::now()));
-    }
-}
-
-pub fn clear_ip_geo_cache() {
-    if let Ok(mut guard) = ip_geo_cache().lock() {
-        *guard = None;
+        guard.clear();
     }
 }
 
@@ -660,110 +700,224 @@ fn is_valid_geo_coords(lat: f64, lon: f64) -> bool {
         && !(lat.abs() < 1e-6 && lon.abs() < 1e-6)
 }
 
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+fn is_latin_word(token: &str) -> bool {
+    token.chars().any(|c| c.is_ascii_alphabetic())
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '\'' | '.' | ','))
+}
+
+fn strip_token_prefix<'a>(tokens: &[&'a str], phrases: &[&str]) -> Vec<&'a str> {
+    for phrase in phrases {
+        let words: Vec<&str> = phrase.split(' ').collect();
+        if tokens.len() >= words.len()
+            && tokens[..words.len()]
+                .iter()
+                .zip(words.iter())
+                .all(|(t, w)| t.eq_ignore_ascii_case(w))
+        {
+            return tokens[words.len()..].to_vec();
+        }
+    }
+    tokens.to_vec()
+}
+
+fn parse_latin_region_city(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "china" | "cn" | "local" | "private" | "lan" | "unknown" | "unknown city"
+    ) {
+        return "本地".to_string();
+    }
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    if tokens.is_empty() {
+        return "本地".to_string();
+    }
+    if tokens.len() == 1 {
+        return tokens[0].to_string();
+    }
+    const COUNTRIES: &[&str] = &[
+        "united states of america",
+        "united arab emirates",
+        "united states",
+        "united kingdom",
+        "south korea",
+        "north korea",
+        "new zealand",
+        "south africa",
+        "saudi arabia",
+        "czech republic",
+        "china",
+        "usa",
+        "us",
+        "uk",
+        "japan",
+        "canada",
+        "australia",
+        "germany",
+        "france",
+        "italy",
+        "spain",
+        "russia",
+        "india",
+        "brazil",
+        "singapore",
+        "malaysia",
+        "thailand",
+        "vietnam",
+        "indonesia",
+        "philippines",
+        "netherlands",
+        "switzerland",
+        "sweden",
+        "norway",
+        "denmark",
+        "finland",
+        "poland",
+        "mexico",
+        "turkey",
+    ];
+    // 常见州/省前缀（美国 50 州全称），避免 "United States California Los Angeles" 整串透传
+    const STATES: &[&str] = &[
+        "new hampshire",
+        "new jersey",
+        "new mexico",
+        "new york",
+        "north carolina",
+        "north dakota",
+        "rhode island",
+        "south carolina",
+        "south dakota",
+        "west virginia",
+        "alabama",
+        "alaska",
+        "arizona",
+        "arkansas",
+        "california",
+        "colorado",
+        "connecticut",
+        "delaware",
+        "florida",
+        "georgia",
+        "hawaii",
+        "idaho",
+        "illinois",
+        "indiana",
+        "iowa",
+        "kansas",
+        "kentucky",
+        "louisiana",
+        "maine",
+        "maryland",
+        "massachusetts",
+        "michigan",
+        "minnesota",
+        "mississippi",
+        "missouri",
+        "montana",
+        "nebraska",
+        "nevada",
+        "ohio",
+        "oklahoma",
+        "oregon",
+        "pennsylvania",
+        "tennessee",
+        "texas",
+        "utah",
+        "vermont",
+        "virginia",
+        "washington",
+        "wisconsin",
+        "wyoming",
+    ];
+    let mut rest = strip_token_prefix(&tokens, COUNTRIES);
+    if rest.is_empty() {
+        return "本地".to_string();
+    }
+    let after_state = strip_token_prefix(&rest, STATES);
+    if !after_state.is_empty() {
+        rest = after_state;
+    }
+    rest.join(" ")
+}
+
 /// 解析 uapis.cn 的 `region` 字段（形如「国家+省级+城市」）。
-/// `中国广西南宁市` 这类无空格连续中文串会被剥离国家与省级前缀，得到 `南宁市`；
-/// 带空格分隔的 `中国 广东 中山市` 取最后一段；英文多词城市（`New York` / `Los Angeles`）
-/// 保留完整名称，纯国家/内网占位则回退为 `本地`。
+/// - `中国广西南宁市` 这类无空格连续中文串：剥离国家与省级前缀（省名按简称+后缀剥离），得到 `南宁市`
+/// - `中国 广东 中山市` 全中文空格分隔：取最后一段
+/// - 中英混杂 `美国 加州 Los Angeles`：取尾部连续的拉丁词，得到 `Los Angeles`
+/// - 英文 `United States California Los Angeles`：剥离国家/州前缀，得到 `Los Angeles`
+/// - 中文内网/占位（`内网IP` / `局域网` / `保留地址`）与纯国家占位回退 `本地`
 fn parse_uapis_region_city(region: &str) -> String {
     let s = region.trim();
     if s.is_empty() {
         return "本地".to_string();
     }
-    let has_cjk = s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
-    if !has_cjk {
-        let lower = s.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "china" | "cn" | "local" | "private" | "lan" | "unknown" | "unknown city"
-        ) {
+    for marker in ["内网", "局域网", "保留地址", "私有", "未知", "本机"] {
+        if s.contains(marker) {
             return "本地".to_string();
         }
-        return s.to_string();
+    }
+    let has_cjk = contains_cjk(s);
+    if !has_cjk {
+        return parse_latin_region_city(s);
     }
 
-    let mut name = s.split_whitespace().last().unwrap_or(s);
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    if tokens.len() > 1 {
+        let latin_tail_start = tokens
+            .iter()
+            .rposition(|t| !is_latin_word(t))
+            .map_or(0, |idx| idx + 1);
+        if latin_tail_start < tokens.len() {
+            let tail = tokens[latin_tail_start..].join(" ");
+            let parsed = parse_latin_region_city(&tail);
+            if parsed != "本地" {
+                return parsed;
+            }
+        }
+    }
+
+    let mut name = tokens.last().copied().unwrap_or(s);
     for prefix in ["中华人民共和国", "中国"] {
         if let Some(rest) = name.strip_prefix(prefix) {
             name = rest.trim();
             break;
         }
     }
-
-    const PROVINCES: &[(&str, &str)] = &[
-        ("内蒙古自治区", "内蒙古"),
-        ("广西壮族自治区", "广西"),
-        ("西藏自治区", "西藏"),
-        ("宁夏回族自治区", "宁夏"),
-        ("新疆维吾尔自治区", "新疆"),
-        ("香港特别行政区", "香港"),
-        ("澳门特别行政区", "澳门"),
-        ("北京市", "北京"),
-        ("天津市", "天津"),
-        ("上海市", "上海"),
-        ("重庆市", "重庆"),
-        ("河北省", "河北"),
-        ("山西省", "山西"),
-        ("辽宁省", "辽宁"),
-        ("吉林省", "吉林"),
-        ("黑龙江省", "黑龙江"),
-        ("江苏省", "江苏"),
-        ("浙江省", "浙江"),
-        ("安徽省", "安徽"),
-        ("福建省", "福建"),
-        ("江西省", "江西"),
-        ("山东省", "山东"),
-        ("河南省", "河南"),
-        ("湖北省", "湖北"),
-        ("湖南省", "湖南"),
-        ("广东省", "广东"),
-        ("海南省", "海南"),
-        ("四川省", "四川"),
-        ("贵州省", "贵州"),
-        ("云南省", "云南"),
-        ("陕西省", "陕西"),
-        ("甘肃省", "甘肃"),
-        ("青海省", "青海"),
-        ("台湾省", "台湾"),
-        ("内蒙古", "内蒙古"),
-        ("广西", "广西"),
-        ("西藏", "西藏"),
-        ("宁夏", "宁夏"),
-        ("新疆", "新疆"),
-        ("香港", "香港"),
-        ("澳门", "澳门"),
-        ("北京", "北京"),
-        ("天津", "天津"),
-        ("上海", "上海"),
-        ("重庆", "重庆"),
-        ("河北", "河北"),
-        ("山西", "山西"),
-        ("辽宁", "辽宁"),
-        ("吉林", "吉林"),
-        ("黑龙江", "黑龙江"),
-        ("江苏", "江苏"),
-        ("浙江", "浙江"),
-        ("安徽", "安徽"),
-        ("福建", "福建"),
-        ("江西", "江西"),
-        ("山东", "山东"),
-        ("河南", "河南"),
-        ("湖北", "湖北"),
-        ("湖南", "湖南"),
-        ("广东", "广东"),
-        ("海南", "海南"),
-        ("四川", "四川"),
-        ("贵州", "贵州"),
-        ("云南", "云南"),
-        ("陕西", "陕西"),
-        ("甘肃", "甘肃"),
-        ("青海", "青海"),
-        ("台湾", "台湾"),
+    const PROVINCES: &[&str] = &[
+        "黑龙江", "内蒙古", "北京", "天津", "上海", "重庆", "河北", "山西", "辽宁", "吉林",
+        "江苏", "浙江", "安徽", "福建", "江西", "山东", "河南", "湖北", "湖南", "广东",
+        "海南", "四川", "贵州", "云南", "陕西", "甘肃", "青海", "台湾", "广西", "西藏",
+        "宁夏", "新疆", "香港", "澳门",
     ];
-    for (full, short) in PROVINCES {
-        if let Some(rest) = name.strip_prefix(full) {
+    const PROVINCE_SUFFIXES: &[&str] = &[
+        "维吾尔自治区",
+        "壮族自治区",
+        "回族自治区",
+        "特别行政区",
+        "自治区",
+        "省",
+        "市",
+    ];
+    for prov in PROVINCES {
+        if let Some(rest) = name.strip_prefix(prov) {
             let rest = rest.trim();
-            if rest.is_empty() || rest.chars().all(|c| matches!(c, '省' | '市' | '区')) {
-                return (*short).to_string();
+            for suffix in PROVINCE_SUFFIXES {
+                if let Some(after) = rest.strip_prefix(suffix) {
+                    let after = after.trim();
+                    if after.is_empty() {
+                        return (*prov).to_string();
+                    }
+                    return after.to_string();
+                }
+            }
+            if rest.is_empty() {
+                return (*prov).to_string();
             }
             return rest.to_string();
         }
@@ -775,110 +929,82 @@ fn parse_uapis_region_city(region: &str) -> String {
     }
 }
 
+fn value_lat_lon(v: &Value) -> Option<(f64, f64)> {
+    let lat = v.get("latitude").and_then(Value::as_f64)?;
+    let lon = v.get("longitude").and_then(Value::as_f64)?;
+    is_valid_geo_coords(lat, lon).then_some((lat, lon))
+}
+
+fn json_city_field(v: &Value) -> String {
+    v.get("city")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("本地")
+        .to_string()
+}
+
+fn parse_uapis_geo(v: &Value) -> Option<(String, f64, f64)> {
+    let (lat, lon) = value_lat_lon(v)?;
+    let region = v.get("region").and_then(Value::as_str).unwrap_or("");
+    let city = parse_uapis_region_city(region);
+    // 只给了国家/内网占位（退化为「本地」）时不采用该源，继续降级尝试后续源
+    if city == "本地" {
+        return None;
+    }
+    Some((city, lat, lon))
+}
+
+fn parse_ipwho_geo(v: &Value) -> Option<(String, f64, f64)> {
+    if !v.get("success").and_then(Value::as_bool).unwrap_or(true) {
+        return None;
+    }
+    let (lat, lon) = value_lat_lon(v)?;
+    Some((json_city_field(v), lat, lon))
+}
+
+fn parse_ipinfo_geo(v: &Value) -> Option<(String, f64, f64)> {
+    let loc = v.get("loc").and_then(Value::as_str)?;
+    let mut parts = loc.split(',');
+    let lat = parts.next()?.trim().parse::<f64>().ok()?;
+    let lon = parts.next()?.trim().parse::<f64>().ok()?;
+    if !is_valid_geo_coords(lat, lon) {
+        return None;
+    }
+    Some((json_city_field(v), lat, lon))
+}
+
+fn parse_ip_sb_geo(v: &Value) -> Option<(String, f64, f64)> {
+    let (lat, lon) = value_lat_lon(v)?;
+    Some((json_city_field(v), lat, lon))
+}
+
 fn detect_location_by_ip(cancel: &AtomicBool, deadline: Instant) -> Option<(String, f64, f64)> {
     let headers = format!("User-Agent: {USER_AGENT}\r\nAccept: application/json\r\n");
     let cap = || deadline.min(Instant::now() + IP_SOURCE_CAP);
-
-    if let Some((200, body)) = http_get("uapis.cn", "/api/v1/network/myip", &headers, cancel, cap()) {
-        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
-            if let (Some(lat), Some(lon)) = (
-                v.get("latitude").and_then(Value::as_f64),
-                v.get("longitude").and_then(Value::as_f64),
-            ) {
-                if is_valid_geo_coords(lat, lon) {
-                    let raw_city = v
-                        .get("region")
-                        .and_then(Value::as_str)
-                        .filter(|r| !r.trim().is_empty())
-                        .map(parse_uapis_region_city)
-                        .unwrap_or_else(|| "本地".to_string());
-                    let city = localize_city_name_zh(&raw_city, cancel, deadline).unwrap_or(raw_city);
-                    logger::info(
-                        "WEATHER",
-                        &format!("IP geo (uapis.cn): {} ({:.2}, {:.2})", city, lat, lon),
-                    );
-                    return Some((city, lat, lon));
-                }
-            }
-        }
+    let sources: [(&str, &str, fn(&Value) -> Option<(String, f64, f64)>); 4] = [
+        ("uapis.cn", "/api/v1/network/myip", parse_uapis_geo),
+        ("ipwho.is", "/", parse_ipwho_geo),
+        ("ipinfo.io", "/json", parse_ipinfo_geo),
+        ("api.ip.sb", "/geoip", parse_ip_sb_geo),
+    ];
+    for (host, path, parse) in sources {
+        let Some((200, body)) = http_get(host, path, &headers, cancel, cap()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+            continue;
+        };
+        let Some((raw_city, lat, lon)) = parse(&v) else {
+            continue;
+        };
+        let city = localize_city_name_zh(&raw_city, cancel, deadline).unwrap_or(raw_city);
+        logger::info(
+            "WEATHER",
+            &format!("IP geo ({}): {} ({:.2}, {:.2})", host, city, lat, lon),
+        );
+        return Some((city, lat, lon));
     }
-
-    if let Some((200, body)) = http_get("ipwho.is", "/", &headers, cancel, cap()) {
-        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
-            if v.get("success").and_then(Value::as_bool).unwrap_or(true) {
-                if let (Some(lat), Some(lon)) = (
-                    v.get("latitude").and_then(Value::as_f64),
-                    v.get("longitude").and_then(Value::as_f64),
-                ) {
-                    if is_valid_geo_coords(lat, lon) {
-                        let raw_city = v
-                            .get("city")
-                            .and_then(Value::as_str)
-                            .unwrap_or("本地")
-                            .to_string();
-                        let city = localize_city_name_zh(&raw_city, cancel, deadline)
-                            .unwrap_or(raw_city);
-                        logger::info(
-                            "WEATHER",
-                            &format!("IP geo (ipwho.is): {} ({:.2}, {:.2})", city, lat, lon),
-                        );
-                        return Some((city, lat, lon));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some((200, body)) = http_get("ipinfo.io", "/json", &headers, cancel, cap()) {
-        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
-            if let Some(loc) = v.get("loc").and_then(Value::as_str) {
-                let mut parts = loc.split(',');
-                if let (Some(lat), Some(lon)) = (
-                    parts.next().and_then(|s| s.parse::<f64>().ok()),
-                    parts.next().and_then(|s| s.parse::<f64>().ok()),
-                ) {
-                    if is_valid_geo_coords(lat, lon) {
-                        let raw_city = v
-                            .get("city")
-                            .and_then(Value::as_str)
-                            .unwrap_or("本地")
-                            .to_string();
-                        let city = localize_city_name_zh(&raw_city, cancel, deadline)
-                            .unwrap_or(raw_city);
-                        logger::info(
-                            "WEATHER",
-                            &format!("IP geo (ipinfo.io): {} ({:.2}, {:.2})", city, lat, lon),
-                        );
-                        return Some((city, lat, lon));
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some((200, body)) = http_get("api.ip.sb", "/geoip", &headers, cancel, cap()) {
-        if let Ok(v) = serde_json::from_slice::<Value>(&body) {
-            if let (Some(lat), Some(lon)) = (
-                v.get("latitude").and_then(Value::as_f64),
-                v.get("longitude").and_then(Value::as_f64),
-            ) {
-                if is_valid_geo_coords(lat, lon) {
-                    let raw_city = v
-                        .get("city")
-                        .and_then(Value::as_str)
-                        .unwrap_or("本地")
-                        .to_string();
-                    let city = localize_city_name_zh(&raw_city, cancel, deadline).unwrap_or(raw_city);
-                    logger::info(
-                        "WEATHER",
-                        &format!("IP geo (api.ip.sb): {} ({:.2}, {:.2})", city, lat, lon),
-                    );
-                    return Some((city, lat, lon));
-                }
-            }
-        }
-    }
-
     None
 }
 
@@ -1787,6 +1913,14 @@ mod tests {
         assert_eq!(parse_uapis_region_city("中国"), "本地");
         assert_eq!(parse_uapis_region_city("China"), "本地");
         assert_eq!(parse_uapis_region_city(""), "本地");
+        assert_eq!(parse_uapis_region_city("内网IP"), "本地");
+        assert_eq!(parse_uapis_region_city("局域网"), "本地");
+        assert_eq!(parse_uapis_region_city("保留地址"), "本地");
+        assert_eq!(parse_uapis_region_city("美国 加州 Los Angeles"), "Los Angeles");
+        assert_eq!(
+            parse_uapis_region_city("United States California Los Angeles"),
+            "Los Angeles"
+        );
     }
 
     #[test]
@@ -1797,6 +1931,59 @@ mod tests {
         assert!(!is_valid_geo_coords(22.51, f64::INFINITY));
         assert!(!is_valid_geo_coords(91.0, 10.0));
         assert!(!is_valid_geo_coords(22.51, 181.0));
+    }
+
+    #[test]
+    fn ip_geo_store_rejects_stale_generation_writes() {
+        let mut store = IpGeoStore::default();
+        let gen = store.generation;
+        assert!(store.store("深圳", 22.5, 114.0, gen));
+        assert_eq!(
+            store.get(Instant::now()).map(|(c, _, _)| c),
+            Some("深圳".to_string())
+        );
+        store.clear();
+        assert!(store.get(Instant::now()).is_none());
+        assert!(!store.store("旧位置", 1.0, 2.0, gen));
+        assert!(store.get(Instant::now()).is_none());
+        let new_gen = store.generation;
+        assert!(store.store("新位置", 3.0, 4.0, new_gen));
+        assert_eq!(
+            store.get(Instant::now()).map(|(c, _, _)| c),
+            Some("新位置".to_string())
+        );
+    }
+
+    #[test]
+    fn poll_needs_key_branch_clears_refresh_timers() {
+        let mut svc = WeatherService::new();
+        {
+            let mut guard = svc.shared.lock().unwrap();
+            guard.last_fetched_at = Some(Instant::now());
+            guard.last_failed_at = Some(Instant::now());
+        }
+        let mut cfg = AppConfig::default();
+        cfg.weather_widget_enabled = true;
+        cfg.weather_provider = WeatherProvider::QWeather;
+        cfg.weather_qweather_key.clear();
+        svc.poll(&cfg);
+        let guard = svc.shared.lock().unwrap();
+        assert!(guard.last_fetched_at.is_none());
+        assert!(guard.last_failed_at.is_none());
+        assert!(guard.data.needs_key);
+        assert_eq!(svc.last_config_sig, weather_config_sig(&cfg));
+    }
+
+    #[test]
+    fn poll_defers_config_sig_update_while_in_flight() {
+        let mut svc = WeatherService::new();
+        svc.shared.lock().unwrap().in_flight = true;
+        let mut cfg = AppConfig::default();
+        cfg.weather_widget_enabled = true;
+        cfg.weather_provider = WeatherProvider::OpenMeteo;
+        svc.poll(&cfg);
+        assert_eq!(svc.last_config_sig, 0);
+        assert!(svc.shared.lock().unwrap().in_flight);
     }
 
     #[test]
