@@ -117,6 +117,17 @@ impl CachedPairQuery {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserTrackIntent {
+    #[default]
+    Standard,
+    MusicVideo,
+    LyricVideo,
+    Live,
+    SpeedMod,
+    Instrumental,
+}
+
 #[derive(Debug, Clone)]
 pub struct TrackQuery {
     pub clean_title: String,
@@ -124,6 +135,9 @@ pub struct TrackQuery {
     pub duration_secs: f64,
     pub is_browser: bool,
     pub artist_is_channel: bool,
+    pub art_aspect_ratio: f32,
+    pub browser_intent: BrowserTrackIntent,
+    pub expected_rate_hint: Option<f64>,
     pub alt_pairs: Vec<(String, String)>,
     pub(crate) primary_cache: CachedPairQuery,
     pub(crate) alt_caches: Vec<CachedPairQuery>,
@@ -131,6 +145,14 @@ pub struct TrackQuery {
 }
 
 impl TrackQuery {
+    pub fn is_square_album_art(&self) -> bool {
+        is_square_aspect_ratio(self.art_aspect_ratio)
+    }
+
+    pub fn is_widescreen_video_art(&self) -> bool {
+        self.art_aspect_ratio.is_finite() && self.art_aspect_ratio > 1.35
+    }
+
     pub(crate) fn cache_title_key(&self) -> &str {
         &self.primary_cache.norm_title
     }
@@ -152,6 +174,145 @@ impl TrackQuery {
             .iter()
             .map(|c| (c.simplified_title.as_str(), c.simplified_artist.as_str()))
     }
+}
+
+#[inline]
+fn is_square_aspect_ratio(ratio: f32) -> bool {
+    ratio.is_finite() && (0.92..=1.08).contains(&ratio)
+}
+
+/// 识别浏览器媒体曲目意图，并对变速/鬼畜类视频推断期望倍速提示
+pub fn detect_browser_track_intent(title: &str, artist: &str) -> (BrowserTrackIntent, Option<f64>) {
+    let t = to_simplified_chinese(title.trim()).to_lowercase();
+    let a = to_simplified_chinese(artist.trim()).to_lowercase();
+
+    const VOCAL_OVERRIDE: &[&str] = &["纯人声", "带人声", "有人声", "人声版", "vocal cover", "vocal ver"];
+    let has_vocal_override = VOCAL_OVERRIDE.iter().any(|k| t.contains(k));
+    if !has_vocal_override {
+        const INST_CJK: &[&str] = &[
+            "纯音乐", "伴奏", "消音版", "去人声", "无人声", "钢琴版", "钢琴曲",
+            "吉他版", "吉他曲", "八音盒", "纯钢琴", "纯吉他", "纯器乐", "器乐版",
+        ];
+        const INST_ASCII_PHRASES: &[&str] = &[
+            "off vocal", "off-vocal", "offvocal", "backing track", "minus one",
+            "no vocal", "no vocals", "music box", "piano ver", "piano version",
+            "piano cover", "guitar cover", "orchestral ver",
+        ];
+        const INST_ASCII_WORDS: &[&str] = &["instrumental", "karaoke", "bgm"];
+        let has_inst_bracket = ["(inst)", "(inst.)", "[inst]", "[inst.]", "【inst】", "（inst）", " inst."]
+            .iter()
+            .any(|k| t.contains(k))
+            || t.ends_with(" inst");
+        if INST_CJK.iter().any(|k| t.contains(k))
+            || INST_ASCII_PHRASES.iter().any(|k| t.contains(k))
+            || INST_ASCII_WORDS.iter().any(|w| contains_ascii_word_ignore_case(&t, w))
+            || has_inst_bracket
+        {
+            return (BrowserTrackIntent::Instrumental, None);
+        }
+    }
+
+    if let Some(rate) = parse_speed_rate_hint(&t) {
+        return (BrowserTrackIntent::SpeedMod, Some(rate));
+    }
+    const SPEED_UP_MARKERS: &[&str] = &["sped up", "speed up", "sped-up", "speedup", "nightcore", "加速版", "升调加速"];
+    if SPEED_UP_MARKERS.iter().any(|k| t.contains(k)) {
+        return (BrowserTrackIntent::SpeedMod, Some(1.25));
+    }
+    const SLOW_DOWN_MARKERS: &[&str] = &["slowed", "daycore", "降速版", "减速版", "慢速版", "慢放版"];
+    if SLOW_DOWN_MARKERS.iter().any(|k| t.contains(k)) {
+        return (BrowserTrackIntent::SpeedMod, Some(0.85));
+    }
+    if t.contains("倍速版") || t.contains("变速版") {
+        return (BrowserTrackIntent::SpeedMod, None);
+    }
+
+    const LIVE_CJK: &[&str] = &[
+        "演唱会", "音乐会", "音乐节", "演奏会", "现场版", "现场", "晚会", "春晚",
+        "巡演", "歌会", "声生不息", "音乐现场",
+    ];
+    const LIVE_PHRASES: &[&str] = &[
+        "first take", "tiny desk", "unplugged", "concert", "acoustic session",
+        "live at", "live from", "live in", "live ver", "live performance", "live session",
+    ];
+    let has_tagged_live = [
+        "(live", "（live", "[live", "【live", "〖live", "| live", "｜live", "- live",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+        || t.ends_with(" live");
+    if LIVE_CJK.iter().any(|k| t.contains(k) || a.contains(k))
+        || LIVE_PHRASES.iter().any(|k| t.contains(k) || a.contains(k))
+        || has_tagged_live
+    {
+        return (BrowserTrackIntent::Live, None);
+    }
+
+    const MV_PHRASES: &[&str] = &[
+        "official music video", "music video", "official video", "official mv",
+        "m/v", "官方mv", "官方版mv", "音乐录影带", "剧情版",
+    ];
+    if MV_PHRASES.iter().any(|k| t.contains(k))
+        || contains_ascii_word_ignore_case(&t, "mv")
+        || contains_ascii_word_ignore_case(&t, "pv")
+    {
+        return (BrowserTrackIntent::MusicVideo, None);
+    }
+
+    const LYRIC_MARKERS: &[&str] = &[
+        "lyric video", "lyrics video", "official lyric", "official audio",
+        "audio only", "visualizer", "歌词版", "动态歌词", "纯享歌词",
+        "滚动歌词", "中日字幕", "中文字幕", "双语字幕", "歌词",
+    ];
+    if LYRIC_MARKERS.iter().any(|k| t.contains(k))
+        || contains_ascii_word_ignore_case(&t, "lyrics")
+        || contains_ascii_word_ignore_case(&t, "lyric")
+    {
+        return (BrowserTrackIntent::LyricVideo, None);
+    }
+
+    (BrowserTrackIntent::Standard, None)
+}
+
+/// 从已转小写简体的标题中解析如 `0.8x` / `1.25倍速` / `x1.2` 等倍速标记
+fn parse_speed_rate_hint(lower_simp: &str) -> Option<f64> {
+    let bytes = lower_simp.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut has_dot = false;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    i += 1;
+                } else if bytes[i] == b'.' && !has_dot && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                    has_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let num_str = &lower_simp[start..i];
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let rest = &lower_simp[i..];
+            let rest_trimmed = rest.trim_start();
+            let matched_suffix = if let Some(after_x) = rest_trimmed.strip_prefix('x') {
+                after_x.is_empty() || !after_x.as_bytes()[0].is_ascii_alphanumeric()
+            } else {
+                rest_trimmed.starts_with("倍速") || rest_trimmed.starts_with('倍')
+            };
+            if left_ok && matched_suffix {
+                if let Ok(r) = num_str.parse::<f64>() {
+                    if r.is_finite() && (0.5..=2.0).contains(&r) && (r - 1.0).abs() >= 0.04 {
+                        return Some(r);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -296,12 +457,13 @@ const NON_MUSIC_APP_BLACKLIST: &[&str] = &[
     "zoom", "teams", "dingtalk", "feishu", "lark", "slack",
 ];
 
-pub(crate) fn is_eligible_for_lyrics_inner(
+pub fn is_eligible_for_lyrics_with_media(
     app_id: &str,
     is_browser: bool,
     title: &str,
     artist: &str,
     duration_secs: f64,
+    art_aspect_ratio: f32,
 ) -> bool {
     let t = title.trim();
     if t.is_empty() || t == "正在播放" {
@@ -318,9 +480,26 @@ pub(crate) fn is_eligible_for_lyrics_inner(
         if is_non_song_duration(duration_secs) {
             return false;
         }
-        return !is_likely_non_music_browser_item(t, artist.trim(), duration_secs);
+        let a = artist.trim();
+        let (intent, _) = detect_browser_track_intent(t, a);
+        if intent == BrowserTrackIntent::Instrumental {
+            return false;
+        }
+        let is_square_art = is_square_aspect_ratio(art_aspect_ratio);
+        return !is_likely_non_music_browser_item(t, a, duration_secs, is_square_art);
     }
     !NON_MUSIC_APP_BLACKLIST.iter().any(|k| app_lower.contains(k))
+}
+
+#[cfg(test)]
+pub(crate) fn is_eligible_for_lyrics_inner(
+    app_id: &str,
+    is_browser: bool,
+    title: &str,
+    artist: &str,
+    duration_secs: f64,
+) -> bool {
+    is_eligible_for_lyrics_with_media(app_id, is_browser, title, artist, duration_secs, 0.0)
 }
 
 #[cfg(test)]
@@ -338,7 +517,12 @@ pub fn is_eligible_for_lyrics(app_id: &str, title: &str, artist: &str) -> bool {
     is_eligible_for_lyrics_with_duration(app_id, title, artist, 0.0)
 }
 
-fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f64) -> bool {
+fn is_likely_non_music_browser_item(
+    title: &str,
+    artist: &str,
+    duration_secs: f64,
+    is_square_art: bool,
+) -> bool {
     let t_simp = to_simplified_chinese(title).to_lowercase();
     let a_simp = to_simplified_chinese(artist).to_lowercase();
     let has_valid_duration = duration_secs.is_finite() && duration_secs > 1.0;
@@ -373,7 +557,7 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
     .iter()
     .any(|m| t_simp.contains(m));
 
-    if !has_music_signal && !has_valid_duration {
+    if !is_square_art && !has_music_signal && !has_valid_duration {
         if let Some(open) = artist.rfind(" (") {
             if artist.ends_with(')') {
                 let handle = &artist[open + 2..artist.len() - 1];
@@ -429,7 +613,7 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
             || ["现场版", "live版", "unplugged", "concert", "session", "ryman"]
                 .iter()
                 .any(|k| t_simp.contains(k));
-        if !has_music_signal && !has_concert_context {
+        if !is_square_art && !has_music_signal && !has_concert_context {
             let trimmed_t = t_simp.trim();
             let starts_with_live_tag = [
                 "[live]", "【live】", "〖live〗", "(live)", "（live）", "live:", "live：", "live |", "live｜",
@@ -452,6 +636,11 @@ fn is_likely_non_music_browser_item(title: &str, artist: &str, duration_secs: f6
         if t_simp.contains(marker) || a_simp.contains(marker) {
             return true;
         }
+    }
+
+    // 1:1 专辑封面（如网页音乐播放器/YouTube Music）放宽后续启发式非音乐过滤，避免误杀长标题或带标签歌曲
+    if is_square_art {
+        return false;
     }
 
     if t_simp.contains("实况") || a_simp.contains("实况") {
@@ -504,12 +693,24 @@ pub fn build_track_query_for_app(
     build_track_query_inner(is_browser_app(app_id), title, artist, album, duration_secs)
 }
 
+#[cfg(test)]
 pub(crate) fn build_track_query_inner(
     is_browser: bool,
     title: &str,
     artist: &str,
     album: &str,
     duration_secs: f64,
+) -> TrackQuery {
+    build_track_query_with_media(is_browser, title, artist, album, duration_secs, 0.0)
+}
+
+pub fn build_track_query_with_media(
+    is_browser: bool,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+    art_aspect_ratio: f32,
 ) -> TrackQuery {
     let mut raw_title = title.trim();
     for prefix in ["正在播放: ", "正在播放：", "Now Playing: ", "Playing: "] {
@@ -531,6 +732,11 @@ pub(crate) fn build_track_query_inner(
             break;
         }
     }
+    let (browser_intent, expected_rate_hint) = if is_browser {
+        detect_browser_track_intent(raw_title, artist)
+    } else {
+        (BrowserTrackIntent::Standard, None)
+    };
     let mut clean_title = raw_title.to_string();
 
     let mut clean_artist = clean_artist(artist);
@@ -703,12 +909,21 @@ pub(crate) fn build_track_query_inner(
     }
     let norm_album = normalize_token(album.trim());
 
+    let ratio = if art_aspect_ratio.is_finite() && art_aspect_ratio > 0.0 {
+        art_aspect_ratio
+    } else {
+        0.0
+    };
+
     TrackQuery {
         clean_title,
         clean_artist,
         duration_secs: dur,
         is_browser,
         artist_is_channel,
+        art_aspect_ratio: ratio,
+        browser_intent,
+        expected_rate_hint,
         alt_pairs,
         primary_cache,
         alt_caches,
@@ -1052,7 +1267,7 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     nb.is_empty() || haystack.as_bytes().windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
-fn contains_ascii_word_ignore_case(haystack: &str, word: &str) -> bool {
+pub(crate) fn contains_ascii_word_ignore_case(haystack: &str, word: &str) -> bool {
     let (hb, wb) = (haystack.as_bytes(), word.as_bytes());
     !wb.is_empty() && hb.len() >= wb.len() && (0..=hb.len() - wb.len()).any(|i| {
         hb[i..i + wb.len()].eq_ignore_ascii_case(wb)
@@ -1812,7 +2027,53 @@ fn score_candidate_pair(
                 return None;
             }
             if query.is_browser {
-                if diff <= 2.0 {
+                let is_mv_or_wide = query.is_widescreen_video_art()
+                    || query.browser_intent == BrowserTrackIntent::MusicVideo;
+                if query.is_square_album_art()
+                    && !is_mv_or_wide
+                    && query.browser_intent != BrowserTrackIntent::SpeedMod
+                {
+                    // 1:1 专辑封面（如网页音乐播放器/YouTube Music）使用严格对称容差
+                    if diff <= 1.0 {
+                        30
+                    } else if diff <= 2.5 {
+                        26
+                    } else if diff <= 5.0 {
+                        14
+                    } else if diff <= 10.0 {
+                        0
+                    } else if diff <= 20.0 {
+                        -24
+                    } else {
+                        return None;
+                    }
+                } else if is_mv_or_wide {
+                    // 16:9 影片或 MV 非对称模型：允许片头片尾使 ΔD 在 [+3, +45] 温和递减，ΔD < -8 严罚
+                    let delta = query.duration_secs - cd;
+                    if (-2.5..=3.0).contains(&delta) {
+                        30
+                    } else if delta > 3.0 {
+                        if delta <= 10.0 {
+                            24
+                        } else if delta <= 20.0 {
+                            16
+                        } else if delta <= 35.0 {
+                            8
+                        } else if delta <= 45.0 {
+                            0
+                        } else {
+                            -28
+                        }
+                    } else if delta >= -5.0 {
+                        18
+                    } else if delta >= -8.0 {
+                        6
+                    } else if delta >= -15.0 {
+                        -24
+                    } else {
+                        -42
+                    }
+                } else if diff <= 2.0 {
                     30
                 } else if diff <= 5.0 {
                     24
@@ -1900,6 +2161,79 @@ pub fn auto_source_priority_bonus(source: LyricSource) -> i32 {
         LyricSource::Netease => 1,
         LyricSource::LrcLib | LyricSource::Kugou | LyricSource::Kuwo => 0,
     }
+}
+
+/// 跨音源共识加分：多个音源命中相同正规化歌名+歌手且曲长差 <= 3s 时给予共识加分
+pub fn cross_source_consensus_bonuses(items: &[(&str, &str, Option<f64>)]) -> Vec<i32> {
+    if items.len() < 2 {
+        return vec![0; items.len()];
+    }
+    struct NormItem {
+        title: String,
+        stripped_title: String,
+        version_lower: String,
+        artists: Vec<String>,
+        duration: Option<f64>,
+    }
+    let prepared: Vec<NormItem> = items
+        .iter()
+        .map(|&(title, artist, dur)| {
+            let t_simp = to_simplified_chinese(title);
+            let norm_t = normalize_simplified_token(&t_simp);
+            let norm_s = normalize_simplified_token(&strip_parenthetical(&t_simp));
+            let ver = strip_collaboration_tags(&t_simp).to_lowercase();
+            let artists = split_simplified_artists(&to_simplified_chinese(artist));
+            let duration = dur.filter(|d| d.is_finite() && *d > 1.0);
+            NormItem {
+                title: norm_t,
+                stripped_title: norm_s,
+                version_lower: ver,
+                artists,
+                duration,
+            }
+        })
+        .collect();
+
+    let mut bonuses = vec![0i32; prepared.len()];
+    for i in 0..prepared.len() {
+        let a = &prepared[i];
+        let Some(da) = a.duration else { continue };
+        if a.title.is_empty() || a.artists.is_empty() {
+            continue;
+        }
+        let mut peers = 0usize;
+        for (j, b) in prepared.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let Some(db) = b.duration else { continue };
+            if (da - db).abs() > 3.0 || b.title.is_empty() || b.artists.is_empty() {
+                continue;
+            }
+            let same_title = a.title == b.title
+                || (!a.stripped_title.is_empty()
+                    && a.stripped_title == b.stripped_title
+                    && !has_extra_version_marker_prepared(&a.version_lower, &b.version_lower)
+                    && !has_extra_version_marker_prepared(&b.version_lower, &a.version_lower));
+            if !same_title {
+                continue;
+            }
+            let same_artist = a
+                .artists
+                .iter()
+                .any(|ax| b.artists.iter().any(|bx| ax == bx));
+            if same_artist {
+                peers += 1;
+            }
+        }
+        bonuses[i] = match peers {
+            0 => 0,
+            1 => 10,
+            2 => 16,
+            _ => 20,
+        };
+    }
+    bonuses
 }
 
 pub fn source_tiebreak_rank(source: LyricSource) -> u8 {
@@ -2622,5 +2956,133 @@ mod tests {
 
         assert!(matches!(to_simplified_chinese("Midnight City"), Cow::Borrowed("Midnight City")));
         assert_eq!(to_simplified_chinese("周杰倫"), "周杰伦");
+    }
+
+    #[test]
+    fn detects_browser_track_intents_and_speed_rate_hints() {
+        assert_eq!(
+            detect_browser_track_intent("晴天 (Off Vocal)", "周杰伦"),
+            (BrowserTrackIntent::Instrumental, None)
+        );
+        assert_eq!(
+            detect_browser_track_intent("稻香 钢琴版 纯音乐", ""),
+            (BrowserTrackIntent::Instrumental, None)
+        );
+        assert_eq!(
+            detect_browser_track_intent("夜曲 伴奏", "周杰伦"),
+            (BrowserTrackIntent::Instrumental, None)
+        );
+        assert_eq!(
+            detect_browser_track_intent("晴天 (纯人声)", "周杰伦"),
+            (BrowserTrackIntent::Standard, None)
+        );
+
+        let (intent, rate) = detect_browser_track_intent("Blinding Lights (1.25x)", "");
+        assert_eq!(intent, BrowserTrackIntent::SpeedMod);
+        assert_eq!(rate, Some(1.25));
+        assert_eq!(
+            detect_browser_track_intent("起风了 0.8倍速", ""),
+            (BrowserTrackIntent::SpeedMod, Some(0.8))
+        );
+        assert_eq!(
+            detect_browser_track_intent("Midnight City (Sped Up)", "M83"),
+            (BrowserTrackIntent::SpeedMod, Some(1.25))
+        );
+        assert_eq!(
+            detect_browser_track_intent("After Dark (Slowed + Reverb)", ""),
+            (BrowserTrackIntent::SpeedMod, Some(0.85))
+        );
+
+        assert_eq!(
+            detect_browser_track_intent("YOASOBI - 夜に駆ける / THE FIRST TAKE", ""),
+            (BrowserTrackIntent::Live, None)
+        );
+        assert_eq!(
+            detect_browser_track_intent("Live Forever", "Oasis"),
+            (BrowserTrackIntent::Standard, None)
+        );
+        assert_eq!(
+            detect_browser_track_intent("周杰倫 Jay Chou【晴天】Official MV", "杰威爾音樂"),
+            (BrowserTrackIntent::MusicVideo, None)
+        );
+        assert_eq!(
+            detect_browser_track_intent("晴天 (Official Lyric Video)", "周杰伦"),
+            (BrowserTrackIntent::LyricVideo, None)
+        );
+        assert_eq!(
+            detect_browser_track_intent("Alive", "Sia"),
+            (BrowserTrackIntent::Standard, None)
+        );
+    }
+
+    #[test]
+    fn filters_browser_instrumentals_and_relaxes_non_music_filter_for_square_album_art() {
+        for title in [
+            "晴天 Off Vocal",
+            "Midnight City (Instrumental)",
+            "稻香 纯音乐",
+            "夜曲 钢琴版",
+            "十年 伴奏",
+        ] {
+            assert!(
+                !is_eligible_for_lyrics_with_media("chrome.exe", true, title, "周杰伦", 240.0, 1.0),
+                "{title} should be rejected"
+            );
+        }
+
+        // 1:1 专辑封面放宽超长标题/多 # 标签等非音乐误杀过滤，但仍拦截明确直播间
+        let hash_title = "Track #1 #2 #3 Remastered";
+        assert!(!is_eligible_for_lyrics_with_media("chrome.exe", true, hash_title, "Artist", 210.0, 16.0 / 9.0));
+        assert!(is_eligible_for_lyrics_with_media("chrome.exe", true, hash_title, "Artist", 210.0, 1.0));
+        assert!(!is_eligible_for_lyrics_with_media("chrome.exe", true, "老皮 - Twitch", "", 0.0, 1.0));
+    }
+
+    #[test]
+    fn scores_asymmetric_widescreen_mv_and_strict_square_album_durations() {
+        // 16:9 MV：ΔD = D_browser - D_cand 在 [+3, +45] 温和递减，ΔD < -8 严罚
+        let q_wide = build_track_query_with_media(true, "周杰伦 - 晴天 Official MV", "杰威尔音乐", "", 290.0, 16.0 / 9.0);
+        assert!(q_wide.is_widescreen_video_art());
+        assert!(!q_wide.is_square_album_art());
+        assert_eq!(q_wide.browser_intent, BrowserTrackIntent::MusicVideo);
+        assert_eq!(q_wide.expected_rate_hint, None);
+
+        let q_speed = build_track_query_with_media(true, "Blinding Lights (1.25x)", "The Weeknd", "", 160.0, 1.0);
+        assert_eq!(q_speed.browser_intent, BrowserTrackIntent::SpeedMod);
+        assert_eq!(q_speed.expected_rate_hint, Some(1.25));
+
+        let s_exact = score_candidate(&q_wide, &cand("晴天", "周杰伦", 290.0)).unwrap();
+        let s_plus20 = score_candidate(&q_wide, &cand("晴天", "周杰伦", 270.0)).unwrap(); // ΔD = +20
+        let s_plus40 = score_candidate(&q_wide, &cand("晴天", "周杰伦", 250.0)).unwrap(); // ΔD = +40
+        let s_minus12 = score_candidate(&q_wide, &cand("晴天", "周杰伦", 302.0)).unwrap(); // ΔD = -12
+        assert!(s_exact > s_plus20 && s_plus20 > s_plus40);
+        assert!(s_plus40 > s_minus12 + 15, "ΔD=+40 ({s_plus40}) should beat ΔD=-12 ({s_minus12})");
+
+        // 1:1 专辑封面：±2.5s 高分，超过 20s 严格剔除
+        let q_sq = build_track_query_with_media(true, "晴天", "周杰伦", "叶惠美", 269.0, 1.0);
+        assert!(q_sq.is_square_album_art());
+        assert!(!q_sq.is_widescreen_video_art());
+        let s_sq_close = score_candidate(&q_sq, &cand("晴天", "周杰伦", 271.0)).unwrap();
+        let s_sq_mid = score_candidate(&q_sq, &cand("晴天", "周杰伦", 278.0)).unwrap();
+        assert!(s_sq_close >= s_sq_mid + 20);
+        assert!(score_candidate(&q_sq, &cand("晴天", "周杰伦", 240.0)).is_none());
+    }
+
+    #[test]
+    fn computes_cross_source_consensus_bonuses() {
+        // 3 个音源命中同一首原唱（含繁简、专辑版括号与 <=3s 时差），1 个音源命中无关翻唱，1 个音源命中有 Live 版本差
+        let items = [
+            ("十年", "陈奕迅", Some(205.0)),
+            ("十年 (专辑版)", "陳奕迅", Some(206.5)),
+            ("十年", "陈奕迅", Some(203.8)),
+            ("十年", "某网红翻唱", Some(205.0)),
+            ("十年 (Live)", "陈奕迅", Some(205.0)),
+            ("十年", "陈奕迅", Some(215.0)),
+            ("十年", "陈奕迅", None),
+        ];
+        let bonuses = cross_source_consensus_bonuses(&items);
+        assert_eq!(bonuses, vec![16, 16, 16, 0, 0, 0, 0]);
+
+        assert_eq!(cross_source_consensus_bonuses(&[]), Vec::<i32>::new());
+        assert_eq!(cross_source_consensus_bonuses(&[("晴天", "周杰伦", Some(269.0))]), vec![0]);
     }
 }

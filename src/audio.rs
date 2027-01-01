@@ -1,7 +1,7 @@
 use std::f32::consts::PI;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc,
+    Arc, Mutex, OnceLock,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +23,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use crate::logger;
 
 pub const SPECTRUM_BANDS: usize = 5;
+pub const VOCAL_RING_CAPACITY: usize = 900;
+const VOCAL_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 const FFT_SIZE: usize = 2048;
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -46,6 +48,234 @@ pub(crate) fn is_audio_service_disconnect(err: &windows::core::Error) -> bool {
 
 fn next_retry_delay(current: Duration) -> Duration {
     current.saturating_mul(2).min(OPEN_RETRY_MAX)
+}
+
+/// 10Hz 人声活动特征帧（每 100ms 采样一次，供歌词声学自动对齐使用）
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VocalFrame {
+    pub timestamp_ms: u64,
+    pub rms: f32,
+    pub vocal_ratio: f32,
+    pub mid_side_ratio: f32,
+    pub flatness: f32,
+}
+
+struct VocalRing {
+    buf: Box<[VocalFrame]>,
+    head: usize,
+    len: usize,
+}
+
+impl VocalRing {
+    fn new() -> Self {
+        Self {
+            buf: vec![VocalFrame::default(); VOCAL_RING_CAPACITY].into_boxed_slice(),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, frame: VocalFrame) {
+        self.buf[self.head] = frame;
+        self.head = (self.head + 1) % self.buf.len();
+        if self.len < self.buf.len() {
+            self.len += 1;
+        }
+    }
+
+    fn snapshot(&self) -> Vec<VocalFrame> {
+        let mut out = Vec::with_capacity(self.len);
+        if self.len == 0 {
+            return out;
+        }
+        let cap = self.buf.len();
+        let start = if self.len < cap { 0 } else { self.head };
+        for i in 0..self.len {
+            out.push(self.buf[(start + i) % cap]);
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+static VOCAL_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+static VOCAL_RING: OnceLock<Mutex<VocalRing>> = OnceLock::new();
+static VOCAL_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn vocal_monotonic_ms() -> u64 {
+    VOCAL_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// 开关 WASAPI 10Hz 人声特征旁路采集（默认关闭，零额外开销）
+pub fn set_vocal_capture_enabled(enabled: bool) {
+    VOCAL_CAPTURE_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn is_vocal_capture_enabled() -> bool {
+    VOCAL_CAPTURE_ENABLED.load(Ordering::Acquire)
+}
+
+/// 获取按时间递增排列的只读人声特征快照
+pub fn snapshot_vocal_frames() -> Vec<VocalFrame> {
+    let Some(ring) = VOCAL_RING.get() else {
+        return Vec::new();
+    };
+    ring.lock().map(|g| g.snapshot()).unwrap_or_default()
+}
+
+/// 清空人声特征环形缓冲（切歌或重置对齐时调用）
+pub fn clear_vocal_frames() {
+    if let Some(ring) = VOCAL_RING.get() {
+        if let Ok(mut g) = ring.lock() {
+            g.clear();
+        }
+    }
+}
+
+#[inline]
+fn push_vocal_frame_nonblocking(frame: VocalFrame) {
+    let ring = VOCAL_RING.get_or_init(|| Mutex::new(VocalRing::new()));
+    if let Ok(mut g) = ring.try_lock() {
+        g.push(frame);
+    }
+}
+
+/// 基于现有 FFT 复谱计算人声频段占比（300-3400Hz / 80-11000Hz）与频谱平坦度
+fn compute_vocal_spectral_features(re: &[f32], im: &[f32], bin_hz: f32) -> (f32, f32) {
+    let half = (re.len() / 2).min(im.len() / 2);
+    if half < 4 || !bin_hz.is_finite() || bin_hz <= 0.0 {
+        return (0.0, 1.0);
+    }
+    let full_b0 = ((80.0 / bin_hz).floor() as usize).clamp(1, half - 1);
+    let full_b1 = ((11_000.0 / bin_hz).ceil() as usize).clamp(full_b0 + 1, half);
+    let vocal_b0 = ((300.0 / bin_hz).floor() as usize).clamp(full_b0, half - 1);
+    let vocal_b1 = ((3_400.0 / bin_hz).ceil() as usize).clamp(vocal_b0 + 1, full_b1);
+
+    let mut full_power = 0.0f64;
+    let mut vocal_power = 0.0f64;
+    let mut vocal_log_sum = 0.0f64;
+    let mut vocal_bins = 0usize;
+
+    for k in full_b0..full_b1 {
+        let p = (re[k] as f64) * (re[k] as f64) + (im[k] as f64) * (im[k] as f64);
+        if !p.is_finite() {
+            continue;
+        }
+        full_power += p;
+        if k >= vocal_b0 && k < vocal_b1 {
+            vocal_power += p;
+            vocal_log_sum += (p + 1e-12).ln();
+            vocal_bins += 1;
+        }
+    }
+
+    if full_power <= 1e-10 || vocal_bins == 0 {
+        return (0.0, 1.0);
+    }
+    let vocal_ratio = (vocal_power / full_power).clamp(0.0, 1.0) as f32;
+    let arith_mean = vocal_power / (vocal_bins as f64);
+    let geom_mean = (vocal_log_sum / (vocal_bins as f64)).exp();
+    let flatness = if arith_mean <= 1e-12 {
+        1.0
+    } else {
+        (geom_mean / (arith_mean + 1e-12)).clamp(0.0, 1.0) as f32
+    };
+    (vocal_ratio, flatness)
+}
+
+struct VocalAccumulator {
+    mid_sq_sum: f64,
+    side_sq_sum: f64,
+    frame_count: usize,
+    has_stereo: bool,
+    last_vocal_ratio: f32,
+    last_flatness: f32,
+    last_emit: Instant,
+    was_enabled: bool,
+}
+
+impl VocalAccumulator {
+    fn new() -> Self {
+        Self {
+            mid_sq_sum: 0.0,
+            side_sq_sum: 0.0,
+            frame_count: 0,
+            has_stereo: false,
+            last_vocal_ratio: 0.0,
+            last_flatness: 1.0,
+            last_emit: Instant::now(),
+            was_enabled: false,
+        }
+    }
+
+    #[inline]
+    fn reset_window(&mut self, now: Instant) {
+        self.mid_sq_sum = 0.0;
+        self.side_sq_sum = 0.0;
+        self.frame_count = 0;
+        self.has_stereo = false;
+        self.last_emit = now;
+    }
+
+    #[inline]
+    fn add_sample(&mut self, mid: f32, side: f32, stereo: bool) {
+        let m = mid as f64;
+        self.mid_sq_sum += m * m;
+        if stereo {
+            let s = side as f64;
+            self.side_sq_sum += s * s;
+            self.has_stereo = true;
+        }
+        self.frame_count += 1;
+    }
+
+    fn maybe_emit(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_emit) < VOCAL_EMIT_INTERVAL {
+            return;
+        }
+        let (rms, mid_side_ratio, vocal_ratio, flatness) = if self.frame_count == 0 {
+            (0.0, 0.0, 0.0, 1.0)
+        } else {
+            let rms = (self.mid_sq_sum / (self.frame_count as f64)).sqrt() as f32;
+            let total_ms = self.mid_sq_sum + self.side_sq_sum;
+            let ms_ratio = if total_ms <= 1e-12 {
+                0.0
+            } else if self.has_stereo {
+                (self.mid_sq_sum / total_ms).clamp(0.0, 1.0) as f32
+            } else {
+                0.5
+            };
+            let (vr, fl) = if rms <= 1e-5 {
+                (0.0, 1.0)
+            } else {
+                (self.last_vocal_ratio, self.last_flatness)
+            };
+            (
+                if rms.is_finite() { rms } else { 0.0 },
+                ms_ratio,
+                vr,
+                fl,
+            )
+        };
+        push_vocal_frame_nonblocking(VocalFrame {
+            timestamp_ms: vocal_monotonic_ms(),
+            rms,
+            vocal_ratio,
+            mid_side_ratio,
+            flatness,
+        });
+        self.reset_window(now);
+    }
 }
 
 pub struct AudioSpectrum {
@@ -597,6 +827,7 @@ fn wasapi_worker(
     let mut im = vec![0.0f32; FFT_SIZE];
     let mut smooth = [0.0f32; SPECTRUM_BANDS];
     let mut peak_agc = 0.18f32;
+    let mut vocal_acc = VocalAccumulator::new();
 
     let mut enumerator: Option<IMMDeviceEnumerator> = None;
     let mut notifications: Option<EndpointNotifications> = None;
@@ -685,6 +916,7 @@ fn wasapi_worker(
                 ring_pos = 0;
                 smooth = [0.0; SPECTRUM_BANDS];
                 peak_agc = 0.18;
+                vocal_acc.reset_window(Instant::now());
             }
         }
 
@@ -742,6 +974,11 @@ fn wasapi_worker(
         let mut device_lost = false;
         let mut service_lost = false;
         let mut got_audio = false;
+        let vocal_enabled = VOCAL_CAPTURE_ENABLED.load(Ordering::Relaxed);
+        if vocal_enabled != vocal_acc.was_enabled {
+            vocal_acc.was_enabled = vocal_enabled;
+            vocal_acc.reset_window(Instant::now());
+        }
 
         if let Some(ref cap) = session {
             for _ in 0..MAX_PACKETS_PER_TICK {
@@ -779,6 +1016,9 @@ fn wasapi_worker(
                         ring[ring_pos] = 0.0;
                         ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
                     }
+                    if vocal_enabled {
+                        vocal_acc.frame_count = vocal_acc.frame_count.saturating_add(frames);
+                    }
                 } else {
                     got_audio = true;
                     let ch = cap.channels;
@@ -788,20 +1028,29 @@ fn wasapi_worker(
                             for f in 0..frames {
                                 let frame_ptr = unsafe { data_ptr.add(f * stride) };
                                 let l = unsafe { std::ptr::read_unaligned(frame_ptr as *const f32) };
-                                let mono = if ch >= 2 {
+                                let (mono, side) = if ch >= 2 {
                                     let r = unsafe {
                                         std::ptr::read_unaligned(frame_ptr.add(4) as *const f32)
                                     };
-                                    0.5 * (l + r)
+                                    (0.5 * (l + r), 0.5 * (l - r))
                                 } else {
-                                    l
+                                    (l, 0.0)
                                 };
-                                ring[ring_pos] = if mono.is_finite() {
+                                let safe_mono = if mono.is_finite() {
                                     mono.clamp(-4.0, 4.0)
                                 } else {
                                     0.0
                                 };
+                                ring[ring_pos] = safe_mono;
                                 ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
+                                if vocal_enabled {
+                                    let safe_side = if side.is_finite() {
+                                        side.clamp(-4.0, 4.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    vocal_acc.add_sample(safe_mono, safe_side, ch >= 2);
+                                }
                             }
                         }
                         SampleFmt::I16 => {
@@ -809,16 +1058,19 @@ fn wasapi_worker(
                                 let frame_ptr = unsafe { data_ptr.add(f * stride) };
                                 let l = unsafe { std::ptr::read_unaligned(frame_ptr as *const i16) }
                                     as f32;
-                                let mono = if ch >= 2 {
+                                let (mono, side) = if ch >= 2 {
                                     let r = unsafe {
                                         std::ptr::read_unaligned(frame_ptr.add(2) as *const i16)
                                     } as f32;
-                                    0.5 * (l + r) / 32768.0
+                                    (0.5 * (l + r) / 32768.0, 0.5 * (l - r) / 32768.0)
                                 } else {
-                                    l / 32768.0
+                                    (l / 32768.0, 0.0)
                                 };
                                 ring[ring_pos] = mono;
                                 ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
+                                if vocal_enabled {
+                                    vocal_acc.add_sample(mono, side, ch >= 2);
+                                }
                             }
                         }
                         SampleFmt::I32 => {
@@ -827,16 +1079,19 @@ fn wasapi_worker(
                                 let frame_ptr = unsafe { data_ptr.add(f * stride) };
                                 let l = unsafe { std::ptr::read_unaligned(frame_ptr as *const i32) }
                                     as f32;
-                                let mono = if ch >= 2 {
+                                let (mono, side) = if ch >= 2 {
                                     let r = unsafe {
                                         std::ptr::read_unaligned(frame_ptr.add(4) as *const i32)
                                     } as f32;
-                                    0.5 * (l + r) * SCALE_I32
+                                    (0.5 * (l + r) * SCALE_I32, 0.5 * (l - r) * SCALE_I32)
                                 } else {
-                                    l * SCALE_I32
+                                    (l * SCALE_I32, 0.0)
                                 };
                                 ring[ring_pos] = mono;
                                 ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
+                                if vocal_enabled {
+                                    vocal_acc.add_sample(mono, side, ch >= 2);
+                                }
                             }
                         }
                     }
@@ -899,6 +1154,12 @@ fn wasapi_worker(
                         }
                     }
 
+                    if vocal_enabled {
+                        let (vr, fl) = compute_vocal_spectral_features(&re, &im, bin_hz);
+                        vocal_acc.last_vocal_ratio = vr;
+                        vocal_acc.last_flatness = fl;
+                    }
+
                     if !peak_agc.is_finite() {
                         peak_agc = 0.18;
                     }
@@ -937,6 +1198,13 @@ fn wasapi_worker(
                         }
                         bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
                     }
+                    if vocal_enabled {
+                        vocal_acc.last_vocal_ratio = 0.0;
+                        vocal_acc.last_flatness = 1.0;
+                    }
+                }
+                if vocal_enabled {
+                    vocal_acc.maybe_emit(Instant::now());
                 }
             }
         }
@@ -1123,6 +1391,70 @@ mod tests {
             assert!(!d.id.is_empty());
             assert!(!d.name.is_empty());
         }
+    }
+
+    #[test]
+    fn vocal_ring_buffer_overwrites_oldest_and_global_toggle_works() {
+        let mut ring = VocalRing::new();
+        assert_eq!(ring.snapshot().len(), 0);
+        for i in 0..(VOCAL_RING_CAPACITY + 25) {
+            ring.push(VocalFrame {
+                timestamp_ms: (i as u64) * 100,
+                rms: 0.25,
+                vocal_ratio: 0.7,
+                mid_side_ratio: 0.85,
+                flatness: 0.15,
+            });
+        }
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), VOCAL_RING_CAPACITY);
+        assert_eq!(snap[0].timestamp_ms, 25 * 100);
+        assert_eq!(
+            snap[VOCAL_RING_CAPACITY - 1].timestamp_ms,
+            ((VOCAL_RING_CAPACITY + 24) as u64) * 100
+        );
+        ring.clear();
+        assert!(ring.snapshot().is_empty());
+
+        // 验证全局开关与清空接口
+        let prev = is_vocal_capture_enabled();
+        set_vocal_capture_enabled(false);
+        assert!(!is_vocal_capture_enabled());
+        clear_vocal_frames();
+        push_vocal_frame_nonblocking(VocalFrame {
+            timestamp_ms: 100,
+            rms: 0.3,
+            vocal_ratio: 0.6,
+            mid_side_ratio: 0.8,
+            flatness: 0.2,
+        });
+        assert_eq!(snapshot_vocal_frames().len(), 1);
+        clear_vocal_frames();
+        assert!(snapshot_vocal_frames().is_empty());
+        set_vocal_capture_enabled(prev);
+    }
+
+    #[test]
+    fn vocal_spectral_features_distinguish_tonal_voice_from_flat_noise() {
+        let bin_hz = 48_000.0 / (FFT_SIZE as f32);
+        let mut re = vec![0.0f32; FFT_SIZE];
+        let mut im = vec![0.0f32; FFT_SIZE];
+
+        // 模拟 1000Hz 谐波人声（集中在 300-3400Hz 且低平坦度）
+        for freq in [440.0f32, 880.0, 1320.0, 1760.0] {
+            let k = (freq / bin_hz).round() as usize;
+            re[k] = 50.0;
+        }
+        let (vr_voice, fl_voice) = compute_vocal_spectral_features(&re, &im, bin_hz);
+        assert!(vr_voice > 0.9, "expected high vocal_ratio, got {vr_voice}");
+        assert!(fl_voice < 0.1, "expected low tonal flatness, got {fl_voice}");
+
+        // 模拟全频段平坦噪声（高平坦度、较低人声频段占比）
+        re.fill(1.0);
+        im.fill(0.0);
+        let (vr_noise, fl_noise) = compute_vocal_spectral_features(&re, &im, bin_hz);
+        assert!(vr_noise < 0.45, "expected lower vocal_ratio for flat noise, got {vr_noise}");
+        assert!(fl_noise > 0.9, "expected high flatness for flat noise, got {fl_noise}");
     }
 
     #[test]

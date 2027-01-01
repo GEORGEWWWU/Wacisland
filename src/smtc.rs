@@ -46,6 +46,8 @@ pub struct MediaSnapshot {
     pub app_id: String,
     pub position_secs: f64,
     pub duration_secs: f64,
+    pub playback_rate: f64,
+    pub art_aspect_ratio: f32,
     pub can_seek: bool,
     pub captured_at: Instant,
     pub track_revision: u64,
@@ -66,6 +68,8 @@ impl Default for MediaSnapshot {
             app_id: String::new(),
             position_secs: 0.0,
             duration_secs: 0.0,
+            playback_rate: 1.0,
+            art_aspect_ratio: 0.0,
             can_seek: false,
             captured_at: Instant::now(),
             track_revision: 0,
@@ -90,11 +94,12 @@ impl MediaSnapshot {
         if !self.has_timeline() {
             return 0.0;
         }
-        let mut pos = self.position_secs;
-        if self.is_playing {
-            pos += self.captured_at.elapsed().as_secs_f64();
-        }
-        pos.clamp(0.0, self.duration_secs)
+        let elapsed = if self.is_playing {
+            self.captured_at.elapsed().as_secs_f64()
+        } else {
+            0.0
+        };
+        extrapolate_position_secs(self.position_secs, self.duration_secs, elapsed, self.playback_rate)
     }
 
     pub fn progress_ratio(&self) -> f32 {
@@ -103,6 +108,74 @@ impl MediaSnapshot {
         }
         (self.live_position_secs() / self.duration_secs).clamp(0.0, 1.0) as f32
     }
+
+    /// 判断当前快照是否疑似浏览器插播广告（用于保护上一首歌词状态不被冲掉）
+    pub fn is_likely_browser_ad(&self) -> bool {
+        if !self.has_session || !crate::lyrics::scoring::is_browser_app(&self.app_id) {
+            return false;
+        }
+        if !self.duration_secs.is_finite() || self.duration_secs <= 1.0 || self.duration_secs >= 35.0 {
+            return false;
+        }
+        let cleaned_artist = crate::lyrics::scoring::clean_artist(&self.artist);
+        let no_valid_artist = cleaned_artist.is_empty()
+            || is_browser_ad_placeholder_artist(&cleaned_artist);
+        no_valid_artist || is_browser_ad_title(&self.title)
+    }
+}
+
+/// 清洗并钳位播放倍速到 [0.25, 4.0]，异常值回退 1.0
+fn sanitize_playback_rate(raw: Option<f64>) -> f64 {
+    match raw {
+        Some(v) if v.is_finite() && v > 0.0 => v.clamp(0.25, 4.0),
+        _ => 1.0,
+    }
+}
+
+fn read_playback_rate(info: &GlobalSystemMediaTransportControlsSessionPlaybackInfo) -> f64 {
+    let raw = info.PlaybackRate().ok().and_then(|r| r.Value().ok());
+    sanitize_playback_rate(raw)
+}
+
+fn extrapolate_position_secs(pos_secs: f64, duration_secs: f64, delta_secs: f64, playback_rate: f64) -> f64 {
+    let rate = sanitize_playback_rate(Some(playback_rate));
+    let delta = if delta_secs.is_finite() && delta_secs > 0.0 {
+        delta_secs * rate
+    } else {
+        0.0
+    };
+    (pos_secs + delta).clamp(0.0, duration_secs)
+}
+
+fn is_browser_ad_placeholder_artist(artist: &str) -> bool {
+    let lower = crate::lyrics::scoring::to_simplified_chinese(artist.trim()).to_lowercase();
+    matches!(
+        lower.as_str(),
+        "youtube" | "youtube ads" | "google ads" | "广告" | "商业广告" | "推广" | "赞助" | "ad" | "ads" | "sponsored"
+    )
+}
+
+fn is_browser_ad_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || trimmed == "正在播放" {
+        return true;
+    }
+    let simp = crate::lyrics::scoring::to_simplified_chinese(trimmed).to_lowercase();
+    if matches!(
+        simp.as_str(),
+        "youtube" | "youtube music" | "bilibili" | "哔哩哔哩" | "video will play after ad"
+    ) {
+        return true;
+    }
+    if ["广告", "商业广告", "推广", "贴片", "赞助"]
+        .iter()
+        .any(|k| simp.contains(k))
+    {
+        return true;
+    }
+    ["ad", "ads", "advertisement", "sponsored", "preroll", "pre-roll"]
+        .iter()
+        .any(|w| crate::lyrics::scoring::contains_ascii_word_ignore_case(&simp, w))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -969,6 +1042,7 @@ fn set_artwork_eco_qos(enabled: bool) -> bool {
 
 struct CoverState {
     art: Option<Arc<AlbumArt>>,
+    aspect_ratio: f32,
     previous: Option<(u64, String, String)>,
     revision: u64,
     track_changed_at: Instant,
@@ -978,11 +1052,12 @@ struct CoverState {
 impl CoverState {
     fn new() -> Self {
         let now = Instant::now();
-        Self { art: None, previous: None, revision: 0, track_changed_at: now, retry_at: now }
+        Self { art: None, aspect_ratio: 0.0, previous: None, revision: 0, track_changed_at: now, retry_at: now }
     }
 
     fn begin_track(&mut self) {
         self.art = None;
+        self.aspect_ratio = 0.0;
         self.track_changed_at = Instant::now();
         self.retry_at = self.track_changed_at;
     }
@@ -1015,11 +1090,12 @@ impl CoverState {
                 let fingerprint = hash.finish();
                 if self.accepts_thumbnail(fingerprint, app_id, album) {
                     let eco_enabled = set_artwork_eco_qos(true);
+                    let aspect_ratio = probe_image_aspect_ratio_or_wic(bytes);
                     let decoded = AlbumArt::decode(bytes);
                     if eco_enabled {
                         set_artwork_eco_qos(false);
                     }
-                    Some((fingerprint, decoded))
+                    Some((fingerprint, aspect_ratio, decoded))
                 } else {
                     None
                 }
@@ -1027,11 +1103,139 @@ impl CoverState {
         }) else {
             return;
         };
-        if let Some((fingerprint, Ok(art))) = decoded_res {
+        if let Some((fingerprint, aspect_ratio, Ok(art))) = decoded_res {
             self.art = Some(Arc::new(art));
+            self.aspect_ratio = aspect_ratio;
             self.revision = self.revision.wrapping_add(1);
             self.previous = Some((fingerprint, app_id.to_owned(), album.to_owned()));
         }
+    }
+}
+
+/// 从常见图片文件头零分配解析原始宽高比 w/h（未知或异常返回 None）
+fn probe_image_aspect_ratio(bytes: &[u8]) -> Option<f32> {
+    let (w, h) = if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        (
+            u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+        )
+    } else if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        (
+            u16::from_le_bytes([bytes[6], bytes[7]]) as u32,
+            u16::from_le_bytes([bytes[8], bytes[9]]) as u32,
+        )
+    } else if bytes.len() >= 26 && &bytes[..2] == b"BM" {
+        let bw = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let bh = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        (bw, bh)
+    } else if bytes.len() >= 30 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        probe_webp_dimensions(bytes)?
+    } else if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        probe_jpeg_dimensions(bytes)?
+    } else {
+        return None;
+    };
+    aspect_ratio_from_dims(w, h)
+}
+
+fn aspect_ratio_from_dims(w: u32, h: u32) -> Option<f32> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let ratio = w as f32 / h as f32;
+    if ratio.is_finite() && (0.1..=10.0).contains(&ratio) {
+        Some(ratio)
+    } else {
+        None
+    }
+}
+
+fn probe_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    match &bytes[12..16] {
+        b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9d, 0x01, 0x2a] => {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            Some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2f => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w, h))
+        }
+        b"VP8X" if bytes.len() >= 30 => {
+            let w = (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16)) + 1;
+            let h = (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16)) + 1;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn probe_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+        if is_sof && seg_len >= 7 {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return Some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+/// 优先走轻量头解析，未识别格式再通过 WIC 仅读取帧尺寸（不解码像素）
+fn probe_image_aspect_ratio_or_wic(bytes: &[u8]) -> f32 {
+    if let Some(r) = probe_image_aspect_ratio(bytes) {
+        return r;
+    }
+    wic_probe_aspect_ratio(bytes).unwrap_or(0.0)
+}
+
+fn wic_probe_aspect_ratio(bytes: &[u8]) -> Option<f32> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, IWICImagingFactory, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        aspect_ratio_from_dims(w, h)
     }
 }
 
@@ -1105,6 +1309,12 @@ impl SmtcWorkerState {
             .and_then(|info| info.Controls().ok())
             .and_then(|c| c.IsPlaybackPositionEnabled().ok())
             .unwrap_or(false);
+        let playback_rate = cand
+            .playback_info
+            .as_ref()
+            .map(read_playback_rate)
+            .or_else(|| session.GetPlaybackInfo().ok().map(|info| read_playback_rate(&info)))
+            .unwrap_or(1.0);
 
         if !override_source_id.is_empty() && !cand.is_override {
             if self.record_override_failure(override_source_id, override_present) {
@@ -1134,7 +1344,7 @@ impl SmtcWorkerState {
             self.last_active_app_id = app_id.clone();
         }
 
-        let (position_secs, duration_secs) = read_timeline(session, is_playing);
+        let (position_secs, duration_secs) = read_timeline(session, is_playing, playback_rate);
         let track_key = format!("{app_id}\0{title}\0{artist}");
         let track_changed = track_key != self.last_track_key
             || (!album.is_empty()
@@ -1158,6 +1368,8 @@ impl SmtcWorkerState {
             app_id,
             position_secs,
             duration_secs,
+            playback_rate,
+            art_aspect_ratio: self.cover.aspect_ratio,
             can_seek,
             captured_at: Instant::now(),
             track_revision: self.track_rev,
@@ -1169,6 +1381,7 @@ impl SmtcWorkerState {
             publish_media(&self.state, &self.notify_hwnd, snapshot.clone());
         }
         self.cover.fetch(thumb_ref, &snapshot.app_id, &snapshot.album);
+        snapshot.art_aspect_ratio = self.cover.aspect_ratio;
         snapshot.art_revision = self.cover.revision;
         snapshot.art = self.cover.art.clone();
         publish_media(&self.state, &self.notify_hwnd, snapshot);
@@ -1192,6 +1405,8 @@ fn publish_media(
         || current.track_revision != next.track_revision
         || current.art_revision != next.art_revision
         || current.duration_secs != next.duration_secs
+        || (current.playback_rate - next.playback_rate).abs() > 0.01
+        || (current.art_aspect_ratio - next.art_aspect_ratio).abs() > 0.01
         || current.available_sessions != next.available_sessions
         || (current.live_position_secs() - next.position_secs).abs() > 0.8;
     *Arc::make_mut(&mut *current) = next;
@@ -1231,6 +1446,7 @@ mod cover_tests {
 fn read_timeline(
     session: &GlobalSystemMediaTransportControlsSession,
     is_playing: bool,
+    playback_rate: f64,
 ) -> (f64, f64) {
     let Ok(tl) = session.GetTimelineProperties() else {
         return (0.0, 0.0);
@@ -1242,7 +1458,8 @@ fn read_timeline(
         return (0.0, 0.0);
     }
     let duration_secs = end.Duration.saturating_sub(start.Duration) as f64 / 10_000_000.0;
-    let mut pos_secs = pos.Duration.saturating_sub(start.Duration) as f64 / 10_000_000.0;
+    let pos_secs = pos.Duration.saturating_sub(start.Duration) as f64 / 10_000_000.0;
+    let mut delta_secs = 0.0;
 
     if is_playing {
         if let Ok(last_upd) = tl.LastUpdatedTime() {
@@ -1250,12 +1467,15 @@ fn read_timeline(
                 let now_ft = current_filetime_100ns();
                 let delta_ticks = now_ft - last_upd.UniversalTime;
                 if delta_ticks > 0 && delta_ticks < 3_600_000_000_000 {
-                    pos_secs += (delta_ticks as f64) / 10_000_000.0;
+                    delta_secs = (delta_ticks as f64) / 10_000_000.0;
                 }
             }
         }
     }
-    (pos_secs.clamp(0.0, duration_secs), duration_secs)
+    (
+        extrapolate_position_secs(pos_secs, duration_secs, delta_secs, playback_rate),
+        duration_secs,
+    )
 }
 
 fn current_filetime_100ns() -> i64 {
@@ -1444,5 +1664,107 @@ mod manual_score_tests {
         assert!(!classify_command_false(true, false, Some(true), false));
         assert!(classify_command_false(true, false, Some(true), true));
         assert!(classify_command_false(true, false, Some(false), true));
+    }
+
+    #[test]
+    fn playback_rate_sanitizes_clamps_and_scales_live_position() {
+        use std::time::{Duration, Instant};
+        use super::{extrapolate_position_secs, sanitize_playback_rate, MediaSnapshot};
+
+        assert_eq!(sanitize_playback_rate(None), 1.0);
+        assert_eq!(sanitize_playback_rate(Some(0.0)), 1.0);
+        assert_eq!(sanitize_playback_rate(Some(-1.5)), 1.0);
+        assert_eq!(sanitize_playback_rate(Some(f64::NAN)), 1.0);
+        assert_eq!(sanitize_playback_rate(Some(f64::INFINITY)), 1.0);
+        assert_eq!(sanitize_playback_rate(Some(0.1)), 0.25);
+        assert_eq!(sanitize_playback_rate(Some(8.0)), 4.0);
+        assert_eq!(sanitize_playback_rate(Some(1.25)), 1.25);
+
+        assert!((extrapolate_position_secs(10.0, 200.0, 4.0, 1.5) - 16.0).abs() < 1e-6);
+        assert!((extrapolate_position_secs(10.0, 200.0, 4.0, 0.5) - 12.0).abs() < 1e-6);
+        assert_eq!(extrapolate_position_secs(198.0, 200.0, 4.0, 2.0), 200.0);
+
+        let snap = MediaSnapshot {
+            has_session: true,
+            is_playing: true,
+            position_secs: 20.0,
+            duration_secs: 200.0,
+            playback_rate: 2.0,
+            captured_at: Instant::now() - Duration::from_secs(2),
+            ..MediaSnapshot::default()
+        };
+        let live = snap.live_position_secs();
+        assert!((23.8..=25.0).contains(&live), "expected ~24.0s at 2x, got {live}");
+
+        let paused = MediaSnapshot {
+            is_playing: false,
+            ..snap
+        };
+        assert_eq!(paused.live_position_secs(), 20.0);
+    }
+
+    #[test]
+    fn probes_aspect_ratio_from_image_headers_without_extra_pixels() {
+        use super::probe_image_aspect_ratio;
+
+        // PNG 1280x720 (16:9)
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[16..20].copy_from_slice(&1280u32.to_be_bytes());
+        png[20..24].copy_from_slice(&720u32.to_be_bytes());
+        let r_png = probe_image_aspect_ratio(&png).unwrap();
+        assert!((r_png - 16.0 / 9.0).abs() < 0.01);
+
+        // JPEG SOF0 500x500 (1:1)
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+            0xFF, 0xC0, 0x00, 0x0B, 0x08,
+            0x01, 0xF4, // h=500
+            0x01, 0xF4, // w=500
+            0x03, 0x01, 0x11, 0x00,
+        ];
+        let r_jpg = probe_image_aspect_ratio(&jpeg).unwrap();
+        assert!((r_jpg - 1.0).abs() < 0.01);
+
+        // WebP VP8X 1920x1080 (16:9)
+        let mut webp = vec![0u8; 30];
+        webp[..4].copy_from_slice(b"RIFF");
+        webp[8..12].copy_from_slice(b"WEBP");
+        webp[12..16].copy_from_slice(b"VP8X");
+        let w_m1 = 1919u32;
+        let h_m1 = 1079u32;
+        webp[24..27].copy_from_slice(&w_m1.to_le_bytes()[..3]);
+        webp[27..30].copy_from_slice(&h_m1.to_le_bytes()[..3]);
+        let r_webp = probe_image_aspect_ratio(&webp).unwrap();
+        assert!((r_webp - 16.0 / 9.0).abs() < 0.01);
+
+        // 无效或截断数据安全返回 None
+        assert_eq!(probe_image_aspect_ratio(&[]), None);
+        assert_eq!(probe_image_aspect_ratio(&[0xFF, 0xD8, 0xFF, 0xC0]), None);
+    }
+
+    #[test]
+    fn detects_likely_browser_ads_without_false_positives() {
+        use super::MediaSnapshot;
+
+        let make = |app_id: &str, title: &str, artist: &str, dur: f64| MediaSnapshot {
+            has_session: true,
+            app_id: app_id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            duration_secs: dur,
+            ..MediaSnapshot::default()
+        };
+
+        assert!(make("chrome.exe", "某品牌推广", "", 15.0).is_likely_browser_ad());
+        assert!(make("msedge.exe", "YouTube", "YouTube", 20.0).is_likely_browser_ad());
+        assert!(make("chrome.exe", "Ad · 限时优惠", "BrandOfficial", 15.0).is_likely_browser_ad());
+        assert!(make("firefox.exe", "商业广告", "某商家", 30.0).is_likely_browser_ad());
+
+        // 正常歌曲时长、专用音乐播放器、以及有明确歌手且非广告标题的短曲不误杀
+        assert!(!make("chrome.exe", "晴天", "", 269.0).is_likely_browser_ad());
+        assert!(!make("cloudmusic.exe", "Interlude", "", 20.0).is_likely_browser_ad());
+        assert!(!make("chrome.exe", "Shadow", "周杰伦", 25.0).is_likely_browser_ad());
+        assert!(!make("chrome.exe", "Radio", "Lana Del Rey", 28.0).is_likely_browser_ad());
     }
 }

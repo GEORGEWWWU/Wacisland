@@ -1029,6 +1029,9 @@ pub enum ResetField {
     LyricSourceMode,
     LyricManualSource,
     LyricTransition,
+    BrowserLyricsAutoAlign,
+    BrowserUiaUrlProbe,
+    BrowserBridgeEnabled,
     ExpandTrigger,
     CollapseTrigger,
     MousePassthrough,
@@ -1184,6 +1187,11 @@ impl ResetField {
                     && !cfg.dual_line_lyrics
                     && cfg.lyric_transition != def.lyric_transition
             }
+            Self::BrowserLyricsAutoAlign => {
+                cfg.browser_lyrics_auto_align != def.browser_lyrics_auto_align
+            }
+            Self::BrowserUiaUrlProbe => cfg.browser_uia_url_probe != def.browser_uia_url_probe,
+            Self::BrowserBridgeEnabled => cfg.browser_bridge_enabled != def.browser_bridge_enabled,
             Self::ExpandTrigger => {
                 cfg.expand_trigger != def.expand_trigger || cfg.expand_delay_ms != def.expand_delay_ms
             }
@@ -1398,6 +1406,15 @@ impl ResetField {
                 }
                 cfg.lyric_transition = def.lyric_transition;
             }
+            Self::BrowserLyricsAutoAlign => {
+                cfg.browser_lyrics_auto_align = def.browser_lyrics_auto_align;
+            }
+            Self::BrowserUiaUrlProbe => {
+                cfg.browser_uia_url_probe = def.browser_uia_url_probe;
+            }
+            Self::BrowserBridgeEnabled => {
+                cfg.browser_bridge_enabled = def.browser_bridge_enabled;
+            }
             Self::ExpandTrigger => {
                 cfg.expand_trigger = def.expand_trigger;
                 cfg.expand_delay_ms = def.expand_delay_ms;
@@ -1580,6 +1597,10 @@ pub enum ControlId {
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
+    ToggleBrowserLyricsAutoAlign,
+    ToggleBrowserUiaUrlProbe,
+    ToggleBrowserBridgeEnabled,
+    BtnInstallBrowserExtension,
     ToggleMousePassthrough,
     BtnHotkeyToggleVisible,
     BtnHotkeyToggleExpand,
@@ -1874,6 +1895,7 @@ pub struct SettingsWindow {
     config_io_pending: bool,
     config_io_status: String,
     config_io_slot: std::sync::Arc<std::sync::Mutex<Option<(bool, std::result::Result<Option<String>, String>)>>>,
+    browser_ext_status: String,
     clock_city_query_buf: String,
     clock_city_region: crate::clock::WorldRegion,
     clock_city_scroll: usize,
@@ -2068,6 +2090,7 @@ impl SettingsWindow {
                 config_io_pending: false,
                 config_io_status: String::new(),
                 config_io_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                browser_ext_status: String::new(),
                 clock_city_query_buf: String::new(),
                 clock_city_region: crate::clock::WorldRegion::All,
                 clock_city_scroll: 0,
@@ -2999,6 +3022,71 @@ impl SettingsWindow {
                     "SETTINGS",
                     &format!("Dual-line lyrics -> {}", cfg.dual_line_lyrics),
                 );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleBrowserLyricsAutoAlign => {
+                cfg.browser_lyrics_auto_align = !cfg.browser_lyrics_auto_align;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Browser lyrics auto-align -> {}", cfg.browser_lyrics_auto_align),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleBrowserUiaUrlProbe => {
+                cfg.browser_uia_url_probe = !cfg.browser_uia_url_probe;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Browser UIA URL probe -> {}", cfg.browser_uia_url_probe),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleBrowserBridgeEnabled => {
+                cfg.browser_bridge_enabled = !cfg.browser_bridge_enabled;
+                if cfg.browser_bridge_enabled && cfg.browser_bridge_token.trim().is_empty() {
+                    cfg.browser_bridge_token =
+                        crate::lyrics::browser_bridge::ensure_bridge_token(&cfg.browser_bridge_token);
+                }
+                logger::info(
+                    "SETTINGS",
+                    &format!("Browser bridge enabled -> {}", cfg.browser_bridge_enabled),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnInstallBrowserExtension => {
+                cfg.browser_bridge_enabled = true;
+                cfg.browser_bridge_token =
+                    crate::lyrics::browser_bridge::ensure_bridge_token(&cfg.browser_bridge_token);
+                crate::lyrics::sync_browser_bridge_config(
+                    true,
+                    cfg.browser_bridge_port,
+                    &cfg.browser_bridge_token,
+                );
+                match crate::lyrics::browser_bridge::install_browser_extension_guided(
+                    cfg.browser_bridge_port,
+                    &cfg.browser_bridge_token,
+                ) {
+                    Ok(outcome) => {
+                        logger::info(
+                            "SETTINGS",
+                            &format!(
+                                "Browser extension prepared at {} (browser={}, clipboard={}, opened={}, folder={})",
+                                outcome.dir_path,
+                                outcome.browser_name,
+                                outcome.clipboard_copied,
+                                outcome.browser_opened,
+                                outcome.folder_opened
+                            ),
+                        );
+                        self.browser_ext_status =
+                            "已复制路径并打开扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径"
+                                .to_string();
+                    }
+                    Err(err) => {
+                        logger::warn("SETTINGS", &format!("Browser extension install failed: {err}"));
+                        self.browser_ext_status =
+                            format!("{}{err}", crate::i18n::tr("扩展安装失败："));
+                    }
+                }
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleMousePassthrough => {
@@ -5092,9 +5180,9 @@ impl SettingsWindow {
         let lyric_rows = if !cfg.lyrics_enabled {
             1.0
         } else if cfg.lyrics_source_mode == LyricSourceMode::Manual {
-            7.0
+            11.0
         } else {
-            6.0
+            10.0
         };
 
         let view_top = 52.0;
@@ -5299,6 +5387,89 @@ impl SettingsWindow {
                     Some(ResetField::LyricTransition), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
                 );
             }
+            lidx += 1.0;
+
+            let lr4 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lr4, IconKind::Sparkles,
+                "浏览器歌词自动对齐",
+                "针对浏览器视频自动智能匹配与声学对齐歌词",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let lt4 = Rect { x: lr4.x + lr4.w - 78.0, y: lr4.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+            push_zone_clipped(&mut self.zones, ControlId::ToggleBrowserLyricsAutoAlign, lt4);
+            draw_toggle(
+                &self.dc, lt4, cfg.browser_lyrics_auto_align,
+                self.hovered == Some(ControlId::ToggleBrowserLyricsAutoAlign), theme,
+            );
+            self.push_reset_btn_clipped(lr4, ResetField::BrowserLyricsAutoAlign, cfg, theme, view_top);
+            lidx += 1.0;
+
+            let lr5 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lr5, IconKind::Globe,
+                "浏览器网址增强（SponsorBlock / 字幕锚定）",
+                "切歌时单次读取浏览器网址，用于跳过非音乐片段与字幕锚定",
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let lt5 = Rect { x: lr5.x + lr5.w - 78.0, y: lr5.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+            push_zone_clipped(&mut self.zones, ControlId::ToggleBrowserUiaUrlProbe, lt5);
+            draw_toggle(
+                &self.dc, lt5, cfg.browser_uia_url_probe,
+                self.hovered == Some(ControlId::ToggleBrowserUiaUrlProbe), theme,
+            );
+            self.push_reset_btn_clipped(lr5, ResetField::BrowserUiaUrlProbe, cfg, theme, view_top);
+            lidx += 1.0;
+
+            let lr6 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            let bridge_connected =
+                cfg.browser_bridge_enabled && crate::lyrics::is_browser_bridge_connected();
+            let bridge_sub = if bridge_connected {
+                "状态：已连接 · 正在同步浏览器精准进度"
+            } else if cfg.browser_bridge_enabled {
+                "状态：未连接 · 请安装扩展并在浏览器播放媒体"
+            } else {
+                "状态：未连接 · 关闭时零后台开销"
+            };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lr6, IconKind::Network,
+                "浏览器扩展精准同步",
+                bridge_sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
+            );
+            let lt6 = Rect { x: lr6.x + lr6.w - 78.0, y: lr6.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+            push_zone_clipped(&mut self.zones, ControlId::ToggleBrowserBridgeEnabled, lt6);
+            draw_toggle(
+                &self.dc, lt6, cfg.browser_bridge_enabled,
+                self.hovered == Some(ControlId::ToggleBrowserBridgeEnabled), theme,
+            );
+            self.push_reset_btn_clipped(lr6, ResetField::BrowserBridgeEnabled, cfg, theme, view_top);
+            lidx += 1.0;
+
+            let lr7 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            let ext_sub = if self.browser_ext_status.is_empty() {
+                "自动生成扩展并复制目录路径，打开浏览器扩展页"
+            } else {
+                self.browser_ext_status.as_str()
+            };
+            let btn_ext = Rect {
+                x: lr7.x + lr7.w - 110.0,
+                y: lr7.y + (row_h - 26.0) * 0.5,
+                w: 96.0,
+                h: 26.0,
+            };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lr7, IconKind::Update,
+                "一键安装浏览器扩展",
+                ext_sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub,
+                lr7.x + lr7.w - btn_ext.x + 12.0,
+            );
+            push_zone_clipped(&mut self.zones, ControlId::BtnInstallBrowserExtension, btn_ext);
+            draw_action_button(
+                &self.dc, &mut self.svg, btn_ext, IconKind::Update, "一键安装", false,
+                self.hovered == Some(ControlId::BtnInstallBrowserExtension), theme, &self.fmt_btn,
+            );
         }
 
         let card = Rect {
