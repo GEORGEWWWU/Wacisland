@@ -405,7 +405,7 @@ impl DropdownKind {
                 if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
             }
             Self::LyricManualSource => match cfg.lyrics_manual_source {
-                LyricSource::QqMusic => 0,
+                LyricSource::QqMusic | LyricSource::Bridge => 0,
                 LyricSource::Netease => 1,
                 LyricSource::LrcLib => 2,
                 LyricSource::Kugou => 3,
@@ -1895,7 +1895,10 @@ pub struct SettingsWindow {
     config_io_pending: bool,
     config_io_status: String,
     config_io_slot: std::sync::Arc<std::sync::Mutex<Option<(bool, std::result::Result<Option<String>, String>)>>>,
+    browser_ext_pending: bool,
     browser_ext_status: String,
+    browser_ext_slot: std::sync::Arc<std::sync::Mutex<Option<std::result::Result<crate::lyrics::browser_bridge::ExtensionInstallOutcome, String>>>>,
+    last_bridge_connected: bool,
     clock_city_query_buf: String,
     clock_city_region: crate::clock::WorldRegion,
     clock_city_scroll: usize,
@@ -2090,7 +2093,10 @@ impl SettingsWindow {
                 config_io_pending: false,
                 config_io_status: String::new(),
                 config_io_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                browser_ext_pending: false,
                 browser_ext_status: String::new(),
+                browser_ext_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                last_bridge_connected: false,
                 clock_city_query_buf: String::new(),
                 clock_city_region: crate::clock::WorldRegion::All,
                 clock_city_scroll: 0,
@@ -2308,9 +2314,13 @@ impl SettingsWindow {
 
     fn sync_telemetry_timer(&self) {
         unsafe {
-            if self.city_search_pending || self.alarm_audio_pick_pending || self.config_io_pending {
+            if self.city_search_pending
+                || self.alarm_audio_pick_pending
+                || self.config_io_pending
+                || self.browser_ext_pending
+            {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 150, None);
-            } else if self.active_tab == SettingsTab::About {
+            } else if self.active_tab == SettingsTab::About || self.active_tab == SettingsTab::Media {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 2000, None);
             } else {
                 let _ = KillTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID);
@@ -3053,40 +3063,35 @@ impl SettingsWindow {
                 SettingsAction::ConfigChanged
             }
             ControlId::BtnInstallBrowserExtension => {
-                cfg.browser_bridge_enabled = true;
-                cfg.browser_bridge_token =
-                    crate::lyrics::browser_bridge::ensure_bridge_token(&cfg.browser_bridge_token);
-                crate::lyrics::sync_browser_bridge_config(
-                    true,
-                    cfg.browser_bridge_port,
-                    &cfg.browser_bridge_token,
-                );
-                match crate::lyrics::browser_bridge::install_browser_extension_guided(
-                    cfg.browser_bridge_port,
-                    &cfg.browser_bridge_token,
-                ) {
-                    Ok(outcome) => {
-                        logger::info(
-                            "SETTINGS",
-                            &format!(
-                                "Browser extension prepared at {} (browser={}, clipboard={}, opened={}, folder={})",
-                                outcome.dir_path,
-                                outcome.browser_name,
-                                outcome.clipboard_copied,
-                                outcome.browser_opened,
-                                outcome.folder_opened
-                            ),
-                        );
-                        self.browser_ext_status = browser_extension_install_status(
-                            outcome.browser_opened,
-                            outcome.clipboard_copied,
-                        )
-                        .to_string();
-                    }
-                    Err(err) => {
-                        logger::warn("SETTINGS", &format!("Browser extension install failed: {err}"));
-                        self.browser_ext_status =
-                            format!("{}{err}", crate::i18n::tr("扩展安装失败："));
+                if !self.browser_ext_pending {
+                    cfg.browser_bridge_enabled = true;
+                    cfg.browser_bridge_token =
+                        crate::lyrics::browser_bridge::ensure_bridge_token(&cfg.browser_bridge_token);
+                    crate::lyrics::sync_browser_bridge_config(
+                        true,
+                        cfg.browser_bridge_port,
+                        &cfg.browser_bridge_token,
+                    );
+                    let port = cfg.browser_bridge_port;
+                    let token = cfg.browser_bridge_token.clone();
+                    let slot = std::sync::Arc::clone(&self.browser_ext_slot);
+                    self.browser_ext_pending = true;
+                    self.browser_ext_status = "正在准备扩展…".to_string();
+                    self.sync_telemetry_timer();
+                    if std::thread::Builder::new()
+                        .name("wacisland-ext-install".into())
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            let res = crate::lyrics::browser_bridge::install_browser_extension_guided(port, &token);
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(res);
+                            }
+                        })
+                        .is_err()
+                    {
+                        self.browser_ext_pending = false;
+                        self.browser_ext_status = format!("{}spawn failed", crate::i18n::tr("扩展安装失败："));
+                        self.sync_telemetry_timer();
                     }
                 }
                 SettingsAction::ConfigChanged
@@ -5391,7 +5396,9 @@ impl SettingsWindow {
             }
             lidx += 1.0;
 
-            let bridge_sub = if cfg.browser_bridge_enabled && crate::lyrics::is_browser_bridge_connected() {
+            let bridge_connected = cfg.browser_bridge_enabled && crate::lyrics::is_browser_bridge_connected();
+            self.last_bridge_connected = bridge_connected;
+            let bridge_sub = if bridge_connected {
                 "状态：已连接 · 正在同步浏览器精准进度"
             } else if cfg.browser_bridge_enabled {
                 "状态：未连接 · 请安装扩展并在浏览器播放媒体"
@@ -6785,6 +6792,44 @@ impl SettingsWindow {
     pub fn poll_city_search(&mut self, cfg: &mut AppConfig) -> (bool, bool) {
         let mut ui_changed = false;
         let mut cfg_changed = false;
+
+        if let Some(res) = self.browser_ext_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.browser_ext_pending = false;
+            self.sync_telemetry_timer();
+            ui_changed = true;
+            match res {
+                Ok(outcome) => {
+                    logger::info(
+                        "SETTINGS",
+                        &format!(
+                            "Browser extension prepared at {} (browser={}, clipboard={}, opened={}, folder={})",
+                            outcome.dir_path,
+                            outcome.browser_name,
+                            outcome.clipboard_copied,
+                            outcome.browser_opened,
+                            outcome.folder_opened
+                        ),
+                    );
+                    self.browser_ext_status = browser_extension_install_status(
+                        outcome.browser_opened,
+                        outcome.clipboard_copied,
+                    )
+                    .to_string();
+                }
+                Err(err) => {
+                    logger::warn("SETTINGS", &format!("Browser extension install failed: {err}"));
+                    self.browser_ext_status = format!("{}{err}", crate::i18n::tr("扩展安装失败："));
+                }
+            }
+        }
+
+        if self.active_tab == SettingsTab::Media && cfg.browser_bridge_enabled {
+            let connected = crate::lyrics::is_browser_bridge_connected();
+            if connected != self.last_bridge_connected {
+                self.last_bridge_connected = connected;
+                ui_changed = true;
+            }
+        }
 
         if let Some((is_export, pick_res)) = self
             .config_io_slot

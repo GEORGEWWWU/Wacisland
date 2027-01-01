@@ -122,8 +122,6 @@ pub enum BrowserTrackIntent {
     #[default]
     Standard,
     MusicVideo,
-    LyricVideo,
-    Live,
     SpeedMod,
     Instrumental,
 }
@@ -137,7 +135,6 @@ pub struct TrackQuery {
     pub artist_is_channel: bool,
     pub art_aspect_ratio: f32,
     pub browser_intent: BrowserTrackIntent,
-    pub expected_rate_hint: Option<f64>,
     pub alt_pairs: Vec<(String, String)>,
     pub(crate) primary_cache: CachedPairQuery,
     pub(crate) alt_caches: Vec<CachedPairQuery>,
@@ -181,18 +178,17 @@ fn is_square_aspect_ratio(ratio: f32) -> bool {
     ratio.is_finite() && (0.92..=1.08).contains(&ratio)
 }
 
-/// 识别浏览器媒体曲目意图，并对变速/鬼畜类视频推断期望倍速提示
-pub fn detect_browser_track_intent(title: &str, artist: &str) -> (BrowserTrackIntent, Option<f64>) {
+/// 识别浏览器媒体曲目意图（纯音乐拦截、变速与 MV 非对称时长模型）
+pub fn detect_browser_track_intent(title: &str) -> BrowserTrackIntent {
     let t = to_simplified_chinese(title.trim()).to_lowercase();
-    let a = to_simplified_chinese(artist.trim()).to_lowercase();
     let has_any = |list: &[&str]| list.iter().any(|k| t.contains(k));
 
     const VOCAL_OVERRIDE: &[&str] = &["纯人声", "带人声", "有人声", "人声版", "vocal cover", "vocal ver"];
+    // 仅保留明确无人声词，移出钢琴版/吉他版等可能带人声的编曲版本
     const INST_SUBS: &[&str] = &[
-        "纯音乐", "伴奏", "消音版", "去人声", "无人声", "钢琴版", "钢琴曲", "吉他版", "吉他曲",
+        "纯音乐", "伴奏", "消音版", "去人声", "无人声", "钢琴曲", "吉他曲",
         "八音盒", "纯钢琴", "纯吉他", "纯器乐", "器乐版", "off vocal", "off-vocal", "offvocal",
-        "backing track", "minus one", "no vocal", "no vocals", "music box", "piano ver",
-        "piano version", "piano cover", "guitar cover", "orchestral ver",
+        "backing track", "minus one", "no vocal", "no vocals", "music box", "piano version",
         "(inst)", "(inst.)", "[inst]", "[inst.]", "【inst】", "（inst）", " inst.",
     ];
     if !has_any(VOCAL_OVERRIDE)
@@ -200,31 +196,16 @@ pub fn detect_browser_track_intent(title: &str, artist: &str) -> (BrowserTrackIn
             || t.ends_with(" inst")
             || ["instrumental", "karaoke", "bgm"].iter().any(|w| contains_ascii_word_ignore_case(&t, w)))
     {
-        return (BrowserTrackIntent::Instrumental, None);
+        return BrowserTrackIntent::Instrumental;
     }
 
-    if let Some(rate) = parse_speed_rate_hint(&t) {
-        return (BrowserTrackIntent::SpeedMod, Some(rate));
-    }
-    if has_any(&["sped up", "speed up", "sped-up", "speedup", "nightcore", "加速版", "升调加速"]) {
-        return (BrowserTrackIntent::SpeedMod, Some(1.25));
-    }
-    if has_any(&["slowed", "daycore", "降速版", "减速版", "慢速版", "慢放版"]) {
-        return (BrowserTrackIntent::SpeedMod, Some(0.85));
-    }
-    if t.contains("倍速版") || t.contains("变速版") {
-        return (BrowserTrackIntent::SpeedMod, None);
-    }
-
-    const LIVE_MARKERS: &[&str] = &[
-        "演唱会", "音乐会", "音乐节", "演奏会", "现场版", "现场", "晚会", "春晚",
-        "巡演", "歌会", "声生不息", "音乐现场", "first take", "tiny desk", "unplugged",
-        "concert", "acoustic session", "live at", "live from", "live in", "live ver",
-        "live performance", "live session",
-    ];
-    const LIVE_TAGS: &[&str] = &["(live", "（live", "[live", "【live", "〖live", "| live", "｜live", "- live"];
-    if LIVE_MARKERS.iter().any(|k| t.contains(k) || a.contains(k)) || has_any(LIVE_TAGS) || t.ends_with(" live") {
-        return (BrowserTrackIntent::Live, None);
+    if parse_speed_rate_hint(&t).is_some()
+        || has_any(&[
+            "sped up", "speed up", "sped-up", "speedup", "nightcore", "加速版", "升调加速",
+            "slowed", "daycore", "降速版", "减速版", "慢速版", "慢放版", "倍速版", "变速版",
+        ])
+    {
+        return BrowserTrackIntent::SpeedMod;
     }
 
     const MV_PHRASES: &[&str] = &[
@@ -232,17 +213,10 @@ pub fn detect_browser_track_intent(title: &str, artist: &str) -> (BrowserTrackIn
         "m/v", "官方mv", "官方版mv", "音乐录影带", "剧情版",
     ];
     if has_any(MV_PHRASES) || contains_ascii_word_ignore_case(&t, "mv") || contains_ascii_word_ignore_case(&t, "pv") {
-        return (BrowserTrackIntent::MusicVideo, None);
+        return BrowserTrackIntent::MusicVideo;
     }
 
-    const LYRIC_MARKERS: &[&str] = &[
-        "lyric video", "lyrics video", "official lyric", "official audio", "audio only",
-        "visualizer", "歌词版", "动态歌词", "纯享歌词", "滚动歌词", "中日字幕", "中文字幕", "双语字幕", "歌词",
-    ];
-    if has_any(LYRIC_MARKERS) || contains_ascii_word_ignore_case(&t, "lyrics") || contains_ascii_word_ignore_case(&t, "lyric") {
-        return (BrowserTrackIntent::LyricVideo, None);
-    }
-    (BrowserTrackIntent::Standard, None)
+    BrowserTrackIntent::Standard
 }
 
 /// 从已转小写简体的标题中解析如 `0.8x` / `1.25倍速` 等倍速标记
@@ -449,8 +423,7 @@ pub fn is_eligible_for_lyrics_with_media(
             return false;
         }
         let a = artist.trim();
-        let (intent, _) = detect_browser_track_intent(t, a);
-        if intent == BrowserTrackIntent::Instrumental {
+        if detect_browser_track_intent(t) == BrowserTrackIntent::Instrumental {
             return false;
         }
         let is_square_art = is_square_aspect_ratio(art_aspect_ratio);
@@ -700,10 +673,10 @@ pub fn build_track_query_with_media(
             break;
         }
     }
-    let (browser_intent, expected_rate_hint) = if is_browser {
-        detect_browser_track_intent(raw_title, artist)
+    let browser_intent = if is_browser {
+        detect_browser_track_intent(raw_title)
     } else {
-        (BrowserTrackIntent::Standard, None)
+        BrowserTrackIntent::Standard
     };
     let mut clean_title = raw_title.to_string();
 
@@ -891,7 +864,6 @@ pub fn build_track_query_with_media(
         artist_is_channel,
         art_aspect_ratio: ratio,
         browser_intent,
-        expected_rate_hint,
         alt_pairs,
         primary_cache,
         alt_caches,
@@ -2104,7 +2076,7 @@ pub fn auto_source_priority_bonus(source: LyricSource) -> i32 {
     match source {
         LyricSource::QqMusic => 4,
         LyricSource::Netease => 1,
-        LyricSource::LrcLib | LyricSource::Kugou | LyricSource::Kuwo => 0,
+        LyricSource::LrcLib | LyricSource::Kugou | LyricSource::Kuwo | LyricSource::Bridge => 0,
     }
 }
 
@@ -2159,7 +2131,7 @@ pub fn source_tiebreak_rank(source: LyricSource) -> u8 {
         LyricSource::QqMusic => 3,
         LyricSource::Netease => 2,
         LyricSource::LrcLib => 1,
-        LyricSource::Kugou | LyricSource::Kuwo => 0,
+        LyricSource::Kugou | LyricSource::Kuwo | LyricSource::Bridge => 0,
     }
 }
 
@@ -2878,59 +2850,22 @@ mod tests {
 
     #[test]
     fn detects_browser_track_intents_and_speed_rate_hints() {
-        assert_eq!(
-            detect_browser_track_intent("晴天 (Off Vocal)", "周杰伦"),
-            (BrowserTrackIntent::Instrumental, None)
-        );
-        assert_eq!(
-            detect_browser_track_intent("稻香 钢琴版 纯音乐", ""),
-            (BrowserTrackIntent::Instrumental, None)
-        );
-        assert_eq!(
-            detect_browser_track_intent("夜曲 伴奏", "周杰伦"),
-            (BrowserTrackIntent::Instrumental, None)
-        );
-        assert_eq!(
-            detect_browser_track_intent("晴天 (纯人声)", "周杰伦"),
-            (BrowserTrackIntent::Standard, None)
-        );
+        assert_eq!(detect_browser_track_intent("晴天 (Off Vocal)"), BrowserTrackIntent::Instrumental);
+        assert_eq!(detect_browser_track_intent("稻香 钢琴版 纯音乐"), BrowserTrackIntent::Instrumental);
+        assert_eq!(detect_browser_track_intent("夜曲 伴奏"), BrowserTrackIntent::Instrumental);
+        assert_eq!(detect_browser_track_intent("晴天 (纯人声)"), BrowserTrackIntent::Standard);
+        // 钢琴版/吉他版/piano cover 等可能含人声的编曲版本不得被当作纯音乐拦截
+        for vocal_possible in ["夜曲 钢琴版", "晴天 吉他版", "Song (Piano Cover)", "Song (Guitar Cover)"] {
+            assert_eq!(detect_browser_track_intent(vocal_possible), BrowserTrackIntent::Standard, "{vocal_possible}");
+        }
 
-        let (intent, rate) = detect_browser_track_intent("Blinding Lights (1.25x)", "");
-        assert_eq!(intent, BrowserTrackIntent::SpeedMod);
-        assert_eq!(rate, Some(1.25));
-        assert_eq!(
-            detect_browser_track_intent("起风了 0.8倍速", ""),
-            (BrowserTrackIntent::SpeedMod, Some(0.8))
-        );
-        assert_eq!(
-            detect_browser_track_intent("Midnight City (Sped Up)", "M83"),
-            (BrowserTrackIntent::SpeedMod, Some(1.25))
-        );
-        assert_eq!(
-            detect_browser_track_intent("After Dark (Slowed + Reverb)", ""),
-            (BrowserTrackIntent::SpeedMod, Some(0.85))
-        );
-
-        assert_eq!(
-            detect_browser_track_intent("YOASOBI - 夜に駆ける / THE FIRST TAKE", ""),
-            (BrowserTrackIntent::Live, None)
-        );
-        assert_eq!(
-            detect_browser_track_intent("Live Forever", "Oasis"),
-            (BrowserTrackIntent::Standard, None)
-        );
-        assert_eq!(
-            detect_browser_track_intent("周杰倫 Jay Chou【晴天】Official MV", "杰威爾音樂"),
-            (BrowserTrackIntent::MusicVideo, None)
-        );
-        assert_eq!(
-            detect_browser_track_intent("晴天 (Official Lyric Video)", "周杰伦"),
-            (BrowserTrackIntent::LyricVideo, None)
-        );
-        assert_eq!(
-            detect_browser_track_intent("Alive", "Sia"),
-            (BrowserTrackIntent::Standard, None)
-        );
+        assert_eq!(detect_browser_track_intent("Blinding Lights (1.25x)"), BrowserTrackIntent::SpeedMod);
+        assert_eq!(detect_browser_track_intent("起风了 0.8倍速"), BrowserTrackIntent::SpeedMod);
+        assert_eq!(detect_browser_track_intent("Midnight City (Sped Up)"), BrowserTrackIntent::SpeedMod);
+        assert_eq!(detect_browser_track_intent("After Dark (Slowed + Reverb)"), BrowserTrackIntent::SpeedMod);
+        assert_eq!(detect_browser_track_intent("Live Forever"), BrowserTrackIntent::Standard);
+        assert_eq!(detect_browser_track_intent("周杰倫 Jay Chou【晴天】Official MV"), BrowserTrackIntent::MusicVideo);
+        assert_eq!(detect_browser_track_intent("Alive"), BrowserTrackIntent::Standard);
     }
 
     #[test]
@@ -2939,7 +2874,6 @@ mod tests {
             "晴天 Off Vocal",
             "Midnight City (Instrumental)",
             "稻香 纯音乐",
-            "夜曲 钢琴版",
             "十年 伴奏",
         ] {
             assert!(
@@ -2947,6 +2881,7 @@ mod tests {
                 "{title} should be rejected"
             );
         }
+        assert!(is_eligible_for_lyrics_with_media("chrome.exe", true, "夜曲 钢琴版", "周杰伦", 240.0, 1.0));
 
         // 1:1 专辑封面放宽超长标题/多 # 标签等非音乐误杀过滤，但仍拦截明确直播间
         let hash_title = "Track #1 #2 #3 Remastered";
@@ -2962,11 +2897,9 @@ mod tests {
         assert!(q_wide.is_widescreen_video_art());
         assert!(!q_wide.is_square_album_art());
         assert_eq!(q_wide.browser_intent, BrowserTrackIntent::MusicVideo);
-        assert_eq!(q_wide.expected_rate_hint, None);
 
         let q_speed = build_track_query_with_media(true, "Blinding Lights (1.25x)", "The Weeknd", "", 160.0, 1.0);
         assert_eq!(q_speed.browser_intent, BrowserTrackIntent::SpeedMod);
-        assert_eq!(q_speed.expected_rate_hint, Some(1.25));
 
         let s_exact = score_candidate(&q_wide, &cand("晴天", "周杰伦", 290.0)).unwrap();
         let s_plus20 = score_candidate(&q_wide, &cand("晴天", "周杰伦", 270.0)).unwrap(); // ΔD = +20

@@ -1,9 +1,18 @@
-// Wacisland 单标签页纯净音频分析离屏脚本（直通输出不静音，10Hz 计算人声特征）
+// Wacisland 单标签页纯净音频分析离屏脚本（直通输出不静音，10Hz 计算与 Rust 口径一致的人声特征）
 (() => {
   "use strict";
 
   const FRAME_MS = 100, FLUSH_EVERY = 4, FFT_SIZE = 1024;
   let audioCtx = null, mediaStream = null, timerId = null, activeTabId = null, batch = [];
+
+  function notifyStartResult(tabId, ok, error = "") {
+    if (tabId == null) return;
+    try {
+      chrome.runtime.sendMessage({ type: "wacisland_tab_audio_started", tabId, ok, error }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch (_) {}
+  }
 
   function stopCapture() {
     if (timerId) { clearInterval(timerId); timerId = null; }
@@ -62,34 +71,46 @@
       const timeR = new Float32Array(FFT_SIZE);
       const freqDb = new Float32Array(anMono.frequencyBinCount);
       const binHz = ctx.sampleRate / FFT_SIZE;
-      const bLo = Math.max(1, Math.round(300 / binHz));
-      const bHi = Math.min(freqDb.length - 1, Math.round(3400 / binHz));
+      // 频段范围严格对齐 Rust compute_vocal_spectral_features：300-3400Hz / 80-11000Hz
+      const fullLo = Math.max(1, Math.min(freqDb.length - 1, Math.floor(80 / binHz)));
+      const fullHi = Math.max(fullLo + 1, Math.min(freqDb.length, Math.ceil(11000 / binHz)));
+      const bLo = Math.max(fullLo, Math.min(freqDb.length - 1, Math.floor(300 / binHz)));
+      const bHi = Math.max(bLo + 1, Math.min(fullHi, Math.ceil(3400 / binHz)));
 
       mediaStream = stream;
       audioCtx = ctx;
+      stream.getTracks().forEach((t) => {
+        t.addEventListener("ended", () => {
+          if (activeTabId === tabId) {
+            stopCapture();
+            notifyStartResult(tabId, false, "track_ended");
+          }
+        }, { once: true });
+      });
+
       timerId = setInterval(() => {
         try {
           anL.getFloatTimeDomainData(timeL);
           anR.getFloatTimeDomainData(timeR);
           anMono.getFloatFrequencyData(freqDb);
 
-          let sumSq = 0, midSq = 0, sideSq = 0;
+          // rms 使用 mid 通道，与 Rust VocalAccumulator 口径一致
+          let midSq = 0, sideSq = 0;
           for (let i = 0; i < FFT_SIZE; i++) {
             const l = timeL[i], r = timeR[i];
-            sumSq += 0.5 * (l * l + r * r);
             const m = 0.5 * (l + r), s = 0.5 * (l - r);
             midSq += m * m;
             sideSq += s * s;
           }
-          const rms = Math.sqrt(sumSq / FFT_SIZE);
+          const rms = Math.sqrt(midSq / FFT_SIZE);
           const midSide = midSq + sideSq > 1e-10 ? midSq / (midSq + sideSq) : 0.5;
 
           let totalP = 0, vocalP = 0, logSum = 0, vocalCnt = 0;
-          for (let b = 1; b < freqDb.length; b++) {
+          for (let b = fullLo; b < fullHi; b++) {
             const db = freqDb[b];
             const p = Number.isFinite(db) && db > -120 ? Math.pow(10, db / 10) : 1e-12;
             totalP += p;
-            if (b >= bLo && b <= bHi) {
+            if (b >= bLo && b < bHi) {
               vocalP += p;
               logSum += Math.log(Math.max(p, 1e-12));
               vocalCnt++;
@@ -109,8 +130,10 @@
           if (batch.length >= FLUSH_EVERY) flushBatch();
         } catch (_) {}
       }, FRAME_MS);
-    } catch (_) {
+      notifyStartResult(tabId, true);
+    } catch (err) {
       stopCapture();
+      notifyStartResult(tabId, false, err ? String(err.message || err) : "capture_failed");
     }
   }
 

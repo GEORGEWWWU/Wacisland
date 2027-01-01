@@ -13,6 +13,7 @@ use windows::Win32::Storage::FileSystem::{
 use crate::audio::VocalFrame;
 use crate::lyrics::http::{http_get_with_limit, http_post, url_encode};
 use crate::lyrics::lrc::{is_credit_line, unescape_lrc_entities, LyricLine};
+use crate::lyrics::scoring::to_simplified_chinese;
 
 const SPONSORBLOCK_TIMEOUT: Duration = Duration::from_millis(2500);
 const SPONSORBLOCK_MAX_BYTES: usize = 64 * 1024;
@@ -140,16 +141,23 @@ fn is_normalized_skip_segments(segments: &[SkipSegment]) -> bool {
     true
 }
 
+#[derive(Deserialize)]
+struct RawSkipItem {
+    #[serde(default)]
+    segment: Vec<f64>,
+}
+
 fn parse_sponsorblock_segments(bytes: &[u8]) -> Vec<SkipSegment> {
-    let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Ok(items) = serde_json::from_slice::<Vec<RawSkipItem>>(bytes) else {
         return Vec::new();
     };
-    let out: Vec<SkipSegment> = arr
-        .iter()
+    let out: Vec<SkipSegment> = items
+        .into_iter()
         .take(64)
         .filter_map(|item| {
-            let seg = item.get("segment")?.as_array()?;
-            Some(SkipSegment { start: seg.first()?.as_f64()?, end: seg.get(1)?.as_f64()? })
+            let start = *item.segment.first()?;
+            let end = *item.segment.get(1)?;
+            Some(SkipSegment { start, end })
         })
         .collect();
     normalize_skip_segments(&out)
@@ -206,13 +214,64 @@ pub fn adjust_position_for_skips(raw_pos: f64, segments: &[SkipSegment]) -> f64 
 
 // ========================= Tier 1b: YouTube CC 字幕锚定 =========================
 
+/// 歌词主要脚本语系（用于优先筛选匹配语言的 YouTube CC 字幕轨）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricScript {
+    Chinese,
+    Japanese,
+    Korean,
+    Latin,
+}
+
+pub fn detect_lyric_script(lines: &[LyricLine]) -> LyricScript {
+    let (mut cjk, mut kana, mut hangul, mut latin) = (0usize, 0usize, 0usize, 0usize);
+    for l in lines.iter().take(48) {
+        if is_credit_line(&l.text) {
+            continue;
+        }
+        for ch in l.text.chars() {
+            match ch as u32 {
+                0x3040..=0x30FF | 0x31F0..=0x31FF => kana += 1,
+                0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => hangul += 1,
+                0x3400..=0x4DBF | 0x4E00..=0x9FFF => cjk += 1,
+                0x41..=0x5A | 0x61..=0x7A => latin += 1,
+                _ => {}
+            }
+        }
+    }
+    if kana >= 4 && kana * 4 >= cjk {
+        LyricScript::Japanese
+    } else if hangul >= 6 && hangul >= cjk {
+        LyricScript::Korean
+    } else if cjk >= 4 {
+        LyricScript::Chinese
+    } else if latin > 0 {
+        LyricScript::Latin
+    } else {
+        LyricScript::Chinese
+    }
+}
+
+fn is_allowed_youtube_host(host: &str) -> bool {
+    let clean = host.strip_suffix(":443").unwrap_or(host);
+    if clean.is_empty()
+        || clean.contains(['@', ':', ' ', '\r', '\n', '\\'])
+        || clean.contains("..")
+    {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    lower == "youtube.com" || lower.ends_with(".youtube.com")
+}
+
 fn parse_https_host_path(url: &str) -> Option<(String, String)> {
     let rest = url.strip_prefix("https://")?;
     let (host, path_tail) = rest.split_once('/')?;
-    if host.is_empty() || host.contains(['@', ' ', '\r', '\n']) {
+    if !is_allowed_youtube_host(host) {
         return None;
     }
-    Some((host.to_string(), format!("/{path_tail}")))
+    let host_clean = host.strip_suffix(":443").unwrap_or(host);
+    Some((host_clean.to_ascii_lowercase(), format!("/{path_tail}")))
 }
 
 fn ensure_json3_fmt(path: &str) -> String {
@@ -225,24 +284,78 @@ fn ensure_json3_fmt(path: &str) -> String {
     }
 }
 
-fn extract_caption_base_url_from_player_json(bytes: &[u8]) -> Option<String> {
-    let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-    let tracks = val
-        .get("captions")?
-        .get("playerCaptionsTracklistRenderer")?
-        .get("captionTracks")?
-        .as_array()?;
-    let mut fallback: Option<String> = None;
-    for tr in tracks {
-        let Some(url) = tr.get("baseUrl").and_then(|v| v.as_str()).filter(|u| u.starts_with("https://")) else {
-            continue;
-        };
-        if tr.get("kind").and_then(|v| v.as_str()) != Some("asr") {
-            return Some(url.to_string());
+fn caption_track_priority(lang_code: Option<&str>, kind: Option<&str>, script: LyricScript) -> i32 {
+    let mut score = if kind != Some("asr") { 10 } else { 0 };
+    let lang = lang_code.unwrap_or("").to_ascii_lowercase();
+    let lang_bonus = match script {
+        LyricScript::Chinese => {
+            if matches!(lang.as_str(), "zh-hans" | "zh-cn" | "zh-sg") {
+                24
+            } else if matches!(lang.as_str(), "zh" | "zh-hant" | "zh-tw" | "zh-hk") {
+                22
+            } else if lang.starts_with("zh") {
+                18
+            } else {
+                0
+            }
         }
-        fallback.get_or_insert_with(|| url.to_string());
-    }
-    fallback
+        LyricScript::Japanese => {
+            if lang == "ja" || lang.starts_with("ja-") { 24 } else { 0 }
+        }
+        LyricScript::Korean => {
+            if lang == "ko" || lang.starts_with("ko-") { 24 } else { 0 }
+        }
+        LyricScript::Latin => {
+            if lang == "en" || lang.starts_with("en-") { 20 } else { 0 }
+        }
+    };
+    score += lang_bonus;
+    score
+}
+
+#[derive(Deserialize)]
+struct PlayerResponse {
+    #[serde(default)]
+    captions: Option<PlayerCaptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerCaptions {
+    #[serde(default)]
+    player_captions_tracklist_renderer: Option<CaptionTracklist>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptionTracklist {
+    #[serde(default)]
+    caption_tracks: Vec<CaptionTrack>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptionTrack {
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    language_code: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+fn extract_caption_base_url_from_player_json(bytes: &[u8], script: LyricScript) -> Option<String> {
+    let parsed: PlayerResponse = serde_json::from_slice(bytes).ok()?;
+    let tracks = parsed.captions?.player_captions_tracklist_renderer?.caption_tracks;
+    tracks
+        .into_iter()
+        .filter_map(|tr| {
+            let url = tr.base_url.filter(|u| parse_https_host_path(u).is_some())?;
+            let score = caption_track_priority(tr.language_code.as_deref(), tr.kind.as_deref(), script);
+            Some((score, url))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, url)| url)
 }
 
 fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
@@ -253,23 +366,23 @@ fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     })
 }
 
-fn extract_timedtext_list_path(video_id: &str, xml: &str) -> Option<String> {
+fn extract_timedtext_list_path(video_id: &str, xml: &str, script: LyricScript) -> Option<String> {
     let mut rest = xml;
-    let mut chosen: Option<(String, String)> = None;
+    let mut best: Option<(i32, String, String)> = None;
     while let Some(idx) = rest.find("<track ") {
         rest = &rest[idx + 7..];
         let end = rest.find('>')?;
         let tag = &rest[..end];
         rest = &rest[end + 1..];
         let Some(lang) = extract_xml_attr(tag, "lang_code") else { continue };
-        let candidate = (lang.to_string(), extract_xml_attr(tag, "name").unwrap_or("").to_string());
-        if extract_xml_attr(tag, "kind") != Some("asr") {
-            chosen = Some(candidate);
-            break;
+        let name = extract_xml_attr(tag, "name").unwrap_or("");
+        let kind = extract_xml_attr(tag, "kind");
+        let score = caption_track_priority(Some(lang), kind, script);
+        if best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+            best = Some((score, lang.to_string(), name.to_string()));
         }
-        chosen.get_or_insert(candidate);
     }
-    let (lang, name) = chosen?;
+    let (_, lang, name) = best?;
     let mut path = format!("/api/timedtext?v={}&lang={}&fmt=json3", url_encode(video_id), url_encode(&lang));
     if !name.is_empty() {
         path.push_str("&name=");
@@ -287,25 +400,43 @@ fn clean_cc_text(raw: &str) -> String {
         .join(" ")
 }
 
+#[derive(Deserialize)]
+struct Json3File {
+    #[serde(default)]
+    events: Vec<Json3Event>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Json3Event {
+    #[serde(default)]
+    t_start_ms: Option<f64>,
+    #[serde(default)]
+    segs: Option<Vec<Json3Seg>>,
+}
+
+#[derive(Deserialize)]
+struct Json3Seg {
+    #[serde(default)]
+    utf8: Option<String>,
+}
+
 fn parse_youtube_cc_json3(bytes: &[u8]) -> Vec<(f64, String)> {
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Ok(file) = serde_json::from_slice::<Json3File>(bytes) else {
         return Vec::new();
     };
-    let Some(events) = val.get("events").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let mut cues = Vec::with_capacity(events.len().min(512));
-    for ev in events {
-        let Some(start_ms) = ev.get("tStartMs").and_then(|v| v.as_f64()).filter(|t| t.is_finite() && *t >= 0.0) else {
+    let mut cues = Vec::with_capacity(file.events.len().min(512));
+    for ev in file.events {
+        let Some(start_ms) = ev.t_start_ms.filter(|t| t.is_finite() && *t >= 0.0) else {
             continue;
         };
-        let Some(segs) = ev.get("segs").and_then(|v| v.as_array()) else {
+        let Some(segs) = ev.segs else {
             continue;
         };
         let mut joined = String::new();
         for seg in segs {
-            if let Some(t) = seg.get("utf8").and_then(|v| v.as_str()) {
-                joined.push_str(t);
+            if let Some(t) = seg.utf8 {
+                joined.push_str(&t);
             }
         }
         let cleaned = clean_cc_text(&joined);
@@ -369,8 +500,8 @@ fn parse_youtube_cc_xml(xml: &str) -> Vec<(f64, String)> {
     cues
 }
 
-/// 抓取 YouTube 公开字幕轨与时间轴字幕条目（严格 <= 512 KB，失败静默回空）
-pub fn fetch_youtube_cc_cues(video_id: &str, cancel: &AtomicBool) -> Vec<(f64, String)> {
+/// 抓取 YouTube 公开字幕轨与时间轴字幕条目（按歌词语系优选字幕、fields 裁剪响应且严格 <= 512 KB）
+pub fn fetch_youtube_cc_cues(video_id: &str, script: LyricScript, cancel: &AtomicBool) -> Vec<(f64, String)> {
     if !is_valid_youtube_video_id(video_id) || cancel.load(Ordering::Relaxed) {
         return Vec::new();
     }
@@ -378,16 +509,17 @@ pub fn fetch_youtube_cc_cues(video_id: &str, cancel: &AtomicBool) -> Vec<(f64, S
     let player_body = format!(
         r#"{{"videoId":"{video_id}","context":{{"client":{{"clientName":"ANDROID","clientVersion":"19.09.37","hl":"en"}}}}}}"#
     );
+    // 仅请求 captionTracks 必要字段，避免实网 youtubei/v1/player 响应逼近 512 KB 上限
     let mut target = http_post(
         "www.youtube.com",
-        "/youtubei/v1/player?prettyPrint=false",
+        "/youtubei/v1/player?prettyPrint=false&fields=captions.playerCaptionsTracklistRenderer.captionTracks(baseUrl,languageCode,kind)",
         "Content-Type: application/json\r\nAccept: application/json\r\n",
         player_body.as_bytes(),
         cancel,
         (Instant::now() + Duration::from_millis(2000)).min(total_deadline),
     )
     .filter(|(st, _)| *st == 200)
-    .and_then(|(_, body)| extract_caption_base_url_from_player_json(&body))
+    .and_then(|(_, body)| extract_caption_base_url_from_player_json(&body, script))
     .and_then(|url| parse_https_host_path(&url))
     .map(|(h, p)| (h, ensure_json3_fmt(&p)));
 
@@ -396,7 +528,7 @@ pub fn fetch_youtube_cc_cues(video_id: &str, cancel: &AtomicBool) -> Vec<(f64, S
         if let Some((200, body)) = http_get_with_limit(
             "www.youtube.com", 443, true, &list_path, "", cancel, total_deadline, 64 * 1024,
         ) {
-            if let Some(p) = std::str::from_utf8(&body).ok().and_then(|xml| extract_timedtext_list_path(video_id, xml)) {
+            if let Some(p) = std::str::from_utf8(&body).ok().and_then(|xml| extract_timedtext_list_path(video_id, xml, script)) {
                 target = Some(("www.youtube.com".to_string(), p));
             }
         }
@@ -419,9 +551,11 @@ pub fn fetch_youtube_cc_cues(video_id: &str, cancel: &AtomicBool) -> Vec<(f64, S
 }
 
 fn normalize_align_bigrams(raw: &str) -> Vec<(char, char)> {
-    let mut chars = Vec::with_capacity(raw.len());
+    // 接入仓库既有繁简归一化，避免繁体 YouTube CC 与简体 LRC 的 bigram 失配
+    let simp = to_simplified_chinese(raw);
+    let mut chars = Vec::with_capacity(simp.len());
     let (mut b_depth, mut p_depth) = (0u32, 0u32);
-    for ch in raw.chars() {
+    for ch in simp.chars() {
         match ch {
             '[' | '【' => b_depth += 1,
             ']' | '】' => b_depth = b_depth.saturating_sub(1),
@@ -505,8 +639,16 @@ pub fn align_lyrics_with_cc_ransac(lines: &[LyricLine], cc: &[(f64, String)]) ->
     struct MatchPair { l_idx: usize, c_idx: usize, delta: f64, weight: f64 }
 
     let mut candidates = Vec::new();
+    let is_better_pair = |a: MatchPair, b: MatchPair| -> bool {
+        if (a.weight - b.weight).abs() > 1e-4 {
+            a.weight > b.weight
+        } else {
+            // 重复副歌权重相同时，优先保留时间偏移更合理的候选
+            a.delta.abs() < b.delta.abs()
+        }
+    };
     for &(l_idx, l_time, ref l_bg) in &lyric_items {
-        let mut best_two: [Option<MatchPair>; 2] = [None, None];
+        let mut best_four: [Option<MatchPair>; 4] = [None, None, None, None];
         for &(c_idx, c_time, ref c_bg) in &cc_items {
             let sim = bigram_jaccard(l_bg, c_bg);
             let delta = l_time - c_time;
@@ -514,14 +656,14 @@ pub fn align_lyrics_with_cc_ransac(lines: &[LyricLine], cc: &[(f64, String)]) ->
                 continue;
             }
             let mp = MatchPair { l_idx, c_idx, delta, weight: sim };
-            if best_two[0].is_none_or(|b| mp.weight > b.weight) {
-                best_two[1] = best_two[0];
-                best_two[0] = Some(mp);
-            } else if best_two[1].is_none_or(|b| mp.weight > b.weight) {
-                best_two[1] = Some(mp);
+            if let Some(pos) = best_four.iter().position(|slot| slot.is_none_or(|b| is_better_pair(mp, b))) {
+                for j in (pos + 1..best_four.len()).rev() {
+                    best_four[j] = best_four[j - 1];
+                }
+                best_four[pos] = Some(mp);
             }
         }
-        candidates.extend(best_two.into_iter().flatten());
+        candidates.extend(best_four.into_iter().flatten());
     }
     if candidates.len() < CC_MIN_INLIERS {
         return None;
@@ -1166,6 +1308,41 @@ mod tests {
             (50.0, "完全不相关的另一句话".into()),
         ];
         assert!(align_lyrics_with_cc_ransac(&dup_lines, &dup_cues).is_none());
+
+        // 繁体 CC 字幕对齐简体 LRC 应经繁简归一化顺利收敛
+        let trad_cc = vec![
+            (22.5, "故事的小黃花".into()),
+            (26.5, "從出生那年就飄著".into()),
+            (31.0, "童年的蕩秋千".into()),
+            (35.2, "隨記憶一直晃到現在".into()),
+        ];
+        let trad_est = align_lyrics_with_cc_ransac(&lines, &trad_cc).expect("trad CC should align with simp LRC");
+        assert!((trad_est.offset_secs - (-12.5)).abs() < 0.1);
+
+        // 重复 3 次副歌（等权 Jaccard=1.0）应放宽至 4 候选并全部计入正确偏移内点
+        let chorus_lines = parse_lrc(
+            "[00:20.00]这句副歌会被重复唱三遍\n[01:00.00]这句副歌会被重复唱三遍\n[01:40.00]这句副歌会被重复唱三遍\n",
+        );
+        let chorus_cc = vec![
+            (30.0, "这句副歌会被重复唱三遍".into()),
+            (70.0, "这句副歌会被重复唱三遍".into()),
+            (110.0, "这句副歌会被重复唱三遍".into()),
+        ];
+        let chorus_est = align_lyrics_with_cc_ransac(&chorus_lines, &chorus_cc).expect("repeated chorus should align");
+        assert_eq!(chorus_est.inliers, 3);
+        assert!((chorus_est.offset_secs - (-10.0)).abs() < 0.1);
+
+        // 字幕轨选择：按歌词脚本语系优先并校验 *.youtube.com 白名单
+        let player_json = br#"{"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[
+            {"baseUrl":"https://evil.example.com/api/timedtext?v=1","languageCode":"zh-CN"},
+            {"baseUrl":"https://www.youtube.com/api/timedtext?v=1&lang=en","languageCode":"en"},
+            {"baseUrl":"https://www.youtube.com/api/timedtext?v=1&lang=zh-Hant","languageCode":"zh-Hant"}
+        ]}}}"#;
+        let picked_zh = extract_caption_base_url_from_player_json(player_json, LyricScript::Chinese).unwrap();
+        assert!(picked_zh.contains("lang=zh-Hant"));
+        assert!(!is_allowed_youtube_host("notyoutube.com"));
+        assert!(!is_allowed_youtube_host("youtube.com.evil.com"));
+        assert!(is_allowed_youtube_host("www.youtube.com"));
     }
 
     #[test]

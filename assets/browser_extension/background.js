@@ -3,10 +3,18 @@ const BRIDGE_URL = "http://127.0.0.1:__WACISLAND_PORT__/event";
 const BRIDGE_TOKEN = "__WACISLAND_TOKEN__";
 const FETCH_TIMEOUT_MS = 1200, BASE_BACKOFF_MS = 1000, MAX_BACKOFF_MS = 30000, ACTIVE_TAB_HOLD_MS = 3000;
 const MAX_QUEUED_FRAMES = 32;
+const SESSION_KEY = "wacisland_bridge_state";
 
 let backoffMs = 0, nextRetryAt = 0, inFlight = false, pendingPayload = null;
 let activePlayingTabId = null, lastPlayingAt = 0;
 let pinnedTabId = null, tabAudioActive = false, queuedFrames = [];
+let restorePromise = null;
+const tabTrackState = new Map();
+
+function resetBackoff() {
+  backoffMs = 0;
+  nextRetryAt = 0;
+}
 
 function failBackoff() {
   backoffMs = backoffMs ? Math.min(backoffMs * 2, MAX_BACKOFF_MS) : BASE_BACKOFF_MS;
@@ -14,14 +22,53 @@ function failBackoff() {
   pendingPayload = null;
 }
 
+function saveState() {
+  try {
+    chrome.storage?.session?.set({ [SESSION_KEY]: { pinnedTabId, tabAudioActive } });
+  } catch (_) {}
+}
+
+function ensureStateRestored() {
+  if (!restorePromise) {
+    restorePromise = (async () => {
+      try {
+        const res = await chrome.storage?.session?.get(SESSION_KEY);
+        const saved = res?.[SESSION_KEY];
+        if (saved && typeof saved === "object") {
+          pinnedTabId = typeof saved.pinnedTabId === "number" ? saved.pinnedTabId : null;
+          tabAudioActive = Boolean(saved.tabAudioActive) && pinnedTabId !== null;
+        }
+        // 若 offscreen 文档已被回收，自愈回退为仅锁定模式，避免误亮 ON
+        if (tabAudioActive && !(await chrome.offscreen?.hasDocument?.())) {
+          tabAudioActive = false;
+          if (pinnedTabId !== null) {
+            await setBadge(pinnedTabId, "PIN", "#2563eb");
+          }
+          saveState();
+        }
+      } catch (_) {}
+    })();
+  }
+  return restorePromise;
+}
+
 async function postSnapshot(payload) {
   if (Date.now() < nextRetryAt) return;
   if (inFlight) {
+    // 控制事件（如 unpin/tab_removed）直接替换等待队列，避免旧心跳覆盖
+    if (payload.action) {
+      pendingPayload = payload;
+      return;
+    }
     // 合并未发出的单标签页音频帧，避免被最新心跳覆盖丢帧
     if (pendingPayload?.vocalFrames?.length && payload.vocalFrames?.length) {
       payload.vocalFrames = pendingPayload.vocalFrames.concat(payload.vocalFrames).slice(-MAX_QUEUED_FRAMES);
     } else if (pendingPayload?.vocalFrames?.length) {
       payload.vocalFrames = pendingPayload.vocalFrames;
+    }
+    // 保留尚未发出的页内歌词快照
+    if (!payload.pageLyrics && pendingPayload?.pageLyrics) {
+      payload.pageLyrics = pendingPayload.pageLyrics;
     }
     pendingPayload = payload;
     return;
@@ -41,7 +88,7 @@ async function postSnapshot(payload) {
           cache: "no-store",
         });
         if (res?.ok) {
-          backoffMs = 0; nextRetryAt = 0;
+          resetBackoff();
         } else {
           failBackoff(); break;
         }
@@ -56,6 +103,13 @@ async function postSnapshot(payload) {
   } finally {
     inFlight = false;
   }
+}
+
+async function notifyRustAction(action, tabId) {
+  resetBackoff();
+  const payload = { action };
+  if (tabId != null) payload.tabId = tabId;
+  await postSnapshot(payload);
 }
 
 async function ensureOffscreen() {
@@ -75,6 +129,7 @@ async function ensureOffscreen() {
 async function stopTabAudio() {
   tabAudioActive = false;
   queuedFrames = [];
+  saveState();
   try {
     chrome.runtime.sendMessage({ target: "wacisland_offscreen", type: "stop_tab_audio" }, () => {
       void chrome.runtime.lastError;
@@ -94,20 +149,36 @@ async function setBadge(tabId, text, color) {
   } catch (_) {}
 }
 
-async function unpinCurrentTab() {
+async function setTitle(tabId, title) {
+  try {
+    await chrome.action.setTitle({ tabId, title });
+  } catch (_) {}
+}
+
+async function unpinCurrentTab(action = "unpin") {
   const prev = pinnedTabId;
   pinnedTabId = null;
   await stopTabAudio();
-  if (prev !== null) await setBadge(prev, "", "#16a34a");
+  if (prev !== null) {
+    await setBadge(prev, "", "#16a34a");
+    await setTitle(prev, "Wacisland：点击锁定/解锁当前音乐标签页与纯净音频");
+    await notifyRustAction(action, prev);
+  }
 }
 
 async function pinTabWithAudio(tabId) {
+  resetBackoff();
   if (pinnedTabId !== null && pinnedTabId !== tabId) {
-    await unpinCurrentTab();
+    await unpinCurrentTab("unpin");
   }
   pinnedTabId = tabId;
+  tabAudioActive = false;
   queuedFrames = [];
-  let audioOk = false;
+  saveState();
+  // 先显示 PIN，等待 offscreen 实际采集成效确认后再切至 ON
+  await setBadge(tabId, "PIN", "#2563eb");
+  await setTitle(tabId, "Wacisland：已锁定标签页，正在启动单页纯净音频…");
+  let dispatchOk = false;
   try {
     if (chrome.tabCapture?.getMediaStreamId && await ensureOffscreen()) {
       const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
@@ -115,66 +186,110 @@ async function pinTabWithAudio(tabId) {
         chrome.runtime.sendMessage({ target: "wacisland_offscreen", type: "start_tab_audio", tabId, streamId }, () => {
           void chrome.runtime.lastError;
         });
-        audioOk = true;
+        dispatchOk = true;
       }
     }
   } catch (_) {}
-  tabAudioActive = audioOk;
-  await setBadge(tabId, audioOk ? "ON" : "PIN", audioOk ? "#16a34a" : "#2563eb");
+  if (!dispatchOk) {
+    await setTitle(tabId, "Wacisland：已锁定标签页（单页音频启动失败，回退系统音频）");
+  }
   try {
     chrome.tabs.sendMessage(tabId, { type: "wacisland_force_sync" }, () => { void chrome.runtime.lastError; });
   } catch (_) {}
 }
 
 chrome.action?.onClicked.addListener(async (tab) => {
+  await ensureStateRestored();
+  resetBackoff();
   const tabId = tab?.id;
   if (tabId == null) return;
   if (pinnedTabId === tabId) {
-    await unpinCurrentTab();
+    await unpinCurrentTab("unpin");
   } else {
     await pinTabWithAudio(tabId);
   }
 });
 
-chrome.tabs?.onRemoved.addListener((tabId) => {
-  if (tabId === pinnedTabId) { void unpinCurrentTab(); }
-  if (tabId === activePlayingTabId) { activePlayingTabId = null; }
+chrome.tabs?.onRemoved.addListener(async (tabId) => {
+  await ensureStateRestored();
+  tabTrackState.delete(tabId);
+  if (tabId === pinnedTabId) {
+    await unpinCurrentTab("tab_removed");
+  } else {
+    if (tabId === activePlayingTabId) activePlayingTabId = null;
+    await notifyRustAction("tab_removed", tabId);
+  }
 });
 
 chrome.runtime.onMessage.addListener((msg, sender) => {
-  try {
-    if (msg?.type === "wacisland_tab_vocal_frames") {
-      if (pinnedTabId !== null && msg.tabId === pinnedTabId && Array.isArray(msg.frames) && msg.frames.length) {
-        tabAudioActive = true;
-        queuedFrames = queuedFrames.concat(msg.frames).slice(-MAX_QUEUED_FRAMES);
-      }
-      return;
-    }
-    const payload = msg?.type === "wacisland_bridge_event" ? msg.payload : null;
-    if (!payload) return;
-    const tabId = sender?.tab?.id ?? null, now = Date.now();
-
-    if (pinnedTabId !== null) {
-      if (tabId !== pinnedTabId) return;
-      payload.pinned = true;
-      payload.hasTabAudio = tabAudioActive;
-      if (queuedFrames.length) {
-        payload.vocalFrames = queuedFrames;
-        queuedFrames = [];
-      }
-    } else {
-      // 未锁定时忽略直播页，避免边看直播边听歌时进度被直播抢占
-      if (payload.isLive) return;
-      payload.pinned = false;
-      payload.hasTabAudio = false;
-      if (!payload.paused) {
-        activePlayingTabId = tabId;
-        lastPlayingAt = now;
-      } else if (activePlayingTabId !== null && tabId !== null && tabId !== activePlayingTabId && now - lastPlayingAt < ACTIVE_TAB_HOLD_MS) {
+  void (async () => {
+    try {
+      await ensureStateRestored();
+      if (msg?.type === "wacisland_tab_audio_started") {
+        if (pinnedTabId !== null && msg.tabId === pinnedTabId) {
+          tabAudioActive = Boolean(msg.ok);
+          saveState();
+          if (tabAudioActive) {
+            await setBadge(pinnedTabId, "ON", "#16a34a");
+            await setTitle(pinnedTabId, "Wacisland：已锁定单标签页与纯净音频（点击解锁）");
+          } else {
+            await setBadge(pinnedTabId, "PIN", "#2563eb");
+            await setTitle(pinnedTabId, "Wacisland：单页音频采集失败，已回退系统音频");
+            queuedFrames = [];
+          }
+          try {
+            chrome.tabs.sendMessage(pinnedTabId, { type: "wacisland_force_sync" }, () => { void chrome.runtime.lastError; });
+          } catch (_) {}
+        }
         return;
       }
-    }
-    if (tabId !== null) payload.tabId = tabId;
-    postSnapshot(payload);
-  } catch (_) {}
+      if (msg?.type === "wacisland_tab_vocal_frames") {
+        if (pinnedTabId !== null && msg.tabId === pinnedTabId && Array.isArray(msg.frames) && msg.frames.length) {
+          if (!tabAudioActive) {
+            tabAudioActive = true;
+            saveState();
+          }
+          queuedFrames = queuedFrames.concat(msg.frames).slice(-MAX_QUEUED_FRAMES);
+        }
+        return;
+      }
+      const payload = msg?.type === "wacisland_bridge_event" ? msg.payload : null;
+      if (!payload) return;
+      const tabId = sender?.tab?.id ?? null, now = Date.now();
+
+      // 切歌或拖动进度条时立即重置 30s 退避，确保新曲/新位置即时同步
+      if (tabId !== null) {
+        const tk = `${payload.videoId || ""}|${payload.title || ""}|${payload.artist || ""}`;
+        const prev = tabTrackState.get(tabId);
+        const curSeek = Number(payload.seekSeq) || 0;
+        if (!prev || prev.tk !== tk || Boolean(payload.seeking) || curSeek !== prev.seekSeq) {
+          resetBackoff();
+          tabTrackState.set(tabId, { tk, seekSeq: curSeek });
+        }
+      }
+
+      if (pinnedTabId !== null) {
+        if (tabId !== pinnedTabId) return;
+        payload.pinned = true;
+        payload.hasTabAudio = tabAudioActive;
+        if (tabAudioActive && queuedFrames.length) {
+          payload.vocalFrames = queuedFrames;
+          queuedFrames = [];
+        }
+      } else {
+        // 未锁定时忽略直播页，避免边看直播边听歌时进度被直播抢占
+        if (payload.isLive) return;
+        payload.pinned = false;
+        payload.hasTabAudio = false;
+        if (!payload.paused) {
+          activePlayingTabId = tabId;
+          lastPlayingAt = now;
+        } else if (activePlayingTabId !== null && tabId !== null && tabId !== activePlayingTabId && now - lastPlayingAt < ACTIVE_TAB_HOLD_MS) {
+          return;
+        }
+      }
+      if (tabId !== null) payload.tabId = tabId;
+      await postSnapshot(payload);
+    } catch (_) {}
+  })();
 });

@@ -6,7 +6,8 @@
   "permissions": [
     "activeTab",
     "tabCapture",
-    "offscreen"
+    "offscreen",
+    "storage"
   ],
   "action": {
     "default_title": "Wacisland：点击锁定/解锁当前音乐标签页与纯净音频"

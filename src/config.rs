@@ -247,6 +247,7 @@ pub enum LyricSource {
     LrcLib,
     Kugou,
     Kuwo,
+    Bridge,
 }
 
 impl LyricSource {
@@ -257,6 +258,7 @@ impl LyricSource {
             Self::LrcLib => "LRCLIB",
             Self::Kugou => "酷狗音乐",
             Self::Kuwo => "酷我音乐",
+            Self::Bridge => "网页歌词",
         }
     }
 }
@@ -878,6 +880,9 @@ impl AppConfig {
             0.0
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
+        if self.lyrics_manual_source == LyricSource::Bridge {
+            self.lyrics_manual_source = LyricSource::QqMusic;
+        }
         if self.browser_bridge_port < 1024 {
             self.browser_bridge_port = crate::lyrics::browser_bridge::DEFAULT_BRIDGE_PORT;
         }

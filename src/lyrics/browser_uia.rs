@@ -17,11 +17,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_TabItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+    EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
 };
 
 use super::align::is_valid_youtube_video_id;
+use super::scoring::to_simplified_chinese;
 
 const MAX_URL_BYTES: usize = 2048;
 const PROBE_BUDGET: Duration = Duration::from_millis(300);
@@ -39,15 +40,7 @@ pub struct BrowserPageContext {
     pub domain: String,
     pub youtube_video_id: Option<String>,
     pub bilibili_bvid: Option<String>,
-    pub is_music_site: bool,
 }
-
-const MUSIC_SITE_DOMAINS: &[&str] = &[
-    "music.youtube.com", "open.spotify.com", "music.163.com", "music.apple.com",
-    "y.qq.com", "music.qq.com", "kugou.com", "kuwo.cn", "soundcloud.com",
-    "tidal.com", "listen.tidal.com", "deezer.com", "kkbox.com", "play.kkbox.com",
-    "music.line.me", "bandcamp.com",
-];
 
 fn normalize_bilibili_bvid(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
@@ -148,7 +141,6 @@ pub fn parse_browser_url(raw: &str) -> Option<BrowserPageContext> {
         url: format!("{scheme}{after_scheme}"),
         youtube_video_id: extract_youtube_video_id(&domain, path, query),
         bilibili_bvid: extract_bilibili_bvid(&domain, path),
-        is_music_site: MUSIC_SITE_DOMAINS.contains(&domain.as_str()) || domain.ends_with(".bandcamp.com"),
         domain,
     })
 }
@@ -234,43 +226,114 @@ unsafe fn window_matches_exe(hwnd: HWND, target: &str) -> bool {
 unsafe fn is_probeable_top_window(hwnd: HWND) -> bool {
     !hwnd.0.is_null()
         && IsWindowVisible(hwnd).as_bool()
-        && !IsIconic(hwnd).as_bool()
         && !GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid())
         && (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) == 0
 }
 
+unsafe fn read_window_title_stack(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+}
+
+fn norm_win_title(raw: &str) -> String {
+    to_simplified_chinese(raw.trim())
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// 轻量化校验证浏览器窗口标题是否匹配目标曲目，防止单窗口背景分页面或多窗口误抓
+pub(crate) fn window_title_matches_track(win_title: &str, target_title: &str) -> bool {
+    let target = target_title.trim();
+    if target.is_empty() {
+        return true;
+    }
+    let wn = norm_win_title(win_title);
+    let tn = norm_win_title(target);
+    if wn.is_empty() || tn.is_empty() {
+        return false;
+    }
+    if wn.contains(&tn) {
+        return true;
+    }
+    if tn.chars().count() < 2 {
+        return false;
+    }
+    const SEPS: &[char] = &['-', '–', '—', '|', '｜', '/', '(', ')', '（', '）', '[', ']', '【', '】', '《', '》'];
+    target.split(SEPS).any(|seg| {
+        let n = norm_win_title(seg);
+        n.chars().count() >= 2 && wn.contains(&n)
+    })
+}
+
 struct EnumTargetCtx {
     exe_name: &'static str,
+    target_title: String,
     skip_hwnd: HWND,
-    out: Vec<HWND>,
+    visible: Vec<HWND>,
+    minimized: Vec<HWND>,
 }
 
 unsafe extern "system" fn enum_browser_hwnds_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut EnumTargetCtx);
-    if ctx.out.len() >= MAX_WINDOWS_TO_PROBE {
+    if ctx.visible.len() >= MAX_WINDOWS_TO_PROBE {
         return BOOL(0);
     }
-    if hwnd != ctx.skip_hwnd && is_probeable_top_window(hwnd) && window_matches_exe(hwnd, ctx.exe_name) {
-        ctx.out.push(hwnd);
+    if hwnd == ctx.skip_hwnd || !is_probeable_top_window(hwnd) || !window_matches_exe(hwnd, ctx.exe_name) {
+        return BOOL(1);
+    }
+    let title = read_window_title_stack(hwnd);
+    if !window_title_matches_track(&title, &ctx.target_title) {
+        return BOOL(1);
+    }
+    if IsIconic(hwnd).as_bool() {
+        if ctx.minimized.len() < MAX_WINDOWS_TO_PROBE {
+            ctx.minimized.push(hwnd);
+        }
+    } else {
+        ctx.visible.push(hwnd);
     }
     BOOL(1)
 }
 
-unsafe fn collect_candidate_browser_windows(exe_name: &'static str) -> Vec<HWND> {
-    let mut out = Vec::with_capacity(MAX_WINDOWS_TO_PROBE);
+unsafe fn collect_candidate_browser_windows(exe_name: &'static str, target_title: &str) -> Vec<HWND> {
+    let mut visible = Vec::with_capacity(MAX_WINDOWS_TO_PROBE);
+    let mut minimized = Vec::new();
     let fg = GetForegroundWindow();
-    let skip_hwnd = if is_probeable_top_window(fg) && window_matches_exe(fg, exe_name) {
-        out.push(fg);
+    let skip_hwnd = if is_probeable_top_window(fg)
+        && !IsIconic(fg).as_bool()
+        && window_matches_exe(fg, exe_name)
+        && window_title_matches_track(&read_window_title_stack(fg), target_title)
+    {
+        visible.push(fg);
         fg
     } else {
         HWND::default()
     };
-    if out.len() < MAX_WINDOWS_TO_PROBE {
-        let mut ctx = EnumTargetCtx { exe_name, skip_hwnd, out };
+    if visible.len() < MAX_WINDOWS_TO_PROBE {
+        let mut ctx = EnumTargetCtx {
+            exe_name,
+            target_title: target_title.to_string(),
+            skip_hwnd,
+            visible,
+            minimized,
+        };
         let _ = EnumWindows(Some(enum_browser_hwnds_proc), LPARAM(&mut ctx as *mut _ as isize));
-        return ctx.out;
+        visible = ctx.visible;
+        minimized = ctx.minimized;
     }
-    out
+    for hwnd in minimized {
+        if visible.len() >= MAX_WINDOWS_TO_PROBE {
+            break;
+        }
+        visible.push(hwnd);
+    }
+    visible
 }
 
 unsafe fn create_uia_client() -> Option<IUIAutomation> {
@@ -353,11 +416,11 @@ unsafe fn read_address_bar_url(uia: &IUIAutomation, hwnd: HWND, deadline: Instan
     fallback_ctx
 }
 
-/// 切歌时在后台线程单次探测对应浏览器窗口地址栏 URL（严格预算 <= 300ms，失败静默返回 None）
-pub fn probe_active_browser_url(app_id: &str) -> Option<BrowserPageContext> {
+/// 切歌时在后台线程单次探测对应浏览器窗口地址栏 URL（先按窗口标题校验匹配，严格预算 <= 300ms）
+pub fn probe_active_browser_url(app_id: &str, target_title: &str) -> Option<BrowserPageContext> {
     let exe_name = resolve_browser_exe_from_app_id(app_id)?;
     let deadline = Instant::now() + PROBE_BUDGET;
-    let windows = unsafe { collect_candidate_browser_windows(exe_name) };
+    let windows = unsafe { collect_candidate_browser_windows(exe_name, target_title) };
     if windows.is_empty() || Instant::now() >= deadline {
         return None;
     }
@@ -378,12 +441,11 @@ mod tests {
         let yt = parse_browser_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s").unwrap();
         assert_eq!(yt.domain, "youtube.com");
         assert_eq!(yt.youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
-        assert!(!yt.is_music_site);
 
         let ytm = parse_browser_url("music.youtube.com/watch?list=RD123&v=abc_DEF-012").unwrap();
         assert_eq!(ytm.domain, "music.youtube.com");
         assert_eq!(ytm.youtube_video_id.as_deref(), Some("abc_DEF-012"));
-        assert!(ytm.is_music_site && ytm.url.starts_with("https://"));
+        assert!(ytm.url.starts_with("https://"));
 
         assert_eq!(parse_browser_url("https://youtu.be/dQw4w9WgXcQ?si=xyz").unwrap().youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
         assert_eq!(parse_browser_url("www.youtube.com/shorts/dQw4w9WgXcQ").unwrap().youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
@@ -391,7 +453,6 @@ mod tests {
 
         let bili = parse_browser_url("https://www.bilibili.com/video/BV1xx411c7mD/?p=1").unwrap();
         assert_eq!(bili.bilibili_bvid.as_deref(), Some("BV1xx411c7mD"));
-        assert!(!bili.is_music_site);
 
         for (raw, domain) in [
             ("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", "open.spotify.com"),
@@ -401,8 +462,12 @@ mod tests {
         ] {
             let ctx = parse_browser_url(raw).unwrap();
             assert_eq!(ctx.domain, domain);
-            assert!(ctx.is_music_site);
         }
+
+        // 标题预校验：防止前台标签页 B 抢走背景标签页 A 的网址
+        assert!(window_title_matches_track("周杰倫 Jay Chou【晴天】Official MV - YouTube", "晴天"));
+        assert!(window_title_matches_track("听妈妈的话 - YouTube", "周杰倫 - 聽媽媽的話"));
+        assert!(!window_title_matches_track("夜曲 - YouTube", "晴天"));
     }
 
     #[test]
@@ -417,6 +482,6 @@ mod tests {
         assert_eq!(resolve_browser_exe_from_app_id("Chrome"), Some("chrome.exe"));
         assert_eq!(resolve_browser_exe_from_app_id("msedge.exe"), Some("msedge.exe"));
         assert_eq!(resolve_browser_exe_from_app_id("cloudmusic.exe"), None);
-        assert_eq!(probe_active_browser_url("cloudmusic.exe"), None);
+        assert_eq!(probe_active_browser_url("cloudmusic.exe", "Song"), None);
     }
 }

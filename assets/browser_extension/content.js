@@ -1,10 +1,10 @@
-// Wacisland 网页媒体与页内歌词采集内容脚本（低频节流、表驱动、完全静默）
+// Wacisland 网页媒体与页内歌词采集内容脚本（低频节流、表驱动、按哈希增量发送页内歌词）
 (() => {
   "use strict";
 
-  const PLAYING_MS = 650, PAUSED_MS = 5000, COOLDOWN_MS = 120, MAX_CHAPTERS = 64, MAX_LYRICS = 200;
+  const PLAYING_MS = 650, PAUSED_MS = 5000, COOLDOWN_MS = 120, MAX_LYRICS = 200, MAX_LYRICS_UTF8_BYTES = 40 * 1024;
   const MEDIA_EVENTS = ["play", "pause", "seeking", "seeked", "ratechange", "loadedmetadata", "durationchange", "emptied"];
-  const MUSIC_HOSTS = new Set(["music.youtube.com", "open.spotify.com", "music.163.com", "music.apple.com", "y.qq.com"]);
+  const textEncoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
   const SITES = {
     "music.youtube.com": {
@@ -47,6 +47,7 @@
 
   let trackedMedia = null, lastSendAt = 0, lastUrl = location.href, lastTrackKey = "", seekSeq = 0;
   let obsTrack = "", obsMap = new Map(), lastActiveText = "";
+  let lastLyricsTrack = "", lastLyricsHash = "";
 
   const clean = (raw, max) => (typeof raw === "string" ? raw.replace(/\s+/g, " ").trim().slice(0, max) : "");
   const r3 = (n) => Number(n.toFixed(3));
@@ -57,6 +58,36 @@
     }
     return "";
   };
+
+  function utf8Len(str) {
+    if (textEncoder) return textEncoder.encode(str).length;
+    return str.length * 3;
+  }
+
+  function hashLyrics(lines) {
+    let h = 2166136261 >>> 0;
+    for (const [t, txt] of lines) {
+      const seg = `${t}:${txt}\n`;
+      for (let i = 0; i < seg.length; i++) {
+        h ^= seg.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+    }
+    return `${lines.length}:${h.toString(16)}`;
+  }
+
+  function clampLyricsUtf8(lines) {
+    const out = [];
+    let bytes = 2; // []
+    for (const item of lines) {
+      if (out.length >= MAX_LYRICS) break;
+      const est = utf8Len(JSON.stringify(item)) + 1;
+      if (bytes + est > MAX_LYRICS_UTF8_BYTES) break;
+      out.push(item);
+      bytes += est;
+    }
+    return out;
+  }
 
   function parseClock(text) {
     const m = typeof text === "string" && text.trim().match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{2}(?:\.\d+)?)$/);
@@ -140,28 +171,6 @@
     return { currentTime, duration, paused };
   }
 
-  function extractChapters(host) {
-    const out = [];
-    try {
-      if (host === "www.youtube.com" || host === "m.youtube.com") {
-        for (const item of document.querySelectorAll("ytd-macro-markers-list-item-renderer")) {
-          if (out.length >= MAX_CHAPTERS) break;
-          const t = parseClock(item.querySelector("#time")?.textContent);
-          const label = clean(item.querySelector("h4")?.textContent, 120);
-          if (Number.isFinite(t) && t >= 0 && label) out.push([r3(t), label]);
-        }
-      } else if (host === "www.bilibili.com") {
-        for (const item of document.querySelectorAll(".bpx-player-ctrl-viewpoint-item")) {
-          if (out.length >= MAX_CHAPTERS) break;
-          const t = parseTimeAttr(item.getAttribute("data-from") || item.getAttribute("data-time"));
-          const label = clean(item.textContent, 120);
-          if (Number.isFinite(t) && t >= 0 && label) out.push([r3(t), label]);
-        }
-      }
-    } catch (_) {}
-    return out;
-  }
-
   function extractPageLyrics(cfg, trackKey, currentTime) {
     if (obsTrack !== trackKey) { obsTrack = trackKey; obsMap = new Map(); lastActiveText = ""; }
     const lines = [], docs = [document];
@@ -179,7 +188,7 @@
             const txt = clean(node.textContent, 160);
             if (Number.isFinite(t) && t >= 0 && txt) lines.push([r3(t), txt]);
           }
-          if (lines.length) return lines;
+          if (lines.length) return clampLyricsUtf8(lines);
         }
       }
       if (cfg?.activeLyric && Number.isFinite(currentTime) && currentTime >= 0) {
@@ -193,10 +202,11 @@
         }
       }
     } catch (_) {}
-    return obsMap.size ? Array.from(obsMap.values()).sort((a, b) => a[0] - b[0]) : lines;
+    const out = obsMap.size ? Array.from(obsMap.values()).sort((a, b) => a[0] - b[0]) : lines;
+    return clampLyricsUtf8(out);
   }
 
-  function buildSnapshot() {
+  function buildSnapshot(forceLyrics = false) {
     const host = location.hostname || "";
     const cfg = SITES[host];
     const media = findPrimaryMedia();
@@ -207,7 +217,6 @@
     const currentTime = Math.max(0, hasMedia ? media.currentTime : fb.currentTime);
     const rawDur = media ? media.duration : NaN;
     const isLive = rawDur === Infinity
-      || host === "live.bilibili.com"
       || (host.endsWith("youtube.com") && Boolean(document.querySelector(".ytp-live")));
     const duration = Number.isFinite(rawDur) && rawDur > 0
       ? rawDur
@@ -229,30 +238,38 @@
 
     const videoId = extractVideoId(host);
     const trackKey = `${host}|${videoId || ""}|${title}|${artist}`;
-    return {
+    const snap = {
       url: location.href,
       videoId,
       domain: host,
-      isMusicSite: MUSIC_HOSTS.has(host),
       title,
       artist,
       currentTime: r3(currentTime),
       duration: r3(duration),
       playbackRate: r3(playbackRate),
+      capturedAtMs: Date.now(),
       paused,
       seeking,
       seekSeq,
       isLive,
       isAd: detectAd(host, title),
-      chapters: extractChapters(host),
-      pageLyrics: extractPageLyrics(cfg, trackKey, currentTime),
     };
+
+    // 仅在切歌、强制同步或歌词内容哈希变化时附带 pageLyrics，防重复重传与 413
+    const lyricsLines = extractPageLyrics(cfg, trackKey, currentTime);
+    const lyricsHash = hashLyrics(lyricsLines);
+    if (forceLyrics || trackKey !== lastLyricsTrack || lyricsHash !== lastLyricsHash) {
+      lastLyricsTrack = trackKey;
+      lastLyricsHash = lyricsHash;
+      snap.pageLyrics = lyricsLines;
+    }
+    return snap;
   }
 
-  function sendSnapshot(force, immediate = false) {
+  function sendSnapshot(force, immediate = false, forceLyrics = false) {
     try {
       if (!chrome?.runtime?.id) return;
-      const now = Date.now(), snap = buildSnapshot();
+      const now = Date.now(), snap = buildSnapshot(forceLyrics);
       if (!snap) return;
       const tk = `${snap.videoId || ""}|${snap.title}|${snap.artist}`;
       const changed = tk !== lastTrackKey || location.href !== lastUrl;
@@ -280,7 +297,10 @@
   }
 
   chrome.runtime?.onMessage?.addListener((msg) => {
-    if (msg?.type === "wacisland_force_sync") sendSnapshot(true, true);
+    if (msg?.type === "wacisland_force_sync") {
+      lastLyricsHash = "";
+      sendSnapshot(true, true, true);
+    }
   });
 
   setInterval(() => {
@@ -293,5 +313,5 @@
 
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") sendSnapshot(true); });
   bindMedia(findPrimaryMedia());
-  sendSnapshot(true);
+  sendSnapshot(true, true, true);
 })();
