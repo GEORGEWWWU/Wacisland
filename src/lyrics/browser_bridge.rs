@@ -75,6 +75,7 @@ pub struct BrowserBridgeSnapshot {
     pub domain: String,
     pub title: String,
     pub norm_title: String,
+    pub norm_title_segs: Vec<String>,
     pub current_time: f64,
     pub duration: f64,
     pub playback_rate: f64,
@@ -696,6 +697,18 @@ pub(crate) fn normalize_bridge_match_title(raw: &str) -> String {
         .collect()
 }
 
+/// 预分割并归一化标题片段（最多 6 段，长度 >= 2），供 60fps 热路径零堆分配比对
+pub(crate) fn split_normalized_title_segs(raw: &str) -> Vec<String> {
+    const SEPS: &[char] = &['-', '–', '—', '|', '｜', '/', '(', ')', '（', '）', '[', ']', '【', '】', '《', '》'];
+    raw.split(SEPS)
+        .filter_map(|seg| {
+            let n = normalize_bridge_match_title(seg);
+            (n.chars().count() >= 2).then_some(n)
+        })
+        .take(6)
+        .collect()
+}
+
 fn sanitize_non_neg_secs(v: f64) -> f64 {
     if v.is_finite() && v >= 0.0 { v.min(MAX_DURATION_SECS) } else { 0.0 }
 }
@@ -748,6 +761,7 @@ fn parse_bridge_event_json(body: &[u8]) -> Result<ParsedBridgeEvent, ()> {
         .collect();
     let title = truncate_clean(&raw.title, 256);
     let norm_title = normalize_bridge_match_title(&title);
+    let norm_title_segs = split_normalized_title_segs(&title);
     let page_lyrics_provided = raw.page_lyrics.is_some();
     let page_lyrics = raw.page_lyrics.map(|v| sanitize_timed_lines(v, MAX_PAGE_LYRICS, 200)).unwrap_or_default();
     let snapshot = BrowserBridgeSnapshot {
@@ -763,6 +777,7 @@ fn parse_bridge_event_json(body: &[u8]) -> Result<ParsedBridgeEvent, ()> {
         domain: truncate_clean(&raw.domain, 256),
         title,
         norm_title,
+        norm_title_segs,
         current_time: sanitize_non_neg_secs(raw.current_time),
         duration: sanitize_non_neg_secs(raw.duration),
         playback_rate: rate,

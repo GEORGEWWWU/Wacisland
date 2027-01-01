@@ -31,8 +31,8 @@ use crate::lyrics::align::{
     make_video_offset_key, AlignResult, OffsetMemoryStore, OffsetSource, SkipSegment, VadAligner,
 };
 use crate::lyrics::browser_bridge::{
-    ensure_bridge_token, normalize_bridge_match_title, BridgeTimelineSample, BrowserBridgeServer,
-    BrowserBridgeSnapshot, BRIDGE_CONNECTED_TTL,
+    ensure_bridge_token, normalize_bridge_match_title, split_normalized_title_segs,
+    BridgeTimelineSample, BrowserBridgeServer, BrowserBridgeSnapshot, BRIDGE_CONNECTED_TTL,
 };
 use crate::lyrics::browser_uia::probe_active_browser_url;
 use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
@@ -105,14 +105,20 @@ fn latest_matching_bridge_snapshot(
     duration_secs: f64,
 ) -> Option<BrowserBridgeSnapshot> {
     let raw_norm = normalize_bridge_match_title(raw_title);
+    let raw_segs = split_normalized_title_segs(raw_title);
     let clean_norm = normalize_bridge_match_title(clean_title);
+    let clean_segs = if !clean_norm.is_empty() && clean_norm != raw_norm {
+        split_normalized_title_segs(clean_title)
+    } else {
+        Vec::new()
+    };
     GLOBAL_BRIDGE.get().and_then(|s| {
         s.lock().ok().and_then(|g| {
             g.latest_matching_snapshot(max_age, |snap| {
-                bridge_snapshot_matches_track_norm(snap, raw_title, &raw_norm, duration_secs)
+                bridge_snapshot_matches_track_norm(snap, raw_title, &raw_norm, &raw_segs, duration_secs, false)
                     || (!clean_norm.is_empty()
                         && clean_norm != raw_norm
-                        && bridge_snapshot_matches_track_norm(snap, clean_title, &clean_norm, duration_secs))
+                        && bridge_snapshot_matches_track_norm(snap, clean_title, &clean_norm, &clean_segs, duration_secs, false))
             })
         })
     })
@@ -122,12 +128,13 @@ fn latest_matching_bridge_timeline(
     max_age: Duration,
     raw_title: &str,
     norm_title: &str,
+    norm_title_segs: &[String],
     duration_secs: f64,
 ) -> Option<BridgeTimelineSample> {
     GLOBAL_BRIDGE.get().and_then(|s| {
         s.lock().ok().and_then(|g| {
             g.latest_matching_timeline(max_age, |snap| {
-                bridge_snapshot_matches_track_norm(snap, raw_title, norm_title, duration_secs)
+                bridge_snapshot_matches_track_norm(snap, raw_title, norm_title, norm_title_segs, duration_secs, false)
             })
         })
     })
@@ -135,10 +142,11 @@ fn latest_matching_bridge_timeline(
 
 fn latest_matching_bridge_ad_state(max_age: Duration, raw_title: &str, duration_secs: f64) -> bool {
     let norm = normalize_bridge_match_title(raw_title);
+    let segs = split_normalized_title_segs(raw_title);
     GLOBAL_BRIDGE.get().is_some_and(|s| {
         s.lock().ok().is_some_and(|g| {
             g.latest_matching_ad_state(max_age, |snap| {
-                bridge_snapshot_matches_track_norm(snap, raw_title, &norm, duration_secs)
+                bridge_snapshot_matches_track_norm(snap, raw_title, &norm, &segs, duration_secs, true)
             })
         })
     })
@@ -245,17 +253,20 @@ fn page_lyrics_to_lines(page_lyrics: &[(f64, String)]) -> Vec<LyricLine> {
 #[cfg(test)]
 fn bridge_snapshot_matches_track(snap: &BrowserBridgeSnapshot, title: &str, duration_secs: f64) -> bool {
     let mn = normalize_bridge_match_title(title);
-    bridge_snapshot_matches_track_norm(snap, title, &mn, duration_secs)
+    let segs = split_normalized_title_segs(title);
+    bridge_snapshot_matches_track_norm(snap, title, &mn, &segs, duration_secs, false)
 }
 
-/// 零堆分配热路径匹配函数（使用预缓存的 snap.norm_title 与调用方缓存的 mn）
+/// 零堆分配热路径匹配函数（使用入队/切歌时预缓存的 norm_title 与 norm_title_segs）
 fn bridge_snapshot_matches_track_norm(
     snap: &BrowserBridgeSnapshot,
     title: &str,
     mn: &str,
+    mn_segs: &[String],
     duration_secs: f64,
+    allow_ad: bool,
 ) -> bool {
-    if snap.is_ad || !snap.current_time.is_finite() || snap.current_time < 0.0 {
+    if (!allow_ad && snap.is_ad) || !snap.current_time.is_finite() || snap.current_time < 0.0 {
         return false;
     }
     if duration_secs > 1.0 && snap.duration > 1.0 && (duration_secs - snap.duration).abs() > 6.0 {
@@ -278,19 +289,9 @@ fn bridge_snapshot_matches_track_norm(
     if mn.contains(sn) || sn.contains(mn) {
         return true;
     }
-    // 兼容 "歌手 - 歌名" 与 "歌名 - 歌手" 词序对调或括号后缀差异（逐段零分配流式比对）
-    const SEPS: &[char] = &['-', '–', '—', '|', '｜', '/', '(', ')', '（', '）', '[', ']', '【', '】', '《', '》'];
-    let seg_matches = |src: &str, other: &str| {
-        src.split(SEPS).any(|seg| {
-            let trimmed = seg.trim();
-            if trimmed.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
-                return false;
-            }
-            let n = normalize_bridge_match_title(trimmed);
-            n.chars().count() >= 2 && other.contains(&n)
-        })
-    };
-    seg_matches(mt, sn) || seg_matches(st, mn)
+    // 兼容 "歌手 - 歌名" 与 "歌名 - 歌手" 词序对调或括号后缀差异（全程只读切片零分配）
+    mn_segs.iter().any(|seg| sn.contains(seg.as_str()))
+        || snap.norm_title_segs.iter().any(|seg| mn.contains(seg.as_str()))
 }
 
 pub(crate) struct TrackAlignState {
@@ -1882,6 +1883,7 @@ struct SessionTimelineState {
     app_id: String,
     track_key: String,
     norm_title: String,
+    norm_title_segs: Vec<String>,
     using_real_timeline: bool,
     mono_pos_secs: f64,
     mono_valid: bool,
@@ -1899,6 +1901,7 @@ impl SessionTimelineState {
             app_id,
             track_key,
             norm_title: normalize_bridge_match_title(raw_title),
+            norm_title_segs: split_normalized_title_segs(raw_title),
             using_real_timeline,
             mono_pos_secs: 0.0,
             mono_valid: false,
@@ -2062,6 +2065,7 @@ impl LyricTimeline {
             just_changed_track = true;
             s.track_key = make_track_key(&media.app_id, &media.title, &media.artist);
             s.norm_title = normalize_bridge_match_title(&media.title);
+            s.norm_title_segs = split_normalized_title_segs(&media.title);
             s.using_real_timeline = media.has_timeline();
             s.mono_valid = false;
             s.seek_settle_until = None;
@@ -2086,6 +2090,7 @@ impl LyricTimeline {
                     BRIDGE_TIMELINE_MAX_AGE,
                     &media.title,
                     &s.norm_title,
+                    &s.norm_title_segs,
                     media.duration_secs,
                 )
             })
@@ -2755,6 +2760,7 @@ mod tests {
             domain: "www.youtube.com".into(),
             title: "晴天 - 周杰伦 Official MV".into(),
             norm_title: normalize_bridge_match_title("晴天 - 周杰伦 Official MV"),
+            norm_title_segs: split_normalized_title_segs("晴天 - 周杰伦 Official MV"),
             current_time: 12.0,
             duration: 270.0,
             playback_rate: 1.0,
@@ -2772,18 +2778,30 @@ mod tests {
         let mut sym_snap = snap.clone();
         sym_snap.title = "...".into();
         sym_snap.norm_title = normalize_bridge_match_title(&sym_snap.title);
+        sym_snap.norm_title_segs = split_normalized_title_segs(&sym_snap.title);
         assert!(!bridge_snapshot_matches_track(&sym_snap, "晴天 - 周杰伦...", 270.0));
         assert!(bridge_snapshot_matches_track(&sym_snap, "...", 270.0));
         sym_snap.title = "-".into();
         sym_snap.norm_title = normalize_bridge_match_title(&sym_snap.title);
+        sym_snap.norm_title_segs = split_normalized_title_segs(&sym_snap.title);
         assert!(!bridge_snapshot_matches_track(&sym_snap, "晴天 - 周杰伦", 270.0));
         let mut trad_snap = snap.clone();
         trad_snap.title = "周杰倫 Jay Chou【聽媽媽的話】Official MV".into();
         trad_snap.norm_title = normalize_bridge_match_title(&trad_snap.title);
+        trad_snap.norm_title_segs = split_normalized_title_segs(&trad_snap.title);
         assert!(bridge_snapshot_matches_track(&trad_snap, "听妈妈的话", 270.0));
         let mut ad_snap = snap;
         ad_snap.is_ad = true;
         assert!(!bridge_snapshot_matches_track(&ad_snap, "晴天", 270.0));
+
+        // 校验 allow_ad=true 时非 pinned 广告分页可正确触发匹配，而无关分页不误触发
+        let ad_norm = normalize_bridge_match_title("晴天");
+        let ad_segs = split_normalized_title_segs("晴天");
+        assert!(bridge_snapshot_matches_track_norm(&ad_snap, "晴天", &ad_norm, &ad_segs, 270.0, true));
+        assert!(!bridge_snapshot_matches_track_norm(&ad_snap, "晴天", &ad_norm, &ad_segs, 270.0, false));
+        let other_norm = normalize_bridge_match_title("夜曲");
+        let other_segs = split_normalized_title_segs("夜曲");
+        assert!(!bridge_snapshot_matches_track_norm(&ad_snap, "夜曲", &other_norm, &other_segs, 270.0, true));
 
         // 验证 SponsorBlock 命中会清零历史 VAD 偏移，杜绝双重叠加
         let mut hist_st = TrackAlignState::new("trk:sb".into(), Some("dQw4w9WgXcQ".into()), Some("dQw4w9WgXcQ".into()));
