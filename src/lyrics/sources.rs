@@ -308,88 +308,49 @@ fn is_expired(cancel: &AtomicBool, deadline: Instant) -> bool {
     cancel.load(Ordering::Relaxed) || Instant::now() >= deadline
 }
 
-/// 第三方 vkeys 接口单次探测上限：超时后本轮跳过，避免拖死 QQ 源官方接口兜底
+/// 第三方 vkeys 接口探测上限、进程级冷却与取消归责阈值
 const VKEYS_PROBE_CAP: Duration = Duration::from_millis(1000);
-/// vkeys 探测失败后的进程级冷却：冷却期内所有 vkeys 调用直接跳过，
-/// 避免 Auto 模式 900ms 快窗口下每首歌都白等 1s 探测，以及网易云候选逐次重试
 const VKEYS_COOLDOWN: Duration = Duration::from_secs(90);
-/// 探测被外部取消时，只有已等待足够久（说明不是用户快速切歌）才计入失败冷却
 const VKEYS_CANCEL_BLAME_AFTER: Duration = Duration::from_millis(500);
 
-/// 0 表示未处于冷却；否则为基于进程单调时钟的冷却截止毫秒
 static VKEYS_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static VKEYS_MONO_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
 fn vkeys_mono_ms() -> u64 {
-    VKEYS_MONO_ORIGIN
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis() as u64
+    VKEYS_MONO_ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-fn vkeys_in_cooldown() -> bool {
+fn mark_vkeys_failed(failed: &mut bool) {
+    *failed = true;
+    let next = vkeys_mono_ms().saturating_add(VKEYS_COOLDOWN.as_millis() as u64);
+    VKEYS_COOLDOWN_UNTIL_MS.fetch_max(next, Ordering::Relaxed);
+}
+
+/// 统一收口 api.vkeys.cn HTTP 探测：本轮短路、90s 进程级冷却与 1s 上限
+fn vkeys_get(path: &str, cancel: &AtomicBool, deadline: Instant, failed: &mut bool) -> Option<Vec<u8>> {
     let until = VKEYS_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed);
-    until != 0 && vkeys_mono_ms() < until
-}
-
-fn mark_vkeys_unavailable() {
-    let until = vkeys_mono_ms().saturating_add(VKEYS_COOLDOWN.as_millis() as u64);
-    VKEYS_COOLDOWN_UNTIL_MS.fetch_max(until, Ordering::Relaxed);
-}
-
-#[cfg(test)]
-fn reset_vkeys_cooldown() {
-    VKEYS_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
-}
-
-/// vkeys 统一收口返回：Skipped 表示本轮短路/冷却/不可用，Ok 为合法 JSON 响应体
-enum VkeysResponse {
-    Skipped,
-    Ok(Vec<u8>),
-}
-
-/// 判定一次 vkeys HTTP 响应是否可用：
-/// - 非 200 / 网络失败 → Err
-/// - 200 但响应不是合法 JSON（被劫持/网关错误页）→ Err
-/// - 合法 JSON（即使 data 为空或结构不符）→ Ok(响应体)，由调用方按类型解析，不触发冷却
-fn validate_vkeys_response(resp: Option<(u32, Vec<u8>)>) -> Result<Vec<u8>, ()> {
-    let Some((200, body)) = resp else {
-        return Err(());
-    };
-    if serde_json::from_slice::<IgnoredAny>(strip_utf8_bom_bytes(&body)).is_err() {
-        return Err(());
-    }
-    Ok(body)
-}
-
-/// 统一收口 api.vkeys.cn 请求（QQ 搜索/歌词/译文补挂与网易云搜索兜底/歌词，共 6 处调用）：
-/// - 本轮短路旗标 `failed` 或进程级冷却期内直接跳过，不再重复卡探测上限；
-/// - 探测失败（超时/非 200/非法 JSON）置位 `failed` 并进入进程级冷却，由调用方兜底到官方接口；
-/// - 非法 JSON 与合法空数据严格区分：后者只返回响应体交给调用方解析，不置位失败。
-fn vkeys_fetch(
-    path: &str,
-    cancel: &AtomicBool,
-    deadline: Instant,
-    failed: &mut bool,
-) -> VkeysResponse {
-    if *failed || is_expired(cancel, deadline) || vkeys_in_cooldown() {
-        return VkeysResponse::Skipped;
+    if *failed || is_expired(cancel, deadline) || (until != 0 && vkeys_mono_ms() < until) {
+        return None;
     }
     let started = Instant::now();
-    let probe_deadline = deadline.min(started + VKEYS_PROBE_CAP);
-    match validate_vkeys_response(http_get("api.vkeys.cn", path, "", cancel, probe_deadline)) {
-        Ok(body) => VkeysResponse::Ok(body),
-        Err(()) => {
-            // 外部取消（批次快窗口结束/切歌）：已等待足够久仍无响应，同样视为 vkeys 过慢；
-            // 快速切歌这类瞬时取消不归咎于 vkeys，避免误伤正常网络
-            if cancel.load(Ordering::Relaxed) && started.elapsed() < VKEYS_CANCEL_BLAME_AFTER {
-                return VkeysResponse::Skipped;
-            }
-            *failed = true;
-            mark_vkeys_unavailable();
-            VkeysResponse::Skipped
-        }
+    if let Some((200, body)) = http_get("api.vkeys.cn", path, "", cancel, deadline.min(started + VKEYS_PROBE_CAP)) {
+        return Some(body);
     }
+    if !cancel.load(Ordering::Relaxed) || started.elapsed() >= VKEYS_CANCEL_BLAME_AFTER {
+        mark_vkeys_failed(failed);
+    }
+    None
+}
+
+/// 解析 vkeys 响应体：成功路径仅解析 1 次 JSON；仅非法 JSON（劫持/错误页）触发冷却
+fn parse_vkeys_json<'a, T: Deserialize<'a>>(body: &'a [u8], failed: &mut bool) -> Option<T> {
+    if let Some(val) = parse_json(body) {
+        return Some(val);
+    }
+    if serde_json::from_slice::<IgnoredAny>(strip_utf8_bom_bytes(body)).is_err() {
+        mark_vkeys_failed(failed);
+    }
+    None
 }
 
 pub fn fetch_from_source(
@@ -624,11 +585,9 @@ fn try_vkeys_qq_lyric(
     deadline: Instant,
     vkeys_failed: &mut bool,
 ) -> Option<SourceMatch> {
-    let VkeysResponse::Ok(body) = vkeys_fetch(path, cancel, deadline, vkeys_failed) else {
-        return None;
-    };
+    let body = vkeys_get(path, cancel, deadline, vkeys_failed)?;
     if want_wbw {
-        let VkeysLyricResp { data: LossyObj(Some(data)) } = parse_json::<VkeysLyricResp>(&body)? else {
+        let VkeysLyricResp { data: LossyObj(Some(data)) } = parse_vkeys_json(&body, vkeys_failed)? else {
             return None;
         };
         try_finish_yrc_or_lrc(
@@ -643,7 +602,7 @@ fn try_vkeys_qq_lyric(
             None,
         )
     } else {
-        let VkeysLrcOnlyResp { data: LossyObj(Some(data)) } = parse_json::<VkeysLrcOnlyResp>(&body)? else {
+        let VkeysLrcOnlyResp { data: LossyObj(Some(data)) } = parse_vkeys_json(&body, vkeys_failed)? else {
             return None;
         };
         try_finish_yrc_or_lrc(
@@ -667,10 +626,10 @@ fn backfill_qq_translation_via_vkeys(
     deadline: Instant,
     vkeys_failed: &mut bool,
 ) {
-    let VkeysResponse::Ok(body) = vkeys_fetch(path, cancel, deadline, vkeys_failed) else {
+    let Some(body) = vkeys_get(path, cancel, deadline, vkeys_failed) else {
         return;
     };
-    let Some(VkeysLrcOnlyResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLrcOnlyResp>(&body) else {
+    let Some(VkeysLrcOnlyResp { data: LossyObj(Some(data)) }) = parse_vkeys_json(&body, vkeys_failed) else {
         return;
     };
     if let Some(trans) = data.trans.as_deref().filter(|s| !s.is_empty()) {
@@ -678,22 +637,45 @@ fn backfill_qq_translation_via_vkeys(
     }
 }
 
+/// 提取指定 XML 标签闭合边界内的 CDATA 内容，避免前缀碰撞与空标签跨标签吞噬
 fn extract_xml_cdata<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}");
-    let start = xml.find(&open)?;
-    let after = &xml[start..];
-    let cdata_at = after.find("<![CDATA[")?;
-    let rest = &after[cdata_at + 9..];
-    let end = rest.find("]]>")?;
-    let s = rest[..end].trim();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
+    let close = format!("</{tag}>");
+    let mut rest = xml;
+    while let Some(pos) = rest.find(&open) {
+        let after = &rest[pos + open.len()..];
+        if !matches!(after.as_bytes().first(), Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            rest = after;
+            continue;
+        }
+        let gt = after.find('>')?;
+        if after[..gt].trim_end().ends_with('/') {
+            return None;
+        }
+        let inner = &after[gt + 1..];
+        let body = &inner[..inner.find(&close)?];
+        let val = &body[body.find("<![CDATA[")? + 9..];
+        let s = val[..val.find("]]>")?].trim();
+        return (!s.is_empty()).then_some(s);
     }
+    None
 }
 
-/// 通过 QQ 官方 lyric_download 接口获取加密 QRC 并本地解密，作为 vkeys 不可用时 QQ 逐字歌词的兜底
+/// 剥离 QQ 官方 QRC 解密后的 `<Lyric_1 LyricContent="..."/>` XML 外壳并反转义实体
+fn extract_qrc_lyric_content(raw: &str) -> Cow<'_, str> {
+    let body = raw
+        .find("LyricContent=")
+        .and_then(|pos| {
+            let mut chars = raw[pos + 13..].chars();
+            let quote = chars.next().filter(|&c| c == '"' || c == '\'')?;
+            let val = chars.as_str();
+            Some(&val[..val.find(quote)?])
+        })
+        .unwrap_or(raw);
+    unescape_lrc_entities(body)
+}
+
+/// 通过 QQ 官方 lyric_download 接口获取加密 QRC 并本地解密，作为 vkeys 不可用时 QQ 逐字歌词兜底
 fn fetch_qq_official_qrc(
     song_id: i64,
     score: i32,
@@ -701,40 +683,25 @@ fn fetch_qq_official_qrc(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<SourceMatch> {
-    let path = format!(
-        "/qqmusic/fcgi-bin/lyric_download.fcg?version=15&miniversion=99&lrctype=4&musicid={song_id}"
-    );
-    let (200, body) = http_get(
-        "c.y.qq.com",
-        &path,
-        "Referer: https://y.qq.com/\r\n",
-        cancel,
-        deadline,
-    )? else {
+    let path = format!("/qqmusic/fcgi-bin/lyric_download.fcg?version=15&miniversion=99&lrctype=4&musicid={song_id}");
+    let (200, body) = http_get("c.y.qq.com", &path, "Referer: https://y.qq.com/\r\n", cancel, deadline)? else {
         return None;
     };
     let xml = String::from_utf8_lossy(&body);
-    let content = extract_xml_cdata(&xml, "content")?;
-    let qrc_text = crate::lyrics::qrc::decrypt_qrc_text(content)?;
-    let mut lines = parse_qq_yrc(&qrc_text);
+    let qrc_text = crate::lyrics::qrc::decrypt_qrc_text(extract_xml_cdata(&xml, "content")?)?;
+    let mut lines = parse_qq_yrc(&extract_qrc_lyric_content(&qrc_text));
     if !has_word_by_word_data(&lines) {
         return None;
     }
     if let Some(trans_raw) = extract_xml_cdata(&xml, "contentts") {
         if let Some(trans_text) = crate::lyrics::qrc::decrypt_qrc_text(trans_raw) {
-            if !trans_text.trim().is_empty() {
-                attach_translations(&mut lines, &trans_text, false);
+            let trans = extract_qrc_lyric_content(&trans_text);
+            if !trans.trim().is_empty() {
+                attach_translations(&mut lines, &trans, false);
             }
         }
     }
-    finish_match_lines(
-        LyricSource::QqMusic,
-        score,
-        lines,
-        meta.duration_secs,
-        meta.title.clone(),
-        meta.artist.clone(),
-    )
+    finish_match_lines(LyricSource::QqMusic, score, lines, meta.duration_secs, meta.title.clone(), meta.artist.clone())
 }
 
 fn fetch_qq_music(
@@ -758,11 +725,9 @@ fn fetch_qq_music(
         let mut picks: Vec<QqPick> = Vec::new();
         let word = url_encode(kw);
 
-        // vkeys 在当前网络可能连接超时（实测不可达）：短超时探测一次，失败后本轮跳过并进入进程级冷却，
-        // 让下面的 c.y.qq.com smartbox 兜底仍有时间执行，否则整个 deadline 会被 vkeys 吃光
         let vkeys_path = format!("/v2/music/tencent/search/song?word={word}");
-        if let VkeysResponse::Ok(body) = vkeys_fetch(&vkeys_path, cancel, deadline, &mut vkeys_failed) {
-            if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
+        if let Some(body) = vkeys_get(&vkeys_path, cancel, deadline, &mut vkeys_failed) {
+            if let Some(resp) = parse_vkeys_json::<VkeysSearchResp>(&body, &mut vkeys_failed) {
                 for item in resp.data.0.into_iter().take(12) {
                     let meta = CandidateMeta {
                         title: item.song.into_string(),
@@ -929,8 +894,8 @@ fn fetch_netease(
 
         if picks.is_empty() && !is_expired(cancel, deadline) {
             let path = format!("/v2/music/netease?word={word}");
-            if let VkeysResponse::Ok(body) = vkeys_fetch(&path, cancel, deadline, &mut vkeys_failed) {
-                if let Some(resp) = parse_json::<VkeysSearchResp>(&body) {
+            if let Some(body) = vkeys_get(&path, cancel, deadline, &mut vkeys_failed) {
+                if let Some(resp) = parse_vkeys_json::<VkeysSearchResp>(&body, &mut vkeys_failed) {
                     for item in resp.data.0.into_iter().take(12) {
                         let Some(id) = item.id.0 else { continue };
                         let meta = CandidateMeta {
@@ -978,9 +943,9 @@ fn fetch_netease(
 
             if !is_expired(cancel, deadline) {
                 let path = format!("/v2/music/netease/lyric?id={}", picked.id);
-                if let VkeysResponse::Ok(body) = vkeys_fetch(&path, cancel, deadline, &mut vkeys_failed) {
+                if let Some(body) = vkeys_get(&path, cancel, deadline, &mut vkeys_failed) {
                     if want_wbw {
-                        if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLyricResp>(&body) {
+                        if let Some(VkeysLyricResp { data: LossyObj(Some(data)) }) = parse_vkeys_json::<VkeysLyricResp>(&body, &mut vkeys_failed) {
                             let raw_lrc = data.lrc.as_deref().filter(|s| !s.is_empty()).or(data.rc.as_deref());
                             if let Some(res) = try_finish_yrc_or_lrc(
                                 LyricSource::Netease, picked.score, &picked.meta, true,
@@ -989,7 +954,7 @@ fn fetch_netease(
                                 return Some(res);
                             }
                         }
-                    } else if let Some(VkeysLrcOnlyResp { data: LossyObj(Some(data)) }) = parse_json::<VkeysLrcOnlyResp>(&body) {
+                    } else if let Some(VkeysLrcOnlyResp { data: LossyObj(Some(data)) }) = parse_vkeys_json::<VkeysLrcOnlyResp>(&body, &mut vkeys_failed) {
                         let raw_lrc = data.lrc.as_deref().filter(|s| !s.is_empty()).or(data.rc.as_deref());
                         if let Some(res) = try_finish_yrc_or_lrc(
                             LyricSource::Netease, picked.score, &picked.meta, false,
@@ -1794,35 +1759,37 @@ mod tests {
     }
 
     #[test]
-    fn vkeys_response_validation_distinguishes_invalid_json_from_valid_empty_data() {
-        // 200 + 合法 JSON（即使 data 为空/结构不符）视为可用，不触发冷却
-        assert!(validate_vkeys_response(Some((200, br#"{"data":null}"#.to_vec()))).is_ok());
-        assert!(validate_vkeys_response(Some((200, b"{}".to_vec()))).is_ok());
-        // 200 但非合法 JSON（劫持/网关错误页）、非 200、网络失败均视为不可用
-        assert!(validate_vkeys_response(Some((200, b"<html>error</html>".to_vec()))).is_err());
-        assert!(validate_vkeys_response(Some((502, b"{}".to_vec()))).is_err());
-        assert!(validate_vkeys_response(None).is_err());
+    fn vkeys_validation_and_cooldown_guard() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        VKEYS_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
+        let mut failed = false;
+        // 合法空 JSON 或顶层类型不符（如 null）均不触发冷却；非法 HTML 劫持触发失败与冷却
+        assert!(parse_vkeys_json::<VkeysLyricResp>(br#"{"data":null}"#, &mut failed).is_some() && !failed);
+        assert!(parse_vkeys_json::<VkeysLyricResp>(b"null", &mut failed).is_none() && !failed);
+        assert!(parse_vkeys_json::<VkeysLyricResp>(b"<html>err</html>", &mut failed).is_none() && failed);
+        assert!(VKEYS_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed) > 0);
+        // 冷却期内直接短路，不再置位新一轮 failed
+        let (mut round_failed, cancel) = (false, AtomicBool::new(false));
+        let res = vkeys_get("/unused", &cancel, Instant::now() + Duration::from_millis(800), &mut round_failed);
+        VKEYS_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
+        assert!(res.is_none() && !round_failed);
     }
 
     #[test]
-    fn vkeys_cooldown_short_circuits_without_marking_round_failure() {
-        reset_vkeys_cooldown();
-        assert!(!vkeys_in_cooldown());
-        mark_vkeys_unavailable();
-        assert!(vkeys_in_cooldown());
-
-        let mut failed = false;
-        let cancel = AtomicBool::new(false);
-        let res = vkeys_fetch(
-            "/unused",
-            &cancel,
-            Instant::now() + Duration::from_millis(800),
-            &mut failed,
-        );
-        assert!(matches!(res, VkeysResponse::Skipped));
-        assert!(!failed, "冷却期内的跳过不应再次置位本轮失败标记");
-        reset_vkeys_cooldown();
-        assert!(!vkeys_in_cooldown());
+    fn xml_cdata_and_qrc_lyric_content_boundaries() {
+        // 前缀碰撞（<contentts> 在前）与空标签（不跨标签吞噬 <contentroma>）
+        let xml = "<lyric><contentts></contentts><contentroma><![CDATA[ROMA]]></contentroma><content><![CDATA[MAIN]]></content></lyric>";
+        assert_eq!(extract_xml_cdata(xml, "content"), Some("MAIN"));
+        assert_eq!(extract_xml_cdata(xml, "contentts"), None);
+        assert_eq!(extract_xml_cdata("<lyric><contentts/><contentroma><![CDATA[R]]></contentroma></lyric>", "contentts"), None);
+        // QRC XML 外壳剥离 + &#10;/&lt;/&gt; 反转义后再解析逐字行
+        let qrc_xml = "<QrcInfos><Lyric_1 LyricType=\"1\" LyricContent=\"[0,1000]A(0,500)B(500,500)&#10;[1000,1000]&lt;C&gt;(1000,500)D(1500,500)\"/></QrcInfos>";
+        let lines = parse_qq_yrc(&extract_qrc_lyric_content(qrc_xml));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "AB");
+        assert_eq!(lines[1].text, "<C>D");
+        assert_eq!(lines[1].words.len(), 2);
     }
 
     #[test]

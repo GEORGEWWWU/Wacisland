@@ -59,6 +59,8 @@ pub fn unescape_lrc_entities(raw: &str) -> Cow<'_, str> {
             .replace("&#58;", ":")
             .replace("&apos;", "'")
             .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
             .replace("&amp;", "&"),
     )
 }
