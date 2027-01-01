@@ -1,5 +1,6 @@
 //! 本地浏览器桥接服务（Route 4）与方式 A 引导安装精灵（仅监听 127.0.0.1，未启用零开销）
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -19,6 +20,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::audio::{VocalFrame, VOCAL_RING_CAPACITY};
 use super::align::write_file_atomic;
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 29876;
@@ -32,10 +34,14 @@ const WORKER_STACK_BYTES: usize = 256 * 1024;
 const MAX_DURATION_SECS: f64 = 7.0 * 86400.0;
 const MAX_CHAPTERS: usize = 64;
 const MAX_PAGE_LYRICS: usize = 256;
+const MAX_TRACKED_TABS: usize = 6;
+const MAX_VOCAL_FRAMES_PER_EVENT: usize = 40;
 
 const EXT_MANIFEST_JSON: &str = include_str!("../../assets/browser_extension/manifest.json");
 const EXT_CONTENT_JS: &str = include_str!("../../assets/browser_extension/content.js");
 const EXT_BACKGROUND_JS: &str = include_str!("../../assets/browser_extension/background.js");
+const EXT_OFFSCREEN_HTML: &str = include_str!("../../assets/browser_extension/offscreen.html");
+const EXT_OFFSCREEN_JS: &str = include_str!("../../assets/browser_extension/offscreen.js");
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -44,6 +50,11 @@ static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone)]
 pub struct BrowserBridgeSnapshot {
     pub received_at: Instant,
+    pub tab_id: Option<u64>,
+    pub pinned: bool,
+    pub seeking: bool,
+    pub seek_seq: u64,
+    pub has_tab_audio: bool,
     pub url: String,
     pub video_id: Option<String>,
     pub domain: String,
@@ -73,7 +84,17 @@ pub struct ExtensionInstallOutcome {
 #[derive(Default)]
 struct BridgeSharedState {
     latest: Option<BrowserBridgeSnapshot>,
+    tabs: Vec<BrowserBridgeSnapshot>,
     last_valid_at: Option<Instant>,
+    tab_vocal_ring: VecDeque<VocalFrame>,
+    tab_vocal_updated_at: Option<Instant>,
+    tab_audio_track_key: String,
+    tab_audio_seek_seq: u64,
+}
+
+struct ParsedBridgeEvent {
+    snapshot: BrowserBridgeSnapshot,
+    vocal_frames: Vec<VocalFrame>,
 }
 
 struct RunningBridge {
@@ -137,6 +158,52 @@ impl BrowserBridgeServer {
         let guard = self.running.as_ref()?.shared.lock().ok()?;
         let snap = guard.latest.as_ref()?;
         (snap.received_at.elapsed() <= max_age).then(|| snap.clone())
+    }
+
+    /// 优先返回已锁定的单标签页快照；否则在多标签页槽位中按最近时间匹配目标曲目
+    pub fn latest_matching_snapshot<F>(&self, max_age: Duration, matcher: F) -> Option<BrowserBridgeSnapshot>
+    where
+        F: Fn(&BrowserBridgeSnapshot) -> bool,
+    {
+        if max_age.is_zero() {
+            return None;
+        }
+        let guard = self.running.as_ref()?.shared.lock().ok()?;
+        if let Some(pinned) = guard
+            .tabs
+            .iter()
+            .filter(|s| s.pinned && s.received_at.elapsed() <= max_age && matcher(s))
+            .max_by_key(|s| s.received_at)
+        {
+            return Some(pinned.clone());
+        }
+        guard
+            .tabs
+            .iter()
+            .filter(|s| s.received_at.elapsed() <= max_age && matcher(s))
+            .max_by_key(|s| s.received_at)
+            .cloned()
+    }
+
+    /// 读取扩展单标签页纯净音频环形缓冲（若在 max_age 内有新鲜数据）
+    pub fn snapshot_tab_vocal_frames(&self, max_age: Duration) -> Option<Vec<VocalFrame>> {
+        if max_age.is_zero() {
+            return None;
+        }
+        let guard = self.running.as_ref()?.shared.lock().ok()?;
+        let updated = guard.tab_vocal_updated_at?;
+        if updated.elapsed() > max_age || guard.tab_vocal_ring.is_empty() {
+            return None;
+        }
+        Some(guard.tab_vocal_ring.iter().copied().collect())
+    }
+
+    pub fn clear_tab_vocal_frames(&self) {
+        if let Some(running) = self.running.as_ref() {
+            if let Ok(mut g) = running.shared.lock() {
+                g.tab_vocal_ring.clear();
+            }
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -254,11 +321,10 @@ fn run_bridge_loop(
                     .ok()
                     .and_then(|g| g.last_valid_at)
                     .is_some_and(|t| t.elapsed() <= BRIDGE_CONNECTED_TTL);
-                let (resp, snapshot) = handle_http_request(&mut stream, &expected_token, connected);
-                if let Some(snap) = snapshot {
+                let (resp, parsed) = handle_http_request(&mut stream, &expected_token, connected);
+                if let Some(ev) = parsed {
                     if let Ok(mut g) = shared.lock() {
-                        g.last_valid_at = Some(snap.received_at);
-                        g.latest = Some(snap);
+                        ingest_bridge_event(&mut g, ev);
                     }
                 }
                 let _ = write_http_response(&mut stream, &resp);
@@ -274,6 +340,56 @@ fn run_bridge_loop(
     }
 }
 
+fn ingest_bridge_event(state: &mut BridgeSharedState, ev: ParsedBridgeEvent) {
+    let snap = ev.snapshot;
+    state.last_valid_at = Some(snap.received_at);
+
+    // 切歌或手动拉进度条时自动清空单标签页音频环形缓冲，杜绝跨歌/跨位置污染 VAD
+    let audio_key = format!("{:?}|{}|{}", snap.tab_id, snap.video_id.as_deref().unwrap_or(""), snap.title);
+    if snap.has_tab_audio {
+        if audio_key != state.tab_audio_track_key || snap.seeking || snap.seek_seq != state.tab_audio_seek_seq {
+            state.tab_vocal_ring.clear();
+            state.tab_audio_track_key = audio_key;
+            state.tab_audio_seek_seq = snap.seek_seq;
+        }
+        if !ev.vocal_frames.is_empty() && !snap.seeking {
+            state.tab_vocal_updated_at = Some(snap.received_at);
+            for frame in ev.vocal_frames {
+                if state.tab_vocal_ring.len() >= VOCAL_RING_CAPACITY {
+                    state.tab_vocal_ring.pop_front();
+                }
+                state.tab_vocal_ring.push_back(frame);
+            }
+        }
+    } else if snap.pinned {
+        state.tab_vocal_ring.clear();
+        state.tab_vocal_updated_at = None;
+    }
+
+    // 多标签页槽位更新（最多保留 6 个活跃页，避免后台暂停页或直播页相互覆盖）
+    if snap.pinned {
+        for other in &mut state.tabs {
+            if other.tab_id != snap.tab_id {
+                other.pinned = false;
+            }
+        }
+    }
+    if let Some(slot) = state.tabs.iter_mut().find(|s| match (s.tab_id, snap.tab_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => !snap.url.is_empty() && s.url == snap.url,
+    }) {
+        *slot = snap.clone();
+    } else {
+        if state.tabs.len() >= MAX_TRACKED_TABS {
+            if let Some((oldest_idx, _)) = state.tabs.iter().enumerate().min_by_key(|(_, s)| s.received_at) {
+                state.tabs.remove(oldest_idx);
+            }
+        }
+        state.tabs.push(snap.clone());
+    }
+    state.latest = Some(snap);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HttpResponse {
     status_code: u16,
@@ -281,7 +397,7 @@ struct HttpResponse {
     body: &'static str,
 }
 
-const fn json_resp(status_code: u16, reason: &'static str, body: &'static str) -> (HttpResponse, Option<BrowserBridgeSnapshot>) {
+const fn json_resp(status_code: u16, reason: &'static str, body: &'static str) -> (HttpResponse, Option<ParsedBridgeEvent>) {
     (HttpResponse { status_code, reason, body }, None)
 }
 
@@ -309,7 +425,7 @@ fn handle_http_request<R: Read>(
     reader: &mut R,
     expected_token: &str,
     connected: bool,
-) -> (HttpResponse, Option<BrowserBridgeSnapshot>) {
+) -> (HttpResponse, Option<ParsedBridgeEvent>) {
     let mut raw = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -418,6 +534,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawBridgeEvent {
+    #[serde(default)] tab_id: Option<u64>,
+    #[serde(default)] pinned: bool,
+    #[serde(default)] seeking: bool,
+    #[serde(default)] seek_seq: u64,
+    #[serde(default)] has_tab_audio: bool,
     #[serde(default)] url: String,
     #[serde(default)] video_id: Option<String>,
     #[serde(default)] domain: String,
@@ -431,6 +552,7 @@ struct RawBridgeEvent {
     #[serde(default)] is_ad: bool,
     #[serde(default)] chapters: Vec<(f64, String)>,
     #[serde(default)] page_lyrics: Vec<(f64, String)>,
+    #[serde(default)] vocal_frames: Vec<[f64; 5]>,
 }
 
 fn default_playback_rate() -> f64 { 1.0 }
@@ -456,15 +578,35 @@ fn sanitize_timed_lines(raw: Vec<(f64, String)>, max_items: usize, max_chars: us
     out
 }
 
-fn parse_bridge_event_json(body: &[u8]) -> Result<BrowserBridgeSnapshot, ()> {
+fn parse_bridge_event_json(body: &[u8]) -> Result<ParsedBridgeEvent, ()> {
     let raw: RawBridgeEvent = serde_json::from_slice(body).map_err(|_| ())?;
     let rate = if raw.playback_rate.is_finite() && raw.playback_rate > 0.0 {
         raw.playback_rate.clamp(0.1, 16.0)
     } else {
         1.0
     };
-    Ok(BrowserBridgeSnapshot {
+    let vocal_frames = raw
+        .vocal_frames
+        .into_iter()
+        .take(MAX_VOCAL_FRAMES_PER_EVENT)
+        .filter_map(|arr| {
+            let (ts, rms, vr, ms, fl) = (arr[0], arr[1], arr[2], arr[3], arr[4]);
+            (ts.is_finite() && ts >= 0.0 && rms.is_finite() && vr.is_finite() && ms.is_finite() && fl.is_finite()).then(|| VocalFrame {
+                timestamp_ms: ts as u64,
+                rms: (rms as f32).clamp(0.0, 2.0),
+                vocal_ratio: (vr as f32).clamp(0.0, 1.0),
+                mid_side_ratio: (ms as f32).clamp(0.0, 1.0),
+                flatness: (fl as f32).clamp(0.0, 1.0),
+            })
+        })
+        .collect();
+    let snapshot = BrowserBridgeSnapshot {
         received_at: Instant::now(),
+        tab_id: raw.tab_id,
+        pinned: raw.pinned,
+        seeking: raw.seeking,
+        seek_seq: raw.seek_seq,
+        has_tab_audio: raw.has_tab_audio,
         url: truncate_clean(&raw.url, 2048),
         video_id: raw.video_id.map(|s| truncate_clean(&s, 64)).filter(|s| !s.is_empty()),
         domain: truncate_clean(&raw.domain, 256),
@@ -478,7 +620,8 @@ fn parse_bridge_event_json(body: &[u8]) -> Result<BrowserBridgeSnapshot, ()> {
         is_ad: raw.is_ad,
         chapters: sanitize_timed_lines(raw.chapters, MAX_CHAPTERS, 160),
         page_lyrics: sanitize_timed_lines(raw.page_lyrics, MAX_PAGE_LYRICS, 200),
-    })
+    };
+    Ok(ParsedBridgeEvent { snapshot, vocal_frames })
 }
 
 // ---------------------------------------------------------------------------
@@ -489,7 +632,7 @@ pub(crate) fn is_valid_bridge_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
 }
 
-fn render_extension_files(port: u16, token: &str) -> Result<[(&'static str, String); 3], String> {
+fn render_extension_files(port: u16, token: &str) -> Result<[(&'static str, String); 5], String> {
     if port == 0 {
         return Err("无效的本地桥接监听端口".to_string());
     }
@@ -506,6 +649,8 @@ fn render_extension_files(port: u16, token: &str) -> Result<[(&'static str, Stri
         ("manifest.json", render(EXT_MANIFEST_JSON)),
         ("content.js", render(EXT_CONTENT_JS)),
         ("background.js", render(EXT_BACKGROUND_JS)),
+        ("offscreen.html", EXT_OFFSCREEN_HTML.to_string()),
+        ("offscreen.js", EXT_OFFSCREEN_JS.to_string()),
     ])
 }
 
@@ -683,9 +828,9 @@ mod tests {
             "POST /event HTTP/1.1\r\nHost: 127.0.0.1:29876\r\nContent-Type: application/json\r\nx-wacisland-token: secret_token_1234\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let (resp, snap) = handle_http_request(&mut Cursor::new(req.into_bytes()), "secret_token_1234", false);
+        let (resp, parsed) = handle_http_request(&mut Cursor::new(req.into_bytes()), "secret_token_1234", false);
         assert_eq!(resp.status_code, 200);
-        let snap = snap.expect("应返回有效快照");
+        let snap = parsed.expect("应返回有效快照").snapshot;
         assert_eq!(snap.video_id.as_deref(), Some("dQw4w9WgXcQ"));
         assert_eq!(snap.title, "Never Gonna Give You Up");
         assert_eq!(snap.artist, "Rick Astley");
@@ -794,12 +939,28 @@ mod tests {
         ] {
             assert!(hosts.iter().any(|v| v == h));
         }
-        assert!(manifest.get("permissions").is_none());
+        let perms = manifest["permissions"].as_array().unwrap();
+        for p in ["activeTab", "tabCapture", "offscreen"] {
+            assert!(perms.iter().any(|v| v == p));
+        }
         assert!(files[2].1.contains("http://127.0.0.1:29876/event") && files[2].1.contains(token));
         assert!(!files[2].1.contains("__WACISLAND_PORT__") && !files[2].1.contains("__WACISLAND_TOKEN__"));
-        assert!(!files[1].1.is_empty());
+        assert!(!files[1].1.is_empty() && files[3].0 == "offscreen.html" && !files[4].1.is_empty());
         assert!(render_extension_files(0, token).is_err());
         assert!(render_extension_files(29876, "").is_err());
         assert!(render_extension_files(29876, "bad\"token").is_err());
+
+        // 校验多标签页槽位不互相覆盖，且 pinned 单标签页与单页音频优先
+        let mut st = BridgeSharedState::default();
+        let ev1 = parse_bridge_event_json(
+            br#"{"tabId":10,"pinned":false,"title":"Song A","currentTime":12.0,"duration":200.0}"#,
+        ).unwrap();
+        let ev2 = parse_bridge_event_json(
+            br#"{"tabId":20,"pinned":true,"hasTabAudio":true,"title":"Song B","currentTime":30.0,"duration":210.0,"vocalFrames":[[1000,0.3,0.7,0.8,0.2]]}"#,
+        ).unwrap();
+        ingest_bridge_event(&mut st, ev1);
+        ingest_bridge_event(&mut st, ev2);
+        assert_eq!(st.tabs.len(), 2);
+        assert_eq!(st.tab_vocal_ring.len(), 1);
     }
 }

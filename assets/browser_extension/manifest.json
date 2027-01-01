@@ -1,8 +1,16 @@
 {
   "manifest_version": 3,
   "name": "Wacisland Lyrics Bridge",
-  "version": "1.0.0",
-  "description": "将网页媒体播放进度与歌词信息同步至本地 Wacisland（仅连接 127.0.0.1）",
+  "version": "1.1.0",
+  "description": "将网页媒体播放进度、歌词与可选单标签页纯净音频同步至本地 Wacisland（仅连接 127.0.0.1）",
+  "permissions": [
+    "activeTab",
+    "tabCapture",
+    "offscreen"
+  ],
+  "action": {
+    "default_title": "Wacisland：点击锁定/解锁当前音乐标签页与纯净音频"
+  },
   "host_permissions": [
     "http://127.0.0.1/*",
     "https://www.youtube.com/*",

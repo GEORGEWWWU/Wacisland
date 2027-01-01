@@ -64,7 +64,8 @@ const WBW_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const WBW_PREFERRED_MIN_SCORE: i32 = 68;
 const WBW_PREFERRED_MAX_SCORE_GAP: i32 = 45;
 const BROWSER_AD_SHIELD_WINDOW: Duration = Duration::from_secs(20);
-const BRIDGE_TIMELINE_MAX_AGE: Duration = Duration::from_secs(3);
+const BRIDGE_TIMELINE_MAX_AGE: Duration = Duration::from_secs(6);
+const BRIDGE_TAB_AUDIO_MAX_AGE: Duration = Duration::from_secs(3);
 const VAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const VAD_DURATION_DIFF_THRESHOLD_SECS: f64 = 3.0;
 const AUTO_OFFSET_SLEW_RATE_PER_SEC: f64 = 2.5;
@@ -98,6 +99,30 @@ pub fn is_browser_bridge_connected() -> bool {
 
 fn latest_fresh_bridge_snapshot(max_age: Duration) -> Option<BrowserBridgeSnapshot> {
     GLOBAL_BRIDGE.get().and_then(|s| s.lock().ok().and_then(|g| g.latest_fresh_snapshot(max_age)))
+}
+
+fn latest_matching_bridge_snapshot(max_age: Duration, title: &str, duration_secs: f64) -> Option<BrowserBridgeSnapshot> {
+    GLOBAL_BRIDGE.get().and_then(|s| {
+        s.lock().ok().and_then(|g| {
+            g.latest_matching_snapshot(max_age, |snap| {
+                bridge_snapshot_matches_track(snap, title, duration_secs)
+            })
+        })
+    })
+}
+
+fn snapshot_bridge_tab_vocal_frames() -> Option<Vec<crate::audio::VocalFrame>> {
+    GLOBAL_BRIDGE
+        .get()
+        .and_then(|s| s.lock().ok().and_then(|g| g.snapshot_tab_vocal_frames(BRIDGE_TAB_AUDIO_MAX_AGE)))
+}
+
+fn clear_bridge_tab_vocal_frames() {
+    if let Some(s) = GLOBAL_BRIDGE.get() {
+        if let Ok(g) = s.lock() {
+            g.clear_tab_vocal_frames();
+        }
+    }
 }
 
 fn offset_store() -> &'static Mutex<OffsetMemoryStore> {
@@ -232,6 +257,7 @@ pub(crate) struct TrackAlignState {
     pub vad_eligible: bool,
     pub vad_aligner: Option<VadAligner>,
     pub last_vad_tick: Option<Instant>,
+    pub last_media_pos: Option<(f64, Instant)>,
 }
 
 impl std::fmt::Debug for TrackAlignState {
@@ -251,6 +277,7 @@ impl TrackAlignState {
             auto_offset_secs: 0.0, target_offset_secs: 0.0, offset_source: None,
             skip_segments: Vec::new(), video_id, track_offset_key,
             tier1_locked: false, vad_eligible: false, vad_aligner: None, last_vad_tick: None,
+            last_media_pos: None,
         }
     }
 }
@@ -825,6 +852,7 @@ impl LyricController {
                     if let Ok(st) = align.lock() {
                         if st.vad_eligible
                             && !st.tier1_locked
+                            && snapshot_bridge_tab_vocal_frames().is_none()
                             && !crate::audio::is_vocal_capture_enabled()
                         {
                             crate::audio::set_vocal_capture_enabled(true);
@@ -1276,9 +1304,11 @@ fn collect_browser_align_context(job: &FetchJob) -> BrowserAlignContext {
     let mut page_lyrics = Vec::new();
 
     // 校验 Bridge 快照与当前任务曲目匹配，避免其他标签页或切歌残留快照污染新曲
-    if let Some(snap) = latest_fresh_bridge_snapshot(BRIDGE_CONNECTED_TTL)
-        .filter(|s| bridge_snapshot_matches_track(s, &job.query.clean_title, job.query.duration_secs))
-    {
+    if let Some(snap) = latest_matching_bridge_snapshot(
+        BRIDGE_CONNECTED_TTL,
+        &job.query.clean_title,
+        job.query.duration_secs,
+    ) {
         if snap.duration.is_finite() && snap.duration > 5.0 {
             bridge_duration_secs = Some(snap.duration);
         }
@@ -1641,6 +1671,7 @@ struct SessionTimelineState {
     virtual_duration_secs: f64,
     was_playing: bool,
     seek_settle_until: Option<Instant>,
+    last_bridge_seek_seq: u64,
     last_seen_at: Instant,
 }
 
@@ -1656,6 +1687,7 @@ impl SessionTimelineState {
             virtual_duration_secs: 0.0,
             was_playing: is_playing,
             seek_settle_until: None,
+            last_bridge_seek_seq: 0,
             last_seen_at: now,
         }
     }
@@ -1826,23 +1858,48 @@ impl LyricTimeline {
             }
         }
 
-        let bridge_pos = is_browser_app(&media.app_id)
-            .then(|| latest_fresh_bridge_snapshot(BRIDGE_TIMELINE_MAX_AGE))
-            .flatten()
-            .filter(|bs| bridge_snapshot_matches_track(bs, &media.title, media.duration_secs))
-            .map(|bs| {
-                let extra = if bs.paused {
-                    0.0
-                } else {
-                    now.saturating_duration_since(bs.received_at).as_secs_f64().clamp(0.0, 4.0)
-                        * bs.playback_rate.clamp(0.25, 4.0)
-                };
-                let pos = (bs.current_time + extra).max(0.0);
-                if bs.duration > 1.0 { pos.min(bs.duration) } else { pos }
-            });
+        let bridge_snap = is_browser_app(&media.app_id)
+            .then(|| latest_matching_bridge_snapshot(BRIDGE_TIMELINE_MAX_AGE, &media.title, media.duration_secs))
+            .flatten();
+        let mut bridge_did_seek = false;
+        let bridge_pos = bridge_snap.as_ref().map(|bs| {
+            if bs.seeking || (bs.seek_seq > 0 && bs.seek_seq != s.last_bridge_seek_seq) {
+                bridge_did_seek = true;
+                s.last_bridge_seek_seq = bs.seek_seq;
+            }
+            let extra = if bs.paused || bs.seeking {
+                0.0
+            } else {
+                now.saturating_duration_since(bs.received_at).as_secs_f64().clamp(0.0, 4.0)
+                    * bs.playback_rate.clamp(0.25, 4.0)
+            };
+            let pos = (bs.current_time + extra).max(0.0);
+            if bs.duration > 1.0 { pos.min(bs.duration) } else { pos }
+        });
 
         let rate = media.playback_rate.clamp(0.25, 4.0);
-        let resolved_pos = if media.has_timeline() || bridge_pos.is_some() {
+        let resolved_pos = if let Some(bpos) = bridge_pos {
+            s.using_real_timeline = true;
+            if bridge_did_seek {
+                // 网页端手动拖动进度条时立即跳至新位置，防止单调保护或旧 SMTC 缓存将其拉回
+                s.mono_pos_secs = bpos;
+                s.mono_valid = true;
+                s.seek_settle_until = None;
+            } else if s.seek_settle_until.is_some_and(|until| now < until) {
+                if media.is_playing {
+                    let max_dur = if media.duration_secs > 1.0 { media.duration_secs } else { f64::MAX };
+                    s.mono_pos_secs = (s.mono_pos_secs + dt.min(1.0) * rate).clamp(0.0, max_dur);
+                }
+            } else {
+                s.seek_settle_until = None;
+                if !s.mono_valid || bpos >= s.mono_pos_secs || (s.mono_pos_secs - bpos) > 0.35 {
+                    s.mono_pos_secs = bpos;
+                    s.mono_valid = true;
+                }
+            }
+            s.was_playing = media.is_playing;
+            s.mono_pos_secs
+        } else if media.has_timeline() {
             s.using_real_timeline = true;
             if s.seek_settle_until.is_some_and(|until| now < until) {
                 if media.is_playing {
@@ -1851,7 +1908,7 @@ impl LyricTimeline {
                 }
             } else {
                 s.seek_settle_until = None;
-                let raw = bridge_pos.unwrap_or_else(|| media.live_position_secs());
+                let raw = media.live_position_secs();
                 if !s.mono_valid || raw >= s.mono_pos_secs || (s.mono_pos_secs - raw) > 1.0 {
                     s.mono_pos_secs = raw;
                     s.mono_valid = true;
@@ -1870,13 +1927,21 @@ impl LyricTimeline {
         };
 
         if let Some(t) = track {
-            advance_track_alignment(t, resolved_pos, media.is_playing, dt, now);
+            advance_track_alignment(t, resolved_pos, media.is_playing, dt, now, bridge_did_seek, rate);
         }
         resolved_pos
     }
 }
 
-fn advance_track_alignment(track: &LyricTrack, media_pos_secs: f64, is_playing: bool, dt: f64, now: Instant) {
+fn advance_track_alignment(
+    track: &LyricTrack,
+    media_pos_secs: f64,
+    is_playing: bool,
+    dt: f64,
+    now: Instant,
+    explicit_seek: bool,
+    playback_rate: f64,
+) {
     let Some(Ok(mut st)) = track.align.as_ref().map(|a| a.try_lock()) else {
         return;
     };
@@ -1885,13 +1950,41 @@ fn advance_track_alignment(track: &LyricTrack, media_pos_secs: f64, is_playing: 
         let max_step = (dt * AUTO_OFFSET_SLEW_RATE_PER_SEC).max(0.05);
         st.auto_offset_secs = if diff.abs() <= max_step { st.target_offset_secs } else { st.auto_offset_secs + diff.signum() * max_step };
     }
+
+    // 侦测手动拖动进度条（显式 seek 或播放位置突跳 > 1.8s）：立即清空过期音频帧防 VAD 错位
+    let jumped = st.last_media_pos.is_some_and(|(prev_pos, prev_at)| {
+        let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
+        if elapsed < 4.0 {
+            let expected = prev_pos + if is_playing { elapsed * playback_rate } else { 0.0 };
+            (media_pos_secs - expected).abs() > 1.8
+        } else {
+            false
+        }
+    });
+    st.last_media_pos = Some((media_pos_secs, now));
+    if explicit_seek || jumped {
+        crate::audio::clear_vocal_frames();
+        clear_bridge_tab_vocal_frames();
+        if let Some(ref mut vad) = st.vad_aligner {
+            vad.on_seek();
+        }
+        return;
+    }
+
     if !st.vad_eligible || st.tier1_locked || !is_playing
         || st.last_vad_tick.is_some_and(|t| now.saturating_duration_since(t) < VAD_POLL_INTERVAL)
     {
         return;
     }
     st.last_vad_tick = Some(now);
-    let frames = crate::audio::snapshot_vocal_frames();
+    // 若扩展已锁定单标签页纯净音频，优先直用该纯净帧并关闭系统总线 WASAPI 采集，彻底隔离直播与游戏音
+    let (frames, from_tab_audio) = match snapshot_bridge_tab_vocal_frames() {
+        Some(tab_frames) => {
+            crate::audio::set_vocal_capture_enabled(false);
+            (tab_frames, true)
+        }
+        None => (crate::audio::snapshot_vocal_frames(), false),
+    };
     if frames.is_empty() {
         return;
     }
@@ -1900,12 +1993,13 @@ fn advance_track_alignment(track: &LyricTrack, media_pos_secs: f64, is_playing: 
         crate::audio::set_vocal_capture_enabled(false);
         return;
     };
+    let src_tag = if from_tab_audio { "TabAudio VAD" } else { "WASAPI VAD" };
     match vad.update(media_pos_secs, &frames) {
         AlignResult::Tentative(offset) => {
             let (z, win) = (vad.last_z_score(), vad.search_window_secs());
             st.target_offset_secs = offset;
             st.offset_source = Some(OffsetSource::Vad);
-            logger::info("LYRICS", &format!("Tentative WASAPI VAD: offset={:+.2}s (z={:.2}, window={:.1}..{:.1}s)", offset, z, win.0, win.1));
+            logger::info("LYRICS", &format!("Tentative {src_tag}: offset={:+.2}s (z={:.2}, window={:.1}..{:.1}s)", offset, z, win.0, win.1));
         }
         AlignResult::Locked(offset) => {
             let (z, win) = (vad.last_z_score(), vad.search_window_secs());
@@ -1914,7 +2008,7 @@ fn advance_track_alignment(track: &LyricTrack, media_pos_secs: f64, is_playing: 
             st.vad_eligible = false;
             st.vad_aligner = None;
             crate::audio::set_vocal_capture_enabled(false);
-            logger::info("LYRICS", &format!("Aligned via WASAPI VAD: offset={:+.2}s (z={:.2}, window={:.1}..{:.1}s)", offset, z, win.0, win.1));
+            logger::info("LYRICS", &format!("Aligned via {src_tag}: offset={:+.2}s (z={:.2}, window={:.1}..{:.1}s)", offset, z, win.0, win.1));
             save_offset_record(st.video_id.as_deref(), &st.track_offset_key, offset, OffsetSource::Vad);
         }
         AlignResult::GiveUp => {
@@ -2378,6 +2472,11 @@ mod tests {
         // 校验 Bridge 快照曲目匹配边界：拒绝广告、时差 > 6s 及不相关标题，防止跨标签页污染
         let snap = BrowserBridgeSnapshot {
             received_at: Instant::now(),
+            tab_id: Some(1),
+            pinned: false,
+            seeking: false,
+            seek_seq: 0,
+            has_tab_audio: false,
             url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
             video_id: Some("dQw4w9WgXcQ".into()),
             domain: "www.youtube.com".into(),

@@ -626,6 +626,11 @@ impl VadAligner {
         self.last_z_score
     }
 
+    /// 发生手动拉进度条时清空未锁定候选，防止将拖动前的旧音频帧错配至新位置
+    pub fn on_seek(&mut self) {
+        self.pending_candidate = None;
+    }
+
     /// 喂入当前播放时间与 10Hz VocalFrame 切片：14s+ 先粗对齐，28s+ 精炼锁定并防低信噪比误跳
     pub fn update(&mut self, media_pos_secs: f64, frames: &[VocalFrame]) -> AlignResult {
         if let Some(locked) = self.locked_offset {

@@ -3,7 +3,7 @@
   "use strict";
 
   const PLAYING_MS = 650, PAUSED_MS = 5000, COOLDOWN_MS = 120, MAX_CHAPTERS = 64, MAX_LYRICS = 200;
-  const MEDIA_EVENTS = ["play", "pause", "seeked", "ratechange", "loadedmetadata", "durationchange", "emptied"];
+  const MEDIA_EVENTS = ["play", "pause", "seeking", "seeked", "ratechange", "loadedmetadata", "durationchange", "emptied"];
   const MUSIC_HOSTS = new Set(["music.youtube.com", "open.spotify.com", "music.163.com", "music.apple.com", "y.qq.com"]);
 
   const SITES = {
@@ -45,7 +45,7 @@
   };
   SITES["m.youtube.com"] = SITES["www.youtube.com"];
 
-  let trackedMedia = null, lastSendAt = 0, lastUrl = location.href, lastTrackKey = "";
+  let trackedMedia = null, lastSendAt = 0, lastUrl = location.href, lastTrackKey = "", seekSeq = 0;
   let obsTrack = "", obsMap = new Map(), lastActiveText = "";
 
   const clean = (raw, max) => (typeof raw === "string" ? raw.replace(/\s+/g, " ").trim().slice(0, max) : "");
@@ -205,11 +205,16 @@
     if (!hasMedia && !Number.isFinite(fb.currentTime)) return null;
 
     const currentTime = Math.max(0, hasMedia ? media.currentTime : fb.currentTime);
-    const duration = media && Number.isFinite(media.duration) && media.duration > 0
-      ? media.duration
+    const rawDur = media ? media.duration : NaN;
+    const isLive = rawDur === Infinity
+      || host === "live.bilibili.com"
+      || (host.endsWith("youtube.com") && Boolean(document.querySelector(".ytp-live")));
+    const duration = Number.isFinite(rawDur) && rawDur > 0
+      ? rawDur
       : Number.isFinite(fb.duration) && fb.duration > 0 ? fb.duration : 0;
     const playbackRate = media && Number.isFinite(media.playbackRate) && media.playbackRate > 0 ? media.playbackRate : 1.0;
     const paused = media ? Boolean(media.paused || media.ended) : fb.paused;
+    const seeking = media ? Boolean(media.seeking) : false;
 
     let title = "", artist = "";
     try {
@@ -235,13 +240,16 @@
       duration: r3(duration),
       playbackRate: r3(playbackRate),
       paused,
+      seeking,
+      seekSeq,
+      isLive,
       isAd: detectAd(host, title),
       chapters: extractChapters(host),
       pageLyrics: extractPageLyrics(cfg, trackKey, currentTime),
     };
   }
 
-  function sendSnapshot(force) {
+  function sendSnapshot(force, immediate = false) {
     try {
       if (!chrome?.runtime?.id) return;
       const now = Date.now(), snap = buildSnapshot();
@@ -251,7 +259,7 @@
       if (!force && !changed) {
         if (now - lastSendAt < (snap.paused ? PAUSED_MS : PLAYING_MS)) return;
         if (snap.paused && document.visibilityState !== "visible") return;
-      } else if (!changed && now - lastSendAt < COOLDOWN_MS) {
+      } else if (!immediate && !changed && now - lastSendAt < COOLDOWN_MS) {
         return;
       }
       lastSendAt = now; lastUrl = location.href; lastTrackKey = tk;
@@ -259,13 +267,21 @@
     } catch (_) {}
   }
 
-  const onMediaEvent = () => sendSnapshot(true);
+  const onMediaEvent = (ev) => {
+    const isSeek = ev?.type === "seeking" || ev?.type === "seeked";
+    if (isSeek) seekSeq += 1;
+    sendSnapshot(true, isSeek || ev?.type === "play" || ev?.type === "pause");
+  };
   function bindMedia(el) {
     if (trackedMedia === el) return;
     for (const ev of MEDIA_EVENTS) trackedMedia?.removeEventListener(ev, onMediaEvent);
     trackedMedia = el;
     for (const ev of MEDIA_EVENTS) trackedMedia?.addEventListener(ev, onMediaEvent, { passive: true });
   }
+
+  chrome.runtime?.onMessage?.addListener((msg) => {
+    if (msg?.type === "wacisland_force_sync") sendSnapshot(true, true);
+  });
 
   setInterval(() => {
     try {
