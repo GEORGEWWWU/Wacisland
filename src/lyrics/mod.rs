@@ -1,3 +1,4 @@
+mod browser_identify;
 pub mod http;
 pub mod lrc;
 pub mod qrc;
@@ -22,6 +23,11 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::config::{AppConfig, LyricSource, LyricSourceMode};
 use crate::logger;
+use crate::lyrics::browser_identify::{
+    build_reverse_title_only_fallback, resolve_layer1_from_browser, resolve_layer2_itunes,
+    shift_lyric_lines, verify_reverse_fallback_match, BrowserIdentifyCache, BrowserTrackContext,
+    FALLBACK_TRIGGER_SCORE,
+};
 use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
     auto_source_priority_bonus, build_track_query_inner, is_browser_app,
@@ -294,6 +300,7 @@ struct FetchJob {
     track_key: String,
     cache_key: CacheKey,
     query: Arc<TrackQuery>,
+    browser_ctx: Option<Box<BrowserTrackContext>>,
     mode: LyricSourceMode,
     manual_source: LyricSource,
     want_wbw: bool,
@@ -401,19 +408,160 @@ fn set_current_thread_low_memory_priority() {
     }
 }
 
-fn run_fetch_once(job: &FetchJob, wbw_circuits: &WbwCircuits) -> Option<SourceMatch> {
+fn run_fetch_with_query(
+    query: &Arc<TrackQuery>,
+    job: &FetchJob,
+    wbw_circuits: &WbwCircuits,
+) -> Option<SourceMatch> {
     match job.mode {
         LyricSourceMode::Auto => {
-            fetch_auto_concurrent(&job.query, job.want_wbw, &job.cancel, wbw_circuits)
+            fetch_auto_concurrent(query, job.want_wbw, &job.cancel, wbw_circuits)
         }
         LyricSourceMode::Manual => fetch_from_source(
             job.manual_source,
-            &job.query,
+            query,
             job.want_wbw && !wbw_circuits.is_source_open(job.manual_source),
             &job.cancel,
             Instant::now() + HARD_TIMEOUT,
         ),
     }
+}
+
+fn run_fetch_once(job: &FetchJob, wbw_circuits: &WbwCircuits) -> Option<SourceMatch> {
+    run_fetch_with_query(&job.query, job, wbw_circuits)
+}
+
+fn should_prefer_browser_fallback(prev: Option<&SourceMatch>, cand: &SourceMatch) -> bool {
+    match prev {
+        None => true,
+        Some(old) => {
+            cand.score >= old.score + 8 || (old.score < 75 && cand.score >= 80)
+        }
+    }
+}
+
+/// 仅在浏览器来源执行双层歌名识别与兜底，不改动原生音乐播放器任何检索/评分逻辑。
+fn run_browser_fetch_pipeline(
+    job: &FetchJob,
+    bctx: &BrowserTrackContext,
+    id_cache: &mut BrowserIdentifyCache,
+    wbw_circuits: &WbwCircuits,
+    generation: &AtomicU64,
+) -> (Option<SourceMatch>, bool) {
+    let mut fetched: Option<SourceMatch> = None;
+    let mut skip_shared_cache = false;
+    let mut tried_primary = false;
+
+    // 第一层：零扩展 UIA URL → YouTube 官方卡片/章节 或 B站多P/简介
+    if let Some(resolved) = resolve_layer1_from_browser(bctx, id_cache, &job.cancel) {
+        if !is_job_stale(job, generation) {
+            let is_official = resolved.source_tag == "YouTube Content ID";
+            let l1_query = Arc::new(build_track_query_inner(
+                !is_official,
+                &resolved.title,
+                &resolved.artist,
+                &resolved.album,
+                resolved.duration_secs,
+            ));
+            if !l1_query.clean_title.is_empty() {
+                if let Some(mut m) = run_fetch_with_query(&l1_query, job, wbw_circuits) {
+                    if let Some(ch_start) = resolved.chapter_start_secs {
+                        shift_lyric_lines(&mut m.lines, ch_start);
+                        skip_shared_cache = true;
+                    }
+                    logger::info(
+                        "LYRICS",
+                        &format!(
+                            "Browser layer1 ({}) resolved '{}' - '{}' (score={})",
+                            resolved.source_tag, resolved.title, resolved.artist, m.score
+                        ),
+                    );
+                    fetched = Some(m);
+                }
+            }
+        }
+    }
+
+    if fetched.is_none() && !is_job_stale(job, generation) {
+        tried_primary = true;
+        fetched = run_fetch_once(job, wbw_circuits);
+    }
+
+    // 第二层：仅在未命中或分数偏低时触发 iTunes 反向标准化 / 离线整串反向兜底
+    if !is_job_stale(job, generation)
+        && fetched
+            .as_ref()
+            .is_none_or(|m| m.score < FALLBACK_TRIGGER_SCORE)
+    {
+        if let Some(norm) = resolve_layer2_itunes(bctx, id_cache, &job.cancel) {
+            if !is_job_stale(job, generation) {
+                let l2_query = Arc::new(build_track_query_inner(
+                    false,
+                    &norm.title,
+                    &norm.artist,
+                    "",
+                    norm.duration_secs,
+                ));
+                if !l2_query.clean_title.is_empty() {
+                    if let Some(m) = run_fetch_with_query(&l2_query, job, wbw_circuits) {
+                        if should_prefer_browser_fallback(fetched.as_ref(), &m) {
+                            logger::info(
+                                "LYRICS",
+                                &format!(
+                                    "Browser layer2 ({}) matched '{}' - '{}' (score={})",
+                                    norm.source_tag, norm.title, norm.artist, m.score
+                                ),
+                            );
+                            fetched = Some(m);
+                            skip_shared_cache = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 若第一层未命中主查询尚未尝试，且第二层仍无解，补一次原主查询
+    if fetched.is_none() && !tried_primary && !is_job_stale(job, generation) {
+        fetched = run_fetch_once(job, wbw_circuits);
+    }
+
+    // 离线纯本地兜底：原查询含歌手（可能为未收录的搬运频道名）且仍未命中时，用去噪整串无歌手检索 + 双向核验
+    if fetched.is_none()
+        && !is_job_stale(job, generation)
+        && !job.query.clean_artist.is_empty()
+    {
+        if let Some(fb_title) = build_reverse_title_only_fallback(bctx) {
+            let fb_query = Arc::new(build_track_query_inner(
+                true,
+                &fb_title,
+                "",
+                "",
+                bctx.duration_secs,
+            ));
+            if !fb_query.clean_title.is_empty() {
+                if let Some(m) = run_fetch_with_query(&fb_query, job, wbw_circuits) {
+                    if verify_reverse_fallback_match(
+                        bctx,
+                        &m.matched_title,
+                        &m.matched_artist,
+                        m.duration_secs,
+                    ) {
+                        logger::info(
+                            "LYRICS",
+                            &format!(
+                                "Browser layer2 (离线反向核验) matched '{}' - '{}' (score={})",
+                                m.matched_title, m.matched_artist, m.score
+                            ),
+                        );
+                        fetched = Some(m);
+                    }
+                }
+            }
+        }
+    }
+
+    (fetched, skip_shared_cache)
 }
 
 pub struct LyricController {
@@ -603,12 +751,24 @@ impl LyricController {
             }
         }
 
+        let browser_ctx = is_browser.then(|| {
+            Box::new(BrowserTrackContext {
+                app_id: media.app_id.clone(),
+                raw_title: media.title.clone(),
+                raw_artist: media.artist.clone(),
+                raw_album: media.album.clone(),
+                duration_secs: media.duration_secs,
+                position_secs: media.live_position_secs(),
+            })
+        });
+
         let _ = self.cmd_tx.send(WorkerMsg::Fetch(Box::new(FetchJob {
             generation: next_gen,
             track_revision: media.track_revision,
             track_key,
             cache_key,
             query,
+            browser_ctx,
             mode: cfg.lyrics_source_mode,
             manual_source: cfg.lyrics_manual_source,
             want_wbw,
@@ -674,6 +834,7 @@ fn lyrics_worker_loop(
     notify_hwnd: Arc<Mutex<isize>>,
 ) {
     set_current_thread_low_memory_priority();
+    let mut browser_id_cache = BrowserIdentifyCache::default();
 
     loop {
         let first = match rx.recv() {
@@ -733,7 +894,17 @@ fn lyrics_worker_loop(
         }
 
         let t0 = Instant::now();
-        let mut fetched = run_fetch_once(&pending_job, &wbw_circuits);
+        let (mut fetched, skip_shared_cache) = if let Some(ref bctx) = pending_job.browser_ctx {
+            run_browser_fetch_pipeline(
+                &pending_job,
+                bctx,
+                &mut browser_id_cache,
+                &wbw_circuits,
+                &generation,
+            )
+        } else {
+            (run_fetch_once(&pending_job, &wbw_circuits), false)
+        };
         if fetched.is_none()
             && !pending_job.query.is_browser
             && !is_job_stale(&pending_job, &generation)
@@ -814,15 +985,17 @@ fn lyrics_worker_loop(
         }
 
         if let Some(ref arc) = result_arc {
-            if let Ok(mut cache) = shared_cache.lock() {
-                cache.retain(|(k, _)| k != &cache_key);
-                if cache.len() >= CACHE_CAPACITY {
-                    cache.pop_back();
+            if !skip_shared_cache {
+                if let Ok(mut cache) = shared_cache.lock() {
+                    cache.retain(|(k, _)| k != &cache_key);
+                    if cache.len() >= CACHE_CAPACITY {
+                        cache.pop_back();
+                    }
+                    cache.push_front((cache_key.clone(), Arc::clone(arc)));
                 }
-                cache.push_front((cache_key.clone(), Arc::clone(arc)));
-            }
-            if let Ok(mut neg) = shared_neg_cache.lock() {
-                negative_cache_remove(&mut neg, &cache_key);
+                if let Ok(mut neg) = shared_neg_cache.lock() {
+                    negative_cache_remove(&mut neg, &cache_key);
+                }
             }
         } else if let Ok(mut neg) = shared_neg_cache.lock() {
             negative_cache_insert(&mut neg, cache_key, Instant::now());
