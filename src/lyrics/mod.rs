@@ -1901,6 +1901,12 @@ fn advance_track_alignment(track: &LyricTrack, media_pos_secs: f64, is_playing: 
         return;
     };
     match vad.update(media_pos_secs, &frames) {
+        AlignResult::Tentative(offset) => {
+            let (z, win) = (vad.last_z_score(), vad.search_window_secs());
+            st.target_offset_secs = offset;
+            st.offset_source = Some(OffsetSource::Vad);
+            logger::info("LYRICS", &format!("Tentative WASAPI VAD: offset={:+.2}s (z={:.2}, window={:.1}..{:.1}s)", offset, z, win.0, win.1));
+        }
         AlignResult::Locked(offset) => {
             let (z, win) = (vad.last_z_score(), vad.search_window_secs());
             st.target_offset_secs = offset;
@@ -1912,6 +1918,10 @@ fn advance_track_alignment(track: &LyricTrack, media_pos_secs: f64, is_playing: 
             save_offset_record(st.video_id.as_deref(), &st.track_offset_key, offset, OffsetSource::Vad);
         }
         AlignResult::GiveUp => {
+            if st.offset_source == Some(OffsetSource::Vad) && !st.tier1_locked {
+                st.target_offset_secs = 0.0;
+                st.offset_source = None;
+            }
             st.vad_eligible = false;
             st.vad_aligner = None;
             crate::audio::set_vocal_capture_enabled(false);

@@ -25,13 +25,17 @@ const CC_MIN_INLIERS: usize = 3;
 
 const VAD_HZ: f64 = 10.0;
 const VAD_MAX_CURVE_BINS: usize = 9000;
-const VAD_MIN_OBS_FRAMES: usize = 60;
-const VAD_MIN_OVERLAP_BINS: usize = 40;
-const VAD_ZSCORE_THRESHOLD: f32 = 2.5;
-const VAD_MIN_CORRELATION: f32 = 0.25;
-const VAD_CONSISTENCY_MAX_DIFF_SECS: f64 = 0.4;
-const VAD_MIN_CONFIRM_ADVANCE_MS: u64 = 800;
-const VAD_MAX_EVAL_ATTEMPTS: u16 = 180;
+const VAD_MIN_OBS_FRAMES: usize = 140;
+const VAD_FINAL_OBS_FRAMES: usize = 280;
+const VAD_MIN_OVERLAP_BINS: usize = 100;
+const VAD_ZSCORE_THRESHOLD: f32 = 2.6;
+const VAD_FINAL_ZSCORE_THRESHOLD: f32 = 2.8;
+const VAD_MIN_CORRELATION: f32 = 0.35;
+const VAD_MIN_PEAK_MARGIN: f32 = 0.12;
+const VAD_PEAK_EXCLUSION_BINS: i32 = 30;
+const VAD_CONSISTENCY_MAX_DIFF_SECS: f64 = 0.35;
+const VAD_MIN_CONFIRM_ADVANCE_MS: u64 = 1500;
+const VAD_MAX_EVAL_ATTEMPTS: u16 = 160;
 
 pub const OFFSET_MEMORY_CAPACITY: usize = 256;
 const OFFSET_STORE_MAX_BYTES: usize = 128 * 1024;
@@ -62,6 +66,8 @@ pub struct AlignEstimate {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AlignResult {
     Pending,
+    /// 阶段一粗对齐（14~28s 窗口）：先平滑应用但不落盘，继续采集至 28s+ 精炼
+    Tentative(f64),
     Locked(f64),
     GiveUp,
 }
@@ -575,13 +581,15 @@ pub fn align_lyrics_with_cc_ransac(lines: &[LyricLine], cc: &[(f64, String)]) ->
 
 // ========================= Tier 2: WASAPI VAD 先验约束互相关 =========================
 
-/// 基于 10Hz 预期人声曲线与 WASAPI 实时人声特征的先验约束互相关对齐器
+/// 基于 10Hz 预期人声曲线与 WASAPI 实时人声特征的先验约束互相关对齐器（两阶段粗对齐→精炼锁定）
 pub struct VadAligner {
     expected_curve: Vec<f32>,
     min_lag_bins: i32,
     max_lag_bins: i32,
     first_vocal_secs: f64,
+    zero_prior_weight: f32,
     pending_candidate: Option<(f64, u64)>,
+    tentative_offset: Option<(f64, f32)>,
     locked_offset: Option<f64>,
     last_z_score: f32,
     eval_attempts: u16,
@@ -591,12 +599,19 @@ impl VadAligner {
     pub fn new(lines: &[LyricLine], browser_duration_secs: Option<f64>, cand_duration_secs: Option<f64>) -> Self {
         let (expected_curve, first_vocal_secs) = build_expected_vocal_curve(lines, cand_duration_secs);
         let (min_off, max_off) = compute_vad_search_window(browser_duration_secs, cand_duration_secs);
+        // 曲长差较小时（常见于仅片尾多几秒），给予温和零偏先验防低信噪比误拖偏
+        let zero_prior_weight = match (browser_duration_secs, cand_duration_secs) {
+            (Some(b), Some(c)) if b.is_finite() && c.is_finite() && (b - c).abs() <= 8.0 => 0.05,
+            _ => 0.02,
+        };
         Self {
             expected_curve,
             min_lag_bins: (min_off * VAD_HZ).floor() as i32,
             max_lag_bins: (max_off * VAD_HZ).ceil() as i32,
             first_vocal_secs,
+            zero_prior_weight,
             pending_candidate: None,
+            tentative_offset: None,
             locked_offset: None,
             last_z_score: 0.0,
             eval_attempts: 0,
@@ -611,7 +626,7 @@ impl VadAligner {
         self.last_z_score
     }
 
-    /// 喂入当前播放时间与 10Hz VocalFrame 切片；满足 Z-score >= 2.5 且连续两次估差 <= 0.4s 才锁定
+    /// 喂入当前播放时间与 10Hz VocalFrame 切片：14s+ 先粗对齐，28s+ 精炼锁定并防低信噪比误跳
     pub fn update(&mut self, media_pos_secs: f64, frames: &[VocalFrame]) -> AlignResult {
         if let Some(locked) = self.locked_offset {
             return AlignResult::Locked(locked);
@@ -643,26 +658,36 @@ impl VadAligner {
         }
 
         let (obs_points, music_onset) = build_observed_vocal_series(media_pos_secs, contiguous);
-        if obs_points.len() < VAD_MIN_OBS_FRAMES {
+        if obs_points.len() < VAD_MIN_OBS_FRAMES || !has_sufficient_vocal_contrast(&obs_points) {
             return AlignResult::Pending;
         }
         self.eval_attempts = self.eval_attempts.saturating_add(1);
         if self.eval_attempts > VAD_MAX_EVAL_ATTEMPTS {
             self.pending_candidate = None;
+            if let Some((off, _)) = self.tentative_offset.filter(|&(_, z)| z >= VAD_FINAL_ZSCORE_THRESHOLD) {
+                self.locked_offset = Some(off);
+                return AlignResult::Locked(off);
+            }
             return AlignResult::GiveUp;
         }
 
+        let ready_for_final = obs_points.len() >= VAD_FINAL_OBS_FRAMES;
+        let min_phrases = if ready_for_final { 2 } else { 1 };
         let mut lag_scores = Vec::with_capacity((self.max_lag_bins - self.min_lag_bins + 1).max(0) as usize);
         for lag in self.min_lag_bins..=self.max_lag_bins {
-            let Some(corr) = eval_lag_ncc(&self.expected_curve, &obs_points, lag) else { continue };
-            let prior = match music_onset {
+            let Some(corr) = eval_lag_ncc(&self.expected_curve, &obs_points, lag, VAD_MIN_OVERLAP_BINS, min_phrases) else {
+                continue;
+            };
+            let lag_secs = lag as f64 / VAD_HZ;
+            let onset_prior = match music_onset {
                 Some(onset) if self.first_vocal_secs > 1.0 => {
-                    let err = lag as f64 / VAD_HZ + onset;
-                    0.12 * (-0.5 * (err / 2.2).powi(2)).exp() as f32
+                    let err = lag_secs + onset;
+                    0.08 * (-0.5 * (err / 2.2).powi(2)).exp() as f32
                 }
                 _ => 0.0,
             };
-            lag_scores.push((lag, corr + prior, corr));
+            let zero_prior = self.zero_prior_weight * (-0.5 * (lag_secs / 1.5).powi(2)).exp() as f32;
+            lag_scores.push((lag, corr + onset_prior + zero_prior, corr));
         }
         if lag_scores.len() < 12 {
             self.pending_candidate = None;
@@ -677,12 +702,16 @@ impl VadAligner {
             .unwrap();
         let (best_lag, best_total, best_corr) = lag_scores[best_pos];
 
-        // 优先排除主峰 ±1.5s 计算背景均值与标准差
-        let bg_stats = |exclude_peak: bool| -> Option<(f64, f64)> {
+        // 排除主峰 ±3.0s 计算背景均值、标准差与最高次峰（防宽主峰肩部拉高背景并拦截周期性假峰）
+        let mut second_peak = f32::NEG_INFINITY;
+        let bg_stats = |exclude_peak: bool, second_out: &mut f32| -> Option<(f64, f64)> {
             let (mut sum, mut sq, mut n) = (0.0f64, 0.0f64, 0usize);
             for &(lag, score, _) in &lag_scores {
-                if exclude_peak && (lag - best_lag).abs() <= 15 {
+                if exclude_peak && (lag - best_lag).abs() <= VAD_PEAK_EXCLUSION_BINS {
                     continue;
+                }
+                if exclude_peak && score > *second_out {
+                    *second_out = score;
                 }
                 let s = score as f64;
                 sum += s;
@@ -694,11 +723,15 @@ impl VadAligner {
                 (m, (sq / n as f64 - m * m).max(0.0).sqrt().max(0.02))
             })
         };
-        let (mean, std_dev) = bg_stats(true).or_else(|| bg_stats(false)).unwrap_or((0.0, 0.02));
+        let (mean, std_dev) = bg_stats(true, &mut second_peak)
+            .or_else(|| bg_stats(false, &mut second_peak))
+            .unwrap_or((0.0, 0.02));
         let z_score = ((best_total as f64 - mean) / std_dev) as f32;
+        let peak_margin = if second_peak.is_finite() { best_total - second_peak } else { best_total };
         self.last_z_score = z_score;
 
-        if z_score < VAD_ZSCORE_THRESHOLD || best_corr < VAD_MIN_CORRELATION {
+        let req_z = if ready_for_final { VAD_FINAL_ZSCORE_THRESHOLD } else { VAD_ZSCORE_THRESHOLD };
+        if z_score < req_z || best_corr < VAD_MIN_CORRELATION || peak_margin < VAD_MIN_PEAK_MARGIN {
             self.pending_candidate = None;
             return AlignResult::Pending;
         }
@@ -716,10 +749,17 @@ impl VadAligner {
 
         match self.pending_candidate {
             Some((prev, _)) if (est_offset - prev).abs() <= VAD_CONSISTENCY_MAX_DIFF_SECS => {
-                let final_offset = 0.5 * (prev + est_offset);
-                self.locked_offset = Some(final_offset);
-                self.pending_candidate = None;
-                AlignResult::Locked(final_offset)
+                let avg = 0.5 * (prev + est_offset);
+                if ready_for_final {
+                    self.locked_offset = Some(avg);
+                    self.pending_candidate = None;
+                    AlignResult::Locked(avg)
+                } else {
+                    self.pending_candidate = Some((avg, latest_ts));
+                    let changed = self.tentative_offset.is_none_or(|(old, _)| (avg - old).abs() >= 0.4);
+                    self.tentative_offset = Some((avg, z_score));
+                    if changed { AlignResult::Tentative(avg) } else { AlignResult::Pending }
+                }
             }
             _ => {
                 self.pending_candidate = Some((est_offset, latest_ts));
@@ -727,6 +767,19 @@ impl VadAligner {
             }
         }
     }
+}
+
+fn has_sufficient_vocal_contrast(obs: &[(i32, f32)]) -> bool {
+    let (mut high, mut low) = (0usize, 0usize);
+    for &(_, v) in obs {
+        if v >= 0.55 {
+            high += 1;
+        } else if v <= 0.25 {
+            low += 1;
+        }
+    }
+    let n = obs.len();
+    high * 100 >= n * 15 && low * 100 >= n * 15
 }
 
 fn compute_vad_search_window(browser_dur: Option<f64>, cand_dur: Option<f64>) -> (f64, f64) {
@@ -775,9 +828,20 @@ fn build_expected_vocal_curve(lines: &[LyricLine], cand_duration_secs: Option<f6
         };
         let b0 = ((start * VAD_HZ).round() as usize).min(total_bins.saturating_sub(1));
         let b1 = ((end * VAD_HZ).round() as usize).clamp(b0 + 1, total_bins);
-        let onset_w = if b0 < 5 || curve[b0.saturating_sub(5)..b0].iter().all(|&v| v < 0.1) { 1.6 } else { 1.25 };
+        // 采用贴近真实元音包络的平滑梯形，避免句首 0.0s 尖刺造成系统性偏负滞后
+        let after_pause = b0 < 8 || curve[b0.saturating_sub(8)..b0].iter().all(|&v| v < 0.1);
+        let len = b1 - b0;
         for (off, slot) in curve[b0..b1].iter_mut().enumerate() {
-            *slot = slot.max(if off < 4 { onset_w } else { 1.0 });
+            let v = if off == 0 && len >= 4 {
+                0.55
+            } else if after_pause && (1..=4).contains(&off) {
+                1.15
+            } else if off + 1 == len && len >= 5 {
+                0.70
+            } else {
+                1.0
+            };
+            *slot = slot.max(v);
         }
     }
     (curve, first_vocal)
@@ -797,6 +861,8 @@ fn build_observed_vocal_series(media_pos_secs: f64, frames: &[VocalFrame]) -> (V
     let rms_span = (rms_sorted[rms_sorted.len() * 85 / 100] - rms_low).max(0.005);
 
     let mut raw_scores = Vec::with_capacity(frames.len());
+    let first_t_media = media_pos_secs - latest_ts.saturating_sub(frames[0].timestamp_ms) as f64 / 1000.0;
+    let covers_track_start = first_t_media <= 2.0;
     let (mut max_score, mut quiet_prefix, mut music_onset) = (0.0f32, 0usize, None);
     for f in frames {
         let t_media = media_pos_secs - latest_ts.saturating_sub(f.timestamp_ms) as f64 / 1000.0;
@@ -804,11 +870,13 @@ fn build_observed_vocal_series(media_pos_secs: f64, frames: &[VocalFrame]) -> (V
             continue;
         }
         let rms = if f.rms.is_finite() { f.rms.max(0.0) } else { 0.0 };
-        if music_onset.is_none() {
-            if rms < (rms_low + rms_span * 0.2).max(0.008) {
+        if covers_track_start && music_onset.is_none() {
+            if rms < (rms_low + rms_span * 0.15).max(0.005) {
                 quiet_prefix += 1;
-            } else if quiet_prefix >= 15 {
+            } else if quiet_prefix >= 25 {
                 music_onset = Some(t_media);
+            } else {
+                quiet_prefix = 0;
             }
         }
         let score = if rms < 0.002 {
@@ -828,28 +896,54 @@ fn build_observed_vocal_series(media_pos_secs: f64, frames: &[VocalFrame]) -> (V
     }
 
     let inv_max = 1.0 / max_score;
-    let mut prev_norm = 0.0f32;
-    let series = raw_scores
+    // 3 点对称平滑抑制瞬态鼓点尖峰，保持零相位偏移
+    let norm: Vec<(i32, f32)> = raw_scores
         .into_iter()
-        .map(|(bin, score)| {
-            let norm = (score * inv_max).clamp(0.0, 1.0);
-            let boosted = norm + (norm - prev_norm).max(0.0) * 0.45;
-            prev_norm = norm;
-            (bin, boosted)
+        .map(|(bin, s)| (bin, (s * inv_max).clamp(0.0, 1.0)))
+        .collect();
+    let series = (0..norm.len())
+        .map(|i| {
+            let prev = norm[i.saturating_sub(1)].1;
+            let cur = norm[i].1;
+            let next = norm[(i + 1).min(norm.len() - 1)].1;
+            (norm[i].0, 0.25 * prev + 0.50 * cur + 0.25 * next)
         })
         .collect();
     (series, music_onset)
 }
 
-fn eval_lag_ncc(expected: &[f32], obs: &[(i32, f32)], lag_bins: i32) -> Option<f32> {
+fn eval_lag_ncc(
+    expected: &[f32],
+    obs: &[(i32, f32)],
+    lag_bins: i32,
+    min_overlap: usize,
+    min_phrases: usize,
+) -> Option<f32> {
     let exp_len = expected.len() as i32;
-    let (mut n, mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0usize, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut n, mut in_song_n, mut active_n, mut sx, mut sy, mut sxx, mut syy, mut sxy) =
+        (0usize, 0usize, 0usize, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut phrases, mut in_phrase) = (0usize, false);
     for &(t_bin, y_val) in obs {
         let e_bin = t_bin + lag_bins;
-        if e_bin < 0 || e_bin >= exp_len {
+        if e_bin >= exp_len {
             continue;
         }
-        let (x, y) = (expected[e_bin as usize] as f64, y_val as f64);
+        // e_bin < 0 对应歌曲开始前（预期无人声 0.0），纳入统计防止负偏移丢弃前置人声制造假高峰
+        let x_f32 = if e_bin < 0 {
+            0.0
+        } else {
+            in_song_n += 1;
+            expected[e_bin as usize]
+        };
+        let active = x_f32 >= 0.45;
+        if active {
+            active_n += 1;
+            if !in_phrase {
+                phrases += 1;
+            }
+        }
+        in_phrase = active;
+        let (x, y) = (x_f32 as f64, y_val as f64);
         sx += x;
         sy += y;
         sxx += x * x;
@@ -857,7 +951,12 @@ fn eval_lag_ncc(expected: &[f32], obs: &[(i32, f32)], lag_bins: i32) -> Option<f
         sxy += x * y;
         n += 1;
     }
-    if n < VAD_MIN_OVERLAP_BINS {
+    // 要求落入曲内的有效重叠 >= min_overlap，且兼有人声与停顿，杜绝纯前奏或单句误锁
+    if in_song_n < min_overlap
+        || phrases < min_phrases
+        || active_n * 100 < n * 15
+        || (n - active_n) * 100 < n * 15
+    {
         return None;
     }
     let nf = n as f64;
@@ -1096,11 +1195,31 @@ mod tests {
                 .collect()
         };
 
+        // 开播仅 8 秒（少于最小 14 秒门槛）绝不草率锁定
+        assert_eq!(aligner.update(8.0, &build_frames(8.0)), AlignResult::Pending);
+        assert_eq!(aligner.update(10.0, &build_frames(10.0)), AlignResult::Pending);
+
+        // 28 秒以上完整多句窗口两次一致后直接精炼锁定
         assert_eq!(aligner.update(42.0, &build_frames(42.0)), AlignResult::Pending);
-        assert!(aligner.last_z_score() >= VAD_ZSCORE_THRESHOLD);
+        assert!(aligner.last_z_score() >= VAD_FINAL_ZSCORE_THRESHOLD);
         match aligner.update(44.0, &build_frames(44.0)) {
             AlignResult::Locked(off) => assert!((off - true_offset).abs() <= 0.35, "got {off}"),
             other => panic!("expected VadAligner to lock on second consistent pass, got {other:?}"),
+        }
+
+        // 两阶段流程：14~28s 仅输出 Tentative，继续推进至 28s+ 后精炼为 Locked
+        let mut two_stage = VadAligner::new(&lines, Some(72.0), Some(60.0));
+        let f_mid1 = build_frames(26.0);
+        let f_mid2 = build_frames(27.8);
+        let _ = two_stage.update(26.0, &f_mid1[100..]);
+        if let AlignResult::Tentative(off) = two_stage.update(27.8, &f_mid2[100..]) {
+            assert!((off - true_offset).abs() <= 0.8, "tentative offset too far: {off}");
+            assert!(two_stage.locked_offset.is_none());
+        }
+        assert_eq!(two_stage.update(43.0, &build_frames(43.0)), AlignResult::Pending);
+        match two_stage.update(45.0, &build_frames(45.0)) {
+            AlignResult::Locked(off) => assert!((off - true_offset).abs() <= 0.35, "got {off}"),
+            other => panic!("expected final lock after tentative stage, got {other:?}"),
         }
 
         let mut noisy = VadAligner::new(&lines, Some(72.0), Some(60.0));
