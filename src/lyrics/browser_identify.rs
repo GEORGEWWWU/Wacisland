@@ -35,6 +35,7 @@ const YOUTUBE_TIMEOUT_MS: u64 = 2400;
 const TRANSIENT_NEG_TTL: Duration = Duration::from_secs(45);
 const UIA_TIMEOUT_MS: u32 = 1500;
 const UIA_WALK_BUDGET: Duration = Duration::from_millis(150);
+const UIA_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
 const UIA_MAX_DEPTH: usize = 10;
 const UIA_MAX_NODES: usize = 128;
 const UIA_MAX_CHILDREN: usize = 24;
@@ -383,6 +384,7 @@ struct UiaState {
     uia: Option<IUIAutomation>,
     _com: Option<ComGuard>,
     init_failed: bool,
+    cooldown_until: Option<Instant>,
 }
 
 impl UiaState {
@@ -426,7 +428,9 @@ impl UiaState {
         smtc_title: &str,
         cancel: &AtomicBool,
     ) -> Option<(String, u8)> {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed)
+            || self.cooldown_until.is_some_and(|until| Instant::now() < until)
+        {
             return None;
         }
         let expected_exe = match_expected_browser_exe(app_id);
@@ -447,9 +451,10 @@ impl UiaState {
             return None;
         }
         ctx.candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let targets = select_uia_candidates(&ctx.candidates);
         let uia = self.ensure_init()?;
         let walk_deadline = Instant::now() + UIA_WALK_BUDGET;
-        for &(prio, raw_hwnd) in ctx.candidates.iter().take(3) {
+        for &(prio, raw_hwnd) in targets {
             if cancel.load(Ordering::Relaxed) || Instant::now() >= walk_deadline {
                 break;
             }
@@ -459,9 +464,14 @@ impl UiaState {
                     continue;
                 };
                 if let Some(url) = find_address_bar_url(uia, root, walk_deadline, cancel) {
+                    self.cooldown_until = None;
                     return Some((url, prio));
                 }
             }
+        }
+        // 遍历触及时间预算未命中时进入短暂冷却，避免浏览器高负载期间反复触发 UIA
+        if !cancel.load(Ordering::Relaxed) && Instant::now() >= walk_deadline {
+            self.cooldown_until = Some(Instant::now() + UIA_TIMEOUT_COOLDOWN);
         }
         None
     }
@@ -612,18 +622,59 @@ fn process_matches_browser(pid: u32, expected_exe: &str) -> bool {
     }
 }
 
+/// 纯 Win32 窗口标题白名单预过滤：仅放行 YouTube 视频页（排除 YTM/首页）与 B站视频页（排除直播间/首页），
+/// 避免在 Twitch、B站直播或普通网页上调用 UIA 唤醒 Chromium 内部无障碍树导致卡顿或崩溃。
+fn is_supported_media_window_title(raw_title: &str) -> bool {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains(" - youtube music") {
+        return false;
+    }
+    if lower.contains(" - youtube") {
+        return true;
+    }
+    if lower.contains("哔哩哔哩直播")
+        || lower.contains("嗶哩嗶哩直播")
+        || lower.contains("bilibili直播")
+        || lower.contains("live.bilibili")
+        || lower.contains("干杯~-bilibili")
+        || lower.contains("干杯~ - bilibili")
+    {
+        return false;
+    }
+    lower.contains("_bilibili")
+        || lower.contains("哔哩哔哩_bilibili")
+        || lower.contains("嗶哩嗶哩_bilibili")
+        || lower.contains("- bilibili")
+}
+
+/// 收紧 UIA 探测窗口范围：存在标题直接命中（prio=3）时仅查匹配窗口，否则最多查 1 个最高优先目标窗口。
+fn select_uia_candidates(sorted_candidates: &[(u8, isize)]) -> &[(u8, isize)] {
+    let Some(&(top_prio, _)) = sorted_candidates.first() else {
+        return &[];
+    };
+    if top_prio >= 3 {
+        let hit_count = sorted_candidates
+            .iter()
+            .take_while(|&&(p, _)| p >= 3)
+            .count()
+            .min(2);
+        &sorted_candidates[..hit_count]
+    } else {
+        &sorted_candidates[..1]
+    }
+}
+
 unsafe extern "system" fn enum_browser_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut EnumCtx);
-    if !IsWindowVisible(hwnd).as_bool() {
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return BOOL(1);
     }
-    // 先查窗口标题长度，跳过无标题辅助窗口后再 OpenProcess
+    // 先查窗口标题并按支持平台白名单预过滤，跳过非目标窗口后再 OpenProcess，避免无故触发 UIA
     if GetWindowTextLengthW(hwnd) <= 0 {
-        return BOOL(1);
-    }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if !process_matches_browser(pid, ctx.expected_exe) {
         return BOOL(1);
     }
     let mut tbuf = [0u16; 256];
@@ -631,17 +682,23 @@ unsafe extern "system" fn enum_browser_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     if tlen <= 0 {
         return BOOL(1);
     }
-    let win_norm = normalize_token(&String::from_utf16_lossy(&tbuf[..tlen as usize]));
-    let iconic = IsIconic(hwnd).as_bool();
+    let win_title = String::from_utf16_lossy(&tbuf[..tlen as usize]);
+    if !is_supported_media_window_title(&win_title) {
+        return BOOL(1);
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if !process_matches_browser(pid, ctx.expected_exe) {
+        return BOOL(1);
+    }
+    let win_norm = normalize_token(&win_title);
     let title_hit = !ctx.title_hint.is_empty() && token_hits(&win_norm, &ctx.title_hint);
     let prio = if title_hit {
-        if iconic { 1 } else { 3 }
-    } else if !iconic && hwnd.0 as isize == ctx.fg_hwnd {
+        3
+    } else if hwnd.0 as isize == ctx.fg_hwnd {
         2
-    } else if !iconic {
-        1
     } else {
-        0
+        1
     };
     ctx.candidates.push((prio, hwnd.0 as isize));
     BOOL(1)
@@ -1922,5 +1979,28 @@ mod tests {
         let u16: Vec<u16> = "C:\\Program Files\\Arc\\Arc.exe".encode_utf16().collect();
         assert!(utf16_basename_eq_ascii_lower(&u16, "arc.exe"));
         assert!(!utf16_basename_eq_ascii_lower(&u16, "chrome.exe"));
+    }
+
+    #[test]
+    fn uia_window_title_whitelist_and_candidate_narrowing() {
+        // 支持的 YouTube / B站视频页窗口放行（含“直播录像”普通视频）
+        assert!(is_supported_media_window_title("周杰伦 晴天 - YouTube - Google Chrome"));
+        assert!(is_supported_media_window_title("(2) YOASOBI アイドル - YouTube — Mozilla Firefox"));
+        assert!(is_supported_media_window_title("某歌手演唱会直播录像_哔哩哔哩_bilibili - Google Chrome"));
+        assert!(is_supported_media_window_title("【4K】晴天_嗶哩嗶哩_bilibili - Microsoft Edge"));
+
+        // 排除 YTM、YouTube 首页、B站直播间/首页、Twitch 及普通网页，彻底避免误触 UIA
+        assert!(!is_supported_media_window_title("晴天 - YouTube Music - Google Chrome"));
+        assert!(!is_supported_media_window_title("YouTube - Google Chrome"));
+        assert!(!is_supported_media_window_title("某主播的房间 - 哔哩哔哩直播，二次元弹幕直播平台 - Google Chrome"));
+        assert!(!is_supported_media_window_title("哔哩哔哩 (゜-゜)つロ 干杯~-bilibili - Google Chrome"));
+        assert!(!is_supported_media_window_title("Faker - Twitch - Google Chrome"));
+        assert!(!is_supported_media_window_title("Spotify - Web Player - Google Chrome"));
+
+        // 有 prio=3 命中时绝不扫描其他非匹配窗口；无 prio=3 时最多查 1 个窗口
+        assert_eq!(select_uia_candidates(&[(3, 10), (2, 20), (1, 30)]), &[(3, 10)]);
+        assert_eq!(select_uia_candidates(&[(3, 10), (3, 11), (3, 12)]), &[(3, 10), (3, 11)]);
+        assert_eq!(select_uia_candidates(&[(2, 20), (1, 30), (1, 40)]), &[(2, 20)]);
+        assert_eq!(select_uia_candidates(&[]), &[]);
     }
 }
