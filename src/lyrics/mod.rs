@@ -872,7 +872,7 @@ fn fetch_auto_concurrent(
         hard_deadline,
         wbw_circuits,
     );
-    pick_best_auto_match_with_wbw(fallback_results, want_wbw)
+    pick_best_auto_match(fallback_results)
 }
 
 struct InFlightSlotGuard;

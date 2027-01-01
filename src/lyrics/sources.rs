@@ -669,9 +669,12 @@ fn extract_qrc_lyric_content(raw: &str) -> Cow<'_, str> {
             let mut chars = raw[pos + 13..].chars();
             let quote = chars.next().filter(|&c| c == '"' || c == '\'')?;
             let val = chars.as_str();
-            Some(&val[..val.find(quote)?])
+            let close = if quote == '"' { "\"/>" } else { "'/>" };
+            let end = val.find(close).or_else(|| val.find(quote))?;
+            Some(&val[..end])
         })
-        .unwrap_or(raw);
+        .unwrap_or(raw)
+        .trim_start_matches('\u{FEFF}');
     unescape_lrc_entities(body)
 }
 
@@ -1760,8 +1763,6 @@ mod tests {
 
     #[test]
     fn vkeys_validation_and_cooldown_guard() {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         VKEYS_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
         let mut failed = false;
         // 合法空 JSON 或顶层类型不符（如 null）均不触发冷却；非法 HTML 劫持触发失败与冷却
@@ -1783,13 +1784,14 @@ mod tests {
         assert_eq!(extract_xml_cdata(xml, "content"), Some("MAIN"));
         assert_eq!(extract_xml_cdata(xml, "contentts"), None);
         assert_eq!(extract_xml_cdata("<lyric><contentts/><contentroma><![CDATA[R]]></contentroma></lyric>", "contentts"), None);
-        // QRC XML 外壳剥离 + &#10;/&lt;/&gt; 反转义后再解析逐字行
-        let qrc_xml = "<QrcInfos><Lyric_1 LyricType=\"1\" LyricContent=\"[0,1000]A(0,500)B(500,500)&#10;[1000,1000]&lt;C&gt;(1000,500)D(1500,500)\"/></QrcInfos>";
+        // QRC XML 外壳剥离（含裸双引号）+ &#10;/&lt;/&gt; 反转义 + 无外壳 BOM 剥离
+        let qrc_xml = "<QrcInfos><Lyric_1 LyricType=\"1\" LyricContent=\"[ti:Song \"Live\"]&#10;[0,1000]A\"B\"(0,500)C(500,500)&#10;[1000,1000]&lt;D&gt;(1000,500)E(1500,500)\"/></QrcInfos>";
         let lines = parse_qq_yrc(&extract_qrc_lyric_content(qrc_xml));
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].text, "AB");
-        assert_eq!(lines[1].text, "<C>D");
+        assert_eq!(lines[0].text, "A\"B\"C");
+        assert_eq!(lines[1].text, "<D>E");
         assert_eq!(lines[1].words.len(), 2);
+        assert_eq!(parse_qq_yrc(&extract_qrc_lyric_content("\u{FEFF}[0,1000]X(0,500)Y(500,500)")).len(), 1);
     }
 
     #[test]
