@@ -3077,9 +3077,11 @@ impl SettingsWindow {
                                 outcome.folder_opened
                             ),
                         );
-                        self.browser_ext_status =
-                            "已复制路径并打开扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径"
-                                .to_string();
+                        self.browser_ext_status = browser_extension_install_status(
+                            outcome.browser_opened,
+                            outcome.clipboard_copied,
+                        )
+                        .to_string();
                     }
                     Err(err) => {
                         logger::warn("SETTINGS", &format!("Browser extension install failed: {err}"));
@@ -5389,62 +5391,48 @@ impl SettingsWindow {
             }
             lidx += 1.0;
 
-            let lr4 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, lr4, IconKind::Sparkles,
-                "浏览器歌词自动对齐",
-                "针对浏览器视频自动智能匹配与声学对齐歌词",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-            );
-            let lt4 = Rect { x: lr4.x + lr4.w - 78.0, y: lr4.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-            push_zone_clipped(&mut self.zones, ControlId::ToggleBrowserLyricsAutoAlign, lt4);
-            draw_toggle(
-                &self.dc, lt4, cfg.browser_lyrics_auto_align,
-                self.hovered == Some(ControlId::ToggleBrowserLyricsAutoAlign), theme,
-            );
-            self.push_reset_btn_clipped(lr4, ResetField::BrowserLyricsAutoAlign, cfg, theme, view_top);
-            lidx += 1.0;
-
-            let lr5 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, lr5, IconKind::Globe,
-                "浏览器网址增强（SponsorBlock / 字幕锚定）",
-                "切歌时单次读取浏览器网址，用于跳过非音乐片段与字幕锚定",
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-            );
-            let lt5 = Rect { x: lr5.x + lr5.w - 78.0, y: lr5.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-            push_zone_clipped(&mut self.zones, ControlId::ToggleBrowserUiaUrlProbe, lt5);
-            draw_toggle(
-                &self.dc, lt5, cfg.browser_uia_url_probe,
-                self.hovered == Some(ControlId::ToggleBrowserUiaUrlProbe), theme,
-            );
-            self.push_reset_btn_clipped(lr5, ResetField::BrowserUiaUrlProbe, cfg, theme, view_top);
-            lidx += 1.0;
-
-            let lr6 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
-            let bridge_connected =
-                cfg.browser_bridge_enabled && crate::lyrics::is_browser_bridge_connected();
-            let bridge_sub = if bridge_connected {
+            let bridge_sub = if cfg.browser_bridge_enabled && crate::lyrics::is_browser_bridge_connected() {
                 "状态：已连接 · 正在同步浏览器精准进度"
             } else if cfg.browser_bridge_enabled {
                 "状态：未连接 · 请安装扩展并在浏览器播放媒体"
             } else {
                 "状态：未连接 · 关闭时零后台开销"
             };
-            draw_setting_row_header(
-                &self.dc, &mut self.svg, lr6, IconKind::Network,
-                "浏览器扩展精准同步",
-                bridge_sub,
-                theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0,
-            );
-            let lt6 = Rect { x: lr6.x + lr6.w - 78.0, y: lr6.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
-            push_zone_clipped(&mut self.zones, ControlId::ToggleBrowserBridgeEnabled, lt6);
-            draw_toggle(
-                &self.dc, lt6, cfg.browser_bridge_enabled,
-                self.hovered == Some(ControlId::ToggleBrowserBridgeEnabled), theme,
-            );
-            self.push_reset_btn_clipped(lr6, ResetField::BrowserBridgeEnabled, cfg, theme, view_top);
-            lidx += 1.0;
+            let browser_toggles = [
+                (
+                    IconKind::Sparkles,
+                    "浏览器歌词自动对齐",
+                    "针对浏览器视频自动智能匹配与声学对齐歌词",
+                    ControlId::ToggleBrowserLyricsAutoAlign,
+                    cfg.browser_lyrics_auto_align,
+                    ResetField::BrowserLyricsAutoAlign,
+                ),
+                (
+                    IconKind::Globe,
+                    "浏览器网址增强（SponsorBlock / 字幕锚定）",
+                    "切歌时单次读取浏览器网址，用于跳过非音乐片段与字幕锚定",
+                    ControlId::ToggleBrowserUiaUrlProbe,
+                    cfg.browser_uia_url_probe,
+                    ResetField::BrowserUiaUrlProbe,
+                ),
+                (
+                    IconKind::Network,
+                    "浏览器扩展精准同步",
+                    bridge_sub,
+                    ControlId::ToggleBrowserBridgeEnabled,
+                    cfg.browser_bridge_enabled,
+                    ResetField::BrowserBridgeEnabled,
+                ),
+            ];
+            for (icon, title, sub, cid, on, reset_field) in browser_toggles {
+                let row = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+                draw_setting_row_header(&self.dc, &mut self.svg, row, icon, title, sub, theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0);
+                let toggle_r = Rect { x: row.x + row.w - 78.0, y: row.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+                push_zone_clipped(&mut self.zones, cid, toggle_r);
+                draw_toggle(&self.dc, toggle_r, on, self.hovered == Some(cid), theme);
+                self.push_reset_btn_clipped(row, reset_field, cfg, theme, view_top);
+                lidx += 1.0;
+            }
 
             let lr7 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
             let ext_sub = if self.browser_ext_status.is_empty() {
@@ -5452,16 +5440,10 @@ impl SettingsWindow {
             } else {
                 self.browser_ext_status.as_str()
             };
-            let btn_ext = Rect {
-                x: lr7.x + lr7.w - 110.0,
-                y: lr7.y + (row_h - 26.0) * 0.5,
-                w: 96.0,
-                h: 26.0,
-            };
+            let btn_ext = Rect { x: lr7.x + lr7.w - 110.0, y: lr7.y + (row_h - 26.0) * 0.5, w: 96.0, h: 26.0 };
             draw_setting_row_header(
                 &self.dc, &mut self.svg, lr7, IconKind::Update,
-                "一键安装浏览器扩展",
-                ext_sub,
+                "一键安装浏览器扩展", ext_sub,
                 theme, &self.fmt_row_title, &self.fmt_row_sub,
                 lr7.x + lr7.w - btn_ext.x + 12.0,
             );
@@ -9728,6 +9710,15 @@ fn resolve_dynamic_choice_label(
     }
 }
 
+fn browser_extension_install_status(browser_opened: bool, clipboard_copied: bool) -> &'static str {
+    match (browser_opened, clipboard_copied) {
+        (true, true) => "已复制路径并打开扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径",
+        (true, false) => "已打开扩展页（路径未复制）：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录",
+        (false, true) => "已复制路径，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径",
+        (false, false) => "已生成扩展，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录",
+    }
+}
+
 fn dynamic_choice_selected_index(choices: &[(String, String)], selected_id: &str) -> usize {
     if selected_id.is_empty() {
         0
@@ -10000,6 +9991,53 @@ mod tests {
             dynamic_choice_selected_index(&choices, "missing:id"),
             usize::MAX
         );
+    }
+
+    #[test]
+    fn browser_extension_install_status_covers_open_and_copy_outcomes() {
+        let both = browser_extension_install_status(true, true);
+        let open_only = browser_extension_install_status(true, false);
+        let copy_only = browser_extension_install_status(false, true);
+        let neither = browser_extension_install_status(false, false);
+
+        assert!(both.contains("已复制路径并打开扩展页") && both.contains("粘贴路径"));
+        assert!(open_only.contains("已打开扩展页") && open_only.contains("路径未复制") && open_only.contains("选择扩展目录"));
+        assert!(copy_only.contains("已复制路径") && copy_only.contains("手动打开浏览器扩展页") && copy_only.contains("粘贴路径"));
+        assert!(neither.contains("已生成扩展") && neither.contains("手动打开浏览器扩展页") && neither.contains("选择扩展目录"));
+
+        // 校验全部 4 种状态均具备英文 DICT 词条，且简/繁/英在设置列副标题实际可用宽度内均不发生截断
+        // 直接以 DirectWrite 创建默认/最大字号格式，避免改动全局字体状态导致并行单测竞态
+        let gpu = GpuContext::new().expect("GpuContext init");
+        let content_x = RAIL_INSET + RAIL_W + 20.0;
+        let content_w = SETTINGS_W_DIP - content_x - 20.0;
+        let tw = (content_w - 46.0 - 122.0).max(80.0);
+        for font_size in [11.7f32, 11.85f32] {
+            let fmt_sub = unsafe {
+                gpu.dwrite_factory
+                    .CreateTextFormat(
+                        w!("Microsoft YaHei UI"),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_FONT_STYLE_NORMAL,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_FONT_STRETCH_NORMAL,
+                        font_size,
+                        w!("zh-CN"),
+                    )
+                    .expect("CreateTextFormat")
+            };
+            for raw in [both, open_only, copy_only, neither] {
+                let en = crate::i18n::lookup_en(raw)
+                    .unwrap_or_else(|| panic!("missing EN i18n DICT entry for {raw:?}"));
+                let tw_text = crate::i18n::to_zh_tw(raw);
+                for (lang, txt) in [("zh-CN", raw), ("zh-TW", tw_text.as_ref()), ("en-US", en)] {
+                    let w = measure_single_line_width(&gpu.dwrite_factory, txt, &fmt_sub);
+                    assert!(
+                        w <= tw,
+                        "font_size={font_size} lang={lang}: width {w:.1} exceeds subtitle width {tw:.1} for {txt:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

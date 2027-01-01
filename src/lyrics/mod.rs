@@ -38,7 +38,7 @@ use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
     auto_source_priority_bonus, build_track_query_with_media, cross_source_consensus_bonuses,
     is_browser_app, is_eligible_for_lyrics_with_media, is_non_song_duration, source_tiebreak_rank,
-    TrackQuery,
+    to_simplified_chinese, TrackQuery,
 };
 use crate::lyrics::sources::{fetch_from_source, SourceMatch};
 use crate::smtc::MediaSnapshot;
@@ -72,42 +72,32 @@ const AUTO_OFFSET_SLEW_RATE_PER_SEC: f64 = 2.5;
 static GLOBAL_BRIDGE: OnceLock<Mutex<BrowserBridgeServer>> = OnceLock::new();
 static FALLBACK_BRIDGE_TOKEN: OnceLock<String> = OnceLock::new();
 static GLOBAL_OFFSET_STORE: OnceLock<Mutex<OffsetMemoryStore>> = OnceLock::new();
+static OFFSET_SAVE_DIRTY: AtomicBool = AtomicBool::new(false);
+static OFFSET_SAVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// 按当前配置同步本地 Browser Bridge 启停（未启用且从未启动时保持零开销）
 pub fn sync_browser_bridge_config(enabled: bool, port: u16, token: &str) {
     if !enabled && GLOBAL_BRIDGE.get().is_none() {
         return;
     }
-    let srv = GLOBAL_BRIDGE.get_or_init(|| Mutex::new(BrowserBridgeServer::new()));
-    if let Ok(mut guard) = srv.lock() {
-        if enabled {
+    if let Ok(mut guard) = GLOBAL_BRIDGE.get_or_init(|| Mutex::new(BrowserBridgeServer::new())).lock() {
+        let tok = if enabled {
             let trimmed = token.trim();
-            let effective_token = if trimmed.is_empty() {
-                FALLBACK_BRIDGE_TOKEN
-                    .get_or_init(|| ensure_bridge_token(""))
-                    .as_str()
-            } else {
-                trimmed
-            };
-            guard.set_enabled(true, port, effective_token);
+            if trimmed.is_empty() { FALLBACK_BRIDGE_TOKEN.get_or_init(|| ensure_bridge_token("")).as_str() } else { trimmed }
         } else {
-            guard.set_enabled(false, port, "");
-        }
+            ""
+        };
+        guard.set_enabled(enabled, port, tok);
     }
 }
 
 /// 查询本地 Browser Bridge 最近 8 秒内是否收到扩展心跳
 pub fn is_browser_bridge_connected() -> bool {
-    GLOBAL_BRIDGE
-        .get()
-        .and_then(|srv| srv.lock().ok().map(|g| g.is_connected()))
-        .unwrap_or(false)
+    GLOBAL_BRIDGE.get().and_then(|s| s.lock().ok().map(|g| g.is_connected())).unwrap_or(false)
 }
 
 fn latest_fresh_bridge_snapshot(max_age: Duration) -> Option<BrowserBridgeSnapshot> {
-    GLOBAL_BRIDGE
-        .get()
-        .and_then(|srv| srv.lock().ok().and_then(|g| g.latest_fresh_snapshot(max_age)))
+    GLOBAL_BRIDGE.get().and_then(|s| s.lock().ok().and_then(|g| g.latest_fresh_snapshot(max_age)))
 }
 
 fn offset_store() -> &'static Mutex<OffsetMemoryStore> {
@@ -116,54 +106,57 @@ fn offset_store() -> &'static Mutex<OffsetMemoryStore> {
 
 fn lookup_saved_offset(video_id: Option<&str>, track_offset_key: &str) -> Option<(f64, OffsetSource)> {
     let mut store = offset_store().lock().ok()?;
-    if let Some(vid) = video_id {
-        let vk = make_video_offset_key(vid);
-        if let Some(rec) = store.get(&vk) {
-            return Some((rec.offset_secs, rec.source));
-        }
-    }
-    store
-        .get(track_offset_key)
+    video_id
+        .and_then(|vid| store.get(&make_video_offset_key(vid)))
+        .or_else(|| store.get(track_offset_key))
         .map(|rec| (rec.offset_secs, rec.source))
 }
 
-fn save_offset_record(
-    video_id: Option<String>,
-    track_offset_key: String,
-    offset_secs: f64,
-    source: OffsetSource,
-) {
+/// 同步更新内存偏移 LRU，并以单线程合并节流方式原子落盘（杜绝连点微调无限起线程）
+fn save_offset_record(video_id: Option<&str>, track_offset_key: &str, offset_secs: f64, source: OffsetSource) {
     if !offset_secs.is_finite() {
         return;
     }
     let clamped = offset_secs.clamp(-180.0, 180.0);
     if let Ok(mut store) = offset_store().lock() {
-        if let Some(ref vid) = video_id {
-            if !vid.is_empty() {
-                store.put(&make_video_offset_key(vid), clamped, source);
-            }
+        if let Some(vid) = video_id.filter(|v| !v.is_empty()) {
+            store.put(&make_video_offset_key(vid), clamped, source);
         }
         if !track_offset_key.is_empty() {
-            store.put(&track_offset_key, clamped, source);
-        }
-        if !cfg!(test) {
-            store.save_default();
+            store.put(track_offset_key, clamped, source);
         }
     }
-}
-
-fn save_offset_record_async(
-    video_id: Option<String>,
-    track_offset_key: String,
-    offset_secs: f64,
-    source: OffsetSource,
-) {
-    let _ = thread::Builder::new()
+    if cfg!(test) {
+        return;
+    }
+    OFFSET_SAVE_DIRTY.store(true, Ordering::Release);
+    if OFFSET_SAVE_RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    if thread::Builder::new()
         .name("wacisland-lrc-save".into())
         .stack_size(256 * 1024)
-        .spawn(move || {
-            save_offset_record(video_id, track_offset_key, offset_secs, source);
-        });
+        .spawn(|| {
+            loop {
+                OFFSET_SAVE_DIRTY.store(false, Ordering::Release);
+                let snapshot = offset_store().lock().ok().map(|s| s.clone());
+                if let Some(store) = snapshot {
+                    store.save_default();
+                }
+                if !OFFSET_SAVE_DIRTY.load(Ordering::Acquire) {
+                    OFFSET_SAVE_RUNNING.store(false, Ordering::Release);
+                    if !OFFSET_SAVE_DIRTY.load(Ordering::Acquire)
+                        || OFFSET_SAVE_RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .is_err()
+    {
+        OFFSET_SAVE_RUNNING.store(false, Ordering::Release);
+    }
 }
 
 fn page_lyrics_to_lines(page_lyrics: &[(f64, String)]) -> Vec<LyricLine> {
@@ -171,10 +164,7 @@ fn page_lyrics_to_lines(page_lyrics: &[(f64, String)]) -> Vec<LyricLine> {
         .iter()
         .filter_map(|(t, text)| {
             let trimmed = text.trim();
-            if !t.is_finite() || *t < 0.0 || trimmed.is_empty() {
-                return None;
-            }
-            Some(LyricLine {
+            (t.is_finite() && *t >= 0.0 && !trimmed.is_empty()).then(|| LyricLine {
                 time_secs: *t,
                 text: trimmed.to_string(),
                 explicit_interlude_after: false,
@@ -188,29 +178,47 @@ fn page_lyrics_to_lines(page_lyrics: &[(f64, String)]) -> Vec<LyricLine> {
     lines
 }
 
-fn bridge_snapshot_matches_media(snap: &BrowserBridgeSnapshot, media: &MediaSnapshot) -> bool {
+fn normalize_match_title(raw: &str) -> String {
+    to_simplified_chinese(raw.trim())
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn bridge_snapshot_matches_track(snap: &BrowserBridgeSnapshot, title: &str, duration_secs: f64) -> bool {
     if snap.is_ad || !snap.current_time.is_finite() || snap.current_time < 0.0 {
         return false;
     }
-    if media.duration_secs > 1.0 && snap.duration > 1.0 {
-        if (media.duration_secs - snap.duration).abs() > 6.0 {
-            return false;
-        }
+    if duration_secs > 1.0 && snap.duration > 1.0 && (duration_secs - snap.duration).abs() > 6.0 {
+        return false;
     }
-    let mt = media.title.trim();
-    let st = snap.title.trim();
-    if !mt.is_empty() && !st.is_empty() {
-        let ml = mt.to_lowercase();
-        let sl = st.to_lowercase();
-        if !ml.contains(&sl) && !sl.contains(&ml) {
-            let m_head: String = ml.chars().filter(|c| c.is_alphanumeric()).take(8).collect();
-            let s_head: String = sl.chars().filter(|c| c.is_alphanumeric()).take(8).collect();
-            if !m_head.is_empty() && !s_head.is_empty() && !sl.contains(&m_head) && !ml.contains(&s_head) {
-                return false;
-            }
-        }
+    let (mt, st) = (title.trim(), snap.title.trim());
+    if mt.is_empty() || st.is_empty() {
+        return true;
     }
-    true
+    let (mn, sn) = (normalize_match_title(mt), normalize_match_title(st));
+    if mn.is_empty() || sn.is_empty() {
+        return mt.to_lowercase() == st.to_lowercase();
+    }
+    if mn == sn {
+        return true;
+    }
+    if mn.chars().count() < 2 || sn.chars().count() < 2 {
+        return false;
+    }
+    if mn.contains(&sn) || sn.contains(&mn) {
+        return true;
+    }
+    // 兼容 "歌手 - 歌名" 与 "歌名 - 歌手" 词序对调或括号后缀差异
+    const SEPS: &[char] = &['-', '–', '—', '|', '｜', '/', '(', ')', '（', '）', '[', ']', '【', '】', '《', '》'];
+    let has_seg_hit = |src: &str, other: &str| {
+        src.split(SEPS).any(|seg| {
+            let n = normalize_match_title(seg);
+            n.chars().count() >= 2 && other.contains(&n)
+        })
+    };
+    has_seg_hit(mt, &sn) || has_seg_hit(st, &mn)
 }
 
 pub(crate) struct TrackAlignState {
@@ -228,31 +236,21 @@ pub(crate) struct TrackAlignState {
 
 impl std::fmt::Debug for TrackAlignState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TrackAlignState")
-            .field("auto_offset_secs", &self.auto_offset_secs)
-            .field("target_offset_secs", &self.target_offset_secs)
-            .field("offset_source", &self.offset_source)
-            .field("skip_segments", &self.skip_segments.len())
-            .field("video_id", &self.video_id)
-            .field("tier1_locked", &self.tier1_locked)
-            .field("vad_eligible", &self.vad_eligible)
-            .finish()
+        write!(
+            f,
+            "TrackAlignState(off={:.2}->{:.2}, src={:?}, skips={}, locked={}, vad={})",
+            self.auto_offset_secs, self.target_offset_secs, self.offset_source,
+            self.skip_segments.len(), self.tier1_locked, self.vad_eligible
+        )
     }
 }
 
 impl TrackAlignState {
     fn new(track_offset_key: String, video_id: Option<String>) -> Self {
         Self {
-            auto_offset_secs: 0.0,
-            target_offset_secs: 0.0,
-            offset_source: None,
-            skip_segments: Vec::new(),
-            video_id,
-            track_offset_key,
-            tier1_locked: false,
-            vad_eligible: false,
-            vad_aligner: None,
-            last_vad_tick: None,
+            auto_offset_secs: 0.0, target_offset_secs: 0.0, offset_source: None,
+            skip_segments: Vec::new(), video_id, track_offset_key,
+            tier1_locked: false, vad_eligible: false, vad_aligner: None, last_vad_tick: None,
         }
     }
 }
@@ -786,19 +784,22 @@ impl LyricController {
             if let Some(track) = self.current_track() {
                 if let Some(ref align) = track.align {
                     if let Ok(mut st) = align.lock() {
-                        let total_offset = st.auto_offset_secs + cfg.lyrics_offset_secs as f64;
-                        st.target_offset_secs = st.auto_offset_secs;
-                        st.offset_source = Some(OffsetSource::Manual);
-                        st.tier1_locked = true;
-                        st.vad_eligible = false;
-                        st.vad_aligner = None;
-                        crate::audio::set_vocal_capture_enabled(false);
-                        save_offset_record_async(
-                            st.video_id.clone(),
-                            st.track_offset_key.clone(),
-                            total_offset,
-                            OffsetSource::Manual,
-                        );
+                        // 若当前依赖 SponsorBlock 区间跳段，则不写为常数 Manual 记忆以免下次覆盖跳段
+                        if st.skip_segments.is_empty() {
+                            let total_offset = st.auto_offset_secs + cfg.lyrics_offset_secs as f64;
+                            st.target_offset_secs = st.auto_offset_secs;
+                            st.offset_source = Some(OffsetSource::Manual);
+                            st.tier1_locked = true;
+                            st.vad_eligible = false;
+                            st.vad_aligner = None;
+                            crate::audio::set_vocal_capture_enabled(false);
+                            save_offset_record(
+                                st.video_id.as_deref(),
+                                &st.track_offset_key,
+                                total_offset,
+                                OffsetSource::Manual,
+                            );
+                        }
                     }
                 }
             }
@@ -835,8 +836,8 @@ impl LyricController {
 
         // 浏览器插播短广告保护：20 秒内保留上一首歌词与对齐状态，避免被广告洗掉
         if is_browser {
-            let bridge_is_ad = latest_fresh_bridge_snapshot(BRIDGE_CONNECTED_TTL)
-                .is_some_and(|snap| snap.is_ad);
+            let bridge_is_ad = latest_fresh_bridge_snapshot(BRIDGE_TIMELINE_MAX_AGE)
+                .is_some_and(|snap| snap.is_ad && !snap.paused);
             if media.is_likely_browser_ad() || bridge_is_ad {
                 let now = Instant::now();
                 let within_shield = if let Ok(mut since) = self.ad_shield_since.lock() {
@@ -1167,7 +1168,7 @@ fn lyrics_worker_loop(
                 score: m.score,
                 lines: Arc::from(m.lines),
                 duration_secs: m.duration_secs,
-                align: align_state.clone(),
+                align: None,
             }))
         } else if let Some(ref ctx) = browser_ctx {
             let fallback_lines = page_lyrics_to_lines(&ctx.page_lyrics);
@@ -1245,12 +1246,18 @@ fn lyrics_worker_loop(
             negative_cache_insert(&mut neg, cache_key, Instant::now());
         }
 
-        if commit_if_current(&current, &generation, pending_job.generation, result_arc.clone()) {
+        let active_track = if from_bridge_fallback {
+            result_arc
+        } else {
+            result_arc.map(|base| attach_align_state(base, align_state.clone()))
+        };
+
+        if commit_if_current(&current, &generation, pending_job.generation, active_track.clone()) {
             post_lyrics_updated(&notify_hwnd);
         }
 
         if !from_bridge_fallback {
-            if let (Some(track), Some(ctx), Some(state)) = (result_arc, browser_ctx.take(), align_state) {
+            if let (Some(track), Some(ctx), Some(state)) = (active_track, browser_ctx.take(), align_state) {
                 run_browser_background_align(&pending_job, &track, &ctx, &state, &generation, &notify_hwnd);
             }
         }
@@ -1268,67 +1275,41 @@ fn collect_browser_align_context(job: &FetchJob) -> BrowserAlignContext {
     let mut bridge_duration_secs = None;
     let mut page_lyrics = Vec::new();
 
-    if let Some(snap) = latest_fresh_bridge_snapshot(BRIDGE_CONNECTED_TTL) {
-        if !snap.is_ad {
-            if snap.duration.is_finite() && snap.duration > 5.0 {
-                bridge_duration_secs = Some(snap.duration);
-            }
-            if snap.video_id.as_deref().is_some_and(|v| !v.is_empty()) {
-                video_id = snap.video_id;
-            }
-            if !snap.page_lyrics.is_empty() {
-                page_lyrics = snap.page_lyrics;
-            }
+    // 校验 Bridge 快照与当前任务曲目匹配，避免其他标签页或切歌残留快照污染新曲
+    if let Some(snap) = latest_fresh_bridge_snapshot(BRIDGE_CONNECTED_TTL)
+        .filter(|s| bridge_snapshot_matches_track(s, &job.query.clean_title, job.query.duration_secs))
+    {
+        if snap.duration.is_finite() && snap.duration > 5.0 {
+            bridge_duration_secs = Some(snap.duration);
         }
+        video_id = snap.video_id.filter(|v| !v.is_empty());
+        page_lyrics = snap.page_lyrics;
     }
 
     if video_id.is_none() && job.browser_uia_probe && !job.cancel.load(Ordering::Relaxed) {
         if let Some(ctx) = probe_active_browser_url(&job.app_id) {
-            logger::info(
-                "LYRICS",
-                &format!(
-                    "UIA browser probe matched domain={} video_id={:?}",
-                    ctx.domain, ctx.youtube_video_id
-                ),
-            );
+            logger::info("LYRICS", &format!("UIA browser probe matched domain={} video_id={:?}", ctx.domain, ctx.youtube_video_id));
             video_id = ctx.youtube_video_id;
         }
     }
-
-    BrowserAlignContext {
-        video_id,
-        bridge_duration_secs,
-        page_lyrics,
-    }
+    BrowserAlignContext { video_id, bridge_duration_secs, page_lyrics }
 }
 
 fn build_initial_align_state(job: &FetchJob, ctx: &BrowserAlignContext) -> Arc<Mutex<TrackAlignState>> {
     let track_offset_key = make_track_offset_key(&job.track_key, job.query.duration_secs);
     let mut state = TrackAlignState::new(track_offset_key.clone(), ctx.video_id.clone());
     if let Some((saved_offset, source)) = lookup_saved_offset(ctx.video_id.as_deref(), &track_offset_key) {
-        // 手动记忆存储的是总偏移，应用时扣去当前全局用户偏移以免双重叠加
-        let auto_offset = if source == OffsetSource::Manual {
-            saved_offset - job.user_offset_secs
-        } else {
-            saved_offset
-        };
+        // 手动记忆存储总偏移，应用时扣去当前全局偏移以免双重叠加
+        let auto_offset = if source == OffsetSource::Manual { saved_offset - job.user_offset_secs } else { saved_offset };
         state.auto_offset_secs = auto_offset;
         state.target_offset_secs = auto_offset;
         state.offset_source = Some(source);
-        if matches!(
-            source,
-            OffsetSource::Manual | OffsetSource::Bridge | OffsetSource::SponsorBlock | OffsetSource::CcRansac
-        ) {
-            state.tier1_locked = true;
-        }
+        state.tier1_locked = !matches!(source, OffsetSource::Vad);
     }
     Arc::new(Mutex::new(state))
 }
 
-fn attach_align_state(
-    track: Arc<LyricTrack>,
-    align: Option<Arc<Mutex<TrackAlignState>>>,
-) -> Arc<LyricTrack> {
+fn attach_align_state(track: Arc<LyricTrack>, align: Option<Arc<Mutex<TrackAlignState>>>) -> Arc<LyricTrack> {
     if align.is_none() {
         return track;
     }
@@ -1343,6 +1324,25 @@ fn attach_align_state(
     })
 }
 
+fn lock_tier1_offset(
+    align_state: &Arc<Mutex<TrackAlignState>>,
+    offset_secs: f64,
+    source: OffsetSource,
+    notify_hwnd: &Arc<Mutex<isize>>,
+    log_msg: &str,
+) -> bool {
+    if let Ok(mut st) = align_state.lock() {
+        st.auto_offset_secs = offset_secs;
+        st.target_offset_secs = offset_secs;
+        st.offset_source = Some(source);
+        st.tier1_locked = true;
+        save_offset_record(st.video_id.as_deref(), &st.track_offset_key, offset_secs, source);
+    }
+    logger::info("LYRICS", log_msg);
+    post_lyrics_updated(notify_hwnd);
+    true
+}
+
 fn run_browser_background_align(
     job: &FetchJob,
     track: &LyricTrack,
@@ -1354,88 +1354,45 @@ fn run_browser_background_align(
     if is_job_stale(job, generation) {
         return;
     }
-
-    let mut tier1_locked = align_state
-        .lock()
-        .is_ok_and(|st| st.tier1_locked);
+    let mut tier1_locked = align_state.lock().is_ok_and(|st| st.tier1_locked);
 
     // 1. 优先用 Bridge 页内歌词做零网络延迟本地 RANSAC 对齐
     if !tier1_locked && ctx.page_lyrics.len() >= 3 {
         if let Some(est) = align_lyrics_with_cc_ransac(&track.lines, &ctx.page_lyrics) {
-            if is_job_stale(job, generation) {
-                return;
-            }
-            if let Ok(mut st) = align_state.lock() {
-                st.auto_offset_secs = est.offset_secs;
-                st.target_offset_secs = est.offset_secs;
-                st.offset_source = Some(OffsetSource::Bridge);
-                st.tier1_locked = true;
-                tier1_locked = true;
-                save_offset_record(
-                    st.video_id.clone(),
-                    st.track_offset_key.clone(),
-                    est.offset_secs,
-                    OffsetSource::Bridge,
-                );
-            }
-            logger::info(
-                "LYRICS",
-                &format!(
-                    "Aligned via Bridge page lyrics: offset={:+.2}s (inliers={}, conf={:.2})",
-                    est.offset_secs, est.inliers, est.confidence
-                ),
+            if is_job_stale(job, generation) { return; }
+            tier1_locked = lock_tier1_offset(
+                align_state, est.offset_secs, OffsetSource::Bridge, notify_hwnd,
+                &format!("Aligned via Bridge page lyrics: offset={:+.2}s (inliers={}, conf={:.2})", est.offset_secs, est.inliers, est.confidence),
             );
-            post_lyrics_updated(notify_hwnd);
         }
     }
 
-    // 2. 有 video_id 时查询 Tier 1a SponsorBlock 与 Tier 1b YouTube CC 字幕
-    if let Some(ref vid) = ctx.video_id {
-        if !is_job_stale(job, generation) {
-            let segments = fetch_sponsorblock_music_offtopic(vid, &job.cancel);
-            if !segments.is_empty() && !is_job_stale(job, generation) {
-                let seg_count = segments.len();
-                if let Ok(mut st) = align_state.lock() {
-                    st.skip_segments = segments;
-                    st.tier1_locked = true;
-                    if st.offset_source.is_none() {
-                        st.offset_source = Some(OffsetSource::SponsorBlock);
-                    }
-                    tier1_locked = true;
-                }
-                logger::info(
-                    "LYRICS",
-                    &format!("Applied SponsorBlock music_offtopic for {vid}: {seg_count} segments"),
-                );
-                post_lyrics_updated(notify_hwnd);
-            }
-        }
-
-        if !tier1_locked && !is_job_stale(job, generation) {
-            let cc = fetch_youtube_cc_cues(vid, &job.cancel);
-            if !cc.is_empty() && !is_job_stale(job, generation) {
-                if let Some(est) = align_lyrics_with_cc_ransac(&track.lines, &cc) {
+    // 2. 尚无 Tier 1 锁定时，有 video_id 再查 SponsorBlock 与 YouTube CC，避免与既有偏移双重叠加
+    if !tier1_locked {
+        if let Some(ref vid) = ctx.video_id {
+            if !is_job_stale(job, generation) {
+                let segments = fetch_sponsorblock_music_offtopic(vid, &job.cancel);
+                if !segments.is_empty() && !is_job_stale(job, generation) {
+                    let seg_count = segments.len();
                     if let Ok(mut st) = align_state.lock() {
-                        st.auto_offset_secs = est.offset_secs;
-                        st.target_offset_secs = est.offset_secs;
-                        st.offset_source = Some(OffsetSource::CcRansac);
+                        st.skip_segments = segments;
                         st.tier1_locked = true;
+                        st.offset_source.get_or_insert(OffsetSource::SponsorBlock);
                         tier1_locked = true;
-                        save_offset_record(
-                            st.video_id.clone(),
-                            st.track_offset_key.clone(),
-                            est.offset_secs,
-                            OffsetSource::CcRansac,
+                    }
+                    logger::info("LYRICS", &format!("Applied SponsorBlock music_offtopic for {vid}: {seg_count} segments"));
+                    post_lyrics_updated(notify_hwnd);
+                }
+            }
+            if !tier1_locked && !is_job_stale(job, generation) {
+                let cc = fetch_youtube_cc_cues(vid, &job.cancel);
+                if !cc.is_empty() && !is_job_stale(job, generation) {
+                    if let Some(est) = align_lyrics_with_cc_ransac(&track.lines, &cc) {
+                        tier1_locked = lock_tier1_offset(
+                            align_state, est.offset_secs, OffsetSource::CcRansac, notify_hwnd,
+                            &format!("Aligned via YouTube CC RANSAC for {vid}: offset={:+.2}s (inliers={}, conf={:.2})", est.offset_secs, est.inliers, est.confidence),
                         );
                     }
-                    logger::info(
-                        "LYRICS",
-                        &format!(
-                            "Aligned via YouTube CC RANSAC for {vid}: offset={:+.2}s (inliers={}, conf={:.2})",
-                            est.offset_secs, est.inliers, est.confidence
-                        ),
-                    );
-                    post_lyrics_updated(notify_hwnd);
                 }
             }
         }
@@ -1446,18 +1403,12 @@ fn run_browser_background_align(
     }
 
     // 3. 尚无 Tier 1 精准对齐时，仅对浏览器 16:9 或 |D_browser - D_cand| > 3s 场景开启 Tier 2 VAD
-    let browser_dur = ctx
-        .bridge_duration_secs
-        .or_else(|| (job.query.duration_secs > 5.0).then_some(job.query.duration_secs));
+    let browser_dur = ctx.bridge_duration_secs.or_else(|| (job.query.duration_secs > 5.0).then_some(job.query.duration_secs));
     let cand_dur = track.duration_secs.filter(|d| *d > 5.0);
-    let dur_diff_exceeds = match (browser_dur, cand_dur) {
-        (Some(b), Some(c)) => (b - c).abs() > VAD_DURATION_DIFF_THRESHOLD_SECS,
-        _ => false,
-    };
+    let dur_diff = matches!((browser_dur, cand_dur), (Some(b), Some(c)) if (b - c).abs() > VAD_DURATION_DIFF_THRESHOLD_SECS);
     let should_run_vad = job.browser_auto_align
         && !tier1_locked
-        && (job.query.is_widescreen_video_art()
-            || (dur_diff_exceeds && !job.query.is_square_album_art()));
+        && (job.query.is_widescreen_video_art() || (dur_diff && !job.query.is_square_album_art()));
 
     if should_run_vad {
         let aligner = VadAligner::new(&track.lines, browser_dur, cand_dur);
@@ -1878,63 +1829,40 @@ impl LyricTimeline {
         let bridge_pos = is_browser_app(&media.app_id)
             .then(|| latest_fresh_bridge_snapshot(BRIDGE_TIMELINE_MAX_AGE))
             .flatten()
-            .filter(|bs| bridge_snapshot_matches_media(bs, media))
+            .filter(|bs| bridge_snapshot_matches_track(bs, &media.title, media.duration_secs))
             .map(|bs| {
                 let extra = if bs.paused {
                     0.0
                 } else {
-                    now.saturating_duration_since(bs.received_at)
-                        .as_secs_f64()
-                        .clamp(0.0, 4.0)
+                    now.saturating_duration_since(bs.received_at).as_secs_f64().clamp(0.0, 4.0)
                         * bs.playback_rate.clamp(0.25, 4.0)
                 };
                 let pos = (bs.current_time + extra).max(0.0);
-                if bs.duration > 1.0 {
-                    pos.min(bs.duration)
-                } else {
-                    pos
-                }
+                if bs.duration > 1.0 { pos.min(bs.duration) } else { pos }
             });
 
+        let rate = media.playback_rate.clamp(0.25, 4.0);
         let resolved_pos = if media.has_timeline() || bridge_pos.is_some() {
             s.using_real_timeline = true;
-            if let Some(until) = s.seek_settle_until {
-                if now < until {
-                    if media.is_playing {
-                        let max_dur = if media.duration_secs > 1.0 {
-                            media.duration_secs
-                        } else {
-                            f64::MAX
-                        };
-                        s.mono_pos_secs =
-                            (s.mono_pos_secs + dt.min(1.0) * media.playback_rate.clamp(0.25, 4.0))
-                                .clamp(0.0, max_dur);
-                    }
-                    s.was_playing = media.is_playing;
-                    s.mono_pos_secs
-                } else {
-                    s.seek_settle_until = None;
-                    let raw = bridge_pos.unwrap_or_else(|| media.live_position_secs());
-                    if !s.mono_valid || raw >= s.mono_pos_secs || (s.mono_pos_secs - raw) > 1.0 {
-                        s.mono_pos_secs = raw;
-                        s.mono_valid = true;
-                    }
-                    s.was_playing = media.is_playing;
-                    s.mono_pos_secs
+            if s.seek_settle_until.is_some_and(|until| now < until) {
+                if media.is_playing {
+                    let max_dur = if media.duration_secs > 1.0 { media.duration_secs } else { f64::MAX };
+                    s.mono_pos_secs = (s.mono_pos_secs + dt.min(1.0) * rate).clamp(0.0, max_dur);
                 }
             } else {
+                s.seek_settle_until = None;
                 let raw = bridge_pos.unwrap_or_else(|| media.live_position_secs());
                 if !s.mono_valid || raw >= s.mono_pos_secs || (s.mono_pos_secs - raw) > 1.0 {
                     s.mono_pos_secs = raw;
                     s.mono_valid = true;
                 }
-                s.was_playing = media.is_playing;
-                s.mono_pos_secs
             }
+            s.was_playing = media.is_playing;
+            s.mono_pos_secs
         } else {
             s.using_real_timeline = false;
             if !just_changed_track && media.is_playing && s.was_playing {
-                s.virtual_pos_secs += dt * media.playback_rate.clamp(0.25, 4.0);
+                s.virtual_pos_secs += dt * rate;
             }
             s.was_playing = media.is_playing;
             s.apply_virtual_bounds(media.is_playing);
@@ -1948,42 +1876,21 @@ impl LyricTimeline {
     }
 }
 
-fn advance_track_alignment(
-    track: &LyricTrack,
-    media_pos_secs: f64,
-    is_playing: bool,
-    dt: f64,
-    now: Instant,
-) {
-    let Some(ref align) = track.align else {
+fn advance_track_alignment(track: &LyricTrack, media_pos_secs: f64, is_playing: bool, dt: f64, now: Instant) {
+    let Some(Ok(mut st)) = track.align.as_ref().map(|a| a.try_lock()) else {
         return;
     };
-    let Ok(mut st) = align.try_lock() else {
-        return;
-    };
-
-    // 平滑追赶目标偏移，避免 VAD 新锁定时歌词瞬间大幅跳动
     let diff = st.target_offset_secs - st.auto_offset_secs;
     if diff.abs() > 0.005 {
         let max_step = (dt * AUTO_OFFSET_SLEW_RATE_PER_SEC).max(0.05);
-        if diff.abs() <= max_step {
-            st.auto_offset_secs = st.target_offset_secs;
-        } else {
-            st.auto_offset_secs += diff.signum() * max_step;
-        }
+        st.auto_offset_secs = if diff.abs() <= max_step { st.target_offset_secs } else { st.auto_offset_secs + diff.signum() * max_step };
     }
-
-    if !st.vad_eligible || st.tier1_locked || !is_playing {
-        return;
-    }
-    if st
-        .last_vad_tick
-        .is_some_and(|t| now.saturating_duration_since(t) < VAD_POLL_INTERVAL)
+    if !st.vad_eligible || st.tier1_locked || !is_playing
+        || st.last_vad_tick.is_some_and(|t| now.saturating_duration_since(t) < VAD_POLL_INTERVAL)
     {
         return;
     }
     st.last_vad_tick = Some(now);
-
     let frames = crate::audio::snapshot_vocal_frames();
     if frames.is_empty() {
         return;
@@ -1993,27 +1900,23 @@ fn advance_track_alignment(
         crate::audio::set_vocal_capture_enabled(false);
         return;
     };
-    if let AlignResult::Locked(offset) = vad.update(media_pos_secs, &frames) {
-        let z = vad.last_z_score();
-        let win = vad.search_window_secs();
-        st.target_offset_secs = offset;
-        st.offset_source = Some(OffsetSource::Vad);
-        st.vad_eligible = false;
-        st.vad_aligner = None;
-        crate::audio::set_vocal_capture_enabled(false);
-        logger::info(
-            "LYRICS",
-            &format!(
-                "Aligned via WASAPI VAD: offset={:+.2}s (z={:.2}, window={:.1}..{:.1}s)",
-                offset, z, win.0, win.1
-            ),
-        );
-        save_offset_record_async(
-            st.video_id.clone(),
-            st.track_offset_key.clone(),
-            offset,
-            OffsetSource::Vad,
-        );
+    match vad.update(media_pos_secs, &frames) {
+        AlignResult::Locked(offset) => {
+            let (z, win) = (vad.last_z_score(), vad.search_window_secs());
+            st.target_offset_secs = offset;
+            st.offset_source = Some(OffsetSource::Vad);
+            st.vad_eligible = false;
+            st.vad_aligner = None;
+            crate::audio::set_vocal_capture_enabled(false);
+            logger::info("LYRICS", &format!("Aligned via WASAPI VAD: offset={:+.2}s (z={:.2}, window={:.1}..{:.1}s)", offset, z, win.0, win.1));
+            save_offset_record(st.video_id.as_deref(), &st.track_offset_key, offset, OffsetSource::Vad);
+        }
+        AlignResult::GiveUp => {
+            st.vad_eligible = false;
+            st.vad_aligner = None;
+            crate::audio::set_vocal_capture_enabled(false);
+        }
+        AlignResult::Pending => {}
     }
 }
 
@@ -2461,6 +2364,43 @@ mod tests {
         let lines = page_lyrics_to_lines(&[(5.0, "B".into()), (1.0, "A".into()), (1.0, "A".into())]);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "A");
+
+        // 校验 Bridge 快照曲目匹配边界：拒绝广告、时差 > 6s 及不相关标题，防止跨标签页污染
+        let snap = BrowserBridgeSnapshot {
+            received_at: Instant::now(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            video_id: Some("dQw4w9WgXcQ".into()),
+            domain: "www.youtube.com".into(),
+            is_music_site: false,
+            title: "晴天 - 周杰伦 Official MV".into(),
+            artist: "周杰伦".into(),
+            current_time: 12.0,
+            duration: 270.0,
+            playback_rate: 1.0,
+            paused: false,
+            is_ad: false,
+            chapters: Vec::new(),
+            page_lyrics: Vec::new(),
+        };
+        assert!(bridge_snapshot_matches_track(&snap, "晴天", 268.0));
+        assert!(bridge_snapshot_matches_track(&snap, "周杰倫 - 晴天", 268.0));
+        assert!(!bridge_snapshot_matches_track(&snap, "晴天", 250.0));
+        assert!(!bridge_snapshot_matches_track(&snap, "夜曲", 270.0));
+        assert!(!bridge_snapshot_matches_track(&snap, "A", 270.0));
+        assert!(!bridge_snapshot_matches_track(&snap, "...", 270.0));
+        assert!(!bridge_snapshot_matches_track(&snap, "-", 270.0));
+        let mut sym_snap = snap.clone();
+        sym_snap.title = "...".into();
+        assert!(!bridge_snapshot_matches_track(&sym_snap, "晴天 - 周杰伦...", 270.0));
+        assert!(bridge_snapshot_matches_track(&sym_snap, "...", 270.0));
+        sym_snap.title = "-".into();
+        assert!(!bridge_snapshot_matches_track(&sym_snap, "晴天 - 周杰伦", 270.0));
+        let mut trad_snap = snap.clone();
+        trad_snap.title = "周杰倫 Jay Chou【聽媽媽的話】Official MV".into();
+        assert!(bridge_snapshot_matches_track(&trad_snap, "听妈妈的话", 270.0));
+        let mut ad_snap = snap;
+        ad_snap.is_ad = true;
+        assert!(!bridge_snapshot_matches_track(&ad_snap, "晴天", 270.0));
     }
 
     #[test]

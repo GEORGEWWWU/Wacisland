@@ -881,7 +881,14 @@ impl AppConfig {
         if self.browser_bridge_port < 1024 {
             self.browser_bridge_port = crate::lyrics::browser_bridge::DEFAULT_BRIDGE_PORT;
         }
-        self.browser_bridge_token = self.browser_bridge_token.trim().chars().take(128).collect();
+        self.browser_bridge_token = self
+            .browser_bridge_token
+            .trim()
+            .bytes()
+            .filter(|&b| crate::lyrics::browser_bridge::is_valid_bridge_token_char(b))
+            .take(128)
+            .map(char::from)
+            .collect();
         if self.browser_bridge_enabled && self.browser_bridge_token.is_empty() {
             self.browser_bridge_token = crate::lyrics::browser_bridge::ensure_bridge_token("");
         }
@@ -1532,7 +1539,11 @@ mod tests {
 
         let mut empty_tok = AppConfig::default();
         empty_tok.browser_bridge_enabled = true;
-        empty_tok.browser_bridge_token.clear();
+        empty_tok.browser_bridge_token = "\"bad token!\"".to_string();
+        empty_tok.sanitize();
+        assert_eq!(empty_tok.browser_bridge_token, "badtoken");
+
+        empty_tok.browser_bridge_token = "!!!".to_string();
         empty_tok.sanitize();
         assert_eq!(empty_tok.browser_bridge_token.len(), 32);
     }

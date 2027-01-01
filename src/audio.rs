@@ -68,38 +68,20 @@ struct VocalRing {
 
 impl VocalRing {
     fn new() -> Self {
-        Self {
-            buf: vec![VocalFrame::default(); VOCAL_RING_CAPACITY].into_boxed_slice(),
-            head: 0,
-            len: 0,
-        }
+        Self { buf: vec![VocalFrame::default(); VOCAL_RING_CAPACITY].into_boxed_slice(), head: 0, len: 0 }
     }
 
     #[inline]
     fn push(&mut self, frame: VocalFrame) {
         self.buf[self.head] = frame;
         self.head = (self.head + 1) % self.buf.len();
-        if self.len < self.buf.len() {
-            self.len += 1;
-        }
+        self.len = (self.len + 1).min(self.buf.len());
     }
 
     fn snapshot(&self) -> Vec<VocalFrame> {
-        let mut out = Vec::with_capacity(self.len);
-        if self.len == 0 {
-            return out;
-        }
         let cap = self.buf.len();
         let start = if self.len < cap { 0 } else { self.head };
-        for i in 0..self.len {
-            out.push(self.buf[(start + i) % cap]);
-        }
-        out
-    }
-
-    fn clear(&mut self) {
-        self.head = 0;
-        self.len = 0;
+        (0..self.len).map(|i| self.buf[(start + i) % cap]).collect()
     }
 }
 
@@ -107,15 +89,6 @@ static VOCAL_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
 static VOCAL_RING: OnceLock<Mutex<VocalRing>> = OnceLock::new();
 static VOCAL_EPOCH: OnceLock<Instant> = OnceLock::new();
 
-#[inline]
-fn vocal_monotonic_ms() -> u64 {
-    VOCAL_EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis() as u64
-}
-
-/// 开关 WASAPI 10Hz 人声特征旁路采集（默认关闭，零额外开销）
 pub fn set_vocal_capture_enabled(enabled: bool) {
     VOCAL_CAPTURE_ENABLED.store(enabled, Ordering::Release);
 }
@@ -125,27 +98,20 @@ pub fn is_vocal_capture_enabled() -> bool {
     VOCAL_CAPTURE_ENABLED.load(Ordering::Acquire)
 }
 
-/// 获取按时间递增排列的只读人声特征快照
 pub fn snapshot_vocal_frames() -> Vec<VocalFrame> {
-    let Some(ring) = VOCAL_RING.get() else {
-        return Vec::new();
-    };
-    ring.lock().map(|g| g.snapshot()).unwrap_or_default()
+    VOCAL_RING.get().and_then(|r| r.lock().ok().map(|g| g.snapshot())).unwrap_or_default()
 }
 
-/// 清空人声特征环形缓冲（切歌或重置对齐时调用）
 pub fn clear_vocal_frames() {
-    if let Some(ring) = VOCAL_RING.get() {
-        if let Ok(mut g) = ring.lock() {
-            g.clear();
-        }
+    if let Some(Ok(mut g)) = VOCAL_RING.get().map(|r| r.lock()) {
+        g.head = 0;
+        g.len = 0;
     }
 }
 
 #[inline]
 fn push_vocal_frame_nonblocking(frame: VocalFrame) {
-    let ring = VOCAL_RING.get_or_init(|| Mutex::new(VocalRing::new()));
-    if let Ok(mut g) = ring.try_lock() {
+    if let Ok(mut g) = VOCAL_RING.get_or_init(|| Mutex::new(VocalRing::new())).try_lock() {
         g.push(frame);
     }
 }
@@ -161,16 +127,10 @@ fn compute_vocal_spectral_features(re: &[f32], im: &[f32], bin_hz: f32) -> (f32,
     let vocal_b0 = ((300.0 / bin_hz).floor() as usize).clamp(full_b0, half - 1);
     let vocal_b1 = ((3_400.0 / bin_hz).ceil() as usize).clamp(vocal_b0 + 1, full_b1);
 
-    let mut full_power = 0.0f64;
-    let mut vocal_power = 0.0f64;
-    let mut vocal_log_sum = 0.0f64;
-    let mut vocal_bins = 0usize;
-
+    let (mut full_power, mut vocal_power, mut vocal_log_sum, mut vocal_bins) = (0.0f64, 0.0f64, 0.0f64, 0usize);
     for k in full_b0..full_b1 {
-        let p = (re[k] as f64) * (re[k] as f64) + (im[k] as f64) * (im[k] as f64);
-        if !p.is_finite() {
-            continue;
-        }
+        let p = (re[k] as f64).powi(2) + (im[k] as f64).powi(2);
+        if !p.is_finite() { continue; }
         full_power += p;
         if k >= vocal_b0 && k < vocal_b1 {
             vocal_power += p;
@@ -178,17 +138,15 @@ fn compute_vocal_spectral_features(re: &[f32], im: &[f32], bin_hz: f32) -> (f32,
             vocal_bins += 1;
         }
     }
-
     if full_power <= 1e-10 || vocal_bins == 0 {
         return (0.0, 1.0);
     }
     let vocal_ratio = (vocal_power / full_power).clamp(0.0, 1.0) as f32;
-    let arith_mean = vocal_power / (vocal_bins as f64);
-    let geom_mean = (vocal_log_sum / (vocal_bins as f64)).exp();
-    let flatness = if arith_mean <= 1e-12 {
+    let arith = vocal_power / (vocal_bins as f64);
+    let flatness = if arith <= 1e-12 {
         1.0
     } else {
-        (geom_mean / (arith_mean + 1e-12)).clamp(0.0, 1.0) as f32
+        ((vocal_log_sum / (vocal_bins as f64)).exp() / (arith + 1e-12)).clamp(0.0, 1.0) as f32
     };
     (vocal_ratio, flatness)
 }
@@ -207,14 +165,8 @@ struct VocalAccumulator {
 impl VocalAccumulator {
     fn new() -> Self {
         Self {
-            mid_sq_sum: 0.0,
-            side_sq_sum: 0.0,
-            frame_count: 0,
-            has_stereo: false,
-            last_vocal_ratio: 0.0,
-            last_flatness: 1.0,
-            last_emit: Instant::now(),
-            was_enabled: false,
+            mid_sq_sum: 0.0, side_sq_sum: 0.0, frame_count: 0, has_stereo: false,
+            last_vocal_ratio: 0.0, last_flatness: 1.0, last_emit: Instant::now(), was_enabled: false,
         }
     }
 
@@ -229,11 +181,9 @@ impl VocalAccumulator {
 
     #[inline]
     fn add_sample(&mut self, mid: f32, side: f32, stereo: bool) {
-        let m = mid as f64;
-        self.mid_sq_sum += m * m;
+        self.mid_sq_sum += (mid as f64) * (mid as f64);
         if stereo {
-            let s = side as f64;
-            self.side_sq_sum += s * s;
+            self.side_sq_sum += (side as f64) * (side as f64);
             self.has_stereo = true;
         }
         self.frame_count += 1;
@@ -246,34 +196,15 @@ impl VocalAccumulator {
         let (rms, mid_side_ratio, vocal_ratio, flatness) = if self.frame_count == 0 {
             (0.0, 0.0, 0.0, 1.0)
         } else {
-            let rms = (self.mid_sq_sum / (self.frame_count as f64)).sqrt() as f32;
+            let raw_rms = (self.mid_sq_sum / (self.frame_count as f64)).sqrt() as f32;
+            let rms = if raw_rms.is_finite() { raw_rms } else { 0.0 };
             let total_ms = self.mid_sq_sum + self.side_sq_sum;
-            let ms_ratio = if total_ms <= 1e-12 {
-                0.0
-            } else if self.has_stereo {
-                (self.mid_sq_sum / total_ms).clamp(0.0, 1.0) as f32
-            } else {
-                0.5
-            };
-            let (vr, fl) = if rms <= 1e-5 {
-                (0.0, 1.0)
-            } else {
-                (self.last_vocal_ratio, self.last_flatness)
-            };
-            (
-                if rms.is_finite() { rms } else { 0.0 },
-                ms_ratio,
-                vr,
-                fl,
-            )
+            let ms = if total_ms <= 1e-12 { 0.0 } else if self.has_stereo { (self.mid_sq_sum / total_ms).clamp(0.0, 1.0) as f32 } else { 0.5 };
+            let (vr, fl) = if rms <= 1e-5 { (0.0, 1.0) } else { (self.last_vocal_ratio, self.last_flatness) };
+            (rms, ms, vr, fl)
         };
-        push_vocal_frame_nonblocking(VocalFrame {
-            timestamp_ms: vocal_monotonic_ms(),
-            rms,
-            vocal_ratio,
-            mid_side_ratio,
-            flatness,
-        });
+        let ts = VOCAL_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        push_vocal_frame_nonblocking(VocalFrame { timestamp_ms: ts, rms, vocal_ratio, mid_side_ratio, flatness });
         self.reset_window(now);
     }
 }
@@ -1413,7 +1344,8 @@ mod tests {
             snap[VOCAL_RING_CAPACITY - 1].timestamp_ms,
             ((VOCAL_RING_CAPACITY + 24) as u64) * 100
         );
-        ring.clear();
+        ring.head = 0;
+        ring.len = 0;
         assert!(ring.snapshot().is_empty());
 
         // 验证全局开关与清空接口

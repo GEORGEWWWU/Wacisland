@@ -186,6 +186,11 @@ pub fn pick<'a>(zh: &'a str, en: &'a str) -> &'a str {
     if is_english() { en } else { zh }
 }
 
+#[cfg(test)]
+pub(crate) fn lookup_en(text: &str) -> Option<&'static str> {
+    DICT.binary_search_by_key(&text, |(k, _)| *k).ok().map(|i| DICT[i].1)
+}
+
 #[inline]
 fn tr_fast_borrowed(text: &str) -> Option<&str> {
     let code = lang_code();
@@ -764,9 +769,11 @@ const DICT: &[(&str, &str)] = &[
     ("已在运行，完成一次对话或登录 Codex CLI 后自动同步额度", "Running; chat or sign in to sync"),
     ("已复制", "Copied"),
     ("已复制路径并打开扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径", "Path copied & extensions page opened: enable Developer mode → Load unpacked → Paste path"),
+    ("已复制路径，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径", "Path copied; open extensions page: enable Developer mode → Load unpacked → Paste path"),
     ("已导入配置", "Configuration imported"),
     ("已导出配置", "Configuration exported"),
     ("已手动指定监控显卡，点击右侧重置可恢复自动", "Manual GPU · Reset for auto"),
+    ("已打开扩展页（路径未复制）：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录", "Extensions page opened (path not copied): Developer mode → Load unpacked → Select folder"),
     ("已断开电源", "Unplugged"),
     ("已是最新版本", "Up to Date"),
     ("已暂停", "Paused"),
@@ -775,6 +782,7 @@ const DICT: &[(&str, &str)] = &[
     ("已检测到本地安装 · 暂未开放额度接口", "Installed · No quota API"),
     ("已检测到本地环境", "Local environment detected"),
     ("已添加", "Added"),
+    ("已生成扩展，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录", "Extension ready; open extensions page: Developer mode → Load unpacked → Select folder"),
     ("已用尽", "Exhausted"),
     ("已结束", "Ended"),
     ("已自动识别本机环境", "Local environment detected"),
@@ -1341,6 +1349,18 @@ mod tests {
         assert_eq!(tr("Wacisland 初始化失败："), "Wacisland failed to initialize:");
         assert_eq!(tr("不隐藏"), "Off");
         assert_eq!(tr("ASCII unchanged"), "ASCII unchanged");
+        assert_eq!(
+            tr("已复制路径，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径"),
+            "Path copied; open extensions page: enable Developer mode → Load unpacked → Paste path"
+        );
+        assert_eq!(
+            tr("已打开扩展页（路径未复制）：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录"),
+            "Extensions page opened (path not copied): Developer mode → Load unpacked → Select folder"
+        );
+        assert_eq!(
+            tr("已生成扩展，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录"),
+            "Extension ready; open extensions page: Developer mode → Load unpacked → Select folder"
+        );
 
         set_language(AppLanguage::ZhTw);
         clear_zh_tw_cache();
@@ -1377,6 +1397,18 @@ mod tests {
         assert_eq!(
             to_zh_tw("已复制路径并打开扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径"),
             "已複製路徑並開啟擴展頁：開啟開發者模式 → 加載已解壓的擴展程式 → 貼上路徑"
+        );
+        assert_eq!(
+            to_zh_tw("已复制路径，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径"),
+            "已複製路徑，請手動開啟瀏覽器擴展頁：開啟開發者模式 → 加載已解壓的擴展程式 → 貼上路徑"
+        );
+        assert_eq!(
+            to_zh_tw("已打开扩展页（路径未复制）：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录"),
+            "已開啟擴展頁（路徑未複製）：開啟開發者模式 → 加載已解壓的擴展程式 → 選擇擴展目錄"
+        );
+        assert_eq!(
+            to_zh_tw("已生成扩展，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录"),
+            "已生成擴展，請手動開啟瀏覽器擴展頁：開啟開發者模式 → 加載已解壓的擴展程式 → 選擇擴展目錄"
         );
         assert!(matches!(to_zh_tw("23° · 100%"), Cow::Borrowed(_)));
     }

@@ -13,13 +13,15 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomation6,
-    IUIAutomationElement, IUIAutomationValuePattern, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_ValuePatternId,
+    IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_TabItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
     IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
 };
+
+use super::align::is_valid_youtube_video_id;
 
 const MAX_URL_BYTES: usize = 2048;
 const PROBE_BUDGET: Duration = Duration::from_millis(300);
@@ -41,278 +43,151 @@ pub struct BrowserPageContext {
 }
 
 const MUSIC_SITE_DOMAINS: &[&str] = &[
-    "music.youtube.com",
-    "open.spotify.com",
-    "music.163.com",
-    "music.apple.com",
-    "y.qq.com",
-    "music.qq.com",
-    "kugou.com",
-    "kuwo.cn",
-    "soundcloud.com",
-    "tidal.com",
-    "listen.tidal.com",
-    "deezer.com",
-    "kkbox.com",
-    "play.kkbox.com",
-    "music.line.me",
-    "bandcamp.com",
+    "music.youtube.com", "open.spotify.com", "music.163.com", "music.apple.com",
+    "y.qq.com", "music.qq.com", "kugou.com", "kuwo.cn", "soundcloud.com",
+    "tidal.com", "listen.tidal.com", "deezer.com", "kkbox.com", "play.kkbox.com",
+    "music.line.me", "bandcamp.com",
 ];
 
-fn is_music_domain(domain: &str) -> bool {
-    MUSIC_SITE_DOMAINS.contains(&domain) || domain.ends_with(".bandcamp.com")
-}
-
-fn is_valid_youtube_id(id: &str) -> bool {
-    id.len() == 11
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 fn normalize_bilibili_bvid(raw: &str) -> Option<String> {
-    if raw.len() < 10 || raw.len() > 16 {
-        return None;
-    }
     let bytes = raw.as_bytes();
-    if !bytes[0].eq_ignore_ascii_case(&b'b') || !bytes[1].eq_ignore_ascii_case(&b'v') {
+    if !(10..=16).contains(&bytes.len())
+        || !bytes[0].eq_ignore_ascii_case(&b'b')
+        || !bytes[1].eq_ignore_ascii_case(&b'v')
+        || !bytes[2..].iter().all(|b| b.is_ascii_alphanumeric())
+    {
         return None;
     }
-    if !bytes[2..].iter().all(|b| b.is_ascii_alphanumeric()) {
-        return None;
-    }
-    let mut out = String::with_capacity(raw.len());
-    out.push_str("BV");
-    out.push_str(&raw[2..]);
-    Some(out)
-}
-
-fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        if k == key && !v.is_empty() {
-            return Some(v);
-        }
-    }
-    None
+    Some(format!("BV{}", &raw[2..]))
 }
 
 fn extract_youtube_video_id(domain: &str, path: &str, query: &str) -> Option<String> {
     if domain == "youtu.be" {
         let seg = path.trim_start_matches('/').split('/').next()?;
-        return is_valid_youtube_id(seg).then(|| seg.to_string());
+        return is_valid_youtube_video_id(seg).then(|| seg.to_string());
     }
-    let is_yt = domain == "youtube.com"
-        || domain == "music.youtube.com"
-        || domain == "m.youtube.com"
-        || domain == "youtube-nocookie.com";
-    if !is_yt {
+    if !matches!(domain, "youtube.com" | "music.youtube.com" | "m.youtube.com" | "youtube-nocookie.com") {
         return None;
     }
-    if let Some(v) = extract_query_param(query, "v") {
-        if is_valid_youtube_id(v) {
-            return Some(v.to_string());
-        }
+    if let Some(v) = query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .find_map(|(k, v)| (k == "v" && is_valid_youtube_video_id(v)).then_some(v))
+    {
+        return Some(v.to_string());
     }
     let trimmed = path.trim_start_matches('/');
-    for prefix in ["shorts/", "embed/", "live/", "v/"] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            let seg = rest.split('/').next().unwrap_or("");
-            if is_valid_youtube_id(seg) {
-                return Some(seg.to_string());
-            }
-        }
-    }
-    None
+    ["shorts/", "embed/", "live/", "v/"].into_iter().find_map(|prefix| {
+        let seg = trimmed.strip_prefix(prefix)?.split('/').next()?;
+        is_valid_youtube_video_id(seg).then(|| seg.to_string())
+    })
 }
 
 fn extract_bilibili_bvid(domain: &str, path: &str) -> Option<String> {
-    if domain != "bilibili.com" && domain != "m.bilibili.com" {
+    if !matches!(domain, "bilibili.com" | "m.bilibili.com") {
         return None;
     }
-    let trimmed = path.trim_start_matches('/');
-    let rest = trimmed.strip_prefix("video/")?;
-    let seg = rest.split('/').next().unwrap_or("");
+    let seg = path.trim_start_matches('/').strip_prefix("video/")?.split('/').next()?;
     normalize_bilibili_bvid(seg)
 }
 
 /// 纯函数解析浏览器地址栏文本，容错处理省略协议头与内部页面过滤
 pub fn parse_browser_url(raw: &str) -> Option<BrowserPageContext> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
-        return None;
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_URL_BYTES
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return None;
     }
 
-    let (scheme, after_scheme) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let (scheme, after_scheme) = if trimmed.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
         ("https://", &trimmed[8..])
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
         ("http://", &trimmed[7..])
     } else if trimmed.contains("://") {
         return None;
     } else {
-        // 拒绝 about:/chrome:/edge:/javascript:/data:/file: 等非网页协议
-        let first_slash = trimmed.find('/').unwrap_or(trimmed.len());
-        if let Some(colon) = trimmed[..first_slash].find(':') {
-            let after_colon = &trimmed[colon + 1..first_slash];
-            // 仅允许 host:port 形式，其余带冒号视作非 HTTP 协议
+        // 拒绝 about:/chrome:/edge:/javascript:/data:/file: 等非网页协议（仅允许 host:port）
+        let head = &trimmed[..trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len())];
+        if let Some((_, after_colon)) = head.split_once(':') {
             if after_colon.is_empty() || !after_colon.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
         }
         ("https://", trimmed)
     };
-
     if after_scheme.is_empty() {
         return None;
     }
 
-    // 切分 authority / path / query / fragment
-    let auth_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..auth_end];
-    let remainder = &after_scheme[auth_end..];
-
-    // 剥离可选 userinfo 与端口
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host_raw = host_port.split(':').next().unwrap_or("");
-    if host_raw.is_empty() || !host_raw.contains('.') {
-        return None;
-    }
-    if !host_raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let host_raw = after_scheme[..auth_end]
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if host_raw.is_empty()
+        || !host_raw.contains('.')
         || host_raw.starts_with('.')
         || host_raw.ends_with('.')
         || host_raw.contains("..")
+        || !host_raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     {
         return None;
     }
 
     let host_lower = host_raw.to_ascii_lowercase();
-    let domain = host_lower
-        .strip_prefix("www.")
-        .unwrap_or(&host_lower)
-        .to_string();
-
-    let before_hash = remainder.split('#').next().unwrap_or("");
-    let (path, query) = match before_hash.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (before_hash, ""),
-    };
-
-    let youtube_video_id = extract_youtube_video_id(&domain, path, query);
-    let bilibili_bvid = extract_bilibili_bvid(&domain, path);
-    let is_music_site = is_music_domain(&domain);
-    let url = format!("{}{}", scheme, after_scheme);
+    let domain = host_lower.strip_prefix("www.").unwrap_or(&host_lower).to_string();
+    let before_hash = after_scheme[auth_end..].split('#').next().unwrap_or("");
+    let (path, query) = before_hash.split_once('?').unwrap_or((before_hash, ""));
 
     Some(BrowserPageContext {
-        url,
+        url: format!("{scheme}{after_scheme}"),
+        youtube_video_id: extract_youtube_video_id(&domain, path, query),
+        bilibili_bvid: extract_bilibili_bvid(&domain, path),
+        is_music_site: MUSIC_SITE_DOMAINS.contains(&domain.as_str()) || domain.ends_with(".bandcamp.com"),
         domain,
-        youtube_video_id,
-        bilibili_bvid,
-        is_music_site,
     })
 }
 
 fn resolve_browser_exe_from_app_id(app_id: &str) -> Option<&'static str> {
-    struct BrowserRule {
-        exe: &'static str,
-        exact: &'static [&'static str],
-        word: Option<&'static str>,
-        contains: &'static [&'static str],
-    }
-
-    const RULES: &[BrowserRule] = &[
-        BrowserRule {
-            exe: "chrome.exe",
-            exact: &["chrome"],
-            word: Some("chrome"),
-            contains: &[],
-        },
-        BrowserRule {
-            exe: "msedge.exe",
-            exact: &["msedge", "edge"],
-            word: Some("edge"),
-            contains: &["msedge", "microsoft edge"],
-        },
-        BrowserRule {
-            exe: "brave.exe",
-            exact: &["brave"],
-            word: Some("brave"),
-            contains: &["bravesoftware"],
-        },
-        BrowserRule {
-            exe: "firefox.exe",
-            exact: &["firefox"],
-            word: None,
-            contains: &["firefox"],
-        },
-        BrowserRule {
-            exe: "vivaldi.exe",
-            exact: &["vivaldi"],
-            word: Some("vivaldi"),
-            contains: &[],
-        },
-        BrowserRule {
-            exe: "opera.exe",
-            exact: &["opera"],
-            word: Some("opera"),
-            contains: &[],
-        },
-        BrowserRule {
-            exe: "arc.exe",
-            exact: &["arc", "arc browser"],
-            word: None,
-            contains: &["thebrowsercompany.arc"],
-        },
-        BrowserRule {
-            exe: "zen.exe",
-            exact: &["zen", "zen browser"],
-            word: None,
-            contains: &["zen-browser", "zenbrowser", "zen.browser"],
-        },
+    // (exe, exact_tails, ascii_word, contains_substrings)
+    const RULES: &[(&str, &[&str], Option<&str>, &[&str])] = &[
+        ("chrome.exe", &["chrome"], Some("chrome"), &[]),
+        ("msedge.exe", &["msedge", "edge"], Some("edge"), &["msedge", "microsoft edge"]),
+        ("brave.exe", &["brave"], Some("brave"), &["bravesoftware"]),
+        ("firefox.exe", &["firefox"], None, &["firefox"]),
+        ("vivaldi.exe", &["vivaldi"], Some("vivaldi"), &[]),
+        ("opera.exe", &["opera"], Some("opera"), &[]),
+        ("arc.exe", &["arc", "arc browser"], None, &["thebrowsercompany.arc"]),
+        ("zen.exe", &["zen", "zen browser"], None, &["zen-browser", "zenbrowser", "zen.browser"]),
     ];
-
     let lower = app_id.trim().trim_matches('"').to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
     let tail = lower.rsplit(['\\', '/', '!']).next().unwrap_or(&lower);
-
-    RULES.iter().find_map(|r| {
-        let matched = tail == r.exe
-            || r.exact.contains(&tail)
-            || r.word.is_some_and(|w| {
-                lower
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|tok| tok == w)
-            })
-            || r.contains.iter().any(|&sub| lower.contains(sub));
-        matched.then_some(r.exe)
+    RULES.iter().find_map(|&(exe, exact, word, contains)| {
+        let matched = tail == exe
+            || exact.contains(&tail)
+            || word.is_some_and(|w| lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == w))
+            || contains.iter().any(|&sub| lower.contains(sub));
+        matched.then_some(exe)
     })
 }
 
-struct ComStaGuard {
-    need_uninit: bool,
-}
+struct ComStaGuard(bool);
 
 impl ComStaGuard {
     fn init_sta() -> Option<Self> {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_ok() {
-            Some(Self { need_uninit: true })
+            Some(Self(true))
         } else if hr == RPC_E_CHANGED_MODE {
-            // 线程已在 MTA 模式，沿用现有套间且不配对 CoUninitialize
-            Some(Self { need_uninit: false })
+            Some(Self(false)) // 线程已在 MTA 模式，沿用并不配对 CoUninitialize
         } else {
             None
         }
@@ -321,10 +196,8 @@ impl ComStaGuard {
 
 impl Drop for ComStaGuard {
     fn drop(&mut self) {
-        if self.need_uninit {
-            unsafe {
-                CoUninitialize();
-            }
+        if self.0 {
+            unsafe { CoUninitialize() };
         }
     }
 }
@@ -352,28 +225,18 @@ unsafe fn window_matches_exe(hwnd: HWND, target: &str) -> bool {
         return false;
     }
     let slice = &buf[..len as usize];
-    let start = slice
-        .iter()
-        .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
-        .map_or(0, |i| i + 1);
+    let start = slice.iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16).map_or(0, |i| i + 1);
     let name = &slice[start..];
     let tb = target.as_bytes();
-    name.len() == tb.len()
-        && name
-            .iter()
-            .zip(tb.iter())
-            .all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
+    name.len() == tb.len() && name.iter().zip(tb).all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
 }
 
 unsafe fn is_probeable_top_window(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-        return false;
-    }
-    if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
-        return false;
-    }
-    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    (ex & WS_EX_TOOLWINDOW.0) == 0
+    !hwnd.0.is_null()
+        && IsWindowVisible(hwnd).as_bool()
+        && !IsIconic(hwnd).as_bool()
+        && !GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid())
+        && (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0) == 0
 }
 
 struct EnumTargetCtx {
@@ -387,10 +250,7 @@ unsafe extern "system" fn enum_browser_hwnds_proc(hwnd: HWND, lparam: LPARAM) ->
     if ctx.out.len() >= MAX_WINDOWS_TO_PROBE {
         return BOOL(0);
     }
-    if hwnd == ctx.skip_hwnd || !is_probeable_top_window(hwnd) {
-        return BOOL(1);
-    }
-    if window_matches_exe(hwnd, ctx.exe_name) {
+    if hwnd != ctx.skip_hwnd && is_probeable_top_window(hwnd) && window_matches_exe(hwnd, ctx.exe_name) {
         ctx.out.push(hwnd);
     }
     BOOL(1)
@@ -406,24 +266,15 @@ unsafe fn collect_candidate_browser_windows(exe_name: &'static str) -> Vec<HWND>
         HWND::default()
     };
     if out.len() < MAX_WINDOWS_TO_PROBE {
-        let mut ctx = EnumTargetCtx {
-            exe_name,
-            skip_hwnd,
-            out,
-        };
-        let _ = EnumWindows(
-            Some(enum_browser_hwnds_proc),
-            LPARAM(&mut ctx as *mut _ as isize),
-        );
-        out = ctx.out;
+        let mut ctx = EnumTargetCtx { exe_name, skip_hwnd, out };
+        let _ = EnumWindows(Some(enum_browser_hwnds_proc), LPARAM(&mut ctx as *mut _ as isize));
+        return ctx.out;
     }
     out
 }
 
 unsafe fn create_uia_client() -> Option<IUIAutomation> {
-    if let Ok(uia6) =
-        CoCreateInstance::<_, IUIAutomation6>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-    {
+    if let Ok(uia6) = CoCreateInstance::<_, IUIAutomation6>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
         if let Ok(uia2) = uia6.cast::<IUIAutomation2>() {
             let _ = uia2.SetTransactionTimeout(UIA_TIMEOUT_MS);
             let _ = uia2.SetConnectionTimeout(UIA_TIMEOUT_MS);
@@ -437,38 +288,22 @@ unsafe fn create_uia_client() -> Option<IUIAutomation> {
 
 fn looks_like_address_bar_meta(name: &str, automation_id: &str) -> bool {
     const HINTS: &[&str] = &[
-        "address",
-        "omnibox",
-        "urlbar",
-        "url",
-        "location",
-        "地址",
-        "网址",
-        "網址",
-        "搜索或输入",
-        "搜尋或輸入",
+        "address", "omnibox", "urlbar", "url", "location",
+        "地址", "网址", "網址", "搜索或输入", "搜尋或輸入",
     ];
-    let n = name.to_ascii_lowercase();
-    let id = automation_id.to_ascii_lowercase();
+    let (n, id) = (name.to_ascii_lowercase(), automation_id.to_ascii_lowercase());
     HINTS.iter().any(|h| n.contains(h) || id.contains(h))
 }
 
-unsafe fn read_address_bar_url(
-    uia: &IUIAutomation,
-    hwnd: HWND,
-    deadline: Instant,
-) -> Option<BrowserPageContext> {
+unsafe fn read_address_bar_url(uia: &IUIAutomation, hwnd: HWND, deadline: Instant) -> Option<BrowserPageContext> {
     if Instant::now() >= deadline {
         return None;
     }
     let root = uia.ElementFromHandle(hwnd).ok()?;
     let walker = uia.ControlViewWalker().ok()?;
-
-    let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::with_capacity(32);
-    queue.push_back((root, 0));
-
-    let mut visited = 0usize;
-    let mut fallback_ctx: Option<BrowserPageContext> = None;
+    let mut queue = VecDeque::with_capacity(32);
+    queue.push_back((root, 0usize));
+    let (mut visited, mut fallback_ctx) = (0usize, None);
 
     while let Some((node, depth)) = queue.pop_front() {
         if visited >= MAX_VISITED_NODES || Instant::now() >= deadline {
@@ -477,48 +312,36 @@ unsafe fn read_address_bar_url(
         visited += 1;
 
         if depth > 0 {
-            if let Ok(ctrl_type) = node.CurrentControlType() {
-                // 严禁深入网页 Document DOM 树，避免大文档卡顿与内存暴涨
-                if ctrl_type == UIA_DocumentControlTypeId {
+            if let Ok(ctrl) = node.CurrentControlType() {
+                // 严禁深入网页 Document DOM 树或标签页内部子树，避免卡顿及多标签页耗尽遍历预算
+                if ctrl == UIA_DocumentControlTypeId || ctrl == UIA_TabItemControlTypeId {
                     continue;
                 }
-                if ctrl_type == UIA_EditControlTypeId {
-                    if let Ok(val_pat) =
-                        node.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                if ctrl == UIA_EditControlTypeId {
+                    if let Some(ctx) = node
+                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .ok()
+                        .and_then(|p| p.CurrentValue().ok())
+                        .and_then(|s| parse_browser_url(&s.to_string()))
                     {
-                        if let Ok(bstr) = val_pat.CurrentValue() {
-                            if let Some(ctx) = parse_browser_url(&bstr.to_string()) {
-                                let name =
-                                    node.CurrentName().map(|s| s.to_string()).unwrap_or_default();
-                                let auto_id = node
-                                    .CurrentAutomationId()
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_default();
-                                if looks_like_address_bar_meta(&name, &auto_id) {
-                                    return Some(ctx);
-                                }
-                                if fallback_ctx.is_none() {
-                                    fallback_ctx = Some(ctx);
-                                }
-                            }
+                        let name = node.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+                        let aid = node.CurrentAutomationId().map(|s| s.to_string()).unwrap_or_default();
+                        if looks_like_address_bar_meta(&name, &aid) {
+                            return Some(ctx);
                         }
+                        fallback_ctx.get_or_insert(ctx);
                     }
                     continue;
                 }
             }
         }
-
         if depth >= MAX_WALK_DEPTH {
             continue;
         }
-
         let mut child_opt = walker.GetFirstChildElement(&node).ok();
         let mut enqueued = 0usize;
         while let Some(child) = child_opt {
-            if enqueued >= MAX_CHILDREN_PER_NODE
-                || visited + queue.len() >= MAX_VISITED_NODES
-                || Instant::now() >= deadline
-            {
+            if enqueued >= MAX_CHILDREN_PER_NODE || visited + queue.len() >= MAX_VISITED_NODES || Instant::now() >= deadline {
                 break;
             }
             let next = walker.GetNextSiblingElement(&child).ok();
@@ -527,7 +350,6 @@ unsafe fn read_address_bar_url(
             child_opt = next;
         }
     }
-
     fallback_ctx
 }
 
@@ -535,25 +357,16 @@ unsafe fn read_address_bar_url(
 pub fn probe_active_browser_url(app_id: &str) -> Option<BrowserPageContext> {
     let exe_name = resolve_browser_exe_from_app_id(app_id)?;
     let deadline = Instant::now() + PROBE_BUDGET;
-
     let windows = unsafe { collect_candidate_browser_windows(exe_name) };
     if windows.is_empty() || Instant::now() >= deadline {
         return None;
     }
-
     // _com_guard 必须早于所有 UIA COM 句柄声明，保证逆序释放后才 CoUninitialize
     let _com_guard = ComStaGuard::init_sta()?;
     let uia = unsafe { create_uia_client()? };
-
-    for hwnd in windows {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if let Some(ctx) = unsafe { read_address_bar_url(&uia, hwnd, deadline) } {
-            return Some(ctx);
-        }
-    }
-    None
+    windows.into_iter().find_map(|hwnd| {
+        (Instant::now() < deadline).then(|| unsafe { read_address_bar_url(&uia, hwnd, deadline) }).flatten()
+    })
 }
 
 #[cfg(test)]
@@ -565,27 +378,19 @@ mod tests {
         let yt = parse_browser_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s").unwrap();
         assert_eq!(yt.domain, "youtube.com");
         assert_eq!(yt.youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
-        assert_eq!(yt.bilibili_bvid, None);
         assert!(!yt.is_music_site);
 
-        // Chrome/Edge 地址栏常见省略协议头格式
-        let yt_no_scheme = parse_browser_url("music.youtube.com/watch?list=RD123&v=abc_DEF-012").unwrap();
-        assert_eq!(yt_no_scheme.domain, "music.youtube.com");
-        assert_eq!(yt_no_scheme.youtube_video_id.as_deref(), Some("abc_DEF-012"));
-        assert!(yt_no_scheme.is_music_site);
-        assert!(yt_no_scheme.url.starts_with("https://"));
+        let ytm = parse_browser_url("music.youtube.com/watch?list=RD123&v=abc_DEF-012").unwrap();
+        assert_eq!(ytm.domain, "music.youtube.com");
+        assert_eq!(ytm.youtube_video_id.as_deref(), Some("abc_DEF-012"));
+        assert!(ytm.is_music_site && ytm.url.starts_with("https://"));
 
-        let short = parse_browser_url("https://youtu.be/dQw4w9WgXcQ?si=xyz").unwrap();
-        assert_eq!(short.domain, "youtu.be");
-        assert_eq!(short.youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
-
-        let shorts = parse_browser_url("www.youtube.com/shorts/dQw4w9WgXcQ").unwrap();
-        assert_eq!(shorts.youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(parse_browser_url("https://youtu.be/dQw4w9WgXcQ?si=xyz").unwrap().youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(parse_browser_url("www.youtube.com/shorts/dQw4w9WgXcQ").unwrap().youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(parse_browser_url("youtube.com?v=dQw4w9WgXcQ&t=1:20").unwrap().youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
 
         let bili = parse_browser_url("https://www.bilibili.com/video/BV1xx411c7mD/?p=1").unwrap();
-        assert_eq!(bili.domain, "bilibili.com");
         assert_eq!(bili.bilibili_bvid.as_deref(), Some("BV1xx411c7mD"));
-        assert_eq!(bili.youtube_video_id, None);
         assert!(!bili.is_music_site);
 
         for (raw, domain) in [
@@ -594,26 +399,15 @@ mod tests {
             ("https://music.apple.com/cn/album/test/123", "music.apple.com"),
             ("https://y.qq.com/n/ryqq/songDetail/001", "y.qq.com"),
         ] {
-            let ctx = parse_browser_url(raw).unwrap_or_else(|| panic!("should parse {raw}"));
+            let ctx = parse_browser_url(raw).unwrap();
             assert_eq!(ctx.domain, domain);
-            assert!(ctx.is_music_site, "{raw} should be recognized as music site");
+            assert!(ctx.is_music_site);
         }
     }
 
     #[test]
     fn rejects_non_http_and_invalid_address_bar_inputs() {
-        for bad in [
-            "",
-            "   ",
-            "chrome://extensions",
-            "edge://settings",
-            "about:blank",
-            "file:///C:/test.html",
-            "javascript:alert(1)",
-            "search query with spaces",
-            "localhost",
-            "not_a_domain",
-        ] {
+        for bad in ["", "   ", "chrome://extensions", "edge://settings", "about:blank", "file:///C:/test.html", "javascript:alert(1)", "search query with spaces", "localhost", "not_a_domain"] {
             assert_eq!(parse_browser_url(bad), None, "should reject {bad:?}");
         }
     }

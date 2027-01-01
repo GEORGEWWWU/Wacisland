@@ -185,66 +185,45 @@ fn is_square_aspect_ratio(ratio: f32) -> bool {
 pub fn detect_browser_track_intent(title: &str, artist: &str) -> (BrowserTrackIntent, Option<f64>) {
     let t = to_simplified_chinese(title.trim()).to_lowercase();
     let a = to_simplified_chinese(artist.trim()).to_lowercase();
+    let has_any = |list: &[&str]| list.iter().any(|k| t.contains(k));
 
     const VOCAL_OVERRIDE: &[&str] = &["纯人声", "带人声", "有人声", "人声版", "vocal cover", "vocal ver"];
-    let has_vocal_override = VOCAL_OVERRIDE.iter().any(|k| t.contains(k));
-    if !has_vocal_override {
-        const INST_CJK: &[&str] = &[
-            "纯音乐", "伴奏", "消音版", "去人声", "无人声", "钢琴版", "钢琴曲",
-            "吉他版", "吉他曲", "八音盒", "纯钢琴", "纯吉他", "纯器乐", "器乐版",
-        ];
-        const INST_ASCII_PHRASES: &[&str] = &[
-            "off vocal", "off-vocal", "offvocal", "backing track", "minus one",
-            "no vocal", "no vocals", "music box", "piano ver", "piano version",
-            "piano cover", "guitar cover", "orchestral ver",
-        ];
-        const INST_ASCII_WORDS: &[&str] = &["instrumental", "karaoke", "bgm"];
-        let has_inst_bracket = ["(inst)", "(inst.)", "[inst]", "[inst.]", "【inst】", "（inst）", " inst."]
-            .iter()
-            .any(|k| t.contains(k))
-            || t.ends_with(" inst");
-        if INST_CJK.iter().any(|k| t.contains(k))
-            || INST_ASCII_PHRASES.iter().any(|k| t.contains(k))
-            || INST_ASCII_WORDS.iter().any(|w| contains_ascii_word_ignore_case(&t, w))
-            || has_inst_bracket
-        {
-            return (BrowserTrackIntent::Instrumental, None);
-        }
+    const INST_SUBS: &[&str] = &[
+        "纯音乐", "伴奏", "消音版", "去人声", "无人声", "钢琴版", "钢琴曲", "吉他版", "吉他曲",
+        "八音盒", "纯钢琴", "纯吉他", "纯器乐", "器乐版", "off vocal", "off-vocal", "offvocal",
+        "backing track", "minus one", "no vocal", "no vocals", "music box", "piano ver",
+        "piano version", "piano cover", "guitar cover", "orchestral ver",
+        "(inst)", "(inst.)", "[inst]", "[inst.]", "【inst】", "（inst）", " inst.",
+    ];
+    if !has_any(VOCAL_OVERRIDE)
+        && (has_any(INST_SUBS)
+            || t.ends_with(" inst")
+            || ["instrumental", "karaoke", "bgm"].iter().any(|w| contains_ascii_word_ignore_case(&t, w)))
+    {
+        return (BrowserTrackIntent::Instrumental, None);
     }
 
     if let Some(rate) = parse_speed_rate_hint(&t) {
         return (BrowserTrackIntent::SpeedMod, Some(rate));
     }
-    const SPEED_UP_MARKERS: &[&str] = &["sped up", "speed up", "sped-up", "speedup", "nightcore", "加速版", "升调加速"];
-    if SPEED_UP_MARKERS.iter().any(|k| t.contains(k)) {
+    if has_any(&["sped up", "speed up", "sped-up", "speedup", "nightcore", "加速版", "升调加速"]) {
         return (BrowserTrackIntent::SpeedMod, Some(1.25));
     }
-    const SLOW_DOWN_MARKERS: &[&str] = &["slowed", "daycore", "降速版", "减速版", "慢速版", "慢放版"];
-    if SLOW_DOWN_MARKERS.iter().any(|k| t.contains(k)) {
+    if has_any(&["slowed", "daycore", "降速版", "减速版", "慢速版", "慢放版"]) {
         return (BrowserTrackIntent::SpeedMod, Some(0.85));
     }
     if t.contains("倍速版") || t.contains("变速版") {
         return (BrowserTrackIntent::SpeedMod, None);
     }
 
-    const LIVE_CJK: &[&str] = &[
+    const LIVE_MARKERS: &[&str] = &[
         "演唱会", "音乐会", "音乐节", "演奏会", "现场版", "现场", "晚会", "春晚",
-        "巡演", "歌会", "声生不息", "音乐现场",
+        "巡演", "歌会", "声生不息", "音乐现场", "first take", "tiny desk", "unplugged",
+        "concert", "acoustic session", "live at", "live from", "live in", "live ver",
+        "live performance", "live session",
     ];
-    const LIVE_PHRASES: &[&str] = &[
-        "first take", "tiny desk", "unplugged", "concert", "acoustic session",
-        "live at", "live from", "live in", "live ver", "live performance", "live session",
-    ];
-    let has_tagged_live = [
-        "(live", "（live", "[live", "【live", "〖live", "| live", "｜live", "- live",
-    ]
-    .iter()
-    .any(|k| t.contains(k))
-        || t.ends_with(" live");
-    if LIVE_CJK.iter().any(|k| t.contains(k) || a.contains(k))
-        || LIVE_PHRASES.iter().any(|k| t.contains(k) || a.contains(k))
-        || has_tagged_live
-    {
+    const LIVE_TAGS: &[&str] = &["(live", "（live", "[live", "【live", "〖live", "| live", "｜live", "- live"];
+    if LIVE_MARKERS.iter().any(|k| t.contains(k) || a.contains(k)) || has_any(LIVE_TAGS) || t.ends_with(" live") {
         return (BrowserTrackIntent::Live, None);
     }
 
@@ -252,64 +231,53 @@ pub fn detect_browser_track_intent(title: &str, artist: &str) -> (BrowserTrackIn
         "official music video", "music video", "official video", "official mv",
         "m/v", "官方mv", "官方版mv", "音乐录影带", "剧情版",
     ];
-    if MV_PHRASES.iter().any(|k| t.contains(k))
-        || contains_ascii_word_ignore_case(&t, "mv")
-        || contains_ascii_word_ignore_case(&t, "pv")
-    {
+    if has_any(MV_PHRASES) || contains_ascii_word_ignore_case(&t, "mv") || contains_ascii_word_ignore_case(&t, "pv") {
         return (BrowserTrackIntent::MusicVideo, None);
     }
 
     const LYRIC_MARKERS: &[&str] = &[
-        "lyric video", "lyrics video", "official lyric", "official audio",
-        "audio only", "visualizer", "歌词版", "动态歌词", "纯享歌词",
-        "滚动歌词", "中日字幕", "中文字幕", "双语字幕", "歌词",
+        "lyric video", "lyrics video", "official lyric", "official audio", "audio only",
+        "visualizer", "歌词版", "动态歌词", "纯享歌词", "滚动歌词", "中日字幕", "中文字幕", "双语字幕", "歌词",
     ];
-    if LYRIC_MARKERS.iter().any(|k| t.contains(k))
-        || contains_ascii_word_ignore_case(&t, "lyrics")
-        || contains_ascii_word_ignore_case(&t, "lyric")
-    {
+    if has_any(LYRIC_MARKERS) || contains_ascii_word_ignore_case(&t, "lyrics") || contains_ascii_word_ignore_case(&t, "lyric") {
         return (BrowserTrackIntent::LyricVideo, None);
     }
-
     (BrowserTrackIntent::Standard, None)
 }
 
-/// 从已转小写简体的标题中解析如 `0.8x` / `1.25倍速` / `x1.2` 等倍速标记
+/// 从已转小写简体的标题中解析如 `0.8x` / `1.25倍速` 等倍速标记
 fn parse_speed_rate_hint(lower_simp: &str) -> Option<f64> {
     let bytes = lower_simp.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            let mut has_dot = false;
-            while i < bytes.len() {
-                if bytes[i].is_ascii_digit() {
-                    i += 1;
-                } else if bytes[i] == b'.' && !has_dot && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-                    has_dot = true;
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let num_str = &lower_simp[start..i];
-            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-            let rest = &lower_simp[i..];
-            let rest_trimmed = rest.trim_start();
-            let matched_suffix = if let Some(after_x) = rest_trimmed.strip_prefix('x') {
-                after_x.is_empty() || !after_x.as_bytes()[0].is_ascii_alphanumeric()
-            } else {
-                rest_trimmed.starts_with("倍速") || rest_trimmed.starts_with('倍')
-            };
-            if left_ok && matched_suffix {
-                if let Ok(r) = num_str.parse::<f64>() {
-                    if r.is_finite() && (0.5..=2.0).contains(&r) && (r - 1.0).abs() >= 0.04 {
-                        return Some(r);
-                    }
-                }
-            }
-        } else {
+        if !bytes[i].is_ascii_digit() {
             i += 1;
+            continue;
+        }
+        let start = i;
+        let mut has_dot = false;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                i += 1;
+            } else if bytes[i] == b'.' && !has_dot && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                has_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let rest = lower_simp[i..].trim_start();
+        let suffix_ok = rest.strip_prefix('x').map_or_else(
+            || rest.starts_with("倍速") || rest.starts_with('倍'),
+            |after| after.as_bytes().first().is_none_or(|b| !b.is_ascii_alphanumeric()),
+        );
+        if left_ok && suffix_ok {
+            if let Ok(r) = lower_simp[start..i].parse::<f64>() {
+                if r.is_finite() && (0.5..=2.0).contains(&r) && (r - 1.0).abs() >= 0.04 {
+                    return Some(r);
+                }
+            }
         }
     }
     None
@@ -2029,62 +1997,39 @@ fn score_candidate_pair(
             if query.is_browser {
                 let is_mv_or_wide = query.is_widescreen_video_art()
                     || query.browser_intent == BrowserTrackIntent::MusicVideo;
-                if query.is_square_album_art()
-                    && !is_mv_or_wide
-                    && query.browser_intent != BrowserTrackIntent::SpeedMod
-                {
-                    // 1:1 专辑封面（如网页音乐播放器/YouTube Music）使用严格对称容差
-                    if diff <= 1.0 {
-                        30
-                    } else if diff <= 2.5 {
-                        26
-                    } else if diff <= 5.0 {
-                        14
-                    } else if diff <= 10.0 {
-                        0
-                    } else if diff <= 20.0 {
-                        -24
-                    } else {
-                        return None;
+                if query.is_square_album_art() && !is_mv_or_wide && query.browser_intent != BrowserTrackIntent::SpeedMod {
+                    // 1:1 专辑封面使用严格对称容差
+                    match diff {
+                        d if d <= 1.0 => 30,
+                        d if d <= 2.5 => 26,
+                        d if d <= 5.0 => 14,
+                        d if d <= 10.0 => 0,
+                        d if d <= 20.0 => -24,
+                        _ => return None,
                     }
                 } else if is_mv_or_wide {
-                    // 16:9 影片或 MV 非对称模型：允许片头片尾使 ΔD 在 [+3, +45] 温和递减，ΔD < -8 严罚
-                    let delta = query.duration_secs - cd;
-                    if (-2.5..=3.0).contains(&delta) {
-                        30
-                    } else if delta > 3.0 {
-                        if delta <= 10.0 {
-                            24
-                        } else if delta <= 20.0 {
-                            16
-                        } else if delta <= 35.0 {
-                            8
-                        } else if delta <= 45.0 {
-                            0
-                        } else {
-                            -28
-                        }
-                    } else if delta >= -5.0 {
-                        18
-                    } else if delta >= -8.0 {
-                        6
-                    } else if delta >= -15.0 {
-                        -24
-                    } else {
-                        -42
+                    // 16:9 影片或 MV 非对称模型：ΔD ∈ [+3, +45] 温和递减，ΔD < -8 严罚
+                    match query.duration_secs - cd {
+                        d if (-2.5..=3.0).contains(&d) => 30,
+                        d if d > 3.0 && d <= 10.0 => 24,
+                        d if d > 10.0 && d <= 20.0 => 16,
+                        d if d > 20.0 && d <= 35.0 => 8,
+                        d if d > 35.0 && d <= 45.0 => 0,
+                        d if d > 45.0 => -28,
+                        d if d >= -5.0 => 18,
+                        d if d >= -8.0 => 6,
+                        d if d >= -15.0 => -24,
+                        _ => -42,
                     }
-                } else if diff <= 2.0 {
-                    30
-                } else if diff <= 5.0 {
-                    24
-                } else if diff <= 12.0 {
-                    14
-                } else if diff <= 25.0 {
-                    2
-                } else if diff <= 45.0 {
-                    -12
                 } else {
-                    -30
+                    match diff {
+                        d if d <= 2.0 => 30,
+                        d if d <= 5.0 => 24,
+                        d if d <= 12.0 => 14,
+                        d if d <= 25.0 => 2,
+                        d if d <= 45.0 => -12,
+                        _ => -30,
+                    }
                 }
             } else if diff <= 1.0 {
                 30
@@ -2168,72 +2113,45 @@ pub fn cross_source_consensus_bonuses(items: &[(&str, &str, Option<f64>)]) -> Ve
     if items.len() < 2 {
         return vec![0; items.len()];
     }
-    struct NormItem {
-        title: String,
-        stripped_title: String,
-        version_lower: String,
-        artists: Vec<String>,
-        duration: Option<f64>,
-    }
-    let prepared: Vec<NormItem> = items
+    let prepared: Vec<_> = items
         .iter()
         .map(|&(title, artist, dur)| {
             let t_simp = to_simplified_chinese(title);
-            let norm_t = normalize_simplified_token(&t_simp);
-            let norm_s = normalize_simplified_token(&strip_parenthetical(&t_simp));
-            let ver = strip_collaboration_tags(&t_simp).to_lowercase();
-            let artists = split_simplified_artists(&to_simplified_chinese(artist));
-            let duration = dur.filter(|d| d.is_finite() && *d > 1.0);
-            NormItem {
-                title: norm_t,
-                stripped_title: norm_s,
-                version_lower: ver,
-                artists,
-                duration,
-            }
+            (
+                normalize_simplified_token(&t_simp),
+                normalize_simplified_token(&strip_parenthetical(&t_simp)),
+                strip_collaboration_tags(&t_simp).to_lowercase(),
+                split_simplified_artists(&to_simplified_chinese(artist)),
+                dur.filter(|d| d.is_finite() && *d > 1.0),
+            )
         })
         .collect();
 
-    let mut bonuses = vec![0i32; prepared.len()];
-    for i in 0..prepared.len() {
-        let a = &prepared[i];
-        let Some(da) = a.duration else { continue };
-        if a.title.is_empty() || a.artists.is_empty() {
-            continue;
-        }
-        let mut peers = 0usize;
-        for (j, b) in prepared.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            let Some(db) = b.duration else { continue };
-            if (da - db).abs() > 3.0 || b.title.is_empty() || b.artists.is_empty() {
-                continue;
-            }
-            let same_title = a.title == b.title
-                || (!a.stripped_title.is_empty()
-                    && a.stripped_title == b.stripped_title
-                    && !has_extra_version_marker_prepared(&a.version_lower, &b.version_lower)
-                    && !has_extra_version_marker_prepared(&b.version_lower, &a.version_lower));
-            if !same_title {
-                continue;
-            }
-            let same_artist = a
-                .artists
+    prepared
+        .iter()
+        .enumerate()
+        .map(|(i, (ta, sa, va, aa, da))| {
+            let (Some(da), false, false) = (*da, ta.is_empty(), aa.is_empty()) else {
+                return 0;
+            };
+            let peers = prepared
                 .iter()
-                .any(|ax| b.artists.iter().any(|bx| ax == bx));
-            if same_artist {
-                peers += 1;
-            }
-        }
-        bonuses[i] = match peers {
-            0 => 0,
-            1 => 10,
-            2 => 16,
-            _ => 20,
-        };
-    }
-    bonuses
+                .enumerate()
+                .filter(|&(j, (tb, sb, vb, ab, db))| {
+                    j != i
+                        && db.is_some_and(|db| (da - db).abs() <= 3.0)
+                        && !tb.is_empty()
+                        && (ta == tb
+                            || (!sa.is_empty()
+                                && sa == sb
+                                && !has_extra_version_marker_prepared(va, vb)
+                                && !has_extra_version_marker_prepared(vb, va)))
+                        && aa.iter().any(|ax| ab.iter().any(|bx| ax == bx))
+                })
+                .count();
+            match peers { 0 => 0, 1 => 10, 2 => 16, _ => 20 }
+        })
+        .collect()
 }
 
 pub fn source_tiebreak_rank(source: LyricSource) -> u8 {
