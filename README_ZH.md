@@ -283,6 +283,13 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 <a name="credits"></a>
 
+## 致谢
+
+- [BetterLyrics](https://github.com/jayfunc/BetterLyrics) —— 歌词检索与匹配思路参考
+- [Lyricify Lyrics Helper](https://github.com/WXRIW/Lyricify-Lyrics-Helper) —— 在线歌词搜索、解密与解析能力
+
+---
+
 ## 开发者与许可
 
 <div align="center">
