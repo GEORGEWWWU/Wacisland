@@ -271,12 +271,37 @@ pub(crate) fn window_title_matches_track(win_title: &str, target_title: &str) ->
     })
 }
 
+/// 纯 Win32 窗口标题白名单预过滤：仅放行 YouTube/YTM 视频与 B站视频页（排除直播间与首页），
+/// 避免在 Twitch、B站直播或普通网页上调用 UIA 唤醒 Chromium 内部无障碍树引发卡顿或崩溃。
+fn is_supported_uia_window_title(raw_title: &str) -> bool {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains(" - youtube") {
+        return true;
+    }
+    if lower.contains("哔哩哔哩直播")
+        || lower.contains("嗶哩嗶哩直播")
+        || lower.contains("bilibili直播")
+        || lower.contains("live.bilibili")
+        || lower.contains("干杯~-bilibili")
+        || lower.contains("干杯~ - bilibili")
+    {
+        return false;
+    }
+    lower.contains("_bilibili")
+        || lower.contains("哔哩哔哩_bilibili")
+        || lower.contains("嗶哩嗶哩_bilibili")
+        || lower.contains("- bilibili")
+}
+
 struct EnumTargetCtx {
     exe_name: &'static str,
     target_title: String,
     skip_hwnd: HWND,
     visible: Vec<HWND>,
-    minimized: Vec<HWND>,
 }
 
 unsafe extern "system" fn enum_browser_hwnds_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -284,34 +309,35 @@ unsafe extern "system" fn enum_browser_hwnds_proc(hwnd: HWND, lparam: LPARAM) ->
     if ctx.visible.len() >= MAX_WINDOWS_TO_PROBE {
         return BOOL(0);
     }
-    if hwnd == ctx.skip_hwnd || !is_probeable_top_window(hwnd) || !window_matches_exe(hwnd, ctx.exe_name) {
+    if hwnd == ctx.skip_hwnd || !is_probeable_top_window(hwnd) || IsIconic(hwnd).as_bool() {
         return BOOL(1);
     }
+    // 先按纯 Win32 窗口标题过滤目标平台与曲目，再执行 OpenProcess，避免无故唤醒 UIA
     let title = read_window_title_stack(hwnd);
-    if !window_title_matches_track(&title, &ctx.target_title) {
+    if !is_supported_uia_window_title(&title) || !window_title_matches_track(&title, &ctx.target_title) {
         return BOOL(1);
     }
-    if IsIconic(hwnd).as_bool() {
-        if ctx.minimized.len() < MAX_WINDOWS_TO_PROBE {
-            ctx.minimized.push(hwnd);
-        }
-    } else {
-        ctx.visible.push(hwnd);
+    if !window_matches_exe(hwnd, ctx.exe_name) {
+        return BOOL(1);
     }
+    ctx.visible.push(hwnd);
     BOOL(1)
 }
 
 unsafe fn collect_candidate_browser_windows(exe_name: &'static str, target_title: &str) -> Vec<HWND> {
     let mut visible = Vec::with_capacity(MAX_WINDOWS_TO_PROBE);
-    let mut minimized = Vec::new();
     let fg = GetForegroundWindow();
-    let skip_hwnd = if is_probeable_top_window(fg)
-        && !IsIconic(fg).as_bool()
-        && window_matches_exe(fg, exe_name)
-        && window_title_matches_track(&read_window_title_stack(fg), target_title)
-    {
-        visible.push(fg);
-        fg
+    let skip_hwnd = if is_probeable_top_window(fg) && !IsIconic(fg).as_bool() {
+        let fg_title = read_window_title_stack(fg);
+        if is_supported_uia_window_title(&fg_title)
+            && window_title_matches_track(&fg_title, target_title)
+            && window_matches_exe(fg, exe_name)
+        {
+            visible.push(fg);
+            fg
+        } else {
+            HWND::default()
+        }
     } else {
         HWND::default()
     };
@@ -321,17 +347,9 @@ unsafe fn collect_candidate_browser_windows(exe_name: &'static str, target_title
             target_title: target_title.to_string(),
             skip_hwnd,
             visible,
-            minimized,
         };
         let _ = EnumWindows(Some(enum_browser_hwnds_proc), LPARAM(&mut ctx as *mut _ as isize));
         visible = ctx.visible;
-        minimized = ctx.minimized;
-    }
-    for hwnd in minimized {
-        if visible.len() >= MAX_WINDOWS_TO_PROBE {
-            break;
-        }
-        visible.push(hwnd);
     }
     visible
 }
@@ -483,5 +501,19 @@ mod tests {
         assert_eq!(resolve_browser_exe_from_app_id("msedge.exe"), Some("msedge.exe"));
         assert_eq!(resolve_browser_exe_from_app_id("cloudmusic.exe"), None);
         assert_eq!(probe_active_browser_url("cloudmusic.exe", "Song"), None);
+    }
+
+    #[test]
+    fn uia_window_title_filter_blocks_livestreams_and_non_video_sites() {
+        assert!(is_supported_uia_window_title("周杰伦 晴天 - YouTube - Google Chrome"));
+        assert!(is_supported_uia_window_title("晴天 - YouTube Music - Google Chrome"));
+        assert!(is_supported_uia_window_title("某歌手演唱会直播录像_哔哩哔哩_bilibili - Google Chrome"));
+        assert!(is_supported_uia_window_title("【4K】晴天_嗶哩嗶哩_bilibili - Microsoft Edge"));
+
+        assert!(!is_supported_uia_window_title("YouTube - Google Chrome"));
+        assert!(!is_supported_uia_window_title("某主播 - 哔哩哔哩直播，二次元弹幕直播平台 - Google Chrome"));
+        assert!(!is_supported_uia_window_title("哔哩哔哩 (゜-゜)つロ 干杯~-bilibili - Google Chrome"));
+        assert!(!is_supported_uia_window_title("Faker - Twitch - Google Chrome"));
+        assert!(!is_supported_uia_window_title("Spotify - Web Player - Google Chrome"));
     }
 }

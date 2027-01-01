@@ -1437,7 +1437,14 @@ fn collect_browser_align_context(job: &FetchJob, allow_uia: bool) -> BrowserAlig
         page_lyrics = snap.page_lyrics;
     }
 
-    if youtube_video_id.is_none() && allow_uia && job.browser_uia_probe && !job.cancel.load(Ordering::Relaxed) {
+    // 扩展已连接或已拿到 media_uid 时跳过 UIA，避免触发 Chromium 无障碍树引发卡顿或崩溃
+    if media_uid.is_none()
+        && youtube_video_id.is_none()
+        && allow_uia
+        && job.browser_uia_probe
+        && !is_browser_bridge_connected()
+        && !job.cancel.load(Ordering::Relaxed)
+    {
         let probe_title = if job.query.clean_title.is_empty() { &job.raw_title } else { &job.query.clean_title };
         if let Some(ctx) = probe_active_browser_url(&job.app_id, probe_title) {
             logger::info("LYRICS", &format!("UIA browser probe matched domain={} video_id={:?} bvid={:?}", ctx.domain, ctx.youtube_video_id, ctx.bilibili_bvid));

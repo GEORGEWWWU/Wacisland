@@ -4,6 +4,7 @@
 
   const FRAME_MS = 100, FLUSH_EVERY = 4, FFT_SIZE = 1024;
   let audioCtx = null, mediaStream = null, timerId = null, activeTabId = null, batch = [];
+  let captureGen = 0;
 
   function notifyStartResult(tabId, ok, error = "") {
     if (tabId == null) return;
@@ -14,17 +15,20 @@
     } catch (_) {}
   }
 
-  function stopCapture() {
+  async function stopCapture() {
+    captureGen += 1;
     if (timerId) { clearInterval(timerId); timerId = null; }
     batch = [];
     activeTabId = null;
-    if (mediaStream) {
-      try { mediaStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
-      mediaStream = null;
+    const stream = mediaStream;
+    mediaStream = null;
+    if (stream) {
+      try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
     }
-    if (audioCtx) {
-      try { audioCtx.close(); } catch (_) {}
-      audioCtx = null;
+    const ctx = audioCtx;
+    audioCtx = null;
+    if (ctx) {
+      try { await ctx.close(); } catch (_) {}
     }
   }
 
@@ -40,10 +44,12 @@
   }
 
   async function startCapture(tabId, streamId) {
-    stopCapture();
+    await stopCapture();
+    const gen = ++captureGen;
     activeTabId = tabId;
+    let stream = null, ctx = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           mandatory: {
             chromeMediaSource: "tab",
@@ -52,8 +58,17 @@
         },
         video: false,
       });
-      const ctx = new AudioContext();
+      if (gen !== captureGen) {
+        try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+        return;
+      }
+      ctx = new AudioContext();
       if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+      if (gen !== captureGen) {
+        try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+        try { await ctx.close(); } catch (_) {}
+        return;
+      }
       const src = ctx.createMediaStreamSource(stream);
       // 直通系统输出保证网页正常发声、绝不静音
       src.connect(ctx.destination);
@@ -81,8 +96,8 @@
       audioCtx = ctx;
       stream.getTracks().forEach((t) => {
         t.addEventListener("ended", () => {
-          if (activeTabId === tabId) {
-            stopCapture();
+          if (gen === captureGen && activeTabId === tabId) {
+            void stopCapture();
             notifyStartResult(tabId, false, "track_ended");
           }
         }, { once: true });
@@ -132,17 +147,26 @@
       }, FRAME_MS);
       notifyStartResult(tabId, true);
     } catch (err) {
-      stopCapture();
-      notifyStartResult(tabId, false, err ? String(err.message || err) : "capture_failed");
+      if (gen === captureGen) {
+        await stopCapture();
+        notifyStartResult(tabId, false, err ? String(err.message || err) : "capture_failed");
+      } else {
+        if (stream) { try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {} }
+        if (ctx) { try { await ctx.close(); } catch (_) {} }
+      }
     }
   }
 
-  chrome.runtime.onMessage.addListener((msg) => {
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.target !== "wacisland_offscreen") return;
     if (msg.type === "start_tab_audio" && msg.streamId && msg.tabId != null) {
-      startCapture(msg.tabId, msg.streamId);
+      void startCapture(msg.tabId, msg.streamId);
     } else if (msg.type === "stop_tab_audio") {
-      stopCapture();
+      // 等待 MediaStreamTrack 与 AudioContext 彻底释放后再回复，避免强关 offscreen 导致崩溃
+      void stopCapture().finally(() => {
+        try { sendResponse({ ok: true }); } catch (_) {}
+      });
+      return true;
     }
   });
 })();

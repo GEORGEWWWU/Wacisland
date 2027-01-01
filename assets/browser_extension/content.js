@@ -3,7 +3,8 @@
   "use strict";
 
   const PLAYING_MS = 650, PAUSED_MS = 5000, COOLDOWN_MS = 120, MAX_LYRICS = 200, MAX_LYRICS_UTF8_BYTES = 40 * 1024;
-  const MEDIA_EVENTS = ["play", "pause", "seeking", "seeked", "ratechange", "loadedmetadata", "durationchange", "emptied"];
+  // 移除 durationchange：避免 YouTube/B 站 MSE 分片与直播高频触发重度 DOM 扫描
+  const MEDIA_EVENTS = ["play", "pause", "seeking", "seeked", "ratechange", "loadedmetadata", "emptied"];
   const textEncoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
   const SITES = {
@@ -46,6 +47,7 @@
   SITES["m.youtube.com"] = SITES["www.youtube.com"];
 
   let trackedMedia = null, lastSendAt = 0, lastUrl = location.href, lastTrackKey = "", seekSeq = 0;
+  let lastIsLive = false, lastScanAt = 0, pollTimer = null, destroyed = false;
   let obsTrack = "", obsMap = new Map(), lastActiveText = "";
   let lastLyricsTrack = "", lastLyricsHash = "";
 
@@ -206,10 +208,10 @@
     return clampLyricsUtf8(out);
   }
 
-  function buildSnapshot(forceLyrics = false) {
+  function buildSnapshot(forceLyrics = false, knownMedia = undefined) {
     const host = location.hostname || "";
     const cfg = SITES[host];
-    const media = findPrimaryMedia();
+    const media = knownMedia !== undefined ? knownMedia : findPrimaryMedia();
     const fb = extractDomFallback(host);
     const hasMedia = media && Number.isFinite(media.currentTime);
     if (!hasMedia && !Number.isFinite(fb.currentTime)) return null;
@@ -218,6 +220,7 @@
     const rawDur = media ? media.duration : NaN;
     const isLive = rawDur === Infinity
       || (host.endsWith("youtube.com") && Boolean(document.querySelector(".ytp-live")));
+    lastIsLive = isLive;
     const duration = Number.isFinite(rawDur) && rawDur > 0
       ? rawDur
       : Number.isFinite(fb.duration) && fb.duration > 0 ? fb.duration : 0;
@@ -266,28 +269,50 @@
     return snap;
   }
 
-  function sendSnapshot(force, immediate = false, forceLyrics = false) {
+  function sendSnapshot(force, immediate = false, forceLyrics = false, knownMedia = undefined) {
+    if (destroyed) return;
     try {
-      if (!chrome?.runtime?.id) return;
-      const now = Date.now(), snap = buildSnapshot(forceLyrics);
+      if (!chrome?.runtime?.id) { teardown(); return; }
+      const now = Date.now(), urlChanged = location.href !== lastUrl;
+      // 节流前置：非强制且未切页时，跳过背景/暂停/直播低频窗口，避免无谓 DOM 扫描
+      if (!force && !urlChanged) {
+        const refMedia = knownMedia !== undefined ? knownMedia : (trackedMedia?.isConnected ? trackedMedia : null);
+        const fastPaused = refMedia ? Boolean(refMedia.paused || refMedia.ended) : false;
+        if (fastPaused && document.visibilityState !== "visible") return;
+        const interval = (fastPaused || lastIsLive) ? PAUSED_MS : PLAYING_MS;
+        if (now - lastSendAt < interval) return;
+      } else if (!immediate && !urlChanged && now - lastSendAt < COOLDOWN_MS) {
+        return;
+      }
+      const snap = buildSnapshot(forceLyrics, knownMedia);
       if (!snap) return;
       const tk = `${snap.videoId || ""}|${snap.title}|${snap.artist}`;
-      const changed = tk !== lastTrackKey || location.href !== lastUrl;
+      const changed = tk !== lastTrackKey || urlChanged;
       if (!force && !changed) {
-        if (now - lastSendAt < (snap.paused ? PAUSED_MS : PLAYING_MS)) return;
         if (snap.paused && document.visibilityState !== "visible") return;
-      } else if (!immediate && !changed && now - lastSendAt < COOLDOWN_MS) {
-        return;
+        const interval = (snap.paused || snap.isLive) ? PAUSED_MS : PLAYING_MS;
+        if (now - lastSendAt < interval) return;
       }
       lastSendAt = now; lastUrl = location.href; lastTrackKey = tk;
       chrome.runtime.sendMessage({ type: "wacisland_bridge_event", payload: snap }, () => { void chrome.runtime.lastError; });
-    } catch (_) {}
+    } catch (_) {
+      if (!chrome?.runtime?.id) teardown();
+    }
   }
 
   const onMediaEvent = (ev) => {
     const isSeek = ev?.type === "seeking" || ev?.type === "seeked";
     if (isSeek) seekSeq += 1;
-    sendSnapshot(true, isSeek || ev?.type === "play" || ev?.type === "pause");
+    sendSnapshot(true, isSeek || ev?.type === "play" || ev?.type === "pause", false, trackedMedia);
+  };
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible") sendSnapshot(true);
+  };
+  const onRuntimeMessage = (msg) => {
+    if (msg?.type === "wacisland_force_sync") {
+      lastLyricsHash = "";
+      sendSnapshot(true, true, true);
+    }
   };
   function bindMedia(el) {
     if (trackedMedia === el) return;
@@ -295,23 +320,46 @@
     trackedMedia = el;
     for (const ev of MEDIA_EVENTS) trackedMedia?.addEventListener(ev, onMediaEvent, { passive: true });
   }
+  function teardown() {
+    if (destroyed) return;
+    destroyed = true;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    bindMedia(null);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    try { chrome.runtime?.onMessage?.removeListener(onRuntimeMessage); } catch (_) {}
+  }
 
-  chrome.runtime?.onMessage?.addListener((msg) => {
-    if (msg?.type === "wacisland_force_sync") {
-      lastLyricsHash = "";
-      sendSnapshot(true, true, true);
-    }
-  });
+  chrome.runtime?.onMessage?.addListener(onRuntimeMessage);
 
-  setInterval(() => {
+  pollTimer = setInterval(() => {
+    if (destroyed) return;
+    if (!chrome?.runtime?.id) { teardown(); return; }
     try {
+      const now = Date.now(), urlChanged = location.href !== lastUrl;
+      const hidden = document.visibilityState !== "visible";
+      // 已绑定活跃媒体节点时跳过每轮 querySelectorAll 重复扫描
+      if (trackedMedia && trackedMedia.isConnected && !urlChanged) {
+        const paused = Boolean(trackedMedia.paused || trackedMedia.ended);
+        if (paused && hidden) return;
+        if (paused && now - lastScanAt >= PAUSED_MS) {
+          lastScanAt = now;
+          const m = findPrimaryMedia();
+          if (m !== trackedMedia) { bindMedia(m); if (m) sendSnapshot(true, false, false, m); return; }
+        }
+        sendSnapshot(false, false, false, trackedMedia);
+        return;
+      }
+      if (hidden && !urlChanged && now - lastScanAt < PAUSED_MS) return;
+      lastScanAt = now;
       const m = findPrimaryMedia();
-      if (m !== trackedMedia) { bindMedia(m); if (m) sendSnapshot(true); }
-      sendSnapshot(false);
-    } catch (_) {}
+      if (m !== trackedMedia) { bindMedia(m); if (m) { sendSnapshot(true, false, false, m); return; } }
+      sendSnapshot(false, false, false, m);
+    } catch (_) {
+      if (!chrome?.runtime?.id) teardown();
+    }
   }, PLAYING_MS);
 
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") sendSnapshot(true); });
+  document.addEventListener("visibilitychange", onVisibilityChange);
   bindMedia(findPrimaryMedia());
-  sendSnapshot(true, true, true);
+  sendSnapshot(true, true, true, trackedMedia);
 })();

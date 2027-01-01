@@ -8,8 +8,14 @@ const SESSION_KEY = "wacisland_bridge_state";
 let backoffMs = 0, nextRetryAt = 0, inFlight = false, pendingPayload = null;
 let activePlayingTabId = null, lastPlayingAt = 0;
 let pinnedTabId = null, tabAudioActive = false, queuedFrames = [];
-let restorePromise = null;
+let restorePromise = null, pinOpChain = Promise.resolve();
 const tabTrackState = new Map();
+
+function runPinOp(fn) {
+  const next = pinOpChain.then(fn, fn);
+  pinOpChain = next.catch(() => {});
+  return next;
+}
 
 function resetBackoff() {
   backoffMs = 0;
@@ -130,11 +136,27 @@ async function stopTabAudio() {
   tabAudioActive = false;
   queuedFrames = [];
   saveState();
+  let hasDoc = false;
   try {
-    chrome.runtime.sendMessage({ target: "wacisland_offscreen", type: "stop_tab_audio" }, () => {
-      void chrome.runtime.lastError;
-    });
+    hasDoc = Boolean(await chrome.offscreen?.hasDocument?.());
   } catch (_) {}
+  if (!hasDoc) return;
+  // 先等待 offscreen 释放音轨与 AudioContext（附 300ms 超时兜底），再关闭离屏文档
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (!settled) { settled = true; clearTimeout(timer); resolve(); }
+    };
+    const timer = setTimeout(done, 300);
+    try {
+      chrome.runtime.sendMessage({ target: "wacisland_offscreen", type: "stop_tab_audio" }, () => {
+        void chrome.runtime.lastError;
+        done();
+      });
+    } catch (_) {
+      done();
+    }
+  });
   try {
     if (await chrome.offscreen?.hasDocument?.()) {
       await chrome.offscreen.closeDocument();
@@ -198,24 +220,28 @@ async function pinTabWithAudio(tabId) {
   } catch (_) {}
 }
 
-chrome.action?.onClicked.addListener(async (tab) => {
-  await ensureStateRestored();
-  resetBackoff();
+chrome.action?.onClicked.addListener((tab) => {
   const tabId = tab?.id;
   if (tabId == null) return;
-  if (pinnedTabId === tabId) {
-    await unpinCurrentTab("unpin");
-  } else {
-    await pinTabWithAudio(tabId);
-  }
+  void runPinOp(async () => {
+    await ensureStateRestored();
+    resetBackoff();
+    if (pinnedTabId === tabId) {
+      await unpinCurrentTab("unpin");
+    } else {
+      await pinTabWithAudio(tabId);
+    }
+  });
 });
 
 chrome.tabs?.onRemoved.addListener(async (tabId) => {
   await ensureStateRestored();
-  tabTrackState.delete(tabId);
+  const tracked = tabTrackState.delete(tabId) || tabId === activePlayingTabId;
   if (tabId === pinnedTabId) {
-    await unpinCurrentTab("tab_removed");
-  } else {
+    await runPinOp(async () => {
+      if (tabId === pinnedTabId) await unpinCurrentTab("tab_removed");
+    });
+  } else if (tracked) {
     if (tabId === activePlayingTabId) activePlayingTabId = null;
     await notifyRustAction("tab_removed", tabId);
   }
