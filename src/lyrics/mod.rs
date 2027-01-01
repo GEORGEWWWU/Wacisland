@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::config::{AppConfig, LyricSource, LyricSourceMode};
 use crate::logger;
 use crate::lyrics::browser_identify::{
-    build_title_only_fallback, resolve_layer1, resolve_layer2_itunes, shift_lyric_lines,
-    verify_reverse_match, BrowserIdentifyCache, BrowserTrackContext, FALLBACK_TRIGGER_SCORE,
+    build_title_only_fallback, resolve_layer1, resolve_layer2_itunes, verify_reverse_match,
+    BrowserIdentifyCache, BrowserTrackContext, FALLBACK_TRIGGER_SCORE,
 };
 use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
@@ -320,6 +320,8 @@ struct RequestSignature {
     manual_source: LyricSource,
     want_wbw: bool,
     browser_duration_blocked: bool,
+    // B站多P合集切P时SMTC主标题与UP主可能不变，仅时长变化，需纳入签名重触发抓取
+    browser_duration_bucket: u32,
 }
 
 type SharedLyricCache = Arc<Mutex<VecDeque<(CacheKey, Arc<LyricTrack>)>>>;
@@ -430,7 +432,7 @@ fn run_fetch_once(job: &FetchJob, wbw_circuits: &WbwCircuits) -> Option<SourceMa
     run_fetch_with_query(&job.query, job, wbw_circuits)
 }
 
-/// 仅在浏览器来源执行双层歌名识别与兜底，不改动原生音乐播放器任何检索/评分逻辑。
+/// 仅在浏览器来源执行 Fast Path 本地优先 + 双层歌名识别与严格增分覆盖，不改动原生音乐播放器逻辑。
 fn run_browser_fetch_pipeline(
     job: &FetchJob,
     bctx: &BrowserTrackContext,
@@ -438,53 +440,144 @@ fn run_browser_fetch_pipeline(
     wbw_circuits: &WbwCircuits,
     generation: &AtomicU64,
 ) -> (Option<SourceMatch>, bool) {
-    let try_query = |is_browser: bool, t: &str, a: &str, alb: &str, dur: f64| -> Option<SourceMatch> {
+    let mut seen: Vec<(String, String, u32)> = Vec::with_capacity(4);
+    let make_seen_key = |q: &TrackQuery| {
+        (
+            q.primary_cache.norm_title.clone(),
+            q.primary_cache.norm_artist.clone(),
+            (q.duration_secs / 5.0).round().max(0.0) as u32,
+        )
+    };
+    let try_query = |seen: &mut Vec<(String, String, u32)>,
+                     is_browser: bool,
+                     t: &str,
+                     a: &str,
+                     alb: &str,
+                     dur: f64|
+     -> Option<SourceMatch> {
         if is_job_stale(job, generation) {
             return None;
         }
         let q = Arc::new(build_track_query_inner(is_browser, t, a, alb, dur));
-        (!q.clean_title.is_empty()).then(|| run_fetch_with_query(&q, job, wbw_circuits)).flatten()
+        if q.clean_title.is_empty() {
+            return None;
+        }
+        let sk = make_seen_key(&q);
+        if seen.contains(&sk) {
+            return None;
+        }
+        seen.push(sk);
+        run_fetch_with_query(&q, job, wbw_circuits)
     };
 
-    let (mut fetched, mut skip_cache) = (None, false);
+    let (mut fetched, mut skip_cache, mut is_multipart) = (None::<SourceMatch>, false, false);
+    let has_reliable_meta = (!job.query.clean_artist.is_empty() && !job.query.artist_is_channel)
+        || !bctx.raw_album.trim().is_empty();
 
-    // 第一层：零扩展 UIA URL → YouTube 官方卡片/章节 或 B站多P/简介
-    if let Some(r) = resolve_layer1(bctx, id_cache, &job.cancel) {
-        if let Some(mut m) = try_query(!r.treat_as_official, &r.title, &r.artist, &r.album, r.duration_secs) {
-            if let Some(ch) = r.chapter_start_secs {
-                shift_lyric_lines(&mut m.lines, ch);
-                skip_cache = true;
-            }
-            logger::info("LYRICS", &format!("Browser L1 ({}) '{}' - '{}' (score={})", r.source_tag, r.title, r.artist, m.score));
-            fetched = Some(m);
+    // Fast Path：元信息可靠时优先直查，高分命中即结束（零 UIA、零额外 HTTP）
+    if has_reliable_meta && !is_job_stale(job, generation) {
+        seen.push(make_seen_key(&job.query));
+        fetched = run_fetch_once(job, wbw_circuits);
+        if fetched.as_ref().is_some_and(|m| m.score >= FALLBACK_TRIGGER_SCORE) {
+            return (fetched, false);
         }
     }
 
-    if fetched.is_none() && !is_job_stale(job, generation) {
-        fetched = run_fetch_once(job, wbw_circuits);
-    }
-
-    // 第二层：仅在未命中或低分(<85)时走免费 iTunes 反向标准化
-    if !is_job_stale(job, generation) && fetched.as_ref().is_none_or(|m| m.score < FALLBACK_TRIGGER_SCORE) {
-        if let Some(r) = resolve_layer2_itunes(bctx, id_cache, &job.cancel) {
-            if let Some(m) = try_query(false, &r.title, &r.artist, "", r.duration_secs) {
-                let better = fetched.as_ref().is_none_or(|old| m.score >= old.score + 8 || (old.score < 75 && m.score >= 80));
-                if better {
-                    logger::info("LYRICS", &format!("Browser L2 ({}) '{}' - '{}' (score={})", r.source_tag, r.title, r.artist, m.score));
+    // 第一层：零扩展 UIA URL → YouTube 流式官方卡片/说明栏 或 B站多P/简介
+    if !is_job_stale(job, generation) {
+        if let Some(r) = resolve_layer1(bctx, id_cache, &job.cancel) {
+            if let Some(m) = try_query(
+                &mut seen,
+                !r.use_strict_duration,
+                &r.title,
+                &r.artist,
+                &r.album,
+                r.duration_secs,
+            ) {
+                if fetched.as_ref().is_none_or(|old| m.score > old.score) {
+                    logger::info(
+                        "LYRICS",
+                        &format!(
+                            "Browser L1 ({}) '{}' - '{}' (score={})",
+                            r.source_tag, r.title, r.artist, m.score
+                        ),
+                    );
+                    skip_cache = r.skip_cache;
+                    is_multipart = r.skip_cache;
                     fetched = Some(m);
-                    skip_cache = false;
                 }
             }
         }
     }
 
-    // 离线纯本地兜底：原查询含疑似搬运频道名且未命中时，用去噪整串无歌手补检 + 反向双向核验
-    if fetched.is_none() && !is_job_stale(job, generation) && !job.query.clean_artist.is_empty() {
-        if let Some(fb) = build_title_only_fallback(&bctx.raw_title) {
-            if let Some(m) = try_query(true, &fb, "", "", bctx.duration_secs) {
-                if verify_reverse_match(bctx, &m.matched_title, &m.matched_artist, m.duration_secs) {
-                    logger::info("LYRICS", &format!("Browser L2 (离线反向) '{}' - '{}' (score={})", m.matched_title, m.matched_artist, m.score));
+    // 未跑过 Fast Path 且仍未达高分时，补跑一次原 SMTC 查询（严格增分才覆盖）
+    if !has_reliable_meta
+        && !is_job_stale(job, generation)
+        && fetched.as_ref().is_none_or(|m| m.score < FALLBACK_TRIGGER_SCORE)
+    {
+        let sk = make_seen_key(&job.query);
+        if !seen.contains(&sk) {
+            seen.push(sk);
+            if let Some(m) = run_fetch_once(job, wbw_circuits) {
+                if fetched.as_ref().is_none_or(|old| m.score > old.score) {
                     fetched = Some(m);
+                    skip_cache = is_multipart;
+                }
+            }
+        }
+    }
+
+    // 第二层：仅在未命中或低分(<85)时走免费 iTunes 反向标准化（严格增分才覆盖）
+    if !is_job_stale(job, generation)
+        && fetched.as_ref().is_none_or(|m| m.score < FALLBACK_TRIGGER_SCORE)
+    {
+        if let Some(r) = resolve_layer2_itunes(bctx, id_cache, &job.cancel) {
+            if let Some(m) = try_query(
+                &mut seen,
+                !r.use_strict_duration,
+                &r.title,
+                &r.artist,
+                "",
+                r.duration_secs,
+            ) {
+                if fetched.as_ref().is_none_or(|old| m.score > old.score) {
+                    logger::info(
+                        "LYRICS",
+                        &format!(
+                            "Browser L2 ({}) '{}' - '{}' (score={})",
+                            r.source_tag, r.title, r.artist, m.score
+                        ),
+                    );
+                    fetched = Some(m);
+                    // 多P合集即便被 L2 提升也保持跳过共享缓存，避免串词
+                    skip_cache = is_multipart;
+                }
+            }
+        }
+    }
+
+    // 收敛的离线本地兜底：仅在非频道歌手可能阻挡切分/匹配且确实提取出新候选词时触发
+    if fetched.is_none()
+        && !is_job_stale(job, generation)
+        && !job.query.clean_artist.is_empty()
+        && !job.query.artist_is_channel
+    {
+        if let Some(fb) = build_title_only_fallback(&bctx.raw_title) {
+            let changed = fb.trim() != job.query.clean_title.trim()
+                || job.query.clean_title.contains(['-', '–', '—', '|', '｜']);
+            if changed {
+                if let Some(m) = try_query(&mut seen, true, &fb, "", "", bctx.duration_secs) {
+                    if verify_reverse_match(bctx, &m.matched_title, &m.matched_artist, m.duration_secs)
+                    {
+                        logger::info(
+                            "LYRICS",
+                            &format!(
+                                "Browser L2 (离线反向) '{}' - '{}' (score={})",
+                                m.matched_title, m.matched_artist, m.score
+                            ),
+                        );
+                        fetched = Some(m);
+                    }
                 }
             }
         }
@@ -605,6 +698,11 @@ impl LyricController {
         let want_wbw = cfg.word_by_word_lyrics;
         let is_browser = is_browser_app(&media.app_id);
         let browser_duration_blocked = is_browser && is_non_song_duration(media.duration_secs);
+        let browser_duration_bucket = if is_browser && media.duration_secs > 10.0 {
+            (media.duration_secs / 2.0).round().max(0.0) as u32
+        } else {
+            0
+        };
         let sig = RequestSignature {
             track_revision: media.track_revision,
             track_key: track_key.clone(),
@@ -616,6 +714,7 @@ impl LyricController {
             },
             want_wbw,
             browser_duration_blocked,
+            browser_duration_bucket,
         };
         {
             let Ok(mut last) = self.last_sig.lock() else {
@@ -687,7 +786,6 @@ impl LyricController {
                 raw_artist: media.artist.clone(),
                 raw_album: media.album.clone(),
                 duration_secs: media.duration_secs,
-                position_secs: media.live_position_secs(),
             })
         });
 

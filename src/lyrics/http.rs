@@ -126,6 +126,11 @@ fn wait_event(
     }
 }
 
+pub enum StreamAction {
+    Continue,
+    Stop,
+}
+
 pub fn http_get(
     host: &str,
     path: &str,
@@ -140,6 +145,37 @@ pub fn http_get_with_limit(
     host: &str, port: u16, secure: bool, path: &str, headers: &str, cancel: &AtomicBool, deadline: Instant, max_bytes: usize,
 ) -> Option<(u32, Vec<u8>)> {
     http_request("GET", host, port, secure, path, headers, None, cancel, deadline, max_bytes, 15_000)
+}
+
+/// 流式 GET：启用 WinHTTP gzip/deflate 自动解压，按 8KB 分块回调，可返回 Stop 提前中止连接。
+#[allow(clippy::too_many_arguments)]
+pub fn http_get_stream(
+    host: &str,
+    port: u16,
+    secure: bool,
+    path: &str,
+    headers: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    max_bytes: usize,
+    mut on_chunk: impl FnMut(&[u8]) -> StreamAction,
+) -> Option<u32> {
+    http_request_inner(
+        "GET",
+        host,
+        port,
+        secure,
+        path,
+        headers,
+        None,
+        cancel,
+        deadline,
+        max_bytes,
+        15_000,
+        true,
+        Some(&mut on_chunk),
+    )
+    .map(|(st, _)| st)
 }
 
 pub fn http_post(
@@ -180,6 +216,39 @@ fn http_request(
     max_response_bytes: usize,
     max_stage_timeout_ms: u128,
 ) -> Option<(u32, Vec<u8>)> {
+    http_request_inner(
+        method,
+        host,
+        port,
+        secure,
+        path,
+        headers,
+        body,
+        cancel,
+        deadline,
+        max_response_bytes,
+        max_stage_timeout_ms,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_request_inner(
+    method: &str,
+    host: &str,
+    port: u16,
+    secure: bool,
+    path: &str,
+    headers: &str,
+    body: Option<&[u8]>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    max_response_bytes: usize,
+    max_stage_timeout_ms: u128,
+    enable_decompression: bool,
+    mut stream_cb: Option<&mut dyn FnMut(&[u8]) -> StreamAction>,
+) -> Option<(u32, Vec<u8>)> {
     if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return None;
     }
@@ -214,6 +283,16 @@ fn http_request(
             null(),
             flags,
         ))?;
+
+        if enable_decompression {
+            // 仅在流式请求启用原生 gzip/deflate 自动解压，降低网络传输与延迟
+            let decomp: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+            let _ = WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_DECOMPRESSION,
+                Some(&decomp.to_ne_bytes()),
+            );
+        }
 
         let (tx, rx) = mpsc::channel();
         let (request_body_raw, body_len) = match body {
@@ -293,51 +372,79 @@ fn http_request(
         }
         let mut bytes = Vec::new();
         if status == 200 {
-            const MAX_INITIAL_PREALLOC_BYTES: usize = 128 * 1024;
-            let mut cl_buf = [0u16; 32];
-            let mut cl_bytes = (cl_buf.len() * std::mem::size_of::<u16>()) as u32;
-            let expected_len = if WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_CONTENT_LENGTH,
-                PCWSTR::null(),
-                Some(cl_buf.as_mut_ptr().cast()),
-                &mut cl_bytes,
-                null_mut(),
-            )
-            .is_ok()
-            {
-                let units = (cl_bytes as usize / std::mem::size_of::<u16>()).min(cl_buf.len());
-                parse_content_length_utf16(&cl_buf[..units])
+            if let Some(cb) = stream_cb.as_deref_mut() {
+                let mut total_read = 0usize;
+                loop {
+                    if !pending(WinHttpReadData(
+                        request.0,
+                        buffer,
+                        BUFFER_SIZE as u32,
+                        null_mut(),
+                    )) {
+                        return None;
+                    }
+                    let Notification::Read(n) = wait_event(&rx, cancel, deadline)? else {
+                        return None;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = std::slice::from_raw_parts(buffer_ptr.cast::<u8>(), n);
+                    if matches!(cb(chunk), StreamAction::Stop) {
+                        break;
+                    }
+                    total_read = total_read.saturating_add(n);
+                    if total_read >= max_response_bytes {
+                        break;
+                    }
+                }
             } else {
-                None
-            };
-            if let Some(len) = expected_len {
-                if len > max_response_bytes {
-                    return None;
-                }
-                // 预分配封顶 128KB，防止服务端虚报超大 Content-Length 触发瞬间内存峰值
-                bytes = Vec::with_capacity(len.min(MAX_INITIAL_PREALLOC_BYTES));
-            }
-            loop {
-                if !pending(WinHttpReadData(
+                const MAX_INITIAL_PREALLOC_BYTES: usize = 128 * 1024;
+                let mut cl_buf = [0u16; 32];
+                let mut cl_bytes = (cl_buf.len() * std::mem::size_of::<u16>()) as u32;
+                let expected_len = if WinHttpQueryHeaders(
                     request.0,
-                    buffer,
-                    BUFFER_SIZE as u32,
+                    WINHTTP_QUERY_CONTENT_LENGTH,
+                    PCWSTR::null(),
+                    Some(cl_buf.as_mut_ptr().cast()),
+                    &mut cl_bytes,
                     null_mut(),
-                )) {
-                    return None;
-                }
-                let Notification::Read(n) = wait_event(&rx, cancel, deadline)? else {
-                    return None;
+                )
+                .is_ok()
+                {
+                    let units = (cl_bytes as usize / std::mem::size_of::<u16>()).min(cl_buf.len());
+                    parse_content_length_utf16(&cl_buf[..units])
+                } else {
+                    None
                 };
-                if n == 0 {
-                    break;
+                if let Some(len) = expected_len {
+                    if len > max_response_bytes {
+                        return None;
+                    }
+                    // 预分配封顶 128KB，防止服务端虚报超大 Content-Length 触发瞬间内存峰值
+                    bytes = Vec::with_capacity(len.min(MAX_INITIAL_PREALLOC_BYTES));
                 }
-                if bytes.len() + n > max_response_bytes {
-                    return None;
+                loop {
+                    if !pending(WinHttpReadData(
+                        request.0,
+                        buffer,
+                        BUFFER_SIZE as u32,
+                        null_mut(),
+                    )) {
+                        return None;
+                    }
+                    let Notification::Read(n) = wait_event(&rx, cancel, deadline)? else {
+                        return None;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    if bytes.len() + n > max_response_bytes {
+                        return None;
+                    }
+                    let chunk = std::slice::from_raw_parts(buffer_ptr.cast::<u8>(), n);
+                    bytes.extend_from_slice(chunk);
                 }
-                let chunk = std::slice::from_raw_parts(buffer_ptr.cast::<u8>(), n);
-                bytes.extend_from_slice(chunk);
             }
         }
         Some((status, bytes))
