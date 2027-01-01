@@ -24,9 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::config::{AppConfig, LyricSource, LyricSourceMode};
 use crate::logger;
 use crate::lyrics::browser_identify::{
-    build_reverse_title_only_fallback, resolve_layer1_from_browser, resolve_layer2_itunes,
-    shift_lyric_lines, verify_reverse_fallback_match, BrowserIdentifyCache, BrowserTrackContext,
-    FALLBACK_TRIGGER_SCORE,
+    build_title_only_fallback, resolve_layer1, resolve_layer2_itunes, shift_lyric_lines,
+    verify_reverse_match, BrowserIdentifyCache, BrowserTrackContext, FALLBACK_TRIGGER_SCORE,
 };
 use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
@@ -431,15 +430,6 @@ fn run_fetch_once(job: &FetchJob, wbw_circuits: &WbwCircuits) -> Option<SourceMa
     run_fetch_with_query(&job.query, job, wbw_circuits)
 }
 
-fn should_prefer_browser_fallback(prev: Option<&SourceMatch>, cand: &SourceMatch) -> bool {
-    match prev {
-        None => true,
-        Some(old) => {
-            cand.score >= old.score + 8 || (old.score < 75 && cand.score >= 80)
-        }
-    }
-}
-
 /// 仅在浏览器来源执行双层歌名识别与兜底，不改动原生音乐播放器任何检索/评分逻辑。
 fn run_browser_fetch_pipeline(
     job: &FetchJob,
@@ -448,120 +438,59 @@ fn run_browser_fetch_pipeline(
     wbw_circuits: &WbwCircuits,
     generation: &AtomicU64,
 ) -> (Option<SourceMatch>, bool) {
-    let mut fetched: Option<SourceMatch> = None;
-    let mut skip_shared_cache = false;
-    let mut tried_primary = false;
+    let try_query = |is_browser: bool, t: &str, a: &str, alb: &str, dur: f64| -> Option<SourceMatch> {
+        if is_job_stale(job, generation) {
+            return None;
+        }
+        let q = Arc::new(build_track_query_inner(is_browser, t, a, alb, dur));
+        (!q.clean_title.is_empty()).then(|| run_fetch_with_query(&q, job, wbw_circuits)).flatten()
+    };
+
+    let (mut fetched, mut skip_cache) = (None, false);
 
     // 第一层：零扩展 UIA URL → YouTube 官方卡片/章节 或 B站多P/简介
-    if let Some(resolved) = resolve_layer1_from_browser(bctx, id_cache, &job.cancel) {
-        if !is_job_stale(job, generation) {
-            let is_official = resolved.source_tag == "YouTube Content ID";
-            let l1_query = Arc::new(build_track_query_inner(
-                !is_official,
-                &resolved.title,
-                &resolved.artist,
-                &resolved.album,
-                resolved.duration_secs,
-            ));
-            if !l1_query.clean_title.is_empty() {
-                if let Some(mut m) = run_fetch_with_query(&l1_query, job, wbw_circuits) {
-                    if let Some(ch_start) = resolved.chapter_start_secs {
-                        shift_lyric_lines(&mut m.lines, ch_start);
-                        skip_shared_cache = true;
-                    }
-                    logger::info(
-                        "LYRICS",
-                        &format!(
-                            "Browser layer1 ({}) resolved '{}' - '{}' (score={})",
-                            resolved.source_tag, resolved.title, resolved.artist, m.score
-                        ),
-                    );
+    if let Some(r) = resolve_layer1(bctx, id_cache, &job.cancel) {
+        if let Some(mut m) = try_query(!r.treat_as_official, &r.title, &r.artist, &r.album, r.duration_secs) {
+            if let Some(ch) = r.chapter_start_secs {
+                shift_lyric_lines(&mut m.lines, ch);
+                skip_cache = true;
+            }
+            logger::info("LYRICS", &format!("Browser L1 ({}) '{}' - '{}' (score={})", r.source_tag, r.title, r.artist, m.score));
+            fetched = Some(m);
+        }
+    }
+
+    if fetched.is_none() && !is_job_stale(job, generation) {
+        fetched = run_fetch_once(job, wbw_circuits);
+    }
+
+    // 第二层：仅在未命中或低分(<85)时走免费 iTunes 反向标准化
+    if !is_job_stale(job, generation) && fetched.as_ref().is_none_or(|m| m.score < FALLBACK_TRIGGER_SCORE) {
+        if let Some(r) = resolve_layer2_itunes(bctx, id_cache, &job.cancel) {
+            if let Some(m) = try_query(false, &r.title, &r.artist, "", r.duration_secs) {
+                let better = fetched.as_ref().is_none_or(|old| m.score >= old.score + 8 || (old.score < 75 && m.score >= 80));
+                if better {
+                    logger::info("LYRICS", &format!("Browser L2 ({}) '{}' - '{}' (score={})", r.source_tag, r.title, r.artist, m.score));
+                    fetched = Some(m);
+                    skip_cache = false;
+                }
+            }
+        }
+    }
+
+    // 离线纯本地兜底：原查询含疑似搬运频道名且未命中时，用去噪整串无歌手补检 + 反向双向核验
+    if fetched.is_none() && !is_job_stale(job, generation) && !job.query.clean_artist.is_empty() {
+        if let Some(fb) = build_title_only_fallback(&bctx.raw_title) {
+            if let Some(m) = try_query(true, &fb, "", "", bctx.duration_secs) {
+                if verify_reverse_match(bctx, &m.matched_title, &m.matched_artist, m.duration_secs) {
+                    logger::info("LYRICS", &format!("Browser L2 (离线反向) '{}' - '{}' (score={})", m.matched_title, m.matched_artist, m.score));
                     fetched = Some(m);
                 }
             }
         }
     }
 
-    if fetched.is_none() && !is_job_stale(job, generation) {
-        tried_primary = true;
-        fetched = run_fetch_once(job, wbw_circuits);
-    }
-
-    // 第二层：仅在未命中或分数偏低时触发 iTunes 反向标准化 / 离线整串反向兜底
-    if !is_job_stale(job, generation)
-        && fetched
-            .as_ref()
-            .is_none_or(|m| m.score < FALLBACK_TRIGGER_SCORE)
-    {
-        if let Some(norm) = resolve_layer2_itunes(bctx, id_cache, &job.cancel) {
-            if !is_job_stale(job, generation) {
-                let l2_query = Arc::new(build_track_query_inner(
-                    false,
-                    &norm.title,
-                    &norm.artist,
-                    "",
-                    norm.duration_secs,
-                ));
-                if !l2_query.clean_title.is_empty() {
-                    if let Some(m) = run_fetch_with_query(&l2_query, job, wbw_circuits) {
-                        if should_prefer_browser_fallback(fetched.as_ref(), &m) {
-                            logger::info(
-                                "LYRICS",
-                                &format!(
-                                    "Browser layer2 ({}) matched '{}' - '{}' (score={})",
-                                    norm.source_tag, norm.title, norm.artist, m.score
-                                ),
-                            );
-                            fetched = Some(m);
-                            skip_shared_cache = false;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 若第一层未命中主查询尚未尝试，且第二层仍无解，补一次原主查询
-    if fetched.is_none() && !tried_primary && !is_job_stale(job, generation) {
-        fetched = run_fetch_once(job, wbw_circuits);
-    }
-
-    // 离线纯本地兜底：原查询含歌手（可能为未收录的搬运频道名）且仍未命中时，用去噪整串无歌手检索 + 双向核验
-    if fetched.is_none()
-        && !is_job_stale(job, generation)
-        && !job.query.clean_artist.is_empty()
-    {
-        if let Some(fb_title) = build_reverse_title_only_fallback(bctx) {
-            let fb_query = Arc::new(build_track_query_inner(
-                true,
-                &fb_title,
-                "",
-                "",
-                bctx.duration_secs,
-            ));
-            if !fb_query.clean_title.is_empty() {
-                if let Some(m) = run_fetch_with_query(&fb_query, job, wbw_circuits) {
-                    if verify_reverse_fallback_match(
-                        bctx,
-                        &m.matched_title,
-                        &m.matched_artist,
-                        m.duration_secs,
-                    ) {
-                        logger::info(
-                            "LYRICS",
-                            &format!(
-                                "Browser layer2 (离线反向核验) matched '{}' - '{}' (score={})",
-                                m.matched_title, m.matched_artist, m.score
-                            ),
-                        );
-                        fetched = Some(m);
-                    }
-                }
-            }
-        }
-    }
-
-    (fetched, skip_shared_cache)
+    (fetched, skip_cache)
 }
 
 pub struct LyricController {
