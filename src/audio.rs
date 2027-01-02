@@ -1,6 +1,6 @@
 use std::f32::consts::PI;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 use std::thread;
@@ -85,21 +85,53 @@ impl VocalRing {
     }
 }
 
+const VOCAL_CONSUMER_TIMEOUT_MS: u64 = 7_000;
+
 static VOCAL_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+static VOCAL_CONSUMER_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static VOCAL_RING: OnceLock<Mutex<VocalRing>> = OnceLock::new();
 static VOCAL_EPOCH: OnceLock<Instant> = OnceLock::new();
 static WASAPI_WORKER: OnceLock<Mutex<Option<thread::Thread>>> = OnceLock::new();
 
-pub fn set_vocal_capture_enabled(enabled: bool) {
-    let prev = VOCAL_CAPTURE_ENABLED.swap(enabled, Ordering::AcqRel);
-    if enabled && !prev {
-        if let Some(worker_lock) = WASAPI_WORKER.get() {
-            if let Ok(guard) = worker_lock.lock() {
-                if let Some(t) = guard.as_ref() {
-                    t.unpark();
-                }
+#[inline]
+fn vocal_epoch_ms() -> u64 {
+    (VOCAL_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).max(1)
+}
+
+#[inline]
+fn vocal_consumer_is_alive() -> bool {
+    let last = VOCAL_CONSUMER_LAST_MS.load(Ordering::Acquire);
+    last > 0 && vocal_epoch_ms().saturating_sub(last) <= VOCAL_CONSUMER_TIMEOUT_MS
+}
+
+fn wake_wasapi_worker() {
+    if let Some(worker_lock) = WASAPI_WORKER.get() {
+        if let Ok(guard) = worker_lock.lock() {
+            if let Some(t) = guard.as_ref() {
+                t.unpark();
             }
         }
+    }
+}
+
+/// 灵动岛可见帧刷新 VAD 消费端心跳（不论 vad_eligible），超 7s 无心跳时纯 VAD 自动休眠 WASAPI
+pub fn touch_vocal_consumer() {
+    let now_ms = vocal_epoch_ms();
+    let prev = VOCAL_CONSUMER_LAST_MS.swap(now_ms, Ordering::AcqRel);
+    if VOCAL_CAPTURE_ENABLED.load(Ordering::Acquire)
+        && (prev == 0 || now_ms.saturating_sub(prev) > VOCAL_CONSUMER_TIMEOUT_MS)
+    {
+        wake_wasapi_worker();
+    }
+}
+
+pub fn set_vocal_capture_enabled(enabled: bool) {
+    if enabled {
+        VOCAL_CONSUMER_LAST_MS.store(vocal_epoch_ms(), Ordering::Release);
+    }
+    let prev = VOCAL_CAPTURE_ENABLED.swap(enabled, Ordering::AcqRel);
+    if enabled && !prev {
+        wake_wasapi_worker();
     }
 }
 
@@ -199,8 +231,13 @@ impl VocalAccumulator {
         self.frame_count += 1;
     }
 
+    #[inline]
+    fn is_emit_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_emit) >= VOCAL_EMIT_INTERVAL
+    }
+
     fn maybe_emit(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.last_emit) < VOCAL_EMIT_INTERVAL {
+        if !self.is_emit_due(now) {
             return;
         }
         let (rms, mid_side_ratio, vocal_ratio, flatness) = if self.frame_count == 0 {
@@ -792,7 +829,7 @@ fn wasapi_worker(
 
     while !stop.load(Ordering::Acquire) {
         let spec_active = active.load(Ordering::Acquire);
-        let vocal_enabled = VOCAL_CAPTURE_ENABLED.load(Ordering::Acquire);
+        let vocal_enabled = VOCAL_CAPTURE_ENABLED.load(Ordering::Acquire) && vocal_consumer_is_alive();
         let need_capture = spec_active || vocal_enabled;
         if !need_capture {
             for band in bands_out.iter() {
@@ -810,7 +847,7 @@ fn wasapi_worker(
                 } else {
                     let remain = SUSPEND_GRACE.saturating_sub(now.saturating_duration_since(since));
                     if !active.load(Ordering::Acquire)
-                        && !VOCAL_CAPTURE_ENABLED.load(Ordering::Acquire)
+                        && !(VOCAL_CAPTURE_ENABLED.load(Ordering::Acquire) && vocal_consumer_is_alive())
                         && !stop.load(Ordering::Acquire)
                     {
                         thread::park_timeout(remain.min(Duration::from_millis(250)));
@@ -819,7 +856,7 @@ fn wasapi_worker(
                 }
             }
             if !active.load(Ordering::Acquire)
-                && !VOCAL_CAPTURE_ENABLED.load(Ordering::Acquire)
+                && !(VOCAL_CAPTURE_ENABLED.load(Ordering::Acquire) && vocal_consumer_is_alive())
                 && !stop.load(Ordering::Acquire)
             {
                 thread::park();
@@ -1071,89 +1108,94 @@ fn wasapi_worker(
             }
 
             if !device_lost {
+                let now = Instant::now();
+                // 纯 VAD 模式仅在到达 100ms 发射周期时跑 2048 点 FFT，省去 ~83% 无谓频谱计算
+                let need_fft = spec_active || (vocal_enabled && vocal_acc.is_emit_due(now));
                 if got_audio {
-                    let mut dc_sum = 0.0f32;
-                    for &s in ring.iter() {
-                        dc_sum += s;
-                    }
-                    let dc_mean = dc_sum / (FFT_SIZE as f32);
+                    if need_fft {
+                        let mut dc_sum = 0.0f32;
+                        for &s in ring.iter() {
+                            dc_sum += s;
+                        }
+                        let dc_mean = dc_sum / (FFT_SIZE as f32);
 
-                    for i in 0..FFT_SIZE {
-                        let idx = (ring_pos + i) & (FFT_SIZE - 1);
-                        re[i] = (ring[idx] - dc_mean) * hann[i];
-                        im[i] = 0.0;
-                    }
-                    fft_radix2(&mut re, &mut im, &twiddles);
+                        for i in 0..FFT_SIZE {
+                            let idx = (ring_pos + i) & (FFT_SIZE - 1);
+                            re[i] = (ring[idx] - dc_mean) * hann[i];
+                            im[i] = 0.0;
+                        }
+                        fft_radix2(&mut re, &mut im, &twiddles);
 
-                    let bin_hz = (cap.sample_rate as f32) / (FFT_SIZE as f32);
-                    // 仅在频谱显示启用时计算 5 频段 AGC 与平滑，VAD 独占模式省去多余计算
-                    if spec_active {
-                        let ranges: [(f32, f32, f32); SPECTRUM_BANDS] = [
-                            (20.0, 90.0, 0.52),     // 0: Sub-bass & Kick (leftmost)
-                            (90.0, 260.0, 0.88),    // 1: Bass & Low-mid
-                            (260.0, 850.0, 1.38),   // 2: Mid & Vocals
-                            (850.0, 2800.0, 2.05),  // 3: High-mid & Presence
-                            (2800.0, 11000.0, 3.10), // 4: Treble & Air (rightmost)
-                        ];
+                        let bin_hz = (cap.sample_rate as f32) / (FFT_SIZE as f32);
+                        // 仅在频谱显示启用时计算 5 频段 AGC 与平滑，VAD 独占模式省去多余计算
+                        if spec_active {
+                            let ranges: [(f32, f32, f32); SPECTRUM_BANDS] = [
+                                (20.0, 90.0, 0.52),     // 0: Sub-bass & Kick (leftmost)
+                                (90.0, 260.0, 0.88),    // 1: Bass & Low-mid
+                                (260.0, 850.0, 1.38),   // 2: Mid & Vocals
+                                (850.0, 2800.0, 2.05),  // 3: High-mid & Presence
+                                (2800.0, 11000.0, 3.10), // 4: Treble & Air (rightmost)
+                            ];
 
-                        let mut raw_bands = [0.0f32; SPECTRUM_BANDS];
-                        let mut frame_max = 0.0f32;
-                        let inv_norm = 1.0 / (FFT_SIZE as f32 * 0.25);
-                        for (bi, &(f0, f1, gain)) in ranges.iter().enumerate() {
-                            let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
-                            let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
-                            let count = (b1 - b0) as f32;
-                            let mut sum_sq = 0.0f32;
-                            let mut peak = 0.0f32;
-                            for k in b0..b1 {
-                                let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * inv_norm;
-                                sum_sq += mag * mag;
-                                if mag > peak {
-                                    peak = mag;
+                            let mut raw_bands = [0.0f32; SPECTRUM_BANDS];
+                            let mut frame_max = 0.0f32;
+                            let inv_norm = 1.0 / (FFT_SIZE as f32 * 0.25);
+                            for (bi, &(f0, f1, gain)) in ranges.iter().enumerate() {
+                                let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
+                                let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, FFT_SIZE / 2);
+                                let count = (b1 - b0) as f32;
+                                let mut sum_sq = 0.0f32;
+                                let mut peak = 0.0f32;
+                                for k in b0..b1 {
+                                    let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * inv_norm;
+                                    sum_sq += mag * mag;
+                                    if mag > peak {
+                                        peak = mag;
+                                    }
+                                }
+                                let rms = (sum_sq / count).sqrt();
+                                let energy = rms * 0.65 + peak * 0.35;
+                                let val = (energy * gain).powf(0.62);
+                                let safe_val = if val.is_finite() { val } else { 0.0 };
+                                raw_bands[bi] = safe_val;
+                                if safe_val > frame_max {
+                                    frame_max = safe_val;
                                 }
                             }
-                            let rms = (sum_sq / count).sqrt();
-                            let energy = rms * 0.65 + peak * 0.35;
-                            let val = (energy * gain).powf(0.62);
-                            let safe_val = if val.is_finite() { val } else { 0.0 };
-                            raw_bands[bi] = safe_val;
-                            if safe_val > frame_max {
-                                frame_max = safe_val;
+
+                            if !peak_agc.is_finite() {
+                                peak_agc = 0.18;
                             }
-                        }
-
-                        if !peak_agc.is_finite() {
-                            peak_agc = 0.18;
-                        }
-                        if frame_max > peak_agc {
-                            peak_agc = peak_agc * 0.62 + frame_max * 0.38;
-                        } else {
-                            peak_agc = (peak_agc * 0.992).max(0.06);
-                        }
-
-                        for i in 0..SPECTRUM_BANDS {
-                            let ratio = raw_bands[i] / peak_agc;
-                            let norm = if ratio.is_finite() {
-                                ratio.clamp(0.0, 1.0)
+                            if frame_max > peak_agc {
+                                peak_agc = peak_agc * 0.62 + frame_max * 0.38;
                             } else {
-                                0.0
-                            };
-                            if !smooth[i].is_finite() {
-                                smooth[i] = 0.0;
+                                peak_agc = (peak_agc * 0.992).max(0.06);
                             }
-                            if norm > smooth[i] {
-                                smooth[i] = smooth[i] * 0.36 + norm * 0.64;
-                            } else {
-                                smooth[i] = smooth[i] * 0.78 + norm * 0.22;
-                            }
-                            bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
-                        }
-                    }
 
-                    if vocal_enabled {
-                        let (vr, fl) = compute_vocal_spectral_features(&re, &im, bin_hz);
-                        vocal_acc.last_vocal_ratio = vr;
-                        vocal_acc.last_flatness = fl;
+                            for i in 0..SPECTRUM_BANDS {
+                                let ratio = raw_bands[i] / peak_agc;
+                                let norm = if ratio.is_finite() {
+                                    ratio.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                if !smooth[i].is_finite() {
+                                    smooth[i] = 0.0;
+                                }
+                                if norm > smooth[i] {
+                                    smooth[i] = smooth[i] * 0.36 + norm * 0.64;
+                                } else {
+                                    smooth[i] = smooth[i] * 0.78 + norm * 0.22;
+                                }
+                                bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
+                            }
+                        }
+
+                        if vocal_enabled {
+                            let (vr, fl) = compute_vocal_spectral_features(&re, &im, bin_hz);
+                            vocal_acc.last_vocal_ratio = vr;
+                            vocal_acc.last_flatness = fl;
+                        }
                     }
                 } else {
                     if spec_active {
@@ -1169,13 +1211,13 @@ fn wasapi_worker(
                             bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
                         }
                     }
-                    if vocal_enabled {
+                    if vocal_enabled && vocal_acc.is_emit_due(now) {
                         vocal_acc.last_vocal_ratio = 0.0;
                         vocal_acc.last_flatness = 1.0;
                     }
                 }
                 if vocal_enabled {
-                    vocal_acc.maybe_emit(Instant::now());
+                    vocal_acc.maybe_emit(now);
                 }
             }
         }

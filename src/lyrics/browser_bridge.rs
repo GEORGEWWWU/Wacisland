@@ -60,6 +60,7 @@ pub struct BridgeTimelineSample {
     pub duration: f64,
     pub playback_rate: f64,
     pub paused: bool,
+    pub page_lyrics_version: u64,
 }
 
 /// 浏览器扩展上报的最新播放状态与页内歌词快照
@@ -85,6 +86,7 @@ pub struct BrowserBridgeSnapshot {
     pub paused: bool,
     pub is_ad: bool,
     pub page_lyrics: Vec<(f64, String)>,
+    pub page_lyrics_version: u64,
 }
 
 impl BrowserBridgeSnapshot {
@@ -108,6 +110,7 @@ impl BrowserBridgeSnapshot {
             duration: self.duration,
             playback_rate: self.playback_rate,
             paused: self.paused,
+            page_lyrics_version: self.page_lyrics_version,
         }
     }
 }
@@ -126,6 +129,7 @@ pub struct ExtensionInstallOutcome {
 struct BridgeSharedState {
     tabs: Vec<BrowserBridgeSnapshot>,
     last_valid_at: Option<Instant>,
+    page_lyrics_seq: u64,
     tab_vocal_ring: VecDeque<VocalFrame>,
     tab_vocal_tab_id: Option<u64>,
     tab_vocal_updated_at: Option<Instant>,
@@ -205,33 +209,37 @@ impl BrowserBridgeServer {
         self.start_inner(effective_port, trimmed.to_string());
     }
 
-    /// 单遍扫描多标签页槽位：优先命中 pinned 分页，其次取最近更新的匹配分页
-    fn find_best_matching_tab<'a, F>(tabs: &'a [BrowserBridgeSnapshot], max_age: Duration, matcher: F) -> Option<&'a BrowserBridgeSnapshot>
+    /// 单遍扫描多标签页槽位：优先命中 pinned 分页，其次按匹配完整度分数与最近更新时间择优
+    fn find_best_matching_tab<'a, F>(tabs: &'a [BrowserBridgeSnapshot], max_age: Duration, scorer: F) -> Option<&'a BrowserBridgeSnapshot>
     where
-        F: Fn(&BrowserBridgeSnapshot) -> bool,
+        F: Fn(&BrowserBridgeSnapshot) -> u8,
     {
-        let mut best: Option<&BrowserBridgeSnapshot> = None;
+        let mut best: Option<(u8, &'a BrowserBridgeSnapshot)> = None;
         for snap in tabs {
-            if snap.received_at.elapsed() > max_age || !matcher(snap) {
+            if snap.received_at.elapsed() > max_age {
                 continue;
             }
-            if best.is_none_or(|b| (snap.pinned, snap.received_at) > (b.pinned, b.received_at)) {
-                best = Some(snap);
+            let score = scorer(snap);
+            if score == 0 {
+                continue;
+            }
+            if best.is_none_or(|(bs, b)| (snap.pinned, score, snap.received_at) > (b.pinned, bs, b.received_at)) {
+                best = Some((score, snap));
             }
         }
-        best
+        best.map(|(_, s)| s)
     }
 
     /// 供 60fps 热循环调用的零堆分配标量时间轴查询
-    pub fn latest_matching_timeline<F>(&self, max_age: Duration, matcher: F) -> Option<BridgeTimelineSample>
+    pub fn latest_matching_timeline<F>(&self, max_age: Duration, scorer: F) -> Option<BridgeTimelineSample>
     where
-        F: Fn(&BrowserBridgeSnapshot) -> bool,
+        F: Fn(&BrowserBridgeSnapshot) -> u8,
     {
         if max_age.is_zero() {
             return None;
         }
         let guard = self.running.as_ref()?.shared.lock().ok()?;
-        Self::find_best_matching_tab(&guard.tabs, max_age, matcher).map(BrowserBridgeSnapshot::to_timeline_sample)
+        Self::find_best_matching_tab(&guard.tabs, max_age, scorer).map(BrowserBridgeSnapshot::to_timeline_sample)
     }
 
     /// 仅在 pinned 分页或匹配当前曲目的分页上报播放中广告时返回 true（禁止读取全局 latest）
@@ -251,16 +259,16 @@ impl BrowserBridgeServer {
             .any(|s| s.received_at.elapsed() <= max_age && s.is_ad && !s.paused && (s.pinned || matcher(s)))
     }
 
-    /// 优先返回已锁定的单标签页快照；否则单遍扫描多标签页槽位匹配目标曲目
-    pub fn latest_matching_snapshot<F>(&self, max_age: Duration, matcher: F) -> Option<BrowserBridgeSnapshot>
+    /// 优先返回已锁定的单标签页快照；否则单遍扫描多标签页槽位按完整度匹配目标曲目
+    pub fn latest_matching_snapshot<F>(&self, max_age: Duration, scorer: F) -> Option<BrowserBridgeSnapshot>
     where
-        F: Fn(&BrowserBridgeSnapshot) -> bool,
+        F: Fn(&BrowserBridgeSnapshot) -> u8,
     {
         if max_age.is_zero() {
             return None;
         }
         let guard = self.running.as_ref()?.shared.lock().ok()?;
-        Self::find_best_matching_tab(&guard.tabs, max_age, matcher).cloned()
+        Self::find_best_matching_tab(&guard.tabs, max_age, scorer).cloned()
     }
 
     /// 检查指定标签页在 max_age 内是否有新鲜纯净音频帧（避免热路径无谓 Vec 克隆）
@@ -297,6 +305,11 @@ impl BrowserBridgeServer {
             if let Ok(mut g) = running.shared.lock() {
                 g.tab_vocal_ring.clear();
                 g.tab_vocal_updated_at = None;
+                // 灵动岛主动拖动进度条时同步推进丢帧冷却，阻挡在途旧音频帧回灌
+                let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                if now_ms > 0 {
+                    g.tab_audio_drop_until_ms = g.tab_audio_drop_until_ms.max(now_ms.saturating_add(SEEK_AUDIO_DROP_MS));
+                }
             }
         }
     }
@@ -403,6 +416,8 @@ fn run_bridge_loop(
     shared: Arc<Mutex<BridgeSharedState>>,
     expected_token: String,
 ) {
+    // 在 accept 循环外复用单个请求头缓冲，省去每 650ms 一次的堆分配
+    let mut req_buf = Vec::with_capacity(2048);
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -417,7 +432,7 @@ fn run_bridge_loop(
                     .ok()
                     .and_then(|g| g.last_valid_at)
                     .is_some_and(|t| t.elapsed() <= BRIDGE_CONNECTED_TTL);
-                let (resp, parsed) = handle_http_request(&mut stream, &expected_token, connected);
+                let (resp, parsed) = handle_http_request_with_buf(&mut stream, &expected_token, connected, &mut req_buf);
                 if let Some(ev) = parsed {
                     if let Ok(mut g) = shared.lock() {
                         ingest_bridge_event(&mut g, ev);
@@ -434,6 +449,10 @@ fn run_bridge_loop(
             }
         }
     }
+}
+
+fn strip_url_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
 }
 
 fn clear_tab_vocal_state(state: &mut BridgeSharedState) {
@@ -474,9 +493,15 @@ fn ingest_bridge_event(state: &mut BridgeSharedState, ev: ParsedBridgeEvent) {
             }
         }
         ParsedBridgeEvent::Snapshot { mut snapshot, page_lyrics_provided, vocal_frames } => {
-            // 切歌、切换标签页、拖动进度条或缓冲/暂停时清空旧音频缓冲并屏蔽残帧，杜绝跨位置污染
-            let audio_key = format!("{:?}|{}|{}", snapshot.tab_id, snapshot.media_uid.as_deref().unwrap_or(""), snapshot.title);
+            // 仅在启用单页音频时构建 audio_key（纳入 url 去 query 防缺 media_uid 撞键），暂停/缓冲一并推进冷却窗
             if snapshot.has_tab_audio {
+                let audio_key = format!(
+                    "{:?}|{}|{}|{}",
+                    snapshot.tab_id,
+                    snapshot.media_uid.as_deref().unwrap_or(""),
+                    strip_url_query(&snapshot.url),
+                    snapshot.title
+                );
                 let first_bind = state.tab_vocal_tab_id.is_none();
                 let tab_or_track_changed = state.tab_vocal_tab_id != snapshot.tab_id || audio_key != state.tab_audio_track_key;
                 let seek_changed = snapshot.seeking || (!first_bind && snapshot.seek_seq != state.tab_audio_seek_seq);
@@ -489,7 +514,7 @@ fn ingest_bridge_event(state: &mut BridgeSharedState, ev: ParsedBridgeEvent) {
                     state.tab_audio_seek_seq = snapshot.seek_seq;
                 }
                 if interrupted {
-                    if snapshot.captured_at_ms > 0 && (tab_or_track_changed || seek_changed || snapshot.buffering) {
+                    if snapshot.captured_at_ms > 0 {
                         state.tab_audio_drop_until_ms = state
                             .tab_audio_drop_until_ms
                             .max(snapshot.captured_at_ms.saturating_add(SEEK_AUDIO_DROP_MS));
@@ -524,17 +549,32 @@ fn ingest_bridge_event(state: &mut BridgeSharedState, ev: ParsedBridgeEvent) {
             }
             if let Some(slot) = state.tabs.iter_mut().find(|s| match (s.tab_id, snapshot.tab_id) {
                 (Some(a), Some(b)) => a == b,
-                _ => !snapshot.url.is_empty() && s.url == snapshot.url,
+                _ => !snapshot.url.is_empty() && strip_url_query(&s.url) == strip_url_query(&snapshot.url),
             }) {
-                // 心跳省略 pageLyrics 时保留同一曲目已缓存的页内歌词
-                let same_track = slot.media_uid == snapshot.media_uid
-                    && slot.title == snapshot.title
-                    && slot.url == snapshot.url;
+                // 心跳省略 pageLyrics 时按 media_uid 或去 query 路径判同曲，避免 YouTube 动态改 &t=/&index= 洗白歌词
+                let same_track = slot.title == snapshot.title
+                    && match (&slot.media_uid, &snapshot.media_uid) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => strip_url_query(&slot.url) == strip_url_query(&snapshot.url),
+                        _ => false,
+                    };
                 if !page_lyrics_provided && same_track {
                     snapshot.page_lyrics = std::mem::take(&mut slot.page_lyrics);
+                    snapshot.page_lyrics_version = slot.page_lyrics_version;
+                } else if page_lyrics_provided && !snapshot.page_lyrics.is_empty() {
+                    if same_track && slot.page_lyrics == snapshot.page_lyrics {
+                        snapshot.page_lyrics_version = slot.page_lyrics_version;
+                    } else {
+                        state.page_lyrics_seq = state.page_lyrics_seq.wrapping_add(1).max(1);
+                        snapshot.page_lyrics_version = state.page_lyrics_seq;
+                    }
                 }
                 *slot = snapshot;
             } else {
+                if page_lyrics_provided && !snapshot.page_lyrics.is_empty() {
+                    state.page_lyrics_seq = state.page_lyrics_seq.wrapping_add(1).max(1);
+                    snapshot.page_lyrics_version = state.page_lyrics_seq;
+                }
                 if state.tabs.len() >= MAX_TRACKED_TABS {
                     if let Some((oldest_idx, _)) = state.tabs.iter().enumerate().min_by_key(|(_, s)| s.received_at) {
                         state.tabs.remove(oldest_idx);
@@ -574,13 +614,28 @@ fn write_http_response<W: Write>(writer: &mut W, resp: &HttpResponse) -> io::Res
     writer.flush()
 }
 
+#[cfg(test)]
 fn handle_http_request<R: Read>(
     reader: &mut R,
     expected_token: &str,
     connected: bool,
 ) -> (HttpResponse, Option<ParsedBridgeEvent>) {
     let mut raw = Vec::with_capacity(1024);
+    handle_http_request_with_buf(reader, expected_token, connected, &mut raw)
+}
+
+fn handle_http_request_with_buf<R: Read>(
+    reader: &mut R,
+    expected_token: &str,
+    connected: bool,
+    raw: &mut Vec<u8>,
+) -> (HttpResponse, Option<ParsedBridgeEvent>) {
+    raw.clear();
+    if raw.capacity() > MAX_HEADER_BYTES + 4096 {
+        raw.shrink_to(2048);
+    }
     let mut chunk = [0u8; 4096];
+    let head_deadline = Instant::now() + READ_HEAD_TIMEOUT;
     let header_end = loop {
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
             if pos > MAX_HEADER_BYTES {
@@ -590,6 +645,9 @@ fn handle_http_request<R: Read>(
         }
         if raw.len() >= MAX_HEADER_BYTES {
             return json_resp(400, "Bad Request", r#"{"error":"header_too_large"}"#);
+        }
+        if Instant::now() >= head_deadline {
+            return json_resp(408, "Request Timeout", r#"{"error":"header_timeout"}"#);
         }
         match reader.read(&mut chunk) {
             Ok(0) => return json_resp(400, "Bad Request", r#"{"error":"incomplete_request"}"#),
@@ -720,13 +778,24 @@ pub(crate) fn normalize_bridge_match_title(raw: &str) -> String {
         .collect()
 }
 
-/// 预分割并归一化标题片段（最多 6 段，长度 >= 2），供 60fps 热路径零堆分配比对
+pub(crate) fn is_generic_bridge_title_seg(seg: &str) -> bool {
+    const STOPWORDS: &[&str] = &[
+        "officialmv", "officialmusicvideo", "officialvideo", "officialaudio", "musicvideo",
+        "lyricvideo", "lyricsvideo", "official", "lyrics", "lyric", "mv", "pv", "4k", "hd",
+        "1080p", "60fps", "live", "audio", "video", "hd1080p", "4k60fps", "fullver", "ver",
+        "官方mv", "官方版", "官方", "完整版", "高音质", "无损", "无损音质", "歌词版", "歌词",
+        "动态歌词", "纯享版", "纯享", "现场版", "现场", "高清", "字幕", "中字", "翻唱",
+    ];
+    STOPWORDS.contains(&seg)
+}
+
+/// 预分割并归一化标题片段（过滤通用后缀停用词，最多 6 段，长度 >= 2），供 60fps 热路径零堆分配比对
 pub(crate) fn split_normalized_title_segs(raw: &str) -> Vec<String> {
     const SEPS: &[char] = &['-', '–', '—', '|', '｜', '/', '(', ')', '（', '）', '[', ']', '【', '】', '《', '》'];
     raw.split(SEPS)
         .filter_map(|seg| {
             let n = normalize_bridge_match_title(seg);
-            (n.chars().count() >= 2).then_some(n)
+            (n.chars().count() >= 2 && !is_generic_bridge_title_seg(&n)).then_some(n)
         })
         .take(6)
         .collect()
@@ -808,6 +877,7 @@ fn parse_bridge_event_json(body: &[u8]) -> Result<ParsedBridgeEvent, ()> {
         paused: raw.paused,
         is_ad: raw.is_ad,
         page_lyrics,
+        page_lyrics_version: 0,
     };
     Ok(ParsedBridgeEvent::Snapshot { snapshot, page_lyrics_provided, vocal_frames })
 }
@@ -1055,9 +1125,9 @@ mod tests {
         assert!(resp_text.starts_with("HTTP/1.1 200 OK\r\n"));
 
         assert!(server.is_connected());
-        assert_eq!(server.latest_matching_snapshot(Duration::from_secs(5), |_| true).unwrap().title, "Never Gonna Give You Up");
-        assert!(server.latest_matching_timeline(Duration::from_secs(5), |_| true).is_some());
-        assert!(server.latest_matching_timeline(Duration::ZERO, |_| true).is_none());
+        assert_eq!(server.latest_matching_snapshot(Duration::from_secs(5), |_| 1).unwrap().title, "Never Gonna Give You Up");
+        assert!(server.latest_matching_timeline(Duration::from_secs(5), |_| 1).is_some());
+        assert!(server.latest_matching_timeline(Duration::ZERO, |_| 1).is_none());
 
         if let Some(expired_at) = Instant::now().checked_sub(Duration::from_secs(10)) {
             if let Some(running) = &server.running {
@@ -1066,7 +1136,7 @@ mod tests {
                 g.last_valid_at = Some(expired_at);
             }
             assert!(!server.is_connected());
-            assert!(server.latest_matching_timeline(Duration::from_secs(5), |_| true).is_none());
+            assert!(server.latest_matching_timeline(Duration::from_secs(5), |_| 1).is_none());
         }
         server.stop();
         assert!(!server.is_connected());
@@ -1118,13 +1188,16 @@ mod tests {
         assert_eq!(st.tab_vocal_tab_id, Some(20));
         assert_eq!(st.tab_vocal_ring.len(), 1);
 
-        // 省略 pageLyrics 的心跳应保留已有歌词
+        // 省略 pageLyrics 的心跳即便 URL 动态带 &t=42s 也应保留已有歌词
         let hb = parse_bridge_event_json(
-            br#"{"tabId":20,"pinned":true,"hasTabAudio":true,"url":"https://music.youtube.com/watch?v=dQw4w9WgXcQ","videoId":"dQw4w9WgXcQ","domain":"music.youtube.com","title":"Song B","currentTime":31.0,"duration":210.0}"#,
+            br#"{"tabId":20,"pinned":true,"hasTabAudio":true,"url":"https://music.youtube.com/watch?v=dQw4w9WgXcQ&t=42s","videoId":"dQw4w9WgXcQ","domain":"music.youtube.com","title":"Song B","currentTime":31.0,"duration":210.0}"#,
         ).unwrap();
         ingest_bridge_event(&mut st, hb);
         let tab20 = st.tabs.iter().find(|t| t.tab_id == Some(20)).unwrap();
         assert_eq!(tab20.page_lyrics.len(), 1);
+        assert!(tab20.page_lyrics_version > 0);
+        // 通用后缀停用词（Official MV / 4K / 官方MV）必须被 split_normalized_title_segs 过滤
+        assert_eq!(split_normalized_title_segs("周杰伦 - 晴天 (Official MV) [4K]"), vec!["周杰伦", "晴天"]);
 
         // seeked 同包携带的旧音频帧及 450ms 冷却窗内残帧不得回灌，缓冲结束且越过冷却窗后恢复写入
         let seek_ev = parse_bridge_event_json(

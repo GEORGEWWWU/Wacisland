@@ -271,7 +271,7 @@ pub(crate) fn window_title_matches_track(win_title: &str, target_title: &str) ->
     })
 }
 
-/// 纯 Win32 窗口标题白名单预过滤：仅放行 YouTube/YTM 视频与 B站视频页（排除直播间与首页），
+/// 纯 Win32 窗口标题白名单预过滤：仅放行 YouTube/YTM 视频（排除 YT Studio/首页）与 B站视频/播单/稍后再看页（排除直播间与简繁首页），
 /// 避免在 Twitch、B站直播或普通网页上调用 UIA 唤醒 Chromium 内部无障碍树引发卡顿或崩溃。
 fn is_supported_uia_window_title(raw_title: &str) -> bool {
     let trimmed = raw_title.trim();
@@ -279,6 +279,9 @@ fn is_supported_uia_window_title(raw_title: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains(" - youtube studio") {
+        return false;
+    }
     if lower.contains(" - youtube") {
         return true;
     }
@@ -288,13 +291,15 @@ fn is_supported_uia_window_title(raw_title: &str) -> bool {
         || lower.contains("live.bilibili")
         || lower.contains("干杯~-bilibili")
         || lower.contains("干杯~ - bilibili")
+        || lower.contains("乾杯~-bilibili")
+        || lower.contains("乾杯~ - bilibili")
     {
         return false;
     }
     lower.contains("_bilibili")
-        || lower.contains("哔哩哔哩_bilibili")
-        || lower.contains("嗶哩嗶哩_bilibili")
         || lower.contains("- bilibili")
+        || lower.contains("-哔哩哔哩")
+        || lower.contains("-嗶哩嗶哩")
 }
 
 struct EnumTargetCtx {
@@ -509,10 +514,14 @@ mod tests {
         assert!(is_supported_uia_window_title("晴天 - YouTube Music - Google Chrome"));
         assert!(is_supported_uia_window_title("某歌手演唱会直播录像_哔哩哔哩_bilibili - Google Chrome"));
         assert!(is_supported_uia_window_title("【4K】晴天_嗶哩嗶哩_bilibili - Microsoft Edge"));
+        assert!(is_supported_uia_window_title("七里香-稍后再看-哔哩哔哩视频 - Google Chrome"));
+        assert!(is_supported_uia_window_title("江南-哔哩哔哩视频 - Google Chrome"));
 
         assert!(!is_supported_uia_window_title("YouTube - Google Chrome"));
+        assert!(!is_supported_uia_window_title("仪表板 - YouTube Studio - Google Chrome"));
         assert!(!is_supported_uia_window_title("某主播 - 哔哩哔哩直播，二次元弹幕直播平台 - Google Chrome"));
         assert!(!is_supported_uia_window_title("哔哩哔哩 (゜-゜)つロ 干杯~-bilibili - Google Chrome"));
+        assert!(!is_supported_uia_window_title("嗶哩嗶哩 (゜-゜)つロ 乾杯~-bilibili - Google Chrome"));
         assert!(!is_supported_uia_window_title("Faker - Twitch - Google Chrome"));
         assert!(!is_supported_uia_window_title("Spotify - Web Player - Google Chrome"));
     }

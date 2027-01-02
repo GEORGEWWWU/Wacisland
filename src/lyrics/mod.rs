@@ -39,7 +39,7 @@ use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
     auto_source_priority_bonus, build_track_query_with_media, cross_source_consensus_bonuses,
     is_browser_app, is_eligible_for_lyrics_with_media, is_non_song_duration, source_tiebreak_rank,
-    TrackQuery,
+    BrowserTrackIntent, TrackQuery,
 };
 use crate::lyrics::sources::{fetch_from_source, SourceMatch};
 use crate::smtc::MediaSnapshot;
@@ -56,6 +56,8 @@ const NEGATIVE_CACHE_CAPACITY: usize = 16;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(45);
 const MAX_INFLIGHT_SOURCE_THREADS: usize = 6;
 static INFLIGHT_SOURCE_THREADS: AtomicUsize = AtomicUsize::new(0);
+const MAX_INFLIGHT_TIER1_THREADS: usize = 4;
+static INFLIGHT_TIER1_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 pub const COUNTDOWN_WINDOW_SECS: f64 = 3.2;
 const INTRO_MIN_LEAD_SECS: f64 = 3.5;
@@ -67,11 +69,12 @@ const WBW_PREFERRED_MAX_SCORE_GAP: i32 = 45;
 const BROWSER_AD_SHIELD_WINDOW: Duration = Duration::from_secs(20);
 const BRIDGE_TIMELINE_MAX_AGE: Duration = Duration::from_secs(6);
 const BRIDGE_TAB_AUDIO_MAX_AGE: Duration = Duration::from_secs(3);
-const VAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const VAD_POLL_INTERVAL: Duration = Duration::from_millis(850);
 const VAD_DURATION_DIFF_THRESHOLD_SECS: f64 = 3.0;
 const AUTO_OFFSET_SLEW_RATE_PER_SEC: f64 = 2.5;
 
 static GLOBAL_BRIDGE: OnceLock<Mutex<BrowserBridgeServer>> = OnceLock::new();
+static GLOBAL_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FALLBACK_BRIDGE_TOKEN: OnceLock<String> = OnceLock::new();
 static GLOBAL_OFFSET_STORE: OnceLock<Mutex<OffsetMemoryStore>> = OnceLock::new();
 static OFFSET_SAVE_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -79,6 +82,7 @@ static OFFSET_SAVE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// 按当前配置同步本地 Browser Bridge 启停（未启用且从未启动时保持零开销）
 pub fn sync_browser_bridge_config(enabled: bool, port: u16, token: &str) {
+    GLOBAL_BRIDGE_ACTIVE.store(enabled, Ordering::Release);
     if !enabled && GLOBAL_BRIDGE.get().is_none() {
         return;
     }
@@ -95,31 +99,49 @@ pub fn sync_browser_bridge_config(enabled: bool, port: u16, token: &str) {
 
 /// 查询本地 Browser Bridge 最近 8 秒内是否收到扩展心跳
 pub fn is_browser_bridge_connected() -> bool {
+    if !GLOBAL_BRIDGE_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
     GLOBAL_BRIDGE.get().and_then(|s| s.lock().ok().map(|g| g.is_connected())).unwrap_or(false)
+}
+
+fn filter_title_segs_without_artist(raw_title: &str, artist: &str) -> Vec<String> {
+    let norm_artist = normalize_bridge_match_title(artist);
+    let mut segs = split_normalized_title_segs(raw_title);
+    if !norm_artist.is_empty() {
+        segs.retain(|s| s != &norm_artist);
+    }
+    segs
 }
 
 fn latest_matching_bridge_snapshot(
     max_age: Duration,
     raw_title: &str,
     clean_title: &str,
+    artist: &str,
     duration_secs: f64,
 ) -> Option<BrowserBridgeSnapshot> {
+    if !GLOBAL_BRIDGE_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let srv = GLOBAL_BRIDGE.get()?;
     let raw_norm = normalize_bridge_match_title(raw_title);
-    let raw_segs = split_normalized_title_segs(raw_title);
+    let raw_segs = filter_title_segs_without_artist(raw_title, artist);
     let clean_norm = normalize_bridge_match_title(clean_title);
     let clean_segs = if !clean_norm.is_empty() && clean_norm != raw_norm {
-        split_normalized_title_segs(clean_title)
+        filter_title_segs_without_artist(clean_title, artist)
     } else {
         Vec::new()
     };
-    GLOBAL_BRIDGE.get().and_then(|s| {
-        s.lock().ok().and_then(|g| {
-            g.latest_matching_snapshot(max_age, |snap| {
-                bridge_snapshot_matches_track_norm(snap, raw_title, &raw_norm, &raw_segs, duration_secs, false)
-                    || (!clean_norm.is_empty()
-                        && clean_norm != raw_norm
-                        && bridge_snapshot_matches_track_norm(snap, clean_title, &clean_norm, &clean_segs, duration_secs, false))
-            })
+    srv.lock().ok().and_then(|g| {
+        g.latest_matching_snapshot(max_age, |snap| {
+            let s1 = bridge_snapshot_matches_track_score(snap, raw_title, &raw_norm, &raw_segs, duration_secs, false);
+            let s2 = if !clean_norm.is_empty() && clean_norm != raw_norm {
+                bridge_snapshot_matches_track_score(snap, clean_title, &clean_norm, &clean_segs, duration_secs, false)
+            } else {
+                0
+            };
+            s1.max(s2)
         })
     })
 }
@@ -131,23 +153,30 @@ fn latest_matching_bridge_timeline(
     norm_title_segs: &[String],
     duration_secs: f64,
 ) -> Option<BridgeTimelineSample> {
+    if !GLOBAL_BRIDGE_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
     GLOBAL_BRIDGE.get().and_then(|s| {
         s.lock().ok().and_then(|g| {
             g.latest_matching_timeline(max_age, |snap| {
-                bridge_snapshot_matches_track_norm(snap, raw_title, norm_title, norm_title_segs, duration_secs, false)
+                bridge_snapshot_matches_track_score(snap, raw_title, norm_title, norm_title_segs, duration_secs, false)
             })
         })
     })
 }
 
-fn latest_matching_bridge_ad_state(max_age: Duration, raw_title: &str, duration_secs: f64) -> bool {
+fn latest_matching_bridge_ad_state(max_age: Duration, raw_title: &str, artist: &str, duration_secs: f64) -> bool {
+    if !GLOBAL_BRIDGE_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(srv) = GLOBAL_BRIDGE.get() else {
+        return false;
+    };
     let norm = normalize_bridge_match_title(raw_title);
-    let segs = split_normalized_title_segs(raw_title);
-    GLOBAL_BRIDGE.get().is_some_and(|s| {
-        s.lock().ok().is_some_and(|g| {
-            g.latest_matching_ad_state(max_age, |snap| {
-                bridge_snapshot_matches_track_norm(snap, raw_title, &norm, &segs, duration_secs, true)
-            })
+    let segs = filter_title_segs_without_artist(raw_title, artist);
+    srv.lock().ok().is_some_and(|g| {
+        g.latest_matching_ad_state(max_age, |snap| {
+            bridge_snapshot_matches_track_score(snap, raw_title, &norm, &segs, duration_secs, true) > 0
         })
     })
 }
@@ -254,44 +283,49 @@ fn page_lyrics_to_lines(page_lyrics: &[(f64, String)]) -> Vec<LyricLine> {
 fn bridge_snapshot_matches_track(snap: &BrowserBridgeSnapshot, title: &str, duration_secs: f64) -> bool {
     let mn = normalize_bridge_match_title(title);
     let segs = split_normalized_title_segs(title);
-    bridge_snapshot_matches_track_norm(snap, title, &mn, &segs, duration_secs, false)
+    bridge_snapshot_matches_track_score(snap, title, &mn, &segs, duration_secs, false) > 0
 }
 
-/// 零堆分配热路径匹配函数（使用入队/切歌时预缓存的 norm_title 与 norm_title_segs）
-fn bridge_snapshot_matches_track_norm(
+/// 零堆分配热路径匹配评分函数（0=不匹配，3=全标题精确，2=包含，1=有效去停用词分段命中）
+fn bridge_snapshot_matches_track_score(
     snap: &BrowserBridgeSnapshot,
     title: &str,
     mn: &str,
     mn_segs: &[String],
     duration_secs: f64,
     allow_ad: bool,
-) -> bool {
+) -> u8 {
     if (!allow_ad && snap.is_ad) || !snap.current_time.is_finite() || snap.current_time < 0.0 {
-        return false;
+        return 0;
     }
     if duration_secs > 1.0 && snap.duration > 1.0 && (duration_secs - snap.duration).abs() > 6.0 {
-        return false;
+        return 0;
     }
     let (mt, st) = (title.trim(), snap.title.trim());
     if mt.is_empty() || st.is_empty() {
-        return true;
+        return 1;
     }
     let sn = snap.norm_title.as_str();
     if mn.is_empty() || sn.is_empty() {
-        return mt.eq_ignore_ascii_case(st);
+        return if mt.eq_ignore_ascii_case(st) { 3 } else { 0 };
     }
     if mn == sn {
-        return true;
+        return 3;
     }
     if mn.chars().count() < 2 || sn.chars().count() < 2 {
-        return false;
+        return 0;
     }
     if mn.contains(sn) || sn.contains(mn) {
-        return true;
+        return 2;
     }
-    // 兼容 "歌手 - 歌名" 与 "歌名 - 歌手" 词序对调或括号后缀差异（全程只读切片零分配）
-    mn_segs.iter().any(|seg| sn.contains(seg.as_str()))
-        || snap.norm_title_segs.iter().any(|seg| mn.contains(seg.as_str()))
+    // 兼容 "歌手 - 歌名" 与 "歌名 - 歌手" 词序对调或括号后缀差异（停用词与歌手名已预过滤）
+    let seg_hit = if !mn_segs.is_empty() && !snap.norm_title_segs.is_empty() {
+        mn_segs.iter().any(|ms| snap.norm_title_segs.iter().any(|ss| ss == ms || ss.contains(ms.as_str()) || ms.contains(ss.as_str())))
+    } else {
+        mn_segs.iter().any(|seg| sn.contains(seg.as_str()))
+            || snap.norm_title_segs.iter().any(|seg| mn.contains(seg.as_str()))
+    };
+    if seg_hit { 1 } else { 0 }
 }
 
 pub(crate) struct TrackAlignState {
@@ -304,6 +338,7 @@ pub(crate) struct TrackAlignState {
     pub media_uid: Option<String>,
     pub track_offset_key: String,
     pub active_bridge_tab_id: Option<u64>,
+    pub last_page_lyrics_ver: u64,
     pub tier1_locked: bool,
     pub vad_eligible: bool,
     pub vad_aligner: Option<VadAligner>,
@@ -335,6 +370,7 @@ impl TrackAlignState {
             media_uid,
             track_offset_key,
             active_bridge_tab_id: None,
+            last_page_lyrics_ver: 0,
             tier1_locked: false,
             vad_eligible: false,
             vad_aligner: None,
@@ -609,6 +645,7 @@ struct FetchJob {
     track_revision: u64,
     app_id: String,
     raw_title: String,
+    raw_artist: String,
     track_key: String,
     cache_key: CacheKey,
     query: Arc<TrackQuery>,
@@ -617,6 +654,7 @@ struct FetchJob {
     want_wbw: bool,
     browser_auto_align: bool,
     browser_uia_probe: bool,
+    art_aspect_bucket: u8,
     user_offset_secs: f64,
     existing_track: Option<Arc<LyricTrack>>,
     cancel: Arc<AtomicBool>,
@@ -937,6 +975,7 @@ impl LyricController {
             let bridge_is_ad = latest_matching_bridge_ad_state(
                 BRIDGE_TIMELINE_MAX_AGE,
                 &media.title,
+                &media.artist,
                 media.duration_secs,
             );
             if media.is_likely_browser_ad() || bridge_is_ad {
@@ -965,6 +1004,7 @@ impl LyricController {
         // 这里保留用户的逐字开关意图，用于缓存键与熔断统计
         let want_wbw = cfg.word_by_word_lyrics;
         let browser_duration_blocked = is_browser && is_non_song_duration(media.duration_secs);
+        let art_aspect_bucket = browser_art_aspect_bucket(is_browser, media.art_aspect_ratio);
         let sig = RequestSignature {
             track_revision: media.track_revision,
             track_key: track_key.clone(),
@@ -978,7 +1018,7 @@ impl LyricController {
             browser_duration_blocked,
             browser_auto_align: is_browser && cfg.browser_lyrics_auto_align,
             browser_uia_probe: is_browser && cfg.browser_uia_url_probe,
-            art_aspect_bucket: browser_art_aspect_bucket(is_browser, media.art_aspect_ratio),
+            art_aspect_bucket,
         };
         let same_rev_aspect_recheck = {
             let Ok(mut last) = self.last_sig.lock() else {
@@ -1074,6 +1114,7 @@ impl LyricController {
             track_revision: media.track_revision,
             app_id: media.app_id.clone(),
             raw_title: media.title.clone(),
+            raw_artist: media.artist.clone(),
             track_key,
             cache_key,
             query,
@@ -1082,6 +1123,7 @@ impl LyricController {
             want_wbw,
             browser_auto_align: is_browser && cfg.browser_lyrics_auto_align,
             browser_uia_probe: is_browser && cfg.browser_uia_url_probe,
+            art_aspect_bucket,
             user_offset_secs: cfg.lyrics_offset_secs as f64,
             existing_track,
             cancel,
@@ -1381,8 +1423,11 @@ fn lyrics_worker_loop(
                     negative_cache_remove(&mut neg, &cache_key);
                 }
             }
-        } else if let Ok(mut neg) = shared_neg_cache.lock() {
-            negative_cache_insert(&mut neg, cache_key, Instant::now());
+        } else if !(is_browser && pending_job.art_aspect_bucket == 0) {
+            // 浏览器封面尚未解码（aspect_bucket==0）时落败不写 45s 负缓存，避免 16:9 封面到位后第 2 轮被锁死
+            if let Ok(mut neg) = shared_neg_cache.lock() {
+                negative_cache_insert(&mut neg, cache_key, Instant::now());
+            }
         }
 
         // 先立即上屏已抓到的歌词，再于后台执行 UIA 探针与四级对齐
@@ -1414,6 +1459,7 @@ struct BrowserAlignContext {
     bridge_tab_id: Option<u64>,
     bridge_duration_secs: Option<f64>,
     page_lyrics: Vec<(f64, String)>,
+    page_lyrics_version: u64,
 }
 
 fn collect_browser_align_context(job: &FetchJob, allow_uia: bool) -> BrowserAlignContext {
@@ -1422,12 +1468,14 @@ fn collect_browser_align_context(job: &FetchJob, allow_uia: bool) -> BrowserAlig
     let mut bridge_tab_id = None;
     let mut bridge_duration_secs = None;
     let mut page_lyrics = Vec::new();
+    let mut page_lyrics_version = 0u64;
 
     // 校验 Bridge 快照同时兼容 raw_title 与 clean_title（防止单字歌名失配）
     if let Some(snap) = latest_matching_bridge_snapshot(
         BRIDGE_CONNECTED_TTL,
         &job.raw_title,
         &job.query.clean_title,
+        &job.raw_artist,
         job.query.duration_secs,
     ) {
         if snap.duration.is_finite() && snap.duration > 5.0 {
@@ -1437,6 +1485,7 @@ fn collect_browser_align_context(job: &FetchJob, allow_uia: bool) -> BrowserAlig
         youtube_video_id = snap.youtube_video_id().map(str::to_string);
         media_uid = snap.media_uid;
         page_lyrics = snap.page_lyrics;
+        page_lyrics_version = snap.page_lyrics_version;
     }
 
     // 扩展已连接或已拿到 media_uid 时跳过 UIA，避免触发 Chromium 无障碍树引发卡顿或崩溃
@@ -1456,13 +1505,21 @@ fn collect_browser_align_context(job: &FetchJob, allow_uia: bool) -> BrowserAlig
             }
         }
     }
-    BrowserAlignContext { youtube_video_id, media_uid, bridge_tab_id, bridge_duration_secs, page_lyrics }
+    BrowserAlignContext {
+        youtube_video_id,
+        media_uid,
+        bridge_tab_id,
+        bridge_duration_secs,
+        page_lyrics,
+        page_lyrics_version,
+    }
 }
 
 fn build_initial_align_state(job: &FetchJob, ctx: &BrowserAlignContext) -> Arc<Mutex<TrackAlignState>> {
     let track_offset_key = make_track_offset_key(&job.track_key, job.query.duration_secs);
     let mut state = TrackAlignState::new(track_offset_key.clone(), ctx.youtube_video_id.clone(), ctx.media_uid.clone());
     state.active_bridge_tab_id = ctx.bridge_tab_id;
+    state.last_page_lyrics_ver = ctx.page_lyrics_version;
     let mem_key = ctx.media_uid.as_deref().or(ctx.youtube_video_id.as_deref());
     if let Some((saved_offset, source)) = lookup_saved_offset(mem_key, &track_offset_key) {
         // 手动记忆存储总偏移，应用时扣去当前全局偏移以免双重叠加
@@ -1541,6 +1598,34 @@ fn apply_sponsorblock_lock(
     true
 }
 
+struct Tier1ThreadSlot;
+
+impl Tier1ThreadSlot {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = INFLIGHT_TIER1_THREADS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_INFLIGHT_TIER1_THREADS {
+                return None;
+            }
+            match INFLIGHT_TIER1_THREADS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for Tier1ThreadSlot {
+    fn drop(&mut self) {
+        INFLIGHT_TIER1_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_browser_background_align(
     job: &FetchJob,
     track: &LyricTrack,
@@ -1568,8 +1653,11 @@ fn run_browser_background_align(
     let browser_dur = ctx.bridge_duration_secs.or_else(|| (job.query.duration_secs > 5.0).then_some(job.query.duration_secs));
     let cand_dur = track.duration_secs.filter(|d| *d > 5.0);
     let dur_diff = matches!((browser_dur, cand_dur), (Some(b), Some(c)) if (b - c).abs() > VAD_DURATION_DIFF_THRESHOLD_SECS);
+    // 纳入 MusicVideo 意图，覆盖 4:3 老 MV 或缺少封面/时长但标题明示 Official MV 的场景
     let vad_candidate = job.browser_auto_align
-        && (job.query.is_widescreen_video_art() || (dur_diff && !job.query.is_square_album_art()));
+        && (job.query.is_widescreen_video_art()
+            || job.query.browser_intent == BrowserTrackIntent::MusicVideo
+            || (dur_diff && !job.query.is_square_album_art()));
 
     // 2. 需要 VAD 且尚无 Tier 1 锁定时提早开启缓冲，避免等待网络期间丢失前奏/起唱人声
     if vad_candidate && !tier1_locked && !has_fresh_bridge_tab_vocal_frames(ctx.bridge_tab_id) {
@@ -1577,7 +1665,7 @@ fn run_browser_background_align(
         crate::audio::set_vocal_capture_enabled(true);
     }
 
-    // 3. SponsorBlock 与 YouTube CC 并行查询（仅限已校验的 YouTube video_id；SB 命中立即取消 CC 并即时返回）
+    // 3. SponsorBlock 与 YouTube CC 并行查询（受原子并发封顶 <= 4，防止弱网连切堆叠线程与 WinHTTP Session）
     if !tier1_locked {
         if let Some(ref vid) = ctx.youtube_video_id {
             enum Tier1Msg {
@@ -1590,23 +1678,29 @@ fn run_browser_background_align(
             let (tx, rx) = mpsc::channel::<Tier1Msg>();
             let mut pending = 0usize;
 
-            {
+            if let Some(slot) = Tier1ThreadSlot::try_acquire() {
                 let (v, c, t) = (vid.clone(), Arc::clone(&sb_cancel), tx.clone());
                 if thread::Builder::new()
                     .name("wac-lrc-sb".into())
                     .stack_size(256 * 1024)
-                    .spawn(move || { let _ = t.send(Tier1Msg::SponsorBlock(fetch_sponsorblock_music_offtopic(&v, &c))); })
+                    .spawn(move || {
+                        let _slot = slot;
+                        let _ = t.send(Tier1Msg::SponsorBlock(fetch_sponsorblock_music_offtopic(&v, &c)));
+                    })
                     .is_ok()
                 {
                     pending += 1;
                 }
             }
-            {
+            if let Some(slot) = Tier1ThreadSlot::try_acquire() {
                 let (v, c, t) = (vid.clone(), Arc::clone(&cc_cancel), tx);
                 if thread::Builder::new()
                     .name("wac-lrc-cc".into())
                     .stack_size(256 * 1024)
-                    .spawn(move || { let _ = t.send(Tier1Msg::Cc(fetch_youtube_cc_cues(&v, script, &c))); })
+                    .spawn(move || {
+                        let _slot = slot;
+                        let _ = t.send(Tier1Msg::Cc(fetch_youtube_cc_cues(&v, script, &c)));
+                    })
                     .is_ok()
                 {
                     pending += 1;
@@ -1665,7 +1759,7 @@ fn run_browser_background_align(
         return;
     }
 
-    // 4. 若命中 Tier 1 立即关闭释放采集；否则启用 Tier 2 VAD 对齐器
+    // 4. 若命中 Tier 1 或第 2 轮确认非 VAD 候选，同步清空 vad_eligible/vad_aligner 防止下帧被重新唤醒
     if vad_candidate && !tier1_locked {
         let aligner = VadAligner::new(&track.lines, browser_dur, cand_dur);
         if let Ok(mut st) = align_state.lock() {
@@ -1677,6 +1771,10 @@ fn run_browser_background_align(
             crate::audio::set_vocal_capture_enabled(true);
         }
     } else {
+        if let Ok(mut st) = align_state.lock() {
+            st.vad_eligible = false;
+            st.vad_aligner = None;
+        }
         crate::audio::set_vocal_capture_enabled(false);
     }
 }
@@ -1907,12 +2005,12 @@ struct SessionTimelineState {
 }
 
 impl SessionTimelineState {
-    fn new(app_id: String, track_key: String, raw_title: &str, using_real_timeline: bool, is_playing: bool, now: Instant) -> Self {
+    fn new(app_id: String, track_key: String, raw_title: &str, raw_artist: &str, using_real_timeline: bool, is_playing: bool, now: Instant) -> Self {
         Self {
             app_id,
             track_key,
             norm_title: normalize_bridge_match_title(raw_title),
-            norm_title_segs: split_normalized_title_segs(raw_title),
+            norm_title_segs: filter_title_segs_without_artist(raw_title, raw_artist),
             using_real_timeline,
             mono_pos_secs: 0.0,
             mono_valid: false,
@@ -2067,6 +2165,7 @@ impl LyricTimeline {
                 media.app_id.clone(),
                 make_track_key(&media.app_id, &media.title, &media.artist),
                 &media.title,
+                &media.artist,
                 media.has_timeline(),
                 media.is_playing,
                 now,
@@ -2081,7 +2180,7 @@ impl LyricTimeline {
             just_changed_track = true;
             s.track_key = make_track_key(&media.app_id, &media.title, &media.artist);
             s.norm_title = normalize_bridge_match_title(&media.title);
-            s.norm_title_segs = split_normalized_title_segs(&media.title);
+            s.norm_title_segs = filter_title_segs_without_artist(&media.title, &media.artist);
             s.using_real_timeline = media.has_timeline();
             s.mono_valid = false;
             s.seek_settle_until = None;
@@ -2201,6 +2300,7 @@ impl LyricTimeline {
         if let Some(t) = track {
             advance_track_alignment(
                 t,
+                media,
                 resolved_pos,
                 media.is_playing && !is_buffering,
                 dt,
@@ -2216,6 +2316,7 @@ impl LyricTimeline {
 
 fn advance_track_alignment(
     track: &LyricTrack,
+    media: &MediaSnapshot,
     media_pos_secs: f64,
     is_playing: bool,
     dt: f64,
@@ -2224,11 +2325,41 @@ fn advance_track_alignment(
     playback_rate: f64,
     bridge_sample: Option<&BridgeTimelineSample>,
 ) {
+    // 灵动岛可见帧刷新消费端心跳（不论 vad_eligible），保护 Tier 1 等待期预热并在隐藏后自动休眠 WASAPI
+    crate::audio::touch_vocal_consumer();
     let Some(Ok(mut st)) = track.align.as_ref().map(|a| a.try_lock()) else {
         return;
     };
+    // bridge_sample 转为 None 时立即清掉过期 tab_id，避免跨分页残留
+    st.active_bridge_tab_id = bridge_sample.and_then(|bs| bs.tab_id);
+    // 延迟消费 SPA 后续加载的页内歌词（仅版本号变化时查一次，零每帧开销）
     if let Some(bs) = bridge_sample {
-        st.active_bridge_tab_id = bs.tab_id;
+        if !st.tier1_locked && bs.page_lyrics_version > 0 && bs.page_lyrics_version != st.last_page_lyrics_ver {
+            st.last_page_lyrics_ver = bs.page_lyrics_version;
+            if let Some(snap) = latest_matching_bridge_snapshot(
+                BRIDGE_TIMELINE_MAX_AGE,
+                &media.title,
+                &media.title,
+                &media.artist,
+                media.duration_secs,
+            ) {
+                if snap.page_lyrics.len() >= 3 {
+                    if let Some(est) = align_lyrics_with_cc_ransac(&track.lines, &snap.page_lyrics) {
+                        st.auto_offset_secs = est.offset_secs;
+                        st.target_offset_secs = est.offset_secs;
+                        st.saved_vad_offset_secs = None;
+                        st.offset_source = Some(OffsetSource::Bridge);
+                        st.tier1_locked = true;
+                        st.vad_eligible = false;
+                        st.vad_aligner = None;
+                        crate::audio::set_vocal_capture_enabled(false);
+                        let mem_key = st.media_uid.as_deref().or(st.video_id.as_deref());
+                        save_offset_record(mem_key, &st.track_offset_key, est.offset_secs, OffsetSource::Bridge);
+                        logger::info("LYRICS", &format!("Aligned via delayed Bridge page lyrics: offset={:+.2}s (inliers={})", est.offset_secs, est.inliers));
+                    }
+                }
+            }
+        }
     }
     let diff = st.target_offset_secs - st.auto_offset_secs;
     if diff.abs() > 0.005 {
@@ -2279,9 +2410,24 @@ fn advance_track_alignment(
     }
     st.was_actively_playing = true;
 
-    if !st.vad_eligible || st.tier1_locked
-        || st.last_vad_tick.is_some_and(|t| now.saturating_duration_since(t) < VAD_POLL_INTERVAL)
-    {
+    if !st.vad_eligible || st.tier1_locked {
+        return;
+    }
+    // 累计有效播放时间，超 95s 硬上限即强制 GiveUp 退出（解决纯配乐/静音视频早退永不退出）
+    if st.vad_aligner.as_mut().is_some_and(|v| v.record_active_play(dt)) {
+        if let Some(saved) = st.saved_vad_offset_secs {
+            st.target_offset_secs = saved;
+            st.offset_source = Some(OffsetSource::Vad);
+        } else if st.offset_source == Some(OffsetSource::Vad) && !st.tier1_locked {
+            st.target_offset_secs = 0.0;
+            st.offset_source = None;
+        }
+        st.vad_eligible = false;
+        st.vad_aligner = None;
+        crate::audio::set_vocal_capture_enabled(false);
+        return;
+    }
+    if st.last_vad_tick.is_some_and(|t| now.saturating_duration_since(t) < VAD_POLL_INTERVAL) {
         return;
     }
     st.last_vad_tick = Some(now);
@@ -2313,7 +2459,8 @@ fn advance_track_alignment(
             })
             .unwrap_or(media_pos_secs)
     } else {
-        media_pos_secs
+        // 扣除 WASAPI 100ms 发射窗平均中心延迟（50ms）
+        (media_pos_secs - 0.05).max(0.0)
     };
     let Some(ref mut vad) = st.vad_aligner else {
         st.vad_eligible = false;
@@ -2824,9 +2971,12 @@ mod tests {
             paused: false,
             is_ad: false,
             page_lyrics: Vec::new(),
+            page_lyrics_version: 0,
         };
         assert!(bridge_snapshot_matches_track(&snap, "晴天", 268.0));
         assert!(bridge_snapshot_matches_track(&snap, "周杰倫 - 晴天", 268.0));
+        // 含相同通用后缀 (Official MV) 但不同歌手/歌名绝不可串时间轴
+        assert!(!bridge_snapshot_matches_track(&snap, "林俊杰 - 江南 (Official MV)", 268.0));
         assert!(!bridge_snapshot_matches_track(&snap, "晴天", 250.0));
         assert!(!bridge_snapshot_matches_track(&snap, "夜曲", 270.0));
         assert!(!bridge_snapshot_matches_track(&snap, "A", 270.0));
@@ -2854,11 +3004,11 @@ mod tests {
         // 校验 allow_ad=true 时非 pinned 广告分页可正确触发匹配，而无关分页不误触发
         let ad_norm = normalize_bridge_match_title("晴天");
         let ad_segs = split_normalized_title_segs("晴天");
-        assert!(bridge_snapshot_matches_track_norm(&ad_snap, "晴天", &ad_norm, &ad_segs, 270.0, true));
-        assert!(!bridge_snapshot_matches_track_norm(&ad_snap, "晴天", &ad_norm, &ad_segs, 270.0, false));
+        assert!(bridge_snapshot_matches_track_score(&ad_snap, "晴天", &ad_norm, &ad_segs, 270.0, true) > 0);
+        assert_eq!(bridge_snapshot_matches_track_score(&ad_snap, "晴天", &ad_norm, &ad_segs, 270.0, false), 0);
         let other_norm = normalize_bridge_match_title("夜曲");
         let other_segs = split_normalized_title_segs("夜曲");
-        assert!(!bridge_snapshot_matches_track_norm(&ad_snap, "夜曲", &other_norm, &other_segs, 270.0, true));
+        assert_eq!(bridge_snapshot_matches_track_score(&ad_snap, "夜曲", &other_norm, &other_segs, 270.0, true), 0);
 
         // 验证 SponsorBlock 命中会清零历史 VAD 偏移，杜绝双重叠加
         let mut hist_st = TrackAlignState::new("trk:sb".into(), Some("dQw4w9WgXcQ".into()), Some("dQw4w9WgXcQ".into()));

@@ -3,11 +3,13 @@ const BRIDGE_URL = "http://127.0.0.1:__WACISLAND_PORT__/event";
 const BRIDGE_TOKEN = "__WACISLAND_TOKEN__";
 const FETCH_TIMEOUT_MS = 1200, BASE_BACKOFF_MS = 1000, MAX_BACKOFF_MS = 30000, ACTIVE_TAB_HOLD_MS = 3000;
 const MAX_QUEUED_FRAMES = 32, AUDIO_SETTLE_DROP_MS = 450, BUFFER_SETTLE_DROP_MS = 250;
+const MAX_PENDING_ACTIONS = 8, PAUSE_SLEEP_MS = 10000, TAB_AUDIO_START_TIMEOUT_MS = 4000;
 const SESSION_KEY = "wacisland_bridge_state";
 
-let backoffMs = 0, nextRetryAt = 0, inFlight = false, pendingPayload = null;
+let backoffMs = 0, nextRetryAt = 0, inFlight = false, pendingPayload = null, pendingActions = [];
 let activePlayingTabId = null, lastPlayingAt = 0;
 let pinnedTabId = null, tabAudioActive = false, queuedFrames = [], audioDropUntilMs = 0;
+let pinnedTabPaused = false, pinnedPausedSince = 0, offscreenTimerPaused = false, pinStartGen = 0;
 let restorePromise = null, pinOpChain = Promise.resolve();
 const tabTrackState = new Map();
 
@@ -31,7 +33,23 @@ function resetBackoff() {
 function failBackoff() {
   backoffMs = backoffMs ? Math.min(backoffMs * 2, MAX_BACKOFF_MS) : BASE_BACKOFF_MS;
   nextRetryAt = Date.now() + backoffMs;
+  // 仅丢弃普通心跳，绝不销毁 pendingActions 中的 unpin/tab_removed 控制事件
   pendingPayload = null;
+}
+
+function enqueueAction(payload) {
+  if (pendingActions.length >= MAX_PENDING_ACTIONS) {
+    pendingActions.shift();
+  }
+  pendingActions.push(payload);
+}
+
+function sendOffscreenTimerControl(type) {
+  try {
+    chrome.runtime.sendMessage({ target: "wacisland_offscreen", type }, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch (_) {}
 }
 
 function saveState() {
@@ -50,13 +68,17 @@ function ensureStateRestored() {
           pinnedTabId = typeof saved.pinnedTabId === "number" ? saved.pinnedTabId : null;
           tabAudioActive = Boolean(saved.tabAudioActive) && pinnedTabId !== null;
         }
-        // 若 offscreen 文档已被回收，自愈回退为仅锁定模式，避免误亮 ON
-        if (tabAudioActive && !(await chrome.offscreen?.hasDocument?.())) {
-          tabAudioActive = false;
-          if (pinnedTabId !== null) {
-            await setBadge(pinnedTabId, "PIN", "#2563eb");
+        // 若 offscreen 文档已被回收，自愈回退为仅锁定模式；否则补亮 ON 徽章
+        if (tabAudioActive) {
+          if (!(await chrome.offscreen?.hasDocument?.())) {
+            tabAudioActive = false;
+            if (pinnedTabId !== null) {
+              await setBadge(pinnedTabId, "PIN", "#2563eb");
+            }
+            saveState();
+          } else if (pinnedTabId !== null) {
+            await setBadge(pinnedTabId, "ON", "#16a34a");
           }
-          saveState();
         }
       } catch (_) {}
     })();
@@ -65,33 +87,36 @@ function ensureStateRestored() {
 }
 
 async function postSnapshot(payload) {
-  if (Date.now() < nextRetryAt) return;
-  if (inFlight) {
-    // 控制事件（如 unpin/tab_removed）直接替换等待队列，避免旧心跳覆盖
-    if (payload.action) {
+  if (payload.action) {
+    // 控制事件始终先入独立队列，不被普通心跳覆盖且不受单次退避销毁
+    if (inFlight || Date.now() < nextRetryAt) {
+      enqueueAction(payload);
+      return;
+    }
+  } else {
+    if (Date.now() < nextRetryAt) return;
+    if (inFlight) {
+      // 仅在连续播放同曲且未 seek/缓冲时合并未发出的音频帧，防止把旧位置残帧拼到新位置
+      const canMergeAudio =
+        pendingPayload &&
+        !payload.seeking &&
+        !payload.paused &&
+        !payload.buffering &&
+        payload.seekSeq === pendingPayload.seekSeq &&
+        payload.videoId === pendingPayload.videoId &&
+        payload.title === pendingPayload.title;
+      if (canMergeAudio && pendingPayload.vocalFrames?.length) {
+        payload.vocalFrames = payload.vocalFrames?.length
+          ? pendingPayload.vocalFrames.concat(payload.vocalFrames).slice(-MAX_QUEUED_FRAMES)
+          : pendingPayload.vocalFrames;
+      }
+      // 保留尚未发出的页内歌词快照
+      if (!payload.pageLyrics && pendingPayload?.pageLyrics) {
+        payload.pageLyrics = pendingPayload.pageLyrics;
+      }
       pendingPayload = payload;
       return;
     }
-    // 仅在连续播放同曲且未 seek/缓冲时合并未发出的音频帧，防止把旧位置残帧拼到新位置
-    const canMergeAudio =
-      pendingPayload &&
-      !payload.seeking &&
-      !payload.paused &&
-      !payload.buffering &&
-      payload.seekSeq === pendingPayload.seekSeq &&
-      payload.videoId === pendingPayload.videoId &&
-      payload.title === pendingPayload.title;
-    if (canMergeAudio && pendingPayload.vocalFrames?.length) {
-      payload.vocalFrames = payload.vocalFrames?.length
-        ? pendingPayload.vocalFrames.concat(payload.vocalFrames).slice(-MAX_QUEUED_FRAMES)
-        : pendingPayload.vocalFrames;
-    }
-    // 保留尚未发出的页内歌词快照
-    if (!payload.pageLyrics && pendingPayload?.pageLyrics) {
-      payload.pageLyrics = pendingPayload.pageLyrics;
-    }
-    pendingPayload = payload;
-    return;
   }
   inFlight = true;
   let current = payload;
@@ -110,15 +135,21 @@ async function postSnapshot(payload) {
         if (res?.ok) {
           resetBackoff();
         } else {
+          if (current.action) pendingActions.unshift(current);
           failBackoff(); break;
         }
       } catch (_) {
+        if (current.action) pendingActions.unshift(current);
         failBackoff(); break;
       } finally {
         clearTimeout(timer);
       }
-      current = pendingPayload;
-      pendingPayload = null;
+      if (pendingActions.length) {
+        current = pendingActions.shift();
+      } else {
+        current = pendingPayload;
+        pendingPayload = null;
+      }
     }
   } finally {
     inFlight = false;
@@ -150,6 +181,9 @@ async function stopTabAudio() {
   tabAudioActive = false;
   queuedFrames = [];
   audioDropUntilMs = 0;
+  pinnedTabPaused = false;
+  pinnedPausedSince = 0;
+  offscreenTimerPaused = false;
   saveState();
   let hasDoc = false;
   try {
@@ -212,6 +246,10 @@ async function pinTabWithAudio(tabId) {
   tabAudioActive = false;
   queuedFrames = [];
   audioDropUntilMs = 0;
+  pinnedTabPaused = false;
+  pinnedPausedSince = 0;
+  offscreenTimerPaused = false;
+  const startGen = ++pinStartGen;
   saveState();
   // 先显示 PIN，等待 offscreen 实际采集成效确认后再切至 ON
   await setBadge(tabId, "PIN", "#2563eb");
@@ -230,6 +268,13 @@ async function pinTabWithAudio(tabId) {
   } catch (_) {}
   if (!dispatchOk) {
     await setTitle(tabId, "Wacisland：已锁定标签页（单页音频启动失败，回退系统音频）");
+  } else {
+    // 4s 启动超时回退提示，防止 offscreen 静默失败一直停在“正在启动…”
+    setTimeout(() => {
+      if (pinStartGen === startGen && pinnedTabId === tabId && !tabAudioActive) {
+        void setTitle(tabId, "Wacisland：单页音频启动超时，已回退系统音频");
+      }
+    }, TAB_AUDIO_START_TIMEOUT_MS);
   }
   try {
     chrome.tabs.sendMessage(tabId, { type: "wacisland_force_sync" }, () => { void chrome.runtime.lastError; });
@@ -290,7 +335,10 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
           if (!tabAudioActive) {
             tabAudioActive = true;
             saveState();
+            void setBadge(pinnedTabId, "ON", "#16a34a");
           }
+          // 锁定分页处于暂停或缓冲期间直接丢弃静音残帧，防止恢复播放时回灌 3.2s 静音
+          if (pinnedTabPaused) return;
           const fresh = audioDropUntilMs > 0
             ? msg.frames.filter((f) => Array.isArray(f) && f[0] >= audioDropUntilMs)
             : msg.frames;
@@ -323,12 +371,39 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
         payload.pinned = true;
         payload.hasTabAudio = tabAudioActive;
         if (trackChanged || didSeek) {
+          pinnedTabPaused = Boolean(payload.paused || payload.buffering);
+          pinnedPausedSince = payload.paused ? now : 0;
+          if (!payload.paused && offscreenTimerPaused && tabAudioActive) {
+            offscreenTimerPaused = false;
+            sendOffscreenTimerControl("resume_tab_audio");
+          }
           discardStaleTabAudio(AUDIO_SETTLE_DROP_MS);
         } else if (payload.paused || payload.buffering) {
+          pinnedTabPaused = true;
+          if (payload.paused) {
+            if (!pinnedPausedSince) pinnedPausedSince = now;
+            // 持续暂停 > 10s 暂停 offscreen 采集定时器，避免永久阻止 MV3 Service Worker 休眠
+            if (tabAudioActive && !offscreenTimerPaused && now - pinnedPausedSince >= PAUSE_SLEEP_MS) {
+              offscreenTimerPaused = true;
+              sendOffscreenTimerControl("pause_tab_audio");
+            }
+          }
           discardStaleTabAudio(BUFFER_SETTLE_DROP_MS);
-        } else if (tabAudioActive && queuedFrames.length) {
-          payload.vocalFrames = queuedFrames;
-          queuedFrames = [];
+        } else {
+          // 从暂停/缓冲恢复播放的边缘：重开 offscreen 定时器并清掉过渡静音残帧
+          const resumed = pinnedTabPaused;
+          pinnedTabPaused = false;
+          pinnedPausedSince = 0;
+          if (offscreenTimerPaused && tabAudioActive) {
+            offscreenTimerPaused = false;
+            sendOffscreenTimerControl("resume_tab_audio");
+          }
+          if (resumed) {
+            discardStaleTabAudio(BUFFER_SETTLE_DROP_MS);
+          } else if (tabAudioActive && queuedFrames.length) {
+            payload.vocalFrames = queuedFrames;
+            queuedFrames = [];
+          }
         }
       } else {
         // 未锁定时忽略直播页，避免边看直播边听歌时进度被直播抢占

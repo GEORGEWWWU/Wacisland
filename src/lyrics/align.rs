@@ -41,6 +41,7 @@ const VAD_PEAK_EXCLUSION_BINS: i32 = 30;
 const VAD_CONSISTENCY_MAX_DIFF_SECS: f64 = 0.35;
 const VAD_MIN_CONFIRM_ADVANCE_MS: u64 = 1500;
 const VAD_MAX_EVAL_ATTEMPTS: u16 = 160;
+const VAD_MAX_ACTIVE_PLAY_SECS: f64 = 95.0;
 
 pub const OFFSET_MEMORY_CAPACITY: usize = 256;
 const OFFSET_STORE_MAX_BYTES: usize = 128 * 1024;
@@ -288,7 +289,7 @@ fn ensure_json3_fmt(path: &str) -> String {
     }
 }
 
-fn caption_track_priority(lang_code: Option<&str>, kind: Option<&str>, script: LyricScript) -> i32 {
+fn caption_track_priority(lang_code: Option<&str>, kind: Option<&str>, script: LyricScript) -> Option<i32> {
     let mut score = if kind != Some("asr") { 10 } else { 0 };
     let lang = lang_code.unwrap_or("").to_ascii_lowercase();
     let lang_bonus = match script {
@@ -313,8 +314,12 @@ fn caption_track_priority(lang_code: Option<&str>, kind: Option<&str>, script: L
             if lang == "en" || lang.starts_with("en-") { 20 } else { 0 }
         }
     };
+    // 中/日/韩歌词拒绝跨字集无关语种字幕，避免白下载 512KB JSON3 再算 0 内点
+    if lang_bonus == 0 && matches!(script, LyricScript::Chinese | LyricScript::Japanese | LyricScript::Korean) {
+        return None;
+    }
     score += lang_bonus;
-    score
+    Some(score)
 }
 
 #[derive(Deserialize)]
@@ -355,7 +360,7 @@ fn extract_caption_base_url_from_player_json(bytes: &[u8], script: LyricScript) 
         .into_iter()
         .filter_map(|tr| {
             let url = tr.base_url.filter(|u| parse_https_host_path(u).is_some())?;
-            let score = caption_track_priority(tr.language_code.as_deref(), tr.kind.as_deref(), script);
+            let score = caption_track_priority(tr.language_code.as_deref(), tr.kind.as_deref(), script)?;
             Some((score, url))
         })
         .max_by_key(|(score, _)| *score)
@@ -381,7 +386,9 @@ fn extract_timedtext_list_path(video_id: &str, xml: &str, script: LyricScript) -
         let Some(lang) = extract_xml_attr(tag, "lang_code") else { continue };
         let name = extract_xml_attr(tag, "name").unwrap_or("");
         let kind = extract_xml_attr(tag, "kind");
-        let score = caption_track_priority(Some(lang), kind, script);
+        let Some(score) = caption_track_priority(Some(lang), kind, script) else {
+            continue;
+        };
         if best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
             best = Some((score, lang.to_string(), name.to_string()));
         }
@@ -739,6 +746,11 @@ pub struct VadAligner {
     locked_offset: Option<f64>,
     last_z_score: f32,
     eval_attempts: u16,
+    active_play_secs: f64,
+    rms_buf: Vec<f32>,
+    raw_buf: Vec<(i32, f32)>,
+    obs_buf: Vec<(i32, f32)>,
+    lag_buf: Vec<(i32, f32, f32)>,
 }
 
 impl VadAligner {
@@ -761,6 +773,11 @@ impl VadAligner {
             locked_offset: None,
             last_z_score: 0.0,
             eval_attempts: 0,
+            active_play_secs: 0.0,
+            rms_buf: Vec::new(),
+            raw_buf: Vec::new(),
+            obs_buf: Vec::new(),
+            lag_buf: Vec::new(),
         }
     }
 
@@ -770,6 +787,17 @@ impl VadAligner {
 
     pub fn last_z_score(&self) -> f32 {
         self.last_z_score
+    }
+
+    /// 累计有效播放时长，超过 95s 硬上限无条件返回 true 触发 GiveUp（防止纯配乐/静音视频永不退出）
+    pub fn record_active_play(&mut self, dt_secs: f64) -> bool {
+        if self.locked_offset.is_some() {
+            return false;
+        }
+        if dt_secs.is_finite() && dt_secs > 0.0 {
+            self.active_play_secs += dt_secs.min(2.0);
+        }
+        self.active_play_secs >= VAD_MAX_ACTIVE_PLAY_SECS
     }
 
     /// 发生手动拉进度条时清空未锁定候选与暂定偏移，防止将拖动前的旧音频错配至新位置
@@ -789,10 +817,15 @@ impl VadAligner {
         self.update_with_rate(media_pos_secs, 1.0, frames)
     }
 
-    /// 喂入当前播放时间、播放倍速与 10Hz VocalFrame 切片：14s+ 先粗对齐，28s+ 精炼锁定并防中段周期假峰误锁
+    /// 喂入当前播放时间、播放倍速与 10Hz VocalFrame 切片：两级粗细 f32 搜索并复用预分配缓冲
     pub fn update_with_rate(&mut self, media_pos_secs: f64, playback_rate: f64, frames: &[VocalFrame]) -> AlignResult {
         if let Some(locked) = self.locked_offset {
             return AlignResult::Locked(locked);
+        }
+        if self.active_play_secs >= VAD_MAX_ACTIVE_PLAY_SECS {
+            self.pending_candidate = None;
+            self.tentative_offset = None;
+            return AlignResult::GiveUp;
         }
         if !media_pos_secs.is_finite()
             || media_pos_secs < 0.0
@@ -820,9 +853,15 @@ impl VadAligner {
             return AlignResult::Pending;
         }
 
-        let (obs_points, music_onset, covers_track_start) =
-            build_observed_vocal_series(media_pos_secs, playback_rate, contiguous);
-        if obs_points.len() < VAD_MIN_OBS_FRAMES || !has_sufficient_vocal_contrast(&obs_points) {
+        let (music_onset, covers_track_start) = build_observed_vocal_series_into(
+            media_pos_secs,
+            playback_rate,
+            contiguous,
+            &mut self.rms_buf,
+            &mut self.raw_buf,
+            &mut self.obs_buf,
+        );
+        if self.obs_buf.len() < VAD_MIN_OBS_FRAMES || !has_sufficient_vocal_contrast(&self.obs_buf) {
             return AlignResult::Pending;
         }
         self.eval_attempts = self.eval_attempts.saturating_add(1);
@@ -832,47 +871,95 @@ impl VadAligner {
             return AlignResult::GiveUp;
         }
 
-        let ready_for_final = obs_points.len() >= VAD_FINAL_OBS_FRAMES;
+        let ready_for_final = self.obs_buf.len() >= VAD_FINAL_OBS_FRAMES;
         // 拖动进度条至歌曲中段后缺少前奏阶跃先验，提高乐句数与峰谷门槛防止周期副歌误锁
         let min_phrases = match (covers_track_start, ready_for_final) {
             (true, false) => 1,
             (true, true) | (false, false) => 2,
             (false, true) => 3,
         };
-        let mut lag_scores = Vec::with_capacity((self.max_lag_bins - self.min_lag_bins + 1).max(0) as usize);
-        for lag in self.min_lag_bins..=self.max_lag_bins {
-            let Some(corr) = eval_lag_ncc(&self.expected_curve, &obs_points, lag, VAD_MIN_OVERLAP_BINS, min_phrases) else {
-                continue;
-            };
+
+        let score_lag = |lag: i32, expected: &[f32], obs: &[(i32, f32)], first_vocal_secs: f64, zero_prior_weight: f32| -> Option<(i32, f32, f32)> {
+            let corr = eval_lag_ncc(expected, obs, lag, VAD_MIN_OVERLAP_BINS, min_phrases)?;
             let lag_secs = lag as f64 / VAD_HZ;
             let onset_prior = match music_onset {
-                Some(onset) if self.first_vocal_secs > 1.0 => {
+                Some(onset) if first_vocal_secs > 1.0 => {
                     let err = lag_secs + onset;
                     0.08 * (-0.5 * (err / 2.2).powi(2)).exp() as f32
                 }
                 _ => 0.0,
             };
-            let zero_prior = self.zero_prior_weight * (-0.5 * (lag_secs / 1.5).powi(2)).exp() as f32;
-            lag_scores.push((lag, corr + onset_prior + zero_prior, corr));
+            let zero_prior = zero_prior_weight * (-0.5 * (lag_secs / 1.5).powi(2)).exp() as f32;
+            Some((lag, corr + onset_prior + zero_prior, corr))
+        };
+
+        // 两级粗细搜索：先以步长 2（0.2s）粗扫并统计背景，再围绕 Top-3 峰值 ±3 bins 精扫单帧（省 ~50% 算力）
+        self.lag_buf.clear();
+        let mut lag = self.min_lag_bins;
+        while lag <= self.max_lag_bins {
+            if let Some(entry) = score_lag(lag, &self.expected_curve, &self.obs_buf, self.first_vocal_secs, self.zero_prior_weight) {
+                self.lag_buf.push(entry);
+            }
+            lag += 2;
         }
-        if lag_scores.len() < 12 {
+        if self.lag_buf.len() < 8 {
             self.pending_candidate = None;
             return AlignResult::Pending;
         }
 
-        let best_pos = lag_scores
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i)
-            .unwrap();
-        let (best_lag, best_total, best_corr) = lag_scores[best_pos];
+        // 选取粗扫 Top-3 局部峰值中心（彼此间隔 > 6 bins）做精扫
+        let mut top_centers: [(i32, f32); 3] = [(0, f32::NEG_INFINITY); 3];
+        for &(clag, cscore, _) in &self.lag_buf {
+            if top_centers.iter().any(|&(l, s)| s.is_finite() && (l - clag).abs() <= 6) {
+                if let Some(slot) = top_centers.iter_mut().find(|(l, s)| s.is_finite() && (*l - clag).abs() <= 6) {
+                    if cscore > slot.1 {
+                        *slot = (clag, cscore);
+                    }
+                }
+                continue;
+            }
+            if let Some((min_i, _)) = top_centers.iter().enumerate().min_by(|(_, a), (_, b)| a.1.total_cmp(&b.1)) {
+                if cscore > top_centers[min_i].1 {
+                    top_centers[min_i] = (clag, cscore);
+                }
+            }
+        }
 
-        // 排除主峰 ±3.0s 计算背景均值、标准差与最高次峰（防宽主峰肩部拉高背景并拦截周期性假峰）
+        let coarse_len = self.lag_buf.len();
+        let (mut best_lag, mut best_total, mut best_corr) = self.lag_buf[0];
+        for &(l, t, c) in &self.lag_buf[..coarse_len] {
+            if t > best_total {
+                best_lag = l;
+                best_total = t;
+                best_corr = c;
+            }
+        }
+        for &(center, cscore) in &top_centers {
+            if !cscore.is_finite() {
+                continue;
+            }
+            let lo = (center - 3).max(self.min_lag_bins);
+            let hi = (center + 3).min(self.max_lag_bins);
+            for fine_lag in lo..=hi {
+                if (fine_lag - self.min_lag_bins) & 1 == 0 {
+                    continue;
+                }
+                if let Some(entry) = score_lag(fine_lag, &self.expected_curve, &self.obs_buf, self.first_vocal_secs, self.zero_prior_weight) {
+                    if entry.1 > best_total {
+                        best_lag = entry.0;
+                        best_total = entry.1;
+                        best_corr = entry.2;
+                    }
+                    self.lag_buf.push(entry);
+                }
+            }
+        }
+
+        // 排除主峰 ±3.0s 基于粗扫均匀网格计算背景均值、标准差与最高次峰（防止精扫局部加密扭曲背景分布）
         let mut second_peak = f32::NEG_INFINITY;
         let bg_stats = |exclude_peak: bool, second_out: &mut f32| -> Option<(f64, f64)> {
             let (mut sum, mut sq, mut n) = (0.0f64, 0.0f64, 0usize);
-            for &(lag, score, _) in &lag_scores {
+            for &(lag, score, _) in &self.lag_buf[..coarse_len] {
                 if exclude_peak && (lag - best_lag).abs() <= VAD_PEAK_EXCLUSION_BINS {
                     continue;
                 }
@@ -884,7 +971,7 @@ impl VadAligner {
                 sq += s * s;
                 n += 1;
             }
-            (n >= 8).then(|| {
+            (n >= 6).then(|| {
                 let m = sum / n as f64;
                 (m, (sq / n as f64 - m * m).max(0.0).sqrt().max(0.02))
             })
@@ -892,6 +979,12 @@ impl VadAligner {
         let (mean, std_dev) = bg_stats(true, &mut second_peak)
             .or_else(|| bg_stats(false, &mut second_peak))
             .unwrap_or((0.0, 0.02));
+        // 同步检查精扫次峰（排除主峰 ±3s）
+        for &(lag, score, _) in &self.lag_buf[coarse_len..] {
+            if (lag - best_lag).abs() > VAD_PEAK_EXCLUSION_BINS && score > second_peak {
+                second_peak = score;
+            }
+        }
         let z_score = ((best_total as f64 - mean) / std_dev) as f32;
         let peak_margin = if second_peak.is_finite() { best_total - second_peak } else { best_total };
         self.last_z_score = z_score;
@@ -909,10 +1002,13 @@ impl VadAligner {
 
         // 三点抛物线插值精化亚帧偏移
         let mut refined = best_lag as f64;
-        if best_pos > 0 && best_pos + 1 < lag_scores.len() {
-            let ((lp, yp, _), (ln, yn, _)) = (lag_scores[best_pos - 1], lag_scores[best_pos + 1]);
+        let yp = self.lag_buf.iter().find(|&&(l, _, _)| l == best_lag - 1).map(|&(_, s, _)| s)
+            .or_else(|| score_lag(best_lag - 1, &self.expected_curve, &self.obs_buf, self.first_vocal_secs, self.zero_prior_weight).map(|x| x.1));
+        let yn = self.lag_buf.iter().find(|&&(l, _, _)| l == best_lag + 1).map(|&(_, s, _)| s)
+            .or_else(|| score_lag(best_lag + 1, &self.expected_curve, &self.obs_buf, self.first_vocal_secs, self.zero_prior_weight).map(|x| x.1));
+        if let (Some(yp), Some(yn)) = (yp, yn) {
             let denom = (yp - 2.0 * best_total + yn) as f64;
-            if lp == best_lag - 1 && ln == best_lag + 1 && denom.abs() > 1e-6 {
+            if denom.abs() > 1e-6 {
                 refined += (0.5 * (yp - yn) as f64 / denom).clamp(-0.5, 0.5);
             }
         }
@@ -1005,7 +1101,7 @@ fn build_expected_vocal_curve(lines: &[LyricLine], cand_duration_secs: Option<f6
     for (idx, line) in valid.iter().enumerate() {
         let start = line.time_secs;
         let est = estimate_line_sing_secs(&line.text);
-        let end = if let Some(last_w) = line.words.last() {
+        let mut end = if let Some(last_w) = line.words.last() {
             last_w.end_secs.max(start + 0.5)
         } else if let Some(next) = valid.get(idx + 1) {
             let gap = next.time_secs - start;
@@ -1020,8 +1116,20 @@ fn build_expected_vocal_curve(lines: &[LyricLine], cand_duration_secs: Option<f6
         } else {
             start + est
         };
+        // QRC/YRC 逐字歌词上下句无缝衔接（end >= next.start - 0.2s）时收敛留出 1-2 bin 句界，防 phrases=1 卡死
+        if let Some(next) = valid.get(idx + 1) {
+            if next.time_secs > start + 0.4 && next.time_secs - end < 0.2 {
+                end = (next.time_secs - 0.15).max(start + 0.3);
+            }
+        }
         let b0 = ((start * VAD_HZ).round() as usize).min(total_bins.saturating_sub(1));
-        let b1 = ((end * VAD_HZ).round() as usize).clamp(b0 + 1, total_bins);
+        let mut b1 = ((end * VAD_HZ).round() as usize).clamp(b0 + 1, total_bins);
+        if let Some(next) = valid.get(idx + 1) {
+            let next_b0 = ((next.time_secs * VAD_HZ).round() as usize).min(total_bins);
+            if next_b0 > b0 + 1 && b1 >= next_b0 {
+                b1 = next_b0 - 1;
+            }
+        }
         // 采用贴近真实元音包络的平滑梯形，避免句首 0.0s 尖刺造成系统性偏负滞后
         let after_pause = b0 < 8 || curve[b0.saturating_sub(8)..b0].iter().all(|&v| v < 0.1);
         let len = b1 - b0;
@@ -1041,29 +1149,36 @@ fn build_expected_vocal_curve(lines: &[LyricLine], cand_duration_secs: Option<f6
     (curve, first_vocal)
 }
 
-fn build_observed_vocal_series(
+fn build_observed_vocal_series_into(
     media_pos_secs: f64,
     playback_rate: f64,
     frames: &[VocalFrame],
-) -> (Vec<(i32, f32)>, Option<f64>, bool) {
+    rms_sorted: &mut Vec<f32>,
+    raw_scores: &mut Vec<(i32, f32)>,
+    out_series: &mut Vec<(i32, f32)>,
+) -> (Option<f64>, bool) {
+    rms_sorted.clear();
+    raw_scores.clear();
+    out_series.clear();
     let rate = if playback_rate.is_finite() && playback_rate > 0.0 {
         playback_rate.clamp(0.25, 4.0)
     } else {
         1.0
     };
     let latest_ts = frames[frames.len() - 1].timestamp_ms;
-    let mut rms_sorted: Vec<f32> = frames
-        .iter()
-        .map(|f| if f.rms.is_finite() { f.rms.max(0.0) } else { 0.0 })
-        .collect();
-    if rms_sorted.iter().copied().fold(0.0f32, f32::max) < 0.002 {
-        return (Vec::new(), None, false);
+    let mut rms_max = 0.0f32;
+    for f in frames {
+        let r = if f.rms.is_finite() { f.rms.max(0.0) } else { 0.0 };
+        rms_max = rms_max.max(r);
+        rms_sorted.push(r);
+    }
+    if rms_max < 0.002 {
+        return (None, false);
     }
     rms_sorted.sort_by(|a, b| a.total_cmp(b));
     let rms_low = rms_sorted[rms_sorted.len() * 15 / 100];
     let rms_span = (rms_sorted[rms_sorted.len() * 85 / 100] - rms_low).max(0.005);
 
-    let mut raw_scores = Vec::with_capacity(frames.len());
     let first_t_media = media_pos_secs - (latest_ts.saturating_sub(frames[0].timestamp_ms) as f64 / 1000.0) * rate;
     let covers_track_start = first_t_media <= 2.0;
     let (mut max_score, mut quiet_prefix, mut music_onset) = (0.0f32, 0usize, None);
@@ -1095,24 +1210,22 @@ fn build_observed_vocal_series(
         raw_scores.push(((t_media * VAD_HZ).round() as i32, score));
     }
     if max_score <= 1e-4 {
-        return (Vec::new(), music_onset, covers_track_start);
+        return (music_onset, covers_track_start);
     }
 
     let inv_max = 1.0 / max_score;
+    for (_, s) in raw_scores.iter_mut() {
+        *s = (*s * inv_max).clamp(0.0, 1.0);
+    }
     // 3 点对称平滑抑制瞬态鼓点尖峰，保持零相位偏移
-    let norm: Vec<(i32, f32)> = raw_scores
-        .into_iter()
-        .map(|(bin, s)| (bin, (s * inv_max).clamp(0.0, 1.0)))
-        .collect();
-    let series = (0..norm.len())
-        .map(|i| {
-            let prev = norm[i.saturating_sub(1)].1;
-            let cur = norm[i].1;
-            let next = norm[(i + 1).min(norm.len() - 1)].1;
-            (norm[i].0, 0.25 * prev + 0.50 * cur + 0.25 * next)
-        })
-        .collect();
-    (series, music_onset, covers_track_start)
+    let len = raw_scores.len();
+    for i in 0..len {
+        let prev = raw_scores[i.saturating_sub(1)].1;
+        let cur = raw_scores[i].1;
+        let next = raw_scores[(i + 1).min(len - 1)].1;
+        out_series.push((raw_scores[i].0, 0.25 * prev + 0.50 * cur + 0.25 * next));
+    }
+    (music_onset, covers_track_start)
 }
 
 fn eval_lag_ncc(
@@ -1124,21 +1237,21 @@ fn eval_lag_ncc(
 ) -> Option<f32> {
     let exp_len = expected.len() as i32;
     let (mut n, mut in_song_n, mut active_n, mut sx, mut sy, mut sxx, mut syy, mut sxy) =
-        (0usize, 0usize, 0usize, 0.0, 0.0, 0.0, 0.0, 0.0);
+        (0usize, 0usize, 0usize, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let (mut phrases, mut in_phrase) = (0usize, false);
-    for &(t_bin, y_val) in obs {
+    for &(t_bin, y) in obs {
         let e_bin = t_bin + lag_bins;
         if e_bin >= exp_len {
             continue;
         }
         // e_bin < 0 对应歌曲开始前（预期无人声 0.0），纳入统计防止负偏移丢弃前置人声制造假高峰
-        let x_f32 = if e_bin < 0 {
+        let x = if e_bin < 0 {
             0.0
         } else {
             in_song_n += 1;
             expected[e_bin as usize]
         };
-        let active = x_f32 >= 0.45;
+        let active = x >= 0.45;
         if active {
             active_n += 1;
             if !in_phrase {
@@ -1146,7 +1259,6 @@ fn eval_lag_ncc(
             }
         }
         in_phrase = active;
-        let (x, y) = (x_f32 as f64, y_val as f64);
         sx += x;
         sy += y;
         sxx += x * x;
@@ -1162,13 +1274,13 @@ fn eval_lag_ncc(
     {
         return None;
     }
-    let nf = n as f64;
+    let nf = n as f32;
     let vx = sxx - sx * sx / nf;
     let vy = syy - sy * sy / nf;
-    if vx <= 1e-6 || vy <= 1e-6 {
+    if vx <= 1e-5 || vy <= 1e-5 {
         return None;
     }
-    Some(((sxy - sx * sy / nf) / (vx * vy).sqrt()).clamp(-1.0, 1.0) as f32)
+    Some(((sxy - sx * sy / nf) / (vx * vy).sqrt()).clamp(-1.0, 1.0))
 }
 
 // ========================= Tier 3: Per-Track Offset 记忆 LRU =========================
@@ -1179,6 +1291,11 @@ pub struct OffsetRecord {
     pub offset_secs: f64,
     pub source: OffsetSource,
     pub updated_at_unix: u64,
+}
+
+#[derive(Serialize)]
+struct PersistedOffsetFileRef<'a> {
+    entries: &'a [OffsetRecord],
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1259,10 +1376,10 @@ impl OffsetMemoryStore {
                 return false;
             }
         }
-        // 确保落盘大小严格 <= 128 KB，超限时裁剪最旧记录
+        // 确保落盘大小严格 <= 128 KB，超限时裁剪最旧记录（零整表深拷贝）
         let mut start = 0usize;
         let payload = loop {
-            let Ok(bytes) = serde_json::to_vec(&PersistedOffsetFile { entries: self.entries[start..].to_vec() }) else {
+            let Ok(bytes) = serde_json::to_vec(&PersistedOffsetFileRef { entries: &self.entries[start..] }) else {
                 return false;
             };
             if bytes.len() <= OFFSET_STORE_MAX_BYTES || start >= self.entries.len() {
@@ -1489,6 +1606,36 @@ mod tests {
         seek_vad.eval_attempts = VAD_MAX_EVAL_ATTEMPTS;
         assert_eq!(seek_vad.update(45.0, &noisy_frames), AlignResult::GiveUp);
         assert!(seek_vad.locked_offset.is_none());
+
+        // 纯配乐/静音视频累计活跃播放超 95s 硬上限无条件 GiveUp
+        let mut silent_vad = VadAligner::new(&lines, Some(72.0), Some(60.0));
+        assert!(!silent_vad.record_active_play(1.0));
+        silent_vad.active_play_secs = VAD_MAX_ACTIVE_PLAY_SECS;
+        assert_eq!(silent_vad.update(45.0, &noisy_frames), AlignResult::GiveUp);
+
+        // QRC/YRC 逐字无缝衔接（上句 end == 下句 start）必须保留 1 bin 低谷句界，防止 phrases=1 卡死
+        let seamless = vec![
+            LyricLine {
+                time_secs: 10.0,
+                text: "第一句".into(),
+                explicit_interlude_after: false,
+                words: vec![crate::lyrics::lrc::LyricWord { start_secs: 10.0, end_secs: 14.0, utf16_start: 0, utf16_end: 3 }],
+                translation: None,
+            },
+            LyricLine {
+                time_secs: 14.0,
+                text: "第二句".into(),
+                explicit_interlude_after: false,
+                words: vec![crate::lyrics::lrc::LyricWord { start_secs: 14.0, end_secs: 18.0, utf16_start: 0, utf16_end: 3 }],
+                translation: None,
+            },
+        ];
+        let (sc, _) = build_expected_vocal_curve(&seamless, Some(25.0));
+        assert!(sc[139] < 0.45, "expected phrase boundary gap before 14.0s, got {}", sc[139]);
+
+        // 中文歌词拒收纯英文 CC 字幕，避免白下载 512KB JSON3
+        assert!(caption_track_priority(Some("en"), None, LyricScript::Chinese).is_none());
+        assert!(caption_track_priority(Some("zh-Hans"), None, LyricScript::Chinese).is_some());
     }
 
     #[test]

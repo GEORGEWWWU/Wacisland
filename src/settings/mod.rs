@@ -3063,36 +3063,37 @@ impl SettingsWindow {
                 SettingsAction::ConfigChanged
             }
             ControlId::BtnInstallBrowserExtension => {
-                if !self.browser_ext_pending {
-                    cfg.browser_bridge_enabled = true;
-                    cfg.browser_bridge_token =
-                        crate::lyrics::browser_bridge::ensure_bridge_token(&cfg.browser_bridge_token);
-                    crate::lyrics::sync_browser_bridge_config(
-                        true,
-                        cfg.browser_bridge_port,
-                        &cfg.browser_bridge_token,
-                    );
-                    let port = cfg.browser_bridge_port;
-                    let token = cfg.browser_bridge_token.clone();
-                    let slot = std::sync::Arc::clone(&self.browser_ext_slot);
-                    self.browser_ext_pending = true;
-                    self.browser_ext_status = "正在准备扩展…".to_string();
+                if self.browser_ext_pending {
+                    return SettingsAction::None;
+                }
+                cfg.browser_bridge_enabled = true;
+                cfg.browser_bridge_token =
+                    crate::lyrics::browser_bridge::ensure_bridge_token(&cfg.browser_bridge_token);
+                crate::lyrics::sync_browser_bridge_config(
+                    true,
+                    cfg.browser_bridge_port,
+                    &cfg.browser_bridge_token,
+                );
+                let port = cfg.browser_bridge_port;
+                let token = cfg.browser_bridge_token.clone();
+                let slot = std::sync::Arc::clone(&self.browser_ext_slot);
+                self.browser_ext_pending = true;
+                self.browser_ext_status = "正在准备扩展…".to_string();
+                self.sync_telemetry_timer();
+                if std::thread::Builder::new()
+                    .name("wacisland-ext-install".into())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let res = crate::lyrics::browser_bridge::install_browser_extension_guided(port, &token);
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(res);
+                        }
+                    })
+                    .is_err()
+                {
+                    self.browser_ext_pending = false;
+                    self.browser_ext_status = format!("{}spawn failed", crate::i18n::tr("扩展安装失败："));
                     self.sync_telemetry_timer();
-                    if std::thread::Builder::new()
-                        .name("wacisland-ext-install".into())
-                        .stack_size(256 * 1024)
-                        .spawn(move || {
-                            let res = crate::lyrics::browser_bridge::install_browser_extension_guided(port, &token);
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(res);
-                            }
-                        })
-                        .is_err()
-                    {
-                        self.browser_ext_pending = false;
-                        self.browser_ext_status = format!("{}spawn failed", crate::i18n::tr("扩展安装失败："));
-                        self.sync_telemetry_timer();
-                    }
                 }
                 SettingsAction::ConfigChanged
             }
@@ -5454,10 +5455,12 @@ impl SettingsWindow {
                 theme, &self.fmt_row_title, &self.fmt_row_sub,
                 lr7.x + lr7.w - btn_ext.x + 12.0,
             );
-            push_zone_clipped(&mut self.zones, ControlId::BtnInstallBrowserExtension, btn_ext);
+            if !self.browser_ext_pending {
+                push_zone_clipped(&mut self.zones, ControlId::BtnInstallBrowserExtension, btn_ext);
+            }
             draw_action_button(
-                &self.dc, &mut self.svg, btn_ext, IconKind::Update, "一键安装", false,
-                self.hovered == Some(ControlId::BtnInstallBrowserExtension), theme, &self.fmt_btn,
+                &self.dc, &mut self.svg, btn_ext, IconKind::Update, "一键安装", self.browser_ext_pending,
+                !self.browser_ext_pending && self.hovered == Some(ControlId::BtnInstallBrowserExtension), theme, &self.fmt_btn,
             );
         }
 

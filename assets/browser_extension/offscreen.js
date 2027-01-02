@@ -2,9 +2,9 @@
 (() => {
   "use strict";
 
-  const FRAME_MS = 100, FLUSH_EVERY = 4, FFT_SIZE = 1024;
+  const FRAME_MS = 100, FLUSH_EVERY = 4, FFT_SIZE = 2048;
   let audioCtx = null, mediaStream = null, timerId = null, activeTabId = null, batch = [];
-  let captureGen = 0;
+  let captureGen = 0, sampleTickFn = null;
 
   function notifyStartResult(tabId, ok, error = "") {
     if (tabId == null) return;
@@ -18,6 +18,7 @@
   async function stopCapture() {
     captureGen += 1;
     if (timerId) { clearInterval(timerId); timerId = null; }
+    sampleTickFn = null;
     batch = [];
     activeTabId = null;
     const stream = mediaStream;
@@ -103,7 +104,7 @@
         }, { once: true });
       });
 
-      timerId = setInterval(() => {
+      sampleTickFn = () => {
         try {
           anL.getFloatTimeDomainData(timeL);
           anR.getFloatTimeDomainData(timeR);
@@ -144,7 +145,8 @@
           ]);
           if (batch.length >= FLUSH_EVERY) flushBatch();
         } catch (_) {}
-      }, FRAME_MS);
+      };
+      timerId = setInterval(sampleTickFn, FRAME_MS);
       notifyStartResult(tabId, true);
     } catch (err) {
       if (gen === captureGen) {
@@ -161,6 +163,16 @@
     if (msg?.target !== "wacisland_offscreen") return;
     if (msg.type === "start_tab_audio" && msg.streamId && msg.tabId != null) {
       void startCapture(msg.tabId, msg.streamId);
+    } else if (msg.type === "pause_tab_audio") {
+      // 仅停止采集定时器，保持 AudioContext 直通以免用户恢复播放时断音
+      if (timerId) { clearInterval(timerId); timerId = null; }
+      batch = [];
+    } else if (msg.type === "resume_tab_audio") {
+      batch = [];
+      if (!timerId && sampleTickFn && audioCtx) {
+        if (audioCtx.state === "suspended") void audioCtx.resume().catch(() => {});
+        timerId = setInterval(sampleTickFn, FRAME_MS);
+      }
     } else if (msg.type === "stop_tab_audio") {
       // 等待 MediaStreamTrack 与 AudioContext 彻底释放后再回复，避免强关 offscreen 导致崩溃
       void stopCapture().finally(() => {

@@ -24,31 +24,25 @@
     "open.spotify.com": {
       title: ['[data-testid="context-item-link"]'],
       artist: ['[data-testid="context-item-info-subtitles"]'],
-      lyricNodes: '[data-testid="fullscreen-lyric"]',
-      activeLyric: '[data-testid="fullscreen-lyric"][data-active="true"], [data-testid="fullscreen-lyric"][aria-current="true"]',
     },
     "music.163.com": {
       title: [".m-playbar .words .name"],
       artist: [".m-playbar .words .by span"],
       lyricNodes: ".listlyric p[data-time], .m-lyric p[data-time]",
-      activeLyric: ".listlyric p.z-sel",
     },
     "music.apple.com": {
       lyricNodes: "[data-start-time], .lyrics-line[data-time]",
-      activeLyric: ".lyrics-line--active, [class*='lyric'][aria-current='true']",
     },
     "y.qq.com": {
       title: [".player_music__info a", ".song_info__name a"],
       artist: [".song_info__singer a", ".player_music__info .singer_name"],
       lyricNodes: ".song_info__lyric_inner p[data-time]",
-      activeLyric: ".song_info__lyric_inner p.on",
     },
   };
   SITES["m.youtube.com"] = SITES["www.youtube.com"];
 
   let trackedMedia = null, lastSendAt = 0, lastUrl = location.href, lastTrackKey = "", seekSeq = 0;
   let lastIsLive = false, isBuffering = false, lastScanAt = 0, pollTimer = null, destroyed = false;
-  let obsTrack = "", obsMap = new Map(), lastActiveText = "";
   let lastLyricsTrack = "", lastLyricsHash = "";
 
   const clean = (raw, max) => (typeof raw === "string" ? raw.replace(/\s+/g, " ").trim().slice(0, max) : "");
@@ -135,7 +129,8 @@
       const doc = document.getElementById("g_iframe")?.contentDocument;
       if (doc) els.push(...doc.querySelectorAll("video, audio"));
     } catch (_) {}
-    let best = null, bestScore = -1;
+    // 要求 score > 0，防止页面上的无 src 空 <video>/<audio> 节点遮蔽 Spotify/网易云 DOM Fallback
+    let best = null, bestScore = 0;
     for (const el of els) {
       const score =
         (!el.paused && !el.ended && el.readyState >= 2 ? 100 : 0) +
@@ -173,39 +168,26 @@
     return { currentTime, duration, paused };
   }
 
-  function extractPageLyrics(cfg, trackKey, currentTime) {
-    if (obsTrack !== trackKey) { obsTrack = trackKey; obsMap = new Map(); lastActiveText = ""; }
+  function extractPageLyrics(cfg) {
+    if (!cfg?.lyricNodes) return [];
     const lines = [], docs = [document];
     try {
       const fdoc = location.hostname === "music.163.com" ? document.getElementById("g_iframe")?.contentDocument : null;
       if (fdoc) docs.push(fdoc);
-      if (cfg?.lyricNodes) {
-        for (const doc of docs) {
-          for (const node of doc.querySelectorAll(cfg.lyricNodes)) {
-            if (lines.length >= MAX_LYRICS) break;
-            const rawAttr = location.hostname === "music.apple.com"
-              ? node.getAttribute("data-start-time") || node.getAttribute("data-time")
-              : node.getAttribute("data-time") || node.getAttribute("data-start-time");
-            const t = parseTimeAttr(rawAttr);
-            const txt = clean(node.textContent, 160);
-            if (Number.isFinite(t) && t >= 0 && txt) lines.push([r3(t), txt]);
-          }
-          if (lines.length) return clampLyricsUtf8(lines);
+      for (const doc of docs) {
+        for (const node of doc.querySelectorAll(cfg.lyricNodes)) {
+          if (lines.length >= MAX_LYRICS) break;
+          const rawAttr = location.hostname === "music.apple.com"
+            ? node.getAttribute("data-start-time") || node.getAttribute("data-time")
+            : node.getAttribute("data-time") || node.getAttribute("data-start-time");
+          const t = parseTimeAttr(rawAttr);
+          const txt = clean(node.textContent, 160);
+          if (Number.isFinite(t) && t >= 0 && txt) lines.push([r3(t), txt]);
         }
-      }
-      if (cfg?.activeLyric && Number.isFinite(currentTime) && currentTime >= 0) {
-        let active = null;
-        for (const doc of docs) { active = doc.querySelector(cfg.activeLyric); if (active) break; }
-        const txt = clean(active?.textContent, 160);
-        if (txt && txt !== lastActiveText) {
-          lastActiveText = txt;
-          const k = `${Math.round(currentTime * 10)}:${txt}`;
-          if (obsMap.size < MAX_LYRICS && !obsMap.has(k)) obsMap.set(k, [r3(currentTime), txt]);
-        }
+        if (lines.length) return clampLyricsUtf8(lines);
       }
     } catch (_) {}
-    const out = obsMap.size ? Array.from(obsMap.values()).sort((a, b) => a[0] - b[0]) : lines;
-    return clampLyricsUtf8(out);
+    return [];
   }
 
   function buildSnapshot(forceLyrics = false, knownMedia = undefined) {
@@ -260,15 +242,14 @@
       isAd: detectAd(host, title),
     };
 
-    // 仅在切歌、强制同步或歌词内容哈希变化时附带 pageLyrics，防重复重传与 413
-    const lyricsLines = extractPageLyrics(cfg, trackKey, currentTime);
+    // 仅计算待发送歌词与哈希，实际状态更新推迟至确认发出后，避免节流丢弃导致歌词永久失联
+    const lyricsLines = extractPageLyrics(cfg);
     const lyricsHash = hashLyrics(lyricsLines);
-    if (forceLyrics || trackKey !== lastLyricsTrack || lyricsHash !== lastLyricsHash) {
-      lastLyricsTrack = trackKey;
-      lastLyricsHash = lyricsHash;
+    const needLyrics = forceLyrics || trackKey !== lastLyricsTrack || lyricsHash !== lastLyricsHash;
+    if (needLyrics) {
       snap.pageLyrics = lyricsLines;
     }
-    return snap;
+    return { snap, trackKey, lyricsHash, needLyrics };
   }
 
   function sendSnapshot(force, immediate = false, forceLyrics = false, knownMedia = undefined) {
@@ -286,8 +267,9 @@
       } else if (!immediate && !urlChanged && now - lastSendAt < COOLDOWN_MS) {
         return;
       }
-      const snap = buildSnapshot(forceLyrics, knownMedia);
-      if (!snap) return;
+      const built = buildSnapshot(forceLyrics, knownMedia);
+      if (!built) return;
+      const { snap, trackKey, lyricsHash, needLyrics } = built;
       const tk = `${snap.videoId || ""}|${snap.title}|${snap.artist}`;
       const changed = tk !== lastTrackKey || urlChanged;
       if (!force && !changed) {
@@ -296,6 +278,10 @@
         if (now - lastSendAt < interval) return;
       }
       lastSendAt = now; lastUrl = location.href; lastTrackKey = tk;
+      if (needLyrics) {
+        lastLyricsTrack = trackKey;
+        lastLyricsHash = lyricsHash;
+      }
       chrome.runtime.sendMessage({ type: "wacisland_bridge_event", payload: snap }, () => { void chrome.runtime.lastError; });
     } catch (_) {
       if (!chrome?.runtime?.id) teardown();
@@ -344,15 +330,15 @@
     try {
       const now = Date.now(), urlChanged = location.href !== lastUrl;
       const hidden = document.visibilityState !== "visible";
-      // 已绑定活跃媒体节点时跳过每轮 querySelectorAll 重复扫描
+      // 已绑定活跃媒体节点时跳过每轮 querySelectorAll 重复扫描；暂停/背景仍按 PAUSED_MS 探测重建节点
       if (trackedMedia && trackedMedia.isConnected && !urlChanged) {
         const paused = Boolean(trackedMedia.paused || trackedMedia.ended);
-        if (paused && hidden) return;
         if (paused && now - lastScanAt >= PAUSED_MS) {
           lastScanAt = now;
           const m = findPrimaryMedia();
           if (m !== trackedMedia) { bindMedia(m); if (m) sendSnapshot(true, false, false, m); return; }
         }
+        if (paused && hidden) return;
         sendSnapshot(false, false, false, trackedMedia);
         return;
       }
