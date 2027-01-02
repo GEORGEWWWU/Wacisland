@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::config::{AppConfig, LyricSource, LyricSourceMode};
 use crate::logger;
 use crate::lyrics::browser_identify::{
-    build_title_only_fallback, resolve_layer1, resolve_layer2_itunes, verify_reverse_match,
-    BrowserIdentifyCache, BrowserTrackContext, FALLBACK_TRIGGER_SCORE,
+    build_title_only_fallback, looks_like_compilation_title, resolve_layer1, resolve_layer2_itunes,
+    verify_reverse_match, BrowserIdentifyCache, BrowserTrackContext, FALLBACK_TRIGGER_SCORE,
 };
 use crate::lyrics::lrc::{has_word_by_word_data, is_credit_line, LyricLine};
 use crate::lyrics::scoring::{
@@ -470,11 +470,13 @@ fn run_browser_fetch_pipeline(
         run_fetch_with_query(&q, job, wbw_circuits)
     };
 
+    let pipeline_deadline = Instant::now() + Duration::from_secs(9);
     let (mut fetched, mut skip_cache, mut is_multipart) = (None::<SourceMatch>, false, false);
-    let has_reliable_meta = (!job.query.clean_artist.is_empty() && !job.query.artist_is_channel)
-        || !bctx.raw_album.trim().is_empty();
+    let has_reliable_meta = !looks_like_compilation_title(&bctx.raw_title)
+        && ((!job.query.clean_artist.is_empty() && !job.query.artist_is_channel)
+            || !bctx.raw_album.trim().is_empty());
 
-    // Fast Path：元信息可靠时优先直查，高分命中即结束（零 UIA、零额外 HTTP）
+    // Fast Path：元信息可靠且非合集/串烧时优先直查，高分命中即结束（零 UIA、零额外 HTTP）
     if has_reliable_meta && !is_job_stale(job, generation) {
         seen.push(make_seen_key(&job.query));
         fetched = run_fetch_once(job, wbw_circuits);
@@ -485,7 +487,11 @@ fn run_browser_fetch_pipeline(
 
     // 第一层：零扩展 UIA URL → YouTube 流式官方卡片/说明栏 或 B站多P/简介
     if !is_job_stale(job, generation) {
-        if let Some(r) = resolve_layer1(bctx, id_cache, &job.cancel) {
+        let (l1_track, l1_multipart) = resolve_layer1(bctx, id_cache, &job.cancel);
+        if l1_multipart {
+            is_multipart = true;
+        }
+        if let Some(r) = l1_track {
             if let Some(m) = try_query(
                 &mut seen,
                 !r.use_strict_duration,
@@ -503,7 +509,6 @@ fn run_browser_fetch_pipeline(
                         ),
                     );
                     skip_cache = r.skip_cache;
-                    is_multipart = r.skip_cache;
                     fetched = Some(m);
                 }
             }
@@ -527,8 +532,9 @@ fn run_browser_fetch_pipeline(
         }
     }
 
-    // 第二层：仅在未命中或低分(<85)时走免费 iTunes 反向标准化（严格增分才覆盖）
+    // 第二层：仅在未命中或低分(<85)且总预算未耗尽时走免费 iTunes 反向标准化（严格增分才覆盖）
     if !is_job_stale(job, generation)
+        && Instant::now() < pipeline_deadline
         && fetched.as_ref().is_none_or(|m| m.score < FALLBACK_TRIGGER_SCORE)
     {
         if let Some(r) = resolve_layer2_itunes(bctx, id_cache, &job.cancel) {
@@ -556,34 +562,30 @@ fn run_browser_fetch_pipeline(
         }
     }
 
-    // 收敛的离线本地兜底：仅在非频道歌手可能阻挡切分/匹配且确实提取出新候选词时触发
+    // 收敛的离线本地兜底：仅在非频道歌手可能阻挡切分/匹配且总预算未耗尽时触发，交由 seen 去重与反向核验把关
     if fetched.is_none()
         && !is_job_stale(job, generation)
+        && Instant::now() < pipeline_deadline
         && !job.query.clean_artist.is_empty()
         && !job.query.artist_is_channel
     {
         if let Some(fb) = build_title_only_fallback(&bctx.raw_title) {
-            let changed = fb.trim() != job.query.clean_title.trim()
-                || job.query.clean_title.contains(['-', '–', '—', '|', '｜']);
-            if changed {
-                if let Some(m) = try_query(&mut seen, true, &fb, "", "", bctx.duration_secs) {
-                    if verify_reverse_match(bctx, &m.matched_title, &m.matched_artist, m.duration_secs)
-                    {
-                        logger::info(
-                            "LYRICS",
-                            &format!(
-                                "Browser L2 (离线反向) '{}' - '{}' (score={})",
-                                m.matched_title, m.matched_artist, m.score
-                            ),
-                        );
-                        fetched = Some(m);
-                    }
+            if let Some(m) = try_query(&mut seen, true, &fb, "", "", bctx.duration_secs) {
+                if verify_reverse_match(bctx, &m.matched_title, &m.matched_artist, m.duration_secs) {
+                    logger::info(
+                        "LYRICS",
+                        &format!(
+                            "Browser L2 (离线反向) '{}' - '{}' (score={})",
+                            m.matched_title, m.matched_artist, m.score
+                        ),
+                    );
+                    fetched = Some(m);
                 }
             }
         }
     }
 
-    (fetched, skip_cache)
+    (fetched, skip_cache || is_multipart)
 }
 
 pub struct LyricController {
@@ -698,11 +700,12 @@ impl LyricController {
         let want_wbw = cfg.word_by_word_lyrics;
         let is_browser = is_browser_app(&media.app_id);
         let browser_duration_blocked = is_browser && is_non_song_duration(media.duration_secs);
-        let browser_duration_bucket = if is_browser && media.duration_secs > 10.0 {
-            (media.duration_secs / 2.0).round().max(0.0) as u32
-        } else {
-            0
-        };
+        let browser_duration_bucket =
+            if is_browser && media.duration_secs.is_finite() && media.duration_secs > 10.0 {
+                (media.duration_secs / 2.0).round().max(0.0) as u32
+            } else {
+                0
+            };
         let sig = RequestSignature {
             track_revision: media.track_revision,
             track_key: track_key.clone(),
@@ -1024,8 +1027,10 @@ fn lyrics_worker_loop(
                     negative_cache_remove(&mut neg, &cache_key);
                 }
             }
-        } else if let Ok(mut neg) = shared_neg_cache.lock() {
-            negative_cache_insert(&mut neg, cache_key, Instant::now());
+        } else if !skip_shared_cache {
+            if let Ok(mut neg) = shared_neg_cache.lock() {
+                negative_cache_insert(&mut neg, cache_key, Instant::now());
+            }
         }
 
         if commit_if_current(&current, &generation, pending_job.generation, result_arc) {

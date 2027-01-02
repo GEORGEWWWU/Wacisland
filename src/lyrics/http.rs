@@ -372,33 +372,7 @@ fn http_request_inner(
         }
         let mut bytes = Vec::new();
         if status == 200 {
-            if let Some(cb) = stream_cb.as_deref_mut() {
-                let mut total_read = 0usize;
-                loop {
-                    if !pending(WinHttpReadData(
-                        request.0,
-                        buffer,
-                        BUFFER_SIZE as u32,
-                        null_mut(),
-                    )) {
-                        return None;
-                    }
-                    let Notification::Read(n) = wait_event(&rx, cancel, deadline)? else {
-                        return None;
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    let chunk = std::slice::from_raw_parts(buffer_ptr.cast::<u8>(), n);
-                    if matches!(cb(chunk), StreamAction::Stop) {
-                        break;
-                    }
-                    total_read = total_read.saturating_add(n);
-                    if total_read >= max_response_bytes {
-                        break;
-                    }
-                }
-            } else {
+            if stream_cb.is_none() {
                 const MAX_INITIAL_PREALLOC_BYTES: usize = 128 * 1024;
                 let mut cl_buf = [0u16; 32];
                 let mut cl_bytes = (cl_buf.len() * std::mem::size_of::<u16>()) as u32;
@@ -424,25 +398,36 @@ fn http_request_inner(
                     // 预分配封顶 128KB，防止服务端虚报超大 Content-Length 触发瞬间内存峰值
                     bytes = Vec::with_capacity(len.min(MAX_INITIAL_PREALLOC_BYTES));
                 }
-                loop {
-                    if !pending(WinHttpReadData(
-                        request.0,
-                        buffer,
-                        BUFFER_SIZE as u32,
-                        null_mut(),
-                    )) {
-                        return None;
-                    }
-                    let Notification::Read(n) = wait_event(&rx, cancel, deadline)? else {
-                        return None;
-                    };
-                    if n == 0 {
+            }
+            let mut total_read = 0usize;
+            loop {
+                if !pending(WinHttpReadData(
+                    request.0,
+                    buffer,
+                    BUFFER_SIZE as u32,
+                    null_mut(),
+                )) {
+                    return None;
+                }
+                let Notification::Read(n) = wait_event(&rx, cancel, deadline)? else {
+                    return None;
+                };
+                if n == 0 {
+                    break;
+                }
+                let chunk = std::slice::from_raw_parts(buffer_ptr.cast::<u8>(), n);
+                if let Some(cb) = stream_cb.as_deref_mut() {
+                    if matches!(cb(chunk), StreamAction::Stop) {
                         break;
                     }
+                    total_read = total_read.saturating_add(n);
+                    if total_read >= max_response_bytes {
+                        break;
+                    }
+                } else {
                     if bytes.len() + n > max_response_bytes {
                         return None;
                     }
-                    let chunk = std::slice::from_raw_parts(buffer_ptr.cast::<u8>(), n);
                     bytes.extend_from_slice(chunk);
                 }
             }

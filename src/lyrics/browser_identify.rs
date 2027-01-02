@@ -17,9 +17,11 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-    IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_MenuBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+    IUIAutomationElement, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_ToolBarControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
@@ -80,35 +82,22 @@ impl<V, const CAP: usize> Default for LruMap<V, CAP> {
 }
 
 impl<V: Clone, const CAP: usize> LruMap<V, CAP> {
-    fn get_or_fetch(
-        &mut self,
-        key: String,
-        cancel: &AtomicBool,
-        f: impl FnOnce() -> FetchOutcome<V>,
-    ) -> Option<V> {
+    fn get(&mut self, key: &str) -> Option<Option<V>> {
         let now = Instant::now();
-        if let Some(pos) = self.0.iter().position(|(k, _, _)| k == &key) {
-            let expired = self.0[pos]
-                .2
-                .is_some_and(|exp| now >= exp);
-            if !expired {
-                // 命中时移至队首实现真 LRU
-                if let Some(entry) = self.0.remove(pos) {
-                    let val = entry.1.clone();
-                    self.0.push_front(entry);
-                    return val;
-                }
-            } else {
-                self.0.remove(pos);
-            }
+        let pos = self.0.iter().position(|(k, _, _)| k == key)?;
+        if self.0[pos].2.is_some_and(|exp| now >= exp) {
+            self.0.remove(pos);
+            return None;
         }
-        let outcome = f();
-        if cancel.load(Ordering::Relaxed) {
-            return match outcome {
-                FetchOutcome::Hit(v) => Some(v),
-                FetchOutcome::NotFound | FetchOutcome::Transient => None,
-            };
-        }
+        // 命中时移至队首实现真 LRU
+        let entry = self.0.remove(pos)?;
+        let val = entry.1.clone();
+        self.0.push_front(entry);
+        Some(val)
+    }
+
+    fn insert_outcome(&mut self, key: String, outcome: FetchOutcome<V>) -> Option<V> {
+        let now = Instant::now();
         let (val, expires_at) = match outcome {
             FetchOutcome::Hit(v) => (Some(v), None),
             FetchOutcome::NotFound => (None, None),
@@ -121,9 +110,28 @@ impl<V: Clone, const CAP: usize> LruMap<V, CAP> {
         self.0.push_front((key, val.clone(), expires_at));
         val
     }
+
+    fn get_or_fetch(
+        &mut self,
+        key: String,
+        cancel: &AtomicBool,
+        f: impl FnOnce() -> FetchOutcome<V>,
+    ) -> Option<V> {
+        if let Some(cached) = self.get(&key) {
+            return cached;
+        }
+        let outcome = f();
+        if cancel.load(Ordering::Relaxed) {
+            return match outcome {
+                FetchOutcome::Hit(v) => Some(v),
+                FetchOutcome::NotFound | FetchOutcome::Transient => None,
+            };
+        }
+        self.insert_outcome(key, outcome)
+    }
 }
 
-/// 驻留于歌词 worker 单线程的小容量识别缓存与常驻 UIA 实例（常驻 < 64 KB）。
+/// 驻留于歌词 worker 单线程的小容量识别缓存与常驻 UIA 实例（常态数十 KB，极端 500P 合集约数百 KB）。
 #[derive(Default)]
 pub(crate) struct BrowserIdentifyCache {
     youtube: LruMap<YoutubeMeta, 16>,
@@ -156,24 +164,40 @@ struct BiliMeta {
     pages: Vec<(usize, String, f64)>,
 }
 
+/// 标题含典型多曲合集/歌单/串烧关键词时，跳过 Fast Path 短路并直进 L1 读取真实分集（如 B站 ?p=N）。
+pub(crate) fn looks_like_compilation_title(raw_title: &str) -> bool {
+    const KEYWORDS: &[&str] = &["合集", "精选", "歌单", "连播", "串烧"];
+    let simp = to_simplified_chinese(raw_title);
+    KEYWORDS.iter().any(|kw| simp.contains(kw))
+}
+
+/// 第一层解析结果：`(识别到的曲目, 是否为多P视频)`；多P 标记即便当集无标题也会传出以防污染共享负缓存。
 pub(crate) fn resolve_layer1(
     ctx: &BrowserTrackContext,
     cache: &mut BrowserIdentifyCache,
     cancel: &AtomicBool,
-) -> Option<ResolvedBrowserTrack> {
+) -> (Option<ResolvedBrowserTrack>, bool) {
     if cancel.load(Ordering::Relaxed) {
-        return None;
+        return (None, false);
     }
-    let (url, win_prio) = cache.uia.read_browser_url(&ctx.app_id, &ctx.raw_title, cancel)?;
-    match parse_media_url(&url)? {
-        MediaUrl::Youtube { yt_music: true, .. } => None, // YTM SMTC 已含标准曲目
+    let Some((url, win_prio)) = cache.uia.read_browser_url(&ctx.app_id, &ctx.raw_title, cancel)
+    else {
+        return (None, false);
+    };
+    let Some(parsed) = parse_media_url(&url) else {
+        return (None, false);
+    };
+    match parsed {
+        MediaUrl::Youtube { yt_music: true, .. } => (None, false), // YTM SMTC 已含标准曲目
         MediaUrl::Youtube { id, .. } => {
-            let accept_lang = pick_accept_language(&ctx.raw_title);
-            let meta = cache.youtube.get_or_fetch(id.clone(), cancel, || {
+            let meta = if let Some(cached) = cache.youtube.get(&id) {
+                cached
+            } else {
+                let accept_lang = pick_accept_language(&ctx.raw_title);
                 // 移除强制 &hl=en，避免华语/日韩 Content ID 被翻译成英文导致国内词源失配
                 let path = format!("/watch?v={id}");
                 let hdrs = format!("Accept-Language: {accept_lang}\r\nAccept: text/html\r\n");
-                let mut parser = YoutubeStreamParser::new();
+                let mut parser = YoutubeStreamParser::new(&id);
                 let st = http_get_stream(
                     "www.youtube.com",
                     443,
@@ -185,21 +209,28 @@ pub(crate) fn resolve_layer1(
                     YOUTUBE_STREAM_MAX_BYTES,
                     |chunk| parser.push(chunk),
                 );
-                let Some(code) = st else {
-                    return FetchOutcome::Transient;
-                };
-                if code != 200 {
-                    return FetchOutcome::Transient;
+                if cancel.load(Ordering::Relaxed) {
+                    return (None, false);
                 }
-                match parser.finish() {
-                    Some(m) => FetchOutcome::Hit(m),
-                    None => FetchOutcome::NotFound,
+                match st {
+                    Some(200) => {
+                        let outcome = match parser.finish() {
+                            Some(m) => FetchOutcome::Hit(m),
+                            None => FetchOutcome::NotFound,
+                        };
+                        cache.youtube.insert_outcome(id, outcome)
+                    }
+                    None if parser.got_details => {
+                        // 流式超时但主 videoDetails 已就绪：仅本次抢救使用，不写永久缓存也不写负缓存
+                        parser.finish()
+                    }
+                    _ => cache.youtube.insert_outcome(id, FetchOutcome::Transient),
                 }
-            })?;
-            select_youtube_identity(&meta, ctx, win_prio)
+            };
+            (meta.and_then(|m| select_youtube_identity(&m, ctx, win_prio)), false)
         }
         MediaUrl::Bilibili { bvid, page } => {
-            let meta = cache.bilibili.get_or_fetch(bvid.clone(), cancel, || {
+            let Some(meta) = cache.bilibili.get_or_fetch(bvid.clone(), cancel, || {
                 let path = format!("/x/web-interface/view?bvid={bvid}");
                 let hdrs = "Referer: https://www.bilibili.com/\r\nAccept: application/json\r\n";
                 let Some((st, body)) = http_get(
@@ -215,7 +246,9 @@ pub(crate) fn resolve_layer1(
                     return FetchOutcome::Transient;
                 }
                 parse_bilibili_outcome(&body)
-            })?;
+            }) else {
+                return (None, false);
+            };
             select_bilibili_identity(&meta, page, ctx, win_prio)
         }
     }
@@ -278,7 +311,8 @@ pub(crate) fn resolve_layer2_itunes(
     })
 }
 
-/// 生成收敛的离线去噪标题兜底词：剥离括号与词级噪音后，若仍为空格多词则优先提取首段歌名词。
+/// 生成收敛的离线去噪标题兜底词：剥离括号与词级噪音后，仅当首词含 CJK/假名/韩文时取首词，
+/// 纯拉丁多词歌名（如 "Shape of You"）保留去噪后的完整标题避免误斩。
 pub(crate) fn build_title_only_fallback(raw_title: &str) -> Option<String> {
     let cleaned = strip_noise_tags(raw_title);
     if cleaned.is_empty() {
@@ -295,9 +329,11 @@ pub(crate) fn build_title_only_fallback(raw_title: &str) -> Option<String> {
             .collect();
         if stripped_words.len() >= 2 {
             let first = stripped_words[0];
-            if normalize_token(first).chars().count() >= 2 {
+            if first.chars().any(is_cjk_like) && normalize_token(first).chars().count() >= 2 {
                 return Some(first.to_string());
             }
+            let joined = stripped_words.join(" ");
+            return (normalize_token(&joined).chars().count() >= 2).then_some(joined);
         }
         if let Some(&only) = stripped_words.first() {
             if normalize_token(only).chars().count() >= 2 {
@@ -317,11 +353,14 @@ pub(crate) fn verify_reverse_match(
     let rt = normalize_token(&ctx.raw_title);
     let ra = normalize_token(&ctx.raw_artist);
     let ct = normalize_token(matched_title);
-    if ct.is_empty() || rt.is_empty() || !token_hits(&rt, &ct) {
+    let ct_strip = normalize_token(&strip_parens(matched_title));
+    let title_ok = (!ct.is_empty() && token_hits(&rt, &ct))
+        || (!ct_strip.is_empty() && token_hits(&rt, &ct_strip));
+    if rt.is_empty() || !title_ok {
         return false;
     }
     let dur_diff = matched_duration
-        .filter(|&d| d > 10.0 && ctx.duration_secs > 10.0)
+        .filter(|&d| d.is_finite() && d > 10.0 && ctx.duration_secs.is_finite() && ctx.duration_secs > 10.0)
         .map(|d| (d - ctx.duration_secs).abs());
     if matches!(dur_diff, Some(d) if d > 40.0) {
         return false;
@@ -336,16 +375,23 @@ pub(crate) fn verify_reverse_match(
 
 const BROWSER_EXES: &[(&str, &str)] = &[
     ("msedge", "msedge.exe"),
+    ("microsoftedge", "msedge.exe"),
     ("edge", "msedge.exe"),
     ("chrome", "chrome.exe"),
     ("chromium", "chromium.exe"),
     ("firefox", "firefox.exe"),
     ("brave", "brave.exe"),
+    ("bravesoftware", "brave.exe"),
     ("opera_gx", "opera.exe"),
+    ("operagx", "opera.exe"),
+    ("operastable", "opera.exe"),
+    ("operasoftware", "opera.exe"),
     ("opera", "opera.exe"),
     ("vivaldi", "vivaldi.exe"),
     ("arc", "arc.exe"),
     ("zen", "zen.exe"),
+    ("zen_browser", "zen.exe"),
+    ("zenbrowser", "zen.exe"),
     ("floorp", "floorp.exe"),
     ("waterfox", "waterfox.exe"),
     ("librewolf", "librewolf.exe"),
@@ -484,6 +530,9 @@ unsafe fn find_address_bar_url(
     cancel: &AtomicBool,
 ) -> Option<String> {
     let walker = uia.ControlViewWalker().ok()?;
+    // 预载 ControlType 在入队前过滤，仅将容器节点入队，避免多标签页与工具栏按钮耗尽预算并减半 IPC
+    let cache_req: IUIAutomationCacheRequest = uia.CreateCacheRequest().ok()?;
+    let _ = cache_req.AddProperty(UIA_ControlTypePropertyId);
     let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::with_capacity(32);
     queue.push_back((root, 0));
     let mut visited = 0usize;
@@ -494,18 +543,26 @@ unsafe fn find_address_bar_url(
         }
         visited += 1;
 
-        if depth > 0 {
-            if let Ok(ctrl_type) = node.CurrentControlType() {
-                // 严禁展开网页 DOM 与标签页栏，防止多标签页耗尽节点预算
-                if ctrl_type == UIA_DocumentControlTypeId
-                    || ctrl_type == UIA_TabControlTypeId
-                    || ctrl_type == UIA_TabItemControlTypeId
-                    || ctrl_type == UIA_MenuBarControlTypeId
-                {
-                    continue;
-                }
+        if depth >= UIA_MAX_DEPTH {
+            continue;
+        }
+        let mut child_opt = walker.GetFirstChildElementBuildCache(&node, &cache_req).ok();
+        let mut scanned_siblings = 0usize;
+        let mut enqueued = 0usize;
+        while let Some(child) = child_opt {
+            if enqueued >= UIA_MAX_CHILDREN
+                || scanned_siblings >= 64
+                || visited + queue.len() >= UIA_MAX_NODES
+                || cancel.load(Ordering::Relaxed)
+                || Instant::now() >= deadline
+            {
+                break;
+            }
+            scanned_siblings += 1;
+            let next = walker.GetNextSiblingElementBuildCache(&child, &cache_req).ok();
+            if let Ok(ctrl_type) = child.CachedControlType() {
                 if ctrl_type == UIA_EditControlTypeId {
-                    if let Some(text) = node
+                    if let Some(text) = child
                         .GetCurrentPattern(UIA_ValuePatternId)
                         .ok()
                         .and_then(|p| p.cast::<IUIAutomationValuePattern>().ok())
@@ -516,27 +573,17 @@ unsafe fn find_address_bar_url(
                             return Some(text);
                         }
                     }
-                    continue;
+                } else if ctrl_type == UIA_WindowControlTypeId
+                    || ctrl_type == UIA_PaneControlTypeId
+                    || ctrl_type == UIA_ToolBarControlTypeId
+                    || ctrl_type == UIA_GroupControlTypeId
+                    || ctrl_type == UIA_CustomControlTypeId
+                    || ctrl_type == UIA_ComboBoxControlTypeId
+                {
+                    queue.push_back((child, depth + 1));
+                    enqueued += 1;
                 }
             }
-        }
-
-        if depth >= UIA_MAX_DEPTH {
-            continue;
-        }
-        let mut child_opt = walker.GetFirstChildElement(&node).ok();
-        let mut enqueued = 0usize;
-        while let Some(child) = child_opt {
-            if enqueued >= UIA_MAX_CHILDREN
-                || visited + queue.len() >= UIA_MAX_NODES
-                || cancel.load(Ordering::Relaxed)
-                || Instant::now() >= deadline
-            {
-                break;
-            }
-            let next = walker.GetNextSiblingElement(&child).ok();
-            queue.push_back((child, depth + 1));
-            enqueued += 1;
             child_opt = next;
         }
     }
@@ -622,7 +669,7 @@ fn process_matches_browser(pid: u32, expected_exe: &str) -> bool {
     }
 }
 
-/// 纯 Win32 窗口标题白名单预过滤：仅放行 YouTube 视频页（排除 YTM/首页）与 B站视频页（排除直播间/首页），
+/// 纯 Win32 窗口标题白名单预过滤：仅放行 YouTube 视频页（排除 YTM/Studio/首页）与 B站视频/播单/稍后再看页（排除直播间/首页），
 /// 避免在 Twitch、B站直播或普通网页上调用 UIA 唤醒 Chromium 内部无障碍树导致卡顿或崩溃。
 fn is_supported_media_window_title(raw_title: &str) -> bool {
     let trimmed = raw_title.trim();
@@ -630,7 +677,7 @@ fn is_supported_media_window_title(raw_title: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains(" - youtube music") {
+    if lower.contains(" - youtube music") || lower.contains(" - youtube studio") {
         return false;
     }
     if lower.contains(" - youtube") {
@@ -642,13 +689,48 @@ fn is_supported_media_window_title(raw_title: &str) -> bool {
         || lower.contains("live.bilibili")
         || lower.contains("干杯~-bilibili")
         || lower.contains("干杯~ - bilibili")
+        || lower.contains("乾杯~-bilibili")
+        || lower.contains("乾杯~ - bilibili")
     {
         return false;
     }
     lower.contains("_bilibili")
-        || lower.contains("哔哩哔哩_bilibili")
-        || lower.contains("嗶哩嗶哩_bilibili")
         || lower.contains("- bilibili")
+        || lower.contains("-哔哩哔哩")
+        || lower.contains("-嗶哩嗶哩")
+}
+
+/// 剥离窗口标题前导未读计数 "(N) " 及尾部平台/浏览器后缀，避免短歌名（"OK"/"7"/"爱"）失去 prio=3。
+fn strip_browser_window_chrome(raw_title: &str) -> &str {
+    let mut s = raw_title.trim();
+    if let Some(rest) = s.strip_prefix('(') {
+        if let Some(end) = rest.find(") ") {
+            if !rest[..end].is_empty() && rest[..end].bytes().all(|b| b.is_ascii_digit()) {
+                s = rest[end + 2..].trim_start();
+            }
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    const CUTS: &[&str] = &[
+        " - youtube",
+        "_哔哩哔哩",
+        "_嗶哩嗶哩",
+        "-稍后再看-哔哩哔哩",
+        "-稍後再看-嗶哩嗶哩",
+        "-哔哩哔哩",
+        "-嗶哩嗶哩",
+        "_bilibili",
+        " - bilibili",
+    ];
+    let mut cut = s.len();
+    for pat in CUTS {
+        if let Some(pos) = lower.find(pat) {
+            if s.is_char_boundary(pos) && pos < cut {
+                cut = pos;
+            }
+        }
+    }
+    s[..cut].trim()
 }
 
 /// 收紧 UIA 探测窗口范围：存在标题直接命中（prio=3）时仅查匹配窗口，否则最多查 1 个最高优先目标窗口。
@@ -691,7 +773,8 @@ unsafe extern "system" fn enum_browser_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     if !process_matches_browser(pid, ctx.expected_exe) {
         return BOOL(1);
     }
-    let win_norm = normalize_token(&win_title);
+    let stripped = strip_browser_window_chrome(&win_title);
+    let win_norm = normalize_token(if stripped.is_empty() { &win_title } else { stripped });
     let title_hit = !ctx.title_hint.is_empty() && token_hits(&win_norm, &ctx.title_hint);
     let prio = if title_hit {
         3
@@ -788,6 +871,8 @@ fn parse_media_url(raw: &str) -> Option<MediaUrl> {
 
 #[derive(Deserialize)]
 struct YtVideoDetails {
+    #[serde(rename = "videoId", default)]
+    video_id: String,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -919,10 +1004,10 @@ const YT_KEY_DETAILS: &[u8] = b"\"videoDetails\":";
 const YT_KEY_MUSIC_SEC: &[u8] = b"\"videoDescriptionMusicSectionRenderer\":";
 const YT_KEY_ATTR_VM: &[u8] = b"\"videoAttributeViewModel\":";
 const YT_KEY_META_ROW: &[u8] = b"\"metadataRowRenderer\":";
-const YT_KEY_TAIL: usize = 38; // YT_KEY_MUSIC_SEC.len() - 1
 
 /// 8KB 分块滑动流式解析器：峰值内存远低于 256KB，提取到核心字段后可立即中止下载。
 struct YoutubeStreamParser {
+    expected_video_id: String,
     meta: YoutubeMeta,
     got_details: bool,
     got_music_sec: bool,
@@ -933,6 +1018,8 @@ struct YoutubeStreamParser {
     legacy_song: String,
     legacy_artist: String,
     legacy_album: String,
+    legacy_cards: Vec<(String, String, String)>,
+    legacy_songs_seen: Vec<String>,
     tail: Vec<u8>,
     cap_kind: Option<CapKind>,
     cap_depth: JsonDepth,
@@ -940,8 +1027,9 @@ struct YoutubeStreamParser {
 }
 
 impl YoutubeStreamParser {
-    fn new() -> Self {
+    fn new(expected_video_id: &str) -> Self {
         Self {
+            expected_video_id: expected_video_id.to_string(),
             meta: YoutubeMeta::default(),
             got_details: false,
             got_music_sec: false,
@@ -952,10 +1040,26 @@ impl YoutubeStreamParser {
             legacy_song: String::new(),
             legacy_artist: String::new(),
             legacy_album: String::new(),
+            legacy_cards: Vec::new(),
+            legacy_songs_seen: Vec::new(),
             tail: Vec::with_capacity(64),
             cap_kind: None,
             cap_depth: JsonDepth::default(),
             cap_buf: Vec::new(),
+        }
+    }
+
+    fn flush_legacy_card(&mut self) {
+        if !self.legacy_song.is_empty() && !self.legacy_artist.is_empty() {
+            self.legacy_cards.push((
+                std::mem::take(&mut self.legacy_song),
+                std::mem::take(&mut self.legacy_artist),
+                std::mem::take(&mut self.legacy_album),
+            ));
+        } else {
+            self.legacy_song.clear();
+            self.legacy_artist.clear();
+            self.legacy_album.clear();
         }
     }
 
@@ -1076,11 +1180,6 @@ impl YoutubeStreamParser {
                 i += YT_KEY_META_ROW.len();
                 continue;
             }
-            // 仅在剩余字节过短时保留尾部，避免跨 chunk 漏掉关键标记
-            if rem.len() < YT_KEY_TAIL {
-                self.tail.extend_from_slice(rem);
-                break;
-            }
             i += 1;
         }
 
@@ -1106,10 +1205,20 @@ impl YoutubeStreamParser {
         match kind {
             CapKind::VideoDetails => {
                 if let Ok(vd) = serde_json::from_slice::<YtVideoDetails>(&self.cap_buf) {
-                    if !vd.title.trim().is_empty() || !vd.length_seconds.trim().is_empty() {
+                    // 校验 videoId 防止广告/预播内嵌片段的 videoDetails 提前锁死并污染缓存
+                    let id_ok = self.expected_video_id.is_empty()
+                        || vd.video_id.is_empty()
+                        || vd.video_id == self.expected_video_id;
+                    if id_ok && (!vd.title.trim().is_empty() || !vd.length_seconds.trim().is_empty())
+                    {
                         self.meta.title = vd.title.trim().into();
                         self.meta.channel = vd.author.trim().into();
-                        self.meta.duration = vd.length_seconds.parse().unwrap_or(0.0);
+                        self.meta.duration = vd
+                            .length_seconds
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|d| d.is_finite() && *d > 0.0)
+                            .unwrap_or(0.0);
                         self.meta.credits = extract_desc_credits(&vd.short_description);
                         self.got_details = true;
                     }
@@ -1130,7 +1239,8 @@ impl YoutubeStreamParser {
             CapKind::MetaRow => {
                 if let Ok(row) = serde_json::from_slice::<YtMetaRow>(&self.cap_buf) {
                     let raw_k = row.title.map(YtText::text).unwrap_or_default();
-                    let k_low = raw_k.trim().to_ascii_lowercase();
+                    let k_trim = raw_k.trim();
+                    let k_low = k_trim.to_ascii_lowercase();
                     let v = row
                         .contents
                         .into_iter()
@@ -1140,23 +1250,37 @@ impl YoutubeStreamParser {
                         .trim()
                         .to_string();
                     if !v.is_empty() {
-                        match k_low.as_str() {
-                            "song" if self.legacy_song.is_empty() => self.legacy_song = v,
-                            "artist" if self.legacy_artist.is_empty() => self.legacy_artist = v,
-                            "album" if self.legacy_album.is_empty() => self.legacy_album = v,
-                            _ => {
-                                let k_simp = to_simplified_chinese(raw_k.trim());
-                                match k_simp.trim() {
-                                    "歌曲" | "曲目" if self.legacy_song.is_empty() => {
-                                        self.legacy_song = v
-                                    }
-                                    "艺人" | "歌手" if self.legacy_artist.is_empty() => {
-                                        self.legacy_artist = v
-                                    }
-                                    "专辑" if self.legacy_album.is_empty() => self.legacy_album = v,
-                                    _ => {}
+                        let kind = match k_low.as_str() {
+                            "song" => Some(0u8),
+                            "artist" => Some(1),
+                            "album" => Some(2),
+                            _ => match k_trim {
+                                "曲" | "노래" => Some(0),
+                                "アーティスト" | "아티스트" | "演出者" => Some(1),
+                                "アルバム" | "앨범" => Some(2),
+                                _ => match to_simplified_chinese(k_trim).trim() {
+                                    "歌曲" | "曲目" => Some(0),
+                                    "艺人" | "歌手" => Some(1),
+                                    "专辑" => Some(2),
+                                    _ => None,
+                                },
+                            },
+                        };
+                        match kind {
+                            Some(0) => {
+                                // 遇第二首歌曲行时先落盘前一张卡片，保留多曲防串烧保护
+                                if !self.legacy_song.is_empty() {
+                                    self.flush_legacy_card();
                                 }
+                                let norm = normalize_token(&v);
+                                if !norm.is_empty() && !self.legacy_songs_seen.contains(&norm) {
+                                    self.legacy_songs_seen.push(norm);
+                                }
+                                self.legacy_song = v;
                             }
+                            Some(1) if self.legacy_artist.is_empty() => self.legacy_artist = v,
+                            Some(2) if self.legacy_album.is_empty() => self.legacy_album = v,
+                            _ => {}
                         }
                     }
                 }
@@ -1166,13 +1290,17 @@ impl YoutubeStreamParser {
     }
 
     fn finish(mut self) -> Option<YoutubeMeta> {
-        if self.meta.cards.is_empty()
-            && !self.legacy_song.is_empty()
-            && !self.legacy_artist.is_empty()
-        {
-            self.meta
-                .cards
-                .push((self.legacy_song, self.legacy_artist, self.legacy_album));
+        self.flush_legacy_card();
+        if self.meta.cards.is_empty() {
+            if self.legacy_songs_seen.len() <= 1 {
+                self.meta.cards = self.legacy_cards;
+            } else {
+                // 多首不同歌曲：即便部分缺歌手也保留多卡标记，触发下游 cards.len() == 1 防串烧闸门
+                self.meta.cards = self.legacy_cards;
+                if self.meta.cards.len() <= 1 {
+                    self.meta.cards.clear();
+                }
+            }
         }
         dedup_cards(&mut self.meta.cards);
         (!self.meta.title.is_empty() || !self.meta.cards.is_empty()).then_some(self.meta)
@@ -1202,7 +1330,7 @@ fn dedup_cards(cards: &mut Vec<(String, String, String)>) {
 
 #[cfg(test)]
 fn parse_youtube_html(html: &[u8]) -> Option<YoutubeMeta> {
-    let mut parser = YoutubeStreamParser::new();
+    let mut parser = YoutubeStreamParser::new("");
     let _ = parser.push(html);
     parser.finish()
 }
@@ -1246,16 +1374,19 @@ fn select_youtube_identity(
     ctx: &BrowserTrackContext,
     win_prio: u8,
 ) -> Option<ResolvedBrowserTrack> {
-    let mut titles: Vec<&str> = Vec::with_capacity(2);
+    let mut titles = [""; 2];
+    let mut n = 0usize;
     if !meta.title.is_empty() {
-        titles.push(&meta.title);
+        titles[n] = &meta.title;
+        n += 1;
     }
     if let Some((song, _, _)) = meta.cards.first() {
         if !song.is_empty() {
-            titles.push(song);
+            titles[n] = song;
+            n += 1;
         }
     }
-    if !is_page_aligned_with_smtc(&titles, &meta.channel, meta.duration, ctx, win_prio) {
+    if !is_page_aligned_with_smtc(&titles[..n], &meta.channel, meta.duration, ctx, win_prio) {
         return None;
     }
 
@@ -1333,15 +1464,43 @@ fn parse_bilibili_outcome(body: &[u8]) -> FetchOutcome<BiliMeta> {
     FetchOutcome::Hit(BiliMeta {
         title: d.title.trim().into(),
         owner: d.owner.map(|o| o.name.trim().into()).unwrap_or_default(),
-        duration: d.duration,
+        duration: if d.duration.is_finite() && d.duration > 0.0 { d.duration } else { 0.0 },
         credits: extract_desc_credits(&d.desc),
         pages: d
             .pages
             .into_iter()
             .take(BILI_MAX_PAGES)
-            .map(|p| (p.page, p.part.trim().into(), p.duration))
+            .map(|p| {
+                let dur = if p.duration.is_finite() && p.duration > 0.0 { p.duration } else { 0.0 };
+                (p.page, p.part.trim().into(), dur)
+            })
             .collect(),
     })
+}
+
+/// 剥离 B站多P 分集名前导序号（如 "01. " / "02、" / "P2 " / "P03-"），保留真实歌名。
+fn strip_bili_part_index(part: &str) -> &str {
+    let s = part.trim();
+    let rest = s.strip_prefix(['P', 'p']).unwrap_or(s);
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 3 || digits == rest.len() {
+        return s;
+    }
+    let after = &rest[digits..];
+    let trimmed = if let Some(r) = after
+        .strip_prefix(". ")
+        .or_else(|| after.strip_prefix('.'))
+        .or_else(|| after.strip_prefix('、'))
+        .or_else(|| after.strip_prefix(" - "))
+        .or_else(|| after.strip_prefix('-'))
+        .or_else(|| after.strip_prefix('_'))
+        .or_else(|| after.strip_prefix(' '))
+    {
+        r.trim()
+    } else {
+        return s;
+    };
+    if trimmed.is_empty() { s } else { trimmed }
 }
 
 fn select_bilibili_identity(
@@ -1349,17 +1508,19 @@ fn select_bilibili_identity(
     page: usize,
     ctx: &BrowserTrackContext,
     win_prio: u8,
-) -> Option<ResolvedBrowserTrack> {
+) -> (Option<ResolvedBrowserTrack>, bool) {
     if meta.pages.len() > 1 {
         // 严格匹配分集号，禁止找不到时静默退回 P1
-        let (_, part, pdur) = meta.pages.iter().find(|p| p.0 == page)?;
+        let Some((_, part, pdur)) = meta.pages.iter().find(|p| p.0 == page) else {
+            return (None, true);
+        };
         let part_dur = if *pdur > 10.0 {
             *pdur
         } else {
             ctx.duration_secs
         };
         if !is_page_aligned_with_smtc(&[meta.title.as_str(), part.as_str()], &meta.owner, part_dur, ctx, win_prio) {
-            return None;
+            return (None, false);
         }
         let low = part.trim().to_ascii_lowercase();
         let num_only = low.strip_prefix('p').unwrap_or(&low);
@@ -1367,23 +1528,28 @@ fn select_bilibili_identity(
             || matches!(low.as_str(), "video" | "audio" | "未命名" | "无标题")
             || (!num_only.is_empty() && num_only.bytes().all(|b| b.is_ascii_digit()));
         if !meaningless {
+            let clean_part = strip_bili_part_index(part);
             // 分集名自带分隔符（如 "林俊杰 - 江南"）时不盲套全集简介歌手，交由后续自动拆分
-            let artist = if has_title_separator(part) {
+            let artist = if has_title_separator(clean_part) {
                 String::new()
             } else {
                 meta.credits.1.clone().unwrap_or_default()
             };
-            return Some(ResolvedBrowserTrack {
-                title: part.clone(),
-                artist,
-                album: String::new(),
-                duration_secs: part_dur,
-                use_strict_duration: false,
-                skip_cache: true,
-                source_tag: "B站多P分集标题",
-            });
+            return (
+                Some(ResolvedBrowserTrack {
+                    title: clean_part.to_string(),
+                    artist,
+                    album: String::new(),
+                    duration_secs: part_dur,
+                    use_strict_duration: false,
+                    skip_cache: true,
+                    source_tag: "B站多P分集标题",
+                }),
+                true,
+            );
         }
-        return None;
+        // 即便该分集名为无意义占位（如 "P1"），仍标记 multipart 防止合集主标题写入共享正/负缓存
+        return (None, true);
     }
 
     let dur = if ctx.duration_secs > 10.0 {
@@ -1392,15 +1558,18 @@ fn select_bilibili_identity(
         meta.duration
     };
     if !is_page_aligned_with_smtc(&[meta.title.as_str()], &meta.owner, meta.duration, ctx, win_prio) {
-        return None;
+        return (None, false);
     }
-    resolve_desc_credits(
-        &meta.credits,
-        &meta.title,
-        &meta.owner,
-        dur,
-        ctx,
-        "B站简介标注",
+    (
+        resolve_desc_credits(
+            &meta.credits,
+            &meta.title,
+            &meta.owner,
+            dur,
+            ctx,
+            "B站简介标注",
+        ),
+        false,
     )
 }
 
@@ -1462,7 +1631,7 @@ fn pick_best_itunes(items: &[ItunesItem], ctx: &BrowserTrackContext) -> Option<(
     let ra = normalize_token(&ctx.raw_artist);
     let raw_t_low = to_simplified_chinese(&ctx.raw_title).to_ascii_lowercase();
     let raw_a_low = to_simplified_chinese(&ctx.raw_artist).to_ascii_lowercase();
-    let raw_has_cjk_like = ctx.raw_title.chars().any(is_cjk_like);
+    let raw_has_cjk_like = strip_noise_tags(&ctx.raw_title).chars().any(is_cjk_like);
     let mut best: Option<(i32, (String, String, f64))> = None;
 
     for (idx, it) in items.iter().enumerate() {
@@ -1472,7 +1641,8 @@ fn pick_best_itunes(items: &[ItunesItem], ctx: &BrowserTrackContext) -> Option<(
         }
         let dur = it.track_time_millis as f64 / 1000.0;
         let dur_diff =
-            (ctx.duration_secs > 10.0 && dur > 10.0).then(|| (dur - ctx.duration_secs).abs());
+            (ctx.duration_secs.is_finite() && ctx.duration_secs > 10.0 && dur > 10.0)
+                .then(|| (dur - ctx.duration_secs).abs());
         if matches!(dur_diff, Some(d) if d > 45.0) {
             continue;
         }
@@ -1484,13 +1654,17 @@ fn pick_best_itunes(items: &[ItunesItem], ctx: &BrowserTrackContext) -> Option<(
         let title_hit =
             token_hits(&rt, &ct) || (!ct_strip.is_empty() && token_hits(&rt, &ct_strip));
         let artist_hit = artist_token_hits(&rt, &ra, &raw_t_low, &raw_a_low, artist);
-        // 仅按是否含 CJK/假名/韩文判定跨语种，避免全角破折号/方括号误杀；移除 idx==2 纯时长死分支
+        // 标题命中时必须同时满足歌手命中或时长相近（<=12s），堵住无时长/长差误配漏洞
+        let title_ok = title_hit && (artist_hit || dur_diff.is_some_and(|d| d <= 12.0));
+        // 仅按去噪后是否含 CJK/假名/韩文判定跨语种，idx==1 时长门槛对齐 <=3.0s 消除死区间
         let cross_ok = !title_hit
             && !raw_has_cjk_like
             && title.chars().any(is_cjk_like)
             && idx < 3
-            && (artist_hit || (idx < 2 && matches!(dur_diff, Some(d) if d <= 4.0)));
-        if !title_hit && !cross_ok {
+            && (artist_hit
+                || (idx == 0 && matches!(dur_diff, Some(d) if d <= 4.0))
+                || (idx == 1 && matches!(dur_diff, Some(d) if d <= 3.0)));
+        if !title_ok && !cross_ok {
             continue;
         }
 
@@ -1534,11 +1708,15 @@ fn build_itunes_term(raw_title: &str, raw_artist: &str) -> String {
         .trim()
         .trim_end_matches(" - Topic")
         .trim_end_matches(" - 主题")
+        .trim_end_matches(" - 主題")
+        .trim_end_matches(" - トピック")
+        .trim_end_matches(" - 주제")
         .trim();
     let ca_low = to_simplified_chinese(ca).to_ascii_lowercase();
     const GEN_CH: &[&str] = &[
         "lyrics", "lyric", "music", "official", "channel", "studio", "tv", "fm", "vevo",
-        "唱片", "音乐", "歌词", "电台", "搬运", "字幕", "翻唱", "频道", "小站",
+        "records", "entertainment", "media",
+        "唱片", "音乐", "歌词", "电台", "搬运", "字幕", "翻唱", "频道", "小站", "官方", "影音", "传媒",
     ];
     let an = normalize_token(&ca_low);
     let tn = normalize_token(&ct);
@@ -1639,10 +1817,12 @@ fn extract_desc_credits(desc: &str) -> (Option<String>, Option<String>) {
         let v = t[idx + t[idx..].chars().next().map_or(1, char::len_utf8)..]
             .trim()
             .trim_matches(|c| matches!(c, '"' | '\'' | '「' | '」' | '《' | '》'));
+        let v_low = v.to_ascii_lowercase();
         let ok = (1..=72).contains(&v.chars().count())
             && !v.contains('@')
             && !v.contains('。')
-            && !v.to_ascii_lowercase().contains("http");
+            && !v_low.contains("http")
+            && !matches!(v_low.as_str(), "无" | "暂无" | "無" | "暫無" | "n/a" | "none" | "null" | "unknown" | "-");
         if !ok {
             continue;
         }
@@ -1678,16 +1858,17 @@ fn strip_parens(s: &str) -> String {
 }
 
 fn strip_noise_tags(raw: &str) -> String {
-    const INNER_NOISE: &[&str] = &[
-        "mv", "pv", "official", "music video", "lyric", "audio", "4k", "hd", "1080p",
-        "60fps", "高音质", "无损", "歌词", "字幕", "完整版", "高清", "纯享", "现场", "官方",
+    const INNER_SUB_NOISE: &[&str] = &[
+        "official", "music video", "lyric", "audio",
+        "高音质", "无损", "歌词", "字幕", "完整版", "高清", "纯享", "现场", "官方",
     ];
+    const INNER_WORD_NOISE: &[&str] = &["mv", "pv", "4k", "hd", "1080p", "60fps"];
     const INLINE_NOISE: &[&str] = &[
         "official music video", "official video", "official audio", "official mv",
-        "lyrics video", "lyric video", "hdtv", "4k", "1080p", "60fps",
+        "lyrics video", "lyric video",
         "高音质", "无损音质", "动态歌词", "纯享版",
     ];
-    const WORD_NOISE: &[&str] = &["lyrics", "lyric", "mv", "pv"];
+    const WORD_NOISE: &[&str] = &["lyrics", "lyric", "mv", "pv", "4k", "1080p", "60fps", "hdtv"];
 
     // 先整体简转一次，防止繁体噪音词（高音質/動態歌詞/無損音質）漏清
     let simp = to_simplified_chinese(raw.trim());
@@ -1705,7 +1886,9 @@ fn strip_noise_tags(raw: &str) -> String {
             if let Some(rel) = chars[i + 1..].iter().position(|&c| c == close) {
                 let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
                 let low = inner.to_ascii_lowercase();
-                if INNER_NOISE.iter().any(|n| low.contains(n)) {
+                if INNER_SUB_NOISE.iter().any(|n| low.contains(n))
+                    || INNER_WORD_NOISE.iter().any(|w| contains_ascii_word(&low, w))
+                {
                     out.push(' ');
                     i += rel + 2;
                     continue;
@@ -1715,15 +1898,16 @@ fn strip_noise_tags(raw: &str) -> String {
         out.push(chars[i]);
         i += 1;
     }
+    let mut low = out.to_ascii_lowercase();
     for n in INLINE_NOISE {
-        let low = out.to_ascii_lowercase();
         if let Some(pos) = low.find(n) {
             if out.is_char_boundary(pos) && out.is_char_boundary(pos + n.len()) {
                 out.replace_range(pos..pos + n.len(), " ");
+                low = out.to_ascii_lowercase();
             }
         }
     }
-    // 词边界剥离残留英文噪音词（如 "lyrics" / "mv"），避免误伤正常单词
+    // 词边界剥离残留英文噪音词（如 "lyrics"/"mv"/"4k"），避免误伤 "24K Magic" 等正常歌名
     for w in WORD_NOISE {
         loop {
             let Some((start, end)) = find_ascii_word_range(&out, w) else {
@@ -1765,7 +1949,7 @@ fn contains_ascii_word(text: &str, word_lower: &str) -> bool {
 
 fn split_collab_artists(artist: &str) -> Vec<&str> {
     let mut parts = Vec::new();
-    for chunk in artist.split(['/', '、', '&', '×', '+']) {
+    for chunk in artist.split(['/', '、', '&', '×', '+', ',', '，', ';', '；']) {
         let mut s = chunk;
         while let Some(pos) = s.find(" x ").or_else(|| s.find(" X ")) {
             let head = s[..pos].trim();
@@ -1871,7 +2055,7 @@ mod tests {
     fn streams_youtube_html_across_tiny_chunks_and_dedups_cards() {
         let html = r#"<html><script>var yt={"videoDetails":{"title":"Midnight Song","author":"Uploader","lengthSeconds":"255","shortDescription":""},"videoDescriptionMusicSectionRenderer":{"carouselLockups":[{"videoAttributeViewModel":{"title":"晴天","subtitle":"周杰伦","secondarySubtitle":{"content":"叶惠美"}}},{"videoAttributeViewModel":{"title":"晴天","subtitle":"周杰伦","secondarySubtitle":"invalid_shape"}}]}};</script><div>trailing content</div></html>"#.as_bytes();
         // 用 7 字节极端小分块验证跨 chunk key 匹配与状态连续性，以及 secondarySubtitle 容错与去重
-        let mut parser = YoutubeStreamParser::new();
+        let mut parser = YoutubeStreamParser::new("");
         let mut stopped = false;
         for chunk in html.chunks(7) {
             if matches!(parser.push(chunk), StreamAction::Stop) {
@@ -1890,6 +2074,17 @@ mod tests {
         let html_zh = "x{\"videoDetails\":{\"title\":\"晴天\",\"author\":\"c\",\"lengthSeconds\":\"240\",\"shortDescription\":\"\"},\"metadataRowRenderer\":{\"title\":{\"simpleText\":\"歌曲\"},\"contents\":[{\"simpleText\":\"晴天\"}]},\"metadataRowRenderer\":{\"title\":{\"simpleText\":\"歌手\"},\"contents\":[{\"runs\":[{\"text\":\"周杰伦\"}]}]}}".as_bytes();
         let r_zh = select_youtube_identity(&parse_youtube_html(html_zh).unwrap(), &mk_ctx("晴天", "c", 240.0), 3).unwrap();
         assert_eq!((r_zh.title.as_str(), r_zh.artist.as_str(), r_zh.use_strict_duration), ("晴天", "周杰伦", false));
+
+        // 校验 videoId 过滤广告预播片段，仅采纳目标主视频 videoDetails
+        let html_ad = r#"{"videoDetails":{"videoId":"AD_12345678","title":"Ad Clip","author":"Sponsor","lengthSeconds":"15","shortDescription":""},"videoDetails":{"videoId":"MAIN_123456","title":"Real Song","author":"RealArtist","lengthSeconds":"210","shortDescription":""}}"#.as_bytes();
+        let mut p_ad = YoutubeStreamParser::new("MAIN_123456");
+        let _ = p_ad.push(html_ad);
+        let m_ad = p_ad.finish().unwrap();
+        assert_eq!((m_ad.title.as_str(), m_ad.duration), ("Real Song", 210.0));
+
+        // 旧版 MetaRow 出现多首歌曲时必须保留多曲防串烧，且支持日/韩/繁中键名
+        let html_multi = r#"{"videoDetails":{"title":"Medley","author":"c","lengthSeconds":"400","shortDescription":""},"metadataRowRenderer":{"title":{"simpleText":"曲"},"contents":[{"simpleText":"歌A"}]},"metadataRowRenderer":{"title":{"simpleText":"アーティスト"},"contents":[{"simpleText":"歌手A"}]},"metadataRowRenderer":{"title":{"simpleText":"曲"},"contents":[{"simpleText":"歌B"}]},"metadataRowRenderer":{"title":{"simpleText":"アーティスト"},"contents":[{"simpleText":"歌手B"}]}}"#.as_bytes();
+        assert!(select_youtube_identity(&parse_youtube_html(html_multi).unwrap(), &mk_ctx("Medley", "c", 400.0), 3).is_none());
     }
 
     #[test]
@@ -1916,10 +2111,18 @@ mod tests {
             panic!("should parse");
         };
         // 分集自带分隔符时不盲套全集简介歌手，且强制 skip_cache = true、use_strict_duration = false
-        let r2 = select_bilibili_identity(&meta, 2, &mk_ctx("林俊杰 - 江南", "搬运", 267.0), 3).unwrap();
+        let (r2, mp2) = select_bilibili_identity(&meta, 2, &mk_ctx("林俊杰 - 江南", "搬运", 267.0), 3);
+        let r2 = r2.unwrap();
+        assert!(mp2);
         assert_eq!((r2.title.as_str(), r2.artist.as_str(), r2.skip_cache, r2.use_strict_duration), ("林俊杰 - 江南", "", true, false));
-        // 请求不存在的分集号不得静默退回 P1
-        assert!(select_bilibili_identity(&meta, 9, &mk_ctx("群星华语合集", "搬运", 267.0), 3).is_none());
+        // 请求不存在的分集号不得静默退回 P1，但仍保持 multipart 标记
+        let (r9, mp9) = select_bilibili_identity(&meta, 9, &mk_ctx("群星华语合集", "搬运", 267.0), 3);
+        assert!(r9.is_none() && mp9);
+        // 分集前导序号剥离与合集关键词识别
+        assert_eq!(strip_bili_part_index("01. 七里香"), "七里香");
+        assert_eq!(strip_bili_part_index("P02 - 林俊杰 - 江南"), "林俊杰 - 江南");
+        assert!(looks_like_compilation_title("周杰伦经典歌曲合集"));
+        assert!(!looks_like_compilation_title("周杰伦 - 晴天"));
         // B站 -412 风控返回 Transient 以触发短 TTL 负缓存
         assert!(matches!(parse_bilibili_outcome(br#"{"code":-412,"data":null}"#), FetchOutcome::Transient));
     }
@@ -1941,11 +2144,18 @@ mod tests {
         assert!(pick_best_itunes(&items, &mk_ctx("Fine 태연", "SMTOWN", 209.0)).is_some());
         assert!(artist_token_hits("mediumsong", "", "medium song", "", "IU").eq(&false));
 
-        // 离线兜底提取首词，避免整串被 is_reliable_title_contains 淘汰
+        // 离线兜底：CJK 首词截断，纯拉丁多词保留完整标题，且 24K Magic 不被 4k 误伤
         assert_eq!(build_title_only_fallback("晴天 周杰伦 现场版 [4K]"), Some("晴天".into()));
+        assert_eq!(build_title_only_fallback("Shape of You Lyrics"), Some("Shape of You".into()));
+        assert_eq!(strip_noise_tags("24K Magic [Official Video] 4K"), "24K Magic");
         assert_eq!(strip_noise_tags("晴天 [高音質] 動態歌詞 Lyrics"), "晴天");
-        // extract_desc_credits 不误捉 Original: 2024 Remaster 或 Track: 01
-        assert_eq!(extract_desc_credits("Original: 2024 Remaster\nTrack: 01\n歌名: 晴天"), (Some("晴天".into()), None));
+        // 多语 Topic 后缀剥离与反向核验括号宽容
+        assert_eq!(build_itunes_term("晴天", "周杰倫 - 主題"), "晴天 周杰倫");
+        assert!(verify_reverse_match(&mk_ctx("晴天 周杰伦", "", 269.0), "晴天 (Album Version)", "周杰伦", Some(269.0)));
+        // 无时长/大时差且歌手不命中时不得靠标题硬过
+        assert!(pick_best_itunes(&items, &mk_ctx("LILAC", "RandomUploader", 0.0)).is_none());
+        // extract_desc_credits 不误捉 Original: 2024 Remaster / Track: 01 / 无
+        assert_eq!(extract_desc_credits("Original: 2024 Remaster\nTrack: 01\n歌手: 暂无\n歌名: 晴天"), (Some("晴天".into()), None));
     }
 
     #[test]
@@ -1983,19 +2193,29 @@ mod tests {
 
     #[test]
     fn uia_window_title_whitelist_and_candidate_narrowing() {
-        // 支持的 YouTube / B站视频页窗口放行（含“直播录像”普通视频）
+        // 支持的 YouTube / B站视频/播单/稍后再看窗口放行（含“直播录像”普通视频）
         assert!(is_supported_media_window_title("周杰伦 晴天 - YouTube - Google Chrome"));
         assert!(is_supported_media_window_title("(2) YOASOBI アイドル - YouTube — Mozilla Firefox"));
         assert!(is_supported_media_window_title("某歌手演唱会直播录像_哔哩哔哩_bilibili - Google Chrome"));
         assert!(is_supported_media_window_title("【4K】晴天_嗶哩嗶哩_bilibili - Microsoft Edge"));
+        assert!(is_supported_media_window_title("七里香-稍后再看-哔哩哔哩视频 - Google Chrome"));
+        assert!(is_supported_media_window_title("江南-哔哩哔哩视频 - Google Chrome"));
 
-        // 排除 YTM、YouTube 首页、B站直播间/首页、Twitch 及普通网页，彻底避免误触 UIA
+        // 排除 YTM、YT Studio、YouTube 首页、B站直播间/简繁首页、Twitch 及普通网页，彻底避免误触 UIA
         assert!(!is_supported_media_window_title("晴天 - YouTube Music - Google Chrome"));
+        assert!(!is_supported_media_window_title("仪表板 - YouTube Studio - Google Chrome"));
         assert!(!is_supported_media_window_title("YouTube - Google Chrome"));
         assert!(!is_supported_media_window_title("某主播的房间 - 哔哩哔哩直播，二次元弹幕直播平台 - Google Chrome"));
         assert!(!is_supported_media_window_title("哔哩哔哩 (゜-゜)つロ 干杯~-bilibili - Google Chrome"));
+        assert!(!is_supported_media_window_title("嗶哩嗶哩 (゜-゜)つロ 乾杯~-bilibili - Google Chrome"));
         assert!(!is_supported_media_window_title("Faker - Twitch - Google Chrome"));
         assert!(!is_supported_media_window_title("Spotify - Web Player - Google Chrome"));
+
+        // 窗口平台后缀剥离使 1-2 字短歌名可精准匹配
+        assert_eq!(strip_browser_window_chrome("(3) OK - YouTube - Google Chrome"), "OK");
+        assert_eq!(strip_browser_window_chrome("爱_哔哩哔哩_bilibili - Edge"), "爱");
+        assert_eq!(match_expected_browser_exe("Microsoft.MicrosoftEdge.Stable"), "msedge.exe");
+        assert_eq!(match_expected_browser_exe("zenbrowser"), "zen.exe");
 
         // 有 prio=3 命中时绝不扫描其他非匹配窗口；无 prio=3 时最多查 1 个窗口
         assert_eq!(select_uia_candidates(&[(3, 10), (2, 20), (1, 30)]), &[(3, 10)]);
