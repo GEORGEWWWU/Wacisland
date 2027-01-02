@@ -24,6 +24,19 @@ pub struct AlbumArt {
     edge: u32,
     pixels: Box<[u8]>,
     pub accent: [f32; 3],
+    pub source_aspect_ratio: f32,
+}
+
+pub(crate) fn aspect_ratio_from_dims(w: u32, h: u32) -> f32 {
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let ratio = w as f32 / h as f32;
+    if ratio.is_finite() && (0.1..=10.0).contains(&ratio) {
+        ratio
+    } else {
+        0.0
+    }
 }
 
 impl AlbumArt {
@@ -98,6 +111,7 @@ impl AlbumArt {
                 edge,
                 pixels: pixels.into_boxed_slice(),
                 accent,
+                source_aspect_ratio: aspect_ratio_from_dims(width, height),
             })
         }
     }
@@ -209,6 +223,7 @@ impl AlbumArt {
                 edge,
                 pixels: pixels.into_boxed_slice(),
                 accent,
+                source_aspect_ratio: aspect_ratio_from_dims(w, h),
             })
         }
     }

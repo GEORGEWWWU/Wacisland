@@ -369,6 +369,7 @@ pub fn fetch_from_source(
         LyricSource::LrcLib => fetch_lrclib(query, cancel, deadline),
         LyricSource::Kugou => fetch_kugou(query, cancel, deadline),
         LyricSource::Kuwo => fetch_kuwo(query, cancel, deadline),
+        LyricSource::Bridge => None,
     }
 }
 

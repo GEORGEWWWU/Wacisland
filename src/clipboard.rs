@@ -1354,7 +1354,8 @@ fn read_system_clipboard_live() -> Option<LiveClipboardData> {
     }
 }
 
-fn write_system_clipboard_text(text: &str) -> bool {
+/// 写入系统剪贴板 Unicode 文本（带 3 次 25ms 重试，供剪贴板、设置页输入框与扩展安装复用）
+pub(crate) fn write_system_clipboard_text(text: &str) -> bool {
     #[link(name = "user32")]
     extern "system" {
         fn OpenClipboard(hwnd: *mut c_void) -> i32;
@@ -1371,31 +1372,40 @@ fn write_system_clipboard_text(text: &str) -> bool {
     }
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * std::mem::size_of::<u16>();
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return false;
+    for attempt in 0..3 {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) == 0 } {
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            continue;
         }
-        let _ = EmptyClipboard();
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if hmem.is_null() {
+        let ok = unsafe {
+            let _ = EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                false
+            } else {
+                let dst = GlobalLock(hmem) as *mut u16;
+                if dst.is_null() {
+                    let _ = GlobalFree(hmem);
+                    false
+                } else {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    let _ = GlobalUnlock(hmem);
+                    let set_ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+                    if !set_ok {
+                        let _ = GlobalFree(hmem);
+                    }
+                    set_ok
+                }
+            }
+        };
+        unsafe {
             let _ = CloseClipboard();
-            return false;
         }
-        let dst = GlobalLock(hmem) as *mut u16;
-        if dst.is_null() {
-            let _ = GlobalFree(hmem);
-            let _ = CloseClipboard();
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-        let _ = GlobalUnlock(hmem);
-        let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
-        if !ok {
-            let _ = GlobalFree(hmem);
-        }
-        let _ = CloseClipboard();
-        ok
+        return ok;
     }
+    false
 }
 
 fn write_system_clipboard_dib(dib: &[u8]) -> bool {

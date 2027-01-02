@@ -1,24 +1,19 @@
 
 const CF_UNICODETEXT: u32 = 13;
-const GMEM_MOVEABLE: u32 = 0x0002;
 const MAX_CLIPBOARD_READ_UTF16: usize = 4096;
 
 #[link(name = "user32")]
 extern "system" {
     fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
-    fn EmptyClipboard() -> i32;
     fn CloseClipboard() -> i32;
     fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
-    fn SetClipboardData(format: u32, hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
     fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
     fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
     fn GlobalSize(hmem: *mut std::ffi::c_void) -> usize;
-    fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 }
 
 pub(super) fn read_clipboard_unicode() -> Option<String> {
@@ -55,29 +50,7 @@ pub(super) fn read_clipboard_unicode() -> Option<String> {
 }
 
 pub(super) fn write_clipboard_unicode(text: &str) {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    wide.push(0);
-    let bytes = wide.len() * std::mem::size_of::<u16>();
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return;
-        }
-        let _ = EmptyClipboard();
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if !hmem.is_null() {
-            let dst = GlobalLock(hmem) as *mut u16;
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                let _ = GlobalUnlock(hmem);
-                if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-                    let _ = GlobalFree(hmem);
-                }
-            } else {
-                let _ = GlobalFree(hmem);
-            }
-        }
-        let _ = CloseClipboard();
-    }
+    let _ = crate::clipboard::write_system_clipboard_text(text);
 }
 
 pub(super) fn is_disallowed_single_line_char(ch: char) -> bool {

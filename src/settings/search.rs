@@ -164,6 +164,26 @@ pub(super) const ITEMS: &[(SettingsTab, &str, &str)] = &[
     (SettingsTab::Media, "歌词过渡效果", ""),
     (
         SettingsTab::Media,
+        "浏览器歌词自动对齐",
+        "针对浏览器视频自动智能匹配与声学对齐歌词",
+    ),
+    (
+        SettingsTab::Media,
+        "浏览器网址增强（SponsorBlock / 字幕锚定）",
+        "切歌时单次读取浏览器网址，用于跳过非音乐片段与字幕锚定",
+    ),
+    (
+        SettingsTab::Media,
+        "浏览器扩展精准同步",
+        "连接本地浏览器扩展，获取精准播放进度与网页歌词",
+    ),
+    (
+        SettingsTab::Media,
+        "一键安装浏览器扩展",
+        "自动生成扩展并复制目录路径，打开浏览器扩展页",
+    ),
+    (
+        SettingsTab::Media,
         "自动选择媒体会话",
         "自动跟随当前正在播放的音乐或视频",
     ),
@@ -541,7 +561,15 @@ pub(super) fn visible(cfg: &crate::config::AppConfig, tab: SettingsTab, title: &
         (SettingsTab::Appearance, "灵动岛手动缩放") => !cfg.auto_scale,
         (
             SettingsTab::Media,
-            "逐字歌词" | "双行歌词" | "歌词延迟调整" | "歌词源选择" | "歌词过渡效果",
+            "逐字歌词"
+                | "双行歌词"
+                | "歌词延迟调整"
+                | "歌词源选择"
+                | "歌词过渡效果"
+                | "浏览器歌词自动对齐"
+                | "浏览器网址增强（SponsorBlock / 字幕锚定）"
+                | "浏览器扩展精准同步"
+                | "一键安装浏览器扩展",
         ) => cfg.lyrics_enabled,
         (SettingsTab::Media, "手动歌词源") => {
             cfg.lyrics_enabled && cfg.lyrics_source_mode == LyricSourceMode::Manual

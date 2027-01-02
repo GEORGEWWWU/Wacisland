@@ -247,6 +247,7 @@ pub enum LyricSource {
     LrcLib,
     Kugou,
     Kuwo,
+    Bridge,
 }
 
 impl LyricSource {
@@ -257,6 +258,7 @@ impl LyricSource {
             Self::LrcLib => "LRCLIB",
             Self::Kugou => "酷狗音乐",
             Self::Kuwo => "酷我音乐",
+            Self::Bridge => "网页歌词",
         }
     }
 }
@@ -384,6 +386,11 @@ pub struct AppConfig {
     pub lyrics_manual_source: LyricSource,
     pub lyric_transition: LyricTransition,
     pub lyric_transition_fallback: LyricTransition,
+    pub browser_lyrics_auto_align: bool,
+    pub browser_uia_url_probe: bool,
+    pub browser_bridge_enabled: bool,
+    pub browser_bridge_port: u16,
+    pub browser_bridge_token: String,
     pub widget_order: Vec<WidgetKind>,
     pub sidebar_order: Vec<WidgetKind>,
     pub resource_widget_enabled: bool,
@@ -559,6 +566,11 @@ impl Default for AppConfig {
             lyrics_manual_source: LyricSource::QqMusic,
             lyric_transition: LyricTransition::SlideBlur,
             lyric_transition_fallback: LyricTransition::SlideBlur,
+            browser_lyrics_auto_align: true,
+            browser_uia_url_probe: false,
+            browser_bridge_enabled: false,
+            browser_bridge_port: crate::lyrics::browser_bridge::DEFAULT_BRIDGE_PORT,
+            browser_bridge_token: String::new(),
             widget_order: Vec::new(),
             sidebar_order: WidgetKind::DEFAULT_SIDEBAR_ORDER.to_vec(),
             resource_widget_enabled: false,
@@ -868,6 +880,23 @@ impl AppConfig {
             0.0
         };
         self.lyrics_offset_secs = if offset.abs() < 0.05 { 0.0 } else { offset };
+        if self.lyrics_manual_source == LyricSource::Bridge {
+            self.lyrics_manual_source = LyricSource::QqMusic;
+        }
+        if self.browser_bridge_port < 1024 {
+            self.browser_bridge_port = crate::lyrics::browser_bridge::DEFAULT_BRIDGE_PORT;
+        }
+        self.browser_bridge_token = self
+            .browser_bridge_token
+            .trim()
+            .bytes()
+            .filter(|&b| crate::lyrics::browser_bridge::is_valid_bridge_token_char(b))
+            .take(128)
+            .map(char::from)
+            .collect();
+        if self.browser_bridge_enabled && self.browser_bridge_token.is_empty() {
+            self.browser_bridge_token = crate::lyrics::browser_bridge::ensure_bridge_token("");
+        }
         if self.game_mode_processes.chars().count() > 512 { self.game_mode_processes = self.game_mode_processes.chars().take(512).collect(); }
         self.clock_alarm_custom_path = self.clock_alarm_custom_path.trim().chars().take(1024).collect();
         self.clock_alarm_volume_percent = self
@@ -1485,5 +1514,42 @@ mod tests {
         let legacy: AppConfig = serde_json::from_str("{}").expect("deserialize legacy config");
         assert!(legacy.seasonal_decor);
         assert!(legacy.seasonal_decor_effective());
+    }
+
+    #[test]
+    fn browser_lyrics_alignment_defaults_and_sanitize() {
+        let legacy: AppConfig = serde_json::from_str("{}").expect("deserialize legacy config");
+        assert!(legacy.browser_lyrics_auto_align);
+        assert!(!legacy.browser_uia_url_probe);
+        assert!(!legacy.browser_bridge_enabled);
+        assert_eq!(legacy.browser_bridge_port, crate::lyrics::browser_bridge::DEFAULT_BRIDGE_PORT);
+        assert!(legacy.browser_bridge_token.is_empty());
+
+        let mut cfg = AppConfig::default();
+        cfg.browser_lyrics_auto_align = false;
+        cfg.browser_uia_url_probe = true;
+        cfg.browser_bridge_enabled = true;
+        cfg.browser_bridge_port = 80;
+        cfg.browser_bridge_token = "  abcdef123456  ".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.browser_bridge_port, crate::lyrics::browser_bridge::DEFAULT_BRIDGE_PORT);
+        assert_eq!(cfg.browser_bridge_token, "abcdef123456");
+
+        let json = serde_json::to_string(&cfg).expect("serialize browser align config");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize browser align config");
+        assert!(!parsed.browser_lyrics_auto_align);
+        assert!(parsed.browser_uia_url_probe);
+        assert!(parsed.browser_bridge_enabled);
+        assert_eq!(parsed.browser_bridge_token, "abcdef123456");
+
+        let mut empty_tok = AppConfig::default();
+        empty_tok.browser_bridge_enabled = true;
+        empty_tok.browser_bridge_token = "\"bad token!\"".to_string();
+        empty_tok.sanitize();
+        assert_eq!(empty_tok.browser_bridge_token, "badtoken");
+
+        empty_tok.browser_bridge_token = "!!!".to_string();
+        empty_tok.sanitize();
+        assert_eq!(empty_tok.browser_bridge_token.len(), 32);
     }
 }

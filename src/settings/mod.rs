@@ -405,7 +405,7 @@ impl DropdownKind {
                 if cfg.lyrics_source_mode == LyricSourceMode::Auto { 0 } else { 1 }
             }
             Self::LyricManualSource => match cfg.lyrics_manual_source {
-                LyricSource::QqMusic => 0,
+                LyricSource::QqMusic | LyricSource::Bridge => 0,
                 LyricSource::Netease => 1,
                 LyricSource::LrcLib => 2,
                 LyricSource::Kugou => 3,
@@ -1029,6 +1029,9 @@ pub enum ResetField {
     LyricSourceMode,
     LyricManualSource,
     LyricTransition,
+    BrowserLyricsAutoAlign,
+    BrowserUiaUrlProbe,
+    BrowserBridgeEnabled,
     ExpandTrigger,
     CollapseTrigger,
     MousePassthrough,
@@ -1184,6 +1187,11 @@ impl ResetField {
                     && !cfg.dual_line_lyrics
                     && cfg.lyric_transition != def.lyric_transition
             }
+            Self::BrowserLyricsAutoAlign => {
+                cfg.browser_lyrics_auto_align != def.browser_lyrics_auto_align
+            }
+            Self::BrowserUiaUrlProbe => cfg.browser_uia_url_probe != def.browser_uia_url_probe,
+            Self::BrowserBridgeEnabled => cfg.browser_bridge_enabled != def.browser_bridge_enabled,
             Self::ExpandTrigger => {
                 cfg.expand_trigger != def.expand_trigger || cfg.expand_delay_ms != def.expand_delay_ms
             }
@@ -1398,6 +1406,15 @@ impl ResetField {
                 }
                 cfg.lyric_transition = def.lyric_transition;
             }
+            Self::BrowserLyricsAutoAlign => {
+                cfg.browser_lyrics_auto_align = def.browser_lyrics_auto_align;
+            }
+            Self::BrowserUiaUrlProbe => {
+                cfg.browser_uia_url_probe = def.browser_uia_url_probe;
+            }
+            Self::BrowserBridgeEnabled => {
+                cfg.browser_bridge_enabled = def.browser_bridge_enabled;
+            }
             Self::ExpandTrigger => {
                 cfg.expand_trigger = def.expand_trigger;
                 cfg.expand_delay_ms = def.expand_delay_ms;
@@ -1580,6 +1597,10 @@ pub enum ControlId {
     ToggleLyricsEnabled,
     ToggleWordByWordLyrics,
     ToggleDualLineLyrics,
+    ToggleBrowserLyricsAutoAlign,
+    ToggleBrowserUiaUrlProbe,
+    ToggleBrowserBridgeEnabled,
+    BtnInstallBrowserExtension,
     ToggleMousePassthrough,
     BtnHotkeyToggleVisible,
     BtnHotkeyToggleExpand,
@@ -1874,6 +1895,10 @@ pub struct SettingsWindow {
     config_io_pending: bool,
     config_io_status: String,
     config_io_slot: std::sync::Arc<std::sync::Mutex<Option<(bool, std::result::Result<Option<String>, String>)>>>,
+    browser_ext_pending: bool,
+    browser_ext_status: String,
+    browser_ext_slot: std::sync::Arc<std::sync::Mutex<Option<std::result::Result<crate::lyrics::browser_bridge::ExtensionInstallOutcome, String>>>>,
+    last_bridge_connected: bool,
     clock_city_query_buf: String,
     clock_city_region: crate::clock::WorldRegion,
     clock_city_scroll: usize,
@@ -2068,6 +2093,10 @@ impl SettingsWindow {
                 config_io_pending: false,
                 config_io_status: String::new(),
                 config_io_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                browser_ext_pending: false,
+                browser_ext_status: String::new(),
+                browser_ext_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                last_bridge_connected: false,
                 clock_city_query_buf: String::new(),
                 clock_city_region: crate::clock::WorldRegion::All,
                 clock_city_scroll: 0,
@@ -2285,9 +2314,13 @@ impl SettingsWindow {
 
     fn sync_telemetry_timer(&self) {
         unsafe {
-            if self.city_search_pending || self.alarm_audio_pick_pending || self.config_io_pending {
+            if self.city_search_pending
+                || self.alarm_audio_pick_pending
+                || self.config_io_pending
+                || self.browser_ext_pending
+            {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 150, None);
-            } else if self.active_tab == SettingsTab::About {
+            } else if self.active_tab == SettingsTab::About || self.active_tab == SettingsTab::Media {
                 SetTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID, 2000, None);
             } else {
                 let _ = KillTimer(self.hwnd, SETTINGS_TELEMETRY_TIMER_ID);
@@ -2999,6 +3032,69 @@ impl SettingsWindow {
                     "SETTINGS",
                     &format!("Dual-line lyrics -> {}", cfg.dual_line_lyrics),
                 );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleBrowserLyricsAutoAlign => {
+                cfg.browser_lyrics_auto_align = !cfg.browser_lyrics_auto_align;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Browser lyrics auto-align -> {}", cfg.browser_lyrics_auto_align),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleBrowserUiaUrlProbe => {
+                cfg.browser_uia_url_probe = !cfg.browser_uia_url_probe;
+                logger::info(
+                    "SETTINGS",
+                    &format!("Browser UIA URL probe -> {}", cfg.browser_uia_url_probe),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::ToggleBrowserBridgeEnabled => {
+                cfg.browser_bridge_enabled = !cfg.browser_bridge_enabled;
+                if cfg.browser_bridge_enabled && cfg.browser_bridge_token.trim().is_empty() {
+                    cfg.browser_bridge_token =
+                        crate::lyrics::browser_bridge::ensure_bridge_token(&cfg.browser_bridge_token);
+                }
+                logger::info(
+                    "SETTINGS",
+                    &format!("Browser bridge enabled -> {}", cfg.browser_bridge_enabled),
+                );
+                SettingsAction::ConfigChanged
+            }
+            ControlId::BtnInstallBrowserExtension => {
+                if self.browser_ext_pending {
+                    return SettingsAction::None;
+                }
+                cfg.browser_bridge_enabled = true;
+                cfg.browser_bridge_token =
+                    crate::lyrics::browser_bridge::ensure_bridge_token(&cfg.browser_bridge_token);
+                crate::lyrics::sync_browser_bridge_config(
+                    true,
+                    cfg.browser_bridge_port,
+                    &cfg.browser_bridge_token,
+                );
+                let port = cfg.browser_bridge_port;
+                let token = cfg.browser_bridge_token.clone();
+                let slot = std::sync::Arc::clone(&self.browser_ext_slot);
+                self.browser_ext_pending = true;
+                self.browser_ext_status = "正在准备扩展…".to_string();
+                self.sync_telemetry_timer();
+                if std::thread::Builder::new()
+                    .name("wacisland-ext-install".into())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let res = crate::lyrics::browser_bridge::install_browser_extension_guided(port, &token);
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(res);
+                        }
+                    })
+                    .is_err()
+                {
+                    self.browser_ext_pending = false;
+                    self.browser_ext_status = format!("{}spawn failed", crate::i18n::tr("扩展安装失败："));
+                    self.sync_telemetry_timer();
+                }
                 SettingsAction::ConfigChanged
             }
             ControlId::ToggleMousePassthrough => {
@@ -5092,9 +5188,9 @@ impl SettingsWindow {
         let lyric_rows = if !cfg.lyrics_enabled {
             1.0
         } else if cfg.lyrics_source_mode == LyricSourceMode::Manual {
-            7.0
+            11.0
         } else {
-            6.0
+            10.0
         };
 
         let view_top = 52.0;
@@ -5299,6 +5395,73 @@ impl SettingsWindow {
                     Some(ResetField::LyricTransition), Some((view_top, SETTINGS_H_DIP)), cfg, theme,
                 );
             }
+            lidx += 1.0;
+
+            let bridge_connected = cfg.browser_bridge_enabled && crate::lyrics::is_browser_bridge_connected();
+            self.last_bridge_connected = bridge_connected;
+            let bridge_sub = if bridge_connected {
+                "状态：已连接 · 正在同步浏览器精准进度"
+            } else if cfg.browser_bridge_enabled {
+                "状态：未连接 · 请安装扩展并在浏览器播放媒体"
+            } else {
+                "状态：未连接 · 关闭时零后台开销"
+            };
+            let browser_toggles = [
+                (
+                    IconKind::Sparkles,
+                    "浏览器歌词自动对齐",
+                    "针对浏览器视频自动智能匹配与声学对齐歌词",
+                    ControlId::ToggleBrowserLyricsAutoAlign,
+                    cfg.browser_lyrics_auto_align,
+                    ResetField::BrowserLyricsAutoAlign,
+                ),
+                (
+                    IconKind::Globe,
+                    "浏览器网址增强（SponsorBlock / 字幕锚定）",
+                    "切歌时单次读取浏览器网址，用于跳过非音乐片段与字幕锚定",
+                    ControlId::ToggleBrowserUiaUrlProbe,
+                    cfg.browser_uia_url_probe,
+                    ResetField::BrowserUiaUrlProbe,
+                ),
+                (
+                    IconKind::Network,
+                    "浏览器扩展精准同步",
+                    bridge_sub,
+                    ControlId::ToggleBrowserBridgeEnabled,
+                    cfg.browser_bridge_enabled,
+                    ResetField::BrowserBridgeEnabled,
+                ),
+            ];
+            for (icon, title, sub, cid, on, reset_field) in browser_toggles {
+                let row = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+                draw_setting_row_header(&self.dc, &mut self.svg, row, icon, title, sub, theme, &self.fmt_row_title, &self.fmt_row_sub, 88.0);
+                let toggle_r = Rect { x: row.x + row.w - 78.0, y: row.y + (row_h - 20.0) * 0.5, w: 38.0, h: 20.0 };
+                push_zone_clipped(&mut self.zones, cid, toggle_r);
+                draw_toggle(&self.dc, toggle_r, on, self.hovered == Some(cid), theme);
+                self.push_reset_btn_clipped(row, reset_field, cfg, theme, view_top);
+                lidx += 1.0;
+            }
+
+            let lr7 = Rect { x: lyric_card.x, y: lyric_card.y + row_h * lidx, w: lyric_card.w, h: row_h };
+            let ext_sub = if self.browser_ext_status.is_empty() {
+                "自动生成扩展并复制目录路径，打开浏览器扩展页"
+            } else {
+                self.browser_ext_status.as_str()
+            };
+            let btn_ext = Rect { x: lr7.x + lr7.w - 110.0, y: lr7.y + (row_h - 26.0) * 0.5, w: 96.0, h: 26.0 };
+            draw_setting_row_header(
+                &self.dc, &mut self.svg, lr7, IconKind::Update,
+                "一键安装浏览器扩展", ext_sub,
+                theme, &self.fmt_row_title, &self.fmt_row_sub,
+                lr7.x + lr7.w - btn_ext.x + 12.0,
+            );
+            if !self.browser_ext_pending {
+                push_zone_clipped(&mut self.zones, ControlId::BtnInstallBrowserExtension, btn_ext);
+            }
+            draw_action_button(
+                &self.dc, &mut self.svg, btn_ext, IconKind::Update, "一键安装", self.browser_ext_pending,
+                !self.browser_ext_pending && self.hovered == Some(ControlId::BtnInstallBrowserExtension), theme, &self.fmt_btn,
+            );
         }
 
         let card = Rect {
@@ -6632,6 +6795,44 @@ impl SettingsWindow {
     pub fn poll_city_search(&mut self, cfg: &mut AppConfig) -> (bool, bool) {
         let mut ui_changed = false;
         let mut cfg_changed = false;
+
+        if let Some(res) = self.browser_ext_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.browser_ext_pending = false;
+            self.sync_telemetry_timer();
+            ui_changed = true;
+            match res {
+                Ok(outcome) => {
+                    logger::info(
+                        "SETTINGS",
+                        &format!(
+                            "Browser extension prepared at {} (browser={}, clipboard={}, opened={}, folder={})",
+                            outcome.dir_path,
+                            outcome.browser_name,
+                            outcome.clipboard_copied,
+                            outcome.browser_opened,
+                            outcome.folder_opened
+                        ),
+                    );
+                    self.browser_ext_status = browser_extension_install_status(
+                        outcome.browser_opened,
+                        outcome.clipboard_copied,
+                    )
+                    .to_string();
+                }
+                Err(err) => {
+                    logger::warn("SETTINGS", &format!("Browser extension install failed: {err}"));
+                    self.browser_ext_status = format!("{}{err}", crate::i18n::tr("扩展安装失败："));
+                }
+            }
+        }
+
+        if self.active_tab == SettingsTab::Media && cfg.browser_bridge_enabled {
+            let connected = crate::lyrics::is_browser_bridge_connected();
+            if connected != self.last_bridge_connected {
+                self.last_bridge_connected = connected;
+                ui_changed = true;
+            }
+        }
 
         if let Some((is_export, pick_res)) = self
             .config_io_slot
@@ -9557,6 +9758,15 @@ fn resolve_dynamic_choice_label(
     }
 }
 
+fn browser_extension_install_status(browser_opened: bool, clipboard_copied: bool) -> &'static str {
+    match (browser_opened, clipboard_copied) {
+        (true, true) => "已复制路径并打开扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径",
+        (true, false) => "已打开扩展页（路径未复制）：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录",
+        (false, true) => "已复制路径，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径",
+        (false, false) => "已生成扩展，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录",
+    }
+}
+
 fn dynamic_choice_selected_index(choices: &[(String, String)], selected_id: &str) -> usize {
     if selected_id.is_empty() {
         0
@@ -9829,6 +10039,53 @@ mod tests {
             dynamic_choice_selected_index(&choices, "missing:id"),
             usize::MAX
         );
+    }
+
+    #[test]
+    fn browser_extension_install_status_covers_open_and_copy_outcomes() {
+        let both = browser_extension_install_status(true, true);
+        let open_only = browser_extension_install_status(true, false);
+        let copy_only = browser_extension_install_status(false, true);
+        let neither = browser_extension_install_status(false, false);
+
+        assert!(both.contains("已复制路径并打开扩展页") && both.contains("粘贴路径"));
+        assert!(open_only.contains("已打开扩展页") && open_only.contains("路径未复制") && open_only.contains("选择扩展目录"));
+        assert!(copy_only.contains("已复制路径") && copy_only.contains("手动打开浏览器扩展页") && copy_only.contains("粘贴路径"));
+        assert!(neither.contains("已生成扩展") && neither.contains("手动打开浏览器扩展页") && neither.contains("选择扩展目录"));
+
+        // 校验全部 4 种状态均具备英文 DICT 词条，且简/繁/英在设置列副标题实际可用宽度内均不发生截断
+        // 直接以 DirectWrite 创建默认/最大字号格式，避免改动全局字体状态导致并行单测竞态
+        let gpu = GpuContext::new().expect("GpuContext init");
+        let content_x = RAIL_INSET + RAIL_W + 20.0;
+        let content_w = SETTINGS_W_DIP - content_x - 20.0;
+        let tw = (content_w - 46.0 - 122.0).max(80.0);
+        for font_size in [11.7f32, 11.85f32] {
+            let fmt_sub = unsafe {
+                gpu.dwrite_factory
+                    .CreateTextFormat(
+                        w!("Microsoft YaHei UI"),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_FONT_STYLE_NORMAL,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_FONT_STRETCH_NORMAL,
+                        font_size,
+                        w!("zh-CN"),
+                    )
+                    .expect("CreateTextFormat")
+            };
+            for raw in [both, open_only, copy_only, neither] {
+                let en = crate::i18n::lookup_en(raw)
+                    .unwrap_or_else(|| panic!("missing EN i18n DICT entry for {raw:?}"));
+                let tw_text = crate::i18n::to_zh_tw(raw);
+                for (lang, txt) in [("zh-CN", raw), ("zh-TW", tw_text.as_ref()), ("en-US", en)] {
+                    let w = measure_single_line_width(&gpu.dwrite_factory, txt, &fmt_sub);
+                    assert!(
+                        w <= tw,
+                        "font_size={font_size} lang={lang}: width {w:.1} exceeds subtitle width {tw:.1} for {txt:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

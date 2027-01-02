@@ -186,6 +186,11 @@ pub fn pick<'a>(zh: &'a str, en: &'a str) -> &'a str {
     if is_english() { en } else { zh }
 }
 
+#[cfg(test)]
+pub(crate) fn lookup_en(text: &str) -> Option<&'static str> {
+    DICT.binary_search_by_key(&text, |(k, _)| *k).ok().map(|i| DICT[i].1)
+}
+
 #[inline]
 fn tr_fast_borrowed(text: &str) -> Option<&str> {
     let code = lang_code();
@@ -313,7 +318,7 @@ pub(crate) fn to_zh_tw(s: &str) -> Cow<'_, str> {
     out.map(Cow::Owned).unwrap_or(Cow::Borrowed(s))
 }
 
-// 按 Unicode 码位严格升序排列的 809 字简繁映射表（由单测验证有序且无重复）
+// 按 Unicode 码位严格升序排列的 810 字简繁映射表（由单测验证有序且无重复）
 const SIMP_TRAD: &[(u16, u16)] = &[
     ('万' as u16, '萬' as u16), ('与' as u16, '與' as u16), ('专' as u16, '專' as u16), ('业' as u16, '業' as u16), ('东' as u16, '東' as u16), ('丝' as u16, '絲' as u16), ('两' as u16, '兩' as u16), ('严' as u16, '嚴' as u16),
     ('个' as u16, '個' as u16), ('临' as u16, '臨' as u16), ('为' as u16, '為' as u16), ('举' as u16, '舉' as u16), ('么' as u16, '麼' as u16), ('义' as u16, '義' as u16), ('乐' as u16, '樂' as u16), ('乔' as u16, '喬' as u16),
@@ -402,7 +407,7 @@ const SIMP_TRAD: &[(u16, u16)] = &[
     ('里' as u16, '裡' as u16), ('鉴' as u16, '鑑' as u16), ('针' as u16, '針' as u16), ('钉' as u16, '釘' as u16), ('钙' as u16, '鈣' as u16), ('钟' as u16, '鐘' as u16), ('钠' as u16, '鈉' as u16), ('钢' as u16, '鋼' as u16),
     ('钥' as u16, '鑰' as u16), ('钦' as u16, '欽' as u16), ('钧' as u16, '鈞' as u16), ('钩' as u16, '鉤' as u16), ('钮' as u16, '鈕' as u16), ('钱' as u16, '錢' as u16), ('钻' as u16, '鑽' as u16), ('铁' as u16, '鐵' as u16),
     ('铂' as u16, '鉑' as u16), ('铃' as u16, '鈴' as u16), ('铅' as u16, '鉛' as u16), ('银' as u16, '銀' as u16), ('链' as u16, '鏈' as u16), ('销' as u16, '銷' as u16), ('锁' as u16, '鎖' as u16), ('锅' as u16, '鍋' as u16),
-    ('锈' as u16, '鏽' as u16), ('锋' as u16, '鋒' as u16), ('错' as u16, '錯' as u16), ('锡' as u16, '錫' as u16), ('锦' as u16, '錦' as u16), ('键' as u16, '鍵' as u16), ('锵' as u16, '鏘' as u16), ('镇' as u16, '鎮' as u16),
+    ('锈' as u16, '鏽' as u16), ('锋' as u16, '鋒' as u16), ('错' as u16, '錯' as u16), ('锚' as u16, '錨' as u16), ('锡' as u16, '錫' as u16), ('锦' as u16, '錦' as u16), ('键' as u16, '鍵' as u16), ('锵' as u16, '鏘' as u16), ('镇' as u16, '鎮' as u16),
     ('镜' as u16, '鏡' as u16), ('长' as u16, '長' as u16), ('门' as u16, '門' as u16), ('闪' as u16, '閃' as u16), ('闭' as u16, '閉' as u16), ('问' as u16, '問' as u16), ('闯' as u16, '闖' as u16), ('闰' as u16, '閏' as u16),
     ('闲' as u16, '閒' as u16), ('间' as u16, '間' as u16), ('闷' as u16, '悶' as u16), ('闸' as u16, '閘' as u16), ('闹' as u16, '鬧' as u16), ('闻' as u16, '聞' as u16), ('阀' as u16, '閥' as u16), ('阁' as u16, '閣' as u16),
     ('阅' as u16, '閱' as u16), ('队' as u16, '隊' as u16), ('阳' as u16, '陽' as u16), ('阴' as u16, '陰' as u16), ('阵' as u16, '陣' as u16), ('阶' as u16, '階' as u16), ('际' as u16, '際' as u16), ('陆' as u16, '陸' as u16),
@@ -497,6 +502,8 @@ const DICT: &[(&str, &str)] = &[
     ("★ 默认", "★ Pin"),
     ("☆ 默认", "☆ Pin"),
     ("一", "Mo"),
+    ("一键安装", "Install Now"),
+    ("一键安装浏览器扩展", "One-Click Install Extension"),
     ("一键更新", "Update Now"),
     ("三", "We"),
     ("三列卡片", "3-Col Cards"),
@@ -585,6 +592,7 @@ const DICT: &[(&str, &str)] = &[
     ("出口 IP 定位失败，请检查网络或手动指定城市", "IP locate failed; pick a city"),
     ("切换浅色、深色或跟随系统主题", "Light, dark, or system theme"),
     ("切换至待机", "Switch to Idle"),
+    ("切歌时单次读取浏览器网址，用于跳过非音乐片段与字幕锚定", "Read browser URL once on track change for SponsorBlock & captions"),
     ("删除", "Delete"),
     ("刷新", "Refresh"),
     ("刷新时间待同步", "Reset time pending"),
@@ -760,9 +768,12 @@ const DICT: &[(&str, &str)] = &[
     ("已", "Done"),
     ("已在运行，完成一次对话或登录 Codex CLI 后自动同步额度", "Running; chat or sign in to sync"),
     ("已复制", "Copied"),
+    ("已复制路径并打开扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径", "Path copied & extensions page opened: enable Developer mode → Load unpacked → Paste path"),
+    ("已复制路径，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径", "Path copied; open extensions page: enable Developer mode → Load unpacked → Paste path"),
     ("已导入配置", "Configuration imported"),
     ("已导出配置", "Configuration exported"),
     ("已手动指定监控显卡，点击右侧重置可恢复自动", "Manual GPU · Reset for auto"),
+    ("已打开扩展页（路径未复制）：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录", "Extensions page opened (path not copied): Developer mode → Load unpacked → Select folder"),
     ("已断开电源", "Unplugged"),
     ("已是最新版本", "Up to Date"),
     ("已暂停", "Paused"),
@@ -771,6 +782,7 @@ const DICT: &[(&str, &str)] = &[
     ("已检测到本地安装 · 暂未开放额度接口", "Installed · No quota API"),
     ("已检测到本地环境", "Local environment detected"),
     ("已添加", "Added"),
+    ("已生成扩展，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录", "Extension ready; open extensions page: Developer mode → Load unpacked → Select folder"),
     ("已用尽", "Exhausted"),
     ("已结束", "Ended"),
     ("已自动识别本机环境", "Local environment detected"),
@@ -841,6 +853,7 @@ const DICT: &[(&str, &str)] = &[
     ("打开软件时自动检查新版本并提醒", "Check for updates on launch"),
     ("打开运行日志", "Open Log File"),
     ("打开配置目录", "Open Config Folder"),
+    ("扩展安装失败：", "Extension install failed: "),
     ("扫描", "Scan"),
     ("扫描中…", "Scanning…"),
     ("把文件拖入灵动岛即可暂存路径并保持展开，拖出时直接搬运到新位置", "Drop files here to stage & drag out"),
@@ -981,6 +994,7 @@ const DICT: &[(&str, &str)] = &[
     ("歌词源选择", "Lyrics Source"),
     ("歌词过渡效果", "Lyrics Transition"),
     ("正在充电", "Charging"),
+    ("正在准备扩展…", "Preparing extension…"),
     ("正在取消…", "Canceling…"),
     ("正在检查更新", "Checking for Updates"),
     ("正在检索匹配城市…", "Searching cities…"),
@@ -1006,6 +1020,9 @@ const DICT: &[(&str, &str)] = &[
     ("洛杉矶", "Los Angeles"),
     ("流光边框特效", "Comet Border"),
     ("浅色", "Light"),
+    ("浏览器扩展精准同步", "Browser Extension Sync"),
+    ("浏览器歌词自动对齐", "Auto-Align Browser Lyrics"),
+    ("浏览器网址增强（SponsorBlock / 字幕锚定）", "Browser URL Enhancement (SponsorBlock / Captions)"),
     ("液态玻璃", "Liquid Glass"),
     ("深色", "Dark"),
     ("清空", "Clear"),
@@ -1029,6 +1046,9 @@ const DICT: &[(&str, &str)] = &[
     ("点击岛外收缩", "Click Outside"),
     ("点击输入框粘贴密钥后按回车保存", "Paste API key, press Enter"),
     ("物理内存", "Physical RAM"),
+    ("状态：已连接 · 正在同步浏览器精准进度", "Connected · Syncing exact browser playback"),
+    ("状态：未连接 · 关闭时零后台开销", "Disconnected · Zero overhead when off"),
+    ("状态：未连接 · 请安装扩展并在浏览器播放媒体", "Disconnected · Install extension & play in browser"),
     ("独立占用", "Private"),
     ("独立调整闹钟与倒计时铃声响度，松手自动试听", "Adjust alarm & timer volume; previews on release"),
     ("电子脉冲", "Digital"),
@@ -1096,6 +1116,7 @@ const DICT: &[(&str, &str)] = &[
     ("网易云音乐", "NetEase Cloud Music"),
     ("网络", "Network"),
     ("网络监控", "Network"),
+    ("网页歌词", "Page Lyrics"),
     ("美洲", "Americas"),
     ("耳机", "Headphones"),
     ("背景叠层", "Background Tint"),
@@ -1106,6 +1127,7 @@ const DICT: &[(&str, &str)] = &[
     ("自动从多个音乐平台匹配最佳歌词", "Pick best lyrics automatically"),
     ("自动刷新频率", "Refresh Interval"),
     ("自动提取专辑封面主色作为灵动岛背景光晕", "Match glow to album cover"),
+    ("自动生成扩展并复制目录路径，打开浏览器扩展页", "Generate extension, copy path & open browser extensions page"),
     ("自动记录复制过的文字和图片，点击即可快速使用", "Save copied text & images"),
     ("自动识别本机 Antigravity、Codex、Claude、WorkBuddy 额度与刷新时间", "Auto-track local AI agent quotas"),
     ("自动跟随当前正在播放的音乐或视频", "Auto-follow active media player"),
@@ -1196,6 +1218,7 @@ const DICT: &[(&str, &str)] = &[
     ("运行中点击计次记录分段", "Tap Lap while running"),
     ("返回", "Back"),
     ("进行中", "In Progress"),
+    ("连接本地浏览器扩展，获取精准播放进度与网页歌词", "Connect browser extension for exact playback & page lyrics"),
     ("迪拜", "Dubai"),
     ("退出 Wacisland", "Quit Wacisland"),
     ("选择中", "Picking"),
@@ -1228,6 +1251,7 @@ const DICT: &[(&str, &str)] = &[
     ("酷我音乐", "KuWo Music"),
     ("酷狗音乐", "KuGou Music"),
     ("重启", "Restart"),
+    ("针对浏览器视频自动智能匹配与声学对齐歌词", "Smart match & acoustic auto-align for browser videos"),
     ("链接", "Links"),
     ("键盘", "Keyboard"),
     ("长休", "Long"),
@@ -1327,6 +1351,18 @@ mod tests {
         assert_eq!(tr("Wacisland 初始化失败："), "Wacisland failed to initialize:");
         assert_eq!(tr("不隐藏"), "Off");
         assert_eq!(tr("ASCII unchanged"), "ASCII unchanged");
+        assert_eq!(
+            tr("已复制路径，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径"),
+            "Path copied; open extensions page: enable Developer mode → Load unpacked → Paste path"
+        );
+        assert_eq!(
+            tr("已打开扩展页（路径未复制）：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录"),
+            "Extensions page opened (path not copied): Developer mode → Load unpacked → Select folder"
+        );
+        assert_eq!(
+            tr("已生成扩展，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录"),
+            "Extension ready; open extensions page: Developer mode → Load unpacked → Select folder"
+        );
 
         set_language(AppLanguage::ZhTw);
         clear_zh_tw_cache();
@@ -1359,12 +1395,29 @@ mod tests {
         assert_eq!(to_zh_tw("关闭后拖出文件默认改为复制，展开可查看月历"), "關閉後拖出檔案預設改為複製，展開可查看月曆");
         assert_eq!(to_zh_tw("剪贴板点击自动粘贴 · 3 公里 · 周一"), "剪貼簿點擊自動貼上 · 3 公里 · 週一");
         assert_eq!(to_zh_tw("全屏游戏默认自动生效；仅在窗口化或识别失效时再勾选添加"), "全螢幕遊戲預設自動生效；僅在視窗化或辨識失效時再勾選添加");
+        assert_eq!(to_zh_tw("浏览器网址增强（SponsorBlock / 字幕锚定）"), "瀏覽器網址增強（SponsorBlock / 字幕錨定）");
+        assert_eq!(
+            to_zh_tw("已复制路径并打开扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径"),
+            "已複製路徑並開啟擴展頁：開啟開發者模式 → 加載已解壓的擴展程式 → 貼上路徑"
+        );
+        assert_eq!(
+            to_zh_tw("已复制路径，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 粘贴路径"),
+            "已複製路徑，請手動開啟瀏覽器擴展頁：開啟開發者模式 → 加載已解壓的擴展程式 → 貼上路徑"
+        );
+        assert_eq!(
+            to_zh_tw("已打开扩展页（路径未复制）：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录"),
+            "已開啟擴展頁（路徑未複製）：開啟開發者模式 → 加載已解壓的擴展程式 → 選擇擴展目錄"
+        );
+        assert_eq!(
+            to_zh_tw("已生成扩展，请手动打开浏览器扩展页：开启开发者模式 → 加载已解压的扩展程序 → 选择扩展目录"),
+            "已生成擴展，請手動開啟瀏覽器擴展頁：開啟開發者模式 → 加載已解壓的擴展程式 → 選擇擴展目錄"
+        );
         assert!(matches!(to_zh_tw("23° · 100%"), Cow::Borrowed(_)));
     }
 
     #[test]
     fn simp_trad_table_is_sorted_unique_and_matches_dict_reference() {
-        assert_eq!(SIMP_TRAD.len(), 809);
+        assert_eq!(SIMP_TRAD.len(), 810);
         for pair in SIMP_TRAD.windows(2) {
             assert!(
                 pair[0].0 < pair[1].0,
