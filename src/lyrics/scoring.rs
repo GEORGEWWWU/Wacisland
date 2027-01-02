@@ -546,6 +546,7 @@ pub(crate) fn build_track_query_inner(
     let mut alt_pairs: Vec<(String, String)> = Vec::new();
 
     if is_browser {
+        let left_has_source_paren = has_left_side_source_paren(&clean_title);
         clean_title = strip_browser_title_noise(&clean_title);
         let cover_ann = extract_cover_and_original_annotations(&mut clean_title);
         let has_trusted_smtc = !smtc_artist_norm.is_empty();
@@ -615,7 +616,8 @@ pub(crate) fn build_track_query_inner(
             let rest_has_sep = rest.contains(['｜', '丨', '|'])
                 || rest.contains(" - ")
                 || rest.contains(" – ")
-                || rest.contains(" — ");
+                || rest.contains(" — ")
+                || rest.contains(" l ");
             if rest_has_sep {
                 clean_title = rest.to_string();
             } else {
@@ -657,6 +659,7 @@ pub(crate) fn build_track_query_inner(
                 split_title_with_separators(
                     &mut clean_title, &mut clean_artist, &mut artist_is_channel, &mut alt_pairs,
                     true, &smtc_artist_norm, allow_cover_soft_fallback,
+                    cover_ann.is_cover, cover_ann.original_on_left || left_has_source_paren,
                 );
             }
         }
@@ -686,6 +689,8 @@ pub(crate) fn build_track_query_inner(
             &mut alt_pairs,
             false,
             "",
+            false,
+            false,
             false,
         );
     }
@@ -843,6 +848,10 @@ fn is_browser_noise_tag_simp(simp_lower: &str) -> bool {
     if BROWSER_TRAILING_NOISE.contains(&simp_lower) || BROWSER_NOISE_EXTRA_TAGS.contains(&simp_lower) {
         return true;
     }
+    // 括号内含《作品/专辑名》通常为动漫/影视/专辑出处注释（如（《文豪野犬》第四季ED））
+    if simp_lower.contains('《') && simp_lower.contains('》') {
+        return true;
+    }
     let has_version_keep = ["live", "remix", "feat", "ft.", "acoustic", "现场", "翻唱"]
         .iter()
         .any(|k| simp_lower.contains(k));
@@ -857,6 +866,27 @@ fn is_browser_noise_tag(raw: &str) -> bool {
     trimmed.is_empty() || is_browser_noise_tag_simp(&to_simplified_chinese(trimmed).to_lowercase())
 }
 
+fn is_inside_parens(s: &str, byte_pos: usize) -> bool {
+    let mut depth = 0usize;
+    for ch in s[..byte_pos].chars() {
+        match ch {
+            '(' | '（' => depth += 1,
+            ')' | '）' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
+fn is_media_source_book_title(inner: &str) -> bool {
+    let simp = to_simplified_chinese(inner).to_lowercase();
+    contains_ascii_word_ignore_case(&simp, "ost")
+        || contains_ascii_word_ignore_case(&simp, "bgm")
+        || ["主题曲", "片尾曲", "片头曲", "插曲", "原声带", "原声", "收录曲", "收录"]
+            .iter()
+            .any(|s| simp.ends_with(s))
+}
+
 fn extract_quoted_song_title(title: &str) -> Option<(String, Option<String>, bool, String)> {
     for (open, close) in [('《', '》'), ('〈', '〉'), ('「', '」'), ('『', '』')] {
         let mut search_from = 0usize;
@@ -869,7 +899,9 @@ fn extract_quoted_song_title(title: &str) -> Option<(String, Option<String>, boo
             let end = after_open + rel_end;
             let inner = title[after_open..end].trim();
             let char_len = inner.chars().count();
-            if (1..=40).contains(&char_len) && !is_browser_noise_tag(inner) {
+            let skip_source_ref = open == '《'
+                && (is_inside_parens(title, start) || is_media_source_book_title(inner));
+            if !skip_source_ref && (1..=40).contains(&char_len) && !is_browser_noise_tag(inner) {
                 let prefix = title[..start].trim();
                 let (maybe_artist, was_descriptive) = extract_artist_before_quote(prefix);
                 return Some((
@@ -1099,12 +1131,45 @@ struct CoverAnnotations {
     original_artist: Option<String>,
     cover_artist: Option<String>,
     is_cover: bool,
+    original_on_left: bool,
+}
+
+fn has_dash_separator(s: &str) -> bool {
+    s.contains(" - ") || s.contains(" – ") || s.contains(" — ")
+}
+
+fn has_left_side_source_paren(title: &str) -> bool {
+    for sep in [" - ", " – ", " — "] {
+        if let Some((left, _)) = title.split_once(sep) {
+            return left.contains(['(', '（']) && left.contains('《') && left.contains('》');
+        }
+    }
+    false
+}
+
+fn extract_suffix_original_artist(inner: &str) -> Option<&str> {
+    for suf in ["原创曲", "原創曲", "原曲", "原唱"] {
+        if let Some(prefix) = inner.strip_suffix(suf).map(str::trim) {
+            let p_simp = to_simplified_chinese(prefix).to_lowercase();
+            let generic = matches!(
+                p_simp.as_str(),
+                "" | "原版" | "官方" | "本家" | "日语" | "日文" | "中文" | "韩语" | "韩文"
+                    | "英文" | "个人" | "纯"
+            );
+            if !generic && (1..=25).contains(&prefix.chars().count()) {
+                return Some(prefix);
+            }
+        }
+    }
+    None
 }
 
 fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotations {
     let mut ann = CoverAnnotations::default();
     let has_any_signal = title.contains("原唱")
         || title.contains("原曲")
+        || title.contains("原创")
+        || title.contains("原創")
         || title.contains("翻唱")
         || title.contains("弹唱")
         || title.contains("彈唱")
@@ -1126,13 +1191,19 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
                 if let Some(rel) = title[next_i..].find(close_ch) {
                     let end = next_i + rel;
                     let inner = title[next_i..end].trim();
+                    let mut got_orig = false;
                     let matched = if let Some(orig) = strip_cjk_or_ascii_prefix(
                         inner,
                         &["原唱：", "原唱:", "原唱 ", "原曲：", "原曲:", "original:", "orig:"],
                     ) {
                         (1..=25).contains(&orig.chars().count()).then(|| {
                             ann.original_artist.get_or_insert_with(|| orig.to_string());
+                            got_orig = true;
                         }).is_some()
+                    } else if let Some(orig) = extract_suffix_original_artist(inner) {
+                        ann.original_artist.get_or_insert_with(|| orig.to_string());
+                        got_orig = true;
+                        true
                     } else if let Some(cov) = strip_cjk_or_ascii_prefix(
                         inner,
                         &["翻唱：", "翻唱:", "翻唱 ", "cover by ", "covered by ", "cover：", "cover:", "cover.", "vocal：", "vocal:"],
@@ -1146,7 +1217,7 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
                         if matches!(
                             simp_lower.as_str(),
                             "翻唱" | "cover" | "女声翻唱" | "男声翻唱" | "人声翻唱" | "翻唱版"
-                                | "弹唱" | "吉他弹唱" | "钢琴弹唱" | "清唱"
+                                | "完整翻唱" | "全曲翻唱" | "弹唱" | "吉他弹唱" | "钢琴弹唱" | "清唱"
                         ) {
                             ann.is_cover = true;
                             true
@@ -1155,7 +1226,7 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
                             let generic = matches!(
                                 p_simp.as_str(),
                                 "" | "女声" | "男声" | "人声" | "吉他" | "钢琴" | "神级" | "绝美"
-                                    | "高能" | "开口跪" | "治愈" | "清唱"
+                                    | "高能" | "开口跪" | "治愈" | "清唱" | "完整" | "全曲"
                             );
                             (!generic && (1..=20).contains(&prefix_cov.chars().count())).then(|| {
                                 ann.cover_artist.get_or_insert_with(|| prefix_cov.to_string());
@@ -1165,6 +1236,9 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
                             false
                         }
                     };
+                    if got_orig && !has_dash_separator(&title[..i]) && has_dash_separator(&title[end..]) {
+                        ann.original_on_left = true;
+                    }
                     if matched {
                         stripped_end = Some(end + close_ch.len_utf8());
                     }
@@ -1219,7 +1293,7 @@ fn extract_cover_and_original_annotations(title: &mut String) -> CoverAnnotation
         ann.is_cover = true;
         title.truncate(new_len);
     }
-    if strip_cover_suffix(title) {
+    if strip_trailing_cover_segment(title) || strip_cover_suffix(title) {
         ann.is_cover = true;
     }
 
@@ -1414,23 +1488,97 @@ fn strip_segment_trailing_noise(seg: &str) -> String {
     cur.to_string()
 }
 
-fn strip_cover_suffix(title: &mut String) -> bool {
-    let rest = if ends_with_ascii_ignore_case(title, " cover")
-        || ends_with_ascii_ignore_case(title, "/cover")
-    {
-        &title[..title.len() - 6]
-    } else if let Some(s) = title.strip_suffix(" 翻唱").or_else(|| title.strip_suffix("/翻唱")) {
-        s
-    } else {
+const ASCII_COVER_TAILS: &[&str] = &[
+    "live cover", "acoustic cover", "vocal cover", "piano cover", "guitar cover",
+    "band cover", "full cover", "male cover", "female cover", "cover ver.", "cover ver", "cover",
+];
+
+const CJK_COVER_TAILS: &[&str] = &[
+    "完整翻唱", "全曲翻唱", "现场翻唱", "女声翻唱", "男声翻唱", "中文翻唱",
+    "日文翻唱", "韩文翻唱", "翻唱版", "翻唱", "弹唱", "清唱",
+];
+
+fn ends_with_cover_marker(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for m in ASCII_COVER_TAILS {
+        if ends_with_ascii_ignore_case(trimmed, m) {
+            let cut = trimmed.len() - m.len();
+            if cut == 0 || !trimmed.as_bytes()[cut - 1].is_ascii_alphabetic() {
+                return true;
+            }
+        }
+    }
+    let simp = to_simplified_chinese(trimmed);
+    CJK_COVER_TAILS.iter().any(|m| simp.ends_with(m))
+}
+
+/// 剥离顶层分隔符（｜/|/丨//）之后的整段翻唱署名（如 "｜翻唱者 完整翻唱" 或 "/ 翻唱者 LIVE Cover"）
+fn strip_trailing_cover_segment(title: &mut String) -> bool {
+    let (mut depth, mut last_sep) = (0usize, None);
+    for (idx, ch) in title.char_indices() {
+        match ch {
+            '(' | '（' | '[' | '【' | '〖' | '《' | '「' | '『' => depth += 1,
+            ')' | '）' | ']' | '】' | '〗' | '》' | '」' | '』' => depth = depth.saturating_sub(1),
+            '｜' | '|' | '丨' | '/' if depth == 0 => last_sep = Some((idx, idx + ch.len_utf8())),
+            _ => {}
+        }
+    }
+    let Some((sep_start, sep_end)) = last_sep else {
         return false;
     };
-    let l_end = rest.trim_end();
+    let tail = title[sep_end..].trim();
+    if !ends_with_cover_marker(tail) {
+        return false;
+    }
+    let l_end = title[..sep_start].trim_end();
     if l_end.trim_start().is_empty() {
         return false;
     }
     let new_len = l_end.len();
     title.truncate(new_len);
     true
+}
+
+fn strip_cover_suffix(title: &mut String) -> bool {
+    let trimmed = title.trim_end();
+    for m in ASCII_COVER_TAILS {
+        if trimmed.len() > m.len() && ends_with_ascii_ignore_case(trimmed, m) {
+            let cut = trimmed.len() - m.len();
+            if let Some(prev) = trimmed[..cut].chars().next_back() {
+                if prev.is_whitespace() || prev == '/' {
+                    let l_end = trimmed[..cut - prev.len_utf8()].trim_end();
+                    if !l_end.trim_start().is_empty() {
+                        let new_len = l_end.len();
+                        title.truncate(new_len);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let simp = to_simplified_chinese(trimmed);
+    let cur_chars = trimmed.chars().count();
+    for m in CJK_COVER_TAILS {
+        let m_chars = m.chars().count();
+        if simp.ends_with(m) && cur_chars > m_chars {
+            if let Some((byte_idx, _)) = trimmed.char_indices().nth(cur_chars - m_chars) {
+                if let Some(prev) = trimmed[..byte_idx].chars().next_back() {
+                    if prev.is_whitespace() || prev == '/' {
+                        let l_end = trimmed[..byte_idx - prev.len_utf8()].trim_end();
+                        if !l_end.trim_start().is_empty() {
+                            let new_len = l_end.len();
+                            title.truncate(new_len);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 检查 (a, b) 哪一侧匹配已知艺人；返回 Some(true) 表示 a 为艺人（取 b 为歌名），Some(false) 表示 b 为艺人（取 a 为歌名）
@@ -1611,6 +1759,8 @@ fn split_title_with_separators(
     is_browser: bool,
     smtc_artist_norm: &str,
     allow_cover_soft_fallback: bool,
+    is_cover: bool,
+    prefer_left_title: bool,
 ) {
     let mut split_hit: Option<(&str, &str, bool)> = None;
     for sep in [" - ", " – ", " — "] {
@@ -1619,6 +1769,19 @@ fn split_title_with_separators(
             if !l.is_empty() && !r.is_empty() {
                 split_hit = Some((l, r, false));
                 break;
+            }
+        }
+    }
+    if split_hit.is_none() && is_browser {
+        // 兼容用小写 " l " 替代 "|" 的日韩/B站歌切标题（如 "時ノ雨、最終戦争 l Orangestar"）
+        if let Some((left, right)) = clean_title.split_once(" l ") {
+            let (l, r) = (left.trim(), right.trim());
+            if !l.is_empty()
+                && !r.is_empty()
+                && !right.contains(" l ")
+                && (is_cover || !l.is_ascii() || !r.is_ascii())
+            {
+                split_hit = Some((l, r, false));
             }
         }
     }
@@ -1641,16 +1804,26 @@ fn split_title_with_separators(
             match_existing_artist_pair(&l, &r, clean_artist, smtc_artist_norm)
         {
             *clean_title = if a_is_artist { r } else { l };
+            return;
         }
-        return;
+        // 翻唱搬运 UP 主名与曲目左右段均无关时，放行改取标题内真实歌名与原唱
+        if !(is_browser && is_cover) {
+            return;
+        }
     }
 
-    let (title_part, artist_part) = if is_browser && !is_underscore { (&r, &l) } else { (&l, &r) };
+    let left_is_title = !is_browser
+        || is_underscore
+        || prefer_left_title
+        || (l.contains(['(', '（']) && !r.contains(['(', '（']));
+    let (title_part, artist_part) = if left_is_title { (&l, &r) } else { (&r, &l) };
     let alt_a = clean_artist_or_keep(title_part);
     *clean_title = title_part.clone();
     *clean_artist = clean_artist_or_keep(artist_part);
     *artist_is_channel = false;
-    push_alt_pair(alt_pairs, artist_part, &alt_a, clean_title, clean_artist);
+    if !prefer_left_title {
+        push_alt_pair(alt_pairs, artist_part, &alt_a, clean_title, clean_artist);
+    }
     if is_browser && allow_cover_soft_fallback {
         push_soft_title_fallback(alt_pairs, title_part, clean_title, clean_artist, smtc_artist_norm);
         push_soft_title_fallback(alt_pairs, artist_part, clean_title, clean_artist, smtc_artist_norm);
@@ -1667,9 +1840,17 @@ fn clean_artist_or_keep(raw: &str) -> String {
 }
 
 pub fn clean_artist(artist: &str) -> String {
-    let trimmed = artist.trim();
+    let mut trimmed = artist.trim();
     if trimmed.is_empty() {
         return String::new();
+    }
+    for suf in [" 等人", " 等"] {
+        if let Some(prefix) = trimmed.strip_suffix(suf).map(str::trim_end) {
+            if !prefix.is_empty() {
+                trimmed = prefix;
+                break;
+            }
+        }
     }
     let lower = trimmed.to_lowercase();
     if EXACT_PLACEHOLDER_ARTISTS.contains(&lower.as_str())
@@ -1958,6 +2139,14 @@ fn split_collab_x_segments(part: &str) -> Vec<&str> {
     result
 }
 
+fn is_east_asian_script(c: char) -> bool {
+    is_cjk_ideograph(c)
+        || matches!(
+            c as u32,
+            0x3040..=0x30FF | 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F
+        )
+}
+
 fn split_simplified_artists(simp: &str) -> Vec<String> {
     fn push_unique(out: &mut Vec<String>, val: String) {
         if !out.iter().any(|e| e == &val) {
@@ -1971,10 +2160,44 @@ fn split_simplified_artists(simp: &str) -> Vec<String> {
             if !n.is_empty() {
                 push_unique(&mut out, n);
             }
-            if has_mixed_cjk_and_latin(part) {
-                let cjk: String = part.chars().filter(|&c| is_cjk_ideograph(c)).collect();
-                if cjk.chars().count() >= 2 {
-                    push_unique(&mut out, cjk);
+            if part.contains(['(', '（']) {
+                let outside = normalize_simplified_token(&strip_parenthetical(part));
+                if !outside.is_empty() {
+                    push_unique(&mut out, outside);
+                }
+                let mut i = 0usize;
+                while let Some(c) = part[i..].chars().next() {
+                    let next_i = i + c.len_utf8();
+                    if let Some(close) = match c { '(' => Some(')'), '（' => Some('）'), _ => None } {
+                        if let Some(rel) = part[next_i..].find(close) {
+                            let inner_raw = part[next_i..next_i + rel].trim();
+                            let inner_clean = strip_cjk_or_ascii_prefix(
+                                inner_raw,
+                                &["feat.", "feat ", "ft.", "ft ", "with "],
+                            )
+                            .unwrap_or(inner_raw);
+                            let inner_low = inner_clean.to_lowercase();
+                            if !matches!(inner_low.as_str(), "official" | "topic" | "vevo")
+                                && !is_browser_noise_tag_simp(&inner_low)
+                            {
+                                let inner_norm = normalize_simplified_token(inner_clean);
+                                if inner_norm.chars().count() >= 2 {
+                                    push_unique(&mut out, inner_norm);
+                                }
+                            }
+                            i = next_i + rel + close.len_utf8();
+                            continue;
+                        }
+                    }
+                    i = next_i;
+                }
+            }
+            let has_ea = part.chars().any(is_east_asian_script);
+            let has_latin = part.chars().any(|c| c.is_ascii_alphabetic());
+            if has_ea && has_latin {
+                let ea: String = part.chars().filter(|&c| is_east_asian_script(c)).collect();
+                if ea.chars().count() >= 2 {
+                    push_unique(&mut out, ea);
                 }
                 let latin = extract_latin_only_token(part);
                 if latin.len() >= 2 {
@@ -2622,5 +2845,146 @@ mod tests {
 
         assert!(matches!(to_simplified_chinese("Midnight City"), Cow::Borrowed("Midnight City")));
         assert_eq!(to_simplified_chinese("周杰倫"), "周杰伦");
+    }
+
+    #[test]
+    fn handles_bilibili_cover_clip_collections_and_multilingual_artists() {
+        // 括号后缀原唱 + 个人搬运 UP 主 + 全角竖线翻唱尾段
+        let q_suisei = build_track_query_for_app(
+            "chrome.exe",
+            "ビビデバ（星街すいせい原创曲） - 星街彗星｜토키노 메리 完整翻唱",
+            "猫屋町レン",
+            "",
+            160.0,
+        );
+        assert_eq!(q_suisei.clean_title, "ビビデバ");
+        assert_eq!(q_suisei.clean_artist, "星街すいせい");
+        assert!(score_candidate(&q_suisei, &cand("ビビデバ", "星街すいせい", 160.0)).unwrap_or(0) >= 90);
+        assert!(score_candidate(&q_suisei, &cand("ビビデバ", "星街彗星", 160.0)).unwrap_or(0) >= 90);
+
+        // 括号内《动漫/日剧/专辑》出处不得被误抽为歌名
+        for (raw, up, dur, exp_title, target) in [
+            (
+                "しるし（《文豪野犬》第四季ED） - Lucklife｜토키노 메리 完整翻唱",
+                "猫屋町レン",
+                236.0,
+                "しるし",
+                cand("しるし", "ラックライフ / Lucklife", 236.0),
+            ),
+            (
+                "白日（日剧《冤罪律师》主题曲） - King Gnu｜토키노 메리 完整翻唱",
+                "猫屋町レン",
+                271.0,
+                "白日",
+                cand("白日", "King Gnu", 271.0),
+            ),
+            (
+                "You (=I)（《RED PLANET》收录曲） - 脸红的思春期｜토키노 메리 完整翻唱",
+                "猫屋町レン",
+                166.0,
+                "You (=I)",
+                cand("You(=I)", "볼빨간사춘기", 166.0),
+            ),
+            (
+                "残酷な天使のテーゼ（EVA《新世纪福音战士》主题曲） - 高桥洋子｜토키노 메리 完整翻唱",
+                "猫屋町レン",
+                240.0,
+                "残酷な天使のテーゼ",
+                cand("残酷な天使のテーゼ", "高橋洋子", 240.0),
+            ),
+            (
+                "【韩】「APPETITE」《鸣潮 / 安娜 OST》/ 토키노 메리 (常乃メリ TOKINO MARY) Cover",
+                "Sumi_0v0",
+                175.0,
+                "APPETITE",
+                cand("APPETITE", "Wuthering Waves", 175.0),
+            ),
+        ] {
+            let q = build_track_query_for_app("chrome.exe", raw, up, "", dur);
+            assert_eq!(q.clean_title, exp_title, "{raw}");
+            assert!(score_candidate(&q, &target).unwrap_or(0) >= 60, "{raw} -> {:?}", q);
+        }
+
+        // 斜线 LIVE Cover 整段剥离、小写 l 分隔、前导感叹框、双向 歌手-歌名、双语括号艺名与"等"字
+        for (raw, up, dur, target, min_score) in [
+            (
+                "핑클 Fin.K.L - 화이트（白色 White）｜토키노 메리 完整翻唱",
+                "猫屋町レン",
+                214.0,
+                cand("화이트", "Fin.K.L", 214.0),
+                85,
+            ),
+            (
+                "크리스마스니까（因为是圣诞节） - 成始璄 等｜토키노 메리 完整翻唱",
+                "猫屋町レン",
+                220.0,
+                cand("크리스마스니까", "성시경", 220.0),
+                60,
+            ),
+            (
+                "Heartbreaker - G-DRAGON (权志龙)｜토키노 메리 完整翻唱",
+                "猫屋町レン",
+                206.0,
+                cand("Heartbreaker", "G-DRAGON", 206.0),
+                85,
+            ),
+            (
+                "紅蓮華 - LiSA / 토키노 메리 (常乃メリ TOKINO MARY) LIVE COVER",
+                "Sumi_0v0",
+                237.0,
+                cand("紅蓮華", "LiSA", 237.0),
+                90,
+            ),
+            (
+                "時ノ雨、最終戦争 l Orangestar / 토키노 메리 (常乃メリ TOKINO MARY) Cover",
+                "Sumi_0v0",
+                222.0,
+                cand("時ノ雨、最終戦争", "Orangestar", 222.0),
+                90,
+            ),
+            (
+                "【未公开Cover | 这个才是最强的】니요(Ne-Yo) - 소 식(So Sick) / 토키노 메리 (常乃メリ Tokino Mary) Cover",
+                "Sumi_0v0",
+                169.0,
+                cand("So Sick", "Ne-Yo", 169.0),
+                80,
+            ),
+            (
+                "딘(DEAN) - D(Half Moon) / 토키노 메리 (常乃メリ Tokino Mary) LIVE Cover",
+                "Sumi_0v0",
+                227.0,
+                cand("D (Half Moon)", "DEAN", 227.0),
+                90,
+            ),
+            (
+                "고양이 - 선우정아 (Feat. 아이유) / 토키노 메리 (常乃メリ Tokino Mary) LIVE Cover",
+                "Sumi_0v0",
+                193.0,
+                cand("고양이", "선우정아", 193.0),
+                90,
+            ),
+            (
+                "제제(Zeze) - 아이유(IU) / 토키노 메리 (常乃メリ Tokino Mary) LIVE Cover",
+                "Sumi_0v0",
+                188.0,
+                cand("제제", "IU", 188.0),
+                85,
+            ),
+            (
+                "ヨルシカ - 言って。/ 토키노 메리 (常乃メリ Tokino Mary) LIVE Cover",
+                "Sumi_0v0",
+                240.0,
+                cand("言って。", "ヨルシカ", 240.0),
+                90,
+            ),
+        ] {
+            let q = build_track_query_for_app("chrome.exe", raw, up, "", dur);
+            let s = score_candidate(&q, &target).unwrap_or(0);
+            assert!(s >= min_score, "{raw}: score={s} < {min_score}, q=({}, {}, {:?})", q.clean_title, q.clean_artist, q.alt_pairs);
+        }
+
+        // 不误伤含 cover 子串的英文歌名（如 Discover / Recover）
+        let q_disc = build_track_query_for_app("chrome.exe", "Daft Punk - Discovery / Discover", "Daft Punk", "", 210.0);
+        assert_eq!(q_disc.clean_title, "Discovery / Discover");
     }
 }
