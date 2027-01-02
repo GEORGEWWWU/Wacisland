@@ -392,8 +392,21 @@ fn clean_kw_title(raw: &str) -> Cow<'_, str> {
     Cow::Owned(stripped)
 }
 
+fn first_top_level_artist(raw: &str) -> &str {
+    let mut depth = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' | '（' => depth += 1,
+            ')' | '）' => depth = depth.saturating_sub(1),
+            '/' | ',' | '、' | '&' if depth == 0 => return raw[..idx].trim(),
+            _ => {}
+        }
+    }
+    raw.trim()
+}
+
 fn primary_artist_kw(raw: &str) -> Cow<'_, str> {
-    let first = raw.split(['/', ',', '、', '&']).next().map(str::trim).unwrap_or("");
+    let first = first_top_level_artist(raw);
     if !first.contains(['(', '（']) {
         return Cow::Borrowed(first);
     }
@@ -1647,6 +1660,11 @@ mod tests {
         );
         let iu_keys = search_keywords_cn(&q_iu);
         assert!(iu_keys.iter().any(|k| k == "love poem IU"), "{iu_keys:?}");
+
+        // 括号内含 "/" 的多语艺名不得在括号内部截断产生未闭合括号
+        assert_eq!(primary_artist_kw("IU (李知恩 / 아이유)"), "IU");
+        assert_eq!(primary_artist_kw("선우정아 (Feat. 아이유 / IU)"), "선우정아");
+        assert_eq!(primary_artist_kw("딘(DEAN) / 아이유(IU)"), "DEAN");
     }
 
     #[test]
