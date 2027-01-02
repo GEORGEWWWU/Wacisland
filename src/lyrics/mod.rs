@@ -254,6 +254,7 @@ struct CacheKey {
     want_wbw: bool,
     title: String,
     artist: String,
+    lyric_hint: String,
     duration_bucket: u32,
 }
 
@@ -277,12 +278,19 @@ impl CacheKey {
                     manual_source,
                     LyricSource::Kugou | LyricSource::Kuwo | LyricSource::LrcLib
                 ));
+        let artist = query.cache_artist_key().to_string();
+        let lyric_hint = if artist.is_empty() {
+            query.lyric_hint().to_string()
+        } else {
+            String::new()
+        };
         Self {
             mode,
             manual_source,
             want_wbw,
             title: query.cache_title_key().to_string(),
-            artist: query.cache_artist_key().to_string(),
+            artist,
+            lyric_hint,
             duration_bucket: (query.duration_secs / 2.0).round().max(0.0) as u32,
         }
     }
@@ -1277,6 +1285,7 @@ mod tests {
             duration_secs: Some(200.0),
             matched_title: "Song".into(),
             matched_artist: "Artist".into(),
+            lyric_hint_matched: false,
         }
     }
 
@@ -1436,6 +1445,7 @@ mod tests {
                 want_wbw: false,
                 title: format!("song{i}"),
                 artist: "artist".into(),
+                lyric_hint: String::new(),
                 duration_bucket: 100,
             };
             negative_cache_insert(&mut neg, key, t0);

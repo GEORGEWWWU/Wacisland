@@ -128,9 +128,17 @@ pub struct TrackQuery {
     pub(crate) primary_cache: CachedPairQuery,
     pub(crate) alt_caches: Vec<CachedPairQuery>,
     pub(crate) norm_album: String,
+    pub(crate) lyric_hint_norm: String,
 }
 
 impl TrackQuery {
+    pub(crate) fn has_lyric_hint(&self) -> bool {
+        !self.lyric_hint_norm.is_empty()
+    }
+
+    pub(crate) fn lyric_hint(&self) -> &str {
+        &self.lyric_hint_norm
+    }
     pub(crate) fn cache_title_key(&self) -> &str {
         &self.primary_cache.norm_title
     }
@@ -544,6 +552,7 @@ pub(crate) fn build_track_query_inner(
         String::new()
     };
     let mut alt_pairs: Vec<(String, String)> = Vec::new();
+    let mut raw_lyric_hint = String::new();
 
     if is_browser {
         let left_has_source_paren = has_left_side_source_paren(&clean_title);
@@ -556,9 +565,10 @@ pub(crate) fn build_track_query_inner(
             !has_explicit_original && (cover_ann.is_cover || !has_trusted_smtc);
 
         let mut extracted_via_brackets = false;
-        if let Some((quoted_title, maybe_artist, prefix_was_descriptive, prefix_raw)) =
+        if let Some((quoted_title, maybe_artist, prefix_was_descriptive, prefix_raw, hint_raw)) =
             extract_quoted_song_title(&clean_title)
         {
+            raw_lyric_hint = hint_raw;
             let prefix_mentions_uploader = !clean_artist.is_empty()
                 && prefix_was_descriptive
                 && prefix_raw.contains(&clean_artist);
@@ -707,6 +717,15 @@ pub(crate) fn build_track_query_inner(
         alt_caches.push(CachedPairQuery::build(t, a));
     }
     let norm_album = normalize_token(album.trim());
+    let lyric_hint_norm = if is_browser && !raw_lyric_hint.is_empty() {
+        extract_lyric_hint_norm(
+            &raw_lyric_hint,
+            &primary_cache.norm_title,
+            &primary_cache.norm_artist,
+        )
+    } else {
+        String::new()
+    };
 
     TrackQuery {
         clean_title,
@@ -718,6 +737,7 @@ pub(crate) fn build_track_query_inner(
         primary_cache,
         alt_caches,
         norm_album,
+        lyric_hint_norm,
     }
 }
 
@@ -888,7 +908,7 @@ fn is_media_source_book_title(inner: &str) -> bool {
             .any(|s| simp.ends_with(s))
 }
 
-fn extract_quoted_song_title(title: &str) -> Option<(String, Option<String>, bool, String)> {
+fn extract_quoted_song_title(title: &str) -> Option<(String, Option<String>, bool, String, String)> {
     for (open, close) in [('《', '》'), ('〈', '〉'), ('「', '」'), ('『', '』')] {
         let mut search_from = 0usize;
         while let Some(rel_start) = title[search_from..].find(open) {
@@ -904,18 +924,219 @@ fn extract_quoted_song_title(title: &str) -> Option<(String, Option<String>, boo
                 && (is_inside_parens(title, start) || is_media_source_book_title(inner));
             if !skip_source_ref && (1..=40).contains(&char_len) && !is_browser_noise_tag(inner) {
                 let prefix = title[..start].trim();
-                let (maybe_artist, was_descriptive) = extract_artist_before_quote(prefix);
+                let suffix = title[end + close.len_utf8()..].trim();
+                let (mut maybe_artist, was_descriptive) = extract_artist_before_quote(prefix);
+                let mut hint_tail = suffix;
+                if maybe_artist.is_none() {
+                    if let Some((after_artist, rest_after)) = extract_artist_after_quote(suffix) {
+                        maybe_artist = Some(after_artist);
+                        hint_tail = rest_after;
+                    }
+                }
+                let hint_raw = if !hint_tail.is_empty() {
+                    hint_tail.to_string()
+                } else if was_descriptive {
+                    prefix.to_string()
+                } else {
+                    String::new()
+                };
                 return Some((
                     inner.to_string(),
                     maybe_artist,
                     was_descriptive,
                     prefix.to_string(),
+                    hint_raw,
                 ));
             }
             search_from = end + close.len_utf8();
         }
     }
     None
+}
+
+/// 从书名号/引号歌名后的显式分隔段抽取后置歌手（如 `《海阔天空》- BEYOND -‘原谅我...’`、`「Lemon」/ 米津玄師`）
+fn extract_artist_after_quote(suffix: &str) -> Option<(String, &str)> {
+    let s = suffix.trim_start();
+    let after_sep = if let Some(rest) = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('–'))
+        .or_else(|| s.strip_prefix('—'))
+        .or_else(|| s.strip_prefix('｜'))
+        .or_else(|| s.strip_prefix('丨'))
+        .or_else(|| s.strip_prefix('|'))
+        .or_else(|| s.strip_prefix('/'))
+    {
+        rest.trim_start()
+    } else if s.len() > 3
+        && s.as_bytes()[..2].eq_ignore_ascii_case(b"by")
+        && s.as_bytes()[2].is_ascii_whitespace()
+    {
+        s[3..].trim_start()
+    } else {
+        return None;
+    };
+    if after_sep.is_empty()
+        || after_sep.starts_with(['‘', '’', '“', '”', '"', '\'', '「', '『', '《'])
+    {
+        return None;
+    }
+
+    let cut = after_sep
+        .char_indices()
+        .find_map(|(i, c)| match c {
+            '｜' | '丨' | '|' | '/' | '‘' | '“' | '「' | '『' | '《' => Some(i),
+            '-' | '–' | '—' if i > 0 => {
+                let prev_ws = after_sep[..i].chars().next_back().is_some_and(char::is_whitespace);
+                let next_quote = after_sep[i + c.len_utf8()..]
+                    .trim_start()
+                    .starts_with(['‘', '“', '"', '\'', '「', '『', '《']);
+                (prev_ws || next_quote).then_some(i)
+            }
+            _ => None,
+        })
+        .unwrap_or(after_sep.len());
+
+    let seg = after_sep[..cut].trim();
+    let rest = after_sep[cut..].trim();
+    let char_len = seg.chars().count();
+    if !(1..=20).contains(&char_len)
+        || seg.chars().any(|c| matches!(c, '~' | '～' | '！' | '!' | '？' | '?' | '，' | '。' | '…'))
+    {
+        return None;
+    }
+    let simp = to_simplified_chinese(seg).to_lowercase();
+    if is_browser_noise_tag_simp(&simp)
+        || is_likely_media_channel_simp(&simp)
+        || looks_like_event_or_show_segment_simp(&simp)
+        || looks_like_descriptive_prefix_simp(seg, &simp)
+        || has_cover_or_orig_signal(seg)
+    {
+        return None;
+    }
+    // 排除长句歌词（无合作分隔符时汉字超过 6 字的片段不当作后置歌手）
+    if !has_collab_separator(seg) && simp.chars().filter(|&c| is_cjk_ideograph(c)).count() > 6 {
+        return None;
+    }
+    Some((seg.to_string(), rest))
+}
+
+/// 从引号外副标题抽取正规化歌词线索（用于无歌手同名歌曲的歌词正文消歧，如 Beyond vs 信乐团/张惠妹《海阔天空》）
+fn extract_lyric_hint_norm(raw: &str, title_norm: &str, artist_norm: &str) -> String {
+    const NON_LYRIC_HINT_KEYWORDS: &[&str] = &[
+        "单曲循环", "开口跪", "百万", "翻唱", "弹唱", "清唱", "纯享", "完整", "正式版",
+        "无损", "音质", "修复", "高燃", "泪目", "神级", "宝藏", "推荐", "必听", "太好听",
+        "好听到", "原唱", "现场", "直拍", "直播", "合集", "盘点", "剪辑", "混剪", "动态歌词",
+        "第一次", "豪庭", "bgm", "cover", "live", "mv", "ost", "feat", "ft.",
+    ];
+
+    for part in raw.split(['｜', '丨', '|']) {
+        let mut s = part.trim();
+        loop {
+            let trimmed = s
+                .trim_matches(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '-' | '–' | '—' | '/' | ':' | '：' | '‘' | '’' | '“' | '”' | '"' | '\''
+                                | '「' | '」' | '『' | '』' | '~' | '～' | '！' | '!' | '。' | '…'
+                                | '♪' | '♫' | '🎵' | '🎶'
+                        )
+                });
+            if trimmed.len() == s.len() {
+                break;
+            }
+            s = trimmed;
+        }
+        if s.is_empty() {
+            continue;
+        }
+        let simp = to_simplified_chinese(s).to_lowercase();
+        if is_browser_noise_tag_simp(&simp)
+            || is_likely_media_channel_simp(&simp)
+            || looks_like_event_or_show_segment_simp(&simp)
+            || simp.ends_with('版')
+            || NON_SONG_SLICE_KEYWORDS.iter().any(|k| simp.contains(k))
+            || NON_LYRIC_HINT_KEYWORDS.iter().any(|k| simp.contains(k))
+        {
+            continue;
+        }
+        let norm = normalize_simplified_token(&simp);
+        let char_len = norm.chars().count();
+        let has_ea = norm.chars().any(is_east_asian_script);
+        let len_ok = if has_ea {
+            (5..=32).contains(&char_len)
+        } else {
+            s.contains(char::is_whitespace) && (10..=48).contains(&char_len)
+        };
+        if !len_ok
+            || norm == title_norm
+            || (!artist_norm.is_empty() && (norm == artist_norm || artist_norm.contains(&norm)))
+        {
+            continue;
+        }
+        return norm;
+    }
+    String::new()
+}
+
+/// 利用标题残留歌词线索对候选歌词正文进行文本实证加减分，解决无歌手同名曲误配。
+pub(crate) fn score_lyric_hint(query: &TrackQuery, lines: &[crate::lyrics::lrc::LyricLine]) -> i32 {
+    let hint = query.lyric_hint();
+    if hint.is_empty() {
+        return 0;
+    }
+    let has_ea = hint.chars().any(is_east_asian_script);
+    let char_len = hint.chars().count();
+    let (head_sub, tail_sub) = if has_ea && char_len >= 8 {
+        let head_end = hint.char_indices().nth(6).map_or(hint.len(), |(i, _)| i);
+        let tail_start = hint.char_indices().nth(char_len - 6).map_or(0, |(i, _)| i);
+        (&hint[..head_end], &hint[tail_start..])
+    } else {
+        ("", "")
+    };
+
+    let mut prev_norm = String::new();
+    let mut pair_buf = String::new();
+    let mut partial_hit = false;
+
+    for line in lines {
+        if crate::lyrics::lrc::is_credit_line(&line.text) {
+            continue;
+        }
+        let cur_norm = normalize_simplified_token(&to_simplified_chinese(&line.text));
+        if cur_norm.is_empty() {
+            continue;
+        }
+        if cur_norm.contains(hint) {
+            return 36;
+        }
+        pair_buf.clear();
+        if !prev_norm.is_empty() {
+            pair_buf.push_str(&prev_norm);
+            pair_buf.push_str(&cur_norm);
+            if pair_buf.contains(hint) {
+                return 36;
+            }
+        }
+        if !partial_hit
+            && !head_sub.is_empty()
+            && (cur_norm.contains(head_sub)
+                || cur_norm.contains(tail_sub)
+                || pair_buf.contains(head_sub)
+                || pair_buf.contains(tail_sub))
+        {
+            partial_hit = true;
+        }
+        prev_norm = cur_norm;
+    }
+
+    if partial_hit {
+        26
+    } else if query.primary_cache.artist_tokens.is_empty() {
+        -30
+    } else {
+        0
+    }
 }
 
 fn extract_artist_before_quote(prefix: &str) -> (Option<String>, bool) {
@@ -2081,6 +2302,10 @@ fn score_candidate_pair(
         return None;
     };
 
+    let relax_hint_dur = query.is_browser
+        && query.has_lyric_hint()
+        && want_artists.is_empty()
+        && title_score >= 30;
     let duration_score = match (query.duration_secs > 1.0, cand.duration_secs) {
         (true, Some(cd)) if cd > 1.0 => {
             let diff = (cd - query.duration_secs).abs();
@@ -2088,7 +2313,7 @@ fn score_candidate_pair(
                 return None;
             }
             if query.is_browser {
-                if diff <= 2.0 {
+                let raw_dur = if diff <= 2.0 {
                     30
                 } else if diff <= 5.0 {
                     24
@@ -2100,6 +2325,12 @@ fn score_candidate_pair(
                     -12
                 } else {
                     -30
+                };
+                // 带歌词线索的无歌手同名曲在进入歌词正文核验前，不因剪辑时差提前淘汰真正原唱
+                if relax_hint_dur && diff <= 90.0 {
+                    raw_dur.max(-18)
+                } else {
+                    raw_dur
                 }
             } else if diff <= 1.0 {
                 30
@@ -3114,5 +3345,73 @@ mod tests {
         let tokens = split_simplified_artists("선우정아 (Feat. 아이유)");
         assert!(tokens.iter().any(|t| t == "선우정아") && tokens.iter().any(|t| t == "아이유"));
         assert!(!tokens.iter().any(|t| t == "선우정아아이유"), "{tokens:?}");
+    }
+
+    #[test]
+    fn extracts_post_quote_artist_and_disambiguates_homonym_via_lyric_hint() {
+        let mk_line = |t: f64, s: &str| crate::lyrics::lrc::LyricLine {
+            time_secs: t,
+            text: s.to_string(),
+            explicit_interlude_after: false,
+            words: Vec::new(),
+            translation: None,
+        };
+
+        // 真实案例 1：无歌手同名曲《海阔天空》带副歌歌词线索，且剪辑时长(275s)比 Beyond(326s) 短 51s、离信乐团/张惠妹(279s) 更近
+        let q = build_track_query_for_app(
+            "chrome.exe",
+            "『海阔天空』 原谅我这一生不羁放纵爱自由~",
+            "",
+            "",
+            275.0,
+        );
+        assert_eq!(q.clean_title, "海阔天空");
+        assert!(q.clean_artist.is_empty());
+        assert_eq!(q.lyric_hint(), "原谅我这一生不羁放纵爱自由");
+
+        let beyond_meta = CandidateMeta { title: "海阔天空".into(), artist: "Beyond".into(), album: String::new(), duration_secs: Some(326.0) };
+        let shin_meta = CandidateMeta { title: "海阔天空".into(), artist: "信乐团".into(), album: String::new(), duration_secs: Some(280.0) };
+        let amei_meta = CandidateMeta { title: "海阔天空".into(), artist: "张惠妹".into(), album: String::new(), duration_secs: Some(279.0) };
+
+        let s_beyond_meta = score_candidate(&q, &beyond_meta).expect("Beyond must survive candidate pre-score");
+        let s_shin_meta = score_candidate(&q, &shin_meta).unwrap();
+        let s_amei_meta = score_candidate(&q, &amei_meta).unwrap();
+
+        // 跨行拆分也应精确命中 Beyond 副歌，并压倒未命中的信乐团/张惠妹
+        let beyond_lines = vec![
+            mk_line(60.0, "原谅我这一生"),
+            mk_line(64.0, "不羁放纵爱自由"),
+        ];
+        let shin_lines = vec![mk_line(10.0, "我曾怀疑我 走在沙漠中")];
+        let amei_lines = vec![mk_line(10.0, "到了这个时候 还说什么")];
+
+        let beyond_total = s_beyond_meta + score_lyric_hint(&q, &beyond_lines);
+        let shin_total = s_shin_meta + score_lyric_hint(&q, &shin_lines);
+        let amei_total = s_amei_meta + score_lyric_hint(&q, &amei_lines);
+        assert!(beyond_total > shin_total + 20 && beyond_total > amei_total + 20, "beyond={beyond_total} shin={shin_total} amei={amei_total}");
+
+        // 真实案例 2：书名号后置歌手 + 引号歌词线索
+        let q2 = build_track_query_for_app(
+            "chrome.exe",
+            "【𝐇𝐢-𝐑𝐞𝐬无损音质】｜《海阔天空》- BEYOND -‘原谅我这一生不羁放纵爱自由’",
+            "",
+            "",
+            326.0,
+        );
+        assert_eq!(q2.clean_title, "海阔天空");
+        assert_eq!(q2.clean_artist, "BEYOND");
+        assert_eq!(q2.lyric_hint(), "原谅我这一生不羁放纵爱自由");
+
+        // 常见后置歌手格式与长句防误判
+        let q3 = build_track_query_for_app("chrome.exe", "《晴天》- 周杰伦", "", "", 269.0);
+        assert_eq!((q3.clean_title.as_str(), q3.clean_artist.as_str()), ("晴天", "周杰伦"));
+        let q4 = build_track_query_for_app("chrome.exe", "《海阔天空》- 原谅我这一生不羁放纵爱自由", "", "", 326.0);
+        assert_eq!((q4.clean_title.as_str(), q4.clean_artist.as_str()), ("海阔天空", ""));
+        assert_eq!(q4.lyric_hint(), "原谅我这一生不羁放纵爱自由");
+
+        // 回归防线：非歌词感叹副标题不误抽为歌词线索
+        let q5 = build_track_query_for_app("chrome.exe", "【阿梓歌】 Beyond《海阔天空》！！！第一次但是豪庭版！", "", "", 326.0);
+        assert_eq!((q5.clean_title.as_str(), q5.clean_artist.as_str()), ("海阔天空", "Beyond"));
+        assert!(!q5.has_lyric_hint(), "unexpected hint: {}", q5.lyric_hint());
     }
 }
