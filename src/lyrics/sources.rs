@@ -372,6 +372,67 @@ pub fn fetch_from_source(
     }
 }
 
+fn clean_kw_title(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if !trimmed.contains(['(', '（', '[', '【', '《']) {
+        return Cow::Borrowed(trimmed);
+    }
+    let stripped = strip_search_noise(trimmed);
+    if stripped.is_empty()
+        || (stripped.chars().count() < 2 && !stripped.chars().any(crate::lyrics::scoring::is_cjk_ideograph))
+    {
+        // 剥离括号后只剩单字母（如 "D(Half Moon)" -> "D"）时保留括号正文并展开为空格
+        let expanded: String = trimmed
+            .chars()
+            .map(|c| if matches!(c, '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】') { ' ' } else { c })
+            .collect();
+        let compact = expanded.split_whitespace().collect::<Vec<_>>().join(" ");
+        return if compact.is_empty() { Cow::Borrowed(trimmed) } else { Cow::Owned(compact) };
+    }
+    Cow::Owned(stripped)
+}
+
+fn first_top_level_artist(raw: &str) -> &str {
+    let mut depth = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' | '（' => depth += 1,
+            ')' | '）' => depth = depth.saturating_sub(1),
+            '/' | ',' | '、' | '&' if depth == 0 => return raw[..idx].trim(),
+            _ => {}
+        }
+    }
+    raw.trim()
+}
+
+fn primary_artist_kw(raw: &str) -> Cow<'_, str> {
+    let first = first_top_level_artist(raw);
+    if !first.contains(['(', '（']) {
+        return Cow::Borrowed(first);
+    }
+    let outside = strip_search_noise(first);
+    if outside.chars().count() >= 2 {
+        return Cow::Owned(outside);
+    }
+    // 括号外仅 1 字（如 "딘(DEAN)"、"린(LYn)"）时优先使用括号内双语艺名用于检索
+    if let Some((open_idx, close)) = first.char_indices().find_map(|(i, c)| match c {
+        '(' => Some((i + 1, ')')),
+        '（' => Some((i + c.len_utf8(), '）')),
+        _ => None,
+    }) {
+        if let Some(rel) = first[open_idx..].find(close) {
+            let inner = first[open_idx..open_idx + rel].trim();
+            if inner.chars().count() >= 2 {
+                let low = inner.to_ascii_lowercase();
+                if !low.starts_with("feat") && !low.starts_with("ft.") && !low.starts_with("with ") {
+                    return Cow::Owned(inner.to_string());
+                }
+            }
+        }
+    }
+    if outside.is_empty() { Cow::Borrowed(first) } else { Cow::Owned(outside) }
+}
+
 fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
     fn push_unique(keys: &mut Vec<String>, kw: &str) {
         let trimmed = kw.trim();
@@ -382,21 +443,10 @@ fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
             keys.push(trimmed.to_string());
         }
     }
-    fn clean_kw_title(raw: &str) -> Cow<'_, str> {
-        let trimmed = raw.trim();
-        if !trimmed.contains(['(', '（', '[', '【', '《']) {
-            return Cow::Borrowed(trimmed);
-        }
-        let stripped = strip_search_noise(trimmed);
-        if stripped.is_empty() { Cow::Borrowed(trimmed) } else { Cow::Owned(stripped) }
-    }
-    fn primary_artist_of(raw: &str) -> &str {
-        raw.split(['/', ',', '、', '&']).next().map(str::trim).unwrap_or("")
-    }
 
     let mut keys: Vec<String> = Vec::with_capacity(4);
     let title_cn = clean_kw_title(query.simplified_title());
-    let artist_cn = primary_artist_of(query.simplified_artist());
+    let artist_cn = primary_artist_kw(query.simplified_artist());
 
     if !title_cn.is_empty() {
         if !artist_cn.is_empty() && !query.artist_is_channel {
@@ -411,7 +461,7 @@ fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
             if keys.len() >= 4 {
                 return keys;
             }
-            let alt_a = primary_artist_of(alt_a_raw);
+            let alt_a = primary_artist_kw(alt_a_raw);
             if (!alt_a.is_empty()) != want_artist {
                 continue;
             }
@@ -434,7 +484,7 @@ fn search_keywords_cn(query: &TrackQuery) -> Vec<String> {
             if keys.len() >= 4 {
                 break;
             }
-            if !primary_artist_of(alt_a_raw).is_empty() {
+            if !primary_artist_kw(alt_a_raw).is_empty() {
                 let alt_t = clean_kw_title(alt_t_raw);
                 if !alt_t.is_empty() {
                     push_unique(&mut keys, &alt_t);
@@ -990,45 +1040,51 @@ fn build_lrclib_search_paths(query: &TrackQuery) -> Vec<String> {
         }
     }
 
-    let use_strict = !query.clean_artist.is_empty() && !query.artist_is_channel;
+    let clean_t = clean_kw_title(&query.clean_title);
+    let clean_a = primary_artist_kw(&query.clean_artist);
+    let use_strict = !clean_a.is_empty() && !query.artist_is_channel;
     if use_strict {
-        push_unique(&mut paths, format!("/api/search?track_name={}&artist_name={}", url_encode(&query.clean_title), url_encode(&query.clean_artist)));
-    } else if !query.clean_title.is_empty() {
-        push_unique(&mut paths, format!("/api/search?q={}", url_encode(&query.clean_title)));
+        push_unique(&mut paths, format!("/api/search?track_name={}&artist_name={}", url_encode(&clean_t), url_encode(&clean_a)));
+    } else if !clean_t.is_empty() {
+        push_unique(&mut paths, format!("/api/search?q={}", url_encode(&clean_t)));
     }
 
     for want_artist in [true, false] {
         for (alt_t, alt_a) in &query.alt_pairs {
             if paths.len() >= 5 { return paths; }
-            if !alt_t.is_empty() && (!alt_a.is_empty()) == want_artist {
+            let ct = clean_kw_title(alt_t);
+            let ca = primary_artist_kw(alt_a);
+            if !ct.is_empty() && (!ca.is_empty()) == want_artist {
                 let p = if want_artist {
-                    format!("/api/search?track_name={}&artist_name={}", url_encode(alt_t), url_encode(alt_a))
+                    format!("/api/search?track_name={}&artist_name={}", url_encode(&ct), url_encode(&ca))
                 } else {
-                    format!("/api/search?q={}", url_encode(alt_t))
+                    format!("/api/search?q={}", url_encode(&ct))
                 };
                 push_unique(&mut paths, p);
             }
         }
     }
 
-    if paths.len() < 5 && use_strict && !query.clean_title.is_empty() {
-        push_unique(&mut paths, format!("/api/search?q={}", url_encode(&query.clean_title)));
+    if paths.len() < 5 && use_strict && !clean_t.is_empty() {
+        push_unique(&mut paths, format!("/api/search?q={}", url_encode(&clean_t)));
     }
     for (alt_t, alt_a) in &query.alt_pairs {
         if paths.len() >= 5 { return paths; }
-        if !alt_t.is_empty() && !alt_a.is_empty() {
-            push_unique(&mut paths, format!("/api/search?q={}", url_encode(alt_t)));
+        let ct = clean_kw_title(alt_t);
+        if !ct.is_empty() && !alt_a.is_empty() {
+            push_unique(&mut paths, format!("/api/search?q={}", url_encode(&ct)));
         }
     }
 
-    let simp_title = query.simplified_title();
-    if paths.len() < 5 && !simp_title.is_empty() && simp_title != query.clean_title {
-        push_unique(&mut paths, format!("/api/search?q={}", url_encode(simp_title)));
+    let simp_title = clean_kw_title(query.simplified_title());
+    if paths.len() < 5 && !simp_title.is_empty() && simp_title != clean_t {
+        push_unique(&mut paths, format!("/api/search?q={}", url_encode(&simp_title)));
     }
     for (alt_simp_t, _) in query.alt_simplified_pairs() {
         if paths.len() >= 5 { break; }
-        if !alt_simp_t.is_empty() {
-            push_unique(&mut paths, format!("/api/search?q={}", url_encode(alt_simp_t)));
+        let ct = clean_kw_title(alt_simp_t);
+        if !ct.is_empty() {
+            push_unique(&mut paths, format!("/api/search?q={}", url_encode(&ct)));
         }
     }
 
@@ -1581,6 +1637,34 @@ mod tests {
             let paths = build_lrclib_search_paths(&q);
             assert!(paths.len() <= 5 && paths.iter().any(|p| p == "/api/search?q=%E5%91%A8%E6%97%8B"), "{raw_title}: {paths:?}");
         }
+
+        // 双语括号艺名与短主干括号歌名（如 "딘(DEAN) - D(Half Moon)"、"love poem（情诗） - IU (李知恩)"）
+        let q_dean = crate::lyrics::scoring::build_track_query_for_app(
+            "chrome.exe",
+            "딘(DEAN) - D(Half Moon) / 토키노 메리 (常乃メリ Tokino Mary) LIVE Cover",
+            "Sumi_0v0",
+            "",
+            227.0,
+        );
+        let dean_keys = search_keywords_cn(&q_dean);
+        assert!(dean_keys.iter().any(|k| k == "D Half Moon DEAN"), "{dean_keys:?}");
+        let dean_paths = build_lrclib_search_paths(&q_dean);
+        assert!(dean_paths.iter().any(|p| p == "/api/search?track_name=D%20Half%20Moon&artist_name=DEAN"), "{dean_paths:?}");
+
+        let q_iu = crate::lyrics::scoring::build_track_query_for_app(
+            "chrome.exe",
+            "love poem（情诗） - IU (李知恩)｜토키노 메리 完整翻唱",
+            "猫屋町レン",
+            "",
+            248.0,
+        );
+        let iu_keys = search_keywords_cn(&q_iu);
+        assert!(iu_keys.iter().any(|k| k == "love poem IU"), "{iu_keys:?}");
+
+        // 括号内含 "/" 的多语艺名不得在括号内部截断产生未闭合括号
+        assert_eq!(primary_artist_kw("IU (李知恩 / 아이유)"), "IU");
+        assert_eq!(primary_artist_kw("선우정아 (Feat. 아이유 / IU)"), "선우정아");
+        assert_eq!(primary_artist_kw("딘(DEAN) / 아이유(IU)"), "DEAN");
     }
 
     #[test]
