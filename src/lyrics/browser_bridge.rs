@@ -37,6 +37,7 @@ const MAX_DURATION_SECS: f64 = 7.0 * 86400.0;
 const MAX_PAGE_LYRICS: usize = 256;
 const MAX_TRACKED_TABS: usize = 6;
 const MAX_VOCAL_FRAMES_PER_EVENT: usize = 40;
+const SEEK_AUDIO_DROP_MS: u64 = 450;
 
 const EXT_MANIFEST_JSON: &str = include_str!("../../assets/browser_extension/manifest.json");
 const EXT_CONTENT_JS: &str = include_str!("../../assets/browser_extension/content.js");
@@ -52,6 +53,7 @@ pub struct BridgeTimelineSample {
     pub received_at: Instant,
     pub tab_id: Option<u64>,
     pub seeking: bool,
+    pub buffering: bool,
     pub seek_seq: u64,
     pub captured_at_ms: u64,
     pub current_time: f64,
@@ -67,6 +69,7 @@ pub struct BrowserBridgeSnapshot {
     pub tab_id: Option<u64>,
     pub pinned: bool,
     pub seeking: bool,
+    pub buffering: bool,
     pub seek_seq: u64,
     pub has_tab_audio: bool,
     pub captured_at_ms: u64,
@@ -98,6 +101,7 @@ impl BrowserBridgeSnapshot {
             received_at: self.received_at,
             tab_id: self.tab_id,
             seeking: self.seeking,
+            buffering: self.buffering,
             seek_seq: self.seek_seq,
             captured_at_ms: self.captured_at_ms,
             current_time: self.current_time,
@@ -127,6 +131,7 @@ struct BridgeSharedState {
     tab_vocal_updated_at: Option<Instant>,
     tab_audio_track_key: String,
     tab_audio_seek_seq: u64,
+    tab_audio_drop_until_ms: u64,
 }
 
 enum ParsedBridgeEvent {
@@ -436,6 +441,8 @@ fn clear_tab_vocal_state(state: &mut BridgeSharedState) {
     state.tab_vocal_tab_id = None;
     state.tab_vocal_updated_at = None;
     state.tab_audio_track_key.clear();
+    state.tab_audio_seek_seq = 0;
+    state.tab_audio_drop_until_ms = 0;
 }
 
 fn ingest_bridge_event(state: &mut BridgeSharedState, ev: ParsedBridgeEvent) {
@@ -467,26 +474,41 @@ fn ingest_bridge_event(state: &mut BridgeSharedState, ev: ParsedBridgeEvent) {
             }
         }
         ParsedBridgeEvent::Snapshot { mut snapshot, page_lyrics_provided, vocal_frames } => {
-            // 切歌、切换标签页或拖动进度条时自动清空单标签页音频环形缓冲，杜绝跨歌/跨页污染
+            // 切歌、切换标签页、拖动进度条或缓冲/暂停时清空旧音频缓冲并屏蔽残帧，杜绝跨位置污染
             let audio_key = format!("{:?}|{}|{}", snapshot.tab_id, snapshot.media_uid.as_deref().unwrap_or(""), snapshot.title);
             if snapshot.has_tab_audio {
-                if state.tab_vocal_tab_id != snapshot.tab_id
-                    || audio_key != state.tab_audio_track_key
-                    || snapshot.seeking
-                    || snapshot.seek_seq != state.tab_audio_seek_seq
-                {
+                let first_bind = state.tab_vocal_tab_id.is_none();
+                let tab_or_track_changed = state.tab_vocal_tab_id != snapshot.tab_id || audio_key != state.tab_audio_track_key;
+                let seek_changed = snapshot.seeking || (!first_bind && snapshot.seek_seq != state.tab_audio_seek_seq);
+                let interrupted = (!first_bind && tab_or_track_changed) || seek_changed || snapshot.paused || snapshot.buffering;
+                if first_bind || interrupted {
                     state.tab_vocal_ring.clear();
+                    state.tab_vocal_updated_at = None;
                     state.tab_vocal_tab_id = snapshot.tab_id;
                     state.tab_audio_track_key = audio_key;
                     state.tab_audio_seek_seq = snapshot.seek_seq;
                 }
-                if !vocal_frames.is_empty() && !snapshot.seeking {
-                    state.tab_vocal_updated_at = Some(snapshot.received_at);
+                if interrupted {
+                    if snapshot.captured_at_ms > 0 && (tab_or_track_changed || seek_changed || snapshot.buffering) {
+                        state.tab_audio_drop_until_ms = state
+                            .tab_audio_drop_until_ms
+                            .max(snapshot.captured_at_ms.saturating_add(SEEK_AUDIO_DROP_MS));
+                    }
+                } else if !vocal_frames.is_empty() {
+                    let drop_until = state.tab_audio_drop_until_ms;
+                    let mut pushed = false;
                     for frame in vocal_frames {
+                        if frame.timestamp_ms < drop_until {
+                            continue;
+                        }
                         if state.tab_vocal_ring.len() >= VOCAL_RING_CAPACITY {
                             state.tab_vocal_ring.pop_front();
                         }
                         state.tab_vocal_ring.push_back(frame);
+                        pushed = true;
+                    }
+                    if pushed {
+                        state.tab_vocal_updated_at = Some(snapshot.received_at);
                     }
                 }
             } else if snapshot.pinned || (state.tab_vocal_tab_id.is_some() && state.tab_vocal_tab_id == snapshot.tab_id) {
@@ -671,6 +693,7 @@ struct RawBridgeEvent {
     #[serde(default)] tab_id: Option<u64>,
     #[serde(default)] pinned: bool,
     #[serde(default)] seeking: bool,
+    #[serde(default)] buffering: bool,
     #[serde(default)] seek_seq: u64,
     #[serde(default)] has_tab_audio: bool,
     #[serde(default)] captured_at_ms: Option<u64>,
@@ -769,6 +792,7 @@ fn parse_bridge_event_json(body: &[u8]) -> Result<ParsedBridgeEvent, ()> {
         tab_id: raw.tab_id,
         pinned: raw.pinned,
         seeking: raw.seeking,
+        buffering: raw.buffering,
         seek_seq: raw.seek_seq,
         has_tab_audio: raw.has_tab_audio,
         captured_at_ms: raw.captured_at_ms.unwrap_or(0),
@@ -1101,6 +1125,24 @@ mod tests {
         ingest_bridge_event(&mut st, hb);
         let tab20 = st.tabs.iter().find(|t| t.tab_id == Some(20)).unwrap();
         assert_eq!(tab20.page_lyrics.len(), 1);
+
+        // seeked 同包携带的旧音频帧及 450ms 冷却窗内残帧不得回灌，缓冲结束且越过冷却窗后恢复写入
+        let seek_ev = parse_bridge_event_json(
+            br#"{"tabId":20,"pinned":true,"hasTabAudio":true,"url":"https://music.youtube.com/watch?v=dQw4w9WgXcQ","videoId":"dQw4w9WgXcQ","domain":"music.youtube.com","title":"Song B","currentTime":80.0,"duration":210.0,"seekSeq":1,"capturedAtMs":5000,"vocalFrames":[[4900,0.4,0.8,0.8,0.1]]}"#,
+        ).unwrap();
+        ingest_bridge_event(&mut st, seek_ev);
+        assert!(st.tab_vocal_ring.is_empty());
+        let stale_after_seek = parse_bridge_event_json(
+            br#"{"tabId":20,"pinned":true,"hasTabAudio":true,"url":"https://music.youtube.com/watch?v=dQw4w9WgXcQ","videoId":"dQw4w9WgXcQ","domain":"music.youtube.com","title":"Song B","currentTime":80.2,"duration":210.0,"seekSeq":1,"capturedAtMs":5200,"vocalFrames":[[5200,0.4,0.8,0.8,0.1],[5600,0.4,0.8,0.8,0.1]]}"#,
+        ).unwrap();
+        ingest_bridge_event(&mut st, stale_after_seek);
+        assert_eq!(st.tab_vocal_ring.len(), 1);
+        assert_eq!(st.tab_vocal_ring[0].timestamp_ms, 5600);
+        let buf_ev = parse_bridge_event_json(
+            br#"{"tabId":20,"pinned":true,"hasTabAudio":true,"buffering":true,"url":"https://music.youtube.com/watch?v=dQw4w9WgXcQ","videoId":"dQw4w9WgXcQ","domain":"music.youtube.com","title":"Song B","currentTime":80.2,"duration":210.0,"seekSeq":1,"capturedAtMs":5700,"vocalFrames":[[5700,0.0,0.0,0.5,1.0]]}"#,
+        ).unwrap();
+        ingest_bridge_event(&mut st, buf_ev);
+        assert!(st.tab_vocal_ring.is_empty());
 
         // unpin 立即清空 pinned 与残留音频缓冲
         let unpin = parse_bridge_event_json(br#"{"action":"unpin","tabId":20}"#).unwrap();

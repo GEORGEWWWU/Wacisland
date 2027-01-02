@@ -2,14 +2,20 @@
 const BRIDGE_URL = "http://127.0.0.1:__WACISLAND_PORT__/event";
 const BRIDGE_TOKEN = "__WACISLAND_TOKEN__";
 const FETCH_TIMEOUT_MS = 1200, BASE_BACKOFF_MS = 1000, MAX_BACKOFF_MS = 30000, ACTIVE_TAB_HOLD_MS = 3000;
-const MAX_QUEUED_FRAMES = 32;
+const MAX_QUEUED_FRAMES = 32, AUDIO_SETTLE_DROP_MS = 450, BUFFER_SETTLE_DROP_MS = 250;
 const SESSION_KEY = "wacisland_bridge_state";
 
 let backoffMs = 0, nextRetryAt = 0, inFlight = false, pendingPayload = null;
 let activePlayingTabId = null, lastPlayingAt = 0;
-let pinnedTabId = null, tabAudioActive = false, queuedFrames = [];
+let pinnedTabId = null, tabAudioActive = false, queuedFrames = [], audioDropUntilMs = 0;
 let restorePromise = null, pinOpChain = Promise.resolve();
 const tabTrackState = new Map();
+
+function discardStaleTabAudio(dropMs = AUDIO_SETTLE_DROP_MS) {
+  queuedFrames = [];
+  if (pendingPayload?.vocalFrames) delete pendingPayload.vocalFrames;
+  if (dropMs > 0) audioDropUntilMs = Math.max(audioDropUntilMs, Date.now() + dropMs);
+}
 
 function runPinOp(fn) {
   const next = pinOpChain.then(fn, fn);
@@ -66,11 +72,19 @@ async function postSnapshot(payload) {
       pendingPayload = payload;
       return;
     }
-    // 合并未发出的单标签页音频帧，避免被最新心跳覆盖丢帧
-    if (pendingPayload?.vocalFrames?.length && payload.vocalFrames?.length) {
-      payload.vocalFrames = pendingPayload.vocalFrames.concat(payload.vocalFrames).slice(-MAX_QUEUED_FRAMES);
-    } else if (pendingPayload?.vocalFrames?.length) {
-      payload.vocalFrames = pendingPayload.vocalFrames;
+    // 仅在连续播放同曲且未 seek/缓冲时合并未发出的音频帧，防止把旧位置残帧拼到新位置
+    const canMergeAudio =
+      pendingPayload &&
+      !payload.seeking &&
+      !payload.paused &&
+      !payload.buffering &&
+      payload.seekSeq === pendingPayload.seekSeq &&
+      payload.videoId === pendingPayload.videoId &&
+      payload.title === pendingPayload.title;
+    if (canMergeAudio && pendingPayload.vocalFrames?.length) {
+      payload.vocalFrames = payload.vocalFrames?.length
+        ? pendingPayload.vocalFrames.concat(payload.vocalFrames).slice(-MAX_QUEUED_FRAMES)
+        : pendingPayload.vocalFrames;
     }
     // 保留尚未发出的页内歌词快照
     if (!payload.pageLyrics && pendingPayload?.pageLyrics) {
@@ -135,6 +149,7 @@ async function ensureOffscreen() {
 async function stopTabAudio() {
   tabAudioActive = false;
   queuedFrames = [];
+  audioDropUntilMs = 0;
   saveState();
   let hasDoc = false;
   try {
@@ -196,6 +211,7 @@ async function pinTabWithAudio(tabId) {
   pinnedTabId = tabId;
   tabAudioActive = false;
   queuedFrames = [];
+  audioDropUntilMs = 0;
   saveState();
   // 先显示 PIN，等待 offscreen 实际采集成效确认后再切至 ON
   await setBadge(tabId, "PIN", "#2563eb");
@@ -275,7 +291,12 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
             tabAudioActive = true;
             saveState();
           }
-          queuedFrames = queuedFrames.concat(msg.frames).slice(-MAX_QUEUED_FRAMES);
+          const fresh = audioDropUntilMs > 0
+            ? msg.frames.filter((f) => Array.isArray(f) && f[0] >= audioDropUntilMs)
+            : msg.frames;
+          if (fresh.length) {
+            queuedFrames = queuedFrames.concat(fresh).slice(-MAX_QUEUED_FRAMES);
+          }
         }
         return;
       }
@@ -283,12 +304,15 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
       if (!payload) return;
       const tabId = sender?.tab?.id ?? null, now = Date.now();
 
-      // 切歌或拖动进度条时立即重置 30s 退避，确保新曲/新位置即时同步
+      // 切歌或拖动进度条时立即重置 30s 退避，并识别 seek/切歌边界
+      let trackChanged = false, didSeek = Boolean(payload.seeking);
       if (tabId !== null) {
         const tk = `${payload.videoId || ""}|${payload.title || ""}|${payload.artist || ""}`;
         const prev = tabTrackState.get(tabId);
         const curSeek = Number(payload.seekSeq) || 0;
-        if (!prev || prev.tk !== tk || Boolean(payload.seeking) || curSeek !== prev.seekSeq) {
+        trackChanged = Boolean(prev && prev.tk !== tk);
+        if (prev && curSeek !== prev.seekSeq) didSeek = true;
+        if (!prev || trackChanged || didSeek) {
           resetBackoff();
           tabTrackState.set(tabId, { tk, seekSeq: curSeek });
         }
@@ -298,7 +322,11 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
         if (tabId !== pinnedTabId) return;
         payload.pinned = true;
         payload.hasTabAudio = tabAudioActive;
-        if (tabAudioActive && queuedFrames.length) {
+        if (trackChanged || didSeek) {
+          discardStaleTabAudio(AUDIO_SETTLE_DROP_MS);
+        } else if (payload.paused || payload.buffering) {
+          discardStaleTabAudio(BUFFER_SETTLE_DROP_MS);
+        } else if (tabAudioActive && queuedFrames.length) {
           payload.vocalFrames = queuedFrames;
           queuedFrames = [];
         }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Wacisland Lyrics Bridge",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "将网页媒体播放进度、歌词与可选单标签页纯净音频同步至本地 Wacisland（仅连接 127.0.0.1）",
   "permissions": [
     "activeTab",

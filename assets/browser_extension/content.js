@@ -4,7 +4,7 @@
 
   const PLAYING_MS = 650, PAUSED_MS = 5000, COOLDOWN_MS = 120, MAX_LYRICS = 200, MAX_LYRICS_UTF8_BYTES = 40 * 1024;
   // 移除 durationchange：避免 YouTube/B 站 MSE 分片与直播高频触发重度 DOM 扫描
-  const MEDIA_EVENTS = ["play", "pause", "seeking", "seeked", "ratechange", "loadedmetadata", "emptied"];
+  const MEDIA_EVENTS = ["play", "pause", "seeking", "seeked", "waiting", "stalled", "playing", "canplay", "ratechange", "loadedmetadata", "emptied"];
   const textEncoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
 
   const SITES = {
@@ -47,7 +47,7 @@
   SITES["m.youtube.com"] = SITES["www.youtube.com"];
 
   let trackedMedia = null, lastSendAt = 0, lastUrl = location.href, lastTrackKey = "", seekSeq = 0;
-  let lastIsLive = false, lastScanAt = 0, pollTimer = null, destroyed = false;
+  let lastIsLive = false, isBuffering = false, lastScanAt = 0, pollTimer = null, destroyed = false;
   let obsTrack = "", obsMap = new Map(), lastActiveText = "";
   let lastLyricsTrack = "", lastLyricsHash = "";
 
@@ -227,6 +227,7 @@
     const playbackRate = media && Number.isFinite(media.playbackRate) && media.playbackRate > 0 ? media.playbackRate : 1.0;
     const paused = media ? Boolean(media.paused || media.ended) : fb.paused;
     const seeking = media ? Boolean(media.seeking) : false;
+    const buffering = media ? Boolean(!paused && !seeking && (isBuffering || media.readyState < 3)) : false;
 
     let title = "", artist = "";
     try {
@@ -253,6 +254,7 @@
       capturedAtMs: Date.now(),
       paused,
       seeking,
+      buffering,
       seekSeq,
       isLive,
       isAd: detectAd(host, title),
@@ -301,9 +303,13 @@
   }
 
   const onMediaEvent = (ev) => {
-    const isSeek = ev?.type === "seeking" || ev?.type === "seeked";
+    const t = ev?.type;
+    const isSeek = t === "seeking" || t === "seeked";
     if (isSeek) seekSeq += 1;
-    sendSnapshot(true, isSeek || ev?.type === "play" || ev?.type === "pause", false, trackedMedia);
+    if (t === "waiting" || t === "stalled") isBuffering = true;
+    else if (t === "playing" || t === "canplay" || t === "pause" || t === "emptied") isBuffering = false;
+    const immediate = isSeek || t === "play" || t === "pause" || t === "waiting" || t === "playing";
+    sendSnapshot(true, immediate, false, trackedMedia);
   };
   const onVisibilityChange = () => {
     if (document.visibilityState === "visible") sendSnapshot(true);
@@ -318,6 +324,7 @@
     if (trackedMedia === el) return;
     for (const ev of MEDIA_EVENTS) trackedMedia?.removeEventListener(ev, onMediaEvent);
     trackedMedia = el;
+    isBuffering = false;
     for (const ev of MEDIA_EVENTS) trackedMedia?.addEventListener(ev, onMediaEvent, { passive: true });
   }
   function teardown() {

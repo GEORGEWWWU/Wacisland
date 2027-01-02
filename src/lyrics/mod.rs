@@ -309,6 +309,7 @@ pub(crate) struct TrackAlignState {
     pub vad_aligner: Option<VadAligner>,
     pub last_vad_tick: Option<Instant>,
     pub last_media_pos: Option<(f64, Instant)>,
+    pub was_actively_playing: bool,
 }
 
 impl std::fmt::Debug for TrackAlignState {
@@ -339,6 +340,7 @@ impl TrackAlignState {
             vad_aligner: None,
             last_vad_tick: None,
             last_media_pos: None,
+            was_actively_playing: false,
         }
     }
 }
@@ -1898,6 +1900,8 @@ struct SessionTimelineState {
     virtual_duration_secs: f64,
     was_playing: bool,
     seek_settle_until: Option<Instant>,
+    pending_user_seek: bool,
+    snap_after_settle: bool,
     last_bridge_seek_seq: Option<(Option<u64>, u64)>,
     last_seen_at: Instant,
 }
@@ -1916,6 +1920,8 @@ impl SessionTimelineState {
             virtual_duration_secs: 0.0,
             was_playing: is_playing,
             seek_settle_until: None,
+            pending_user_seek: false,
+            snap_after_settle: false,
             last_bridge_seek_seq: None,
             last_seen_at: now,
         }
@@ -1968,10 +1974,13 @@ impl LyricTimeline {
             s.mono_valid = true;
             s.virtual_pos_secs = clamped;
             s.seek_settle_until = Some(now + Duration::from_millis(1200));
+            s.pending_user_seek = true;
+            s.snap_after_settle = true;
         }
         if crate::audio::is_vocal_capture_enabled() {
             crate::audio::clear_vocal_frames();
         }
+        clear_bridge_tab_vocal_frames();
         self.last_tick_at = now;
     }
 
@@ -2076,6 +2085,8 @@ impl LyricTimeline {
             s.using_real_timeline = media.has_timeline();
             s.mono_valid = false;
             s.seek_settle_until = None;
+            s.pending_user_seek = false;
+            s.snap_after_settle = false;
             s.last_bridge_seek_seq = None;
             s.virtual_pos_secs = 0.0;
             s.virtual_duration_secs = 0.0;
@@ -2083,6 +2094,8 @@ impl LyricTimeline {
         } else if switched_session && media.has_timeline() {
             s.mono_valid = false;
             s.seek_settle_until = None;
+            s.pending_user_seek = false;
+            s.snap_after_settle = false;
         }
 
         if let Some(dur) = track.and_then(|t| t.duration_secs) {
@@ -2119,7 +2132,7 @@ impl LyricTimeline {
             }
             s.last_bridge_seek_seq = Some((bs.tab_id, bs.seek_seq));
             let b_rate = bs.playback_rate.clamp(0.25, 4.0);
-            let extra = if bs.paused || bs.seeking {
+            let extra = if bs.paused || bs.seeking || bs.buffering {
                 0.0
             } else {
                 now.saturating_duration_since(bs.received_at).as_secs_f64().clamp(0.0, 4.0) * b_rate
@@ -2132,6 +2145,8 @@ impl LyricTimeline {
             .as_ref()
             .map_or(media.playback_rate, |bs| bs.playback_rate)
             .clamp(0.25, 4.0);
+        let user_did_seek = std::mem::take(&mut s.pending_user_seek);
+        let is_buffering = bridge_sample.as_ref().is_some_and(|bs| bs.buffering);
         let resolved_pos = if let Some(bpos) = bridge_pos {
             s.using_real_timeline = true;
             if bridge_did_seek {
@@ -2139,14 +2154,16 @@ impl LyricTimeline {
                 s.mono_pos_secs = bpos;
                 s.mono_valid = true;
                 s.seek_settle_until = None;
+                s.snap_after_settle = false;
             } else if s.seek_settle_until.is_some_and(|until| now < until) {
-                if media.is_playing {
+                if media.is_playing && !is_buffering {
                     let max_dur = if media.duration_secs > 1.0 { media.duration_secs } else { f64::MAX };
                     s.mono_pos_secs = (s.mono_pos_secs + dt.min(1.0) * eff_rate).clamp(0.0, max_dur);
                 }
             } else {
                 s.seek_settle_until = None;
-                if !s.mono_valid || bpos >= s.mono_pos_secs || (s.mono_pos_secs - bpos) > 0.35 {
+                let force_snap = std::mem::take(&mut s.snap_after_settle);
+                if force_snap || !s.mono_valid || bpos >= s.mono_pos_secs || (s.mono_pos_secs - bpos) > 0.35 {
                     s.mono_pos_secs = bpos;
                     s.mono_valid = true;
                 }
@@ -2162,8 +2179,9 @@ impl LyricTimeline {
                 }
             } else {
                 s.seek_settle_until = None;
+                let force_snap = std::mem::take(&mut s.snap_after_settle);
                 let raw = media.live_position_secs();
-                if !s.mono_valid || raw >= s.mono_pos_secs || (s.mono_pos_secs - raw) > 1.0 {
+                if force_snap || !s.mono_valid || raw >= s.mono_pos_secs || (s.mono_pos_secs - raw) > 1.0 {
                     s.mono_pos_secs = raw;
                     s.mono_valid = true;
                 }
@@ -2181,7 +2199,16 @@ impl LyricTimeline {
         };
 
         if let Some(t) = track {
-            advance_track_alignment(t, resolved_pos, media.is_playing, dt, now, bridge_did_seek, eff_rate, bridge_sample.as_ref());
+            advance_track_alignment(
+                t,
+                resolved_pos,
+                media.is_playing && !is_buffering,
+                dt,
+                now,
+                bridge_did_seek || user_did_seek,
+                eff_rate,
+                bridge_sample.as_ref(),
+            );
         }
         resolved_pos
     }
@@ -2210,7 +2237,7 @@ fn advance_track_alignment(
         st.auto_offset_secs = if diff.abs() <= max_step { st.target_offset_secs } else { st.auto_offset_secs + diff.signum() * max_step };
     }
 
-    // 侦测手动拖动进度条（显式 seek 或播放位置突跳 > 1.8s）：立即清空过期音频帧防 VAD 错位
+    // 侦测手动拖动进度条（显式 seek 或播放位置突跳 > 1.8s）：立即清空过期音频帧与未锁定粗偏
     let jumped = st.last_media_pos.is_some_and(|(prev_pos, prev_at)| {
         let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
         if elapsed < 4.0 {
@@ -2227,10 +2254,32 @@ fn advance_track_alignment(
         if let Some(ref mut vad) = st.vad_aligner {
             vad.on_seek();
         }
+        if st.vad_eligible && !st.tier1_locked && st.offset_source == Some(OffsetSource::Vad) {
+            if let Some(saved) = st.saved_vad_offset_secs {
+                st.target_offset_secs = saved;
+            } else {
+                st.target_offset_secs = 0.0;
+                st.offset_source = None;
+            }
+        }
         return;
     }
 
-    if !st.vad_eligible || st.tier1_locked || !is_playing
+    // 暂停或网页缓冲时切断音频连续段，避免将等待静音算成曲内空拍导致整条观测波形错位
+    if !is_playing {
+        if st.was_actively_playing {
+            st.was_actively_playing = false;
+            crate::audio::clear_vocal_frames();
+            clear_bridge_tab_vocal_frames();
+            if let Some(ref mut vad) = st.vad_aligner {
+                vad.on_interrupt();
+            }
+        }
+        return;
+    }
+    st.was_actively_playing = true;
+
+    if !st.vad_eligible || st.tier1_locked
         || st.last_vad_tick.is_some_and(|t| now.saturating_duration_since(t) < VAD_POLL_INTERVAL)
     {
         return;
@@ -2254,7 +2303,7 @@ fn advance_track_alignment(
     }
     let vad_media_pos = if from_tab_audio {
         bridge_sample
-            .filter(|bs| bs.captured_at_ms > 0)
+            .filter(|bs| bs.captured_at_ms > 0 && !bs.paused && !bs.seeking && !bs.buffering)
             .and_then(|bs| {
                 let latest_ms = frames.last()?.timestamp_ms;
                 let delta_secs = (latest_ms as f64 - bs.captured_at_ms as f64) / 1000.0;
@@ -2272,7 +2321,7 @@ fn advance_track_alignment(
         return;
     };
     let src_tag = if from_tab_audio { "TabAudio VAD" } else { "WASAPI VAD" };
-    match vad.update(vad_media_pos, &frames) {
+    match vad.update_with_rate(vad_media_pos, playback_rate, &frames) {
         AlignResult::Tentative(offset) => {
             let (z, win) = (vad.last_z_score(), vad.search_window_secs());
             st.target_offset_secs = offset;
@@ -2759,6 +2808,7 @@ mod tests {
             tab_id: Some(1),
             pinned: false,
             seeking: false,
+            buffering: false,
             seek_seq: 0,
             has_tab_audio: false,
             captured_at_ms: 0,
@@ -2966,6 +3016,47 @@ mod tests {
         assert!(!guard.vad_eligible);
         assert!(guard.vad_aligner.is_none());
         assert_eq!(guard.offset_source, Some(OffsetSource::Manual));
+        drop(guard);
+
+        // 灵动岛拖动进度条后 settle 结束应直接贴齐真实播放位置（允许 <=1.0s 小幅回退），且显式 seek 回退未锁定粗偏
+        let mut tl = LyricTimeline::new();
+        let t0 = Instant::now();
+        let mut smtc = MediaSnapshot {
+            has_session: true,
+            is_playing: true,
+            app_id: "chrome.exe".into(),
+            title: "Seek Test".into(),
+            artist: "Artist".into(),
+            position_secs: 20.0,
+            duration_secs: 240.0,
+            captured_at: t0,
+            ..MediaSnapshot::default()
+        };
+        let mut seek_st = TrackAlignState::new("trk:seek-revert".into(), None, None);
+        seek_st.vad_eligible = true;
+        seek_st.target_offset_secs = 11.2;
+        seek_st.offset_source = Some(OffsetSource::Vad);
+        let seek_align = Arc::new(Mutex::new(seek_st));
+        let seek_track = LyricTrack {
+            track_revision: 1,
+            track_key: make_track_key("chrome.exe", "Seek Test", "Artist"),
+            source: LyricSource::LrcLib,
+            score: 85,
+            lines: vec![line(10.0, "第一句"), line(20.0, "第二句")].into(),
+            duration_secs: Some(240.0),
+            align: Some(Arc::clone(&seek_align)),
+        };
+        let _ = tl.advance_at(&smtc, Some(&seek_track), t0);
+        tl.notify_user_seek(120.0);
+        // 首次推进消费 pending_user_seek，立即回退未锁定的 Tentative 粗偏
+        let p_during = tl.advance_at(&smtc, Some(&seek_track), t0 + Duration::from_millis(200));
+        assert!(p_during >= 120.0);
+        assert!((seek_align.lock().unwrap().target_offset_secs).abs() < 1e-6);
+        // settle 1.2s 过后实际视频因缓冲/关键帧对齐仅到 120.4s（比外推 121.2s 慢 0.8s），须直接贴齐而非被单调保护卡住
+        smtc.position_secs = 120.4;
+        smtc.captured_at = t0 + Duration::from_millis(1400);
+        let p_after = tl.advance_at(&smtc, Some(&seek_track), t0 + Duration::from_millis(1400));
+        assert!((p_after - 120.4).abs() < 0.05, "expected snap to 120.4, got {p_after}");
     }
 
     #[test]

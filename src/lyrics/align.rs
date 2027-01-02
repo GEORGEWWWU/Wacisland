@@ -31,8 +31,12 @@ const VAD_FINAL_OBS_FRAMES: usize = 280;
 const VAD_MIN_OVERLAP_BINS: usize = 100;
 const VAD_ZSCORE_THRESHOLD: f32 = 2.6;
 const VAD_FINAL_ZSCORE_THRESHOLD: f32 = 2.8;
+const VAD_MID_ZSCORE_THRESHOLD: f32 = 3.0;
+const VAD_MID_FINAL_ZSCORE_THRESHOLD: f32 = 3.2;
 const VAD_MIN_CORRELATION: f32 = 0.35;
+const VAD_MID_MIN_CORRELATION: f32 = 0.42;
 const VAD_MIN_PEAK_MARGIN: f32 = 0.12;
+const VAD_MID_MIN_PEAK_MARGIN: f32 = 0.16;
 const VAD_PEAK_EXCLUSION_BINS: i32 = 30;
 const VAD_CONSISTENCY_MAX_DIFF_SECS: f64 = 0.35;
 const VAD_MIN_CONFIRM_ADVANCE_MS: u64 = 1500;
@@ -731,7 +735,7 @@ pub struct VadAligner {
     first_vocal_secs: f64,
     zero_prior_weight: f32,
     pending_candidate: Option<(f64, u64)>,
-    tentative_offset: Option<(f64, f32)>,
+    tentative_offset: Option<f64>,
     locked_offset: Option<f64>,
     last_z_score: f32,
     eval_attempts: u16,
@@ -768,13 +772,25 @@ impl VadAligner {
         self.last_z_score
     }
 
-    /// 发生手动拉进度条时清空未锁定候选，防止将拖动前的旧音频帧错配至新位置
+    /// 发生手动拉进度条时清空未锁定候选与暂定偏移，防止将拖动前的旧音频错配至新位置
     pub fn on_seek(&mut self) {
+        self.pending_candidate = None;
+        self.tentative_offset = None;
+    }
+
+    /// 暂停或缓冲中断时清空待确认候选，防止跨越中断静音完成错误二次确认
+    pub fn on_interrupt(&mut self) {
         self.pending_candidate = None;
     }
 
-    /// 喂入当前播放时间与 10Hz VocalFrame 切片：14s+ 先粗对齐，28s+ 精炼锁定并防低信噪比误跳
+    /// 喂入当前播放时间与 10Hz VocalFrame 切片（默认 1.0x 倍速）
+    #[cfg(test)]
     pub fn update(&mut self, media_pos_secs: f64, frames: &[VocalFrame]) -> AlignResult {
+        self.update_with_rate(media_pos_secs, 1.0, frames)
+    }
+
+    /// 喂入当前播放时间、播放倍速与 10Hz VocalFrame 切片：14s+ 先粗对齐，28s+ 精炼锁定并防中段周期假峰误锁
+    pub fn update_with_rate(&mut self, media_pos_secs: f64, playback_rate: f64, frames: &[VocalFrame]) -> AlignResult {
         if let Some(locked) = self.locked_offset {
             return AlignResult::Locked(locked);
         }
@@ -804,22 +820,25 @@ impl VadAligner {
             return AlignResult::Pending;
         }
 
-        let (obs_points, music_onset) = build_observed_vocal_series(media_pos_secs, contiguous);
+        let (obs_points, music_onset, covers_track_start) =
+            build_observed_vocal_series(media_pos_secs, playback_rate, contiguous);
         if obs_points.len() < VAD_MIN_OBS_FRAMES || !has_sufficient_vocal_contrast(&obs_points) {
             return AlignResult::Pending;
         }
         self.eval_attempts = self.eval_attempts.saturating_add(1);
         if self.eval_attempts > VAD_MAX_EVAL_ATTEMPTS {
             self.pending_candidate = None;
-            if let Some((off, _)) = self.tentative_offset.filter(|&(_, z)| z >= VAD_FINAL_ZSCORE_THRESHOLD) {
-                self.locked_offset = Some(off);
-                return AlignResult::Locked(off);
-            }
+            self.tentative_offset = None;
             return AlignResult::GiveUp;
         }
 
         let ready_for_final = obs_points.len() >= VAD_FINAL_OBS_FRAMES;
-        let min_phrases = if ready_for_final { 2 } else { 1 };
+        // 拖动进度条至歌曲中段后缺少前奏阶跃先验，提高乐句数与峰谷门槛防止周期副歌误锁
+        let min_phrases = match (covers_track_start, ready_for_final) {
+            (true, false) => 1,
+            (true, true) | (false, false) => 2,
+            (false, true) => 3,
+        };
         let mut lag_scores = Vec::with_capacity((self.max_lag_bins - self.min_lag_bins + 1).max(0) as usize);
         for lag in self.min_lag_bins..=self.max_lag_bins {
             let Some(corr) = eval_lag_ncc(&self.expected_curve, &obs_points, lag, VAD_MIN_OVERLAP_BINS, min_phrases) else {
@@ -877,8 +896,13 @@ impl VadAligner {
         let peak_margin = if second_peak.is_finite() { best_total - second_peak } else { best_total };
         self.last_z_score = z_score;
 
-        let req_z = if ready_for_final { VAD_FINAL_ZSCORE_THRESHOLD } else { VAD_ZSCORE_THRESHOLD };
-        if z_score < req_z || best_corr < VAD_MIN_CORRELATION || peak_margin < VAD_MIN_PEAK_MARGIN {
+        let (req_z, req_corr, req_margin) = match (covers_track_start, ready_for_final) {
+            (true, false) => (VAD_ZSCORE_THRESHOLD, VAD_MIN_CORRELATION, VAD_MIN_PEAK_MARGIN),
+            (true, true) => (VAD_FINAL_ZSCORE_THRESHOLD, VAD_MIN_CORRELATION, VAD_MIN_PEAK_MARGIN),
+            (false, false) => (VAD_MID_ZSCORE_THRESHOLD, VAD_MID_MIN_CORRELATION, VAD_MID_MIN_PEAK_MARGIN),
+            (false, true) => (VAD_MID_FINAL_ZSCORE_THRESHOLD, VAD_MID_MIN_CORRELATION, VAD_MID_MIN_PEAK_MARGIN),
+        };
+        if z_score < req_z || best_corr < req_corr || peak_margin < req_margin {
             self.pending_candidate = None;
             return AlignResult::Pending;
         }
@@ -903,8 +927,8 @@ impl VadAligner {
                     AlignResult::Locked(avg)
                 } else {
                     self.pending_candidate = Some((avg, latest_ts));
-                    let changed = self.tentative_offset.is_none_or(|(old, _)| (avg - old).abs() >= 0.4);
-                    self.tentative_offset = Some((avg, z_score));
+                    let changed = self.tentative_offset.is_none_or(|old| (avg - old).abs() >= 0.4);
+                    self.tentative_offset = Some(avg);
                     if changed { AlignResult::Tentative(avg) } else { AlignResult::Pending }
                 }
             }
@@ -946,6 +970,25 @@ fn compute_vad_search_window(browser_dur: Option<f64>, cand_dur: Option<f64>) ->
     }
 }
 
+/// 按中/日/韩字数与拉丁词数估算单句演唱时长，用于普通 LRC 保留句间真实换气空拍
+fn estimate_line_sing_secs(text: &str) -> f64 {
+    let (mut cjk_chars, mut latin_words, mut in_latin) = (0usize, 0usize, false);
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '\'' {
+            if !in_latin {
+                latin_words += 1;
+                in_latin = true;
+            }
+        } else {
+            in_latin = false;
+            if ch.is_alphabetic() {
+                cjk_chars += 1;
+            }
+        }
+    }
+    (cjk_chars as f64 * 0.34 + latin_words as f64 * 0.38 + 0.45).clamp(1.5, 6.0)
+}
+
 fn build_expected_vocal_curve(lines: &[LyricLine], cand_duration_secs: Option<f64>) -> (Vec<f32>, f64) {
     let valid: Vec<&LyricLine> = lines
         .iter()
@@ -961,17 +1004,21 @@ fn build_expected_vocal_curve(lines: &[LyricLine], cand_duration_secs: Option<f6
 
     for (idx, line) in valid.iter().enumerate() {
         let start = line.time_secs;
-        let char_est = (line.text.chars().count() as f64 * 0.28).clamp(1.6, 5.5);
+        let est = estimate_line_sing_secs(&line.text);
         let end = if let Some(last_w) = line.words.last() {
             last_w.end_secs.max(start + 0.5)
         } else if let Some(next) = valid.get(idx + 1) {
-            if line.explicit_interlude_after || next.time_secs - start >= 6.5 {
-                (start + char_est).min(next.time_secs - 0.5).max(start + 0.6)
+            let gap = next.time_secs - start;
+            if line.explicit_interlude_after || gap >= 6.5 {
+                (start + est).min(next.time_secs - 0.5).max(start + 0.6)
+            } else if gap > est + 0.8 {
+                // 句距明显大于字数估时时保留真实句间换气空拍，避免中段预期曲线被抹平为全 1.0
+                (start + est).min(next.time_secs - 0.45).max(start + 0.8)
             } else {
-                (next.time_secs - 0.15).min(start + 6.5).max(start + 0.5)
+                (next.time_secs - 0.15).max(start + 0.5)
             }
         } else {
-            start + char_est
+            start + est
         };
         let b0 = ((start * VAD_HZ).round() as usize).min(total_bins.saturating_sub(1));
         let b1 = ((end * VAD_HZ).round() as usize).clamp(b0 + 1, total_bins);
@@ -994,25 +1041,34 @@ fn build_expected_vocal_curve(lines: &[LyricLine], cand_duration_secs: Option<f6
     (curve, first_vocal)
 }
 
-fn build_observed_vocal_series(media_pos_secs: f64, frames: &[VocalFrame]) -> (Vec<(i32, f32)>, Option<f64>) {
+fn build_observed_vocal_series(
+    media_pos_secs: f64,
+    playback_rate: f64,
+    frames: &[VocalFrame],
+) -> (Vec<(i32, f32)>, Option<f64>, bool) {
+    let rate = if playback_rate.is_finite() && playback_rate > 0.0 {
+        playback_rate.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
     let latest_ts = frames[frames.len() - 1].timestamp_ms;
     let mut rms_sorted: Vec<f32> = frames
         .iter()
         .map(|f| if f.rms.is_finite() { f.rms.max(0.0) } else { 0.0 })
         .collect();
     if rms_sorted.iter().copied().fold(0.0f32, f32::max) < 0.002 {
-        return (Vec::new(), None);
+        return (Vec::new(), None, false);
     }
     rms_sorted.sort_by(|a, b| a.total_cmp(b));
     let rms_low = rms_sorted[rms_sorted.len() * 15 / 100];
     let rms_span = (rms_sorted[rms_sorted.len() * 85 / 100] - rms_low).max(0.005);
 
     let mut raw_scores = Vec::with_capacity(frames.len());
-    let first_t_media = media_pos_secs - latest_ts.saturating_sub(frames[0].timestamp_ms) as f64 / 1000.0;
+    let first_t_media = media_pos_secs - (latest_ts.saturating_sub(frames[0].timestamp_ms) as f64 / 1000.0) * rate;
     let covers_track_start = first_t_media <= 2.0;
     let (mut max_score, mut quiet_prefix, mut music_onset) = (0.0f32, 0usize, None);
     for f in frames {
-        let t_media = media_pos_secs - latest_ts.saturating_sub(f.timestamp_ms) as f64 / 1000.0;
+        let t_media = media_pos_secs - (latest_ts.saturating_sub(f.timestamp_ms) as f64 / 1000.0) * rate;
         if t_media < 0.0 {
             continue;
         }
@@ -1039,7 +1095,7 @@ fn build_observed_vocal_series(media_pos_secs: f64, frames: &[VocalFrame]) -> (V
         raw_scores.push(((t_media * VAD_HZ).round() as i32, score));
     }
     if max_score <= 1e-4 {
-        return (Vec::new(), music_onset);
+        return (Vec::new(), music_onset, covers_track_start);
     }
 
     let inv_max = 1.0 / max_score;
@@ -1056,7 +1112,7 @@ fn build_observed_vocal_series(media_pos_secs: f64, frames: &[VocalFrame]) -> (V
             (norm[i].0, 0.25 * prev + 0.50 * cur + 0.25 * next)
         })
         .collect();
-    (series, music_onset)
+    (series, music_onset, covers_track_start)
 }
 
 fn eval_lag_ncc(
@@ -1418,6 +1474,21 @@ mod tests {
         assert!(noisy.locked_offset.is_none());
         noisy.eval_attempts = VAD_MAX_EVAL_ATTEMPTS;
         assert_eq!(noisy.update(45.0, &noisy_frames), AlignResult::GiveUp);
+
+        // 普通 LRC 5.6s 句距且仅 6 字（估唱 ~2.5s）应保留句间真实换气空拍，不再抹平至 6.5s
+        let ballad = parse_lrc("[00:10.00]窗外的风吹过\n[00:15.60]轻轻落在肩头\n[00:21.20]回忆慢慢浮现\n");
+        let (ballad_curve, _) = build_expected_vocal_curve(&ballad, Some(30.0));
+        assert!(ballad_curve[140] < 0.05, "expected breath pause around 14.0s, got {}", ballad_curve[140]);
+
+        // on_seek 清空 tentative 且耗尽尝试后直接 GiveUp，不强行落盘未验证粗偏
+        let mut seek_vad = VadAligner::new(&lines, Some(72.0), Some(60.0));
+        seek_vad.tentative_offset = Some(11.5);
+        seek_vad.on_seek();
+        assert!(seek_vad.tentative_offset.is_none());
+        seek_vad.tentative_offset = Some(11.5);
+        seek_vad.eval_attempts = VAD_MAX_EVAL_ATTEMPTS;
+        assert_eq!(seek_vad.update(45.0, &noisy_frames), AlignResult::GiveUp);
+        assert!(seek_vad.locked_offset.is_none());
     }
 
     #[test]
