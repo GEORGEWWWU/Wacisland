@@ -132,6 +132,7 @@ pub struct TrackQuery {
     pub clean_artist: String,
     pub duration_secs: f64,
     pub is_browser: bool,
+    pub is_cover: bool,
     pub artist_is_channel: bool,
     pub art_aspect_ratio: f32,
     pub browser_intent: BrowserTrackIntent,
@@ -191,11 +192,13 @@ pub fn detect_browser_track_intent(title: &str) -> BrowserTrackIntent {
         "backing track", "minus one", "no vocal", "no vocals", "music box", "piano version",
         "(inst)", "(inst.)", "[inst]", "[inst.]", "【inst】", "（inst）", " inst.",
     ];
-    if !has_any(VOCAL_OVERRIDE)
-        && (has_any(INST_SUBS)
-            || t.ends_with(" inst")
-            || ["instrumental", "karaoke", "bgm"].iter().any(|w| contains_ascii_word_ignore_case(&t, w)))
-    {
+    let is_vocal_cover = has_any(&["翻唱", "弹唱", "清唱", "歌ってみた", "弾き語り"])
+        || contains_ascii_word_ignore_case(&t, "cover");
+    let is_explicit_inst = has_any(INST_SUBS)
+        || t.ends_with(" inst")
+        || ["instrumental", "karaoke"].iter().any(|w| contains_ascii_word_ignore_case(&t, w));
+    let is_bgm_only = !is_vocal_cover && contains_ascii_word_ignore_case(&t, "bgm");
+    if !has_any(VOCAL_OVERRIDE) && (is_explicit_inst || is_bgm_only) {
         return BrowserTrackIntent::Instrumental;
     }
 
@@ -691,10 +694,12 @@ pub fn build_track_query_with_media(
         String::new()
     };
     let mut alt_pairs: Vec<(String, String)> = Vec::new();
+    let mut is_cover = false;
 
     if is_browser {
         clean_title = strip_browser_title_noise(&clean_title);
         let cover_ann = extract_cover_and_original_annotations(&mut clean_title);
+        is_cover = cover_ann.is_cover;
         let has_trusted_smtc = !smtc_artist_norm.is_empty();
         let has_explicit_original = cover_ann.original_artist.is_some();
         let allow_cover_soft_fallback = !has_explicit_original && cover_ann.is_cover;
@@ -861,6 +866,7 @@ pub fn build_track_query_with_media(
         clean_artist,
         duration_secs: dur,
         is_browser,
+        is_cover,
         artist_is_channel,
         art_aspect_ratio: ratio,
         browser_intent,
@@ -1967,8 +1973,9 @@ fn score_candidate_pair(
                 return None;
             }
             if query.is_browser {
-                let is_mv_or_wide = query.is_widescreen_video_art()
-                    || query.browser_intent == BrowserTrackIntent::MusicVideo;
+                // 宽屏翻唱歌切常因直播裁切短于录音室版，非明确 MV 时改走对称容差避免误杀
+                let is_mv_or_wide = query.browser_intent == BrowserTrackIntent::MusicVideo
+                    || (query.is_widescreen_video_art() && !query.is_cover);
                 if query.is_square_album_art() && !is_mv_or_wide && query.browser_intent != BrowserTrackIntent::SpeedMod {
                     // 1:1 专辑封面使用严格对称容差
                     match diff {
@@ -2866,6 +2873,11 @@ mod tests {
         assert_eq!(detect_browser_track_intent("Live Forever"), BrowserTrackIntent::Standard);
         assert_eq!(detect_browser_track_intent("周杰倫 Jay Chou【晴天】Official MV"), BrowserTrackIntent::MusicVideo);
         assert_eq!(detect_browser_track_intent("Alive"), BrowserTrackIntent::Standard);
+        // 含 BGM 出处注释的翻唱不得被误判为纯音乐；明确伴奏词仍优先拦截
+        assert_eq!(detect_browser_track_intent("白日（剧场版BGM） - King Gnu｜完整翻唱"), BrowserTrackIntent::Standard);
+        assert_eq!(detect_browser_track_intent("《鸣潮 BGM》APPETITE / Cover"), BrowserTrackIntent::Standard);
+        assert_eq!(detect_browser_track_intent("深夜学习放松 BGM"), BrowserTrackIntent::Instrumental);
+        assert_eq!(detect_browser_track_intent("晴天 伴奏 Cover"), BrowserTrackIntent::Instrumental);
     }
 
     #[test]
@@ -2916,6 +2928,12 @@ mod tests {
         let s_sq_mid = score_candidate(&q_sq, &cand("晴天", "周杰伦", 278.0)).unwrap();
         assert!(s_sq_close >= s_sq_mid + 20);
         assert!(score_candidate(&q_sq, &cand("晴天", "周杰伦", 240.0)).is_none());
+
+        // 16:9 宽屏翻唱歌切短于录音室版（ΔD = -35s）改走对称容差，不套用 MV 严罚模型
+        let q_cover_short = build_track_query_with_media(true, "周杰伦 - 晴天 (翻唱)", "某搬运号", "", 234.0, 16.0 / 9.0);
+        assert!(q_cover_short.is_cover);
+        let s_cover_short = score_candidate(&q_cover_short, &cand("晴天", "周杰伦", 269.0)).unwrap();
+        assert!(s_cover_short >= 50, "16:9 cover ΔD=-35s should stay viable: {s_cover_short}");
     }
 
     #[test]
