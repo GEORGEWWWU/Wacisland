@@ -29,7 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::lyrics::http::{http_get, http_get_stream, url_encode, StreamAction};
-use crate::lyrics::scoring::{is_cjk_ideograph, normalize_token, to_simplified_chinese};
+use crate::lyrics::scoring::{
+    build_track_query_inner, is_cjk_ideograph, normalize_token, to_simplified_chinese,
+};
 
 const YOUTUBE_STREAM_MAX_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_TIMEOUT_MS: u64 = 1800;
@@ -1700,11 +1702,25 @@ fn pick_best_itunes(items: &[ItunesItem], ctx: &BrowserTrackContext) -> Option<(
 }
 
 fn build_itunes_term(raw_title: &str, raw_artist: &str) -> String {
-    let ct = strip_noise_tags(raw_title);
+    // 复用浏览器标题解析器（剥离翻唱署名、噪音括号与频道名），避免将搬运 UP 主与翻唱尾段直接送入 iTunes
+    let parsed = build_track_query_inner(true, raw_title, raw_artist, "", 0.0);
+    let ct = if !parsed.clean_title.is_empty() {
+        let cleaned = strip_noise_tags(&parsed.clean_title);
+        if cleaned.is_empty() { parsed.clean_title.clone() } else { cleaned }
+    } else {
+        strip_noise_tags(raw_title)
+    };
     if ct.is_empty() {
         return String::new();
     }
-    let ca = raw_artist
+    let ca_src = if parsed.artist_is_channel {
+        ""
+    } else if !parsed.clean_artist.is_empty() {
+        parsed.clean_artist.as_str()
+    } else {
+        raw_artist
+    };
+    let ca = ca_src
         .trim()
         .trim_end_matches(" - Topic")
         .trim_end_matches(" - 主题")
@@ -1782,7 +1798,8 @@ fn is_cjk_like(c: char) -> bool {
 }
 
 fn has_title_separator(s: &str) -> bool {
-    s.contains(['-', '–', '—', '|', '｜', '《', '》', '「', '」'])
+    s.contains(['-', '–', '—', '|', '｜', '丨', '/', '《', '》', '「', '」'])
+        || s.contains(" l ")
 }
 
 fn is_standalone_noise_word(word: &str) -> bool {
@@ -2123,6 +2140,10 @@ mod tests {
         assert_eq!(strip_bili_part_index("P02 - 林俊杰 - 江南"), "林俊杰 - 江南");
         assert!(looks_like_compilation_title("周杰伦经典歌曲合集"));
         assert!(!looks_like_compilation_title("周杰伦 - 晴天"));
+        // 兼容小写 l、全角竖线变体 丨 与斜线 / 分集标题，避免强套全集歌手
+        assert!(has_title_separator("時ノ雨、最終戦争 l Orangestar / Cover"));
+        assert!(has_title_separator("周杰伦丨晴天"));
+        assert!(has_title_separator("紅蓮華 / LiSA"));
         // B站 -412 风控返回 Transient 以触发短 TTL 负缓存
         assert!(matches!(parse_bilibili_outcome(br#"{"code":-412,"data":null}"#), FetchOutcome::Transient));
     }
@@ -2149,8 +2170,9 @@ mod tests {
         assert_eq!(build_title_only_fallback("Shape of You Lyrics"), Some("Shape of You".into()));
         assert_eq!(strip_noise_tags("24K Magic [Official Video] 4K"), "24K Magic");
         assert_eq!(strip_noise_tags("晴天 [高音質] 動態歌詞 Lyrics"), "晴天");
-        // 多语 Topic 后缀剥离与反向核验括号宽容
+        // 多语 Topic 后缀剥离、复用浏览器标题解析剥离翻唱噪音，以及反向核验括号宽容
         assert_eq!(build_itunes_term("晴天", "周杰倫 - 主題"), "晴天 周杰倫");
+        assert_eq!(build_itunes_term("周杰伦 - 晴天 (翻唱)", "某搬运小站"), "晴天 周杰伦");
         assert!(verify_reverse_match(&mk_ctx("晴天 周杰伦", "", 269.0), "晴天 (Album Version)", "周杰伦", Some(269.0)));
         // 无时长/大时差且歌手不命中时不得靠标题硬过
         assert!(pick_best_itunes(&items, &mk_ctx("LILAC", "RandomUploader", 0.0)).is_none());
